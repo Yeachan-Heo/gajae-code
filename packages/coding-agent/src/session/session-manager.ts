@@ -76,6 +76,7 @@ import {
 	InvalidModelProfileOwnershipError,
 	MODEL_PROFILE_OWNERSHIP_ENTRY,
 	type ModelProfileOwnershipMarker,
+	readConfiguredModelChainEntryId,
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
@@ -816,6 +817,7 @@ export interface SessionManagerObservabilityStats {
 	materializedEntriesCachePopulateCount: number;
 	materializedCacheDemotedCount: number;
 	pathOnlyContextBuildCount: number;
+	modelProfileHistoryScanCount: number;
 }
 
 export type SessionMemoryMode = "off" | "shadow" | "enabled" | "auto";
@@ -3550,12 +3552,8 @@ function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredModelChai
  * A staged model selection commits its thinking change on the chain record itself
  * so every JSONL prefix containing the chain replays both model and thinking.
  */
-type ConfiguredModelChainCommitEntry = ConfiguredModelChainEntry & {
-	selectionThinkingLevel?: string | null;
-};
-
 function configuredModelChainSelectionThinkingLevel(entry: ConfiguredModelChainEntry): string | null | undefined {
-	const value = (entry as ConfiguredModelChainCommitEntry).selectionThinkingLevel;
+	const value = entry.selectionThinkingLevel;
 	if (value === null) return null;
 	return typeof value === "string" ? value : undefined;
 }
@@ -9180,6 +9178,10 @@ export class SessionManager {
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
+	/** Ordered default-chain entry ids from the transcript; invalidated only when that history can change. */
+	#modelProfileDefaultChainEntryIds: string[] | undefined;
+	#modelProfileMaterializationHistoryRevision = 0;
+	#modelProfileHistoryScanCount = 0;
 	#contextClearRootCache: { branchGeneration: number; rootId: string | null } | undefined;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
@@ -9700,6 +9702,7 @@ export class SessionManager {
 		const predecessor = this.#residentTextBlobStore;
 		const successor = prepared.store;
 		this.#fileEntries = prepared.entries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = undefined;
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
@@ -10110,6 +10113,7 @@ export class SessionManager {
 			this.#titleSource = issued.titleSource;
 			this.#sessionFile = issued.coldRestoreFile;
 			this.#fileEntries = candidate.#fileEntries;
+			this.#invalidateModelProfileMaterializationHistory();
 			this.#hasResidentSentinel = undefined;
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
@@ -17909,6 +17913,7 @@ export class SessionManager {
 		if (accountedDelta < 0) runtime.accountant.release(-accountedDelta);
 		const aggregateUsageStatistics = this.#usageStatistics;
 		this.#fileEntries = nextEntries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#byId = new Map(
 			nextEntries.filter((entry): entry is SessionEntry => entry.type !== "session").map(entry => [entry.id, entry]),
 		);
@@ -18079,6 +18084,11 @@ export class SessionManager {
 		} catch {
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 		}
+	}
+
+	#invalidateModelProfileMaterializationHistory(): void {
+		this.#modelProfileDefaultChainEntryIds = undefined;
+		this.#modelProfileMaterializationHistoryRevision++;
 	}
 
 	/** True when the cold sidecar region is active and usable. */
@@ -19090,6 +19100,7 @@ export class SessionManager {
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
+			this.#invalidateModelProfileMaterializationHistory();
 			if (this.#effectiveSessionMemoryMode() !== "off") {
 				this.#buildDisposableSidecars(this.#fileEntries);
 				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19128,6 +19139,7 @@ export class SessionManager {
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
 		});
+		this.#invalidateModelProfileMaterializationHistory();
 		if (this.#effectiveSessionMemoryMode() !== "off") {
 			this.#buildDisposableSidecars(this.#fileEntries);
 			if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19191,7 +19203,7 @@ export class SessionManager {
 			parentId = temporaryEntry.id;
 		}
 		if (options?.configuredDefaultChain) {
-			const chainEntry: ConfiguredModelChainCommitEntry = {
+			const chainEntry: ConfiguredModelChainEntry = {
 				type: "configured_model_chain",
 				id: generateId(entryIds),
 				parentId,
@@ -19969,6 +19981,7 @@ export class SessionManager {
 			this.#sidecarRuntime = undefined;
 		}
 		this.#fileEntries = [];
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = false;
 		this.#byId.clear();
 		this.#labelsById.clear();
@@ -22444,6 +22457,9 @@ export class SessionManager {
 		const previousHasResidentSentinel = this.#hasResidentSentinel;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
+		if (residentEntry.type === "configured_model_chain" && residentEntry.role === "default") {
+			this.#invalidateModelProfileMaterializationHistory();
+		}
 		if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry)) {
 			this.#hasResidentSentinel = true;
 		}
@@ -23274,6 +23290,82 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Cache the ordered default-chain entry ids from the transcript. Ordinary message
+	 * appends do not change that history; default-chain appends, rewrites, hydration,
+	 * and session replacement invalidate it.
+	 */
+	#getModelProfileDefaultChainEntryIds(scanColdTranscript: boolean): string[] {
+		if (this.#modelProfileDefaultChainEntryIds) return this.#modelProfileDefaultChainEntryIds;
+		const ids: string[] = [];
+		const observe = (entry: FileEntry | SessionPatchRecord) => {
+			if (entry.type === "configured_model_chain" && entry.role === "default") ids.push(entry.id);
+		};
+		if (scanColdTranscript && this.#sessionFile) {
+			// The hot tail alone cannot prove that a sibling has no later chain. Read
+			// metadata in append order without hydrating the full transcript or blobs.
+			const size = this.#snapshotScanIdentity
+				? this.#assertSnapshotSourceRetained(this.#snapshotScanIdentity)
+				: this.#statSync(this.#sessionFile).size;
+			this.#modelProfileHistoryScanCount++;
+			const failure = scanTranscriptLinesBounded(
+				this.#boundedReadStorage(),
+				this.#sessionFile,
+				size,
+				(_offset, bytes) => {
+					observe(JSON.parse(decodeBoundedJsonLine(bytes)) as FileEntry | SessionPatchRecord);
+				},
+			);
+			if (failure) throw new Error(`Cannot verify default model chain history: ${failure}`);
+		} else {
+			for (const entry of this.#fileEntries) observe(entry);
+		}
+		this.#modelProfileDefaultChainEntryIds = ids;
+		return ids;
+	}
+
+	/**
+	 * Changes whenever the persisted or resident default-chain history may have changed, so
+	 * callers can cache receipt validation across ordinary message appends and turn resets.
+	 */
+	getModelProfileMaterializationHistoryRevision(): number {
+		return this.#modelProfileMaterializationHistoryRevision;
+	}
+
+	/**
+	 * Durable identity of this manager's transcript file. Materialization receipts bind
+	 * to it so a copied transcript at another path cannot authorize recovery.
+	 */
+	getModelProfileMaterializationTranscriptIdentity(): string | undefined {
+		return this.#sessionFile ? canonicalizeTrustedPath(this.#sessionFile) : undefined;
+	}
+
+	/** A completed default-chain append must invalidate the receipt even after a branch rewind. */
+	getModelProfileMaterializationKey(
+		branch: readonly SessionEntry[] = this.getBranch(),
+		visitPriorKey?: (key: string | undefined) => void,
+	): string | undefined {
+		const active = readConfiguredModelChainEntryId(branch, "default");
+		let latest: string | undefined;
+		// Preserve the original key for linear history and scalar-only transcripts.
+		const key = () => (active === latest ? active : JSON.stringify([active, latest]));
+		const scanColdTranscript = this.#coldSidecarActive() && Boolean(this.#sessionFile);
+		if (scanColdTranscript || visitPriorKey) {
+			for (const id of this.#getModelProfileDefaultChainEntryIds(scanColdTranscript)) {
+				visitPriorKey?.(key());
+				latest = id;
+			}
+		} else {
+			for (let i = this.#fileEntries.length - 1; i >= 0; i--) {
+				const entry = this.#fileEntries[i];
+				if (entry?.type !== "configured_model_chain" || entry.role !== "default") continue;
+				latest = entry.id;
+				break;
+			}
+		}
+		return key();
+	}
+
 	getModelProfileOwnershipMarker(): ModelProfileOwnershipMarker | undefined {
 		let marker: ModelProfileOwnershipMarker | undefined;
 		const markers = this.#materializeBranch(
@@ -23965,6 +24057,7 @@ export class SessionManager {
 			materializedEntriesCachePopulateCount: this.#materializedEntriesCachePopulateCount,
 			materializedCacheDemotedCount: this.#materializedCacheDemotedCount,
 			pathOnlyContextBuildCount: this.#pathOnlyContextBuildCount,
+			modelProfileHistoryScanCount: this.#modelProfileHistoryScanCount,
 		};
 	}
 

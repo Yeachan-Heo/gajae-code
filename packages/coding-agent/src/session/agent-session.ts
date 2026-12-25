@@ -312,16 +312,24 @@ import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
+	isCurrentInterruptedModelProfileMaterialization,
+	isInterruptedModelProfileMaterialization,
 	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 	ModelProfileApplyCommittedError,
+	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
+	modelProfileRoleWriteRolesForPatches,
+	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
 	readDurableModelProfileRoleWrites,
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
+	withMaterializationEvidence,
+	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import {
@@ -334,12 +342,14 @@ import {
 	type ModelsConfigReloadCandidate,
 } from "../config/model-registry";
 import {
+	type ChainResolutionRegistry,
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	resolveAllowedModels,
 	resolveAllowedModelsSync,
 	resolveConfiguredModelPatterns,
 	resolveModelChainWithAuth,
@@ -3779,6 +3789,21 @@ function reportQueuedResultListenerFailure(): void {
 	logger.warn("Queued awaited result listener failed");
 }
 
+function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model[]): ChainResolutionRegistry {
+	return {
+		getAvailable: () => allowedModels,
+		getApiKey: modelRegistry.getApiKey.bind(modelRegistry),
+		isSelectorCircuitOpen: modelRegistry.isSelectorCircuitOpen.bind(modelRegistry),
+		resolveCanonicalModel: modelRegistry.resolveCanonicalModel?.bind(modelRegistry),
+		getCanonicalVariants: modelRegistry.getCanonicalVariants?.bind(modelRegistry),
+		getCanonicalId: modelRegistry.getCanonicalId?.bind(modelRegistry),
+		seedCanonicalVariant: modelRegistry.seedCanonicalVariant?.bind(modelRegistry),
+		resolveModelByLookupAlias: modelRegistry.resolveModelByLookupAlias?.bind(modelRegistry),
+		lookupAliasExists: modelRegistry.lookupAliasExists?.bind(modelRegistry),
+		clearCanonicalVariant: modelRegistry.clearCanonicalVariant?.bind(modelRegistry),
+	};
+}
+
 export class AgentSession {
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
@@ -5010,6 +5035,14 @@ export class AgentSession {
 	#defaultFallbackController: FallbackChainController | undefined;
 	/** Selectors that failed an actual managed request on a controller's current sticky selection. */
 	#preservedProfileRequestFailedSelectors = new WeakMap<FallbackChainController, Set<string>>();
+	#defaultFallbackMaterializationValidation:
+		| {
+				sessionManager: SessionManager;
+				key: string;
+				interruptedLegacyMaterialization: boolean;
+				completedOnAnotherBranch: boolean;
+		  }
+		| undefined;
 	#activeProfileConfiguredDefaultChain: readonly string[] | undefined;
 	#startupRecoveryBindingsRequired = false;
 	#fallbackTransitionGeneration = 0;
@@ -5424,6 +5457,9 @@ export class AgentSession {
 	#skillsSettings: SkillsSettings | undefined;
 	#activeSkillState: { skill: string; sessionId?: string } | undefined;
 	#durableWorkflowSkillState: { skill: string; sessionId: string } | undefined;
+	#durableWorkflowSignature:
+		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
+		| undefined;
 	#workflowHydrationRetrySessionId: string | undefined;
 	#workflowHydrationConfirmedEmpty:
 		| { sessionId: string; identityGeneration: number; durableSignature: ActiveStateSignature }
@@ -5432,7 +5468,7 @@ export class AgentSession {
 		| {
 				identity: FreshAuditTransitionIdentity;
 				transition: Promise<void> | undefined;
-				pending?: Promise<void>;
+				pending?: Promise<boolean>;
 				warning?: string;
 		  }
 		| undefined;
@@ -8078,7 +8114,11 @@ export class AgentSession {
 			onIdleEntriesDropped: (kind, entries) => this.#releaseDroppedYieldEntries(kind, entries),
 			injectIdle: async (messages, signal) => {
 				this.#idleYieldAccepted = false;
-				const awaitedBatch = this.#awaitedResultPending;
+				// Snapshot trusted origins before the gate can outlive a queue clear.
+				const awaitedMessages = new Set(
+					messages.filter(message => this.yieldQueue.isBuiltFromAwaitedResult(message)),
+				);
+				const awaitedBatch = awaitedMessages.size > 0;
 				const awaitedGeneration = this.#awaitedResultGeneration;
 				// The token and its remote input are taken together, so the delivery's run restores both.
 				const sdkRunToken = this.#activeSdkRunToken;
@@ -8097,13 +8137,17 @@ export class AgentSession {
 				// delivery starts a fresh turn attempt/lineage and is not a
 				// continuation of the aborted turn. Denied owned-completion entries
 				// are dropped (mixed batches split before injection).
-				const classify = (): boolean => {
+				const classify = (awaitedOnly = false): boolean => {
 					const dropped: AgentMessage[] = [];
 					let kept = 0;
 					let fresh = false;
 					for (const message of messages) {
 						const action = ownedCompletionResumeAction(message);
-						if (action === "drop" || this.#isStaleMonitorNotification(message)) {
+						if (
+							(awaitedOnly && !awaitedMessages.has(message)) ||
+							action === "drop" ||
+							this.#isStaleMonitorNotification(message)
+						) {
 							dropped.push(message);
 							continue;
 						}
@@ -8126,21 +8170,24 @@ export class AgentSession {
 				// stays the pending awaited result until its run is accepted or the attempt ends.
 				const dropEpoch = this.#yieldDropEpoch;
 				const abandoned = () =>
-					dropEpoch !== this.#yieldDropEpoch ||
+					(!awaitedBatch && dropEpoch !== this.#yieldDropEpoch) ||
 					this.#isDisposed ||
 					this.#sessionAdmissionClosing ||
 					this.#sessionAdmissionClosed !== false ||
 					this.#disposeAbortController.signal.aborted ||
 					this.sessionManager !== manager ||
 					manager.getSessionIdentityGeneration() !== identity;
+				// An abort drops queued results, but an awaited batch already at the ownership gate
+				// is out of its reach: the gate's outcome decides whether its turn still runs.
+				const interrupted = () => deliverySignal.aborted || this.#abortUnwind !== undefined;
 				const fenced = () =>
-					deliverySignal.aborted ||
+					(!awaitedBatch && interrupted()) ||
 					this.#yieldBranchGeneration() !== branch ||
 					this.#sessionTransitionCompletion !== transition ||
 					this.#sessionTransitionKind !== undefined ||
 					this.#handoffTransitionActive ||
-					this.#abortUnwind !== undefined ||
 					this.#cancelAndSubmitInProgress;
+				const gateSignal = awaitedBatch ? this.#disposeAbortController.signal : deliverySignal;
 				let inFlight = awaitedBatch;
 				if (inFlight) this.#awaitedDeliveriesInFlight++;
 				const endFlight = () => {
@@ -8160,20 +8207,23 @@ export class AgentSession {
 						}
 						if (!abandoned() && !fenced()) {
 							// Idle delivery bypasses #promptWithMessage, not its ownership gate.
-							const admissionGate = this.#sessionTurnAdmissionGate(deliverySignal);
-							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, deliverySignal);
+							const admissionGate = this.#sessionTurnAdmissionGate(gateSignal);
+							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, gateSignal);
 						}
 					} catch (error) {
 						failure = { error };
 					}
 					if (abandoned()) return;
+					// Prune the queue's actual retry/defer input, not just the prompt payload.
+					const awaitedOnly = awaitedBatch && (dropEpoch !== this.#yieldDropEpoch || interrupted());
 					if (fenced()) {
+						if (awaitedOnly) classify(true);
 						deferred = true;
 						return "defer";
 					}
 					// The gate can await persistent ownership and recovery; both cancellation
 					// and each origin's permission must be checked again before the new run.
-					const fresh = classify();
+					const fresh = classify(awaitedOnly);
 					const first = messages[0];
 					if (!first) return;
 					if (failure) {
@@ -8202,7 +8252,13 @@ export class AgentSession {
 					const monitorBatch = messages.some(
 						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
 					);
-					if (!deferred && (this.#idleYieldAccepted || (!awaitedBatch && !monitorBatch) || abandoned()))
+					if (
+						!deferred &&
+						(this.#idleYieldAccepted ||
+							(!awaitedBatch && !monitorBatch) ||
+							abandoned() ||
+							dropEpoch !== this.#yieldDropEpoch)
+					)
 						this.#settleDeliveredOwnedRegistrations(messages);
 				}
 			},
@@ -10098,10 +10154,13 @@ export class AgentSession {
 			!signal?.aborted && this.sessionManager === manager && manager.getSessionIdentityGeneration() === generation;
 		const recover = () => {
 			if (!current()) return;
-			return this.#checkRestartCleanup("turn")?.then(async () => {
+			return this.#checkRestartCleanup("turn")?.then(async changed => {
 				if (!current()) return;
 				this.#assertTranscriptAcceptsTurn();
-				await this.#attachAskToolIfWorkflowActive(undefined, true);
+				if (await this.#needsTurnWorkflowGateRehydration(changed)) {
+					if (!current()) return;
+					await this.#attachAskToolIfWorkflowActive(undefined, true);
+				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
@@ -10118,6 +10177,51 @@ export class AgentSession {
 				);
 			return recover();
 		});
+	}
+
+	/**
+	 * Turn admission only rehydrates workflow gate tools when restart cleanup changed
+	 * state or when turn-path hydration still needs its cheap checks: a failed
+	 * hydration retry, a confirmed-empty signature revalidation that detects
+	 * externally activated workflows, or a session whose workflow state was never
+	 * hydrated. A known in-memory workflow is already reflected in the gate. A known
+	 * durable workflow is re-read only after its cached signature changes, so
+	 * external deactivation or replacement invalidates it without a full hydration
+	 * on unchanged turns.
+	 */
+	async #needsTurnWorkflowGateRehydration(changed: boolean): Promise<boolean> {
+		if (changed) return true;
+		const sessionId = this.sessionManager.getSessionId();
+		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		if (this.#workflowHydrationRetrySessionId === sessionId) return true;
+		const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
+		if (confirmedEmpty?.sessionId === sessionId && confirmedEmpty.identityGeneration === identityGeneration)
+			return true;
+		const durable = this.#durableWorkflowSkillState;
+		if (durable?.sessionId === sessionId && isCanonicalGjcWorkflowSkill(durable.skill)) {
+			const cached = this.#durableWorkflowSignature;
+			if (cached?.sessionId !== sessionId || cached.identityGeneration !== identityGeneration) return true;
+			let currentSignature: ActiveStateSignature | undefined;
+			try {
+				currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+			} catch {
+				currentSignature = undefined;
+			}
+			if (
+				this.#isDisposed ||
+				this.#sessionAdmissionClosing ||
+				this.sessionManager.getSessionId() !== sessionId ||
+				this.sessionManager.getSessionIdentityGeneration() !== identityGeneration
+			)
+				return true;
+			return !currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature);
+		}
+		const activeSkillState = this.#activeSkillState;
+		const inMemoryActive =
+			activeSkillState &&
+			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
+			isCanonicalGjcWorkflowSkill(activeSkillState.skill);
+		return !inMemoryActive;
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -11481,12 +11585,18 @@ export class AgentSession {
 
 		// Check auto-retry and auto-compaction after agent completes
 		if (event.type === "agent_end") {
-			if (this.#activeHeldAwaitedTurn && this.isAwaitingJobs) this.#deferHeldAwaitedResults = true;
-			this.#activeHeldAwaitedTurn = false;
-			if (this.#awaitedJobs.ready) {
-				this.#schedulePostPromptTask(() => this.#deliverAwaitedJobs(), {
-					excludeFromPostPromptRecovery: true,
-				});
+			// A maintenance checkpoint is not the end of the turn: the resumed run keeps its hold, and
+			// its real end releases it and delivers the results.
+			const resumesAfterMaintenance =
+				event.stopReason === "maintenance" && isContinuingMidRunMaintenanceOutcome(event.maintenanceOutcome);
+			if (!resumesAfterMaintenance) {
+				if (this.#activeHeldAwaitedTurn && this.isAwaitingJobs) this.#deferHeldAwaitedResults = true;
+				this.#activeHeldAwaitedTurn = false;
+				if (this.#awaitedJobs.ready) {
+					this.#schedulePostPromptTask(() => this.#deliverAwaitedJobs(), {
+						excludeFromPostPromptRecovery: true,
+					});
+				}
 			}
 			// Cooperative mid-run maintenance interruption (issue #2035). The loop
 			// ended the run losslessly after #runMidRunMaintenance did prune/
@@ -11498,8 +11608,11 @@ export class AgentSession {
 			// generation guard drops a successful continuation if a newer prompt/abort
 			// has moved the run on.
 			if (event.stopReason === "maintenance") {
-				if (isContinuingMidRunMaintenanceOutcome(event.maintenanceOutcome)) {
+				if (resumesAfterMaintenance) {
 					this.#lastAssistantMessage = undefined;
+					// The checkpoint left the logical run open for this continuation alone. If it does not
+					// start, nothing else ends the run, so end it here.
+					const logicalRunId = this.agent.currentManagedLogicalRunId;
 					if (
 						!maintenanceWasDisposed &&
 						!this.#isDisposed &&
@@ -11512,7 +11625,11 @@ export class AgentSession {
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
 							sdkOwnership: terminalSdkOwnership,
+							onSkip: () => this.#endUnresumedMaintenanceRun(logicalRunId),
+							onError: error => this.#endUnresumedMaintenanceRun(logicalRunId, error),
 						});
+					} else {
+						this.#endUnresumedMaintenanceRun(logicalRunId);
 					}
 					return;
 				}
@@ -11625,7 +11742,10 @@ export class AgentSession {
 				return;
 			}
 			this.#lastSuccessfulYieldToolCallId = undefined;
-			if (event.stopReason === "maintenance" && event.maintenanceOutcome === "failed") {
+			if (
+				(event.stopReason === "maintenance" && event.maintenanceOutcome === "failed") ||
+				this.#unresumedMaintenanceFailures.has(msg)
+			) {
 				// The maintenance error already terminalized the run. Retrying this
 				// synthetic assistant failure would resubmit the unchanged context that
 				// maintenance failed to rewrite.
@@ -12144,6 +12264,12 @@ export class AgentSession {
 		remoteInput?: boolean;
 		/** Disable managed fallback retries for this continuation (used for terminal server-initiated turns). */
 		disableManagedFallback?: boolean;
+		/**
+		 * Drop this continuation while the session waits for an awaited job. Only for reminders the
+		 * session adds after a finished turn: the job's result starts the next turn. A continuation
+		 * that resumes unfinished work must never set this, because the job may be unrelated.
+		 */
+		parkWhileAwaitingJobs?: boolean;
 	}): Promise<void> {
 		this.#agentContinueScheduleCount++;
 		const continuationAdmission = this.#captureScheduledContinuationAdmission();
@@ -12218,7 +12344,7 @@ export class AgentSession {
 							"prompt",
 							async () => {
 								const canContinue = (): boolean => {
-									if (this.isAwaitingJobs && !options?.continueQueuedOnly) {
+									if (options?.parkWhileAwaitingJobs && this.isAwaitingJobs) {
 										skip("queue_drained");
 										return false;
 									}
@@ -12401,6 +12527,7 @@ export class AgentSession {
 										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
 										if (!acceptedRun) {
+											if (options?.maintenanceContinuation) options.onSkip?.("queue_drained");
 											// The consumption hook filtered the whole queued batch, so no
 											// run started and no agent_end will fire. Hand off queued work
 											// (release a deferred SDK follow-up first so it becomes the
@@ -12469,6 +12596,8 @@ export class AgentSession {
 							},
 						);
 					} catch (error) {
+						// Admission or the turn barrier refused before the attempt could settle its own lease.
+						settleLease();
 						if (scheduledSignal.aborted) skip("aborted_signal");
 						else fail(error);
 					}
@@ -12487,6 +12616,53 @@ export class AgentSession {
 		};
 		return scheduleAttempt();
 	}
+	/** Synthetic errors of `#endUnresumedMaintenanceRun`: no provider failed, so none is retried. */
+	#unresumedMaintenanceFailures = new WeakSet<AgentMessage>();
+
+	/**
+	 * End a logical run whose maintenance continuation did not start. A no-op once a continuation, a
+	 * newer prompt or an abort has taken or ended that run.
+	 */
+	#endUnresumedMaintenanceRun(logicalRunId: AttemptRunHandle["logicalRunId"] | undefined, error?: unknown): void {
+		if (logicalRunId === undefined || this.agent.currentManagedLogicalRunId !== logicalRunId) return;
+		if (this.agent.state.isStreaming) return;
+		// A session transition refuses the continuation by throwing; that is a cancellation too.
+		if (
+			error === undefined ||
+			this.#isDisposed ||
+			this.#sessionTransitionKind !== undefined ||
+			this.#handoffTransitionActive
+		) {
+			this.agent.requestRunTerminal(logicalRunId, { stopReason: "cancelled" });
+			return;
+		}
+		const lastAssistant = this.agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const reason = error instanceof Error ? error.message : String(error);
+		const messages: AssistantMessage[] = lastAssistant
+			? [
+					{
+						...this.#managedFallbackExhaustionMessage(
+							lastAssistant,
+							`The turn could not resume after context maintenance: ${reason}`,
+						),
+						// No request was made, so the copied response's usage must not be counted again.
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					},
+				]
+			: [];
+		for (const message of messages) this.#unresumedMaintenanceFailures.add(message);
+		this.agent.requestRunTerminal(logicalRunId, { stopReason: "error", messages });
+	}
+
 	#logCompactionContinuationSkipped(
 		source: "auto_continue_prompt" | "queued_continue" | "overflow_retry",
 		reason: string,
@@ -14024,6 +14200,8 @@ export class AgentSession {
 				this.#scheduleAgentContinue({
 					delayMs: 1,
 					generation: this.#promptGeneration,
+					// The reminder stays queued for the turn that the job's result starts.
+					parkWhileAwaitingJobs: true,
 					onSkip: () => {
 						this.#resolveTtsrResume();
 					},
@@ -19579,7 +19757,7 @@ export class AgentSession {
 	}
 
 	/** Open hooks share a check. Turn admission must see receipts published after that check began. */
-	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<void> | undefined {
+	#checkRestartCleanup(reason: "open" | "switch" | "turn" = "open"): Promise<boolean> | undefined {
 		const manager = this.sessionManager;
 		const transition = this.#sessionTransitionCompletion;
 		const predecessor = this.#restartCleanupCheckedOpen;
@@ -19668,8 +19846,9 @@ export class AgentSession {
 		identity: FreshAuditTransitionIdentity,
 		cwd: string,
 		assertCurrent: () => void,
-	): Promise<void> {
+	): Promise<boolean> {
 		const { manager, sessionId } = identity;
+		let changed = false;
 		try {
 			let unverified = false;
 			const recoveries = await recoverRestartCleanup(cwd, sessionId, {
@@ -19688,6 +19867,7 @@ export class AgentSession {
 				onUnresolved: (intent, _outcome, cleanupCwd) =>
 					this.publishRestartCleanupWarning(identity, intent, assertCurrent, cleanupCwd),
 			});
+			if (recoveries.length > 0) changed = true;
 			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
 				assertCurrent();
@@ -19697,19 +19877,23 @@ export class AgentSession {
 						"Restart recovery could not verify previous workflow cleanup. Inspect both sessions before retrying.";
 					open.warning = warning;
 					this.emitNotice("warning", warning, "restart-cleanup");
+					changed = true;
 				}
 			} else if (!unverified && this.#restartCleanupCheckedOpen?.warning) {
 				assertCurrent();
 				this.#restartCleanupCheckedOpen.warning = undefined;
+				changed = true;
 			}
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
 		}
+		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
 		const sessionId = this.sessionManager.getSessionId();
+		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
 		const promptGeneration = this.#promptGeneration;
 		const activeSkillState = this.#activeSkillState;
 		const inMemoryActiveSkill =
@@ -19721,7 +19905,6 @@ export class AgentSession {
 		let activeSkill = inMemoryActiveSkill;
 		let signatureBeforeRead: ActiveStateSignature | undefined;
 		if (!activeSkill) {
-			const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
 			const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
 			if (
 				skipConfirmedEmpty &&
@@ -19800,7 +19983,37 @@ export class AgentSession {
 		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
 			this.#workflowHydrationConfirmedEmpty = undefined;
-			if (!inMemoryActiveSkill) this.#durableWorkflowSkillState = { skill: activeSkill.trim(), sessionId };
+			if (!inMemoryActiveSkill) {
+				const resolvedSkill = activeSkill.trim();
+				this.#durableWorkflowSkillState = { skill: resolvedSkill, sessionId };
+				this.#durableWorkflowSignature = undefined;
+				if (signatureBeforeRead) {
+					let signatureAfterRead: ActiveStateSignature | undefined;
+					try {
+						signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+					} catch {
+						signatureAfterRead = undefined;
+					}
+					if (
+						signatureAfterRead &&
+						activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
+						!this.#isDisposed &&
+						!this.#sessionAdmissionClosing &&
+						this.sessionManager.getSessionId() === sessionId &&
+						this.sessionManager.getSessionIdentityGeneration() === identityGeneration &&
+						this.#promptGeneration === promptGeneration &&
+						this.#activeSkillState === activeSkillState &&
+						this.#durableWorkflowSkillState?.skill === resolvedSkill &&
+						this.#durableWorkflowSkillState?.sessionId === sessionId
+					) {
+						this.#durableWorkflowSignature = {
+							sessionId,
+							identityGeneration,
+							durableSignature: signatureBeforeRead,
+						};
+					}
+				}
+			}
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
 				if (
@@ -19820,6 +20033,7 @@ export class AgentSession {
 			}
 		} else {
 			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+			if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 			if (!inMemoryActiveSkill) {
 				let signatureAfterRead: ActiveStateSignature | undefined;
 				try {
@@ -21296,8 +21510,10 @@ export class AgentSession {
 		// refresh below replaces or clears it.
 		if (confirmedInterview) {
 			this.#durableWorkflowSkillState = { skill, sessionId };
+			this.#durableWorkflowSignature = undefined;
 		} else if (active && (canonicalWorkflowSkill || this.#durableWorkflowSkillState?.sessionId !== sessionId)) {
 			this.#durableWorkflowSkillState = undefined;
+			this.#durableWorkflowSignature = undefined;
 		}
 		this.#activeSkillState = active ? { skill, sessionId } : undefined;
 		this.#workflowHydrationConfirmedEmpty = undefined;
@@ -22823,8 +23039,20 @@ export class AgentSession {
 		if (this.isBashRunning) return false;
 		if (this.isEvalRunning) return false;
 		if (this.isRetrying) return false;
+		return this.#hasFinishedTurnTail();
+	}
+	/**
+	 * The transcript ends where a turn stopped by itself. A turn that paused for an awaited job ends
+	 * on the launching tool result; input queued then has no later turn to wait for but the job's.
+	 */
+	#hasFinishedTurnTail(): boolean {
 		const last = getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning);
-		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
+		return (
+			last?.role === "assistant" ||
+			last?.role === "bashExecution" ||
+			last?.role === "pythonExecution" ||
+			(last?.role === "toolResult" && this.isAwaitingJobs)
+		);
 	}
 	#scheduleQueuedFollowUpContinuation(ownsQueuedMessage: (() => boolean) | undefined = undefined): void {
 		if (
@@ -22873,8 +23101,7 @@ export class AgentSession {
 		if (this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive) return false;
 		if (this.agent.state.isStreaming) return false;
 		if (this.isRetrying) return false;
-		const last = getPersistedContinuationTail(this.agent.state.messages, this.#isCleanupWarning);
-		return last?.role === "assistant" || last?.role === "bashExecution" || last?.role === "pythonExecution";
+		return this.#hasFinishedTurnTail();
 	}
 
 	#finalizeAbortUnwindSteerBatch(): void {
@@ -29126,6 +29353,51 @@ export class AgentSession {
 		};
 	}
 
+	#attachModelProfileMaterializationReceipt(
+		current: Readonly<Record<string, unknown>> | undefined,
+		patches: readonly SettingsAtomicPatch[],
+		input: {
+			ownershipVersion: number;
+			previousChain: ModelProfileMaterializationChainSnapshot | undefined;
+			previousChainEntryId: string | undefined;
+			sessionId: string;
+			writesChain: boolean;
+		},
+	): SettingsAtomicPatch[] {
+		if (!input.writesChain || !input.previousChain) return [...patches];
+		const rolesPatch = patches.find(patch => patch.path === "modelRoles" && patch.op === "set");
+		if (rolesPatch?.op !== "set") return [...patches];
+		const roles = rolesPatch.value;
+		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
+		const receiptDigest = createModelProfileMaterializationReceiptDigest({
+			sessionId: input.sessionId,
+			transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			previousChainEntryId: input.previousChainEntryId,
+			ownershipVersion: input.ownershipVersion,
+			previousChain: input.previousChain,
+			committedDefaultEntries: normalizeModelSelectorValue((roles as Record<string, ModelSelectorValue>).default),
+		});
+		if (receiptDigest === undefined) return [...patches];
+		const roleWritesIndex = patches.findIndex(
+			patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH && patch.op === "set",
+		);
+		if (roleWritesIndex !== -1) {
+			return patches.map((patch, index) =>
+				index === roleWritesIndex
+					? (withModelProfileMaterializationReceiptDigest(patch, receiptDigest) ?? patch)
+					: patch,
+			);
+		}
+		if (!current) return [...patches];
+		const roleWritePatch = buildDurableModelProfileRoleWritePatch(
+			current,
+			modelProfileRoleWriteRolesForPatches(current, patches),
+		);
+		if (!roleWritePatch) return [...patches];
+		const withReceipt = withModelProfileMaterializationReceiptDigest(roleWritePatch, receiptDigest);
+		return withReceipt ? [...patches, withReceipt] : [...patches];
+	}
+
 	#concreteDefaultModelSelectionPatches(
 		model: Model,
 		thinkingLevel: ThinkingLevel | undefined,
@@ -29941,6 +30213,15 @@ export class AgentSession {
 				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
 			);
 			const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
+			const materializationWritesChain =
+				options?.persistAsSessionDefault === true && options?.cause !== "profile-activation";
+			const materializationPreviousChain = materializationWritesChain
+				? this.getConfiguredModelChainState("default")
+				: undefined;
+			const materializationPreviousChainEntryId = materializationPreviousChain
+				? this.sessionManager.getModelProfileMaterializationKey()
+				: undefined;
+			const materializationSessionId = this.sessionManager.getSessionId();
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 				this.#concreteDefaultModelSelectionPatches(
 					model,
@@ -29957,7 +30238,14 @@ export class AgentSession {
 				await commitDurableModelProfileOwnershipWithResult(
 					this.settings,
 					{ kind: "cleared" },
-					buildSelectionPatches,
+					current =>
+						this.#attachModelProfileMaterializationReceipt(current, buildSelectionPatches(current), {
+							ownershipVersion: observedAtRequest.version + 1,
+							previousChain: materializationPreviousChain,
+							previousChainEntryId: materializationPreviousChainEntryId,
+							sessionId: materializationSessionId,
+							writesChain: materializationWritesChain,
+						}),
 					assertCurrent,
 					observedAtRequest,
 				)
@@ -30732,6 +31020,11 @@ export class AgentSession {
 						throw new Error("Session changed while selecting model");
 					}
 					const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
+					const materializationPreviousChain = this.getConfiguredModelChainState("default");
+					const materializationPreviousChainEntryId = materializationPreviousChain
+						? this.sessionManager.getModelProfileMaterializationKey()
+						: undefined;
+					const materializationSessionId = this.sessionManager.getSessionId();
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -30791,7 +31084,16 @@ export class AgentSession {
 						) {
 							// Rebase materialized role maps on the transaction's durable values so a
 							// concurrent role-only write during session staging is not overwritten.
-							const extraPatches = materialized ? buildSelectionPatches : patches;
+							const extraPatches = materialized
+								? (current?: Readonly<Record<string, unknown>>) =>
+										this.#attachModelProfileMaterializationReceipt(current, buildSelectionPatches(current), {
+											ownershipVersion: observedAtRequest.version + 1,
+											previousChain: materializationPreviousChain,
+											previousChainEntryId: materializationPreviousChainEntryId,
+											sessionId: materializationSessionId,
+											writesChain: selectionEntries.configuredDefaultChain !== undefined,
+										})
+								: patches;
 							durableCommit = (
 								await commitDurableModelProfileOwnershipWithResult(
 									this.settings,
@@ -33411,7 +33713,7 @@ export class AgentSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#scheduleAgentContinue({ generation: this.#promptGeneration });
+		this.#scheduleAgentContinue({ generation: this.#promptGeneration, parkWhileAwaitingJobs: true });
 		return true;
 	}
 
@@ -33585,7 +33887,7 @@ export class AgentSession {
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#scheduleAgentContinue({ generation: this.#promptGeneration });
+		this.#scheduleAgentContinue({ generation: this.#promptGeneration, parkWhileAwaitingJobs: true });
 		return true;
 	}
 	#claimDeepInterviewUserIntent(): number {
@@ -33679,6 +33981,7 @@ export class AgentSession {
 			this.#scheduleAgentContinue({
 				generation: agentEndGeneration,
 				skipCompactionCheck: true,
+				parkWhileAwaitingJobs: true,
 				shouldContinue: () => ownerEpoch === this.#deepInterviewUserIntentEpoch && canAsk(),
 			});
 			return "continued";
@@ -33794,6 +34097,7 @@ export class AgentSession {
 			skipCompactionCheck: true,
 			suppressPredecessorAgentEnd: true,
 			disableManagedFallback: true,
+			parkWhileAwaitingJobs: true,
 		});
 	}
 
@@ -35150,7 +35454,9 @@ export class AgentSession {
 			}
 
 			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
-			if (availableModels.length === 0) {
+			// A session_before_compact hook can supply the compaction without a model
+			// call, so missing model credentials are only fatal without one.
+			if (availableModels.length === 0 && !hookServesMaintenance) {
 				await compactionStateSnapshotPromise;
 				throw this.#buildCompactionAuthError(this.model);
 			}
@@ -35315,6 +35621,9 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
+				// The hook was registered but did not supply a compaction, so the model
+				// path is now required and cannot proceed without usable credentials.
+				if (availableModels.length === 0) throw this.#buildCompactionAuthError(this.model);
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight
@@ -36380,9 +36689,15 @@ export class AgentSession {
 					...controller.chain.entries.slice(preservedCandidateCount),
 				]
 			: controller.chain.entries.slice(resolutionStart);
+		const allowedModels = await resolveAllowedModels(
+			this.#modelRegistry,
+			this.settings,
+			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+			this.credentialSessionId,
+		);
 		const resolution = await resolveModelChainWithAuth(
 			resolutionEntries,
-			this.#modelRegistry,
+			allowedModelChainRegistry(this.#modelRegistry, allowedModels),
 			this.settings,
 			this.credentialSessionId,
 			{
@@ -36433,12 +36748,81 @@ export class AgentSession {
 			configuredChain?.origin === "legacy_session" &&
 			configuredChain.entries.length === 1 &&
 			settingsEntries.length > 1;
-		if (materializeSettingsChain && materializeLegacyChain && !this.#recoveryPublicationBlocked()) {
+		const roleWrites = materializeSettingsChain ? this.settings.getGlobal("modelProfile.roleWrites") : undefined;
+		const materializationReceiptDigest = materializeSettingsChain
+			? readDurableModelProfileMaterializationReceipt(roleWrites)
+			: undefined;
+		let interruptedLegacyMaterialization = false;
+		let completedOnAnotherBranch = false;
+		if (materializationReceiptDigest && configuredChain) {
+			// A scalar branch may already have had siblings when the receipt was written.
+			// Match it against the history just before each subsequent append, not just the root.
+			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
+			const ownership = readDurableModelProfileOwnership(this.settings);
+			const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+			const validationKey = JSON.stringify([
+				this.sessionManager.getSessionId(),
+				transcriptIdentity ?? null,
+				this.sessionManager.getBranchGeneration(),
+				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
+				materializationReceiptDigest.digest,
+				materializationReceiptDigest.defaultRoleGeneration,
+				ownership.schemaVersion,
+				ownership.version,
+				ownership.marker,
+				configuredChain.role,
+				configuredChain.entries,
+				configuredChain.origin,
+				configuredChain.identity ?? null,
+				configuredChain.explicitHead,
+				configuredChain.cleared ?? false,
+				settingsEntries,
+				keepSaved,
+			]);
+			const cached = this.#defaultFallbackMaterializationValidation;
+			if (cached?.sessionManager === this.sessionManager && cached.key === validationKey) {
+				interruptedLegacyMaterialization = cached.interruptedLegacyMaterialization;
+				completedOnAnotherBranch = cached.completedOnAnotherBranch;
+			} else {
+				const evidence = {
+					sessionId: this.sessionManager.getSessionId(),
+					transcriptIdentity,
+					persistedChain: configuredChain,
+					ownership,
+					receiptDigest: materializationReceiptDigest,
+					currentDefaultEntries: settingsEntries,
+				};
+				const matches = (persistedChainEntryId: string | undefined) =>
+					isInterruptedModelProfileMaterialization({ ...evidence, persistedChainEntryId });
+				const current = this.sessionManager.getModelProfileMaterializationKey(
+					undefined,
+					keepSaved
+						? key => {
+								completedOnAnotherBranch ||= matches(key);
+							}
+						: undefined,
+				);
+				interruptedLegacyMaterialization = matches(current);
+				this.#defaultFallbackMaterializationValidation = {
+					sessionManager: this.sessionManager,
+					key: validationKey,
+					interruptedLegacyMaterialization,
+					completedOnAnotherBranch,
+				};
+			}
+		}
+		const useSettingsChain = materializeSettingsChain && !completedOnAnotherBranch;
+		if (
+			useSettingsChain &&
+			materializeLegacyChain &&
+			!this.#recoveryPublicationBlocked() &&
+			!interruptedLegacyMaterialization
+		) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
 		const defaultRoleExcluded = this.#failedProfileModelRoleExclusions.has("default");
 		const chain: ConfiguredFallbackChain =
-			materializeSettingsChain || defaultRoleExcluded
+			useSettingsChain || defaultRoleExcluded
 				? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
 				: configuredChain
 					? { ...configuredChain, entries: [...configuredChain.entries] }
@@ -36966,6 +37350,13 @@ export class AgentSession {
 		this.#managedFallbackNextCredentialOverride = undefined;
 		this.#managedFallbackActiveCredentialRows.clear();
 		this.#managedFallbackCapturedCredential.clear();
+		const allowedModels = await resolveAllowedModels(
+			this.#modelRegistry,
+			this.settings,
+			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+			this.credentialSessionId,
+		);
+		const chainResolutionRegistry = allowedModelChainRegistry(this.#modelRegistry, allowedModels);
 		while (!controller.isExhausted()) {
 			const selector = controller.currentSelector();
 			if (!selector) return false;
@@ -36997,7 +37388,7 @@ export class AgentSession {
 						try {
 							const pendingResolution = resolveModelChainWithAuth(
 								[selector],
-								this.#modelRegistry,
+								chainResolutionRegistry,
 								this.settings,
 								this.credentialSessionId,
 								{
@@ -37025,7 +37416,7 @@ export class AgentSession {
 			const resolved =
 				profileResolution?.kind === "resolved"
 					? profileResolution.value
-					: resolveModelRoleValue(selector, this.#modelRegistry.getAvailable(this.credentialSessionId), {
+					: resolveModelRoleValue(selector, allowedModels, {
 							settings: this.settings,
 							matchPreferences: { usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
 							modelRegistry: this.#modelRegistry,
@@ -37040,6 +37431,10 @@ export class AgentSession {
 				return await rollbackCancelled();
 			if (!resolved.model) {
 				controller.onResolutionSkip("unknown_model");
+				continue;
+			}
+			if (isImageOnlyModel(resolved.model)) {
+				controller.onResolutionSkip("image_only_model");
 				continue;
 			}
 			const resolvedModel = resolved.model;
@@ -40349,6 +40744,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
+			let pendingRecoveredDefaultChain: readonly string[] | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -40493,20 +40889,51 @@ export class AgentSession {
 						preserveDefaultConfiguredChain: true,
 						force: true,
 					});
-				const settingsDefaultEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
+				let settingsDefaultEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
 				// Profile materialization commits durable ownership and role settings
 				// first, then appends the matching session chain. A crash in that window
-				// leaves a "modelRoles" chain describing the pre-materialization default
-				// next to the already-committed settings. The settings write is the
-				// durable authority for that origin, so a mismatch means the persisted
-				// chain is stale and must not resume as the active model.
-				const persistedChainIsStale =
-					configuredDefaultChain?.origin === "modelRoles" &&
-					configuredDefaultChain.entries.length > 0 &&
-					settingsDefaultEntries.length > 0 &&
-					!util.isDeepStrictEqual([...configuredDefaultChain.entries], settingsDefaultEntries);
-				if (persistedChainIsStale && !this.#recoveryPublicationBlocked()) {
-					this.setConfiguredModelChain("default", settingsDefaultEntries, "modelRoles");
+				// leaves the pre-materialization chain next to the already-committed
+				// settings. Only the exact session/chain receipt written in that atomic
+				// commit proves the interruption; later settings/chain changes and other
+				// sessions preserve keepSessionModel.
+				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
+				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
+				const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+				const persistedChainEntryId =
+					materializationReceiptDigest !== undefined
+						? this.sessionManager.getModelProfileMaterializationKey()
+						: undefined;
+				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
+					sessionId: this.sessionManager.getSessionId(),
+					transcriptIdentity,
+					persistedChain: configuredDefaultChain,
+					persistedChainEntryId,
+					ownership:
+						materializationReceiptDigest !== undefined
+							? readDurableModelProfileOwnership(this.settings)
+							: undefined,
+					receiptDigest: materializationReceiptDigest,
+					currentDefaultEntries: settingsDefaultEntries,
+				});
+				if (persistedChainIsStale && (!switchingToDifferentSession || retainsDurableProfileLayer)) {
+					this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
+					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+					persistedChainIsStale = isInterruptedModelProfileMaterialization({
+						sessionId: this.sessionManager.getSessionId(),
+						transcriptIdentity,
+						persistedChain: configuredDefaultChain,
+						persistedChainEntryId,
+						ownership:
+							materializationReceiptDigest !== undefined
+								? readDurableModelProfileOwnership(this.settings)
+								: undefined,
+						receiptDigest: materializationReceiptDigest,
+						currentDefaultEntries: settingsDefaultEntries,
+					});
+				}
+				if (persistedChainIsStale) {
+					targetActiveModelProfile = undefined;
+					targetProfileRuntimeInstalled = false;
 				}
 				const defaultEntries =
 					resumeModelBehavior === "useCurrentDefault" || persistedChainIsStale
@@ -40526,9 +40953,21 @@ export class AgentSession {
 					throw new Error(unavailableDefaultChainMessage);
 				}
 				if (defaultEntries.length > 0) {
+					const chainResolutionRegistry =
+						persistedChainIsStale || resumeModelBehavior === "useCurrentDefault"
+							? allowedModelChainRegistry(
+									this.#modelRegistry,
+									await resolveAllowedModels(
+										this.#modelRegistry,
+										this.settings,
+										{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+										this.credentialSessionId,
+									),
+								)
+							: this.#modelRegistry;
 					const resolution = await resolveModelChainWithAuth(
 						defaultEntries,
-						this.#modelRegistry,
+						chainResolutionRegistry,
 						this.settings,
 						this.credentialSessionId,
 						{
@@ -40539,12 +40978,32 @@ export class AgentSession {
 						},
 					);
 					assertStagedAuditSource();
-					let controller = this.#defaultFallbackChain();
-					this.seedDefaultFallbackResolution(resolution.activeIndex, resolution.skips);
+					let controller: FallbackChainController;
+					if (persistedChainIsStale) {
+						this.installRecoveredDefaultFallbackChain(
+							defaultEntries,
+							undefined,
+							resolution.activeIndex,
+							resolution.skips,
+						);
+						controller = this.#defaultFallbackChain(false);
+					} else {
+						controller = this.#defaultFallbackChain();
+						this.seedDefaultFallbackResolution(resolution.activeIndex, resolution.skips);
+					}
 					let resolvedModel = resolution.model;
+					if (
+						resolvedModel &&
+						persistedChainIsStale &&
+						!this.#recoveryPublicationBlocked() &&
+						!this.sessionManager.isReadOnlySnapshot()
+					) {
+						pendingRecoveredDefaultChain = [...defaultEntries];
+					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
 							try {
+								const usageOrder = this.settings.getStorage()?.getModelUsageOrder();
 								const recovery = await resolveMissingSessionModelRecovery({
 									modelRegistry: this.#modelRegistry,
 									settings: this.settings,
@@ -40553,6 +41012,7 @@ export class AgentSession {
 									savedDefault: sessionContext.models.default,
 									credentialSessionId: this.credentialSessionId,
 									...(this.#persistedModelProfileAliasIntent("default") ?? {}),
+									...(usageOrder ? { usageOrder } : {}),
 								});
 								assertStagedAuditSource();
 								if (recovery?.model) {
@@ -40702,9 +41162,41 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
+				const persistRecoveredDefaultChain = (entries: readonly string[]): Promise<void> => {
+					const targetSessionId = this.sessionManager.getSessionId();
+					pendingRecoveredDefaultChain = undefined;
+					return withMaterializationEvidence(this.settings, durableSnapshot => {
+						assertStagedAuditSource();
+						if (
+							this.sessionManager.getSessionId() !== targetSessionId ||
+							this.#recoveryPublicationBlocked() ||
+							this.sessionManager.isReadOnlySnapshot()
+						)
+							return;
+						// Recovery resolution awaits can outlive a newer durable default write or chain append.
+						// Re-read both the receipt and the persisted target chain before publishing.
+						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+						if (currentDefaultEntries.length !== entries.length) return;
+						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
+						if (
+							!isCurrentInterruptedModelProfileMaterialization({
+								durableSnapshot,
+								settings: this.settings,
+								sessionId: this.sessionManager.getSessionId(),
+								transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+								persistedChain: this.getConfiguredModelChainState("default"),
+								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+								currentDefaultEntries,
+							})
+						)
+							return;
+						this.setConfiguredModelChain("default", entries, "modelRoles");
+					});
+				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
+					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -40794,6 +41286,8 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
+				} else {
+					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {
