@@ -173,6 +173,12 @@ describe.skipIf(process.platform === "win32")("WebRouter search", () => {
 		expect(error.message).toBe(`WebRouter output exceeded ${MAX_WEBROUTER_OUTPUT_BYTES} bytes`);
 	}, 15_000);
 
+	it("ignores noisy stderr from the child", async () => {
+		await fakeUvx(`yes x | head -c ${2 * 1024 * 1024} >&2; echo '{"results":[]}'`);
+		const response = await searchWebRouter({ query: QUERY }, env);
+		expect(response).toEqual({ provider: "webrouter", sources: [] });
+	}, 15_000);
+
 	it.each([
 		["not json", "invalid JSON"],
 		["[]", "results must be an array"],

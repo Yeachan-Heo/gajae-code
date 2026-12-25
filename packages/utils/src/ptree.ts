@@ -87,6 +87,13 @@ export interface ExecResult {
 // ── ChildProcess ─────────────────────────────────────────────────────────────
 
 /**
+ * Maximum raw stderr bytes retained for `wait({ stderr: "full" })`. The decoded
+ * tail used for diagnostics is independently bounded by `NonZeroExitError.MAX_TRACE`.
+ * Exported for testing.
+ */
+export const MAX_STDERR_RETAINED_BYTES = 1024 * 1024;
+
+/**
  * ChildProcess wraps a managed subprocess, capturing stderr tail, providing
  * cross-platform kill/detach logic plus AbortSignal integration.
  *
@@ -97,7 +104,8 @@ export interface ExecResult {
 export class ChildProcess<In extends InMask = InMask> {
 	#nothrow = false;
 	#stderrTail = "";
-	#stderrChunks: Uint8Array[] = [];
+	#stderrRaw: Uint8Array | null = null;
+	#stderrRawBytes = 0;
 	#exitReason?: Exception;
 	#exitReasonPending?: Exception;
 	#stderrDone: Promise<void>;
@@ -108,11 +116,28 @@ export class ChildProcess<In extends InMask = InMask> {
 		readonly proc: PipedSubprocess<In>,
 		readonly exposeStderr: boolean,
 	) {
-		// Eagerly drain stderr into a truncated tail string + raw chunks.
+		// Eagerly drain stderr into a truncated tail string + bounded raw capture.
 		const dec = new TextDecoder();
 		const trim = () => {
 			if (this.#stderrTail.length > NonZeroExitError.MAX_TRACE)
 				this.#stderrTail = this.#stderrTail.slice(-NonZeroExitError.MAX_TRACE);
+		};
+		const retainRaw = (chunk: Uint8Array) => {
+			const remaining = MAX_STDERR_RETAINED_BYTES - this.#stderrRawBytes;
+			if (remaining <= 0 || chunk.byteLength === 0) return;
+			const take = Math.min(chunk.byteLength, remaining);
+			const needed = this.#stderrRawBytes + take;
+			let buffer = this.#stderrRaw;
+			if (!buffer || buffer.byteLength < needed) {
+				const grown = new Uint8Array(
+					Math.min(MAX_STDERR_RETAINED_BYTES, Math.max(needed, (buffer?.byteLength ?? 0) * 2, 8192)),
+				);
+				if (buffer) grown.set(buffer.subarray(0, this.#stderrRawBytes));
+				buffer = grown;
+				this.#stderrRaw = buffer;
+			}
+			buffer.set(take === chunk.byteLength ? chunk : chunk.subarray(0, take), this.#stderrRawBytes);
+			this.#stderrRawBytes = needed;
 		};
 		let stderrStream = proc.stderr;
 		if (exposeStderr) {
@@ -123,7 +148,7 @@ export class ChildProcess<In extends InMask = InMask> {
 		this.#stderrDone = (async () => {
 			try {
 				for await (const chunk of stderrStream) {
-					this.#stderrChunks.push(chunk);
+					retainRaw(chunk);
 					this.#stderrTail += dec.decode(chunk, { stream: true });
 					trim();
 				}
@@ -259,7 +284,7 @@ export class ChildProcess<In extends InMask = InMask> {
 		const stdoutP = new Response(this.stdout).text();
 		const stderrP =
 			stderrMode === "full"
-				? this.#stderrDone.then(() => new TextDecoder().decode(Buffer.concat(this.#stderrChunks)))
+				? this.#stderrDone.then(() => new TextDecoder().decode(this.#stderrRaw?.subarray(0, this.#stderrRawBytes)))
 				: this.#stderrDone.then(() => this.#stderrTail);
 
 		const [stdout, stderr] = await Promise.all([stdoutP, stderrP]);
