@@ -1,4 +1,32 @@
 import type { Model } from "@gajae-code/ai/core";
+import { isDefaultOpenAIBaseUrl } from "@gajae-code/utils";
+
+const OPENAI_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
+
+/** Whether the model routes to a known first-party OpenAI/Codex image endpoint. */
+function isKnownFirstPartyOpenAIImageEndpoint(model: Model): boolean {
+	const baseUrl = model.baseUrl?.trim() ?? "";
+	if (model.provider === "openai" && model.api === "openai-responses") {
+		return baseUrl === "" || isDefaultOpenAIBaseUrl(baseUrl);
+	}
+	if (model.provider === "openai-codex" && model.api === "openai-codex-responses") {
+		if (baseUrl === "") return true;
+		try {
+			const url = new URL(baseUrl.replace(/\/+$/, ""));
+			return (
+				url.origin === new URL(OPENAI_CODEX_BASE_URL).origin &&
+				url.username === "" &&
+				url.password === "" &&
+				(url.pathname === "/backend-api" || url.pathname === "/backend-api/codex") &&
+				url.search === "" &&
+				url.hash === ""
+			);
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
 
 /**
  * Whether the model can drive OpenAI-hosted image generation through the
@@ -15,13 +43,12 @@ export function isOpenAIHostedImageModel(model: Model | undefined): boolean {
 	// fronting gpt-image) whose model advertises image output can drive
 	// generate_image, routed to the model's own baseUrl with registry auth.
 	if (model.output?.includes("image")) return true;
-	// First-party heuristic: OpenAI/OpenAI code GPT and o3 models generate
-	// images inline through the hosted tool without a declared output modality.
-	if (model.provider === "openai" || model.provider === "openai-codex") {
-		const modelId = model.id.toLowerCase();
-		return modelId.startsWith("gpt-") || modelId === "o3" || modelId.startsWith("o3-");
-	}
-	return false;
+	// First-party heuristic: only assume the hosted tool exists on known
+	// first-party endpoints; overridden OpenAI-compatible endpoints need the
+	// declared image output capability above.
+	if (!isKnownFirstPartyOpenAIImageEndpoint(model)) return false;
+	const modelId = model.id.toLowerCase();
+	return modelId.startsWith("gpt-") || modelId === "o3" || modelId.startsWith("o3-");
 }
 
 /** Whether a model is selectable for the `image` role. */

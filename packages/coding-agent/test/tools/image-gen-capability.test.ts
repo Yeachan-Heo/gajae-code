@@ -19,11 +19,28 @@ function model<TApi extends Api>(
 
 describe("isOpenAIHostedImageModel", () => {
 	it("accepts first-party OpenAI GPT/o3 Responses models (unchanged)", () => {
-		expect(isOpenAIHostedImageModel(model({ id: "gpt-5.5", api: "openai-responses", provider: "openai" }))).toBe(
-			true,
-		);
 		expect(
-			isOpenAIHostedImageModel(model({ id: "o3", api: "openai-codex-responses", provider: "openai-codex" })),
+			isOpenAIHostedImageModel(
+				model({
+					id: "gpt-5.5",
+					api: "openai-responses",
+					provider: "openai",
+					baseUrl: "https://api.openai.com/v1",
+				}),
+			),
+		).toBe(true);
+		expect(
+			isOpenAIHostedImageModel(model({ id: "o3", api: "openai-responses", provider: "openai", baseUrl: "" })),
+		).toBe(true);
+		expect(
+			isOpenAIHostedImageModel(
+				model({
+					id: "o3",
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					baseUrl: "https://chatgpt.com/backend-api",
+				}),
+			),
 		).toBe(true);
 	});
 
@@ -41,6 +58,36 @@ describe("isOpenAIHostedImageModel", () => {
 		);
 	});
 
+	it("rejects GPT/o3 model IDs through an overridden OpenAI-compatible endpoint without declared image output", () => {
+		expect(isOpenAIHostedImageModel(model({ id: "gpt-5.5", api: "openai-responses", provider: "openai" }))).toBe(
+			false,
+		);
+		expect(
+			isOpenAIHostedImageModel(
+				model({
+					id: "gpt-5.5",
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					baseUrl: "https://gateway.example/v1",
+				}),
+			),
+		).toBe(false);
+	});
+
+	it("accepts an overridden OpenAI-compatible endpoint when the model declares image output", () => {
+		expect(
+			isOpenAIHostedImageModel(
+				model({
+					id: "gpt-5.5",
+					api: "openai-responses",
+					provider: "openai",
+					baseUrl: "https://gateway.example/v1",
+					output: ["text", "image"],
+				}),
+			),
+		).toBe(true);
+	});
+
 	it("rejects image output declared over a non-Responses API", () => {
 		expect(
 			isOpenAIHostedImageModel(
@@ -51,7 +98,14 @@ describe("isOpenAIHostedImageModel", () => {
 
 	it("rejects a non-GPT first-party model without declared image output", () => {
 		expect(
-			isOpenAIHostedImageModel(model({ id: "text-embedding-3", api: "openai-responses", provider: "openai" })),
+			isOpenAIHostedImageModel(
+				model({
+					id: "text-embedding-3",
+					api: "openai-responses",
+					provider: "openai",
+					baseUrl: "https://api.openai.com/v1",
+				}),
+			),
 		).toBe(false);
 	});
 

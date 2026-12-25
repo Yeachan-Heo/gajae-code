@@ -672,6 +672,7 @@ describe("SDK preference controls", () => {
 			name: "GPT-5.5",
 			provider: "openai",
 			api: "openai-responses",
+			baseUrl: "https://api.openai.com/v1",
 			output: ["text"],
 		};
 		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, hosted]);
