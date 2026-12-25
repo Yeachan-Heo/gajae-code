@@ -328,13 +328,29 @@ function retiredTargetEntry(
 	};
 }
 
-function retiredTombstoneRecord(scope: ManagedScope, targets: readonly Record<string, unknown>[]) {
+function retiredTombstoneRecord(scope: ManagedScope, targets: readonly Record<string, unknown>[], schemaVersion = 3) {
 	return {
-		schemaVersion: 2,
+		schemaVersion,
 		state: "retired",
 		scope: scopeDigest(scope.platform, scope.canonicalCwd),
 		targets,
 	};
+}
+
+/**
+ * Mirror the base release's retired-tombstone schema gate. Base accepted only
+ * schemaVersion 2 and dropped artifact authorization fields from RetiredTarget,
+ * so a record that passes this gate could mint cleanup authority from current
+ * filesystem state on restart.
+ */
+function baseVersionRetiredTargets(record: {
+	schemaVersion?: unknown;
+	state?: unknown;
+	targets?: unknown;
+}): readonly unknown[] | undefined {
+	return record.schemaVersion === 2 && record.state === "retired" && Array.isArray(record.targets)
+		? record.targets
+		: undefined;
 }
 
 function operationForManagedFile(scope: ManagedScope, file: string): string {
@@ -1105,10 +1121,17 @@ describe("deleteSessionTranscript managed contract", () => {
 		);
 		expect(tombstoneNames.length).toBe(1);
 		const tombstoneRecord = JSON.parse(await fs.readFile(path.join(tombstones, tombstoneNames[0]!), "utf8")) as {
+			schemaVersion?: unknown;
 			targets: Array<Record<string, unknown>>;
 		};
+		expect(tombstoneRecord.schemaVersion).toBe(3);
+		expect(baseVersionRetiredTargets(tombstoneRecord)).toBeUndefined();
 		expect(tombstoneRecord.targets[0]?.artifactsAbsentAtAuthorization).toBe(true);
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-pending-"))).toBe(false);
+		const interruptedListing = listManagedCandidates(scope);
+		expect(interruptedListing.kind).toBe("complete");
+		if (interruptedListing.kind === "complete")
+			expect(interruptedListing.owned.some(item => path.resolve(item.path) === path.resolve(file))).toBe(false);
 
 		await fs.mkdir(path.join(artifactsDir, "late"), { recursive: true });
 		await Bun.write(latePayload, "late artifact after tombstone");
@@ -1123,9 +1146,115 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(pendingNames.length).toBeGreaterThan(0);
 		for (const name of pendingNames) {
 			const record = JSON.parse(await fs.readFile(path.join(tombstones, name), "utf8")) as Record<string, unknown>;
+			expect(record.schemaVersion).toBe(3);
 			expect(record.artifactsAbsentAtAuthorization).toBe(true);
 		}
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+	});
+
+	it("keeps an interrupted verified artifact tombstone outside base-version recovery authority", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const artifactsDir = file.slice(0, -6);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "payload.txt"), "owned artifact");
+		const identity = identityOf(file);
+		const transcriptBytes = await Bun.file(file).text();
+		const scope = managedScopeFor(file, cwd);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const realPublish = managedSessionStorage.publishManagedTombstone;
+		let interrupted = false;
+		const publish = vi
+			.spyOn(managedSessionStorage, "publishManagedTombstone")
+			.mockImplementation(async (destination, record, assertOwned) => {
+				if (!interrupted && record.state === "cleanup_pending") {
+					interrupted = true;
+					throw new Error("interrupted_between_tombstone_and_receipt");
+				}
+				return realPublish(destination, record, assertOwned);
+			});
+		let sdkError: unknown;
+		try {
+			sdkError = await deleteSessionTranscript(file, managedOptions(id, identity)).catch(error => error);
+		} finally {
+			publish.mockRestore();
+		}
+		expect(interrupted).toBe(true);
+		expect(sdkError).toBeInstanceOf(Error);
+		const tombstoneNames = (await fs.readdir(tombstones)).filter(
+			name => name.endsWith(".json") && !name.includes(".cleanup-"),
+		);
+		expect(tombstoneNames).toHaveLength(1);
+		const tombstoneRecord = JSON.parse(await fs.readFile(path.join(tombstones, tombstoneNames[0]!), "utf8")) as {
+			schemaVersion?: unknown;
+			targets: Array<Record<string, unknown>>;
+		};
+		expect(tombstoneRecord.schemaVersion).toBe(3);
+		expect(baseVersionRetiredTargets(tombstoneRecord)).toBeUndefined();
+		const target = tombstoneRecord.targets[0]!;
+		expect(target.artifactsAbsentAtAuthorization).toBeUndefined();
+		expect(target.expectedArtifactsIdentity).toBeDefined();
+		expect(target.expectedArtifactsTree).toBeDefined();
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-pending-"))).toBe(false);
+
+		const latePayload = path.join(artifactsDir, "late.txt");
+		await Bun.write(latePayload, "late artifact after tombstone");
+		const artifactRootBefore = snapshotTree(artifactsDir);
+		const sessionsRoot = path.resolve(file, "../..");
+		const agentDir = path.resolve(sessionsRoot, "..");
+		const restarted = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+		if (restarted.kind !== "resolved") throw new Error(`Could not resolve managed scope: ${restarted.message}`);
+		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(restarted.scope);
+		expect(recovered.kind).toBe("error");
+		expect(identityOf(file)).toEqual(identity);
+		expect(await Bun.file(file).text()).toBe(transcriptBytes);
+		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
+		expect(await Bun.file(latePayload).text()).toBe("late artifact after tombstone");
+		const pendingNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-pending-"));
+		expect(pendingNames.length).toBeGreaterThan(0);
+		for (const name of pendingNames) {
+			const record = JSON.parse(await fs.readFile(path.join(tombstones, name), "utf8")) as Record<string, unknown>;
+			expect(record.schemaVersion).toBe(3);
+			expect(record.artifactsAbsentAtAuthorization).toBeUndefined();
+			expect(record.expectedArtifactsIdentity).toEqual(target.expectedArtifactsIdentity);
+			expect(record.expectedArtifactsTree).toEqual(target.expectedArtifactsTree);
+		}
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+	});
+
+	it.each([
+		["schema-v2 verified authorization", 2],
+		["newer unknown schema", 4],
+	] as const)("rejects a retired tombstone with %s instead of reauthorizing artifacts", async (_label, schemaVersion) => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = identityOf(file);
+		const transcriptBytes = await Bun.file(file).text();
+		const artifactsDir = file.slice(0, -6);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const latePayload = path.join(artifactsDir, "late.txt");
+		await Bun.write(latePayload, "late artifact");
+		const artifactRootBefore = snapshotTree(artifactsDir);
+		const scope = managedScopeFor(file, cwd);
+		const tombstonePath = expectedTombstonePath(scope, file);
+		const record = retiredTombstoneRecord(
+			scope,
+			[
+				{
+					...retiredTargetEntry(file, id, cwd, identity),
+					artifactsAbsentAtAuthorization: true,
+				},
+			],
+			schemaVersion,
+		);
+		await fs.mkdir(path.dirname(tombstonePath), { recursive: true, mode: 0o700 });
+		await fs.writeFile(tombstonePath, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		expect(recovered).toMatchObject({ kind: "error", code: "durability_failed" });
+		expect(identityOf(file)).toEqual(identity);
+		expect(await Bun.file(file).text()).toBe(transcriptBytes);
+		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
+		expect(await Bun.file(latePayload).text()).toBe("late artifact");
+		expect((await fs.readdir(path.dirname(tombstonePath))).filter(name => name.includes(".cleanup-"))).toEqual([]);
+		expect(await Bun.file(tombstonePath).text()).toBe(`${JSON.stringify(record)}\n`);
 	});
 
 	it("rejects a same-id content change at the unchanged path", async () => {
@@ -1477,7 +1606,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(injected).toBe(true);
 		if (injectedReceipt) {
 			expect(JSON.parse(await Bun.file(injectedReceipt).text())).toMatchObject({
-				schemaVersion: 2,
+				schemaVersion: 3,
 				state: "artifacts_removed",
 			});
 		}

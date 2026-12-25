@@ -4154,11 +4154,16 @@ function retiredTargets(scope: ManagedScope, pathname: string): readonly Retired
 		assertLegacyOwnerFreeRecord(value);
 		if (isOwnerBoundaryFailure(error)) throw error;
 		if (error instanceof SyntaxError) throw new Error("durability_failed", { cause: error });
+		if (error instanceof Error && error.message === "durability_failed") throw error;
 		return undefined;
 	}
 }
 
 const OWNER_CONSUMER_UNAVAILABLE = "task_artifact_owner_legacy_scope_unsupported";
+const RETIRED_TOMBSTONE_SCHEMA_VERSION = 3;
+const LEGACY_RETIRED_TOMBSTONE_SCHEMA_VERSION = 2;
+const CLEANUP_RECEIPT_SCHEMA_VERSION = 3;
+const LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION = 2;
 
 function isOwnerBoundaryFailure(error: unknown): boolean {
 	return error instanceof Error && error.message.startsWith("task_artifact_owner_");
@@ -4205,7 +4210,15 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 	if (Object.keys(value).some(key => key.startsWith("taskArtifactOwner"))) throw new Error(OWNER_CONSUMER_UNAVAILABLE);
 	const record = value as { schemaVersion?: unknown; state?: unknown; scope?: unknown; targets?: unknown };
 	if (
-		record.schemaVersion !== 2 ||
+		record.state === "retired" &&
+		typeof record.schemaVersion === "number" &&
+		record.schemaVersion > RETIRED_TOMBSTONE_SCHEMA_VERSION
+	)
+		throw new Error("durability_failed");
+	const schemaVersion = record.schemaVersion;
+	if (
+		(schemaVersion !== LEGACY_RETIRED_TOMBSTONE_SCHEMA_VERSION &&
+			schemaVersion !== RETIRED_TOMBSTONE_SCHEMA_VERSION) ||
 		record.state !== "retired" ||
 		record.scope !== scopeDigest(scope.platform, scope.canonicalCwd) ||
 		!Array.isArray(record.targets)
@@ -4221,6 +4234,13 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			)
 		)
 			throw new Error(OWNER_CONSUMER_UNAVAILABLE);
+		if (
+			schemaVersion === LEGACY_RETIRED_TOMBSTONE_SCHEMA_VERSION &&
+			(Object.hasOwn(item, "artifactsAbsentAtAuthorization") ||
+				item.expectedArtifactsIdentity !== undefined ||
+				item.expectedArtifactsTree !== undefined)
+		)
+			throw new Error("durability_failed");
 		const identity = item.identity;
 		if (!identity || typeof identity !== "object" || Array.isArray(identity)) return undefined;
 		const fields = identity as Record<string, unknown>;
@@ -4424,7 +4444,7 @@ function cleanupReceiptPath(
 
 function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: CleanupReceipt): Record<string, unknown> {
 	return {
-		schemaVersion: 2,
+		schemaVersion: CLEANUP_RECEIPT_SCHEMA_VERSION,
 		state: "cleanup_pending",
 		scope: scopeDigest(scope.platform, scope.canonicalCwd),
 		tombstone,
@@ -4485,10 +4505,16 @@ function cleanupArtifactsRemovedEvidence(
 		);
 		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 		const record = value as Record<string, unknown>;
+		if (typeof record.schemaVersion === "number" && record.schemaVersion > CLEANUP_RECEIPT_SCHEMA_VERSION)
+			throw new Error("durability_failed");
+		const schemaVersion = record.schemaVersion;
 		const recorded = record.target as Record<string, unknown> | undefined;
 		const identity = recorded?.identity as Record<string, unknown> | undefined;
 		if (
-			record.schemaVersion !== 2 ||
+			(schemaVersion !== LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION &&
+				schemaVersion !== CLEANUP_RECEIPT_SCHEMA_VERSION) ||
+			(schemaVersion === LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION &&
+				Object.hasOwn(record, "artifactsAbsentAtAuthorization")) ||
 			record.state !== "artifacts_removed" ||
 			record.scope !== scopeDigest(scope.platform, scope.canonicalCwd) ||
 			record.tombstone !== tombstone ||
@@ -4521,6 +4547,14 @@ function cleanupArtifactsRemovedReceipt(
 	const receiptPath = cleanupReceiptPath(tombstone, target, "artifacts_removed", attempt);
 	if (!fs.existsSync(receiptPath)) return undefined;
 	const record = JSON.parse(captureManagedFileNoFollow(receiptPath).bytes.toString("utf8")) as Record<string, unknown>;
+	if (
+		(record.schemaVersion !== LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION &&
+			record.schemaVersion !== CLEANUP_RECEIPT_SCHEMA_VERSION) ||
+		record.state !== "artifacts_removed" ||
+		(record.schemaVersion === LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION &&
+			Object.hasOwn(record, "artifactsAbsentAtAuthorization"))
+	)
+		return undefined;
 	if (!retainedArtifactsRootMatches(record)) return undefined;
 	const retained = record.retainedArtifactsRoot as Record<string, unknown> | undefined;
 	const identity = retained?.identity;
@@ -5104,11 +5138,16 @@ function parseCleanupReceiptRecord(
 		)
 	)
 		throw new Error(OWNER_CONSUMER_UNAVAILABLE);
+	if (typeof record.schemaVersion === "number" && record.schemaVersion > CLEANUP_RECEIPT_SCHEMA_VERSION)
+		throw new Error("durability_failed");
+	const schemaVersion = record.schemaVersion;
 	const attempt = record.attempt;
 	const recorded = record.target as Record<string, unknown> | undefined;
 	const identity = recorded?.identity as Record<string, unknown> | undefined;
 	if (
-		record.schemaVersion !== 2 ||
+		(schemaVersion !== LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION && schemaVersion !== CLEANUP_RECEIPT_SCHEMA_VERSION) ||
+		(schemaVersion === LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION &&
+			Object.hasOwn(record, "artifactsAbsentAtAuthorization")) ||
 		record.state !== "cleanup_pending" ||
 		record.scope !== scopeDigest(scope.platform, scope.canonicalCwd) ||
 		record.tombstone !== tombstone ||
@@ -7190,7 +7229,7 @@ async function deleteManagedSessionCandidateInternal(
 				await publishManagedTombstone(
 					tombstone,
 					{
-						schemaVersion: 2,
+						schemaVersion: RETIRED_TOMBSTONE_SCHEMA_VERSION,
 						state: "retired",
 						scope: scopeDigest(scope.platform, scope.canonicalCwd),
 						targets: publishedTargets.map(target => ({
