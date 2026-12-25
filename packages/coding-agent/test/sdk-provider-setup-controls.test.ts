@@ -1424,7 +1424,18 @@ describe("SDK secure-local provider setup controls", () => {
 	});
 
 	it("rejects malformed custom provider display names", async () => {
-		for (const displayName of ["", " padded", "line\nbreak", "x".repeat(121)]) {
+		for (const displayName of [
+			"",
+			" padded",
+			"line\nbreak",
+			"\u007f",
+			"\u0080",
+			"\u009f",
+			"a\u0085b",
+			"x".repeat(121),
+			`${"x".repeat(120)}😀`,
+			"😀".repeat(121),
+		]) {
 			await expect(
 				controls.execute("provider.custom.add", {
 					id: "bad-display-name",
@@ -1437,6 +1448,26 @@ describe("SDK secure-local provider setup controls", () => {
 			).rejects.toMatchObject({ code: "invalid_input" });
 		}
 		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("accepts and surfaces a 120-code-point supplementary-plane display name", async () => {
+		const displayName = "😀".repeat(120);
+		await controls.execute("provider.custom.add", {
+			id: "qa-emoji-name",
+			displayName,
+			compatibility: "openai",
+			baseUrl: "https://qa-emoji.example.test/v1",
+			apiKey: "sk-qa-emoji",
+			models: ["m"],
+		});
+		expect((await models())["qa-emoji-name"]).toMatchObject({ displayName });
+
+		const reloaded = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(reloaded.getProviderDisplayName("qa-emoji-name")).toBe(displayName);
+		} finally {
+			await reloaded.dispose();
+		}
 	});
 
 	it("keeps a chat-completions custom provider on that API through discovery", async () => {

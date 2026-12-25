@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { ModelsConfigSchema } from "@gajae-code/coding-agent/config/models-config-schema";
+import {
+	isValidProviderDisplayName,
+	ModelsConfigSchema,
+	PROVIDER_DISPLAY_NAME_PATTERN,
+} from "@gajae-code/coding-agent/config/models-config-schema";
+
+function emojiDisplayName(codePoints: number): string {
+	return "😀".repeat(codePoints);
+}
 
 function parseWithDisplayName(displayName: string) {
 	return ModelsConfigSchema.safeParse({
@@ -18,11 +26,35 @@ describe("models config provider displayName bounds", () => {
 		expect(parseWithDisplayName("x").success).toBe(true);
 		expect(parseWithDisplayName("Visible Provider").success).toBe(true);
 		expect(parseWithDisplayName("x".repeat(120)).success).toBe(true);
+		expect(parseWithDisplayName(emojiDisplayName(60)).success).toBe(true);
+		expect(parseWithDisplayName(emojiDisplayName(120)).success).toBe(true);
+		expect(parseWithDisplayName(`${"x".repeat(119)}😀`).success).toBe(true);
+		expect(parseWithDisplayName("~").success).toBe(true);
+		expect(parseWithDisplayName("\u00a1").success).toBe(true);
+		for (const displayName of ["x", "x".repeat(120), emojiDisplayName(120), `${"x".repeat(119)}😀`]) {
+			expect(isValidProviderDisplayName(displayName), JSON.stringify(displayName)).toBe(true);
+		}
 	});
 
 	test("rejects malformed display names with the provider setup rules", () => {
-		for (const displayName of ["", " padded", "padded ", "line\nbreak", "tab\tbreak", "\u007f", "x".repeat(121)]) {
+		for (const displayName of [
+			"",
+			" padded",
+			"padded ",
+			"line\nbreak",
+			"tab\tbreak",
+			"\u007f",
+			"\u0080",
+			"\u0085",
+			"\u009f",
+			"a\u0080b",
+			"a\u009fb",
+			"x".repeat(121),
+			`${"x".repeat(120)}😀`,
+			emojiDisplayName(121),
+		]) {
 			expect(parseWithDisplayName(displayName).success, JSON.stringify(displayName)).toBe(false);
+			expect(isValidProviderDisplayName(displayName), JSON.stringify(displayName)).toBe(false);
 		}
 	});
 
@@ -34,6 +66,7 @@ describe("models config provider displayName bounds", () => {
 			type: "string",
 			minLength: 1,
 			maxLength: 120,
+			pattern: PROVIDER_DISPLAY_NAME_PATTERN.source,
 		});
 	});
 });

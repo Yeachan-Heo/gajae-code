@@ -3813,7 +3813,13 @@ export class ModelRegistry {
 		const previousProviders = previousConfig?.providers ?? {};
 		const nextProviders = this.#acceptedConfigValue?.providers ?? {};
 		for (const provider of new Set([...Object.keys(previousProviders), ...Object.keys(nextProviders)])) {
-			if (!isDeepStrictEqual(previousProviders[provider], nextProviders[provider])) changed.add(provider);
+			if (
+				!isDeepStrictEqual(
+					providerContinuityConfig(previousProviders[provider]),
+					providerContinuityConfig(nextProviders[provider]),
+				)
+			)
+				changed.add(provider);
 		}
 		return changed;
 	}

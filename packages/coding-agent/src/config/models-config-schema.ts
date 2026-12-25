@@ -245,12 +245,19 @@ export type ProviderDiscovery = z.infer<typeof ProviderDiscoverySchema>;
 export const PROVIDER_CREDENTIAL_STORE = "store" as const;
 export type ProviderStoreCredential = typeof PROVIDER_CREDENTIAL_STORE;
 
-/** 1–120 visible characters, matching provider setup's display-name validation. */
+/** 1–120 visible Unicode code points, matching provider setup's display-name validation. */
 export const PROVIDER_DISPLAY_NAME_MAX_LENGTH = 120;
-export const PROVIDER_DISPLAY_NAME_PATTERN = /^(?![\s\S]*[\u0000-\u001f\u007f])[^\s](?:[\s\S]*[^\s])?$/;
+export const PROVIDER_DISPLAY_NAME_PATTERN = /^(?![\s\S]*[\u0000-\u001f\u007f-\u009f])[^\s](?:[\s\S]*[^\s])?$/;
+
+/** Count Unicode code points, matching JSON Schema's `maxLength` unit. */
+function providerDisplayNameLength(value: string): number {
+	return Array.from(value).length;
+}
 
 export function isValidProviderDisplayName(value: string): boolean {
-	return value.length <= PROVIDER_DISPLAY_NAME_MAX_LENGTH && PROVIDER_DISPLAY_NAME_PATTERN.test(value);
+	return (
+		providerDisplayNameLength(value) <= PROVIDER_DISPLAY_NAME_MAX_LENGTH && PROVIDER_DISPLAY_NAME_PATTERN.test(value)
+	);
 }
 
 const ProviderConfigSchema = z
@@ -258,8 +265,8 @@ const ProviderConfigSchema = z
 		displayName: z
 			.string()
 			.min(1)
-			.max(PROVIDER_DISPLAY_NAME_MAX_LENGTH)
 			.regex(PROVIDER_DISPLAY_NAME_PATTERN, "Provider display name must be 1 to 120 visible characters.")
+			.refine(isValidProviderDisplayName, "Provider display name must be 1 to 120 visible characters.")
 			.optional(),
 		baseUrl: z.string().min(1).optional(),
 		apiKey: z.string().min(1).optional(),
