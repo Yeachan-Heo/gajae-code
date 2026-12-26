@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import {
 	createGoogleAiUltraOAuth,
 	loginGoogleAiUltra,
+	refreshGoogleAiUltraToken,
 	type GoogleAiUltraCredentials as UltraCredentials,
 } from "../src/utils/oauth/google-ai-ultra";
 
@@ -259,5 +260,52 @@ describe("Google AI Ultra plan identity from ID token", () => {
 
 		expect(credentials.email).toBe("testuser@gmail.com");
 		expect(credentials.accountId).toBe("google-user-id-123");
+	});
+});
+
+describe("Google AI Ultra default oh-my-pi OAuth client", () => {
+	const prevClientId = process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
+	const prevClientSecret = process.env.GOOGLE_AI_ULTRA_SECRET;
+
+	afterEach(() => {
+		if (prevClientId === undefined) delete process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
+		else process.env.GOOGLE_AI_ULTRA_CLIENT_ID = prevClientId;
+		if (prevClientSecret === undefined) delete process.env.GOOGLE_AI_ULTRA_SECRET;
+		else process.env.GOOGLE_AI_ULTRA_SECRET = prevClientSecret;
+	});
+
+	it("uses the built-in oh-my-pi Desktop OAuth client when env overrides are absent", async () => {
+		delete process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
+		delete process.env.GOOGLE_AI_ULTRA_SECRET;
+		let sent = new URLSearchParams();
+		mockFetch(async (_url, init) => {
+			sent = new URLSearchParams(String(init?.body));
+			return new Response(TOKENS);
+		});
+		const next = await refreshGoogleAiUltraToken(await credential());
+		expect(next.access).toBe("new");
+		expect(sent.get("client_id")).toMatch(/^194450317564-[a-z0-9]+\.apps\.googleusercontent\.com$/);
+		expect(sent.get("client_secret")).toMatch(/^GOCSPX-/);
+	});
+
+	it("allows overriding the built-in client via GOOGLE_AI_ULTRA_CLIENT_ID and GOOGLE_AI_ULTRA_SECRET", async () => {
+		process.env.GOOGLE_AI_ULTRA_CLIENT_ID = "override-client";
+		process.env.GOOGLE_AI_ULTRA_SECRET = "override-secret";
+		let sent = new URLSearchParams();
+		mockFetch(async (_url, init) => {
+			sent = new URLSearchParams(String(init?.body));
+			return new Response(TOKENS);
+		});
+		await refreshGoogleAiUltraToken(await credential());
+		expect(sent.get("client_id")).toBe("override-client");
+		expect(sent.get("client_secret")).toBe("override-secret");
+	});
+
+	it("rejects partial env overrides where only one variable is set", async () => {
+		process.env.GOOGLE_AI_ULTRA_CLIENT_ID = "only-id";
+		delete process.env.GOOGLE_AI_ULTRA_SECRET;
+		await expect(refreshGoogleAiUltraToken(await credential())).rejects.toThrow(
+			"GOOGLE_AI_ULTRA_CLIENT_ID and GOOGLE_AI_ULTRA_SECRET must both be set",
+		);
 	});
 });
