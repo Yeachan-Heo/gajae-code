@@ -3132,7 +3132,9 @@ describe("generated JSON schema sync selection", () => {
 	test("the sync check is a single planned task, so it flows into the normal shard aggregate", async () => {
 		for (const tasks of await plans(["schemas/config.schema.json", SETTINGS_SCHEMA])) {
 			expect(tasks.filter(task => task.key === "check-schemas")).toHaveLength(1);
-			expect(((await describeTasks(tasks))).find(entry => entry.key === "check-schemas")).toBeDefined();
+			const entry = (await describeTasks(tasks)).find(entry => entry.key === "check-schemas");
+			expect(entry).toBeDefined();
+			expect(entry?.native).toBe(true);
 		}
 	});
 });
