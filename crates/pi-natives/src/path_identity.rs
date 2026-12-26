@@ -6669,7 +6669,20 @@ pub(crate) mod platform {
 		// directory, so a rename-published successor cannot be deleted by cleanup.
 		#[cfg(test)]
 		pause_before_exchange_for_test();
-		if let Err(code) = rename_exchange(parent_fd, parent_fd, &name, &quarantine) {
+		// Hashing can be lengthy. Recheck the authorized generation immediately
+		// before exchange; the exchange itself advances ctime.
+		let changed = !identity.directory
+			&& identity.ctime_ns.is_some_and(|ns| {
+				published_source_stat(parent_fd, &name, &named).is_none_or(|stat| {
+					stat.st_nlink != named.st_nlink || stat_ctime_ns(&stat) != i128::from(ns)
+				})
+			});
+		let exchange = if changed {
+			Err("identity_mismatch")
+		} else {
+			rename_exchange(parent_fd, parent_fd, &name, &quarantine)
+		};
+		if let Err(code) = exchange {
 			let cleanup = remove_exchange_placeholder(parent_fd, &quarantine, placeholder);
 			return match cleanup {
 				ExchangePlaceholderRemoval::Removed => NativeExactUnlinkResult::failure(code),
@@ -14577,7 +14590,8 @@ mod platform {
 			return NativeExactUnlinkResult::failure("hard_link_unsupported");
 		}
 		if !identity.directory
-			&& digest_handle(handle.target).ok().as_ref() != identity.sha256.as_ref()
+			&& (digest_handle(handle.target).ok().as_ref() != identity.sha256.as_ref()
+				|| !handle_metadata_change_time_matches(handle.target, identity))
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
@@ -17233,6 +17247,62 @@ mod exact_unlink_placeholder_tests {
 				.lock()
 				.unwrap_or_else(|poisoned| poisoned.into_inner()),
 		}
+	}
+
+	#[test]
+	fn ctime_only_change_after_hashing_refuses_exchange() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-unlink-ctime-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		fs::create_dir(&root).expect("create root");
+		let target = root.join("target");
+		let alias = root.join("alias");
+		fs::write(&target, b"stale").expect("write target");
+		let original = fs::metadata(&target).expect("stat target");
+		let ctime = original.ctime_nsec() + original.ctime() * 1_000_000_000;
+		let identity = ExactFileIdentity {
+			dev:               original.dev(),
+			ino:               original.ino(),
+			nlink:             Some(1),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              original.size(),
+			mtime_ns:          original.mtime_nsec() + original.mtime() * 1_000_000_000,
+			ctime_ns:          Some(ctime),
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(b"stale")),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_before_exchange_hook(Some((entered_tx, resume_rx)));
+		let path = target.clone();
+		let unlink = thread::spawn(move || platform::exact_unlink(&path, &identity));
+		entered_rx
+			.recv_timeout(std::time::Duration::from_secs(5))
+			.expect("before exchange");
+		thread::sleep(std::time::Duration::from_millis(10));
+		fs::hard_link(&target, &alias).expect("link");
+		fs::remove_file(alias).expect("unlink alias");
+		let current = fs::metadata(&target).expect("stat changed target");
+		resume_tx.send(()).expect("resume");
+		let result = unlink.join().expect("exact unlink thread");
+		assert_ne!(ctime, current.ctime_nsec() + current.ctime() * 1_000_000_000);
+		assert_eq!(current.ino(), original.ino());
+		assert_eq!(current.nlink(), 1);
+		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+		assert_eq!(fs::read(&target).expect("preserved target"), b"stale");
+		assert!(!root.join(".quarantine").exists());
+		fs::remove_dir_all(root).expect("cleanup");
 	}
 
 	#[test]
