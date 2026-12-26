@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import * as native from "@gajae-code/natives";
 import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
@@ -133,6 +134,67 @@ for (const managed of [false, true]) {
 			}
 		});
 
+		for (const reuse of [false, true]) {
+			it(`blocks writes to the ${reuse ? "reused" : "missing"} staging name while awaiting the move receipt`, async () => {
+				const { manager, store, final } = await candidate(managed);
+				const staged = manager.getSessionFile();
+				if (!staged) throw new Error("Missing staging path");
+				let inspected = false;
+				const beforeReceipt = async () => {
+					const bytes = await readFile(final);
+					if (reuse) await writeFile(staged, bytes, { mode: 0o600, flag: "wx" });
+					expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+					expect(manager.getArtifactManager()).toBeNull();
+					if (reuse) expect(await readFile(staged)).toEqual(bytes);
+					else await expect(readFile(staged)).rejects.toMatchObject({ code: "ENOENT" });
+					inspected = true;
+				};
+				const move = store?.moveFileNoReplace.bind(store);
+				const publish = native.renameNoReplacePathAsync;
+				const hook =
+					store && move
+						? spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+								const receipt = await move(...args);
+								await beforeReceipt();
+								return receipt;
+							})
+						: spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+								const receipt = await publish(...args);
+								if (receipt.ok && args[1] === final) await beforeReceipt();
+								return receipt;
+							});
+				try {
+					await manager.commitStaged(deferred);
+				} finally {
+					hook.mockRestore();
+				}
+				expect(inspected).toBe(true);
+				manager.appendSessionInit(metadata);
+				await manager.refreshStagedCommitSnapshot();
+				expect(await readFile(final, "utf8")).toContain("accepted");
+				await manager.rollbackCommittedStaged();
+			});
+		}
+
+		it("cannot branch from an unpublished, provisional or withdrawn artifact reference", async () => {
+			const { manager } = await candidate(managed);
+			const leaf = manager.getLeafId();
+			if (!leaf) throw new Error("Missing artifact leaf");
+			const assertRefused = async () => {
+				const directory = manager.getSessionDir();
+				const transcripts = async () => (await readdir(directory)).filter(name => name.endsWith(".jsonl")).sort();
+				const before = await transcripts();
+				await expect(manager.prepareBranchedSession(leaf)).rejects.toThrow("staged_session_write_refused");
+				expect(() => manager.createBranchedSession(leaf)).toThrow("staged_session_write_refused");
+				expect(await transcripts()).toEqual(before);
+			};
+			await assertRefused();
+			await manager.commitStaged(deferred);
+			await assertRefused();
+			await manager.rollbackCommittedStaged();
+			await assertRefused();
+		});
+
 		it("cannot fork a provisional or withdrawn transcript from resident entries", async () => {
 			const { manager, final } = await candidate(managed);
 			await manager.commitStaged(deferred);
@@ -186,6 +248,8 @@ for (const managed of [false, true]) {
 			const { manager, final, payload } = await candidate(managed);
 			await writeFile(final, "other", { mode: 0o600, flag: "wx" });
 			await expect(manager.commitStaged(deferred)).rejects.toThrow();
+			expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+			expect(manager.getArtifactManager()).toBeNull();
 			expect(await readFile(final, "utf8")).toBe("other");
 			expect(await payload()).toBeUndefined();
 		});

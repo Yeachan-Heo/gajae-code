@@ -1819,7 +1819,7 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 		await collisionArtifacts.save("candidate", "tool");
 		await writeFile(collisionPath, "pre-existing-final");
 		const cleanupFailure = new Error("discard-cleanup-failed");
-		vi.spyOn(collisionManager, "discardStaged").mockRejectedValue(cleanupFailure);
+		vi.spyOn(collisionArtifacts, "discardAttemptStaging").mockRejectedValueOnce(cleanupFailure);
 		let commitFailure: unknown;
 		try {
 			await collisionManager.commitStaged();
@@ -1849,7 +1849,7 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 			afterDeferredCommit === beforeBreadcrumb &&
 			afterRollback === beforeBreadcrumb &&
 			commitFailure instanceof AggregateError &&
-			causes.some(cause => cause === cleanupFailure) &&
+			causes.some(cause => cause instanceof AggregateError && cause.errors.includes(cleanupFailure)) &&
 			causes.length >= 2 &&
 			discardFailure instanceof AggregateError &&
 			discardCauses.some(cause => cause === discardCleanupFailure);
@@ -2173,7 +2173,7 @@ describe("autorouting boundary red-team generation 3 delta re-attacks", () => {
 		await aggregateArtifacts.save("candidate", "tool");
 		await writeFile(aggregatePath, "existing-final");
 		const cleanupFailure = new Error("aggregate-discard-cleanup-failed");
-		vi.spyOn(aggregateManager, "discardStaged").mockRejectedValue(cleanupFailure);
+		vi.spyOn(aggregateArtifacts, "discardAttemptStaging").mockRejectedValueOnce(cleanupFailure);
 		let aggregateFailure: unknown;
 		try {
 			await aggregateManager.commitStaged();
@@ -2188,8 +2188,9 @@ describe("autorouting boundary red-team generation 3 delta re-attacks", () => {
 			rolledBack === before &&
 			afterNoopFinalize === before &&
 			aggregateFailure instanceof AggregateError &&
-			aggregateErrors.some(error => error !== cleanupFailure) &&
-			aggregateErrors.some(error => error === cleanupFailure) &&
+			aggregateErrors[0] instanceof Error &&
+			!(aggregateErrors[0] instanceof AggregateError) &&
+			aggregateErrors.some(error => error instanceof AggregateError && error.errors.includes(cleanupFailure)) &&
 			aggregateErrors.length >= 2;
 		record(
 			"gen3-breadcrumb-aggregate-interleaving",

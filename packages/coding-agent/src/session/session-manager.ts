@@ -9211,6 +9211,7 @@ export class SessionManager {
 				attemptId: string;
 				committed: boolean;
 				discarded: boolean;
+				stagingSealed?: boolean;
 				withdrawalStarted?: boolean;
 				publishedFinalSnapshot?: ManagedFileSnapshot;
 				pendingInit?: { line: Buffer; receipt: ManagedFileIdentity | SessionStorageStat | undefined };
@@ -12621,6 +12622,7 @@ export class SessionManager {
 
 	/** Prepare a path-only branch successor without publishing it through public manager state. @internal */
 	async prepareBranchedSession(leafId: string): Promise<PreparedNewSession> {
+		this.#assertForkSourceSettled();
 		this.#assertRecoveryHydrationWritable();
 		await this.#retryPreparedNewSessionCleanups();
 		const sourceId = this.#sessionId;
@@ -23414,6 +23416,7 @@ export class SessionManager {
 
 	/** Remap artifact references in an unpublished candidate before its publication fence. */
 	async remapStagedArtifactReferences(idMap: ReadonlyMap<string, string>): Promise<void> {
+		this.#assertStagedWritable();
 		const staged = this.#stagedPublication;
 		if (!staged || staged.committed || staged.discarded) throw new Error("Staged session is unavailable");
 		remapAttemptReferencesInEntries(this.#fileEntries, idMap);
@@ -25008,6 +25011,7 @@ export class SessionManager {
 	 * Returns the new session file path, or undefined if not persisting.
 	 */
 	createBranchedSession(leafId: string): string | undefined {
+		this.#assertForkSourceSettled();
 		using _rotation = this.#ownershipClaims.transition();
 		this.#assertRecoveryHydrationWritable();
 		this.#ensureFullHotView();
@@ -26160,8 +26164,7 @@ export class SessionManager {
 
 	async #commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged || staged.withdrawalStarted || staged.discarded || staged.preservedUnproven)
-			throw new Error("Staged session is unavailable");
+		if (!staged || this.#stagedAuthorityRevoked()) throw new Error("Staged session is unavailable");
 		if (staged.committed) return;
 		staged.deferArtifactFinalize = options?.deferArtifactFinalize === true;
 		await this.flush();
@@ -26183,8 +26186,13 @@ export class SessionManager {
 		let publication: "not_committed" | "unknown" | "published" = "not_committed";
 		try {
 			await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-				beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+				beforePublish: async idMap => {
+					await this.remapStagedArtifactReferences(idMap);
+					staged.stagingSealed = true;
+				},
 			});
+			// Empty attempts skip beforePublish. Never write the staging name once the move can start.
+			staged.stagingSealed = true;
 			artifactsPublished = true;
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
@@ -26284,7 +26292,12 @@ export class SessionManager {
 
 	#stagedAuthorityRevoked(): boolean {
 		const staged = this.#stagedPublication;
-		return !!(staged?.withdrawalStarted || staged?.discarded || staged?.preservedUnproven);
+		return !!(
+			(staged?.stagingSealed && !staged.committed) ||
+			staged?.withdrawalStarted ||
+			staged?.discarded ||
+			staged?.preservedUnproven
+		);
 	}
 
 	#assertStagedWritable(): void {
