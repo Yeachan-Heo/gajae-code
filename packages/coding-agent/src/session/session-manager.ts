@@ -9213,7 +9213,8 @@ export class SessionManager {
 		  }
 		| undefined;
 	#stagedArtifactParent: ArtifactManager | null = null;
-	#stagedCommitArtifactParent: ArtifactManager | null = null;
+	#stagedCommitArtifacts: { parent: ArtifactManager; attempt: ArtifactManager } | undefined;
+	#stagedCommitInProgress = false;
 	#preparedNewSessionCleanupInProgress = false;
 	/** Active cold-sidecar runtime (retirement + lazy resolution). Undefined when disabled. */
 	#sidecarRuntime: SessionMemorySidecarRuntime | undefined = undefined;
@@ -26081,33 +26082,38 @@ export class SessionManager {
 	}
 
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
+		if (this.#stagedCommitInProgress) throw new Error("staged_commit_in_progress");
+		this.#stagedCommitInProgress = true;
+		try {
+			await this.#commitStaged(options);
+		} finally {
+			this.#stagedCommitInProgress = false;
+		}
+	}
+
+	async #commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged || staged.discarded) throw new Error("Staged session is unavailable");
+		if (!staged || staged.discarded || staged.preservedUnproven) throw new Error("Staged session is unavailable");
 		if (staged.committed) return;
 		staged.deferArtifactFinalize = options?.deferArtifactFinalize === true;
 		await this.flush();
 		await this.#closePersistWriter();
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
+		const stagedManager = this.#adoptedArtifactManager;
+		const parentArtifacts = this.#stagedArtifactParent;
 		// Lifecycle invariant: while a staged publication is uncommitted, the session must
 		// carry exactly the attempt-rooted staging manager it opened with. openStaged,
 		// stagedNestedManaged, and openStagedSession all pre-adopt an attempt-rooted
 		// manager, so an adopted manager that is absent or foreign means a second root
 		// replaced the first — orphaning the original from commit/discard cleanup.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId)
+		if (!stagedManager || !parentArtifacts?.ownsAttemptStaging(stagedManager, staged.attemptId))
 			throw new Error("Staged session artifact root does not match the staged attempt.");
-		const parentArtifacts =
-			this.#stagedArtifactParent ??
-			new ArtifactManager(
-				staged.finalSessionFile.endsWith(".jsonl") ? staged.finalSessionFile.slice(0, -6) : staged.finalSessionFile,
-			);
-		this.#stagedCommitArtifactParent = parentArtifacts;
+		let artifactsPublished = false;
 		let published = false;
 		try {
-			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-					beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-				});
-			}
+			await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+				beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+			});
+			artifactsPublished = true;
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
 				const relative = path.posix.join(SESSION_STAGING_DIRNAME, stagedName);
@@ -26141,10 +26147,11 @@ export class SessionManager {
 			this.#artifactManager = parentArtifacts;
 			this.#artifactManagerSessionFile = staged.finalSessionFile;
 			this.#adoptedArtifactManager = parentArtifacts;
+			this.#stagedCommitArtifacts = { parent: parentArtifacts, attempt: stagedManager };
 			staged.committed = true;
 			if (!staged.deferArtifactFinalize) {
 				writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
-				parentArtifacts.finalizeLastAttemptCommit(staged.attemptId);
+				parentArtifacts.finalizeLastAttemptCommit(stagedManager);
 			}
 		} catch (error) {
 			const cleanupErrors: Error[] = [];
@@ -26185,7 +26192,7 @@ export class SessionManager {
 				}
 			}
 			try {
-				await parentArtifacts.rollbackLastAttemptCommit(staged.attemptId);
+				if (artifactsPublished) await parentArtifacts.rollbackLastAttemptCommit(stagedManager);
 			} catch (cleanupError) {
 				cleanupErrors.push(toError(cleanupError));
 			}
@@ -26204,7 +26211,8 @@ export class SessionManager {
 	finalizeStagedCommit(): void {
 		const staged = this.#stagedPublication;
 		if (!staged?.committed || !staged.deferArtifactFinalize) return;
-		this.#stagedCommitArtifactParent?.finalizeLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
 		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 		staged.deferArtifactFinalize = false;
 	}
@@ -26223,8 +26231,8 @@ export class SessionManager {
 				current.identity.dev === staged.publishedFinalSnapshot.identity.dev &&
 				current.identity.ino === staged.publishedFinalSnapshot.identity.ino
 			) {
-				if (this.#stagedCommitArtifactParent) {
-					const removed = await this.#stagedCommitArtifactParent.removeNamedBestEffort(
+				if (this.#stagedCommitArtifacts) {
+					const removed = await this.#stagedCommitArtifacts.parent.removeNamedBestEffort(
 						path.basename(staged.finalSessionFile),
 					);
 					if (!removed) throw new Error("staged_final_cleanup_failed");
@@ -26235,7 +26243,8 @@ export class SessionManager {
 			if (current?.equals(staged.publishedFinalBytes))
 				await fs.promises.rm(staged.finalSessionFile, { force: true });
 		}
-		await this.#stagedCommitArtifactParent?.rollbackLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
 		staged.discarded = true;
 		staged.deferArtifactFinalize = false;
@@ -26265,7 +26274,9 @@ export class SessionManager {
 		const cleanupErrors: Error[] = [];
 		// Same strict single-root invariant as commitStaged: an absent or foreign adopted
 		// manager means the publication's own attempt root was replaced or released.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId) {
+		const stagedManager = this.#adoptedArtifactManager;
+		const owned = stagedManager && this.#stagedArtifactParent?.ownsAttemptStaging(stagedManager, staged.attemptId);
+		if (!owned) {
 			cleanupErrors.push(new Error("Staged session artifact root does not match the staged attempt."));
 		}
 		const captureCleanupError = (error: unknown): void => {
@@ -26289,8 +26300,7 @@ export class SessionManager {
 			}
 		}
 
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
-		if (stagedManager?.getAttemptId() === staged.attemptId) {
+		if (owned && stagedManager) {
 			try {
 				await stagedManager.discardAttemptStaging();
 			} catch (error) {

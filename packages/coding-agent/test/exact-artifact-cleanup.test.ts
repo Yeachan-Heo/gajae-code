@@ -320,7 +320,7 @@ describe("exact managed artifact cleanup", () => {
 
 				// A real reservation must remain so explicit rollback removes exactly
 				// the parent publication instead of treating this commit as unreserved.
-				await fixture.manager.rollbackLastAttemptCommit(attemptId);
+				await fixture.manager.rollbackLastAttemptCommit(staging);
 				expect(await fixture.manager.exists("1")).toBe(false);
 				expect(await Bun.file(path.join(fixture.root, "0.tool.log")).text()).toBe("preexisting parent artifact");
 			} finally {

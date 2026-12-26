@@ -1698,7 +1698,9 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 			nested: { first: first, second: second, adjacent: `${first}${second}` },
 			decimal: "0.5",
 		});
-		await manager.commitStaged({ deferArtifactFinalize: true });
+		const committing = manager.commitStaged({ deferArtifactFinalize: true });
+		await expect(manager.commitStaged()).rejects.toThrow("staged_commit_in_progress");
+		await committing;
 		const publishedText = await Bun.file(finalPath).text();
 		const publishedTree = await tree(parentDir);
 		await manager.rollbackCommittedStaged();
@@ -3275,7 +3277,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		});
 		let rollbackFailure: unknown;
 		try {
-			await parent.rollbackLastAttemptCommit("gen8-rollback-retire");
+			await parent.rollbackLastAttemptCommit(staged);
 		} catch (error) {
 			rollbackFailure = error;
 		} finally {
@@ -3309,7 +3311,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			expect(successNativeResults).toHaveLength(1);
 			expect(successNativeResults[0]).toMatchObject({ ok: false, code: "cleanup_pending" });
 		}
-		await successParent.rollbackLastAttemptCommit("gen8-rollback-success");
+		await successParent.rollbackLastAttemptCommit(successStaged);
 		const afterRollbackId = successParent.allocateId();
 		const successPublishedId = successMapping.get("0") ?? "missing";
 		const observed = {

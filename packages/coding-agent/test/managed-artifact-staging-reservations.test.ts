@@ -31,6 +31,87 @@ async function fixture() {
 	return { parent, store, staged, manager, beforePublish };
 }
 
+for (const managed of [true, false]) {
+	it(`refuses to publish or discard inherited named files (${managed ? "managed" : "path"})`, async () => {
+		const { parent, staged, manager } = await fixture();
+		const root = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
+		const owner = managed ? staged : root.createAttemptStaging("candidate");
+		await owner.replaceNamed("worker.md", "prior owner");
+		const peer = managed ? manager() : new ArtifactManager(root.dir);
+		expect(() => peer.createAttemptStaging("candidate")).toThrow("unmapped_staged_artifact");
+		expect(await Bun.file(path.join(owner.dir, "worker.md")).text()).toBe("prior owner");
+		expect(await Bun.file(path.join(root.dir, "worker.md")).exists()).toBe(false);
+	});
+}
+
+it("rejects a foreign issuer even when the parent directory and attempt ID match", async () => {
+	const { parent, staged, manager, beforePublish } = await fixture();
+	const peer = manager();
+	await expect(peer.commitAttemptStaging(staged, "candidate", { beforePublish })).rejects.toThrow(
+		"Artifact staging ownership mismatch",
+	);
+	expect(beforePublish).not.toHaveBeenCalled();
+	const mapping = await parent.commitAttemptStaging(staged, "candidate");
+	await peer.rollbackLastAttemptCommit(staged);
+	expect(await parent.readRange(mapping.get("0")!)).toBe("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
+	expect(await parent.exists("0")).toBe(false);
+});
+
+it("allows only one same-ID manager to publish when both opened an empty root", async () => {
+	const { parent } = await fixture();
+	const first = parent.createAttemptStaging("empty");
+	const second = parent.createAttemptStaging("empty");
+	stores.push(first.getManagedStore()!, second.getManagedStore()!);
+	await first.save("first", "bash");
+	const publishing = parent.commitAttemptStaging(first, "empty");
+	await expect(parent.commitAttemptStaging(second, "empty")).rejects.toThrow("artifact_attempt_already_claimed");
+	await publishing;
+	await parent.rollbackLastAttemptCommit(second);
+	expect(await parent.readRange("0")).toBe("first");
+	await parent.rollbackLastAttemptCommit(first);
+	expect(await parent.exists("0")).toBe(false);
+});
+
+it("excludes reentrant and repeated commits before another mapping can be issued", async () => {
+	const { parent, staged, beforePublish } = await fixture();
+	await parent.commitAttemptStaging(staged, "candidate", {
+		beforePublish: async () => {
+			await expect(parent.commitAttemptStaging(staged, "candidate", { beforePublish })).rejects.toThrow(
+				"artifact_attempt_already_claimed",
+			);
+		},
+	});
+	parent.finalizeLastAttemptCommit(staged);
+	await expect(staged.save("again", "bash")).rejects.toThrow("artifact_attempt_retired");
+	expect(() => staged.allocateId()).toThrow("artifact_attempt_retired");
+	await expect(parent.commitAttemptStaging(staged, "candidate", { beforePublish })).rejects.toThrow(
+		"artifact_attempt_already_claimed",
+	);
+	expect(beforePublish).not.toHaveBeenCalled();
+	await parent.rollbackLastAttemptCommit(staged);
+	expect(await parent.readRange("0")).toBe("candidate");
+	expect(await parent.save("next", "tool")).toBe("2");
+});
+
+it("never releases a deferred publication on a failed same-ID attempt's rollback or finalize", async () => {
+	const { parent, staged, beforePublish } = await fixture();
+	await parent.commitAttemptStaging(staged, "candidate");
+	const other = parent.createAttemptStaging("candidate");
+	stores.push(other.getManagedStore()!);
+	await other.save("second", "tool");
+	await expect(parent.commitAttemptStaging(other, "candidate", { beforePublish })).rejects.toThrow(
+		"artifact_attempt_already_claimed",
+	);
+	expect(beforePublish).not.toHaveBeenCalled();
+	await parent.rollbackLastAttemptCommit(other);
+	parent.finalizeLastAttemptCommit(other);
+	expect(await parent.readRange("0")).toBe("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
+	expect(await parent.exists("0")).toBe(false);
+	expect(await other.readRange("0")).toBe("second");
+});
+
 it("claims the whole mapping, including an unpublished ID, before a stale peer can save another tool", async () => {
 	const { parent, store, staged, manager } = await fixture();
 	const peer = manager();
@@ -44,7 +125,7 @@ it("claims the whole mapping, including an unpublished ID, before a stale peer c
 		},
 	});
 	expect(await parent.readRange(mapping.get("0")!)).toBe("candidate");
-	await parent.rollbackLastAttemptCommit("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
 	expect(await peer.readRange("2")).toBe("peer");
 	expect(await parent.exists("0")).toBe(false);
 });
@@ -89,7 +170,7 @@ it("keeps a partial prefix and skips the unclaimed suffix on a middle conflict",
 	expect(store.readExpected(".artifact-id-0")).not.toBeNull();
 	expect(await fs.readFile(path.join(parent.dir, ".artifact-id-1"), "utf8")).toBe("peer");
 	expect(store.readExpected(".artifact-id-2")).toBeNull();
-	await parent.rollbackLastAttemptCommit("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
 	expect(await manager().save("resumed", "read")).toBe("6");
 });
 

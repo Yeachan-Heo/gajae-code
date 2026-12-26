@@ -147,7 +147,10 @@ export class ArtifactManager {
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
-	readonly #reservations = new Map<string, string[]>();
+	readonly #claimedAttemptIds = new Set<string>();
+	readonly #reservations = new WeakMap<ArtifactManager, string[]>();
+	#stagingParent: ArtifactManager | undefined;
+	#retired = false;
 	readonly #stagingParentStore: ManagedSessionDescendantStore | undefined;
 	readonly #stagingRelativePath: string | undefined;
 
@@ -194,6 +197,7 @@ export class ArtifactManager {
 	}
 
 	async #ensureDir(): Promise<void> {
+		if (this.#retired) throw new Error("artifact_attempt_retired");
 		if (!this.#dirCreated) {
 			if (this.#store) this.#store.ensureDirectory();
 			else ensureManagedDirectory(this.#dir);
@@ -422,6 +426,7 @@ export class ArtifactManager {
 	 * Prefer `allocatePath` or `save`; this synchronous seam exists for pruning callbacks.
 	 */
 	allocateId(): number {
+		if (this.#retired) throw new Error("artifact_attempt_retired");
 		const id = this.#claimNextIdSync();
 		this.#allocatedIds.add(String(id));
 		return id;
@@ -544,10 +549,34 @@ export class ArtifactManager {
 		const target = this.#store
 			? this.#store.deriveSubtree(stagingRelativePath)
 			: path.join(this.#dir, stagingRelativePath);
-		return new ArtifactManager(target, {
+		const staging = new ArtifactManager(target, {
 			attemptId,
 			...(this.#store ? { stagingParentStore: this.#store, stagingRelativePath } : {}),
 		});
+		staging.#stagingParent = this;
+		// The task executor can re-adopt an empty factory root. Existing files, including
+		// named outputs without numeric IDs, never confer publication or removal authority.
+		try {
+			const root = fsSync.lstatSync(staging.dir, { throwIfNoEntry: false });
+			if (root) {
+				if (!root.isDirectory()) throw new Error("unsafe_staged_artifact");
+				const dir = fsSync.opendirSync(staging.dir);
+				try {
+					if (dir.readSync()) throw new Error("unmapped_staged_artifact");
+				} finally {
+					dir.closeSync();
+				}
+			}
+			staging.assertManagedBinding();
+		} catch (error) {
+			staging.#store?.close();
+			throw error;
+		}
+		return staging;
+	}
+
+	ownsAttemptStaging(staging: ArtifactManager, attemptId: string): boolean {
+		return staging.#stagingParent === this && staging.#attemptId === attemptId;
 	}
 
 	/** Reserve and publish a candidate's staged artifacts with a contiguous parent ID block. */
@@ -556,8 +585,24 @@ export class ArtifactManager {
 		attemptId: string,
 		options?: { beforePublish?: (mapping: ReadonlyMap<string, string>) => Promise<void> | void },
 	): Promise<ReadonlyMap<string, string>> {
-		if (staging.#attemptId !== attemptId) throw new Error("Artifact staging ownership mismatch");
+		if (!this.ownsAttemptStaging(staging, attemptId)) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
+		if (staging.#retired || this.#claimedAttemptIds.has(attemptId))
+			throw new Error("artifact_attempt_already_claimed");
+		// Exclude duplicates before inventory yields, through publication and deferred settlement.
+		this.#claimedAttemptIds.add(attemptId);
+		try {
+			return await this.#publishAttempt(staging, options?.beforePublish);
+		} catch (error) {
+			this.#claimedAttemptIds.delete(attemptId);
+			throw error;
+		}
+	}
+
+	async #publishAttempt(
+		staging: ArtifactManager,
+		beforePublish?: (mapping: ReadonlyMap<string, string>) => Promise<void> | void,
+	): Promise<ReadonlyMap<string, string>> {
 		const files = await staging.listFiles();
 		const ids = staging.getAllocatedIds();
 		// Validate every source and destination before remapping references, without retaining file bodies.
@@ -606,18 +651,18 @@ export class ArtifactManager {
 				if (mapped === undefined) throw new Error("unmapped_staged_artifact");
 				entry.name = mapped + entry.name.slice(entry.id.length);
 			}
-			if (hasArtifacts) await options?.beforePublish?.(frozenMap);
+			if (hasArtifacts) await beforePublish?.(frozenMap);
 			for (const { source, name } of manifest) {
 				await this.#publishBytes(await staging.#readAttemptFile(source), name);
 				publishedNames.push(name);
 			}
 			try {
-				await staging.discardAttemptStaging();
+				await staging.#retireAttempt();
 			} catch (error) {
 				const cleanup = classifyAttemptStagingCleanupFailure(error);
 				if (cleanup.kind === "failure") throw cleanup.error;
 			}
-			if (hasArtifacts) this.#reservations.set(attemptId, publishedNames);
+			this.#reservations.set(staging, publishedNames);
 			return frozenMap;
 		} catch (error) {
 			// Cleanup is best-effort, but a durable removal failure must never be silent: it leaves a
@@ -634,23 +679,37 @@ export class ArtifactManager {
 			throw error;
 		}
 	}
-	async rollbackLastAttemptCommit(attemptId?: string): Promise<void> {
-		if (attemptId === undefined) return;
-		const reservation = this.#reservations.get(attemptId);
-		if (!reservation) return;
+
+	async rollbackLastAttemptCommit(staging: ArtifactManager): Promise<void> {
+		const attemptId = staging.#attemptId;
+		const reservation = this.#reservations.get(staging);
+		if (!attemptId || !reservation) return;
+		this.#reservations.delete(staging);
 		const unremoved: string[] = [];
-		for (const filename of [...reservation].reverse())
-			if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
-		// Rollback releases only the body cleanup list, never the numeric claims.
-		this.#reservations.delete(attemptId);
+		try {
+			for (const filename of reservation.reverse())
+				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
+		} finally {
+			// Rollback releases only the body cleanup list, never the numeric claims.
+			this.#claimedAttemptIds.delete(attemptId);
+		}
 		if (unremoved.length > 0) throw new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`);
 	}
 
-	finalizeLastAttemptCommit(attemptId?: string): void {
-		if (attemptId !== undefined) this.#reservations.delete(attemptId);
+	finalizeLastAttemptCommit(staging: ArtifactManager): void {
+		const attemptId = staging.#attemptId;
+		if (attemptId && this.#reservations.delete(staging)) this.#claimedAttemptIds.delete(attemptId);
 	}
 
 	async discardAttemptStaging(): Promise<void> {
+		if (!this.#stagingParent || !this.#attemptId || this.#retired) return;
+		if (this.#stagingParent.#claimedAttemptIds.has(this.#attemptId))
+			throw new Error("artifact_attempt_already_claimed");
+		await this.#retireAttempt();
+	}
+
+	async #retireAttempt(): Promise<void> {
+		this.#retired = true;
 		if (this.#store) {
 			// Only an attempt manager owns a managed subtree that it may retire. A
 			// normal manager's store is borrowed by this cleanup method and its root

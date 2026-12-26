@@ -49,9 +49,10 @@ for (const managed of [true, false]) {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
 			expect(await parent.save("parent", "bash")).toBe("0");
 			const prior = attempt();
+			const staged = attempt();
 			expect(await prior.save("stale", "read")).toBe("0");
 			prior.getManagedStore()?.close();
-			const staged = attempt();
+			expect(attempt).toThrow("unmapped_staged_artifact");
 			await staged.save("candidate", "bash");
 			await staged.replaceNamed("0-Worker.md", "worker");
 			const before = (await fs.readdir(root)).sort();
