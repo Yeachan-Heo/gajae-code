@@ -103,9 +103,10 @@ for (const managed of [false, true]) {
 				await manager.commitStaged(deferred);
 				const selection = await manager.stageDefaultModelSelection("provider/model", "high");
 				try {
-					const successor = missing ? await rename(final, `${final}.retired`) : await replaceWithCopy(final);
+					const successor = missing ? undefined : await replaceWithCopy(final);
+					if (missing) await rename(final, `${final}.retired`);
 					expect(manager.promoteDefaultModelSelection(selection).kind).toBe("not_promoted");
-					if (missing) await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+					if (!successor) await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
 					else expect(await readFile(final)).toEqual(successor);
 					expect(await payload()).toBe("candidate payload");
 				} finally {
@@ -262,7 +263,7 @@ it("serializes discard behind a managed move without reclaiming the reused stagi
 	if (!store || !staged) throw new Error("Missing managed staging");
 	const move = store.moveFileNoReplace.bind(store);
 	let discard: Promise<void> | undefined;
-	let successor: Buffer | undefined;
+	let successor: Buffer<ArrayBuffer> | undefined;
 	const hook = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
 		const snapshot = await move(...args);
 		successor = await readFile(final);
@@ -277,6 +278,7 @@ it("serializes discard behind a managed move without reclaiming the reused stagi
 		hook.mockRestore();
 	}
 	expect(discard).toBeDefined();
+	if (!successor) throw new Error("Staging name was not reused");
 	expect(await readFile(staged)).toEqual(successor);
 	expect(await payload()).toBe("candidate payload");
 	await manager.rollbackCommittedStaged();

@@ -592,7 +592,7 @@ describe("autorouting preflight contract", () => {
 			);
 			const discard = spyOn(SessionManager.prototype, "discardStaged");
 			const move = store.moveFileNoReplace.bind(store);
-			let successor: Buffer | undefined;
+			let successor: Buffer<ArrayBuffer> | undefined;
 			let earlyDiscard = false;
 			const hook = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
 				const snapshot = await move(...args);
@@ -630,6 +630,7 @@ describe("autorouting preflight contract", () => {
 				expect(earlyDiscard).toBe(false);
 				expect(jobs.getLiveHandle(id)).toBeUndefined();
 				expect(lifecycle).toEqual(cancelAt === "visibility" ? ["started", "aborted"] : []);
+				if (!successor) throw new Error("Staging name was not reused");
 				expect(await readFile(staged)).toEqual(successor);
 				if (cancelAt === "move") await expect(stat(final)).rejects.toMatchObject({ code: "ENOENT" });
 				else expect(await readFile(final, "utf8")).toContain("fence race");
