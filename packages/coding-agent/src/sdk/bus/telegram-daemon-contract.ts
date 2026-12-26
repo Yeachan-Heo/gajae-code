@@ -335,7 +335,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
  * Generation 251 carries the merged provider human-reply provenance and human-authoritative goal force-drop lifecycle contracts.
  */
-export const DAEMON_GENERATION = 251;
+export const DAEMON_GENERATION = 252;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
