@@ -5025,6 +5025,10 @@ export async function inspectFileLockStagingDir(
 		)
 			return kept;
 		pid = observation.info.pid;
+		// GC bypasses acquisition's legacy prefilter. Require host proof on the
+		// observed generation itself, even when the local PID is dead.
+		if (fileLockStagingOwnerIsHostlessLegacy(nameOwner) && observation.info.owner_host_id === undefined)
+			return { ...kept, pid, reason: "unverified_staging_directory" };
 		if (
 			nameOwner.ownerHostIdHash !== undefined &&
 			(observation.info.owner_host_id === undefined ||

@@ -760,6 +760,30 @@ test("acquisition probes only one batch of an aged hostless legacy staging backl
 	});
 });
 
+test.each(["", ".removing"])("GC retains hostless legacy UUID staging%s despite a dead local PID", async suffix => {
+	const { root, staging } = await legacyFixture("missing", suffix);
+	const info = path.join(staging, "info");
+	const bytes = JSON.stringify({ pid: DEAD_PID, timestamp: 1 });
+	await Bun.write(info, bytes);
+	await ageStaging(staging);
+	const ctx = context(root);
+	const collected = await collectFileLocksForGc(ctx, { roots: [root] });
+	expect(collected.errors).toEqual([]);
+	expect(collected.records).toHaveLength(1);
+	const record = collected.records[0]!;
+	expect(record).toMatchObject({
+		pid_status: "unknown",
+		stale: false,
+		removable: false,
+		reason: "unverified_staging_directory",
+	});
+	expect(await fileLocksGcAdapter.prune(record, ctx)).toEqual({
+		removed: false,
+		skipped: "unverified_staging_directory",
+	});
+	expect(await Bun.file(info).text()).toBe(bytes);
+});
+
 test.each(["missing", "empty"] as const)("GC retains old legacy UUID staging with %s info", async kind => {
 	const { root, staging } = await legacyFixture(kind);
 	await ageStaging(staging);
