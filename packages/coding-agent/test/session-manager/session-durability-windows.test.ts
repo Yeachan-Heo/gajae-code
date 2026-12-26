@@ -8,12 +8,15 @@ import * as native from "@gajae-code/natives";
 import {
 	bindManagedCandidateDigest,
 	cleanupAuthorityMatches,
+	inspectCandidate,
 	isRetiredIn,
 	legacyStableOperationName,
 	listManagedCandidates,
 	MANAGED_TOMBSTONES_DIRECTORY,
+	ManagedSessionScopeTestHooks,
 	managedInternalDirectory,
 	mayBeRetiredIn,
+	receiptMatches,
 	receiptPathFor,
 	resolveManagedScope,
 	retiredTargetKeys,
@@ -26,13 +29,18 @@ import {
 	fsyncCanonicalBinding,
 	matchesMigrationArtifactRoot,
 	openManagedCandidateForWrite,
+	prepareManagedSessionScopeForWriteSync,
 	restorePreparedArtifactRoot,
 } from "../../src/session/internal/managed-session-scope";
+import { ManagedSessionStorageTestHooks } from "../../src/session/internal/managed-session-storage";
 
 const temporaryDirectories: string[] = [];
 
 afterEach(async () => {
 	vi.restoreAllMocks();
+	ManagedSessionScopeTestHooks.platform = undefined;
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+	ManagedSessionStorageTestHooks.forcePathBacked = undefined;
 	await Promise.all(
 		temporaryDirectories.splice(0).map(directory => fs.rm(directory, { recursive: true, force: true })),
 	);
@@ -641,6 +649,392 @@ describe("managed session Windows durability", () => {
 		const retired = retiredTargetKeys(winScope);
 		expect(mayBeRetiredIn(retired, candidate)).toBe(true);
 		expect(isRetiredIn(retired, candidate)).toBe(true);
+	});
+
+	it("keeps a base-version Windows tombstone unresolved across a serial renumber", async () => {
+		const { cwd, scope } = await fixture();
+		const winScope = { ...scope, platform: "win32" as const };
+		const tombstoneDirectory = path.join(managedInternalDirectory(winScope), MANAGED_TOMBSTONES_DIRECTORY);
+		await fs.mkdir(tombstoneDirectory, { recursive: true });
+		const transcriptPath = path.join(cwd, "base-serial-tombstone.jsonl");
+		const identity = {
+			canonicalPath: transcriptPath,
+			sessionId: "base-serial-tombstone",
+			dev: 2222n,
+			ino: 9n,
+			nlink: 1n,
+			size: 12,
+			mtimeMs: 1,
+			mtimeNs: 5n,
+			ctimeNs: 6n,
+			sha256: "a".repeat(64),
+		};
+		const candidate = {
+			sessionId: "base-serial-tombstone",
+			path: transcriptPath,
+			cwd,
+			provenance: "legacy" as const,
+			identity,
+			migrationState: "legacy_unmigrated" as const,
+		};
+		await fs.writeFile(
+			path.join(tombstoneDirectory, "base-serial-tombstone.json"),
+			JSON.stringify({
+				schemaVersion: 2,
+				state: "retired",
+				scope: scopeDigest("win32", winScope.canonicalCwd),
+				targets: [
+					{
+						path: candidate.path,
+						sessionId: candidate.sessionId,
+						cwd,
+						identity: {
+							canonicalPath: identity.canonicalPath,
+							sessionId: identity.sessionId,
+							dev: "1111",
+							ino: identity.ino.toString(),
+							size: identity.size,
+							mtimeNs: identity.mtimeNs.toString(),
+							sha256: identity.sha256,
+						},
+					},
+				],
+			}),
+		);
+		const retired = retiredTargetKeys(winScope);
+		expect(mayBeRetiredIn(retired, candidate)).toBe(true);
+		expect(isRetiredIn(retired, candidate)).toBe(true);
+		const replacement = {
+			...candidate,
+			identity: { ...candidate.identity, sha256: "b".repeat(64) },
+		};
+		expect(mayBeRetiredIn(retired, replacement)).toBe(true);
+		expect(isRetiredIn(retired, replacement)).toBe(false);
+	});
+
+	it("does not mark a replacement-volume candidate retired from a volume-GUID tombstone", async () => {
+		const { cwd, scope } = await fixture();
+		const winScope = { ...scope, platform: "win32" as const };
+		const tombstoneDirectory = path.join(managedInternalDirectory(winScope), MANAGED_TOMBSTONES_DIRECTORY);
+		await fs.mkdir(tombstoneDirectory, { recursive: true });
+		const transcriptPath = path.join(cwd, "replacement-volume-tombstone.jsonl");
+		const identity = {
+			canonicalPath: transcriptPath,
+			sessionId: "replacement-volume-tombstone",
+			dev: 2222n,
+			ino: 10n,
+			nlink: 1n,
+			size: 12,
+			mtimeMs: 1,
+			mtimeNs: 7n,
+			ctimeNs: 8n,
+			sha256: "c".repeat(64),
+		};
+		const candidate = {
+			sessionId: "replacement-volume-tombstone",
+			path: transcriptPath,
+			cwd,
+			provenance: "legacy" as const,
+			identity,
+			migrationState: "legacy_unmigrated" as const,
+		};
+		await fs.writeFile(
+			path.join(tombstoneDirectory, "replacement-volume-tombstone.json"),
+			JSON.stringify({
+				schemaVersion: 2,
+				state: "retired",
+				scope: scopeDigest("win32", winScope.canonicalCwd),
+				targets: [
+					{
+						path: candidate.path,
+						sessionId: candidate.sessionId,
+						cwd,
+						volumeGuid: "\\\\?\\volume{11111111-2222-3333-4444-555555555555}",
+						identity: {
+							canonicalPath: identity.canonicalPath,
+							sessionId: identity.sessionId,
+							dev: "1111",
+							ino: identity.ino.toString(),
+							size: identity.size,
+							mtimeNs: identity.mtimeNs.toString(),
+							sha256: identity.sha256,
+						},
+					},
+				],
+			}),
+		);
+		const retired = retiredTargetKeys(winScope);
+		expect(mayBeRetiredIn(retired, candidate)).toBe(false);
+		expect(isRetiredIn(retired, candidate)).toBe(false);
+	});
+
+	it("matches a base-version committed receipt after Windows device normalization", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const sourcePath = path.join(legacy, "base-committed-receipt.jsonl");
+		const destinationPath = path.join(scope.directoryPath, "base-committed-receipt.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(scope.directoryPath, { recursive: true });
+		const bytes = transcript("base-committed-receipt", cwd);
+		await fs.writeFile(sourcePath, bytes);
+		await fs.writeFile(destinationPath, bytes);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const lstatSync = syncFs.lstatSync.bind(syncFs);
+		const fstatSync = syncFs.fstatSync.bind(syncFs);
+		const signed = (stat: syncFs.BigIntStats) =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as syncFs.BigIntStats;
+		let receiptFile = "";
+		const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+			target: syncFs.PathLike,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = lstatSync(target, options) as syncFs.BigIntStats;
+			const resolved = path.resolve(String(target));
+			if (
+				typeof stat.dev !== "bigint" ||
+				(resolved !== path.resolve(sourcePath) &&
+					resolved !== path.resolve(destinationPath) &&
+					(receiptFile === "" || resolved !== path.resolve(receiptFile)))
+			)
+				return stat;
+			return signed(stat);
+		}) as typeof syncFs.lstatSync);
+		const fstat = vi.spyOn(syncFs, "fstatSync").mockImplementation(((
+			fd: number,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = fstatSync(fd, options) as syncFs.BigIntStats;
+			return typeof stat.dev !== "bigint" || !stat.isFile() ? stat : signed(stat);
+		}) as typeof syncFs.fstatSync);
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			const source = inspectCandidate(sourcePath, "legacy");
+			const destination = inspectCandidate(destinationPath, "v2");
+			if ("code" in source || "code" in destination) throw new Error("Expected inspected receipt candidates");
+			const winScope = { ...scope, platform: "win32" as const };
+			const legacyOperation = legacyStableOperationName(source);
+			if (!legacyOperation) throw new Error("Missing legacy operation name");
+			const receipt = receiptPathFor(winScope, source, "committed", legacyOperation);
+			receiptFile = receipt;
+			await fs.mkdir(path.dirname(receipt), { recursive: true });
+			const legacyDev = "18446744073709551615";
+			await fs.writeFile(
+				receipt,
+				`${JSON.stringify({
+					schemaVersion: 2,
+					state: "committed",
+					policy: "copy-retain",
+					scope: scopeDigest(winScope.platform, winScope.canonicalCwd),
+					source: {
+						path: source.path,
+						sessionId: source.sessionId,
+						header: { id: source.sessionId, cwd: source.cwd },
+						identity: {
+							dev: legacyDev,
+							ino: source.identity.ino.toString(),
+							size: source.identity.size,
+							mtimeNs: source.identity.mtimeNs.toString(),
+						},
+						sha256: source.identity.sha256,
+					},
+					destination: {
+						path: destination.path,
+						sessionId: destination.sessionId,
+						header: { id: destination.sessionId, cwd: destination.cwd },
+						identity: {
+							dev: legacyDev,
+							ino: destination.identity.ino.toString(),
+							size: destination.identity.size,
+							mtimeNs: destination.identity.mtimeNs.toString(),
+						},
+						sha256: destination.identity.sha256,
+					},
+					artifactManifest: [],
+				})}\n`,
+			);
+			expect(receiptMatches(receipt, source, destination, winScope)).toBe(true);
+			const canonicalIdentity = native.canonicalExistingDirectoryIdentity;
+			const canonical = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+				const identity = canonicalIdentity(pathname);
+				return identity.ok ? { ...identity, platform: "win32" } : identity;
+			});
+			try {
+				const listed = listManagedCandidates(winScope);
+				expect(listed.kind).toBe("complete");
+				if (listed.kind !== "complete") return;
+				expect(
+					listed.owned.map(candidate => [candidate.provenance, candidate.path, candidate.migrationState]),
+				).toEqual([["v2", destination.path, "migrated_v2"]]);
+			} finally {
+				canonical.mockRestore();
+			}
+		} finally {
+			lstat.mockRestore();
+			fstat.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("recovers a base-version detached receipt after a verified Windows serial change", async () => {
+		const interrupted = await interruptedArtifactMigration("base-serial-verified", "clean");
+		vi.restoreAllMocks();
+		const resolved = resolveManagedScope({
+			cwd: interrupted.cwd,
+			agentDir: interrupted.agentDir,
+			sessionsRoot: interrupted.sessionsRoot,
+		});
+		if (resolved.kind !== "resolved") throw new Error(resolved.message);
+		const scope = resolved.scope;
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const oldDev = syncFs.lstatSync(scope.directoryPath, { bigint: true }).dev;
+		const newDev = oldDev + 1n;
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = syncFs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+			const lstatSync = syncFs.lstatSync.bind(syncFs);
+			const fstatSync = syncFs.fstatSync.bind(syncFs);
+			const openSync = syncFs.openSync.bind(syncFs);
+			const legacyDirectoryPath = path.dirname(interrupted.source);
+			const underShiftedPath = (target: unknown): boolean => {
+				const resolved = path.resolve(String(target));
+				return (
+					resolved === path.resolve(scope.directoryPath) ||
+					resolved.startsWith(`${path.resolve(scope.directoryPath)}${path.sep}`) ||
+					resolved === path.resolve(legacyDirectoryPath) ||
+					resolved.startsWith(`${path.resolve(legacyDirectoryPath)}${path.sep}`)
+				);
+			};
+			const shifted = (stat: syncFs.BigIntStats): syncFs.BigIntStats =>
+				Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: stat.dev + 1n });
+			const descriptors = new Map<number, string>();
+			const open = vi.spyOn(syncFs, "openSync").mockImplementation(((
+				target: syncFs.PathLike,
+				flags: syncFs.OpenMode,
+				mode?: syncFs.Mode,
+			) => {
+				const fd = openSync(target, flags, mode);
+				descriptors.set(fd, path.resolve(String(target)));
+				return fd;
+			}) as typeof syncFs.openSync);
+			const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+				target: syncFs.PathLike,
+				options?: syncFs.StatSyncOptions,
+			) => {
+				const stat = lstatSync(target, options) as syncFs.BigIntStats;
+				return typeof stat.dev === "bigint" && underShiftedPath(target) ? shifted(stat) : stat;
+			}) as typeof syncFs.lstatSync);
+			const fstat = vi.spyOn(syncFs, "fstatSync").mockImplementation(((
+				fd: number,
+				options?: syncFs.StatSyncOptions,
+			) => {
+				const stat = fstatSync(fd, options) as syncFs.BigIntStats;
+				return typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(fd) ?? "") ? shifted(stat) : stat;
+			}) as typeof syncFs.fstatSync);
+			const snapshotDirectoryTree = native.snapshotDirectoryTree;
+			const snapshot = vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(pathname => {
+				const observed = snapshotDirectoryTree(pathname);
+				if (!observed.ok || !observed.snapshot) return observed;
+				return {
+					ok: true,
+					snapshot: {
+						...observed.snapshot,
+						rootDev: newDev.toString(),
+						entries: observed.snapshot.entries.map(entry => ({ ...entry, dev: newDev.toString() })),
+					},
+				};
+			});
+			const restore = vi.spyOn(native, "exactRestore").mockImplementation((source, destination) => {
+				syncFs.renameSync(source, destination);
+				return { ok: true } as ReturnType<typeof native.exactRestore>;
+			});
+			try {
+				expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+				const current = bindManagedCandidateDigest({
+					...interrupted.candidate,
+					identity: { ...interrupted.candidate.identity, dev: newDev },
+				});
+				if (!current) throw new Error("Missing bound legacy candidate");
+				restorePreparedArtifactRoot(scope, current);
+				expect(syncFs.existsSync(interrupted.artifacts)).toBe(true);
+				expect(syncFs.readFileSync(path.join(interrupted.artifacts, "payload.txt"), "utf8")).toBe("authoritative");
+			} finally {
+				open.mockRestore();
+				lstat.mockRestore();
+				fstat.mockRestore();
+				snapshot.mockRestore();
+				restore.mockRestore();
+			}
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+		}
+	});
+
+	it("fails closed when a base-version detached receipt crosses an unverified serial change", async () => {
+		const interrupted = await interruptedArtifactMigration("base-serial-unverified", "clean");
+		const resolved = resolveManagedScope({
+			cwd: interrupted.cwd,
+			agentDir: interrupted.agentDir,
+			sessionsRoot: interrupted.sessionsRoot,
+		});
+		if (resolved.kind !== "resolved") throw new Error(resolved.message);
+		const current = bindManagedCandidateDigest(interrupted.candidate);
+		if (!current) throw new Error("Missing bound legacy candidate");
+		const oldDev = current.identity.dev === 987_654_321n ? 123_456_789n : 987_654_321n;
+		const oldReceipt = path.join(
+			path.dirname(interrupted.receipt),
+			`${stableOperationName({ ...current, identity: { ...current.identity, dev: oldDev } })}.detached.json`,
+		);
+		await fs.rename(interrupted.receipt, oldReceipt);
+		const record = JSON.parse(await fs.readFile(oldReceipt, "utf8")) as {
+			source: { identity: { dev: string } };
+			sourceArtifactQuarantine?: { identity?: { dev?: string; parentDev?: string } };
+		};
+		record.source.identity.dev = oldDev.toString();
+		if (record.sourceArtifactQuarantine?.identity) {
+			record.sourceArtifactQuarantine.identity.dev = oldDev.toString();
+			record.sourceArtifactQuarantine.identity.parentDev = oldDev.toString();
+		}
+		await fs.writeFile(oldReceipt, `${JSON.stringify(record)}\n`);
+		const previousPlatform = ManagedSessionScopeTestHooks.platform;
+		ManagedSessionScopeTestHooks.platform = "win32";
+		try {
+			expect(() => restorePreparedArtifactRoot(resolved.scope, current)).toThrow("durability_failed");
+		} finally {
+			ManagedSessionScopeTestHooks.platform = previousPlatform;
+		}
+	});
+
+	it("fails closed when a detached artifact root remains without any receipt", async () => {
+		const interrupted = await interruptedArtifactMigration("base-serial-orphan", "clean");
+		const resolved = resolveManagedScope({
+			cwd: interrupted.cwd,
+			agentDir: interrupted.agentDir,
+			sessionsRoot: interrupted.sessionsRoot,
+		});
+		if (resolved.kind !== "resolved") throw new Error(resolved.message);
+		const current = bindManagedCandidateDigest(interrupted.candidate);
+		if (!current) throw new Error("Missing bound legacy candidate");
+		await fs.rm(path.dirname(interrupted.receipt), { recursive: true, force: true });
+		const previousPlatform = ManagedSessionScopeTestHooks.platform;
+		ManagedSessionScopeTestHooks.platform = "win32";
+		try {
+			expect(() => restorePreparedArtifactRoot(resolved.scope, current)).toThrow("durability_failed");
+		} finally {
+			ManagedSessionScopeTestHooks.platform = previousPlatform;
+		}
 	});
 
 	it("derives the base-version receipt key for a high-bit Windows device", async () => {

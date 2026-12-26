@@ -866,7 +866,10 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 		// A committed receipt is keyed by its legacy source alone and names exactly one
 		// destination path, and `receiptMatches` rejects every other destination. Read
 		// each source's receipt once instead of once per (source, v2 destination) pair.
-		const receipts = new Map<ListedManagedCandidate, { source: ManagedCandidate; destinationPath: string }>();
+		const receipts = new Map<
+			ListedManagedCandidate,
+			{ source: ManagedCandidate; destinationPath: string; receiptPath: string }
+		>();
 		const pairable =
 			visible.some(candidate => candidate.provenance === "v2") &&
 			visible.some(candidate => candidate.provenance === "legacy");
@@ -876,8 +879,9 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 			if (receiptSources !== undefined && !receiptSources.has(receiptSourceKey(source))) continue;
 			const bound = digested(source);
 			if (!bound) continue;
-			const destinationPath = receiptDestinationPath(receiptPathFor(scope, bound));
-			if (destinationPath !== undefined) receipts.set(source, { source: bound, destinationPath });
+			const receiptPath = committedReceiptPath(scope, bound);
+			const destinationPath = receiptDestinationPath(receiptPath);
+			if (destinationPath !== undefined) receipts.set(source, { source: bound, destinationPath, receiptPath });
 		}
 		const migratedTo = (source: ListedManagedCandidate, destination: ListedManagedCandidate): boolean => {
 			const receipt = receipts.get(source);
@@ -885,7 +889,7 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 				receipt !== undefined &&
 				destination.provenance === "v2" &&
 				receipt.destinationPath === destination.path &&
-				receiptMatches(receiptPathFor(scope, receipt.source), receipt.source, destination, scope)
+				receiptMatches(receipt.receiptPath, receipt.source, destination, scope)
 			);
 		};
 		// A candidate that changed before its digest could be bound proves neither
@@ -976,6 +980,32 @@ export function receiptPathFor(
 	return path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY, `${operationName}${suffix}.json`);
 }
 
+function receiptDevicePlatform(scope: ManagedScope): NodeJS.Platform {
+	return scope.platform === "win32" ? "win32" : "linux";
+}
+
+/** Normalize a persisted device string so base sign-extended Windows values match the live u32 id. */
+function canonicalPersistedReceiptDevice(value: unknown, platform: NodeJS.Platform): string | undefined {
+	if (typeof value !== "string" || !/^-?(0|[1-9][0-9]*)$/u.test(value)) return undefined;
+	try {
+		return canonicalPersistedDeviceId(BigInt(value), platform).toString();
+	} catch {
+		return undefined;
+	}
+}
+
+/** Resolve a committed receipt by its current name, falling back to the base sign-extended Windows name. */
+function committedReceiptPath(scope: ManagedScope, candidate: ManagedCandidate): string {
+	const current = receiptPathFor(scope, candidate);
+	if (fs.existsSync(current)) return current;
+	const legacyOperation = legacyStableOperationName(candidate);
+	if (legacyOperation !== undefined) {
+		const legacy = receiptPathFor(scope, candidate, "committed", legacyOperation);
+		if (fs.existsSync(legacy)) return legacy;
+	}
+	return current;
+}
+
 /** Destination path a readable receipt names, or `undefined` when the receipt cannot match any destination. */
 function receiptDestinationPath(receiptPath: string): string | undefined {
 	try {
@@ -1034,6 +1064,7 @@ function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | und
 		files.push({ entry, size });
 	}
 	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
+	const platform = receiptDevicePlatform(scope);
 	for (const { entry, size } of files) {
 		try {
 			const value: unknown = JSON.parse(captureManagedFileNoFollowBounded(entry, size).bytes.toString("utf8"));
@@ -1058,7 +1089,9 @@ function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | und
 			}
 			const source = record.source;
 			const recorded = source?.identity;
-			keys.add(JSON.stringify([source?.path, recorded?.dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]));
+			const dev = canonicalPersistedReceiptDevice(recorded?.dev, platform);
+			if (dev === undefined) continue;
+			keys.add(JSON.stringify([source?.path, dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]));
 		} catch (error) {
 			// A receipt that grew past its listed size may still match; look it up by name.
 			if ((error as Error).message === "artifact_capacity_exceeded") return undefined;
@@ -1134,18 +1167,23 @@ export function receiptMatches(
 			record.source?.sha256 !== source.identity.sha256
 		)
 			return false;
+		const platform = receiptDevicePlatform(scope);
 		const exact = (
 			recorded: { dev?: unknown; ino?: unknown; size?: unknown; mtimeNs?: unknown } | undefined,
 			candidate: ListedManagedCandidate,
 		): boolean =>
-			recorded?.dev === String(candidate.identity.dev) &&
+			recorded !== undefined &&
+			canonicalPersistedReceiptDevice(recorded.dev, platform) === String(candidate.identity.dev) &&
 			recorded.ino === String(candidate.identity.ino) &&
 			recorded.size === candidate.identity.size &&
 			recorded.mtimeNs === String(candidate.identity.mtimeNs);
 		const lineage = (
 			recorded: { dev?: unknown; ino?: unknown } | undefined,
 			candidate: ListedManagedCandidate,
-		): boolean => recorded?.dev === String(candidate.identity.dev) && recorded.ino === String(candidate.identity.ino);
+		): boolean =>
+			recorded !== undefined &&
+			canonicalPersistedReceiptDevice(recorded.dev, platform) === String(candidate.identity.dev) &&
+			recorded.ino === String(candidate.identity.ino);
 		const sourceSnapshot = captureManagedFileNoFollow(source.path);
 		const destinationSnapshot = captureManagedFileNoFollow(destination.path);
 		const appendLineage =
@@ -1208,6 +1246,7 @@ export function receiptMatches(
 						tree: cleanupTree,
 					},
 					path.dirname(source.path),
+					platform,
 				));
 		return (
 			record.schemaVersion === 2 &&
@@ -1492,6 +1531,12 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 				const digests = keys.get(key) ?? new Set<string>();
 				digests.add(identity.sha256);
 				keys.set(key, digests);
+				if (platform === "win32" && identity.volumeGuid === undefined) {
+					const unresolvedKey = unresolvedWindowsRetiredIdentityKey(identity.stat);
+					const unresolved = keys.get(unresolvedKey) ?? new Set<string>();
+					unresolved.add(identity.sha256);
+					keys.set(unresolvedKey, unresolved);
+				}
 			}
 		}
 	} catch {
@@ -1500,14 +1545,36 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 	return keys;
 }
 
+/**
+ * A base-version Windows tombstone persisted no volume GUID, so a device mismatch
+ * cannot be proven to be the same volume's serial renumbering. Keep that candidate
+ * unresolved: listing hides it from the resume inventory, while this key grants no
+ * cleanup or rebind authority outside tombstone-key comparisons.
+ */
+function unresolvedWindowsRetiredIdentityKey(identity: RetiredTargetStatIdentity): string {
+	return JSON.stringify([
+		identity[0],
+		identity[1],
+		identity[2],
+		identity[3],
+		"*",
+		identity[5],
+		identity[6],
+		identity[7],
+	]);
+}
+
 /** Whether a tombstone names this candidate's identity apart from its digest, so retirement depends on the digest. */
 export function mayBeRetiredIn(retired: RetiredTargets, candidate: ListedManagedCandidate): boolean {
-	return retired.has(retiredIdentityKey(candidateRetiredStatIdentity(candidate)));
+	const identity = candidateRetiredStatIdentity(candidate);
+	return retired.has(retiredIdentityKey(identity)) || retired.has(unresolvedWindowsRetiredIdentityKey(identity));
 }
 
 export function isRetiredIn(retired: RetiredTargets, candidate: ManagedCandidate): boolean {
+	const identity = candidateRetiredStatIdentity(candidate);
 	return (
-		retired.get(retiredIdentityKey(candidateRetiredStatIdentity(candidate)))?.has(candidate.identity.sha256) ?? false
+		(retired.get(retiredIdentityKey(identity))?.has(candidate.identity.sha256) ?? false) ||
+		(retired.get(unresolvedWindowsRetiredIdentityKey(identity))?.has(candidate.identity.sha256) ?? false)
 	);
 }
 
@@ -1630,9 +1697,11 @@ export function cleanupAuthorityMatches(
 			path.dirname(cleanup.retainedPath) !== parent ||
 			!stat.isDirectory() ||
 			stat.isSymbolicLink() ||
-			stat.dev !== cleanup.identity.dev ||
+			canonicalPersistedDeviceId(stat.dev, platform) !==
+				canonicalPersistedDeviceId(cleanup.identity.dev, platform) ||
 			stat.ino !== cleanup.identity.ino ||
-			parentStat.dev !== cleanup.identity.parentDev ||
+			canonicalPersistedDeviceId(parentStat.dev, platform) !==
+				canonicalPersistedDeviceId(cleanup.identity.parentDev, platform) ||
 			parentStat.ino !== cleanup.identity.parentIno
 		)
 			return false;
@@ -1645,7 +1714,8 @@ export function cleanupAuthorityMatches(
 			!snapshot.snapshot ||
 			!observedRoot ||
 			(platform === "win32"
-				? observedRoot.dev !== cleanup.identity.dev.toString() ||
+				? canonicalPersistedReceiptDevice(observedRoot.dev, platform) !==
+						canonicalPersistedDeviceId(cleanup.identity.dev, platform).toString() ||
 					observedRoot.ino !== cleanup.identity.ino.toString() ||
 					BigInt(observedRoot.size) !== cleanup.identity.size ||
 					BigInt(observedRoot.mtimeNs) !== cleanup.identity.mtimeNs
