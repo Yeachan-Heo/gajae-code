@@ -411,10 +411,17 @@ describe("notification settings controller adapter", () => {
 			const events: string[] = [];
 			let sessionRunning = true;
 			const controller = {
+				syncProviderReplyCredentials: async (_context: unknown, options?: { exclude?: string }) => {
+					events.push("revoke");
+					expect(options).toEqual({ exclude: "telegram" });
+					expect(settings.getNotificationSettingsSnapshot().telegram.chatId).not.toBe("chat");
+					expect(settings.getNotificationSettingsSnapshot().telegram.enabled).not.toBe(false);
+				},
 				reconcileCurrentSession: async () => {
 					events.push("reconcile");
 					expect(settings.getNotificationSettingsSnapshot().telegram.enabled).toBe(false);
 					expect(settings.getNotificationSettingsSnapshot().telegram.botToken).toBe(TOKEN);
+					expect(settings.getNotificationSettingsSnapshot().telegram.chatId).toBe("chat");
 					if (scenario === "throw" || scenario === "both" || scenario === "fence") throw new Error(TOKEN);
 					if (scenario === "failed") return { outcome: "failed", status: sessionStatus() };
 					sessionRunning = false;
@@ -476,8 +483,8 @@ describe("notification settings controller adapter", () => {
 				expect(result.message).toContain("current-session reconciliation failed and settings observer failed");
 			expect(events).toEqual(
 				scenario === "failed" || scenario === "throw" || scenario === "both" || scenario === "fence"
-					? ["reconcile", "fence", "notify"]
-					: ["reconcile", "notify"],
+					? ["revoke", "reconcile", "fence", "notify"]
+					: ["revoke", "reconcile", "notify"],
 			);
 			const reopened = await Settings.loadForScope({ cwd: dir, agentDir: dir });
 			expect(reopened.getNotificationSettingsSnapshot().telegram.botToken).toBe(TOKEN);
