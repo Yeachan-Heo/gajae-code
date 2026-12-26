@@ -203,23 +203,33 @@ describe("Astra video_read", () => {
 		}
 	});
 	it("rejects a forced video_read tool choice before HTTP and leaves auto tool choice unaffected", async () => {
+		const videoTool = {
+			name: "video_read",
+			description: "Inspect videos",
+			parameters: { type: "object", properties: {} },
+		} as Tool;
 		let fetchCalls = 0;
-		const reply = await streamOpenAIResponses(
-			model,
-			{ messages: [user] },
-			{
-				apiKey: "test-key",
-				requestMaxRetries: 0,
-				toolChoice: { type: "tool", name: "video_read" },
-				fetch: (async (_url: unknown, _init?: RequestInit) => {
-					fetchCalls++;
-					return Response.json({ error: { message: "unexpected request" } }, { status: 500 });
-				}) as typeof fetch,
-			},
-		).result();
-		expect(reply.stopReason).toBe("error");
-		expect(reply.errorMessage).toContain("video_read");
-		expect(fetchCalls).toBe(0);
+		for (const viaHook of [false, true]) {
+			const reply = await streamOpenAIResponses(
+				{ ...model, compat: { ...model.compat, toolChoiceSupport: "auto" } },
+				{ messages: [user], tools: [videoTool] },
+				{
+					apiKey: "test-key",
+					requestMaxRetries: 0,
+					toolChoice: viaHook ? "auto" : { type: "tool", name: "video_read" },
+					onPayload: viaHook
+						? payload => ({ ...(payload as object), tool_choice: { type: "function", name: "video_read" } })
+						: undefined,
+					fetch: (async (_url: unknown, _init?: RequestInit) => {
+						fetchCalls++;
+						return Response.json({ error: { message: "unexpected request" } }, { status: 500 });
+					}) as typeof fetch,
+				},
+			).result();
+			expect(reply.stopReason).toBe("error");
+			expect(reply.errorMessage).toContain("video_read");
+			expect(fetchCalls).toBe(0);
+		}
 
 		expect(() =>
 			buildParams(
@@ -234,11 +244,6 @@ describe("Astra video_read", () => {
 			mapOpenAIResponsesToolChoiceForTools({ type: "function", function: { name: "video_read" } }, [], model),
 		).toThrow(/video_read/);
 
-		const videoTool = {
-			name: "video_read",
-			description: "Inspect videos",
-			parameters: { type: "object", properties: {} },
-		} as Tool;
 		const { params: auto } = buildParams(
 			model,
 			{ messages: [user], tools: [videoTool] },

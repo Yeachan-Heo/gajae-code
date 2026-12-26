@@ -394,6 +394,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			}
 			// A payload hook can change the wire model, remove tools or replace the entire
 			// input. Recheck the actual outgoing request, not the pre-hook snapshot.
+			rejectVideoReadToolChoice(params.tool_choice);
 			let videoReadOffered = false;
 			const nativeTool = params.tools?.find(tool => (tool.type as string) === "video_read");
 			if (nativeTool || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))) {
@@ -812,7 +813,7 @@ export function buildParams(
 	// TODO: openai responses has no top-level `frequency_penalty` field as of the current SDK;
 	// `StreamOptions.frequencyPenalty` is intentionally dropped for this provider.
 
-	if (!context.tools) rejectVideoReadToolChoice(mapToOpenAIResponsesToolChoice(options?.toolChoice));
+	rejectVideoReadToolChoice(mapToOpenAIResponsesToolChoice(options?.toolChoice));
 	if (context.tools) {
 		params.tools = convertTools(context.tools, supportsStrictMode(model), model);
 		if (options?.toolChoice) {
@@ -1012,8 +1013,8 @@ export function supportsFreeformApplyPatch(model: Model<"openai-responses">): bo
 	return model.applyPatchToolType === "freeform";
 }
 
-function rejectVideoReadToolChoice(choice: OpenAIResponsesToolChoice): void {
-	if (choice && typeof choice !== "string" && choice.name === "video_read") {
+function rejectVideoReadToolChoice(choice: unknown): void {
+	if (choice && typeof choice === "object" && "name" in choice && choice.name === "video_read") {
 		throw new Error(
 			'OpenAI Responses does not support forcing "video_read" via tool_choice; it is a native client tool, not a named function choice',
 		);
