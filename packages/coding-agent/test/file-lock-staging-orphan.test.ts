@@ -404,6 +404,51 @@ test("reaper skips a hostless legacy staging name even after its PID is proven d
 	expect(await fs.exists(legacyStaging)).toBe(true);
 });
 
+test.each([
+	"alive",
+	"EPERM",
+	"EINVAL",
+	"revived",
+] as const)("hostless reaper opens info only after a dead PID probe and rechecks before removal (%s)", async kind => {
+	const { file, staging } = await legacyFixture();
+	const info = path.join(staging, "info");
+	await fs.writeFile(info, JSON.stringify({ pid: DEAD_PID, timestamp: 1, owner_host_id: LOCAL_HOST_ID }));
+	let probes = 0;
+	vi.spyOn(process, "kill").mockImplementation(pid => {
+		if (pid !== DEAD_PID) return true;
+		probes++;
+		if (kind === "revived" && probes === 1) throw Object.assign(new Error("dead"), { code: "ESRCH" });
+		if (kind === "EPERM" || kind === "EINVAL") throw Object.assign(new Error(kind), { code: kind });
+		return true;
+	});
+	const open = vi.spyOn(syncFs, "openSync");
+	const read = vi.spyOn(syncFs, "readSync");
+	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
+	const revived = kind === "revived";
+	expect(probes).toBe(revived ? 2 : 1);
+	expect(open.mock.calls.filter(([name]) => name === info)).toHaveLength(revived ? 1 : 0);
+	expect(read).toHaveBeenCalledTimes(revived ? 1 : 0);
+	expect(summary.removed).toEqual([]);
+	if (revived) expect(summary.retained[0]?.reason).toBe("live_staging_name_owner");
+	else expect(summary.retained).toEqual([]);
+	expect(await fs.exists(staging)).toBe(true);
+});
+
+test("hostless reaper skips oversized local info before opening it", async () => {
+	const { file, staging } = await legacyFixture();
+	const info = path.join(staging, "info");
+	const owner = JSON.stringify({ pid: DEAD_PID, timestamp: 1, owner_host_id: LOCAL_HOST_ID });
+	await fs.writeFile(info, owner.padEnd(1024 * 1024));
+	deadPid();
+	const open = vi.spyOn(syncFs, "openSync");
+	expect(await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID })).toEqual({
+		removed: [],
+		retained: [],
+	});
+	expect(open.mock.calls.some(([name]) => name === info)).toBe(false);
+	expect(await fs.exists(staging)).toBe(true);
+});
+
 test("reaper reaps a hostless legacy staging name with a matching local owner record", async () => {
 	const { file, staging } = await legacyFixture("missing");
 	await Bun.write(
@@ -449,7 +494,7 @@ test("reaper skips a hostless legacy staging name with a local owner record when
 	expect(await fs.exists(staging)).toBe(true);
 });
 
-test("rotates past a full batch of unverified hostless names without probing their pids", async () => {
+test("rotates past a full batch of unverified hostless names even when their pids are dead", async () => {
 	const { root, file, staging } = await legacyFixture("missing");
 	await fs.rm(staging, { recursive: true });
 	const unsubstantiatedPid = 424242;
@@ -473,19 +518,18 @@ test("rotates past a full batch of unverified hostless names without probing the
 		JSON.stringify({ pid: DEAD_PID, timestamp: 1, owner_host_id: LOCAL_HOST_ID }),
 	);
 	const kill = vi.spyOn(process, "kill").mockImplementation(pid => {
-		if (pid === DEAD_PID) throw Object.assign(new Error("dead"), { code: "ESRCH" });
-		if (pid === unsubstantiatedPid) throw new Error("unsubstantiated hostless candidate pid must not be probed");
+		if (pid === DEAD_PID || pid === unsubstantiatedPid) throw Object.assign(new Error("dead"), { code: "ESRCH" });
 		return true;
 	});
 
 	vi.spyOn(crypto, "randomInt").mockImplementation(() => 0);
 	const first = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
 	expect(first).toEqual({ removed: [], retained: [] });
+	expect(kill.mock.calls.filter(([pid]) => pid === unsubstantiatedPid)).toHaveLength(64);
 	expect(await fs.exists(target)).toBe(true);
 	const summary = await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID });
 	expect(summary.removed).toEqual([target]);
 	expect(summary.retained).toEqual([]);
-	expect(kill.mock.calls.filter(([pid]) => pid === unsubstantiatedPid)).toEqual([]);
 	expect(await fs.exists(target)).toBe(false);
 	expect((await fs.readdir(root)).filter(entry => entry.includes(".pending."))).toHaveLength(64);
 });
@@ -690,7 +734,7 @@ test.each(["missing", "empty"] as const)("acquisition retains old legacy UUID st
 	expect(await fs.exists(staging)).toBe(true);
 });
 
-test("acquisition skips an aged hostless legacy staging backlog without probing its pids", async () => {
+test("acquisition probes only one batch of an aged hostless legacy staging backlog", async () => {
 	const { file, staging } = await legacyFixture("empty");
 	await fs.rm(staging, { recursive: true });
 	const entries: string[] = [];
@@ -708,7 +752,7 @@ test("acquisition skips an aged hostless legacy staging backlog without probing 
 	});
 
 	expect(await withFileLock(file, async () => "acquired", { ownerHostId: LOCAL_HOST_ID })).toBe("acquired");
-	expect(kill.mock.calls.filter(([pid]) => pid === DEAD_PID)).toEqual([]);
+	expect(kill.mock.calls.filter(([pid]) => pid === DEAD_PID)).toHaveLength(64);
 	expect(await Promise.all(entries.map(entry => fs.exists(entry)))).toEqual(Array(80).fill(true));
 	expect(await reapOrphanedLockStagingDirs(`${file}.lock`, { ownerHostId: LOCAL_HOST_ID })).toEqual({
 		removed: [],

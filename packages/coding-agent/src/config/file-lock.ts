@@ -1183,12 +1183,27 @@ export function isLockInfoChangingError(error: unknown): boolean {
  * STATUS_ACCESS_DENIED, so the descriptor must never stay open across an await, where
  * its lifetime would depend on this process's event-loop latency.
  */
-function readLockInfoFileWithoutYielding(infoPath: string, expected: LockInfoFileState): Buffer | null {
+function readLockInfoFileWithoutYielding(
+	infoPath: string,
+	expected: LockInfoFileState,
+	staging: boolean,
+): Buffer | null {
+	// Bound every staging observation, including the re-reads during exact removal.
+	if (staging && expected.size > BigInt(MAX_FILE_LOCK_REMOVAL_RECORD_BYTES)) return null;
 	const fd = fsSync.openSync(infoPath, LOCK_INFO_OPEN_FLAGS);
 	try {
 		const opened = lockInfoFileState(fsSync.fstatSync(fd, { bigint: true }));
 		if (!opened || !sameLockInfoFileState(expected, opened)) return null;
-		const bytes = fsSync.readFileSync(fd);
+		let bytes: Buffer;
+		if (staging) {
+			// A concurrent append must not turn a small stat into an unbounded read.
+			bytes = Buffer.alloc(Number(opened.size) + 1);
+			const count = fsSync.readSync(fd, bytes, 0, bytes.length, 0);
+			if (count !== bytes.length - 1) return null;
+			bytes = bytes.subarray(0, count);
+		} else {
+			bytes = fsSync.readFileSync(fd);
+		}
 		const afterRead = lockInfoFileState(fsSync.fstatSync(fd, { bigint: true }));
 		if (!afterRead || !sameLockInfoFileState(expected, afterRead)) return null;
 		return bytes;
@@ -1206,7 +1221,8 @@ async function readLockInfoObservation(lockPath: string): Promise<LockInfoObserv
 		const initial = await lockInfoPathState(lockPath);
 		if (!initial) return null;
 		const ownerPath = path.join(lockPath, ...initial.ownerRelativePath.split("/"));
-		const bytes = readLockInfoFileWithoutYielding(ownerPath, initial.file);
+		const staging = fileLockStagingOwner(path.basename(lockPath)) !== null;
+		const bytes = readLockInfoFileWithoutYielding(ownerPath, initial.file, staging);
 		if (!bytes) return null;
 		// The descriptor's file kept the initial identity throughout the read; the path
 		// must still name that same root and file afterwards.
@@ -4720,9 +4736,8 @@ function fileLockStagingOwner(name: string): FileLockStagingOwner | null {
  * A legacy hostless name cannot prove which host owns its PID. The opportunistic
  * acquisition reaper classifies these by name and inspects only a bounded batch;
  * a selected entry is eligible only when its persisted info record proves a current
- * or previous local host. Unverified entries count toward the batch but never
- * trigger a PID probe or removal. Direct inspection stays
- * fail-closed when the hostless name has no verifiable local owner record.
+ * or previous local host. Unverified entries count toward the batch but a dead
+ * name PID alone never authorizes removal.
  */
 function fileLockStagingOwnerIsHostlessLegacy(owner: FileLockStagingOwner): boolean {
 	return owner.legacy && owner.ownerHostIdHash === undefined;
@@ -4738,6 +4753,10 @@ async function fileLockStagingHostlessLegacyHasLocalOwner(
 	previousOwnerHostIds: readonly string[],
 ): Promise<boolean> {
 	if (ownerHostId === undefined) return false;
+	// Opening info can block a live publisher's rename on Windows. This probe only
+	// vetoes reads; inspection must independently recheck liveness and ownership.
+	const pid = fileLockStagingOwnerPid(path.basename(stagingPath));
+	if (pid === null || ownerLiveness(pid) !== "dead") return false;
 	let info: LockInfo | null;
 	try {
 		info = (await readFileLockObservationForGc(stagingPath))?.info ?? null;
