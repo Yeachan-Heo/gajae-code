@@ -5171,18 +5171,33 @@ export class TUI extends Container {
 		return Math.max(0, height - suffixLineCount - noticeRows);
 	}
 
-	#reconcileHistoryBoundary(rows: string[], leading: number, prefix: number, boundary: number): void {
+	#reconcileHistoryBoundary(
+		rows: string[],
+		leading: number,
+		prefix: number,
+		boundary: number,
+		bodyStart: number | undefined,
+	): void {
 		const previous = this.#liveTailActive ? this.#liveAdmissionRows : this.#durableRawLines;
 		const limit = Math.min(prefix, boundary);
-		let shared = 0;
-		while (shared < limit && previous[shared] === rows[leading + shared]) shared++;
-		// A rebuilt header may have several rows. Only preserve a matching body
-		// that crosses the boundary and continues to the end of the transcript;
-		// a single separator before a different reply is not proof of admission.
-		if (shared === 0 && prefix > boundary && previous.length === rows.length) {
-			let start = prefix;
-			while (start > 0 && previous[start - 1] === rows[leading + start - 1]) start--;
-			if (start < boundary) return;
+		const matches = (row: number) => previous[row] === rows[leading + row];
+		// Direct children above the registered transcript are chrome. Rebuilding
+		// them does not invalidate the body already recorded at the same offset.
+		let shared = Math.min(bodyStart ?? 0, limit);
+		while (shared < limit && matches(shared)) shared++;
+		// Without an anchor, only recognize an in-place prefix edit if the
+		// unchanged run that follows it contains body text, not just padding.
+		// Stop at the next change, even if the end of the frame matches again.
+		if (bodyStart === undefined && shared < limit && prefix > boundary && previous.length === rows.length) {
+			let start = shared;
+			while (start < limit && !matches(start)) start++;
+			let end = start;
+			let hasText = false;
+			while (end < limit && matches(end)) {
+				hasText ||= Bun.stripANSI(previous[end]!).trim().length > 0;
+				end++;
+			}
+			if (hasText && (end < limit || matches(boundary))) shared = end;
 		}
 		if (shared === boundary) return;
 		this.#durableLineCount = shared;
@@ -5710,6 +5725,7 @@ export class TUI extends Container {
 		let renderedLines: string[] = [];
 		const renderedChildren = new Map<Component, string[]>();
 		let anchorFrame: ViewportAnchorFrame | null = null;
+		let bodyStart: number | undefined;
 		let reusedAnchor: { start: number; lines: string[] } | null = null;
 		const layoutPrefixEligible =
 			renderScope === "layout" &&
@@ -5815,6 +5831,7 @@ export class TUI extends Container {
 			) {
 				unsettledLiveTailStart = childStart;
 			}
+			if (child === this.#viewportAnchorComponent) bodyStart = childStart;
 			if (child === this.#viewportAnchorComponent && rendered.anchors.some(anchor => anchor !== null)) {
 				anchorFrame = { startRow: childStart, anchors: rendered.anchors };
 			}
@@ -6350,7 +6367,7 @@ export class TUI extends Container {
 					prefix < boundary &&
 					(previousTranscriptLineCount <= boundary || contentEnd <= boundary))
 			) {
-				this.#reconcileHistoryBoundary(rawLines, leading, prefix, boundary);
+				this.#reconcileHistoryBoundary(rawLines, leading, prefix, boundary, bodyStart);
 			}
 		}
 

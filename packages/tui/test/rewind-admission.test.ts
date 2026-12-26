@@ -10,17 +10,20 @@ describe("rewind admission", () => {
 		"manual history",
 		"header change",
 		"two-row header change",
+		"second-line header change",
 		"shared separator",
+		"header and body change",
 	]) {
 		it(`admits rebuilt rows exactly once after a ${mode}`, async () => {
 			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
 			const tui = new TUI(term);
 			tui.setClearOnShrink(false);
 			const sameBody = mode.endsWith("header change");
-			const headerSize = mode === "two-row header change" ? 2 : 1;
+			const headerSize = mode === "header change" ? 1 : 2;
 			const kept = rows("old", 60 - headerSize);
 			let transcript = sameBody ? [...rows("before", headerSize), ...kept] : rows("old", 60);
-			const separator = mode === "shared separator";
+			const mixed = mode === "header and body change";
+			const separator = mode === "shared separator" || mixed;
 			if (separator) transcript[49] = "";
 			let output: string[] = [];
 			let settled = true;
@@ -41,7 +44,13 @@ describe("rewind admission", () => {
 				if (mode === "manual history") expect(tui.scrollViewportPages(-1)).toBe(true);
 				tui.prepareViewportAnchorForTranscriptRebuild();
 				transcript = sameBody ? [...rows("after", headerSize), ...kept] : rows("new", 50);
-				if (separator) transcript = [...rows("old", 48), "new-0", "", "new-1"];
+				if (mode === "second-line header change") transcript[0] = "before-0";
+				if (mixed) {
+					transcript = rows("old", 60);
+					transcript[0] = "updated header";
+					transcript[48] = "new-0";
+					transcript[49] = "";
+				} else if (separator) transcript = [...rows("old", 48), "new-0", "", "new-1"];
 				await paint(mode === "forced redraw");
 				if (mode === "manual history") expect(tui.followLiveViewport()).toBe(true);
 				settled = false;
@@ -54,11 +63,13 @@ describe("rewind admission", () => {
 				await paint();
 				const all = term.getScrollBuffer().map(line => line.trimEnd());
 				expect(all.filter(line => /^(old|new|live|done|reply)-/.test(line))).toEqual([
-					...(sameBody
-						? kept
-						: separator
-							? [...rows("old", 49), "new-0", "new-1"]
-							: [...rows("old", 50), ...transcript]),
+					...(mixed
+						? [...rows("old", 49), "new-0", ...transcript.slice(50)]
+						: sameBody
+							? kept
+							: separator
+								? [...rows("old", 49), "new-0", "new-1"]
+								: [...rows("old", 50), ...transcript]),
 					...output,
 					...reply,
 				]);
