@@ -3340,6 +3340,8 @@ describe("SDK preference controls", () => {
 			if (!file) throw new Error("Expected durable successor session file");
 			successors.push(file);
 		}
+		await f.session.reload();
+		expect(f.session.getActivatedModelProfile()).toBe(roleOnly.name);
 		for (const file of successors) {
 			expect(f.session.sessionFile).not.toBe(file);
 			await expect(f.session.switchSession(file)).resolves.toBe(true);

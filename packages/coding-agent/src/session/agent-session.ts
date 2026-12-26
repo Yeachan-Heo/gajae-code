@@ -41249,7 +41249,6 @@ export class AgentSession {
 				// A role-only profile leaves no activation chain when a successor restores
 				// the Settings default. Retain its live bindings, not a history-only identity.
 				const liveProfileDefinition =
-					switchingToDifferentSession &&
 					resumeModelBehavior === "keepSessionModel" &&
 					configuredDurableProfileLive &&
 					this.getActivatedModelProfile() === configuredProfileIdentity
