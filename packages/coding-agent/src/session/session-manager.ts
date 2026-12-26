@@ -26293,14 +26293,6 @@ export class SessionManager {
 		}
 		const currentTranscript = staged.managedStagingStore?.readExpected(stagedName);
 		if (currentTranscript) this.#assertDiscardTranscriptAllowed(currentTranscript.bytes);
-		let managedStagingBefore: ReturnType<ManagedSessionDescendantStore["captureTree"]> | undefined;
-		if (staged.managedParentStore) {
-			try {
-				managedStagingBefore = staged.managedParentStore.captureTree(SESSION_STAGING_DIRNAME);
-			} catch (error) {
-				captureCleanupError(error);
-			}
-		}
 
 		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
 		if (stagedManager?.getAttemptId() === staged.attemptId) {
@@ -26321,31 +26313,8 @@ export class SessionManager {
 			} catch (error) {
 				captureCleanupError(error);
 			}
-			if (managedStagingBefore) {
-				try {
-					const after = staged.managedParentStore.captureTree(SESSION_STAGING_DIRNAME);
-					const beforePaths = new Set(managedStagingBefore.entries.map(entry => entry.relativePath));
-					for (const entry of after.entries) {
-						if (
-							entry.relativePath.length === 0 ||
-							beforePaths.has(entry.relativePath) ||
-							(!/^\.gjc-/u.test(path.posix.basename(entry.relativePath)) &&
-								!/\.removing$/u.test(path.posix.basename(entry.relativePath)))
-						)
-							continue;
-						try {
-							await fs.promises.rm(
-								path.join(staged.managedParentStore.dir, SESSION_STAGING_DIRNAME, entry.relativePath),
-								{ recursive: entry.kind === "directory", force: true },
-							);
-						} catch (error) {
-							captureCleanupError(error);
-						}
-					}
-				} catch (error) {
-					captureCleanupError(error);
-				}
-			}
+			// The directory is shared by concurrent attempts. Neither a new name nor a
+			// protocol-looking suffix grants authority to remove a sibling's recovery files.
 		} else {
 			try {
 				await fs.promises.rm(staged.stagedSessionFile, { force: true });
