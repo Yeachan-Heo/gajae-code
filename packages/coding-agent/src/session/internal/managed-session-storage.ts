@@ -47,6 +47,7 @@ type NativeManagedSessionStorage = Pick<
 	| "applyOwnerOnlyFdSecurity"
 	| "applyOwnerOnlyPathSecurity"
 	| "exactRemoveDirectoryTree"
+	| "exactReplaceOwnerOnlyPath"
 	| "exactReplacePath"
 	| "exactUnlink"
 	| "exactUnlinkDirect"
@@ -2959,15 +2960,30 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	replaceExpected(relativePath: string, bytes: Uint8Array, expected: ManagedFileSnapshot): void {
+	replaceExpected(
+		relativePath: string,
+		bytes: Uint8Array,
+		expected: ManagedFileSnapshot,
+		control?: "artifact-id-control",
+	): void {
 		this.#beforeMutation();
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
-			const current = captureManagedFileNoFollow(resolved);
+			const current = control
+				? captureManagedFileNoFollowBounded(resolved, expected.identity.size)
+				: captureManagedFileNoFollow(resolved);
 			if (!sameIdentity(current.identity, expected.identity) || current.identity.sha256 !== expected.identity.sha256)
 				throw new Error("managed_replace_identity_mismatch");
-			replaceManagedFileSync(resolved, bytes, this.#subtreeRoot, this.#policy, undefined, expected.identity);
+			replaceManagedFileSync(
+				resolved,
+				bytes,
+				this.#subtreeRoot,
+				this.#policy,
+				undefined,
+				expected.identity,
+				control,
+			);
 			return;
 		}
 		const replaced = (this.#authority as RecoveryFsRoot & RetainedManagedReplacer).replaceManaged(
@@ -4406,20 +4422,26 @@ export function ensureManagedDirectory(
 	}
 }
 
-/** Captures a bounded prefix from one no-follow descriptor and rechecks the pathname before use. */
-
-function captureManagedFileIdentityStreamingNoFollow(pathname: string): ManagedFileSnapshot["identity"] {
+function captureManagedFileIdentityStreamingNoFollow(
+	pathname: string,
+	expectedSize?: number,
+): ManagedFileSnapshot["identity"] {
 	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
 	try {
 		const before = fs.fstatSync(fd, { bigint: true });
 		if (!before.isFile() || before.nlink > 1) throw new Error("source_changed");
+		if (expectedSize !== undefined && before.size !== BigInt(expectedSize)) throw new Error("source_changed");
 		const hash = createHash("sha256");
-		const chunk = Buffer.alloc(64 * 1024);
+		let remaining = expectedSize ?? Infinity;
+		const chunk = Buffer.alloc(Math.min(64 * 1024, remaining + 1));
 		for (;;) {
-			const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
+			const count = fs.readSync(fd, chunk, 0, Math.min(chunk.byteLength, remaining + 1), null);
 			if (count === 0) break;
+			if (count > remaining) throw new Error("source_changed");
+			remaining -= count;
 			hash.update(chunk.subarray(0, count));
 		}
+		if (expectedSize !== undefined && remaining !== 0) throw new Error("source_changed");
 		const after = fs.fstatSync(fd, { bigint: true });
 		if (!sameIdentity(identity(before), identity(after))) throw new Error("source_changed");
 		const named = fs.lstatSync(pathname, { bigint: true });
@@ -4738,7 +4760,9 @@ function committedManagedMutationFailure(
 	if (!isDiskFullManagedError(error)) return new ManagedCommittedMutationError(operation, error);
 	let successor: ManagedFileSnapshot["identity"] | undefined;
 	try {
-		successor = captureManagedFileIdentityStreamingNoFollow(destination);
+		if (expectedSuccessor) {
+			successor = captureManagedFileIdentityStreamingNoFollow(destination, expectedSuccessor.size);
+		}
 	} catch {
 		// Fall through to the fail-closed unavailable outcome.
 	}
@@ -4758,6 +4782,7 @@ function replaceManagedFileGeneratedSync(
 	expectedDestination?: ManagedFileSnapshot["identity"],
 	acceptCommittedCleanupFailure = false,
 	operation: "replace" | "append" = "replace",
+	control?: "artifact-id-control",
 ): ManagedFileSnapshot["identity"] {
 	const parent = path.dirname(destination);
 	ensureManagedDirectory(parent, root, policy);
@@ -4873,7 +4898,9 @@ function replaceManagedFileGeneratedSync(
 			// TypeScript layer deliberately never retries: once `exactReplacePath`
 			// returns, any failure that carries a detached/retained path is
 			// post-mutation evidence and must surface unchanged for receipt recovery.
-			const replaced = nativeSessionStorage().exactReplacePath(
+			const native = nativeSessionStorage();
+			const replace = control ? native.exactReplaceOwnerOnlyPath : native.exactReplacePath;
+			const replaced = replace(
 				staging,
 				destination,
 				{
@@ -4894,6 +4921,7 @@ function replaceManagedFileGeneratedSync(
 					parentIno: canonicalFileId(parentIdentity.ino),
 					size: BigInt(expectedDestination.size),
 					mtimeNs: expectedDestination.mtimeNs,
+					...(control && { ctimeNs: expectedDestination.ctimeNs }),
 					sha256: expectedDestination.sha256,
 				},
 			);
@@ -4928,7 +4956,7 @@ function replaceManagedFileGeneratedSync(
 			fd = undefined;
 		}
 		fsyncDirectory(parent);
-		const verifiedIdentity = captureManagedFileIdentityStreamingNoFollow(destination);
+		const verifiedIdentity = captureManagedFileIdentityStreamingNoFollow(destination, expectedSuccessor.size);
 		if (!sameReplacementIdentity(verifiedIdentity, expectedSuccessor))
 			throw new Error("destination_identity_changed");
 		publishedIdentity = verifiedIdentity;
@@ -5041,6 +5069,7 @@ export function replaceManagedFileSync(
 	policy: ManagedSessionSecurityPolicy = "default",
 	assertFence?: () => void,
 	expectedDestination?: ManagedFileSnapshot["identity"],
+	control?: "artifact-id-control",
 ): void {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
 	replaceManagedFileGeneratedSync(
@@ -5060,6 +5089,9 @@ export function replaceManagedFileSync(
 		policy,
 		assertFence,
 		expectedDestination,
+		false,
+		"replace",
+		control,
 	);
 }
 
