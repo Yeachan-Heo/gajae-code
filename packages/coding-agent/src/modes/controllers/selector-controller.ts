@@ -33,7 +33,7 @@ import {
 } from "../../config/model-profile-ownership";
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
-import { formatModelSelectorValue } from "../../config/model-resolver";
+import { formatModelSelectorValue, splitSelectorThinkingSuffix } from "../../config/model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
@@ -526,6 +526,7 @@ export class SelectorController {
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
 			activeModelProfile,
 			configuredDefaultChain: activeModelProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
+			sessionDefaultChain: this.#sessionSavedDefaultChain(),
 		});
 		this.#modelSelector?.refreshPresetProfiles();
 		this.#settingsSelector?.refreshFromConfiguration([...this.ctx.session.modelRegistry.getModelProfiles().keys()]);
@@ -881,6 +882,7 @@ export class SelectorController {
 				currentThinkingLevel: this.ctx.session.thinkingLevel,
 				activeModelProfile: activeProfile,
 				configuredDefaultChain: activeProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
+				sessionDefaultChain: this.#sessionSavedDefaultChain(),
 			});
 			modelSelector.refreshPresetProfiles(refreshedProfileName);
 		};
@@ -1686,20 +1688,96 @@ export class SelectorController {
 		await this.#runSmartRoutingIntent("Toggle", () => this.#smartRouting.setAutoroutingEnabled(enabled));
 	}
 
-	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
-		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
-		if (activeProfile !== undefined) return false;
+	/**
+	 * The default model saved in the session log, used as the /model default
+	 * display and edit baseline when the session has no active profile. Bare
+	 * legacy/startup-override heads are normalized with known thinking and
+	 * fallback-tail metadata so the displayed saved model matches the session.
+	 */
+	#exactDefaultSelectors(): ReadonlySet<string> {
+		const registry = this.ctx.session.modelRegistry;
+		if (!registry || typeof registry.getAll !== "function") return new Set();
+		const models = registry.getAll(this.ctx.session.credentialSessionId);
+		return new Set(models.map(model => `${model.provider}/${model.id}`));
+	}
+
+	#chainSelectorHasThinkingSuffix(selector: string, exactSelectors: ReadonlySet<string>): boolean {
+		if (exactSelectors.has(selector)) return false;
+		return splitSelectorThinkingSuffix(selector).thinkingLevel !== undefined;
+	}
+
+	#chainSelectorBase(selector: string, exactSelectors: ReadonlySet<string>): string {
+		if (exactSelectors.has(selector)) return selector;
+		const split = splitSelectorThinkingSuffix(selector);
+		return split.thinkingLevel !== undefined ? split.selector : selector;
+	}
+
+	#sessionSavedDefaultChain(): readonly string[] | undefined {
+		const configured = this.ctx.session.getConfiguredModelChain?.("default");
+		const savedSelector = this.ctx.session.getSessionDefaultModelSelector?.();
+		const baseChain =
+			configured && configured.length > 0 ? [...configured] : savedSelector ? [savedSelector] : undefined;
+		if (!baseChain) return undefined;
+		const exactSelectors = this.#exactDefaultSelectors();
 		const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+		const settingsDefault = normalizeModelSelectorValue(this.ctx.settings.getGlobal("modelRoles")?.default);
+		const baseHead = baseChain[0];
+		const settingsHead = settingsDefault[0];
+		const sameHeadBase =
+			baseHead !== undefined &&
+			settingsHead !== undefined &&
+			this.#chainSelectorBase(baseHead, exactSelectors) === this.#chainSelectorBase(settingsHead, exactSelectors);
+		// Session logs persist model_change heads without a thinking suffix. Recover
+		// the live thinking level first when the live model is still that head, so a
+		// temporary model's level cannot leak into the saved default display.
+		const recoverLiveThinking =
+			chainState === undefined || chainState.origin === "legacy_session" || chainState.origin === "startup-override";
+		const liveModel = this.ctx.session.model;
 		if (
-			chainState &&
-			(chainState.identity !== undefined ||
-				chainState.origin === "profile-activation" ||
-				chainState.origin === "startup-override" ||
-				chainState.origin === "runtime")
+			recoverLiveThinking &&
+			baseHead !== undefined &&
+			!this.#chainSelectorHasThinkingSuffix(baseHead, exactSelectors) &&
+			liveModel !== undefined &&
+			baseHead === `${liveModel.provider}/${liveModel.id}` &&
+			this.ctx.session.thinkingLevel !== undefined
 		) {
-			return false;
+			baseChain[0] = formatModelSelectorValue(baseHead, this.ctx.session.thinkingLevel);
 		}
-		const effectiveDefault = normalizeModelSelectorValue(this.ctx.settings.getModelRole("default"));
+		// Legacy session chains record only the resolved head. Preserve the durable
+		// global thinking suffix and fallback tail when the saved model still
+		// matches that global default. Project/runtime layers are intentionally
+		// excluded because the selector edits global role bindings.
+		if (sameHeadBase && (chainState?.origin === "legacy_session" || chainState === undefined)) {
+			if (!this.#chainSelectorHasThinkingSuffix(baseChain[0]!, exactSelectors) && settingsHead) {
+				baseChain[0] = settingsHead;
+			}
+			if (settingsDefault.length > baseChain.length) {
+				baseChain.push(...settingsDefault.slice(baseChain.length));
+			}
+		}
+		// Startup overrides also persist a bare head; fall back to the global
+		// suffix only when the live model no longer matches the saved head.
+		if (
+			chainState?.origin === "startup-override" &&
+			baseHead !== undefined &&
+			sameHeadBase &&
+			!this.#chainSelectorHasThinkingSuffix(baseChain[0]!, exactSelectors) &&
+			settingsHead !== undefined &&
+			this.#chainSelectorHasThinkingSuffix(settingsHead, exactSelectors)
+		) {
+			baseChain[0] = settingsHead;
+		}
+		return baseChain;
+	}
+
+	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
+		const activeProfile = this.ctx.session.getActiveModelProfile?.();
+		if (activeProfile !== undefined) return false;
+		const effectiveDefault = normalizeModelSelectorValue(
+			this.ctx.settings.hasProjectModelRole("default")
+				? this.ctx.settings.getModelRole("default")
+				: this.ctx.settings.getGlobal("modelRoles")?.default,
+		);
 		return util.isDeepStrictEqual(effectiveDefault, [...chain]);
 	}
 
@@ -1715,6 +1793,7 @@ export class SelectorController {
 					configuredDefaultChain: activeProfile
 						? this.ctx.session.getConfiguredModelChain?.("default")
 						: undefined,
+					sessionDefaultChain: this.#sessionSavedDefaultChain(),
 				});
 			};
 			modelSelector = new ModelSelectorComponent(
@@ -1925,6 +2004,7 @@ export class SelectorController {
 								configuredDefaultChain: activeProfile
 									? this.ctx.session.getConfiguredModelChain?.("default")
 									: undefined,
+								sessionDefaultChain: this.#sessionSavedDefaultChain(),
 							});
 							// A DEFAULT pick awaited setModel: a newer recorded choice keeps the MRU head.
 							if (defaultUsageSequence !== undefined)
@@ -2063,6 +2143,7 @@ export class SelectorController {
 					configuredDefaultChain: this.ctx.session.getActiveModelProfile?.()
 						? this.ctx.session.getConfiguredModelChain?.("default")
 						: undefined,
+					sessionDefaultChain: this.#sessionSavedDefaultChain(),
 					roleRate: model => {
 						const last = this.ctx.session.messages.findLast(
 							message =>
@@ -2093,6 +2174,12 @@ export class SelectorController {
 								});
 							}
 						}
+						const clearingDefault =
+							change.role === "default" &&
+							change.target === "modelRoles" &&
+							change.chain !== undefined &&
+							change.chain.length === 0;
+						let clearedConfiguredChain = false;
 						if (
 							!materialized &&
 							change.role === "default" &&
@@ -2101,6 +2188,10 @@ export class SelectorController {
 							this.#shouldRefreshDefaultModelChain(change.chain)
 						) {
 							this.ctx.session.setConfiguredModelChain?.("default", change.chain, "modelRoles");
+							clearedConfiguredChain = change.chain.length === 0;
+						}
+						if (clearingDefault && (materialized || clearedConfiguredChain)) {
+							this.ctx.session.recordResumeDefaultModel?.(undefined);
 						}
 						refreshRoleAssignments();
 						this.ctx.statusLine.invalidate();
