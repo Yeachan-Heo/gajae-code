@@ -13,7 +13,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	exactUnlink,
 	exactUnlinkDirect,
+	type NativeDirectoryTreeEntry,
 	type NativeDirectoryTreeSnapshot,
+	renameNoReplacePath,
 	snapshotDirectoryTree,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
@@ -872,6 +874,7 @@ export class ArtifactManager {
 			const root = expected.entries.find(entry => entry.relativePath === "");
 			if (!root) throw new Error("unsafe_staged_artifact");
 			const parent = fsSync.lstatSync(path.dirname(this.#dir), { bigint: true });
+			const quarantineName = `.retiring-${randomUUID()}`;
 			const result = exactUnlink(this.#dir, {
 				directory: true,
 				dev: BigInt(root.dev),
@@ -880,9 +883,35 @@ export class ArtifactManager {
 				mtimeNs: BigInt(root.mtimeNs),
 				parentDev: parent.dev,
 				parentIno: parent.ino,
-				quarantineName: `.retiring-${randomUUID()}`,
+				quarantineName,
 			});
-			if (!result.ok || !result.detachedPath) throw new Error(result.code ?? "artifact_staging_root_changed");
+			if (!result.ok || !result.detachedPath) {
+				// A successor can arrive inside the native exchange. Restore that
+				// directory only to a vacant name, never over a third generation.
+				let recovery = result.detachedPath;
+				if (
+					result.code === "identity_mismatch" &&
+					recovery === path.join(path.dirname(this.#dir), quarantineName)
+				) {
+					const current = fsSync.lstatSync(recovery, { bigint: true, throwIfNoEntry: false });
+					if (
+						current?.isDirectory() &&
+						(String(current.dev) !== root.dev || String(current.ino) !== root.ino) &&
+						renameNoReplacePath(recovery, this.#dir).ok
+					)
+						recovery = undefined;
+				}
+				const retained = [
+					recovery,
+					result.retainedUnknownPath,
+					result.retainedPlaceholderPath,
+					result.retainedSuccessorPath,
+				].filter(Boolean);
+				throw new Error(
+					`${result.code ?? "artifact_staging_root_changed"}${retained.length ? `; retained: ${retained.join(", ")}` : ""}`,
+					{ cause: result },
+				);
+			}
 			const detached = result.detachedPath;
 			const files = expected.entries.filter(entry => entry.relativePath);
 			// Directory rename changes its ctime; every child must still be the exact generation captured above.
@@ -896,31 +925,72 @@ export class ArtifactManager {
 			// Once detached and validated, debris cleanup cannot revoke publication.
 			// Never delete a changed child by name or recursively consume a late file.
 			try {
-				for (const file of files) {
-					const pathname = path.join(detached, file.relativePath);
-					// The direct primitive checks its input both before and after its own
-					// quarantine rename. That rename changes ctime, so check it here only.
-					if (fsSync.lstatSync(pathname, { bigint: true }).ctimeNs !== BigInt(file.ctimeNs))
-						throw new Error("artifact_staging_inventory_changed");
-					const removed = exactUnlinkDirect(pathname, {
-						dev: BigInt(file.dev),
-						ino: BigInt(file.ino),
-						nlink: 1n,
-						size: BigInt(file.size),
-						parentDev: BigInt(root.dev),
-						parentIno: BigInt(root.ino),
-						mtimeNs: BigInt(file.mtimeNs),
-						sha256: file.sha256,
-						quarantineName: `.removing-${randomUUID()}`,
-					});
-					if (!removed.ok) throw new Error(removed.code ?? "artifact_staging_cleanup_failed");
-				}
+				for (const file of files) await this.#removeDetachedFile(detached, root, file);
 				await fs.rmdir(detached);
 			} catch (error) {
+				if (!inventory) throw new Error(`Artifact discard failed; retained: ${detached}`, { cause: error });
 				logger.warn("Detached artifact attempt retained for cleanup", { detached, error: String(error) });
 			}
 		}
 		this.#dirCreated = false;
+	}
+
+	async #removeDetachedFile(
+		detached: string,
+		root: NativeDirectoryTreeEntry,
+		file: NativeDirectoryTreeEntry,
+	): Promise<void> {
+		const pathname = path.join(detached, file.relativePath);
+		// The direct primitive checks its input both before and after its own
+		// quarantine rename. That rename changes ctime, so check it here only.
+		if (fsSync.lstatSync(pathname, { bigint: true }).ctimeNs !== BigInt(file.ctimeNs))
+			throw new Error("artifact_staging_inventory_changed");
+		// On Unix, an independent process can write through an already-open fd
+		// even during exactUnlinkDirect's final check/unlink interval. Retain
+		// a reader across unlink to recover bytes from that interval. Windows
+		// denies concurrent writers while deleting via the verified handle.
+		const fd =
+			process.platform === "win32"
+				? undefined
+				: fsSync.openSync(
+						pathname,
+						fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW | fsSync.constants.O_NONBLOCK,
+					);
+		try {
+			if (fd !== undefined) {
+				const held = fsSync.fstatSync(fd, { bigint: true });
+				if (!held.isFile() || held.dev !== BigInt(file.dev) || held.ino !== BigInt(file.ino))
+					throw new Error("artifact_staging_inventory_changed");
+			}
+			const removed = exactUnlinkDirect(pathname, {
+				dev: BigInt(file.dev),
+				ino: BigInt(file.ino),
+				nlink: 1n,
+				size: BigInt(file.size),
+				parentDev: BigInt(root.dev),
+				parentIno: BigInt(root.ino),
+				mtimeNs: BigInt(file.mtimeNs),
+				sha256: file.sha256,
+				quarantineName: `.removing-${randomUUID()}`,
+			});
+			if (!removed.ok) throw new Error(removed.code ?? "artifact_staging_cleanup_failed");
+			if (fd !== undefined) {
+				const after = fsSync.fstatSync(fd, { bigint: true });
+				if (after.size !== BigInt(file.size) || after.mtimeNs !== BigInt(file.mtimeNs)) {
+					const recovery = fsSync.openSync(pathname, "wx", 0o600);
+					try {
+						const written = await Bun.write(recovery, Bun.file(fd).slice(0, Number(after.size)));
+						if (BigInt(written) !== after.size) throw new Error("artifact_staging_recovery_short_write");
+						fsSync.fsyncSync(recovery);
+					} finally {
+						fsSync.closeSync(recovery);
+					}
+					throw new Error("artifact_staging_inventory_changed");
+				}
+			}
+		} finally {
+			if (fd !== undefined) fsSync.closeSync(fd);
+		}
 	}
 
 	/** Persist exact UTF-8 text for heap-eviction rehydration. */

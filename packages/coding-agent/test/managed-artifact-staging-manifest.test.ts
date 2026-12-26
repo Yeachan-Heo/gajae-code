@@ -290,6 +290,80 @@ it("does not detach a successor that replaces the issued directory at the native
 	}
 });
 
+for (const collision of [false, true]) {
+	it(`recovers an exchanged successor without overwriting a later issuer (collision=${collision})`, async () => {
+		const { parent, attempt, attemptId } = await fixture(false);
+		const staged = attempt();
+		await staged.save("first", "bash");
+		let retained = "";
+		const race = vi.spyOn(native, "exactUnlink").mockImplementationOnce((from, expected) => {
+			// Reproduce the native identity_mismatch result after an exchange
+			// raced a successful issuance and removed its placeholder.
+			fsSync.renameSync(from, `${from}.first`);
+			attempt();
+			retained = path.join(path.dirname(from), expected.quarantineName!);
+			fsSync.mkdirSync(path.join(from, "peer"));
+			fsSync.renameSync(from, retained);
+			if (collision) attempt();
+			return { ok: false, code: "identity_mismatch", detachedPath: retained };
+		});
+		try {
+			const failure = await parent.commitAttemptStaging(staged, attemptId).then(
+				() => null,
+				(error: Error) => error,
+			);
+			expect(failure?.message).toBe(collision ? `identity_mismatch; retained: ${retained}` : "identity_mismatch");
+			expect(await fs.readdir(staged.dir)).toEqual(collision ? [] : ["peer"]);
+			if (collision) expect(await fs.readdir(retained)).toEqual(["peer"]);
+			expect(await parent.exists("0")).toBe(false);
+		} finally {
+			race.mockRestore();
+		}
+	});
+}
+
+it("reports explicit discard failure even on a second call", async () => {
+	const { attempt } = await fixture(false);
+	const staged = attempt();
+	await staged.save("candidate", "bash");
+	const cleanup = vi.spyOn(native, "exactUnlinkDirect").mockReturnValueOnce({ ok: false, code: "io_error" });
+	try {
+		await expect(staged.discardAttemptStaging()).rejects.toThrow("Artifact discard failed; retained:");
+		await expect(staged.discardAttemptStaging()).rejects.toThrow("Artifact discard failed; retained:");
+		expect(cleanup).toHaveBeenCalledTimes(1);
+	} finally {
+		cleanup.mockRestore();
+	}
+});
+
+it.skipIf(process.platform === "win32")(
+	"recovers an append across native unlink from the held descriptor",
+	async () => {
+		const { parent, attempt, attemptId } = await fixture(false);
+		const staged = attempt();
+		await staged.save("original", "bash");
+		const descriptor = fsSync.openSync(path.join(staged.dir, "0.bash.log"), "a");
+		const remove = native.exactUnlinkDirect;
+		let removedFile = "";
+		const race = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((file, expected) => {
+			const result = remove(file, expected);
+			if (file.endsWith("0.bash.log") && result.ok) {
+				removedFile = file;
+				fsSync.writeSync(descriptor, "-late");
+			}
+			return result;
+		});
+		try {
+			await parent.commitAttemptStaging(staged, attemptId);
+			expect(await Bun.file(removedFile).text()).toBe("original-late");
+			expect(await parent.readRange("0")).toBe("original");
+		} finally {
+			fsSync.closeSync(descriptor);
+			race.mockRestore();
+		}
+	},
+);
+
 it("preserves late descriptor writes while cleaning detached files", async () => {
 	const { parent, attempt, attemptId } = await fixture(false);
 	const staged = attempt();
