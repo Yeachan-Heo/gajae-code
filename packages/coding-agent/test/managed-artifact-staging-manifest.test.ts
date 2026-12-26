@@ -76,11 +76,20 @@ for (const managed of [true, false]) {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
 			expect(await parent.save("parent", "bash")).toBe("0");
 			const prior = attempt();
-			const staged = attempt();
-			expect(await prior.save("stale", "read")).toBe("0");
-			prior.getManagedStore()?.close();
 			expect(attempt).toThrow("unmapped_staged_artifact");
-			await staged.save("candidate", "bash");
+			expect(await prior.save("stale", "read")).toBe("0");
+			expect(attempt).toThrow("unmapped_staged_artifact");
+			const stale = await fs.readFile(path.join(prior.dir, "0.read.log"));
+			await prior.discardAttemptStaging().catch(async error => {
+				if (!managed || !(error instanceof Error) || error.message !== "cleanup_pending") throw error;
+				expect(attempt).toThrow("artifact_attempt_cleanup_pending");
+				await fs.rename(`${prior.dir}.removing`, `${prior.dir}.recovered`);
+			});
+			const staged = attempt();
+			// Simulate a stale file appearing after exclusive issuance, before ID allocation.
+			await staged.publishNamedNoReplace(".artifact-id-0", new Uint8Array());
+			await staged.publishNamedNoReplace("0.read.log", stale);
+			expect(await staged.save("candidate", "bash")).toBe("1");
 			await staged.replaceNamed("0-Worker.md", "worker");
 			const before = (await fs.readdir(root)).sort();
 			let remapped = false;
@@ -124,6 +133,62 @@ for (const managed of [true, false]) {
 			await parent.commitAttemptStaging(staged, attemptId, { beforePublish });
 			expect(beforePublish).not.toHaveBeenCalled();
 			expect(await fs.lstat(staged.dir).catch(error => error.code)).toBe("ENOENT");
+		});
+
+		it("rejects a missing saved body before remapping but permits unused reservations", async () => {
+			const { parent, attempt, attemptId } = await fixture(managed);
+			const staged = attempt();
+			const reserved = await staged.allocatePath("read");
+			const id = await staged.save("candidate", "bash");
+			await fs.unlink(path.join(staged.dir, `${id}.bash.log`));
+			const beforePublish = vi.fn(() => {});
+			await expect(parent.commitAttemptStaging(staged, attemptId, { beforePublish })).rejects.toThrow(
+				"staged_artifact_missing",
+			);
+			expect(beforePublish).not.toHaveBeenCalled();
+			await staged.publishNamedNoReplace(`${id}.bash.log`, Buffer.from("candidate"));
+			const mapping = await parent.commitAttemptStaging(staged, attemptId, { beforePublish });
+			expect(mapping.get(reserved.id)).toBe("0");
+			expect(await parent.readRange(mapping.get(id)!)).toBe("candidate");
+		});
+
+		it("excludes settlement during writes and freezes writes before remapping", async () => {
+			const { parent, attempt, attemptId, root } = await fixture(managed);
+			const staged = attempt();
+			const writing = staged.save("candidate", "bash");
+			const commit = parent.commitAttemptStaging(staged, attemptId);
+			const discard = staged.discardAttemptStaging();
+			await Promise.all([
+				expect(commit).rejects.toThrow("artifact_attempt_already_claimed"),
+				expect(discard).rejects.toThrow("artifact_attempt_already_claimed"),
+				writing,
+			]);
+			await parent.commitAttemptStaging(staged, attemptId, {
+				beforePublish: async () => {
+					await expect(staged.replaceNamed("0-Worker.md", "late")).rejects.toThrow(
+						"artifact_attempt_already_claimed",
+					);
+					await expect(staged.save("late", "read")).rejects.toThrow("artifact_attempt_already_claimed");
+					expect(() => staged.allocateId()).toThrow("artifact_attempt_already_claimed");
+					expect(await staged.removeNamedBestEffort("0.bash.log")).toBe(false);
+				},
+			});
+			expect(await parent.readRange("0")).toBe("candidate");
+			expect(await Bun.file(path.join(root, "0-Worker.md")).exists()).toBe(false);
+		});
+
+		it("does not retire an unlisted file added outside the manager during remapping", async () => {
+			const { parent, attempt, attemptId } = await fixture(managed);
+			const staged = attempt();
+			await staged.save("candidate", "bash");
+			const late = path.join(staged.dir, "0-Worker.md");
+			await expect(
+				parent.commitAttemptStaging(staged, attemptId, {
+					beforePublish: () => fs.writeFile(late, "foreign", { mode: 0o600 }),
+				}),
+			).rejects.toThrow("artifact_staging_inventory_changed");
+			expect(await Bun.file(late).text()).toBe("foreign");
+			expect(await parent.exists("0")).toBe(false);
 		});
 
 		it("fails if a listed file disappears before publication and keeps its ID claimed", async () => {
