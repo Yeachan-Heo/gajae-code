@@ -14,6 +14,9 @@ import {
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootStore,
 	openOwnerStore,
+	openOwnerStoreWithLocator,
+	persistedOwnerDeviceMatchesSerial,
+	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
 import { SessionManager } from "../src/session/session-manager";
 import {
@@ -240,6 +243,23 @@ describe("generic artifact continuation without owner publication", () => {
 			allocation.mockRestore();
 			await session.close();
 		}
+	});
+});
+
+describe("task artifact owner device identity encodings", () => {
+	const liveSerial = "4294967295";
+	const legacySignExtended = "18446744073709551615";
+
+	it("accepts a persisted owner device that only differs by the legacy Windows encoding", () => {
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, legacySignExtended, "win32")).toBe(true);
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, liveSerial, "win32")).toBe(true);
+	});
+
+	it("rejects a persisted owner device for a genuinely changed serial", () => {
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, "4294967294", "win32")).toBe(false);
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, "0", "win32")).toBe(false);
+		// The legacy sign-extended encoding is a Windows representation; POSIX compares canonically.
+		expect(persistedOwnerDeviceMatchesSerial(liveSerial, legacySignExtended, "linux")).toBe(false);
 	});
 });
 
@@ -719,6 +739,116 @@ describe("task artifact owner read-only access", () => {
 				fs.renameSync(fixture.context.sessionsRoot, candidate);
 				fs.renameSync(displaced, fixture.context.sessionsRoot);
 			}
+		}
+	});
+
+	it("accepts an already-rebound owner manifest when restoring with the stale locator", async () => {
+		const fixture = await makeOwnerFixture();
+		const staleLocator: TaskArtifactOwnerLocator = {
+			...fixture.locator,
+			directoryDev: fixture.locator.directoryDev === "0" ? "1" : "0",
+		};
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		await replaceManifest(
+			fixture,
+			Buffer.from(
+				`${JSON.stringify({ ...fixture.locator, sessionId: fixture.sessionId, directoryVolumeGuid: volumeGuid })}\n`,
+				"utf8",
+			),
+		);
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
+			ok: true,
+			platform: "win32",
+			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
+			dev: fixture.locator.directoryDev,
+			ino: fixture.locator.directoryIno,
+		});
+		const rootStore = newSessionRootStore(fixture.context);
+		let first: ManagedSessionDescendantStore | undefined;
+		let second: ManagedSessionDescendantStore | undefined;
+		try {
+			const firstOpen = openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId);
+			first = firstOpen.store;
+			expect(firstOpen.locator.directoryDev).toBe(fixture.locator.directoryDev);
+			first.close();
+			first = undefined;
+			const secondOpen = openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId);
+			second = secondOpen.store;
+			expect(secondOpen.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		} finally {
+			first?.close();
+			second?.close();
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
+	it("rejects owner rebinding when the persisted volume GUID differs from the current volume", async () => {
+		const fixture = await makeOwnerFixture();
+		const staleLocator: TaskArtifactOwnerLocator = {
+			...fixture.locator,
+			directoryDev: fixture.locator.directoryDev === "0" ? "1" : "0",
+		};
+		await replaceManifest(
+			fixture,
+			Buffer.from(
+				`${JSON.stringify({
+					...fixture.locator,
+					sessionId: fixture.sessionId,
+					directoryVolumeGuid: "\\\\?\\volume{11111111-2222-3333-4444-555555555555}",
+				})}\n`,
+				"utf8",
+			),
+		);
+		const manifestBefore = await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes();
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
+			ok: true,
+			platform: "win32",
+			canonicalPath: "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\\owner",
+			dev: fixture.locator.directoryDev,
+			ino: fixture.locator.directoryIno,
+		});
+		const rootStore = newSessionRootStore(fixture.context);
+		try {
+			expect(() => openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId)).toThrow(
+				"task_artifact_owner_identity_mismatch",
+			);
+			expect(await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes()).toEqual(manifestBefore);
+		} finally {
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
+	it("rejects owner rebinding when the manifest has no persisted original volume GUID", async () => {
+		const fixture = await makeOwnerFixture();
+		const staleLocator: TaskArtifactOwnerLocator = {
+			...fixture.locator,
+			directoryDev: fixture.locator.directoryDev === "0" ? "1" : "0",
+		};
+		const manifestBefore = await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes();
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
+			ok: true,
+			platform: "win32",
+			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
+			dev: fixture.locator.directoryDev,
+			ino: fixture.locator.directoryIno,
+		});
+		const rootStore = newSessionRootStore(fixture.context);
+		try {
+			expect(() => openOwnerStoreWithLocator(fixture.context, rootStore, staleLocator, fixture.sessionId)).toThrow(
+				"task_artifact_owner_identity_mismatch",
+			);
+			expect(await Bun.file(path.join(fixture.ownerPath, OWNER_MANIFEST)).bytes()).toEqual(manifestBefore);
+		} finally {
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
 		}
 	});
 

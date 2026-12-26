@@ -550,6 +550,8 @@ pub struct NativeCanonicalDirectoryIdentity {
 	pub ok:             bool,
 	pub platform:       Option<String>,
 	pub canonical_path: Option<String>,
+	pub dev:            Option<String>,
+	pub ino:            Option<String>,
 	pub code:           Option<String>,
 }
 
@@ -1742,11 +1744,13 @@ fn validate_retained_backup_name(name: &str) -> Option<String> {
 	}
 }
 impl NativeCanonicalDirectoryIdentity {
-	fn success(platform: &str, canonical_path: String) -> Self {
+	fn success(platform: &str, canonical_path: String, dev: String, ino: String) -> Self {
 		Self {
 			ok:             true,
 			platform:       Some(platform.to_owned()),
 			canonical_path: Some(canonical_path),
+			dev:            Some(dev),
+			ino:            Some(ino),
 			code:           None,
 		}
 	}
@@ -1756,6 +1760,8 @@ impl NativeCanonicalDirectoryIdentity {
 			ok:             false,
 			platform:       None,
 			canonical_path: None,
+			dev:            None,
+			ino:            None,
 			code:           Some(code.to_owned()),
 		}
 	}
@@ -3183,8 +3189,6 @@ mod publication {
 }
 #[cfg(unix)]
 pub(crate) mod platform {
-	#[cfg(target_os = "linux")]
-	use std::os::unix::fs::MetadataExt;
 	#[cfg(test)]
 	use std::sync::{Mutex, OnceLock, mpsc};
 	use std::{
@@ -3194,7 +3198,7 @@ pub(crate) mod platform {
 		fs::{self, File},
 		os::{
 			fd::{AsRawFd, FromRawFd},
-			unix::ffi::OsStrExt,
+			unix::{ffi::OsStrExt, fs::MetadataExt},
 		},
 		path::{Component, Path, PathBuf},
 	};
@@ -3597,7 +3601,12 @@ pub(crate) mod platform {
 		let Some(canonical_path) = canonical.as_os_str().to_str() else {
 			return NativeCanonicalDirectoryIdentity::failure("not_utf8");
 		};
-		NativeCanonicalDirectoryIdentity::success("posix", canonical_path.to_owned())
+		NativeCanonicalDirectoryIdentity::success(
+			"posix",
+			canonical_path.to_owned(),
+			metadata.dev().to_string(),
+			metadata.ino().to_string(),
+		)
 	}
 
 	fn security_code(error: &std::io::Error) -> &'static str {
@@ -12874,9 +12883,24 @@ mod platform {
 			}
 			return NativeCanonicalDirectoryIdentity::failure("not_directory");
 		}
-		let result = final_path(handle)
-			.map(|canonical_path| NativeCanonicalDirectoryIdentity::success("win32", canonical_path))
-			.unwrap_or_else(NativeCanonicalDirectoryIdentity::failure);
+		let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+		let result = if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
+			NativeCanonicalDirectoryIdentity::failure(last_error_code())
+		} else {
+			let dev = u64::from(information.dwVolumeSerialNumber);
+			let ino =
+				(u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+			final_path(handle)
+				.map(|canonical_path| {
+					NativeCanonicalDirectoryIdentity::success(
+						"win32",
+						canonical_path,
+						dev.to_string(),
+						ino.to_string(),
+					)
+				})
+				.unwrap_or_else(NativeCanonicalDirectoryIdentity::failure)
+		};
 		unsafe {
 			CloseHandle(handle);
 		}

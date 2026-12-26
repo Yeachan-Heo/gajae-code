@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as util from "node:util";
 
 import { toError } from "@gajae-code/utils";
+import { canonicalDeviceId } from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import type {
@@ -12,6 +13,8 @@ import type {
 import {
 	bindManagedGcSessionRetirementTarget,
 	managedGcProtocolScopeInspectorForScope,
+	managedGcReceiptTargetMatches,
+	managedScopePlatform,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceiptReadOnly,
 	taskArtifactOwnerStorageContextForScope,
@@ -28,12 +31,13 @@ import {
 	type VerifiedSessionDeleteTarget,
 } from "./session-storage";
 import { parseFirstJsonlLine } from "./session-transcript-header";
-import type {
-	TaskArtifactOwnerDeletionEvidence,
-	TaskArtifactOwnerLocator,
-	TaskArtifactOwnerRetirementContinuation,
-	TaskArtifactOwnerRetirementOutcome,
-	TaskArtifactOwnerStorageContext,
+import {
+	sameTaskArtifactOwnerDeletionEvidence,
+	type TaskArtifactOwnerDeletionEvidence,
+	type TaskArtifactOwnerLocator,
+	type TaskArtifactOwnerRetirementContinuation,
+	type TaskArtifactOwnerRetirementOutcome,
+	type TaskArtifactOwnerStorageContext,
 } from "./task-artifact-owner-codec";
 import {
 	retireTaskArtifactOwner,
@@ -110,9 +114,13 @@ function isWithinPath(root: string, target: string): boolean {
 	return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-function sameTranscriptIdentity(left: SessionStorageFileIdentity, right: SessionStorageFileIdentity): boolean {
+function sameTranscriptIdentity(
+	left: SessionStorageFileIdentity,
+	right: SessionStorageFileIdentity,
+	platform: NodeJS.Platform,
+): boolean {
 	return (
-		left.dev === right.dev &&
+		canonicalDeviceId(left.dev, platform) === canonicalDeviceId(right.dev, platform) &&
 		left.ino === right.ino &&
 		left.nlink === right.nlink &&
 		left.size === right.size &&
@@ -121,18 +129,8 @@ function sameTranscriptIdentity(left: SessionStorageFileIdentity, right: Session
 	);
 }
 
-function sameManagedGcTarget(left: ManagedGcSessionRetirementTarget, right: ManagedGcSessionRetirementTarget): boolean {
-	return (
-		left.transcriptPath === right.transcriptPath &&
-		left.sessionId === right.sessionId &&
-		left.cwd === right.cwd &&
-		sameTranscriptIdentity(left.transcriptIdentity, right.transcriptIdentity) &&
-		util.isDeepStrictEqual(left.taskArtifactOwnerLocator, right.taskArtifactOwnerLocator)
-	);
-}
-
 function sameEvidence(left: TaskArtifactOwnerDeletionEvidence, right: TaskArtifactOwnerDeletionEvidence): boolean {
-	return util.isDeepStrictEqual(left, right);
+	return sameTaskArtifactOwnerDeletionEvidence(left, right);
 }
 
 function targetFromReceipt(receipt: ManagedGcSessionRetirementReceipt): ManagedGcSessionRetirementTarget {
@@ -236,8 +234,9 @@ async function planSessionRetirement(
 			if (path.resolve(ownerContext.sessionsRoot) !== path.resolve(sessionsRoot))
 				return { kind: "kept", reason: "task_artifact_owner_root_mismatch" };
 			managedTarget = bindManagedGcSessionRetirementTarget(continuation.managedScope, transcriptPath);
+			const platform = managedScopePlatform(continuation.managedScope);
 			const snapshotIdentity: SessionStorageFileIdentity = {
-				dev: snapshot.stat.dev,
+				dev: canonicalDeviceId(snapshot.stat.dev, platform),
 				ino: snapshot.stat.ino,
 				nlink: snapshot.stat.nlink,
 				size: snapshot.stat.size,
@@ -247,7 +246,7 @@ async function planSessionRetirement(
 			if (
 				managedTarget.sessionId !== header.id ||
 				managedTarget.cwd !== header.cwd ||
-				!sameTranscriptIdentity(managedTarget.transcriptIdentity, snapshotIdentity) ||
+				!sameTranscriptIdentity(managedTarget.transcriptIdentity, snapshotIdentity, platform) ||
 				!util.isDeepStrictEqual(managedTarget.taskArtifactOwnerLocator, ownerLocator)
 			)
 				return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
@@ -256,8 +255,9 @@ async function planSessionRetirement(
 				transcriptPath,
 			);
 			if (gcContinuationReceipt) {
-				if (!sameManagedGcTarget(gcContinuationReceipt, managedTarget))
+				if (!managedGcReceiptTargetMatches(continuation.managedScope, gcContinuationReceipt, managedTarget))
 					return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
+				ownerLocator = gcContinuationReceipt.taskArtifactOwnerLocator;
 				if (gcContinuationReceipt.artifactsRemoved) partialReceipt = gcContinuationReceipt;
 				ownerEvidence = gcContinuationReceipt.taskArtifactOwnerDeletionEvidence;
 				if (!ownerEvidence) return continuationRefusal("task_artifact_owner_continuation_evidence_missing");
@@ -279,6 +279,7 @@ async function planSessionRetirement(
 			} else {
 				ownerEvidence = captureTaskArtifactOwnerDeletionEvidence(ownerContext, header.id, ownerLocator);
 				if (!ownerEvidence) return { kind: "kept", reason: "task_artifact_owner_continuation_evidence_missing" };
+				ownerLocator = ownerEvidence.locator;
 			}
 			if (
 				await hasSiblingTaskArtifactOwnerTranscript(
@@ -450,8 +451,11 @@ async function retireGcOwnerTranscript(
 		transcriptPath: target.transcriptPath,
 		sessionId: target.sessionId,
 		cwd: target.cwd,
-		transcriptIdentity: target.transcriptIdentity,
-		taskArtifactOwnerLocator: locator,
+		transcriptIdentity: {
+			...target.transcriptIdentity,
+			dev: canonicalDeviceId(target.transcriptIdentity.dev, managedScopePlatform(continuation.managedScope)),
+		},
+		taskArtifactOwnerLocator: evidence.locator,
 	};
 	let receipt = plan.gcContinuationReceipt;
 	let artifactsRemoved = receipt?.artifactsRemoved === true;

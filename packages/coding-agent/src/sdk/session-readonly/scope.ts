@@ -9,6 +9,9 @@ import { type FilesystemScope, parseFilesystemScope } from "../../session/sessio
 import { isSessionTranscriptFileName } from "./format";
 import type { ManagedFileSnapshot } from "./inspection";
 import {
+	canonicalDeviceId,
+	canonicalFileId,
+	canonicalPersistedDeviceId,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	captureManagedFilePrefixNoFollow,
@@ -21,6 +24,8 @@ import {
 	sameIdentity,
 	validateManagedArtifactTree,
 	validateNativeSecurityResult,
+	windowsVolumeGuidForDirectory,
+	windowsVolumeGuidFromCanonicalPath,
 } from "./inspection";
 import type { ResumeSessionIdentity } from "./storage";
 
@@ -134,15 +139,17 @@ export const ManagedSessionScopeTestHooks: {
 	beforeVerifiedDelete?: (event: ManagedVerifiedDeleteTestEvent) => void | Promise<void>;
 	beforeManagedLockRelease?: (event: ManagedLockReleaseTestEvent) => void | Promise<void>;
 	afterCandidatePreflight?: (event: { readonly sessionId?: string }) => void;
+	platform?: NodeJS.Platform;
+	resolveDirectoryIdentity?: (pathname: string) => NativeIdentity;
 } = {};
 
-type NativeIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string }
+export type NativeIdentity =
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string }
 	| { ok: false; code: NativeIdentityFailureCode };
 
 type CanonicalNativeIdentity = Extract<NativeIdentity, { ok: true }>;
 
-type NativeIdentityFailureCode =
+export type NativeIdentityFailureCode =
 	| "access_denied"
 	| "not_found"
 	| "not_directory"
@@ -199,7 +206,7 @@ export function verifyExistingManagedScopeDirectory(pathname: string) {
 	const verified = nativeScope().verifyOwnerOnlyPathSecurityExpected(
 		pathname,
 		"directory",
-		expected.dev,
+		canonicalDeviceId(expected.dev),
 		expected.ino,
 	);
 	const current = fs.lstatSync(pathname, { bigint: true });
@@ -600,12 +607,12 @@ function listedCandidate(
 			mtimeNs: preflight.identity.mtimeNs,
 			ctimeNs: preflight.identity.ctimeNs,
 		};
-		// Compare the raw `dev`/`ino` as `inspectCandidate` does, so a file that binding
-		// would refuse is not listed as openable.
+		// Normalize the raw stat identity as `inspectCandidate` does, so a file that
+		// binding would refuse is not listed as openable.
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
-			named.dev !== statIdentity.dev ||
+			canonicalDeviceId(named.dev) !== statIdentity.dev ||
 			named.ino !== statIdentity.ino ||
 			!sameIdentity(fileIdentity(named), { ...statIdentity, sha256: "" })
 		)
@@ -704,7 +711,7 @@ export function inspectCandidate(
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
-			named.dev !== snapshot.identity.dev ||
+			canonicalDeviceId(named.dev) !== snapshot.identity.dev ||
 			named.ino !== snapshot.identity.ino ||
 			Number(named.size) !== snapshot.identity.size ||
 			named.mtimeNs !== snapshot.identity.mtimeNs
@@ -868,7 +875,10 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 		// A committed receipt is keyed by its legacy source alone and names exactly one
 		// destination path, and `receiptMatches` rejects every other destination. Read
 		// each source's receipt once instead of once per (source, v2 destination) pair.
-		const receipts = new Map<ListedManagedCandidate, { source: ManagedCandidate; destinationPath: string }>();
+		const receipts = new Map<
+			ListedManagedCandidate,
+			{ source: ManagedCandidate; destinationPath: string; receiptPath: string }
+		>();
 		const pairable =
 			visible.some(candidate => candidate.provenance === "v2") &&
 			visible.some(candidate => candidate.provenance === "legacy");
@@ -878,8 +888,9 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 			if (receiptSources !== undefined && !receiptSources.has(receiptSourceKey(source))) continue;
 			const bound = digested(source);
 			if (!bound) continue;
-			const destinationPath = receiptDestinationPath(receiptPathFor(scope, bound));
-			if (destinationPath !== undefined) receipts.set(source, { source: bound, destinationPath });
+			const receiptPath = committedReceiptPath(scope, bound);
+			const destinationPath = receiptDestinationPath(receiptPath);
+			if (destinationPath !== undefined) receipts.set(source, { source: bound, destinationPath, receiptPath });
 		}
 		const migratedTo = (source: ListedManagedCandidate, destination: ListedManagedCandidate): boolean => {
 			const receipt = receipts.get(source);
@@ -887,7 +898,7 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 				receipt !== undefined &&
 				destination.provenance === "v2" &&
 				receipt.destinationPath === destination.path &&
-				receiptMatches(receiptPathFor(scope, receipt.source), receipt.source, destination, scope)
+				receiptMatches(receipt.receiptPath, receipt.source, destination, scope)
 			);
 		};
 		// A candidate that changed before its digest could be bound proves neither
@@ -939,10 +950,14 @@ export function managedInternalDirectory(scope: ManagedScope): string {
 }
 
 export function stableOperationName(candidate: ManagedCandidate): string {
+	return operationNameFor(candidate, candidate.identity.dev);
+}
+
+function operationNameFor(candidate: ManagedCandidate, dev: bigint): string {
 	return createHash("sha256")
 		.update(candidate.identity.canonicalPath)
 		.update("\0")
-		.update(candidate.identity.dev.toString())
+		.update(dev.toString())
 		.update("\0")
 		.update(candidate.identity.ino.toString())
 		.update("\0")
@@ -954,17 +969,50 @@ export function stableOperationName(candidate: ManagedCandidate): string {
 		.digest("hex");
 }
 
+/**
+ * Operation name a base-version record wrote for the same Windows file identity.
+ * Base persisted a sign-extended i32 volume serial as a canonical u64, while a
+ * head identity carries the equivalent u32 value; both name one volume.
+ */
+export function legacyStableOperationName(candidate: ManagedCandidate): string | undefined {
+	if (candidate.identity.dev >= 1n << 32n || candidate.identity.dev < 1n << 31n) return undefined;
+	return operationNameFor(candidate, BigInt.asUintN(64, BigInt.asIntN(32, candidate.identity.dev)));
+}
+
 export function receiptPathFor(
 	scope: ManagedScope,
 	source: ManagedCandidate,
 	state: "prepared" | "detached" | "published" | "committed" = "committed",
+	operationName: string = stableOperationName(source),
 ): string {
 	const suffix = state === "committed" ? "" : `.${state}`;
-	return path.join(
-		managedInternalDirectory(scope),
-		MANAGED_RECEIPTS_DIRECTORY,
-		`${stableOperationName(source)}${suffix}.json`,
-	);
+	return path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY, `${operationName}${suffix}.json`);
+}
+
+function receiptDevicePlatform(scope: ManagedScope): NodeJS.Platform {
+	return scope.platform === "win32" ? "win32" : "linux";
+}
+
+/** Normalize a persisted device string so base sign-extended Windows values match the live u32 id. */
+function canonicalPersistedReceiptDevice(value: unknown, platform: NodeJS.Platform): string | undefined {
+	if (typeof value !== "string" || !/^-?(0|[1-9][0-9]*)$/u.test(value)) return undefined;
+	try {
+		return canonicalPersistedDeviceId(BigInt(value), platform).toString();
+	} catch {
+		return undefined;
+	}
+}
+
+/** Resolve a committed receipt by its current name, falling back to the base sign-extended Windows name. */
+function committedReceiptPath(scope: ManagedScope, candidate: ManagedCandidate): string {
+	const current = receiptPathFor(scope, candidate);
+	if (fs.existsSync(current)) return current;
+	const legacyOperation = legacyStableOperationName(candidate);
+	if (legacyOperation !== undefined) {
+		const legacy = receiptPathFor(scope, candidate, "committed", legacyOperation);
+		if (fs.existsSync(legacy)) return legacy;
+	}
+	return current;
 }
 
 /** Destination path a readable receipt names, or `undefined` when the receipt cannot match any destination. */
@@ -1025,6 +1073,7 @@ function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | und
 		files.push({ entry, size });
 	}
 	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
+	const platform = receiptDevicePlatform(scope);
 	for (const { entry, size } of files) {
 		try {
 			const value: unknown = JSON.parse(captureManagedFileNoFollowBounded(entry, size).bytes.toString("utf8"));
@@ -1049,7 +1098,9 @@ function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | und
 			}
 			const source = record.source;
 			const recorded = source?.identity;
-			keys.add(JSON.stringify([source?.path, recorded?.dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]));
+			const dev = canonicalPersistedReceiptDevice(recorded?.dev, platform);
+			if (dev === undefined) continue;
+			keys.add(JSON.stringify([source?.path, dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]));
 		} catch (error) {
 			// A receipt that grew past its listed size may still match; look it up by name.
 			if ((error as Error).message === "artifact_capacity_exceeded") return undefined;
@@ -1125,18 +1176,23 @@ export function receiptMatches(
 			record.source?.sha256 !== source.identity.sha256
 		)
 			return false;
+		const platform = receiptDevicePlatform(scope);
 		const exact = (
 			recorded: { dev?: unknown; ino?: unknown; size?: unknown; mtimeNs?: unknown } | undefined,
 			candidate: ListedManagedCandidate,
 		): boolean =>
-			recorded?.dev === String(candidate.identity.dev) &&
+			recorded !== undefined &&
+			canonicalPersistedReceiptDevice(recorded.dev, platform) === String(candidate.identity.dev) &&
 			recorded.ino === String(candidate.identity.ino) &&
 			recorded.size === candidate.identity.size &&
 			recorded.mtimeNs === String(candidate.identity.mtimeNs);
 		const lineage = (
 			recorded: { dev?: unknown; ino?: unknown } | undefined,
 			candidate: ListedManagedCandidate,
-		): boolean => recorded?.dev === String(candidate.identity.dev) && recorded.ino === String(candidate.identity.ino);
+		): boolean =>
+			recorded !== undefined &&
+			canonicalPersistedReceiptDevice(recorded.dev, platform) === String(candidate.identity.dev) &&
+			recorded.ino === String(candidate.identity.ino);
 		const sourceSnapshot = captureManagedFileNoFollow(source.path);
 		const destinationSnapshot = captureManagedFileNoFollow(destination.path);
 		const appendLineage =
@@ -1199,6 +1255,7 @@ export function receiptMatches(
 						tree: cleanupTree,
 					},
 					path.dirname(source.path),
+					platform,
 				));
 		return (
 			record.schemaVersion === 2 &&
@@ -1334,7 +1391,10 @@ function candidateRetiredStatIdentity(candidate: ListedManagedCandidate): Retire
 }
 
 /** Returns the target's identity only when every field has the type a candidate can carry. */
-function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatIdentity; sha256: string } | undefined {
+function parseRetiredTargetIdentity(
+	target: unknown,
+	platform: NodeJS.Platform,
+): { stat: RetiredTargetStatIdentity; sha256: string; path: string; volumeGuid?: string } | undefined {
 	if (!target || typeof target !== "object") return undefined;
 	const value = target as { path?: unknown; sessionId?: unknown; cwd?: unknown; identity?: unknown };
 	if (!value.identity || typeof value.identity !== "object") return undefined;
@@ -1346,6 +1406,14 @@ function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatI
 		mtimeNs?: unknown;
 		sha256?: unknown;
 	};
+	let volumeGuid: string | undefined;
+	if (Object.hasOwn(value, "volumeGuid")) {
+		const raw = (value as { volumeGuid?: unknown }).volumeGuid;
+		if (typeof raw !== "string") return undefined;
+		const normalized = windowsVolumeGuidFromCanonicalPath(raw);
+		if (normalized === undefined || normalized.length !== raw.length) return undefined;
+		volumeGuid = normalized;
+	}
 	if (
 		typeof value.path !== "string" ||
 		typeof value.sessionId !== "string" ||
@@ -1358,19 +1426,72 @@ function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatI
 		typeof identity.sha256 !== "string"
 	)
 		return undefined;
+	let dev: string;
+	try {
+		// Base-version tombstones stored a sign-extended Windows serial as a canonical u64.
+		dev = canonicalPersistedDeviceId(BigInt(identity.dev), platform).toString();
+	} catch {
+		return undefined;
+	}
 	return {
 		stat: [
 			value.path,
 			value.sessionId,
 			value.cwd,
 			identity.canonicalPath,
-			identity.dev,
+			dev,
 			identity.ino,
 			identity.size,
 			identity.mtimeNs,
 		],
 		sha256: identity.sha256,
+		path: value.path,
+		...(volumeGuid === undefined ? {} : { volumeGuid }),
 	};
+}
+
+/** Rebind a tombstone target key after verifying same-volume provenance and the unchanged file. */
+function rebindRetiredListIdentity(
+	scope: ManagedScope,
+	platform: NodeJS.Platform,
+	identity: { stat: RetiredTargetStatIdentity; path: string; volumeGuid?: string },
+): RetiredTargetStatIdentity {
+	if (platform !== "win32" || identity.volumeGuid === undefined) return identity.stat;
+	try {
+		const observedScopeGuid = windowsVolumeGuidForDirectory(
+			scope.directoryPath,
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+		);
+		if (observedScopeGuid !== identity.volumeGuid) return identity.stat;
+		const observedDirectoryGuid = windowsVolumeGuidForDirectory(
+			path.dirname(identity.path),
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+		);
+		if (observedDirectoryGuid !== identity.volumeGuid) return identity.stat;
+		const observed = fs.lstatSync(identity.path, { bigint: true });
+		if (
+			!observed.isFile() ||
+			observed.isSymbolicLink() ||
+			String(canonicalFileId(observed.ino)) !== identity.stat[5] ||
+			Number(observed.size) !== identity.stat[6] ||
+			String(observed.mtimeNs) !== identity.stat[7]
+		)
+			return identity.stat;
+		const liveDev = canonicalDeviceId(observed.dev, platform).toString();
+		if (liveDev === identity.stat[4]) return identity.stat;
+		return [
+			identity.stat[0],
+			identity.stat[1],
+			identity.stat[2],
+			identity.stat[3],
+			liveDev,
+			identity.stat[5],
+			identity.stat[6],
+			identity.stat[7],
+		];
+	} catch {
+		return identity.stat;
+	}
 }
 
 /**
@@ -1398,6 +1519,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 	const keys = new Map<string, Set<string>>();
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
 	const digest = scopeDigest(scope.platform, scope.canonicalCwd);
+	const platform: NodeJS.Platform = scope.platform === "win32" ? "win32" : "linux";
 	try {
 		for (const name of fs.readdirSync(directory)) {
 			const pathname = path.join(directory, name);
@@ -1412,12 +1534,18 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			)
 				continue;
 			for (const target of record.targets) {
-				const identity = parseRetiredTargetIdentity(target);
+				const identity = parseRetiredTargetIdentity(target, platform);
 				if (!identity) continue;
-				const key = retiredIdentityKey(identity.stat);
+				const key = retiredIdentityKey(rebindRetiredListIdentity(scope, platform, identity));
 				const digests = keys.get(key) ?? new Set<string>();
 				digests.add(identity.sha256);
 				keys.set(key, digests);
+				if (platform === "win32" && identity.volumeGuid === undefined) {
+					const unresolvedKey = unresolvedWindowsRetiredIdentityKey(identity.stat);
+					const unresolved = keys.get(unresolvedKey) ?? new Set<string>();
+					unresolved.add(identity.sha256);
+					keys.set(unresolvedKey, unresolved);
+				}
 			}
 		}
 	} catch {
@@ -1426,14 +1554,36 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 	return keys;
 }
 
+/**
+ * A base-version Windows tombstone persisted no volume GUID, so a device mismatch
+ * cannot be proven to be the same volume's serial renumbering. Keep that candidate
+ * unresolved: listing hides it from the resume inventory, while this key grants no
+ * cleanup or rebind authority outside tombstone-key comparisons.
+ */
+function unresolvedWindowsRetiredIdentityKey(identity: RetiredTargetStatIdentity): string {
+	return JSON.stringify([
+		identity[0],
+		identity[1],
+		identity[2],
+		identity[3],
+		"*",
+		identity[5],
+		identity[6],
+		identity[7],
+	]);
+}
+
 /** Whether a tombstone names this candidate's identity apart from its digest, so retirement depends on the digest. */
 export function mayBeRetiredIn(retired: RetiredTargets, candidate: ListedManagedCandidate): boolean {
-	return retired.has(retiredIdentityKey(candidateRetiredStatIdentity(candidate)));
+	const identity = candidateRetiredStatIdentity(candidate);
+	return retired.has(retiredIdentityKey(identity)) || retired.has(unresolvedWindowsRetiredIdentityKey(identity));
 }
 
 export function isRetiredIn(retired: RetiredTargets, candidate: ManagedCandidate): boolean {
+	const identity = candidateRetiredStatIdentity(candidate);
 	return (
-		retired.get(retiredIdentityKey(candidateRetiredStatIdentity(candidate)))?.has(candidate.identity.sha256) ?? false
+		(retired.get(retiredIdentityKey(identity))?.has(candidate.identity.sha256) ?? false) ||
+		(retired.get(unresolvedWindowsRetiredIdentityKey(identity))?.has(candidate.identity.sha256) ?? false)
 	);
 }
 
@@ -1556,9 +1706,11 @@ export function cleanupAuthorityMatches(
 			path.dirname(cleanup.retainedPath) !== parent ||
 			!stat.isDirectory() ||
 			stat.isSymbolicLink() ||
-			stat.dev !== cleanup.identity.dev ||
+			canonicalPersistedDeviceId(stat.dev, platform) !==
+				canonicalPersistedDeviceId(cleanup.identity.dev, platform) ||
 			stat.ino !== cleanup.identity.ino ||
-			parentStat.dev !== cleanup.identity.parentDev ||
+			canonicalPersistedDeviceId(parentStat.dev, platform) !==
+				canonicalPersistedDeviceId(cleanup.identity.parentDev, platform) ||
 			parentStat.ino !== cleanup.identity.parentIno
 		)
 			return false;
@@ -1571,7 +1723,8 @@ export function cleanupAuthorityMatches(
 			!snapshot.snapshot ||
 			!observedRoot ||
 			(platform === "win32"
-				? observedRoot.dev !== cleanup.identity.dev.toString() ||
+				? canonicalPersistedReceiptDevice(observedRoot.dev, platform) !==
+						canonicalPersistedDeviceId(cleanup.identity.dev, platform).toString() ||
 					observedRoot.ino !== cleanup.identity.ino.toString() ||
 					BigInt(observedRoot.size) !== cleanup.identity.size ||
 					BigInt(observedRoot.mtimeNs) !== cleanup.identity.mtimeNs

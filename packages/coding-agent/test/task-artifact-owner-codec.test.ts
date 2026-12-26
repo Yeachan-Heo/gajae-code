@@ -15,6 +15,8 @@ import {
 	parseTaskArtifactOwnerRetirementContinuation,
 	parseTaskArtifactOwnerRetirementOutcome,
 	retainedTreeDoesNotExpandAuthority,
+	sameOwnerParentIdentity,
+	sameTaskArtifactOwnerDeletionEvidence,
 	sameTreeContents,
 	type TaskArtifactOwnerStorageContext,
 } from "../src/session/task-artifact-owner-codec";
@@ -115,6 +117,28 @@ describe("task artifact owner codec", () => {
 		expect(() => parseTaskArtifactOwnerLocator({ ...locator, directoryIno: "01" })).toThrow();
 		expect(() => parseTaskArtifactOwnerLocator({ ...locator, extra: true })).toThrow();
 		expect(parseTaskArtifactOwnerLocator(undefined)).toBeUndefined();
+	});
+
+	it("accepts additive volume GUID legacy evidence without masking identity changes", () => {
+		const parsed = parseTaskArtifactOwnerDeletionEvidence(evidence);
+		const withGuid = parseTaskArtifactOwnerDeletionEvidence({
+			...evidence,
+			volumeGuid: "\\\\?\\volume{11111111-2222-3333-4444-555555555555}",
+		});
+		expect(withGuid.volumeGuid).toBeDefined();
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, withGuid)).toBe(true);
+		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, parsed)).toBe(true);
+		const changedParent = parseTaskArtifactOwnerDeletionEvidence({
+			...evidence,
+			parentIdentity: { ...parentIdentity, ino: "22" },
+		});
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, changedParent)).toBe(false);
+		expect(
+			sameTaskArtifactOwnerDeletionEvidence(withGuid, {
+				...changedParent,
+				volumeGuid: withGuid.volumeGuid,
+			}),
+		).toBe(false);
 	});
 
 	it("binds immutable evidence to the owner session, root identity, and unique safe tree entries", () => {
@@ -480,5 +504,23 @@ describe("task artifact owner codec", () => {
 				extra: true,
 			}),
 		).toThrow();
+	});
+
+	it("decodes a base-format Windows owner parent device without weakening identity checks", () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			const legacy = parseTaskArtifactOwnerDeletionEvidence({
+				...evidence,
+				parentIdentity: { dev: "18446744073709551615", ino: "21" },
+			});
+			expect(legacy.parentIdentity).toEqual({ dev: "4294967295", ino: "21" });
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967295", ino: "21" })).toBe(true);
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967294", ino: "21" })).toBe(false);
+			expect(sameOwnerParentIdentity(legacy.parentIdentity, { dev: "4294967295", ino: "22" })).toBe(false);
+			expect(sameOwnerParentIdentity({ dev: "0", ino: "0" }, { dev: "0", ino: "0" })).toBe(true);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
 	});
 });

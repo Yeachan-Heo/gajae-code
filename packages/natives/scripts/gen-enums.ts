@@ -207,7 +207,7 @@ function collectMatches(dts: string, re: RegExp): string[] {
 
 function applyPathIdentityTypes(dts: string): string {
 	const identity = `export type NativeCanonicalDirectoryIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; code?: never }
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string; code?: never }
 	| {
 			ok: false;
 			platform?: never;

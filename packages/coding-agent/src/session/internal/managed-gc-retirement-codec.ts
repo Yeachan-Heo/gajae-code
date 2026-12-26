@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import { isRecord } from "@gajae-code/utils";
+import { canonicalPersistedDeviceId, windowsVolumeGuidFromCanonicalPath } from "../../sdk/session-readonly/inspection";
 import type { SessionStorageFileIdentity } from "../session-storage";
 import {
 	assertSessionRoot,
@@ -8,6 +9,7 @@ import {
 	parseTaskArtifactOwnerLocator,
 	parseTaskArtifactOwnerRetirementContinuation,
 	parseTaskArtifactOwnerRetirementOutcome,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerRetirementContinuation,
@@ -141,11 +143,18 @@ function validateTarget(
  * this pure parser does not verify current filesystem state, payload destruction, or writer quiescence. A future
  * journal reader must perform the live physical-retirement proof for the relevant state before treating it as done.
  */
+export interface ManagedGcWindowsVolumeIdentity {
+	readonly scopeVolumeGuid: string | undefined;
+	readonly transcriptVolumeGuid: string | undefined;
+}
+
 export function parseManagedGcRetirementReceipt(
 	value: unknown,
 	scopeDigest: string,
 	ownerContext: TaskArtifactOwnerStorageContext,
 	target: ManagedGcSessionRetirementTarget,
+	platform: NodeJS.Platform = process.platform,
+	windowsVolumeIdentity?: ManagedGcWindowsVolumeIdentity,
 ): ManagedGcSessionRetirementReceipt {
 	if (!isRecord(value)) throw new Error("task_artifact_owner_continuation_corrupt");
 	const { locator: targetLocator, identity: targetIdentity } = validateTarget(ownerContext, target);
@@ -202,19 +211,94 @@ export function parseManagedGcRetirementReceipt(
 			(!Number.isSafeInteger(record.ownerRetirementAttempt) || (record.ownerRetirementAttempt as number) < 1))
 	)
 		throw new Error("task_artifact_owner_continuation_mismatch");
-	const identity = managedGcRetirementIdentityValue(record.transcriptIdentity);
-	if (!sameIdentity(identity, targetIdentity)) throw new Error("task_artifact_owner_continuation_transcript_replaced");
+	const parsedIdentity = managedGcRetirementIdentityValue(record.transcriptIdentity);
+	const identity: SessionStorageFileIdentity = {
+		...parsedIdentity,
+		dev: canonicalPersistedDeviceId(parsedIdentity.dev, platform),
+	};
+	const normalizedTargetIdentity: SessionStorageFileIdentity = {
+		...targetIdentity,
+		dev: canonicalPersistedDeviceId(targetIdentity.dev, platform),
+	};
+	const verifiedScopeVolumeGuid =
+		windowsVolumeIdentity === undefined
+			? undefined
+			: windowsVolumeGuidFromCanonicalPath(windowsVolumeIdentity.scopeVolumeGuid ?? "");
+	const verifiedTranscriptVolumeGuid =
+		windowsVolumeIdentity === undefined
+			? undefined
+			: windowsVolumeGuidFromCanonicalPath(windowsVolumeIdentity.transcriptVolumeGuid ?? "");
+	const windowsVolumeIdentityVerified =
+		verifiedScopeVolumeGuid !== undefined && verifiedScopeVolumeGuid === verifiedTranscriptVolumeGuid;
+	const reboundWindowsDev =
+		platform === "win32" &&
+		windowsVolumeIdentityVerified &&
+		identity.dev !== normalizedTargetIdentity.dev &&
+		sameIdentity({ ...identity, dev: normalizedTargetIdentity.dev }, normalizedTargetIdentity);
+	if (!sameIdentity(identity, normalizedTargetIdentity) && !reboundWindowsDev)
+		throw new Error("task_artifact_owner_continuation_transcript_replaced");
 	let evidence: TaskArtifactOwnerDeletionEvidence;
 	try {
 		evidence = parseTaskArtifactOwnerDeletionEvidence(record.taskArtifactOwnerDeletionEvidence);
 	} catch {
 		throw new Error("task_artifact_owner_continuation_evidence_corrupt");
 	}
+	const persistedEvidence = evidence;
+	const evidenceRebound = reboundWindowsDev && persistedEvidence.volumeGuid !== undefined;
+	if (evidenceRebound) {
+		try {
+			evidence = rebindTaskArtifactOwnerDeletionEvidence(
+				persistedEvidence,
+				identity.dev,
+				normalizedTargetIdentity.dev,
+				platform,
+				verifiedScopeVolumeGuid!,
+			);
+		} catch {
+			throw new Error("task_artifact_owner_continuation_evidence_corrupt");
+		}
+	}
 	if (evidence.sessionId !== target.sessionId || JSON.stringify(evidence.locator) !== JSON.stringify(targetLocator))
 		throw new Error("task_artifact_owner_continuation_locator_mismatch");
+	const rebindContinuation = (
+		continuation: TaskArtifactOwnerRetirementContinuation,
+	): TaskArtifactOwnerRetirementContinuation => {
+		if (!evidenceRebound) return continuation;
+		const rebindDev = (value: string): string => {
+			try {
+				return canonicalPersistedDeviceId(BigInt(value), platform) ===
+					canonicalPersistedDeviceId(identity.dev, platform)
+					? canonicalPersistedDeviceId(normalizedTargetIdentity.dev, platform).toString()
+					: value;
+			} catch {
+				return value;
+			}
+		};
+		return {
+			...continuation,
+			parentIdentity: { ...continuation.parentIdentity, dev: rebindDev(continuation.parentIdentity.dev) },
+			retainedTreeSnapshot: {
+				...continuation.retainedTreeSnapshot,
+				rootDev: rebindDev(continuation.retainedTreeSnapshot.rootDev),
+				entries: continuation.retainedTreeSnapshot.entries.map(entry => ({
+					...entry,
+					dev: rebindDev(entry.dev),
+				})),
+			},
+		};
+	};
+	const rebindOutcome = (value: TaskArtifactOwnerRetirementOutcome): TaskArtifactOwnerRetirementOutcome => {
+		if (!evidenceRebound) return value;
+		const reboundOutcome = { ...value, evidence } as TaskArtifactOwnerRetirementOutcome;
+		if (value.kind === "completed") return reboundOutcome;
+		return {
+			...reboundOutcome,
+			continuation: rebindContinuation(value.continuation),
+		} as TaskArtifactOwnerRetirementOutcome;
+	};
 	let outcome: TaskArtifactOwnerRetirementOutcome | undefined;
 	if (state === "owner_pending" || state === "owner_retired") {
-		outcome = parseTaskArtifactOwnerRetirementOutcome(ownerContext, evidence, outcomeValue);
+		outcome = rebindOutcome(parseTaskArtifactOwnerRetirementOutcome(ownerContext, persistedEvidence, outcomeValue));
 		if (
 			(state === "owner_pending" && outcome.kind === "completed") ||
 			(state === "owner_retired" && outcome.kind !== "completed")
@@ -225,12 +309,13 @@ export function parseManagedGcRetirementReceipt(
 			try {
 				receiptContinuation = parseTaskArtifactOwnerRetirementContinuation(
 					ownerContext,
-					evidence,
+					persistedEvidence,
 					record.taskArtifactOwnerRetirementContinuation,
 				);
 			} catch {
 				throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 			}
+			receiptContinuation = rebindContinuation(receiptContinuation);
 			if (JSON.stringify(receiptContinuation) !== JSON.stringify(outcome.continuation))
 				throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 			if (
@@ -248,8 +333,8 @@ export function parseManagedGcRetirementReceipt(
 		transcriptPath: target.transcriptPath,
 		sessionId: target.sessionId,
 		cwd: target.cwd,
-		transcriptIdentity: identity,
-		taskArtifactOwnerLocator: targetLocator,
+		transcriptIdentity: reboundWindowsDev ? normalizedTargetIdentity : identity,
+		taskArtifactOwnerLocator: evidenceRebound ? evidence.locator : targetLocator,
 		taskArtifactOwnerDeletionEvidence: evidence,
 		...(state !== "prepared" ? { artifactsRemoved: true as const } : {}),
 		...(state === "owner_pending" ? { ownerRetirementAttempt: record.ownerRetirementAttempt as number } : {}),
