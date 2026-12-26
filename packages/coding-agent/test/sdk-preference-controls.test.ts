@@ -3239,6 +3239,56 @@ describe("SDK preference controls", () => {
 		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
 	});
 
+	it("retries preserved profile restoration after a successful fallback and a failed cross-file switch", async () => {
+		const f = await fixture(true);
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		const third = await preparePreservedProfileRestoreFixture(f);
+		expect(f.session.model).toBe(second);
+		// The profile is listed, but its definition is temporarily unavailable.
+		const unavailable = vi.spyOn(f.registry, "getModelProfile").mockReturnValue(undefined);
+		f.settings.setGlobalModelRole("default", "fixture/nested/third");
+		await f.settings.flush();
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([third]);
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toBe(third);
+		expect(f.session.getConfiguredModelChainState("default")?.identity).toBeUndefined();
+		const sourceFile = f.session.sessionFile;
+		const sourceId = f.session.sessionManager.getSessionId();
+
+		const targetManager = SessionManager.create(f.cwd, path.join(f.root, "target-sessions"));
+		targetManager.appendMessage({ role: "user", content: "target transcript", timestamp: 1 });
+		targetManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["fixture/nested/second"],
+			origin: "model_selection",
+		});
+		targetManager.appendModelChange("fixture/nested/second", "default");
+		await targetManager.ensureOnDisk();
+		await targetManager.flush();
+		const targetFile = targetManager.getSessionFile();
+		if (!targetFile) throw new Error("Expected target session file");
+		await targetManager.close();
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([]);
+		await expect(f.session.switchSession(targetFile)).resolves.toBe(false);
+		expect(f.session.sessionFile).toBe(sourceFile);
+		expect(f.session.sessionManager.getSessionId()).toBe(sourceId);
+		expect(f.session.model).toBe(third);
+
+		unavailable.mockRestore();
+		installProfiles(f, firstDefaultProfile, secondDefaultProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+		await expect(f.session.newSession()).resolves.toBe(true);
+		expect(f.session.model).toBe(first);
+		expect(f.session.getActiveModelProfile()).toBe(firstDefaultProfile.name);
+		expect(f.session.getConfiguredModelChainState("default")).toMatchObject({
+			origin: "profile-activation",
+			identity: firstDefaultProfile.name,
+		});
+	});
+
 	it("does not clear a pending restore onto a model-less target with the stale session model", async () => {
 		const f = await fixture(true);
 		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });

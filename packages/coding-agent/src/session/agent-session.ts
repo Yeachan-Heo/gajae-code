@@ -40939,6 +40939,7 @@ export class AgentSession {
 			const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
 			const previousModel = this.model;
 			const previousDefaultFallbackRuntimeState = this.getDefaultFallbackRuntimeState();
+			const previousSessionLocalModelSelection = this.#sessionLocalModelSelection;
 			const previousThinkingLevel = this.#thinkingLevel;
 			const previousActiveModelProfile = this.#activeModelProfile;
 			const previousModelRolesOverride = structuredClone(this.settings.getOverride("modelRoles"));
@@ -41729,17 +41730,15 @@ export class AgentSession {
 					this.sessionManager.getSessionFile() !== previousSessionState.sessionFile
 				) {
 					revokeExactMcpControls(this);
-				}
-				if (
-					!sessionRestoreError &&
-					stagedSessionAgentModelRevision !== undefined &&
-					this.sessionManager.getSessionId() === previousSessionState.sessionId &&
-					this.sessionManager.getSessionFile() === previousSessionState.sessionFile
-				) {
-					this.#restoreSessionAgentModelOverrides(
-						previousSessionAgentModelOverrides,
-						stagedSessionAgentModelRevision,
-					);
+				} else {
+					// A fallback can leave retry intent only in memory, without a chain marker.
+					this.#sessionLocalModelSelection = previousSessionLocalModelSelection;
+					if (stagedSessionAgentModelRevision !== undefined) {
+						this.#restoreSessionAgentModelOverrides(
+							previousSessionAgentModelOverrides,
+							stagedSessionAgentModelRevision,
+						);
+					}
 				}
 				this.restoreDefaultFallbackRuntimeState(previousDefaultFallbackRuntimeState);
 				this.#syncAgentSessionId(previousSessionState.sessionId);
