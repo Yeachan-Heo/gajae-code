@@ -56,6 +56,7 @@ import type { NewSessionOptions } from "../../session/session-manager";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs } from "../../tools/render-utils";
+import { WorkspaceConfinement } from "../../tools/workspace-confine";
 import { getDisplayChangelogEntries } from "../../utils/changelog";
 import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
@@ -418,7 +419,8 @@ export class CommandController {
 		try {
 			const filePath = await this.ctx.session.exportToHtml(arg);
 			this.ctx.showStatus(`Session exported to: ${filePath}`);
-			this.openInBrowser(filePath);
+			// In a confined root the model could swap the file for a program before it opens.
+			if (WorkspaceConfinement.rootContaining(path.resolve(filePath)) === undefined) this.openInBrowser(filePath);
 		} catch (error: unknown) {
 			this.ctx.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
 		}
