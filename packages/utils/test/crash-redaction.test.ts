@@ -466,6 +466,17 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks all indented lines after a credential header following a cookie", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = ["Cookie=", "sid=one", "password=", "  alpha", "  secondCanary"].join(newline);
+				const result = redact(input);
+				expect(result).not.toMatch(/sid=one|alpha|secondCanary/);
+				expect(result.split("\n")).toHaveLength(5);
+			}
+		}
+	});
+
 	it("masks folded values after blank lines for both LF and CRLF", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {

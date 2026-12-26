@@ -1622,6 +1622,15 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
  * but no value should have their indented continuation lines redacted.
  */
 function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): string {
+	const isEmptyAssignment = (header: string): boolean => {
+		if (!header.endsWith("=") && !header.endsWith(":")) return false;
+		const assignment = header.replace(/^[+-]?[ \t]*/, "");
+		return (
+			/^(?:set-)?cookies?[ \t]*[=:]$/i.test(assignment) ||
+			rules.emptyAssignment.test(assignment) ||
+			rules.emptyCamelAssignment.test(assignment)
+		);
+	};
 	const output: string[] = [];
 	const lines = text.split("\n");
 	let i = 0;
@@ -1639,6 +1648,7 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 			// Check if header content ends with a credential keyword
 			if (
 				cookie ||
+				isEmptyAssignment(headerLine) ||
 				(headerLine.endsWith(":") &&
 					(isCredentialKeyWithRules(trimmedHeader, rules) ||
 						/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?$/i.test(
@@ -1663,16 +1673,7 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 
 					// Leave an empty credential assignment for its own continuation scan. Masking
 					// the key as part of this value would orphan the next line of secret text.
-					const nextHeader = continuationLine.trimEnd();
-					if (nextHeader.endsWith("=") || nextHeader.endsWith(":")) {
-						const assignment = nextHeader.replace(/^[+-]?[ \t]*/, "");
-						if (
-							/^(?:set-)?cookies?[ \t]*[=:]$/i.test(assignment) ||
-							rules.emptyAssignment.test(assignment) ||
-							rules.emptyCamelAssignment.test(assignment)
-						)
-							break;
-					}
+					if (isEmptyAssignment(continuationLine.trimEnd())) break;
 
 					// Check if this line is indented or is an opening bracket (which starts a container)
 					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+)(.*)\r?$/);
