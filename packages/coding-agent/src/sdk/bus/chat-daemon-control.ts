@@ -153,10 +153,12 @@ export type ChatDaemonAction = "stop" | "reload";
  * capabilities to custom router clients as well as the default SDK client.
  * Discord generation 98 / Slack generation 105 gate the execution-approval
  * responder capability on Secure Local authority.
+ * Discord generation 99 / Slack generation 106 keep attached-session Router
+ * clients aligned with the current capability contract.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 98,
-	slack: 105,
+	discord: 99,
+	slack: 106,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
