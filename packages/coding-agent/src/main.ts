@@ -52,6 +52,7 @@ import {
 import { UnknownModelProfileError } from "./config/model-profile-contract";
 import { ModelRegistry, ModelsConfigFile } from "./config/model-registry";
 import {
+	formatModelSelectorValue,
 	parseModelString,
 	refreshMissingQualifiedModelProviders,
 	resolveCliModel,
@@ -848,7 +849,10 @@ async function applyStartupModelProfilesWithPolicy(
 			persistAsSessionDefault: true,
 			cause: "startup-override",
 		});
-		const selector = `${explicitModel.provider}/${explicitModel.id}`;
+		const selector = formatModelSelectorValue(
+			`${explicitModel.provider}/${explicitModel.id}`,
+			args.session.thinkingLevel,
+		);
 		args.session.setConfiguredModelChain("default", [selector], "startup-override", undefined, true);
 		args.session.seedDefaultFallbackResolution(0, []);
 	} else if (!modelSelectionChangedDuringRecovery && args.parsedArgs.thinking && args.session.model) {

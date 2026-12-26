@@ -6,7 +6,7 @@ import * as z from "zod/v4";
 import changelogSystemPrompt from "../../commit/prompts/changelog-system.md" with { type: "text" };
 import changelogUserPrompt from "../../commit/prompts/changelog-user.md" with { type: "text" };
 import { CHANGELOG_CATEGORIES, type ChangelogCategory, type ChangelogGenerationResult } from "../../commit/types";
-import { toReasoningEffort } from "../../thinking";
+import { toReasoningOptions } from "../../thinking";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../utils";
 
 const changelogEntryShape = Object.fromEntries(
@@ -58,7 +58,7 @@ export async function generateChangelogEntries({
 			messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
 			tools: [changelogTool],
 		},
-		{ apiKey, maxTokens: 1200, reasoning: toReasoningEffort(thinkingLevel) },
+		{ apiKey, maxTokens: 1200, ...toReasoningOptions(thinkingLevel) },
 	);
 
 	const parsed = parseChangelogResponse(response);

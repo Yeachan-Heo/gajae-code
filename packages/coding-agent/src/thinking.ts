@@ -45,11 +45,27 @@ export function toReasoningEffort(level: ThinkingLevel | undefined): Effort | un
 }
 
 /**
+ * Converts a selector level into provider request options, preserving the
+ * difference between explicit Off (disableReasoning) and omitted/Inherit.
+ */
+export function toReasoningOptions(level: ThinkingLevel | undefined): {
+	reasoning?: Effort;
+	disableReasoning?: boolean;
+} {
+	if (level === ThinkingLevel.Off) return { disableReasoning: true };
+	const reasoning = toReasoningEffort(level);
+	return reasoning === undefined ? {} : { reasoning };
+}
+
+/**
  * Whether "off" is an honest choice for `model`. Always-on models (Fable 5.2+) think when
- * thinking is omitted and reject an explicit disable, so Off would be shown but not applied.
+ * thinking is omitted and reject an explicit disable, so Off would be shown but not applied,
+ * and advertised capability sets that omit `none` must not offer Off either.
  */
 export function modelSupportsThinkingOff(model: Model | undefined): boolean {
-	return model === undefined || !isAnthropicThinkingAlwaysOnModel(model);
+	if (model === undefined) return true;
+	if (model.thinking?.supportsOff === false) return false;
+	return !isAnthropicThinkingAlwaysOnModel(model);
 }
 
 export function getSelectableThinkingLevels(model: Model): ThinkingLevel[] {

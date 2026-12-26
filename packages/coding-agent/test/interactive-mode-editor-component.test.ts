@@ -575,6 +575,27 @@ describe("InteractiveMode.setEditorComponent", () => {
 		expect(rendered).not.toContain(initial.name);
 	});
 
+	it("keeps the configured provider display name in welcome pills across chrome updates", async () => {
+		settings.set("startup.quiet", false);
+		settings.set("startup.skipLogoAnimation", true);
+		vi.spyOn(mode.ui, "start").mockImplementation(() => {});
+		await mode.init();
+		const welcome = mode.ui.children.find(child => child instanceof WelcomeComponent);
+		if (!(welcome instanceof WelcomeComponent)) throw new Error("Expected welcome component");
+		const model = session.model;
+		if (!model) throw new Error("Expected an active model");
+		const displayName = "Configured Provider Label";
+		const lookup = vi
+			.spyOn(session.modelRegistry, "getProviderDisplayName")
+			.mockImplementation(provider => (provider === model.provider ? displayName : undefined));
+
+		mode.updateEditorChrome();
+
+		expect(lookup).toHaveBeenCalledWith(model.provider);
+		const rendered = welcome.render(160).map(stripRenderControls).join("\n");
+		expect(rendered).toContain(displayName);
+	});
+
 	it("refreshes welcome pills after choosing the current default on resume", async () => {
 		settings.set("startup.quiet", false);
 		settings.set("startup.skipLogoAnimation", true);
