@@ -14092,20 +14092,15 @@ describe("ModelRegistry", () => {
 			const staticId = "optional-auth-static-model";
 			writeRawModelsJson({
 				[optionalProvider]: {
+					baseUrl: optionalEndpoint,
+					api: "openai-completions",
+					auth: "none",
 					openaiCompat: { baseUrl: optionalBaseUrl },
 					models: [{ id: staticId, name: staticId, contextWindow: 32768, maxTokens: 4096 }],
 				},
 			});
-			await authStorage.set(optionalProvider, [
-				{
-					type: "oauth",
-					access: optionalAccess,
-					refresh: "optional-auth-withdrawal-refresh",
-					expires: Date.now() + 60_000,
-					email: "optional-auth-withdrawal@example.com",
-				},
-			]);
-			const optionalCredential = await authStorage.getApiKey(optionalProvider);
+			await authStorage.set(optionalProvider, [{ type: "api_key", key: optionalAccess }]);
+			const optionalCredential = await authStorage.peekApiKey(optionalProvider, { baseUrl: optionalEndpoint });
 			if (!optionalCredential) throw new Error("Expected the optional-auth credential");
 			let requests = 0;
 			using _hook = hookFetch(input => {
@@ -14114,10 +14109,10 @@ describe("ModelRegistry", () => {
 				return Response.json(modelList([withdrawnId, keptId], []));
 			});
 			let failPreflight = false;
-			const getApiKey = authStorage.getApiKey.bind(authStorage);
-			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementation(async (...args) => {
+			const peekApiKey = authStorage.peekApiKey.bind(authStorage);
+			const peekApiKeySpy = vi.spyOn(authStorage, "peekApiKey").mockImplementation(async (...args) => {
 				if (failPreflight) throw new Error("transient optional-auth preflight failure");
-				return getApiKey(...args);
+				return peekApiKey(...args);
 			});
 			const reader = createRegistry();
 			try {
@@ -14181,7 +14176,7 @@ describe("ModelRegistry", () => {
 				).toBe(true);
 				expect(await authStorage.getApiKey(optionalProvider)).toBe(optionalCredential);
 			} finally {
-				getApiKeySpy.mockRestore();
+				peekApiKeySpy.mockRestore();
 				await reader.dispose();
 			}
 		});
