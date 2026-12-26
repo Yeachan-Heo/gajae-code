@@ -51,6 +51,7 @@ type NativeManagedSessionStorage = Pick<
 	| "exactReplacePath"
 	| "exactUnlink"
 	| "exactUnlinkDirect"
+	| "exactUnlinkOpenFile"
 	| "linkNoReplacePath"
 	| "linkNoReplacePathAsync"
 	| "openRecoveryFsRoot"
@@ -125,6 +126,17 @@ export function markManagedAppendIdentityMismatchNoticed(error: unknown): void {
 /** Whether a mismatch already produced an interactive persistence notice. */
 export function isManagedAppendIdentityMismatchNoticed(error: unknown): boolean {
 	return !!error && typeof error === "object" && noticedManagedAppendIdentityMismatches.has(error);
+}
+
+export class UnreceiptedPublicationError extends Error {
+	constructor(
+		readonly filename: string,
+		readonly mutationState: "committed" | "unknown",
+		cause: unknown,
+	) {
+		super(`Publication of ${filename}: ${mutationState} without a receipt; reconciliation required`, { cause });
+		this.name = "UnreceiptedPublicationError";
+	}
 }
 
 export class ManagedPublishError extends Error {
@@ -2809,29 +2821,40 @@ export class ManagedSessionDescendantStore {
 		});
 	}
 
-	async publishNoReplace(relativePath: string, bytes: Uint8Array): Promise<void> {
+	async publishNoReplace(
+		relativePath: string,
+		bytes: Uint8Array,
+		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
+	): Promise<void> {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
 		if (this.#authority) {
 			this.#assertBound();
-			this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
+			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, !!onPublished);
+			if (published) onPublished?.(published);
 			this.#assertBound();
 			return;
 		}
-		await publishManagedFileNoReplace(resolved, bytes, undefined, this.#root, this.#policy);
+		await publishManagedFileNoReplace(resolved, bytes, undefined, this.#root, this.#policy, onPublished);
 	}
 
 	publishNoReplaceSync(relativePath: string, bytes: Uint8Array): void {
+		this.publishNewFileSync(relativePath, bytes);
+	}
+
+	/** The source descriptor identifies the created file, not its post-rename ctime. */
+	publishNewFileSync(relativePath: string, bytes: Uint8Array): ManagedFileIdentity {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
-			publishManagedFileNoReplaceSync(resolved, bytes, this.#root, this.#policy);
+			const created = publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
 			this.#assertBound();
-			return;
+			return created;
 		}
 		this.#assertBound();
-		this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
+		const created = this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
 		this.#assertBound();
+		return created;
 	}
 	/**
 	 * Atomically publishes an already-written managed staging file without
@@ -3214,7 +3237,11 @@ export class ManagedSessionDescendantStore {
 		return path.relative(this.#authorityBaseDir, resolved).split(path.sep).join("/");
 	}
 
-	#publishRetainedNoReplace(relative: string, bytes: Uint8Array): void {
+	#publishRetainedNoReplace(
+		relative: string,
+		bytes: Uint8Array,
+		capturePublished = false,
+	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
 		const separator = relative.lastIndexOf("/");
 		const parent = separator < 0 ? "" : relative.slice(0, separator);
@@ -3224,7 +3251,8 @@ export class ManagedSessionDescendantStore {
 		if (!created.ok) throw new Error(created.code ?? "managed_publish_failed");
 		if (!created.identity) throw new Error("managed_publish_identity_unavailable");
 		let captured: ReturnType<RecoveryFsRoot["readManaged"]> | undefined;
-		let published: unknown;
+		let outcome: NativePublishOutcome | undefined;
+		let renameAttempted = false;
 		try {
 			captured = this.#authority.readManaged(temporary);
 			if (!captured.ok || !captured.identity || !captured.data)
@@ -3250,7 +3278,8 @@ export class ManagedSessionDescendantStore {
 				digest,
 			);
 			if (!synced.ok) throw new Error(synced.code ?? "managed_publish_fsync_failed");
-			published = this.#authority.renameManagedFileNoReplace(
+			renameAttempted = true;
+			const published = this.#authority.renameManagedFileNoReplace(
 				temporary,
 				relative,
 				captured.identity.dev,
@@ -3260,13 +3289,18 @@ export class ManagedSessionDescendantStore {
 				captured.identity.ctimeNs,
 				digest,
 			);
-			const outcome = classifyNativePublishOutcome(published, "retained_file");
+			outcome = classifyNativePublishOutcome(published, "retained_file");
 			if (!outcome.ok) throw publishFailure(outcome);
+			const source = managedFileIdentityFromNative(captured.identity);
+			return capturePublished
+				? publicationIdentity(outcome, source, expectedDigest)
+				: { ...source, sha256: expectedDigest };
 		} catch (error) {
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
 			// may clean this operation's still-named staging object.
-			const outcome = captured ? classifyNativePublishOutcome(published, "retained_file") : undefined;
+			if (capturePublished && renameAttempted && outcome?.mutationState !== "not_committed")
+				throw new UnreceiptedPublicationError(path.basename(relative), outcome?.mutationState ?? "unknown", error);
 			if (captured?.ok && captured.identity && captured.data && outcome && mayCleanCurrentStaging(outcome)) {
 				const staged = this.#authority.readManaged(temporary);
 				if (
@@ -3892,28 +3926,7 @@ export class ManagedSessionDescendantStore {
 		this.#beforeMutation();
 		this.#assertBound();
 		if (!this.#authority) {
-			const parent = fs.statSync(path.dirname(this.#resolve(relativePath)), { bigint: true });
-			const removed = nativeSessionStorage().exactUnlink(this.#resolve(relativePath), {
-				dev: expected.identity.dev,
-				ino: expected.identity.ino,
-				size: BigInt(expected.identity.size),
-				mtimeNs: expected.identity.mtimeNs,
-				sha256: expected.identity.sha256,
-				parentDev: canonicalFileId(parent.dev),
-				parentIno: canonicalFileId(parent.ino),
-				quarantineName: `.gjc-remove-${process.pid}-${randomUUID()}`,
-			});
-			if (
-				!removed.ok &&
-				!(
-					removed.code === "cleanup_pending" &&
-					(removed.detachedPath ??
-						removed.retainedSuccessorPath ??
-						removed.retainedPlaceholderPath ??
-						removed.retainedUnknownPath) !== undefined
-				)
-			)
-				throw new Error(removed.code ?? "managed_remove_failed");
+			removePublishedFileExpected(this.#resolve(relativePath), expected.identity);
 			this.#assertBound();
 			return;
 		}
@@ -4076,6 +4089,26 @@ export class ManagedSessionDescendantStore {
 		this.fsyncTree();
 	}
 
+	/** Keep potentially stalled path renames off the resident event loop during attempt issuance. */
+	async moveTreeNoReplaceAsync(
+		sourceRelativePath: string,
+		destinationRelativePath: string,
+		expected: NativeDirectoryTreeSnapshot,
+	): Promise<NativeDirectoryTreeSnapshot> {
+		if (this.#authority) return this.moveTreeNoReplace(sourceRelativePath, destinationRelativePath, expected);
+		this.#beforeMutation();
+		this.#assertBound();
+		const moved = await nativeSessionStorage().renameNoReplacePathAsync(
+			this.#resolve(sourceRelativePath),
+			this.#resolve(destinationRelativePath),
+		);
+		return this.#finishTreeMove(
+			destinationRelativePath,
+			expected,
+			classifyNativePublishOutcome(moved, "direct_rename"),
+		);
+	}
+
 	moveTreeNoReplace(
 		sourceRelativePath: string,
 		destinationRelativePath: string,
@@ -4094,6 +4127,14 @@ export class ManagedSessionDescendantStore {
 					this.#resolve(destinationRelativePath),
 				);
 		const outcome = classifyNativePublishOutcome(moved, this.#authority ? "retained_tree" : "direct_rename");
+		return this.#finishTreeMove(destinationRelativePath, expected, outcome);
+	}
+
+	#finishTreeMove(
+		destinationRelativePath: string,
+		expected: NativeDirectoryTreeSnapshot,
+		outcome: NativePublishOutcome,
+	): NativeDirectoryTreeSnapshot {
 		if (!outcome.ok)
 			throw new ManagedTreeMoveOutcomeError(publishFailure(outcome).message, mayCleanCurrentStaging(outcome));
 		const movedSnapshot = this.#authority
@@ -4553,6 +4594,56 @@ function captureManagedFileIdentityStreamingNoFollow(
 	}
 }
 
+/** Only the terminal native generation can authorize a later rollback. */
+function publicationIdentity(
+	outcome: NativePublishOutcome,
+	staged: ManagedFileIdentity,
+	digest: string,
+): ManagedFileSnapshot["identity"] {
+	const terminal = outcome.identity;
+	if (terminal?.nlink !== "1") throw new Error("managed_publish_identity_unavailable");
+	const final = managedFileIdentityFromNative({ ...terminal, nlink: terminal.nlink });
+	if (
+		final.dev !== staged.dev ||
+		final.ino !== staged.ino ||
+		final.size !== staged.size ||
+		final.mtimeNs !== staged.mtimeNs ||
+		(final.sha256 !== undefined && final.sha256 !== digest)
+	)
+		throw new Error("managed_publish_identity_mismatch");
+	return { ...final, sha256: digest };
+}
+export function removePublishedFileExpected(pathname: string, expected: ManagedFileSnapshot["identity"]): void {
+	const parent = fs.statSync(path.dirname(pathname), { bigint: true });
+	const named = fs.lstatSync(pathname, { bigint: true });
+	if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n || !sameIdentity(identity(named), expected))
+		throw new Error("source_changed");
+	// exactUnlink checks the digest itself; do not rehash the whole file here.
+	const removed = nativeSessionStorage().exactUnlink(pathname, {
+		dev: expected.dev,
+		ino: expected.ino,
+		nlink: expected.nlink,
+		size: BigInt(expected.size),
+		mtimeNs: expected.mtimeNs,
+		ctimeNs: expected.ctimeNs,
+		sha256: expected.sha256,
+		parentDev: canonicalFileId(parent.dev),
+		parentIno: canonicalFileId(parent.ino),
+		quarantineName: `.gjc-remove-${process.pid}-${randomUUID()}`,
+	});
+	if (
+		!removed.ok &&
+		!(
+			removed.code === "cleanup_pending" &&
+			(removed.detachedPath ??
+				removed.retainedSuccessorPath ??
+				removed.retainedPlaceholderPath ??
+				removed.retainedUnknownPath) !== undefined
+		)
+	)
+		throw new Error(removed.code ?? "managed_remove_failed");
+}
+
 /** Atomically publishes bytes without replacing an existing destination. */
 export async function publishManagedFileNoReplace(
 	destination: string,
@@ -4560,16 +4651,19 @@ export async function publishManagedFileNoReplace(
 	assertOwned?: () => void,
 	root?: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy = "default",
+	onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
 ): Promise<void> {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
 	const parent = path.dirname(destination);
 	ensureManagedDirectory(parent, root, policy);
 	const staging = path.join(parent, `.${path.basename(destination)}.${randomUUID()}.staging`);
+	const expectedDigest = onPublished ? createHash("sha256").update(bytes).digest("hex") : undefined;
 	let handle: fsp.FileHandle | undefined;
-	let stagingIdentity: { dev: bigint; ino: bigint } | undefined;
+	let stagingIdentity: fs.BigIntStats | undefined;
 	let failure: unknown;
 	let outcome: NativePublishOutcome | undefined;
 	let renameAttempted = false;
+	let receiptDelivered = false;
 	let linkPublished = false;
 
 	try {
@@ -4595,15 +4689,21 @@ export async function publishManagedFileNoReplace(
 		}
 		await handle.sync();
 		secureFileDescriptor(staging, handle.fd, "verify");
-		const staged = await handle.stat({ bigint: true });
-		stagingIdentity = { dev: staged.dev, ino: staged.ino };
+		stagingIdentity = await handle.stat({ bigint: true });
 		assertOwned?.();
 
 		renameAttempted = true;
 		outcome = classifyNativePublishOutcome(
-			await nativeSessionStorage().renameNoReplacePathAsync(staging, destination),
+			await nativeSessionStorage().renameNoReplacePathAsync(staging, destination, !!onPublished),
 		);
+		// Dropping a staging link changes ctime after the native call. Without
+		// proof of the final generation a link cannot authorize compensation.
 		if (renameFlagsUnsupported(outcome)) {
+			if (onPublished) {
+				if (outcome.code === outcome.reason)
+					throw new Error("artifact_staging_requires_atomic_file_rename", { cause: outcome });
+				throw publishFailure(outcome);
+			}
 			// See publishManagedFileNoReplaceSync: the staging link outlives this
 			// publication and is removed only after the secured descriptor is closed.
 			outcome = classifyNativePublishOutcome(
@@ -4614,6 +4714,14 @@ export async function publishManagedFileNoReplace(
 
 		if (!outcome.ok) throw publishFailure(outcome);
 
+		// Record only the native terminal generation, before even the name recheck can fail.
+		const receipt = expectedDigest
+			? publicationIdentity(outcome, identity(stagingIdentity), expectedDigest)
+			: undefined;
+		if (receipt && onPublished) {
+			onPublished(receipt);
+			receiptDelivered = true;
+		}
 		const named = await fsp.lstat(destination, { bigint: true });
 		if (
 			!named.isFile() ||
@@ -4623,13 +4731,17 @@ export async function publishManagedFileNoReplace(
 		) {
 			throw new Error("destination_identity_changed");
 		}
+		if (receipt && !sameIdentity(receipt, identity(named))) throw new Error("managed_publish_identity_mismatch");
 		secureFileDescriptor(destination, handle.fd, "verify");
 		await handle.close();
 		handle = undefined;
 
 		await fsyncDirectoryAsync(parent);
 	} catch (error) {
-		failure = error;
+		failure =
+			onPublished && renameAttempted && !receiptDelivered && outcome?.mutationState !== "not_committed"
+				? new UnreceiptedPublicationError(path.basename(destination), outcome?.mutationState ?? "unknown", error)
+				: error;
 	} finally {
 		if (handle !== undefined) {
 			try {
@@ -4672,6 +4784,7 @@ function publishManagedFileOrReceiptSync(
 	bytes: Uint8Array,
 	root: ManagedDirectoryRoot | undefined,
 	policy: ManagedSessionSecurityPolicy,
+	subtree?: ManagedDirectoryRoot,
 ): ManagedFileSnapshot["identity"] {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
 	const parent = typeof target === "string" ? path.dirname(target) : target.parent;
@@ -4691,6 +4804,23 @@ function publishManagedFileOrReceiptSync(
 			fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
 			0o600,
 		);
+		if (root) {
+			try {
+				assertManagedDirectoryRoot(root);
+				if (subtree) assertManagedDirectoryRoot(subtree);
+			} catch (error) {
+				// An exchange before open can put our empty staging name in the
+				// successor. Only the open descriptor can authorize its removal.
+				const cleanup = nativeSessionStorage().exactUnlinkOpenFile(
+					staging,
+					fd,
+					`.gjc-remove-${process.pid}-${randomUUID()}`,
+				);
+				if (!cleanup.ok && cleanup.code !== "not_found")
+					throw new AggregateError([error, cleanup], "Staging root changed and empty file cleanup failed");
+				throw error;
+			}
+		}
 		secureFileDescriptor(staging, fd, "apply");
 		let offset = 0;
 		while (offset < bytes.byteLength) offset += fs.writeSync(fd, bytes, offset, bytes.byteLength - offset);
@@ -4706,8 +4836,12 @@ function publishManagedFileOrReceiptSync(
 			typeof target === "string"
 				? target
 				: replacementReceiptPath(parent, target.predecessor, publishedIdentity, "receipt-pending");
+		if (root) assertManagedDirectoryRoot(root);
+		if (subtree) assertManagedDirectoryRoot(subtree);
 		outcome = classifyNativePublishOutcome(nativeSessionStorage().renameNoReplacePath(staging, destination));
 		if (renameFlagsUnsupported(outcome)) {
+			if (root) assertManagedDirectoryRoot(root);
+			if (subtree) assertManagedDirectoryRoot(subtree);
 			// See publishManagedFileNoReplace: the staging link outlives this publication
 			// and is removed only after the secured descriptor is closed.
 			outcome = classifyNativePublishOutcome(nativeSessionStorage().linkNoReplacePath(staging, destination));

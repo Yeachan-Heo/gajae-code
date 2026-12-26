@@ -1825,6 +1825,33 @@ describe("/fresh-audit runtime", () => {
 		expect(calls[0].task).toContain(first.artifact);
 	});
 
+	it("keeps an attempt usable after a rejected audit append rolls back its body", async () => {
+		const parent = await ctx.sessionManager.ensureArtifactManager();
+		if (!parent) throw new Error("missing parent manager");
+		const attempt = await parent.createAttemptStaging("audit-rollback");
+		ctx.sessionManager.adoptArtifactManager(attempt, parent);
+		const append = vi.spyOn(ctx.sessionManager, "appendCustomEntry").mockImplementationOnce(() => {
+			throw new Error("audit append rejected");
+		});
+		try {
+			await expect(
+				runFreshAudit(ctx.session, {
+					runCritic: recordingRunner().runner,
+					resolveCritic: async () => forkAllowedCritic(),
+				}),
+			).rejects.toThrow("audit append rejected");
+		} finally {
+			append.mockRestore();
+		}
+		const reserved = attempt.getAllocatedIds();
+		expect(reserved.length).toBeGreaterThan(0);
+		const next = await attempt.save("survived", "read");
+		expect(reserved).not.toContain(next);
+		const mapping = await parent.commitAttemptStaging(attempt, "audit-rollback");
+		for (const id of reserved) expect(await parent.exists(mapping.get(id)!)).toBe(false);
+		expect(await parent.readRange(mapping.get(next)!)).toBe("survived");
+	});
+
 	it("fails closed without persisting when the critic fails or breaks the output contract", async () => {
 		await expect(
 			runFreshAudit(ctx.session, {

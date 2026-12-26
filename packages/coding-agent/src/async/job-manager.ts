@@ -797,6 +797,7 @@ export class AsyncJobManager {
 	readonly #lifecyclePhases = new WeakMap<AsyncJob, Set<"cancel" | "terminal" | "evict">>();
 	readonly #executionsByJob = new WeakMap<AsyncJob, AsyncJobExecution>();
 	readonly #activeExecutions = new Set<AsyncJobExecution>();
+	readonly #publicationCleanups = new Map<Promise<void>, string>();
 	readonly #monitorTombstones = new Map<string, MonitorTombstone>();
 	readonly #outputRetentionBytes = DEFAULT_JOB_OUTPUT_RETENTION_BYTES;
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
@@ -2878,6 +2879,7 @@ export class AsyncJobManager {
 				!this.#disposePromise &&
 				this.#pendingAdmissions === 0 &&
 				this.#activeExecutions.size === 0 &&
+				this.#publicationCleanups.size === 0 &&
 				this.getRunningJobs().length === 0 &&
 				this.#resumeQueue.length === 0 &&
 				!this.#drainingResumeQueue &&
@@ -3613,6 +3615,17 @@ export class AsyncJobManager {
 		return true;
 	}
 
+	/** @internal Register before starting a move: cancellation can return before its rollback finishes. */
+	beginPublicationCleanup(jobId: string): () => void {
+		if (this.#registrationClosed) throw new Error("Cannot publish a task during shutdown");
+		const completion = Promise.withResolvers<void>();
+		this.#publicationCleanups.set(completion.promise, jobId);
+		return () => {
+			this.#publicationCleanups.delete(completion.promise);
+			completion.resolve();
+		};
+	}
+
 	async dispose(options?: { timeoutMs?: number }): Promise<boolean> {
 		if (this.#disposePromise) return this.#disposePromise;
 		const disposal = this.#disposeInternal(options);
@@ -3662,9 +3675,20 @@ export class AsyncJobManager {
 		const timeoutMs = options?.timeoutMs ?? 3_000;
 		const disposalDeadline = Date.now() + Math.max(timeoutMs, 0);
 		const waitResult = await this.#waitForAllWithDeadline(timeoutMs);
+		// Registration closed before cancellation. No new publication may enter this set.
+		if (this.#publicationCleanups.size > 0) {
+			await Promise.race([
+				Promise.all(this.#publicationCleanups.keys()),
+				Bun.sleep(Math.max(0, disposalDeadline - Date.now())),
+			]);
+		}
 		const remainingDeliveryMs = Math.max(0, disposalDeadline - Date.now());
 		const drained = await this.drainDeliveries({ timeoutMs: remainingDeliveryMs });
 		if (!drained) this.#projectUndeliveredDisposalFailures();
+		for (const [promise, jobId] of this.#publicationCleanups) {
+			unsettledExecutionPromises.add(promise);
+			jobIdsByPromise.set(promise, jobId);
+		}
 		const retainedAuthority = new Set<Promise<void>>(unsettledExecutionPromises);
 		for (const delivery of this.#inFlightDeliveries) {
 			if (delivery.promise) retainedAuthority.add(delivery.promise);

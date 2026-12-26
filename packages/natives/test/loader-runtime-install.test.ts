@@ -26,10 +26,26 @@ describe("native runtime installation", () => {
 		expect(typeof bindings.__gjcInstallTokioRuntime).toBe("function");
 	});
 
-	it("rejects otherwise-current bindings without the runtime installer", () => {
+	it("refuses same-version renames without terminal identity receipts before publication", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__piNativesPublishOutcomeV1: () => undefined,
+			__gjcInstallTokioRuntime: () => undefined,
+			renameNoReplacePath: () => ({ ok: true }),
+		};
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				bindings,
+				"stale-receipts.node",
+			),
+		).toThrow("__piNativesPublishOutcomeV2");
+	});
+
+	it("rejects otherwise-current bindings without the runtime installer", () => {
+		const bindings = {
+			__piNativesVCurrent: () => undefined,
+			__piNativesPublishOutcomeV2: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 			currentExecutablePath: () => undefined,
