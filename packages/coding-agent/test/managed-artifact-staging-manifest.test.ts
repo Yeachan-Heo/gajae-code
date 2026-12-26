@@ -111,6 +111,18 @@ for (const managed of [true, false]) {
 			expect(await parent.save("next", "read")).toBe("1");
 		});
 
+		it("rejects private writer names at issuance but accepts ordinary shared prefixes", async () => {
+			const { parent, attempt, attemptId, root } = await fixture(managed);
+			const staged = attempt();
+			const name = `.gjc-publish-${process.pid}-${crypto.randomUUID()}`;
+			await expect(staged.replaceNamed(name, "x")).rejects.toThrow("unsafe_staged_artifact");
+			await expect(staged.replaceNamedBytes(name, Buffer.from("x"))).rejects.toThrow("unsafe_staged_artifact");
+			await expect(staged.publishNamedNoReplace(name, Buffer.from("x"))).rejects.toThrow("unsafe_staged_artifact");
+			await staged.replaceNamed(".gjc-publish-report", "report");
+			await parent.commitAttemptStaging(staged, attemptId);
+			expect(await Bun.file(path.join(root, ".gjc-publish-report")).text()).toBe("report");
+		});
+
 		for (const suffix of ["replacement", "staging"]) {
 			it(`refuses a displaced writer's private ${suffix} before remapping`, async () => {
 				const { parent, attempt, attemptId, root } = await fixture(managed);
@@ -121,6 +133,7 @@ for (const managed of [true, false]) {
 				const name = `.worker.md.${crypto.randomUUID()}.${suffix}`;
 				const file = path.join(staged.dir, name);
 				await fs.writeFile(file, "displaced", { mode: 0o600, flag: "wx" });
+				const before = (await fs.readdir(root)).sort();
 				const beforePublish = vi.fn(() => {});
 				await expect(parent.commitAttemptStaging(staged, attemptId, { beforePublish })).rejects.toThrow(
 					"unsafe_staged_artifact",
@@ -128,7 +141,7 @@ for (const managed of [true, false]) {
 				expect(beforePublish).not.toHaveBeenCalled();
 				await expect(staged.discardAttemptStaging()).rejects.toThrow("unsafe_staged_artifact");
 				expect(await Bun.file(file).text()).toBe("displaced");
-				expect(await fs.readdir(root)).toEqual([".staging"]);
+				expect((await fs.readdir(root)).sort()).toEqual(before);
 			});
 		}
 
