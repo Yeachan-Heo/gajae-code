@@ -541,6 +541,29 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(session.model).toMatchObject({ provider: "openrouter", id: aliasId, baseUrl: endpointB });
 	});
 
+	it("refuses a pinned-out OpenRouter alias whose source is still registered despite a healthy backup", async () => {
+		const aliasId = "z-ai/glm-4.7-20251222:nitro";
+		const { session, registry, initial, requests } = await setup(
+			[
+				{ id: "openrouter", baseUrl: endpointA, models: ["z-ai/glm-4.7-20251222"] },
+				{ id: "backup", baseUrl: endpointB },
+			],
+			{
+				initialProvider: "openrouter",
+				initialId: aliasId,
+				settings: { modelRoles: { default: [`openrouter/${aliasId}`, `backup/${modelId}`] } },
+			},
+		);
+		expect(registry.isResolverAliasModel(initial)).toBe(true);
+		registry.authStorage.markSessionCredentialUnavailable(session.credentialSessionId, "openrouter", {
+			kind: "id",
+			value: "123",
+		});
+
+		await expect(session.prompt("hello")).rejects.toThrow("Choose the model again.");
+		expect(requests).toEqual([]);
+	});
+
 	it("fails closed without a request when the model row was removed", async () => {
 		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
 		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
@@ -1842,6 +1865,34 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(requests).toEqual([]);
 	});
 
+	it("reports the stale model before credential guidance when idle compaction has no available models", async () => {
+		const { session, registry, registrySettings, requests } = await setup([{ id: provider, baseUrl: endpointA }], {
+			settings: { "compaction.keepRecentTokens": 1 },
+		});
+		for (const text of ["hello", "again"]) {
+			await session.prompt(text);
+			await session.waitForIdle();
+		}
+		const scope = session.credentialSessionId;
+		const providers = new Set(registry.getAvailable(scope).map(model => model.provider));
+		expect(providers.has(provider)).toBe(true);
+		registrySettings.set("disabledProviders", [...providers]);
+		expect(registry.getAvailable(scope)).toEqual([]);
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => events.push(event));
+
+		await session.runIdleCompaction();
+
+		expect(requests).toHaveLength(2);
+		const ended = events.filter(event => event.type === "auto_compaction_end");
+		expect(ended).toHaveLength(1);
+		expect(ended[0]).toMatchObject({
+			action: "context-full",
+			aborted: false,
+			errorMessage: `Auto-compaction failed: ${unavailableMessage}`,
+		});
+	});
+
 	it("leaves a disabled active provider to the default chain's healthy fallback on a user turn", async () => {
 		const { session, registrySettings, requests } = await setup(
 			[
@@ -1855,6 +1906,20 @@ describe("AgentSession active model rebind after a provider configuration change
 		await session.prompt("hello");
 
 		expect(requests.map(model => `${model.provider}@${model.baseUrl}`)).toEqual([`backup@${endpointB}`]);
+		expect(session.model?.provider).toBe("backup");
+	});
+
+	it("uses the healthy fallback when the active row was removed from a retained provider", async () => {
+		const backup = { id: "backup", baseUrl: endpointB };
+		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }, backup], {
+			settings: { modelRoles: { default: [`${provider}/${modelId}`, `backup/${modelId}`] } },
+		});
+		auth?.markSessionCredentialUnavailable(session.credentialSessionId, provider, { kind: "id", value: "123" });
+		await reconfigure([{ id: provider, baseUrl: endpointA, models: ["other-model"] }, backup]);
+
+		await session.prompt("hello");
+
+		expect(requests.map(model => model.provider)).toEqual(["backup"]);
 		expect(session.model?.provider).toBe("backup");
 	});
 
@@ -1891,6 +1956,30 @@ describe("AgentSession active model rebind after a provider configuration change
 
 		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
 		expect(requests).toEqual([]);
+	});
+
+	it("never sends to backup when an unavailable session pin excludes the credential-required active row", async () => {
+		const entries = [
+			{ id: provider, baseUrl: endpointA, missingKey: true },
+			{ id: "backup", baseUrl: endpointB },
+		];
+		const { session, registry, requests, reconfigure } = await setup(entries, {
+			settings: { modelRoles: { default: [`${provider}/${modelId}`, `backup/${modelId}`] } },
+		});
+		const scope = session.credentialSessionId;
+		registry.authStorage.markSessionCredentialUnavailable(scope, provider, { kind: "id", value: "123" });
+		await reconfigure(entries);
+		const active = (model: Model) => model.provider === provider && model.id === modelId;
+		expect(registry.getAll(scope).some(active)).toBe(true);
+		expect(registry.authStorage.hasSessionCredentialUnavailable(provider, scope)).toBe(true);
+		const available = registry.getAvailable(scope);
+		expect(available.some(active)).toBe(false);
+		expect(available.some(model => model.provider === "backup" && model.id === modelId)).toBe(true);
+		expect(registry.getCurrentModelRow(provider, modelId, scope, { allowMissingCredential: true })).toBeUndefined();
+
+		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
+		expect(requests).toEqual([]);
+		expect(session.model?.provider).toBe(provider);
 	});
 
 	describe("Copilot account-scoped revalidation", () => {

@@ -28273,13 +28273,8 @@ export class AgentSession {
 				: registry.getCurrentModelRow(model.provider, model.id, this.credentialSessionId, {
 						allowMissingCredential: true,
 					});
-		// A row still listed but refused (a retained credential pin) is inadmissible, not absent.
 		if (!row)
-			return registry
-				.getAvailable(this.credentialSessionId)
-				.some(listed => listed.provider === model.provider && listed.id === model.id)
-				? "incompatible"
-				: "unavailable";
+			return registry.isModelBlockedBySessionPin(model, this.credentialSessionId) ? "incompatible" : "unavailable";
 		if (row === model) return "current";
 		let verdict = this.#catalogBindingVerdicts.get(model);
 		if (verdict?.row !== row) {
@@ -28390,8 +28385,8 @@ export class AgentSession {
 		};
 		// A user turn resolves a multi-entry default chain right after admission over the rows
 		// `getAvailable` lists, so an active row that is no longer listed (removed, disabled,
-		// pin-blocked) is left to that resolution, which cannot pick it again. A listed row that
-		// failed admission (changed API, unproven endpoint, lost credential) is refused here.
+		// or excluded by the subscription) is left to that resolution. A retained row that failed
+		// admission (blocked pin, changed API, unproven endpoint, lost credential) is refused here.
 		const refuseUnavailable = (model: Model): undefined => {
 			if (options.fallbackResolves && this.#defaultFallbackChain().chain.entries.length > 1) return undefined;
 			throw new ModelUnavailableError(model);
@@ -34975,7 +34970,7 @@ export class AgentSession {
 			// call, so missing model credentials are only fatal without one.
 			if (availableModels.length === 0 && !hookServesMaintenance) {
 				await compactionStateSnapshotPromise;
-				throw this.#buildCompactionAuthError(this.model);
+				throw admissionRefusal ?? this.#buildCompactionAuthError(this.model);
 			}
 
 			if (autoCompactionSignal.aborted) return await emitAborted();

@@ -8606,15 +8606,24 @@ export class ModelRegistry {
 		return source !== undefined && this.#publishedModels.has(source) && !this.#publishedModels.has(model);
 	}
 
-	#catalogRowSelectable(provider: string, credentialSessionId: string | undefined): boolean {
-		if (getDisabledProviderIdsFromSettings(this.#settings).has(provider)) return false;
+	#catalogRowStatus(provider: string, credentialSessionId: string | undefined): "disabled" | "pinned-out" | "enabled" {
+		if (getDisabledProviderIdsFromSettings(this.#settings).has(provider)) return "disabled";
 		// Mirrors `isSessionCredentialPinBlocking`: a runtime or literal config key outranks the pin.
 		const auth = this.authStorage;
-		return (
-			auth.hasRuntimeApiKey(provider) ||
-			auth.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner) ||
-			!auth.hasSessionCredentialUnavailable(provider, credentialSessionId)
-		);
+		return auth.hasSessionCredentialUnavailable(provider, credentialSessionId) &&
+			!auth.hasRuntimeApiKey(provider) &&
+			!auth.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner)
+			? "pinned-out"
+			: "enabled";
+	}
+
+	/** A failed pin can hide a retained row from getAvailable without authorizing a different provider. */
+	isModelBlockedBySessionPin(model: Model<Api>, credentialSessionId: string | undefined): boolean {
+		if (this.#catalogRowStatus(model.provider, credentialSessionId) !== "pinned-out") return false;
+		const rows = this.getAll(credentialSessionId);
+		return this.isResolverAliasModel(model)
+			? resolveProviderModelReference(model.provider, model.id, rows) !== undefined
+			: rows.some(row => row.provider === model.provider && row.id === model.id);
 	}
 
 	/** Skip only the credential check, not the account's subscription filter. */
@@ -8639,7 +8648,7 @@ export class ModelRegistry {
 		credentialSessionId: string | undefined,
 		options?: { allowMissingCredential?: boolean },
 	): Model<Api> | undefined {
-		if (!this.#catalogRowSelectable(provider, credentialSessionId)) return undefined;
+		if (this.#catalogRowStatus(provider, credentialSessionId) !== "enabled") return undefined;
 		const exact = (model: Model<Api>) => model.provider === provider && model.id === id;
 		return (
 			this.getAvailable(credentialSessionId).find(exact) ??
@@ -8658,7 +8667,7 @@ export class ModelRegistry {
 		credentialSessionId: string | undefined,
 		options?: { allowMissingCredential?: boolean },
 	): Model<Api> | undefined {
-		if (!this.#catalogRowSelectable(model.provider, credentialSessionId)) return undefined;
+		if (this.#catalogRowStatus(model.provider, credentialSessionId) !== "enabled") return undefined;
 		const resolve = (models: readonly Model<Api>[]) =>
 			resolveProviderModelReference(model.provider, model.id, models);
 		return (
