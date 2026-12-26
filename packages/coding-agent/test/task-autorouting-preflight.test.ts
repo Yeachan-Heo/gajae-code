@@ -923,9 +923,18 @@ describe("autorouting preflight contract", () => {
 	});
 
 	it("T2 commit rename-failure and reservation-failure rollback preserve parent bytes, reservations, siblings, and staging", async () => {
-		const rename = await runScriptedLedger([
-			{ selector: "provider/rename-failure", probe: { kind: "pass" }, durable: { kind: "rename_failure" } },
-		]);
+		const remove = spyOn(ArtifactManager.prototype, "removeNamedBestEffort");
+		let rename: LedgerRun;
+		let retired: { dev: bigint; ino: bigint } | undefined;
+		try {
+			rename = await runScriptedLedger([
+				{ selector: "provider/rename-failure", probe: { kind: "pass" }, durable: { kind: "rename_failure" } },
+			]);
+			retired = remove.mock.calls.find(([filename]) => filename === "1.tool.log")?.[1];
+			expect(retired).toBeDefined();
+		} finally {
+			remove.mockRestore();
+		}
 		expect(rename.terminal).toBe("post_acceptance_failure");
 		expect(rename.finalText).toBe("pre-existing-final-bytes");
 		expect(rename.stagingTree).toBe("[]");
@@ -934,6 +943,15 @@ describe("autorouting preflight contract", () => {
 		const { before: prior, after } = rename.failedSnapshots[0];
 		// A failed transcript rename withdraws the payload but never reissues its reserved ID.
 		const entries: string[] = JSON.parse(prior.artifactTree);
+		const scrubbed = (await readdir(rename.artifactRoot)).filter(name =>
+			name.startsWith(`.gjc-remove-${process.pid}-`),
+		);
+		expect(scrubbed.length).toBeLessThanOrEqual(1);
+		for (const name of scrubbed) {
+			const file = await stat(path.join(rename.artifactRoot, name), { bigint: true });
+			expect(file).toMatchObject({ dev: retired!.dev, ino: retired!.ino, size: 0n, nlink: 1n });
+			entries.push(`${name}\0`);
+		}
 		expect(after).toEqual({ ...prior, artifactTree: JSON.stringify([...entries, ".artifact-id-1\0"].sort()) });
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-reservation-failure-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));

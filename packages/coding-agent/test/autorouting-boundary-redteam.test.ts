@@ -1703,7 +1703,20 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 		await committing;
 		const publishedText = await Bun.file(finalPath).text();
 		const publishedTree = await tree(parentDir);
+		const owned = new Set<string>();
+		for (const name of ["1.tool.log", "2.tool.log"]) {
+			const file = await fs.lstat(path.join(parentDir, name), { bigint: true });
+			owned.add(`${file.dev}:${file.ino}`);
+		}
 		await manager.rollbackCommittedStaged();
+		const scrubbed: string[] = [];
+		for (const name of await readdir(parentDir)) {
+			if (!name.startsWith(`.gjc-remove-${process.pid}-`)) continue;
+			const file = await fs.lstat(path.join(parentDir, name), { bigint: true });
+			expect(file.isFile() && file.nlink === 1n && file.size === 0n).toBe(true);
+			expect(owned.delete(`${file.dev}:${file.ino}`)).toBe(true);
+			scrubbed.push(name);
+		}
 		const rolledBack = {
 			final: await fileBytes(finalPath),
 			parentTree: await tree(parentDir),
@@ -1769,7 +1782,7 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 			publishedText.includes(`"id":"${first}"`) &&
 			rolledBack.final === null &&
 			JSON.stringify(rolledBack.parentTree) ===
-				JSON.stringify([".artifact-id-0", ".artifact-id-1", ".artifact-id-2", "0.tool.log"]) &&
+				JSON.stringify([".artifact-id-0", ".artifact-id-1", ".artifact-id-2", ...scrubbed, "0.tool.log"].sort()) &&
 			rolledBack.stagingTree.length === 0 &&
 			hookError === "before-publish-injected" &&
 			JSON.stringify([...hookParentBefore, ".artifact-id-1"].sort()) === JSON.stringify(hookAfter) &&
@@ -3156,12 +3169,14 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		const removalAttempts: string[] = [];
 		let publishCalls = 0;
 		const realPublish = parentStore.publishNoReplace.bind(parentStore);
-		const publishSpy = vi.spyOn(parentStore, "publishNoReplace").mockImplementation(async (filename, bytes) => {
-			if (filename.startsWith(".artifact-id-")) return realPublish(filename, bytes);
-			publishCalls++;
-			if (publishCalls === 2) throw publicationError;
-			await realPublish(filename, bytes);
-		});
+		const publishSpy = vi
+			.spyOn(parentStore, "publishNoReplace")
+			.mockImplementation(async (filename, bytes, onPublished) => {
+				if (filename.startsWith(".artifact-id-")) return realPublish(filename, bytes, onPublished);
+				publishCalls++;
+				if (publishCalls === 2) throw publicationError;
+				await realPublish(filename, bytes, onPublished);
+			});
 		const removeSpy = vi.spyOn(parent, "removeNamedBestEffort").mockImplementation(async filename => {
 			removalAttempts.push(filename);
 			return false;

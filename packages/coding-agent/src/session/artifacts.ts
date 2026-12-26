@@ -9,13 +9,14 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
+import { MANAGED_ARTIFACT_MAX_FILE_BYTES, type ManagedFileSnapshot } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import {
 	ensureManagedDirectory,
 	type ManagedSessionDescendantStore,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 } from "./internal/managed-session-storage";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -123,6 +124,11 @@ export interface ArtifactPublishOptions {
 	toolType?: string;
 }
 
+interface AttemptPublication {
+	filename: string;
+	identity: ManagedFileSnapshot["identity"];
+}
+
 export interface ArtifactByteRange {
 	start?: number;
 	endExclusive?: number;
@@ -148,7 +154,7 @@ export class ArtifactManager {
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
 	readonly #claimedAttemptIds = new Set<string>();
-	readonly #reservations = new WeakMap<ArtifactManager, string[]>();
+	readonly #reservations = new WeakMap<ArtifactManager, AttemptPublication[]>();
 	#stagingParent: ArtifactManager | undefined;
 	#retirement?: Promise<void>;
 	readonly #stagingParentStore: ManagedSessionDescendantStore | undefined;
@@ -273,9 +279,21 @@ export class ArtifactManager {
 		await this.#publishBytes(Buffer.from(content, "utf8"), filename);
 	}
 
-	async #publishBytes(bytes: Uint8Array, filename: string): Promise<void> {
-		if (this.#store) await this.#store.publishNoReplace(filename, bytes);
-		else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
+	async #publishBytes(
+		bytes: Uint8Array,
+		filename: string,
+		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
+	): Promise<void> {
+		if (this.#store) await this.#store.publishNoReplace(filename, bytes, onPublished);
+		else
+			await publishManagedFileNoReplace(
+				path.join(this.#dir, filename),
+				bytes,
+				undefined,
+				undefined,
+				undefined,
+				onPublished,
+			);
 	}
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
@@ -372,14 +390,18 @@ export class ArtifactManager {
 	 * when the exact named artifact is absent or could not be removed; success does
 	 * not claim that unrelated native cleanup residue was reclaimed.
 	 */
-	async removeNamedBestEffort(filename: string): Promise<boolean> {
+	async removeNamedBestEffort(filename: string, expected?: ManagedFileSnapshot["identity"]): Promise<boolean> {
 		if (this.#retirement) return false;
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
 		try {
 			if (this.#store) {
-				const staged = this.#store.readExpected(filename);
+				const staged = expected
+					? { identity: expected, bytes: Buffer.alloc(0) }
+					: this.#store.readExpected(filename);
 				if (!staged) return false;
 				this.#store.removeExpected(filename, staged);
+			} else if (expected) {
+				removePublishedFileExpected(path.join(this.#dir, filename), expected);
 			} else {
 				await fs.unlink(path.join(this.#dir, filename));
 			}
@@ -645,7 +667,9 @@ export class ArtifactManager {
 			},
 		});
 		Object.freeze(frozenMap);
-		const publishedNames: string[] = [];
+		// Only metadata survives publication. Reopening a name at rollback would
+		// instead authorize the object that replaced our publication.
+		const published: AttemptPublication[] = [];
 		try {
 			for (const entry of manifest) {
 				if (entry.id === undefined) continue;
@@ -655,8 +679,11 @@ export class ArtifactManager {
 			}
 			if (hasArtifacts) await beforePublish?.(frozenMap);
 			for (const { source, name } of manifest) {
-				await this.#publishBytes(await staging.#readAttemptFile(source), name);
-				publishedNames.push(name);
+				const count = published.length;
+				await this.#publishBytes(await staging.#readAttemptFile(source), name, identity => {
+					published.push({ filename: name, identity });
+				});
+				if (published.length === count) throw new Error("managed_publish_identity_unavailable");
 			}
 			try {
 				await staging.#retireAttempt();
@@ -664,15 +691,13 @@ export class ArtifactManager {
 				const cleanup = classifyAttemptStagingCleanupFailure(error);
 				if (cleanup.kind === "failure") throw cleanup.error;
 			}
-			this.#reservations.set(staging, publishedNames);
+			this.#reservations.set(staging, published);
 			return frozenMap;
 		} catch (error) {
 			// Cleanup is best-effort, but a durable removal failure must never be silent: it leaves a
 			// published artifact behind under an id we are about to retire. Surface it alongside the
 			// original publication error rather than dropping the boolean.
-			const unremoved: string[] = [];
-			for (const filename of publishedNames.reverse())
-				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
+			const unremoved = await this.#rollbackPublications(published);
 			if (unremoved.length > 0)
 				throw new AggregateError(
 					[error, new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`)],
@@ -682,15 +707,22 @@ export class ArtifactManager {
 		}
 	}
 
+	async #rollbackPublications(published: AttemptPublication[]): Promise<string[]> {
+		const unremoved: string[] = [];
+		for (const { filename, identity } of published.reverse()) {
+			if (!(await this.removeNamedBestEffort(filename, identity))) unremoved.push(filename);
+		}
+		return unremoved;
+	}
+
 	async rollbackLastAttemptCommit(staging: ArtifactManager): Promise<void> {
 		const attemptId = staging.#attemptId;
 		const reservation = this.#reservations.get(staging);
 		if (!attemptId || !reservation) return;
 		this.#reservations.delete(staging);
-		const unremoved: string[] = [];
+		let unremoved: string[];
 		try {
-			for (const filename of reservation.reverse())
-				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
+			unremoved = await this.#rollbackPublications(reservation);
 		} finally {
 			// Rollback releases only the body cleanup list, never the numeric claims.
 			this.#claimedAttemptIds.delete(attemptId);

@@ -32,6 +32,39 @@ async function fixture() {
 }
 
 for (const managed of [true, false]) {
+	it(`refuses to roll back a byte-identical successor and still removes owned siblings (${managed ? "managed" : "path"})`, async () => {
+		const { parent, staged } = await fixture();
+		const publisher = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
+		const attempt = managed ? staged : publisher.createAttemptStaging("candidate");
+		if (!managed) await attempt.save("candidate", "bash");
+		await attempt.replaceNamed("worker.md", "sibling");
+		await publisher.commitAttemptStaging(attempt, "candidate");
+		const target = path.join(publisher.dir, "0.bash.log");
+		await fs.rename(target, `${target}.old`);
+		await fs.writeFile(target, "candidate", { mode: 0o600 });
+		const successor = await fs.lstat(target, { bigint: true });
+		await expect(publisher.rollbackLastAttemptCommit(attempt)).rejects.toThrow(
+			"Failed to roll back published artifacts: 0.bash.log",
+		);
+		expect((await fs.lstat(target, { bigint: true })).ino).toBe(successor.ino);
+		expect(await Bun.file(target).text()).toBe("candidate");
+		expect(await Bun.file(`${target}.old`).text()).toBe("candidate");
+		expect(await Bun.file(path.join(publisher.dir, "worker.md")).exists()).toBe(false);
+		expect(await Bun.file(path.join(publisher.dir, ".artifact-id-0")).exists()).toBe(true);
+	});
+
+	it(`refuses in-place replacement before deferred rollback (${managed ? "managed" : "path"})`, async () => {
+		const { parent, staged } = await fixture();
+		const publisher = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
+		const attempt = managed ? staged : publisher.createAttemptStaging("candidate");
+		if (!managed) await attempt.save("candidate", "bash");
+		await publisher.commitAttemptStaging(attempt, "candidate");
+		const target = path.join(publisher.dir, "0.bash.log");
+		await fs.writeFile(target, "successor");
+		await expect(publisher.rollbackLastAttemptCommit(attempt)).rejects.toThrow("0.bash.log");
+		expect(await Bun.file(target).text()).toBe("successor");
+	});
+
 	it(`refuses to publish or discard inherited named files (${managed ? "managed" : "path"})`, async () => {
 		const { parent, staged, manager } = await fixture();
 		const root = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
@@ -43,6 +76,29 @@ for (const managed of [true, false]) {
 		expect(await Bun.file(path.join(root.dir, "worker.md")).exists()).toBe(false);
 	});
 }
+
+it("does not adopt a replacement while compensating a partial publication", async () => {
+	const { parent, staged, store } = await fixture();
+	await staged.save("next", "read");
+	const publish = store.publishNoReplace.bind(store);
+	let first: string | undefined;
+	const injection = vi.spyOn(store, "publishNoReplace").mockImplementation(async (name, bytes, onPublished) => {
+		if (name.startsWith(".artifact-id-")) return publish(name, bytes, onPublished);
+		if (first) {
+			await fs.rename(first, `${first}.old`);
+			await fs.writeFile(first, "foreign", { mode: 0o600 });
+			throw new Error("injected failure");
+		}
+		first = path.join(parent.dir, name);
+		await publish(name, bytes, onPublished);
+	});
+	try {
+		await expect(parent.commitAttemptStaging(staged, "candidate")).rejects.toThrow("rollback left artifacts behind");
+		expect(await Bun.file(first!).text()).toBe("foreign");
+	} finally {
+		injection.mockRestore();
+	}
+});
 
 it("does not give a retired attempt deletion rights over a new attempt at its old path", async () => {
 	const { parent } = await fixture();
