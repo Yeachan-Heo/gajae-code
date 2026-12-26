@@ -4257,6 +4257,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return capability.captureArtifactPublication();
 			},
 			getArtifactManager: () => sessionManager.getArtifactManager(),
+			getSnapshotArtifactsDir: () => sessionManager.getSnapshotArtifactsDir(),
 			isArtifactManagerAuthorized: manager => sessionManager.isArtifactManagerAuthorized(manager),
 			adoptArtifactManager: manager => sessionManager.adoptArtifactManager(manager),
 			releaseArtifactManager: manager => sessionManager.releaseArtifactManager(manager),

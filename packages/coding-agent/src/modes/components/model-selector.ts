@@ -1282,6 +1282,7 @@ export class ModelSelectorComponent extends Container {
 		const canonicalSelections = this.#modelRegistry.getCanonicalModelSelections({
 			availableOnly: this.#scopedModels.length === 0,
 			candidates: candidateModels,
+			credentialSessionId: this.#authSessionId,
 		});
 		const scopedThinkingBySelector = new Map(models.map(item => [item.selector, item.thinkingLevel]));
 		const canonicalModels = canonicalSelections
