@@ -14,9 +14,11 @@ import {
 	registerAnimationCallback,
 	SIXEL_FALLBACK_PLACEHOLDER,
 	Spacer,
+	sliceByColumn,
 	TERMINAL,
 	Text,
 	type TUI,
+	visibleWidth,
 } from "@gajae-code/tui";
 import { getProjectDir, logger, sanitizeText } from "@gajae-code/utils";
 import { EDIT_MODE_STRATEGIES, type EditMode, type PerFileDiffPreview } from "../../edit";
@@ -447,6 +449,23 @@ function getSixelLineBlocks(lines: string[]): Array<{ start: number; end: number
 	return blocks;
 }
 
+function boxedPreviewEllipsisRow(template: string, ellipsisLine: string, uiTheme: Theme): string {
+	const plain = Bun.stripANSI(template);
+	const left = plain.indexOf(uiTheme.boxSharp.vertical);
+	const right = plain.lastIndexOf(uiTheme.boxSharp.vertical);
+	if (left < 0 || right <= left) return ellipsisLine;
+	const innerWidth = right - left - 1;
+	const ellipsis = truncateToWidth(ellipsisLine, innerWidth);
+	const ellipsisWidth = visibleWidth(ellipsis);
+	if (ellipsisWidth > innerWidth) return ellipsisLine;
+	const padLeft = Math.max(0, Math.floor((innerWidth - ellipsisWidth) / 2));
+	const padRight = Math.max(0, innerWidth - ellipsisWidth - padLeft);
+	const totalWidth = visibleWidth(plain);
+	const prefix = sliceByColumn(template, 0, left + 1, false);
+	const suffix = sliceByColumn(template, right, totalWidth - right, false);
+	return `${prefix}${" ".repeat(padLeft)}${ellipsis}${" ".repeat(padRight)}${suffix}`;
+}
+
 function clipTranscriptPreviewLines(
 	lines: readonly string[],
 	budget: number,
@@ -472,10 +491,9 @@ function clipTranscriptPreviewLines(
 	}
 	const body = lines.slice(index);
 	if (body.length <= remaining) return [...out, ...body];
-	if (remaining === 1) return [...out, body[0]!];
-
 	const last = body[body.length - 1]!;
 	const boxed = Bun.stripANSI(last).trimStart().startsWith(uiTheme.boxSharp.bottomLeft);
+	if (remaining === 1) return [...out, boxed ? last : body[body.length - 1]!];
 	if (boxed && remaining >= 2) {
 		const top = body[0]!;
 		const slots = remaining - 2;
@@ -489,6 +507,7 @@ function clipTranscriptPreviewLines(
 				content = content.slice(uiTheme.boxSharp.vertical.length).trimStart();
 			if (content.endsWith(uiTheme.boxSharp.vertical))
 				content = content.slice(0, -uiTheme.boxSharp.vertical.length).trimEnd();
+			if (/^\[(?:Timeout:|Showing|Output|Truncated|Artifact)/i.test(content)) return false;
 			return !(
 				content.startsWith("…") &&
 				(content.includes("more line") ||
@@ -505,11 +524,18 @@ function clipTranscriptPreviewLines(
 		} else if (slots === 2) {
 			middle.push(candidates[0]!, candidates[candidates.length - 1]!);
 		} else {
-			middle.push(...candidates.slice(0, slots - 2), ellipsisLine, candidates[candidates.length - 1]!);
+			const head = candidates.slice(0, slots - 2);
+			const ellipsisTemplate = head[0] ?? candidates[candidates.length - 1]!;
+			middle.push(
+				...head,
+				boxedPreviewEllipsisRow(ellipsisTemplate, ellipsisLine, uiTheme),
+				candidates[candidates.length - 1]!,
+			);
 		}
 		return [...out, top, ...middle, last];
 	}
-	return [...out, ...body.slice(0, remaining - 1), ellipsisLine];
+	if (remaining === 2) return [...out, body[0]!, body[body.length - 1]!];
+	return [...out, body[0]!, ellipsisLine, ...body.slice(-(remaining - 2))];
 }
 
 function clipPartialToolLines(lines: string[], budget: number, ellipsisLine: string): string[] {
@@ -777,7 +803,6 @@ export class ToolExecutionComponent extends Container {
 
 	#previewFloorByWidth = new Map<string, number>();
 	#settledPreviewFloorByKey = new Map<string, number>();
-	#lastPendingPreviewHeight?: number;
 	#suppressPreviewFloorCapture = false;
 
 	// Spinner animation for partial task results
@@ -860,7 +885,10 @@ export class ToolExecutionComponent extends Container {
 			this.#lastArgsReference = args;
 			this.#argsIdentityVersion += 1;
 		}
-		if (argsChanged) this.#settledPreviewFloorByKey.clear();
+		if (argsChanged) {
+			this.#previewFloorByWidth.clear();
+			this.#settledPreviewFloorByKey.clear();
+		}
 		this.#args = argsChanged ? (this.#shareArgsWithRenderer ? args : cloneToolArgs(args)) : this.#args;
 		this.#updateSpinnerAnimation();
 		void this.#runPreviewDiff();
@@ -1199,8 +1227,8 @@ export class ToolExecutionComponent extends Container {
 				? lines
 				: clipPartialToolLines(lines, budget, theme.fg("dim", " … "));
 		if (this.#result === undefined && !this.#deferredResult && !this.#suppressPreviewFloorCapture) {
-			this.#previewFloorByWidth.set(this.#previewKey(width), rendered.length);
-			this.#lastPendingPreviewHeight = rendered.length;
+			const key = this.#previewKey(width);
+			this.#previewFloorByWidth.set(key, rendered.length);
 		}
 		return rendered;
 	}
@@ -1235,7 +1263,7 @@ export class ToolExecutionComponent extends Container {
 		const cached = this.#settledPreviewFloorByKey.get(key);
 		if (cached !== undefined) return this.#clampPreviewFloor(cached);
 
-		const pendingHeight = this.#previewFloorByWidth.get(key) ?? this.#lastPendingPreviewHeight;
+		const pendingHeight = this.#previewFloorByWidth.get(key);
 		// While a tool is running, the compact preview must never shrink below the
 		// pending card height: the TUI commits rows up to the preview frontier and a
 		// live contraction duplicates already-written history. Settlement handles
@@ -1263,6 +1291,13 @@ export class ToolExecutionComponent extends Container {
 						spinnerFrame: undefined,
 						renderContext,
 					};
+					const pendingCallState = {
+						...this.#renderState,
+						expanded: this.#expanded,
+						isPartial: true,
+						spinnerFrame: undefined,
+						renderContext,
+					};
 					const contentWidth = Math.max(1, width - 2);
 					const emptyResult = renderer.renderResult(
 						{ content: [], details: undefined, isError: false },
@@ -1274,7 +1309,7 @@ export class ToolExecutionComponent extends Container {
 					const mergeCallAndResult = Boolean((renderer as { mergeCallAndResult?: boolean }).mergeCallAndResult);
 					let estimate = 1 + resultHeight;
 					if (renderer.renderCall) {
-						const callComponent = renderer.renderCall(this.#getCallArgsForRender(), settledState, theme);
+						const callComponent = renderer.renderCall(this.#getCallArgsForRender(), pendingCallState, theme);
 						const callHeight = callComponent ? (callComponent as Component).render(contentWidth).length : 0;
 						estimate = mergeCallAndResult ? Math.max(estimate, 1 + callHeight) : estimate + callHeight;
 					}
@@ -1298,13 +1333,13 @@ export class ToolExecutionComponent extends Container {
 		}
 		if (this.#result === undefined) {
 			this.#previewFloorByWidth.set(this.#previewKey(width), lines.length);
-			this.#lastPendingPreviewHeight = lines.length;
 			return lines;
 		}
 		const floor = this.#settledPreviewFloor(width);
 		const clipped = clipTranscriptPreviewLines(lines, floor, theme.fg("dim", " … "), theme);
 		if (clipped.length >= floor) return clipped;
-		return [...clipped, ...Array.from({ length: floor - clipped.length }, () => "")];
+		const padding = Array.from({ length: floor - clipped.length }, () => "");
+		return [...padding, ...clipped];
 	}
 
 	deferTranscriptResult(append: (start: Component) => void): void {
@@ -1347,21 +1382,6 @@ export class ToolExecutionComponent extends Container {
 			this.#multiFileBoxes = [];
 			this.#contentBox.setBgFn(bgFn);
 			this.#contentBox.clear();
-			const renderer =
-				this.#tool && (this.#tool.renderCall || this.#tool.renderResult)
-					? this.#tool
-					: toolRenderers[this.#toolName];
-			if (renderer?.renderCall && (renderer as { supportsSettledCall?: boolean }).supportsSettledCall) {
-				try {
-					this.#renderState.renderContext = this.#buildRenderContext();
-					const callComponent = renderer.renderCall(this.#getCallArgsForRender(), this.#renderState, theme);
-					if (callComponent) {
-						this.#contentBox.addChild(ensureInvalidate(callComponent, this.#toolName === "bash"));
-					}
-				} catch (err) {
-					logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
-				}
-			}
 			this.#contentBox.addChild(new Text(renderStatusLine({ icon: "error", title: this.#toolLabel }, theme), 0, 0));
 			const reason = this.#getTextOutput().trimEnd();
 			if (reason) {
