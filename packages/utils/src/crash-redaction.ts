@@ -436,7 +436,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 		(redacted.includes("\n") || redacted.includes("\\"))
 	) {
 		redacted = redactMultilineQuotedCredentials(redacted, rules);
-		if (hasColon && redacted.includes("\n")) redacted = redactFoldedHeaders(redacted, rules);
+		if (redacted.includes("\n")) redacted = redactFoldedHeaders(redacted, rules);
 	}
 	if (redacted.length >= 14 && AUTH_SCHEME_CANDIDATE_PATTERN.test(redacted)) {
 		redacted = redacted.replace(AUTH_HEADER_SCHEME_PATTERN, "«redacted-auth»");

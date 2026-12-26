@@ -442,6 +442,14 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks folded cookie values even when the input has no colon", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact("Cookie=\nsid=private-value")).toBe("Cookie=«redacted»\n«redacted»");
+			expect(redact("Set-Cookie=\r\nprivate-value")).toBe("Set-Cookie=«redacted»\r\n«redacted»");
+			expect(redact("Cookie =\n\tprivate-value")).toBe("Cookie =«redacted»\n\t«redacted»");
+		}
+	});
+
 	it("masks folded values after blank lines for both LF and CRLF", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {
