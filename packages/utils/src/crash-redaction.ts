@@ -3030,13 +3030,15 @@ function isFoldedContraction(
 	const after = text.slice(apostrophe + 1, apostrophe + 7);
 	// Only extend an already recognized 'd, never a closing quote followed by d.
 	if (lastContraction === index - 2 && /'d$/i.test(before) && /^ve\b/i.test(after)) return true;
-	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
-	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;
-	if (/\by$/i.test(before) && /^all\b/i.test(after)) return true;
+	// A closing quote is a regex word boundary too, but the following letters
+	// can prefix another literal. Require a prose boundary for short words.
+	if (/(?:^|[\s[{(,:;])o$/i.test(before) && (/^clock\b/i.test(after) || /^\p{Lu}\p{Ll}/u.test(after))) return true;
+	if (/(?:^|[\s[{(,:;])ma$/i.test(before) && /^am\b/i.test(after)) return true;
+	if (/(?:^|[\s[{(,:;])y$/i.test(before) && /^all\b/i.test(after)) return true;
 	if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) return true;
-	if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
-	if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
-	return /\b(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after);
+	if (/(?:^|[\s[{(,:;])i$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
+	if (/(?:^|[\s[{(,:;])we$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
+	return /(?:^|[\s[{(,:;])(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after);
 }
 
 function findEscapedQuoteDelimiter(

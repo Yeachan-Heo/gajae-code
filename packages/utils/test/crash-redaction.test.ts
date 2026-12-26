@@ -534,7 +534,20 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 	it("keeps literal openers after chained contractions inside folded credentials", () => {
 		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
-			for (const opener of ["b'all", "rb'clock", "br'am", "r've", "'all", "'abc'd've", "y'alloy", "o'clocks"]) {
+			for (const opener of [
+				"b'all",
+				"rb'clock",
+				"br'am",
+				"r've",
+				"'all",
+				"'abc'd've",
+				"y'alloy",
+				"o'clocks",
+				"'abc'y'all",
+				"'abc'ma'am",
+				"'abc'o'clock",
+				"he'd've told O'Brien, b'alpha",
+			]) {
 				for (const quote of ["'", "\\'"]) {
 					const value = opener.replaceAll("'", quote);
 					const input = `password:\n  [\n    he'd've private, ${value}]\nError: secondCanary`;

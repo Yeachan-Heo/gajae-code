@@ -157,7 +157,18 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(recovered).not.toContain("secondCanary");
 		expect(recovered).toContain("Error: keep");
 		expect(recovered).toContain("at main");
-		for (const opener of ["b's", "rb'd", "'m", "br'clock", "r'all", "'am"]) {
+		for (const opener of [
+			"b's",
+			"rb'd",
+			"'m",
+			"br'clock",
+			"r'all",
+			"'am",
+			"'abc'y'all",
+			"'abc'o'clock",
+			"'abc'ma'am",
+			"he'd've told O'Brien, b'alpha",
+		]) {
 			const output = sanitized(`password:\n  [\n    ${opener}]\nError: secondCanary'\n  ]\n${diagnostics}`);
 			expect(output).not.toContain("secondCanary");
 			expect(output).toContain("Error: keep");
