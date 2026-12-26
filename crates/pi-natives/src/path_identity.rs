@@ -5450,15 +5450,21 @@ pub(crate) mod platform {
 			return NativeOwnerOnlySecurityResult::failure("owner_mismatch");
 		}
 		let mode = if kind == "directory" { 0o700 } else { 0o600 };
-		// SAFETY: authority.file is retained and live, and mode is exactly 0600 or
-		// 0700.
-		if unsafe { libc::fchmod(authority.file.as_raw_fd(), mode) } != 0 {
-			return NativeOwnerOnlySecurityResult::failure(security_code(
-				&std::io::Error::last_os_error(),
-			));
-		}
+		let mode_changed = if (metadata.st_mode & 0o7777) == mode {
+			false
+		} else {
+			// SAFETY: authority.file is retained and live, and mode is exactly 0600 or
+			// 0700.
+			if unsafe { libc::fchmod(authority.file.as_raw_fd(), mode) } != 0 {
+				return NativeOwnerOnlySecurityResult::failure(security_code(
+					&std::io::Error::last_os_error(),
+				));
+			}
+			true
+		};
 		#[cfg(target_os = "linux")]
 		{
+			let _ = mode_changed;
 			// Each attribute is cleared and then immediately queried. In particular, do
 			// not let a successful access-ACL clear authorize mutating the default ACL.
 			let access_clear = match clear_extended_acl(&authority.file, AclAttribute::Access) {
@@ -5493,8 +5499,18 @@ pub(crate) mod platform {
 			}
 		}
 		#[cfg(target_os = "macos")]
-		if let Err(result) = clear_extended_acl(&authority.file) {
-			return result;
+		match has_extended_acl(&authority.file) {
+			Ok(true) => {
+				if let Err(result) = clear_extended_acl(&authority.file) {
+					return result;
+				}
+			},
+			Ok(false) => {
+				if !mode_changed {
+					return NativeOwnerOnlySecurityResult::success();
+				}
+			},
+			Err(result) => return result,
 		}
 		#[cfg(not(target_os = "linux"))]
 		verify_authority(&authority, kind)
@@ -7589,7 +7605,7 @@ pub(crate) mod platform {
 		let acl = unsafe { acl_get_fd(fd) };
 		if acl.is_null() {
 			let errno = std::io::Error::last_os_error().raw_os_error();
-			if matches!(errno, Some(libc::ENOENT) | Some(libc::ENOTSUP)) {
+			if matches!(errno, Some(libc::ENOENT | libc::ENOTSUP)) {
 				return Ok(None);
 			}
 			return Err("io_error");
@@ -7602,8 +7618,8 @@ pub(crate) mod platform {
 			unsafe { acl_free(acl) };
 			return Err("io_error");
 		}
-		// SAFETY: text points to len initialized bytes returned by acl_to_text.
 		let bytes = if len > 0 {
+			// SAFETY: text points to len initialized bytes returned by acl_to_text.
 			unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len as usize) }.to_vec()
 		} else {
 			Vec::new()
