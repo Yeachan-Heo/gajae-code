@@ -110,6 +110,7 @@ import {
 	type ToolOutputPruneEvictionHandle,
 } from "@gajae-code/agent-core/compaction/pruning";
 import type {
+	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AttemptScopeRef,
@@ -307,7 +308,10 @@ import {
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../config/model-profile-contract";
-import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
+import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
@@ -345,6 +349,7 @@ import {
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
@@ -28537,6 +28542,7 @@ export class AgentSession {
 			previousChain: ModelProfileMaterializationChainSnapshot | undefined;
 			previousChainEntryId: string | undefined;
 			sessionId: string;
+			transcriptIdentity: string | undefined;
 			writesChain: boolean;
 		},
 	): SettingsAtomicPatch[] {
@@ -28547,7 +28553,7 @@ export class AgentSession {
 		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
 		const receiptDigest = createModelProfileMaterializationReceiptDigest({
 			sessionId: input.sessionId,
-			transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			transcriptIdentity: input.transcriptIdentity,
 			previousChainEntryId: input.previousChainEntryId,
 			ownershipVersion: input.ownershipVersion,
 			previousChain: input.previousChain,
@@ -29170,6 +29176,9 @@ export class AgentSession {
 				? this.sessionManager.getModelProfileMaterializationKey()
 				: undefined;
 			const materializationSessionId = this.sessionManager.getSessionId();
+			const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+				this.sessionManager.getSessionFile(),
+			);
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 				this.#concreteDefaultModelSelectionPatches(
 					model,
@@ -29192,6 +29201,7 @@ export class AgentSession {
 							previousChain: materializationPreviousChain,
 							previousChainEntryId: materializationPreviousChainEntryId,
 							sessionId: materializationSessionId,
+							transcriptIdentity: materializationTranscriptIdentity,
 							writesChain: materializationWritesChain,
 						}),
 					assertCurrent,
@@ -29904,6 +29914,9 @@ export class AgentSession {
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 					const materializationSessionId = this.sessionManager.getSessionId();
+					const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+						this.sessionManager.getSessionFile(),
+					);
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -29970,6 +29983,7 @@ export class AgentSession {
 											previousChain: materializationPreviousChain,
 											previousChainEntryId: materializationPreviousChainEntryId,
 											sessionId: materializationSessionId,
+											transcriptIdentity: materializationTranscriptIdentity,
 											writesChain: selectionEntries.configuredDefaultChain !== undefined,
 										})
 								: patches;
@@ -35673,10 +35687,12 @@ export class AgentSession {
 			// Match it against the history just before each subsequent append, not just the root.
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
 			const ownership = readDurableModelProfileOwnership(this.settings);
-			const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+			const transcriptIdentity = modelProfileMaterializationTranscriptIdentity(this.sessionManager.getSessionFile());
+			const legacyTranscriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 			const validationKey = JSON.stringify([
 				this.sessionManager.getSessionId(),
 				transcriptIdentity ?? null,
+				legacyTranscriptIdentity ?? null,
 				this.sessionManager.getBranchGeneration(),
 				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
 				materializationReceiptDigest.digest,
@@ -35701,6 +35717,7 @@ export class AgentSession {
 				const evidence = {
 					sessionId: this.sessionManager.getSessionId(),
 					transcriptIdentity,
+					legacyTranscriptIdentity,
 					persistedChain: configuredChain,
 					ownership,
 					receiptDigest: materializationReceiptDigest,
@@ -39633,7 +39650,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
-			let pendingRecoveredDefaultChain: readonly string[] | undefined;
+			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -39778,14 +39795,19 @@ export class AgentSession {
 				// sessions preserve keepSessionModel.
 				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
 				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
-				const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+				const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+					this.sessionManager.getSessionFile(),
+				);
+				const materializationLegacyTranscriptIdentity =
+					this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
-					transcriptIdentity,
+					transcriptIdentity: materializationTranscriptIdentity,
+					legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
 					ownership:
@@ -39800,7 +39822,8 @@ export class AgentSession {
 					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 					persistedChainIsStale = isInterruptedModelProfileMaterialization({
 						sessionId: this.sessionManager.getSessionId(),
-						transcriptIdentity,
+						transcriptIdentity: materializationTranscriptIdentity,
+						legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
 						ownership:
@@ -39874,7 +39897,7 @@ export class AgentSession {
 						!this.#recoveryPublicationBlocked() &&
 						!this.sessionManager.isReadOnlySnapshot()
 					) {
-						pendingRecoveredDefaultChain = [...defaultEntries];
+						pendingRecoveredDefaultChain = { entries: [...defaultEntries], model: resolvedModel };
 					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
@@ -40029,6 +40052,99 @@ export class AgentSession {
 							throw new Error("Exact MCP control retirement changed before session switch commit");
 						assertStagedAuditSource();
 					}
+				}
+				const persistRecoveredDefaultChain = async (recovered: {
+					entries: readonly string[];
+					model: Model<Api>;
+				}): Promise<void> => {
+					const { entries, model: recoveredModel } = recovered;
+					const targetSessionId = this.sessionManager.getSessionId();
+					let recoveryValidated = false;
+					let recoveryFailure = "unavailable";
+					pendingRecoveredDefaultChain = undefined;
+					await withMaterializationEvidence(this.settings, durableSnapshot => {
+						assertStagedAuditSource();
+						if (
+							this.sessionManager.getSessionId() !== targetSessionId ||
+							this.#recoveryPublicationBlocked() ||
+							this.sessionManager.isReadOnlySnapshot()
+						)
+							return;
+						// Recovery resolution awaits can outlive a newer durable default write,
+						// chain append, or enabledModels narrowing. Re-read the receipt, persisted
+						// target chain, and current durable enabledModels policy before publishing.
+						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+						if (currentDefaultEntries.length !== entries.length) {
+							recoveryFailure = "stale";
+							return;
+						}
+						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
+							recoveryFailure = "stale";
+							return;
+						}
+						if (
+							!isCurrentInterruptedModelProfileMaterialization({
+								durableSnapshot,
+								settings: this.settings,
+								sessionId: this.sessionManager.getSessionId(),
+								transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+									this.sessionManager.getSessionFile(),
+								),
+								legacyTranscriptIdentity:
+									this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+								persistedChain: this.getConfiguredModelChainState("default"),
+								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+								currentDefaultEntries,
+							})
+						) {
+							recoveryFailure = "stale";
+							return;
+						}
+						const enabledPatterns =
+							durableSnapshot !== undefined
+								? this.settings.resolveEnabledModelsFromDurableSnapshot(durableSnapshot)
+								: this.settings.get("enabledModels");
+						if (
+							!isModelAllowedByEnabledPatternsSync(
+								recoveredModel,
+								enabledPatterns,
+								this.#modelRegistry,
+								{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+								this.credentialSessionId,
+							)
+						) {
+							recoveryFailure = "policy";
+							return;
+						}
+						this.setConfiguredModelChain("default", entries, "modelRoles");
+						recoveryValidated = true;
+					});
+					if (!recoveryValidated) {
+						if (recoveryFailure === "policy") {
+							throw new Error(
+								"Recovered session model is no longer allowed by the durable enabledModels policy before session switch publication.",
+							);
+						}
+						if (recoveryFailure === "stale") {
+							throw new Error(
+								"Recovered session model evidence was invalidated by a newer durable default write before session switch publication.",
+							);
+						}
+						throw new Error(
+							"Recovered session model evidence could not be validated before session switch publication.",
+						);
+					}
+				};
+				// Validate and publish recovered-model evidence before exact MCP control
+				// retirement commits. A rejected recovery must roll back with the
+				// predecessor grant intact.
+				if (pendingRecoveredDefaultChain) {
+					assertStagedAuditTranscript();
+					await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
+				}
+				if (exactOwnershipChanged) {
+					if (!conventionalRetirement && exactRetirement && !exactRetirement.canCommit())
+						throw new Error("Exact MCP control retirement changed before session switch commit");
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
 					if (exactRetirement) {
@@ -40040,41 +40156,9 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
-				const persistRecoveredDefaultChain = (entries: readonly string[]): Promise<void> => {
-					const targetSessionId = this.sessionManager.getSessionId();
-					pendingRecoveredDefaultChain = undefined;
-					return withMaterializationEvidence(this.settings, durableSnapshot => {
-						assertStagedAuditSource();
-						if (
-							this.sessionManager.getSessionId() !== targetSessionId ||
-							this.#recoveryPublicationBlocked() ||
-							this.sessionManager.isReadOnlySnapshot()
-						)
-							return;
-						// Recovery resolution awaits can outlive a newer durable default write or chain append.
-						// Re-read both the receipt and the persisted target chain before publishing.
-						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
-						if (currentDefaultEntries.length !== entries.length) return;
-						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
-						if (
-							!isCurrentInterruptedModelProfileMaterialization({
-								durableSnapshot,
-								settings: this.settings,
-								sessionId: this.sessionManager.getSessionId(),
-								transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
-								persistedChain: this.getConfiguredModelChainState("default"),
-								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
-								currentDefaultEntries,
-							})
-						)
-							return;
-						this.setConfiguredModelChain("default", entries, "modelRoles");
-					});
-				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -40161,8 +40245,6 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
-				} else {
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {

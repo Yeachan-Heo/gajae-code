@@ -804,7 +804,6 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(session.model?.id).toBe(sonnet.id);
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${sonnet.provider}/${sonnet.id}`]);
 	});
-
 	it("does not recover when the same previous chain value is reselected by a newer chain entry", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;

@@ -25,6 +25,8 @@ import {
 
 export { resolveModelProfileName } from "./model-profile-contract";
 
+import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
+
 import {
 	buildDurableModelProfileRoleWritePatch,
 	type ConfiguredModelChainEntryLike,
@@ -79,6 +81,7 @@ type ModelProfileActivationSession = Pick<
 	credentialSessionId?: string;
 	sessionManager?: {
 		getSessionId?: () => string;
+		getSessionFile?: () => string | undefined;
 		getBranch?: () => readonly ConfiguredModelChainEntryLike[];
 		getModelProfileMaterializationKey?: () => string | undefined;
 		getModelProfileMaterializationTranscriptIdentity?: () => string | undefined;
@@ -893,6 +896,9 @@ async function commitMaterializedProfileAssignments(
 	);
 	const sessionId = options.session.sessionId;
 	const materializationSessionId = options.session.sessionManager?.getSessionId?.() ?? sessionId;
+	const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+		options.session.sessionManager?.getSessionFile?.(),
+	);
 	const previousModel = options.session.model;
 	const previousThinking = options.session.thinkingLevel;
 	const previousActiveProfile = options.session.getActiveModelProfile?.();
@@ -962,8 +968,7 @@ async function commitMaterializedProfileAssignments(
 						writesChain && previousChain
 							? createModelProfileMaterializationReceiptDigest({
 									sessionId: materializationSessionId,
-									transcriptIdentity:
-										options.session.sessionManager?.getModelProfileMaterializationTranscriptIdentity?.(),
+									transcriptIdentity: materializationTranscriptIdentity,
 									previousChainEntryId,
 									ownershipVersion: observed.version + 1,
 									previousChain,

@@ -1057,6 +1057,19 @@ export class Settings implements NotificationSettingsReader {
 	}
 
 	/**
+	 * Resolve effective `enabledModels` for a durable global config snapshot.
+	 * The cached global layer may lag an external durable write; project and
+	 * runtime layers still apply on top of the snapshot.
+	 */
+	resolveEnabledModelsFromDurableSnapshot(snapshot: Readonly<Record<string, unknown>>): string[] {
+		const merged = this.#mergeSettingsLayers(snapshot as RawSettings, this.#project, this.#overrides);
+		const value = getByPath(merged, ["enabledModels"]);
+		if (value === undefined) return structuredClone(getDefault("enabledModels"));
+		const pathScopedValue = resolvePathScopedStringArray("enabledModels", value, this.#cwd);
+		return structuredClone((pathScopedValue ?? value) as string[]);
+	}
+
+	/**
 	 * Describe Settings.get resolution without exposing configuration values.
 	 * Object origins describe layered construction, not per-leaf provenance.
 	 * This is a read-only snapshot; it is neither a durability receipt nor proof

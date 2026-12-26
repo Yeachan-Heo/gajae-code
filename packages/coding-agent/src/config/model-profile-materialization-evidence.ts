@@ -1,6 +1,12 @@
-import { logger } from "@gajae-code/utils";
+import { logger, resolveEquivalentPath } from "@gajae-code/utils";
 import { withAtomicYamlConfigTransaction } from "./atomic-yaml-patch";
 import type { ModelProfileMaterializationEvidenceSettings } from "./model-profile-ownership";
+
+/** A copied transcript keeps the same session ID, but cannot reuse the original file's receipt. */
+export function modelProfileMaterializationTranscriptIdentity(sessionFile: string | undefined): string | undefined {
+	if (typeof sessionFile !== "string" || sessionFile.trim() === "") return undefined;
+	return resolveEquivalentPath(sessionFile);
+}
 
 /** Serialize the final check and synchronous transcript append with durable settings writers. */
 export async function withMaterializationEvidence(
