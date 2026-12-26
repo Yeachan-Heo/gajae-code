@@ -37,12 +37,7 @@ const CODEX_FRAMES_ONLY = "The Codex video reader only returns frames.";
 const CODEX_FRAME_LIMIT =
 	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
 // Never let a file masquerade as a playlist, concat script or network stream.
-const INPUT_OPTIONS = [
-	"-protocol_whitelist",
-	"file",
-	"-format_whitelist",
-	"mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf",
-];
+const INPUT_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
 
 /** Only locally authored, path-free diagnostics may be sent back to the model. */
 class VideoDiagnostic extends Error {}
@@ -50,6 +45,7 @@ class VideoDiagnostic extends Error {}
 interface VideoInput {
 	arg: string;
 	fd: number;
+	windowsSource?: { file: string; sourceIdentity: string };
 	signal?: AbortSignal;
 }
 
@@ -115,12 +111,12 @@ async function withVideo<T>(
 		const flags = process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK;
 		handle = await fs.open(file, constants.O_RDONLY | flags);
 		if (!(await matchesVideoFile(file, sourceIdentity, handle))) return REATTACH;
-		// On POSIX reuse the same open file for inspection and both extraction passes.
-		const arg = process.platform === "win32" ? file : process.platform === "linux" ? "/proc/self/fd/0" : "/dev/fd/0";
-		const input = { arg, fd: handle.fd, signal };
+		const windowsSource = process.platform === "win32" ? { file, sourceIdentity } : undefined;
+		const arg = windowsSource ? "fd:" : process.platform === "linux" ? "/proc/self/fd/0" : "/dev/fd/0";
+		const input = { arg, fd: handle.fd, windowsSource, signal };
 		const info = await probe(input);
 		const output = await run(input, info);
-		// Discard media if a writer modified the file during the decode. Windows opens by path.
+		// Discard media if a writer modified the file during the decode.
 		if (!(await matchesVideoFile(file, sourceIdentity, handle))) return REATTACH;
 		return signal?.aborted ? CANCELLED : output;
 	} catch (error) {
@@ -144,8 +140,17 @@ async function decode(
 	const binary = $which(name);
 	if (!binary) throw new VideoDiagnostic(`Video reading requires ${name} on PATH.`);
 	const failure = name === "ffprobe" ? PROBE_FAILED : READ_FAILED;
-	const child = Bun.spawn([binary, "-v", "error", ...INPUT_OPTIONS, ...args], {
-		stdin: process.platform === "win32" ? "ignore" : input.fd,
+	// Windows has no /dev/fd. FFmpeg's seekable fd: consumes the inherited file
+	// offset, so give each process its own verified handle, never the pathname.
+	const source = input.windowsSource;
+	await using handle = source ? await fs.open(source.file, "r") : undefined;
+	if (source && handle && !(await matchesVideoFile(source.file, source.sourceIdentity, handle))) {
+		throw new VideoDiagnostic(REATTACH);
+	}
+	if (signal?.aborted) throw new VideoDiagnostic(CANCELLED);
+	const options = ["-protocol_whitelist", source ? "fd" : "file", "-format_whitelist", INPUT_FORMATS];
+	const child = Bun.spawn([binary, "-v", "error", ...options, ...args], {
+		stdin: handle?.fd ?? input.fd,
 		stdout: "pipe",
 		stderr: "ignore",
 	});

@@ -1268,6 +1268,8 @@ gjc --model openai-codex/gpt-6.3-astra -p @recording.mp4 "What changes between 4
 gjc --model openai/gpt-6.3-astra -p @recording.mp4 "When does the demo start?"
 ```
 
+On Windows, both binaries must support the `fd` input protocol (check `ffprobe -protocols` and `ffmpeg -protocols`). GJC passes a verified, seekable file handle to each decoder instead of letting it reopen the attachment path.
+
 **Codex login (`openai-codex/gpt-6.3-astra`).** The official ChatGPT Codex backend does not accept the native video tool. GJC automatically sends up to eight timestamped JPEG samples as images, not the MP4. For events between samples, Astra can request another interval from the original file through a local `video_read` function (up to 12 frames per read). This mode is visual only: it does not send audio. Short events can be missed; specify the time range of interest. Only the official ChatGPT Codex endpoint for Astra gets these samples.
 
 **OpenAI API (`openai/gpt-6.3-astra`).** GJC sends an opaque video ID. Astra requests metadata, frames and audio intervals using [native client-side `video_read`](https://developers.openai.com/api/docs/guides/tools-video-understanding). This requires `compat.supportsVideoRead: true`, `openai-responses` and the default or official `https://api.openai.com` endpoint. Setting the flag cannot enable the native tool on Codex login, Azure, a proxy, or another model.

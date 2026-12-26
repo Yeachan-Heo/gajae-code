@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
@@ -209,6 +209,29 @@ describe("video_read decoder", () => {
 	});
 
 	describe.skipIf(!hasMediaBinaries)("with ffmpeg and ffprobe", () => {
+		it("pins probe, seek and audio extraction to inherited handles rather than the attachment path", async () => {
+			const spawn = vi.spyOn(Bun, "spawn");
+			try {
+				const output = await executeVideoRead(video, {
+					startSeconds: 0.2,
+					endSeconds: 0.8,
+					modalities: ["frames", "audio"],
+					frames: { fps: 2 },
+				});
+				if (typeof output === "string") throw new Error(output);
+				expect(output.frames?.length).toBeGreaterThan(0);
+				expect(output.audio?.audio_url).toStartWith("data:audio/");
+				expect(spawn.mock.calls).toHaveLength(3);
+				for (const [argv, options] of spawn.mock.calls) {
+					expect(argv).not.toContain(video.sourcePath);
+					expect(typeof options?.stdin).toBe("number");
+					if (process.platform === "win32") expect(argv).toContain("fd:");
+				}
+			} finally {
+				spawn.mockRestore();
+			}
+		});
+
 		it("probes display metadata without leaking local paths", async () => {
 			const result = await probeVideoReadMetadata(video);
 			expect(typeof result).not.toBe("string");
@@ -298,20 +321,23 @@ describe("video_read decoder", () => {
 			if (typeof output === "string") return;
 			expect(output.frames?.length).toBe(1);
 			expect(output.audio?.audio_url.startsWith("data:audio/wav;base64,")).toBe(true);
-			const totalBytes =
-				(output.frames ?? []).reduce((sum, frame) => sum + frame.image_url.length, 0) +
-				(output.audio?.audio_url.length ?? 0);
-			const constrained = await executeVideoRead(
-				video,
-				{
-					startSeconds: 0,
-					endSeconds: 0.5,
-					modalities: ["frames", "audio"],
-					frames: { fps: 1 },
-				},
-				{ remainingInlineBytes: totalBytes - 1 },
-			);
-			expect(constrained).toBe(VIDEO_LIMIT_DIAGNOSTIC);
+			const frameBytes = output.frames![0].image_url.length;
+			const totalBytes = frameBytes + output.audio!.audio_url.length;
+			const constrained = (remainingInlineBytes: number) =>
+				executeVideoRead(
+					video,
+					{ startSeconds: 0, endSeconds: 0.5, modalities: ["frames", "audio"], frames: { fps: 1 } },
+					{ remainingInlineBytes },
+				);
+			// WAV header sizes vary by build. A shorter header can trigger the M4A fallback instead.
+			const tight = await constrained(totalBytes - 1);
+			if (typeof tight === "string") expect(tight).toBe(VIDEO_LIMIT_DIAGNOSTIC);
+			else {
+				expect(tight.audio?.audio_url).toStartWith("data:audio/mp4;base64,");
+				expect(tight.frames![0].image_url.length + tight.audio!.audio_url.length).toBeLessThan(totalBytes);
+			}
+			// Even 0.5 s of 96 kbps AAC needs 8,000 base64 bytes plus the URL prefix.
+			await expect(constrained(frameBytes + 8_000)).resolves.toBe(VIDEO_LIMIT_DIAGNOSTIC);
 		});
 
 		it("rejects invalid times, modalities, frame rates, crop, and size", async () => {
