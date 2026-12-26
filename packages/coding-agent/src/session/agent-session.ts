@@ -307,6 +307,7 @@ import {
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../config/model-profile-contract";
+import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
@@ -327,7 +328,6 @@ import {
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
-	withMaterializationEvidence,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";

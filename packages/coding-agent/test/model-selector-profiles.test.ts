@@ -104,6 +104,7 @@ function createSelector(
 		currentThinkingLevel?: ThinkingLevel;
 		activeModelProfile?: string;
 		configuredDefaultChain?: readonly string[];
+		sessionDefaultChain?: readonly string[];
 		registry?: TestModelRegistry;
 		sessionId?: string;
 		rows?: number;
@@ -190,6 +191,16 @@ function createControllerContext(options: { missingCredentials?: boolean } = {})
 		configuredChains: {} as Record<string, readonly string[]>,
 		getConfiguredModelChain(role: string): readonly string[] | undefined {
 			return this.configuredChains[role];
+		},
+		getConfiguredModelChainState(_role: string):
+			| {
+					entries: readonly string[];
+					origin: string;
+					identity?: string;
+					explicitHead: boolean;
+			  }
+			| undefined {
+			return undefined;
 		},
 		setConfiguredModelChain(role: string, entries: readonly string[]) {
 			this.configuredChains[role] = entries;
@@ -1024,6 +1035,27 @@ describe("model selector profiles", () => {
 		expect(rendered).not.toContain("DEFAULT: provider-a/default");
 	});
 
+	test("persisted session fallback chain fills /model roles without an active profile", async () => {
+		setThemeInstance(testTheme);
+		const settings = Settings.isolated({ modelRoles: { default: "provider-a/default:high" } });
+		const selector = createSelector(() => {}, {
+			settings,
+			rolesFirst: true,
+			currentModel: defaultModel,
+			currentThinkingLevel: ThinkingLevel.High,
+			sessionDefaultChain: ["provider-a/default:high", "provider-a/alternate:low"],
+		});
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		const defaultRow = lines.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+		const joined = lines.join("\n");
+		expect(joined).toContain("retry 1");
+		expect(joined).toContain("provider-a/alternate (low)");
+	});
+
 	test("Apply for this session commits the profile selection without persisting the default", async () => {
 		const { ctx, settings, session, committedWrites, durableCommits } = createControllerContext();
 		const controller = new SelectorController(ctx as never);
@@ -1461,6 +1493,281 @@ describe("model selector profiles", () => {
 		expect(rendered).toContain("provider-b/default");
 		expect(rendered).not.toContain("provider-a/alternate");
 		expect(rendered).toContain("Auto · inherits default");
+	});
+
+	test("session-configured default chain drives /model roles without an active preset", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default:high", "provider-a/alternate:low"];
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		const defaultRow = lines.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+		expect(defaultRow).not.toContain("provider-a/alternate");
+		expect(lines.join("\n")).toContain("retry 1");
+		expect(lines.join("\n")).toContain("provider-a/alternate (low)");
+	});
+
+	test("legacy session chain keeps the configured fallback tail in /model roles", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: ["provider-a/default:high", "provider-a/alternate:low"] });
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default"];
+		(
+			session as unknown as {
+				getConfiguredModelChainState?: () => {
+					entries: readonly string[];
+					origin: string;
+					explicitHead: boolean;
+				};
+			}
+		).getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default"],
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		const joined = lines.join("\n");
+		expect(joined).toContain("retry 1");
+		expect(joined).toContain("provider-a/alternate (low)");
+	});
+
+	test("legacy session bare head preserves the configured thinking suffix in /model roles", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default"],
+			origin: "legacy_session",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const defaultRow = selector
+			.render(220)
+			.map(line => normalizeRenderedText(line))
+			.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+	});
+
+	test("startup-override bare chain recovers live thinking for /model display", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default"],
+			origin: "startup-override",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const defaultRow = selector
+			.render(220)
+			.map(line => normalizeRenderedText(line))
+			.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+	});
+
+	test("non-startup bare session head does not inherit the global or live thinking suffix", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/default:high" });
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		session.configuredChains.default = ["provider-a/default"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default"],
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const defaultRow = selector
+			.render(220)
+			.map(line => normalizeRenderedText(line))
+			.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default");
+		expect(defaultRow).not.toContain("(high)");
+	});
+
+	test("old bare startup-override head falls back to the same-base global suffix after a temporary switch", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/default:high" });
+		session.model = alternateModel;
+		session.thinkingLevel = ThinkingLevel.Low;
+		session.configuredChains.default = ["provider-a/default"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default"],
+			origin: "startup-override",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const defaultRow = selector
+			.render(220)
+			.map(line => normalizeRenderedText(line))
+			.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+	});
+
+	test("startup-override bare head ignores a mismatched live model thinking level", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = alternateModel;
+		session.thinkingLevel = ThinkingLevel.Low;
+		session.configuredChains.default = ["provider-a/default"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default"],
+			origin: "startup-override",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const defaultRow = selector
+			.render(220)
+			.map(line => normalizeRenderedText(line))
+			.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default");
+		expect(defaultRow).not.toContain("(low)");
+		expect(defaultRow).not.toContain("(high)");
+	});
+
+	test("temporary live model does not replace the saved session default in /model roles", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = alternateModel;
+		session.thinkingLevel = ThinkingLevel.Low;
+		session.configuredChains.default = ["provider-a/default:high"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default:high"],
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const defaultRow = selector
+			.render(220)
+			.map(line => normalizeRenderedText(line))
+			.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+		expect(defaultRow).not.toContain("provider-a/alternate");
+	});
+
+	test("unavailable profile DEFAULT does not borrow the retry model label", async () => {
+		setThemeInstance(testTheme);
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			activeModelProfile: profile.name,
+			configuredDefaultChain: ["provider-a/missing", "provider-a/alternate:low"],
+			currentModel: providerBDefault,
+		});
+		await Bun.sleep(10);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		expect(lines.find(line => line.includes("DEFAULT"))).toContain("provider-a/missing (unavailable)");
+		expect(lines.find(line => line.includes("retry 1"))).toContain("provider-a/alternate (low)");
+	});
+
+	for (const temporary of [alternateModel, providerBDefault]) {
+		test(`active profile keeps DEFAULT and retry rows when temporarily using ${temporary.provider}/${temporary.id}`, async () => {
+			setThemeInstance(testTheme);
+			const selector = createSelector(() => {}, {
+				rolesFirst: true,
+				activeModelProfile: profile.name,
+				configuredDefaultChain: ["provider-a/default:high", "provider-a/alternate:low"],
+				currentModel: temporary,
+				currentThinkingLevel: ThinkingLevel.Low,
+			});
+			await Bun.sleep(10);
+			const lines = selector.render(220).map(line => normalizeRenderedText(line));
+			expect(lines.find(line => line.includes("DEFAULT"))).toContain("provider-a/default (high)");
+			expect(lines.find(line => line.includes("retry 1"))).toContain("provider-a/alternate (low)");
+		});
+	}
+
+	test("temporary model matching a saved fallback tail does not replace the saved DEFAULT head", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = alternateModel;
+		session.thinkingLevel = ThinkingLevel.Low;
+		session.configuredChains.default = ["provider-a/default:high", "provider-a/alternate:low"];
+		session.getConfiguredModelChainState = () => ({
+			entries: ["provider-a/default:high", "provider-a/alternate:low"],
+			origin: "modelRoles",
+			explicitHead: true,
+		});
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		const defaultRow = lines.find(line => line.includes("DEFAULT"));
+		const retryRow = lines.find(line => line.includes("retry 1"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+		expect(defaultRow).not.toContain("provider-a/alternate");
+		expect(retryRow).toContain("provider-a/alternate (low)");
+	});
+
+	test("saved session default model drives /model roles when no configured chain is present", async () => {
+		setThemeInstance(testTheme);
+		const { ctx, settings, session } = createControllerContext();
+		settings.set("modelRoles", { default: "provider-a/alternate:low" });
+		session.model = defaultModel;
+		session.thinkingLevel = ThinkingLevel.High;
+		(
+			session as unknown as { getSessionDefaultModelSelector?: () => string | undefined }
+		).getSessionDefaultModelSelector = () => "provider-a/default:high";
+		const controller = new SelectorController(ctx as never);
+		controller.showModelSelector();
+		const selector = ctx.editorContainer.addChild.mock.calls[0]?.[0] as ModelSelectorComponent;
+		await Bun.sleep(10);
+		setThemeInstance(testTheme);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		const defaultRow = lines.find(line => line.includes("DEFAULT"));
+		expect(defaultRow).toContain("provider-a/default (high)");
+		expect(defaultRow).not.toContain("provider-a/alternate");
 	});
 
 	test("no active preset renders no preset label even when a saved default exists", async () => {
