@@ -43,6 +43,8 @@ export interface DiscoveryMergeInput {
 	fetched?: boolean;
 	/** Explicit withdrawal evidence from the same discovery response or cache snapshot. */
 	withheldModelIds?: readonly string[];
+	/** The failed refresh rejected or could not verify its persisted fallback snapshot. */
+	fallbackSnapshotRejected?: boolean;
 }
 
 export interface ProviderDiscoveryCallbacks<TProvider extends DiscoveryProvider> {
@@ -274,6 +276,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 									eligibleCache.dynamicModelIds !== undefined))
 								? eligibleCache.withheldModelIds
 								: undefined,
+						fallbackSnapshotRejected: false,
 					}
 				: await manager.refresh(strategy);
 		if (
@@ -325,6 +328,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			authGeneration,
 			result.fetched,
 			result.withheldModelIds,
+			result.fallbackSnapshotRejected,
 		);
 	}
 
@@ -336,6 +340,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 		authGeneration?: string,
 		fetched?: boolean,
 		withheldModelIds?: readonly string[],
+		fallbackSnapshotRejected?: boolean,
 	): DiscoveryMergeInput {
 		const current = this.isCurrent(token);
 		if (current) this.#states.set(token.provider, this.#snapshot(state));
@@ -354,6 +359,7 @@ export class ModelDiscoveryManager<TProvider extends DiscoveryProvider> {
 			authGeneration,
 			fetched,
 			...(withheldModelIds !== undefined ? { withheldModelIds } : {}),
+			...(fallbackSnapshotRejected !== undefined ? { fallbackSnapshotRejected } : {}),
 		});
 	}
 

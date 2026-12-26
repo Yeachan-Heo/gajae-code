@@ -14084,7 +14084,7 @@ describe("ModelRegistry", () => {
 			}
 		});
 
-		test("clears warm dynamic models when an old-version rewrite lands during a pending failed discovery", async () => {
+		test("clears warm dynamic models when a rejected old-version rewrite is followed by restored current provenance", async () => {
 			const staticId = "pinned-static-pending-rewrite";
 			const scopeProvider = "cache-withdrawal-scope-provider";
 			const scopeModelId = "scope-static-pending-rewrite";
@@ -14103,7 +14103,7 @@ describe("ModelRegistry", () => {
 					models: [{ id: scopeModelId, name: scopeModelId, contextWindow: 32768, maxTokens: 4096 }],
 				},
 			});
-			let phase: "initial" | "withdrawal" | "race" = "initial";
+			let phase: "initial" | "race" = "initial";
 			const discoveryStarted = Promise.withResolvers<void>();
 			const discoveryResponse = Promise.withResolvers<Response>();
 			let pendingDiscovery = false;
@@ -14114,12 +14114,33 @@ describe("ModelRegistry", () => {
 					discoveryStarted.resolve();
 					return discoveryResponse.promise;
 				}
-				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
-				return Response.json(modelList([keptId], [withdrawnId]));
+				return Response.json(modelList([withdrawnId, keptId], []));
 			});
 			const reader = createRegistry();
-			let writer: ModelRegistry | undefined;
 			let refresh: Promise<void> | undefined;
+			let restoredSnapshot: { models: Model<Api>[]; staticFingerprint: string; provenance: string } | undefined;
+			const originalConfigGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
+			const configGenerationSpy = vi
+				.spyOn(authStorage, "getProviderConfigurationGeneration")
+				.mockImplementation((providerId, owner) => {
+					if (restoredSnapshot !== undefined) {
+						const snapshot = restoredSnapshot;
+						restoredSnapshot = undefined;
+						writeModelCache(
+							provider,
+							Date.now(),
+							snapshot.models,
+							true,
+							snapshot.staticFingerprint,
+							cacheDbPath,
+							[keptId],
+							snapshot.provenance,
+							undefined,
+							[withdrawnId],
+						);
+					}
+					return originalConfigGeneration(providerId, owner);
+				});
 			try {
 				await reader.refreshProvider(provider, "online");
 				const withdrawnModel = reader.find(provider, withdrawnId);
@@ -14130,43 +14151,42 @@ describe("ModelRegistry", () => {
 					contextWindow: 32768,
 					maxTokens: 4096,
 				});
-
-				phase = "withdrawal";
-				writer = createRegistry();
-				await writer.refreshProvider(provider, "online");
 				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
-				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
-				// The reader has not consumed another registry's withdrawal yet.
-				expect(reader.find(provider, withdrawnId)).toBeDefined();
-
-				phase = "race";
-				refresh = reader.refreshProvider(provider, "online");
-				await discoveryStarted.promise;
-				// A still-running base process rewrites its older snapshot without the
-				// nullable withdrawal column while this discovery request is pending.
+				const restoredProvenance = explicit?.dynamicModelProvenance;
+				if (!explicit || !restoredProvenance) throw new Error("Expected current cache provenance");
 				const oldProvenance = configuredDiscoveryProvenance(
 					authStorage.getProviderEvidenceGeneration(provider, apiKey),
 					endpoint,
 					"openai-completions",
 					{ metadataParserPolicy: "advertised-metadata-v2" },
 				);
+
+				phase = "race";
+				refresh = reader.refreshProvider(provider, "online");
+				await discoveryStarted.promise;
+				// A still-running base process rewrites its older snapshot without the
+				// nullable withdrawal column while this discovery request is pending.
 				writeModelCache(
 					provider,
 					Date.now(),
 					[withdrawnModel, keptModel],
 					true,
-					explicit?.staticFingerprint ?? "",
+					explicit.staticFingerprint,
 					cacheDbPath,
 					[withdrawnId, keptId],
 					oldProvenance,
 				);
-				const oldRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
-				expect(oldRow?.dynamicModelProvenance).toBe(oldProvenance);
-				expect(oldRow?.withheldModelIds).toBeUndefined();
-
+				// Right after the manager rejects that row, another process restores
+				// current provenance with explicit withdrawal evidence.
+				restoredSnapshot = {
+					models: [keptModel],
+					staticFingerprint: explicit.staticFingerprint,
+					provenance: restoredProvenance,
+				};
 				pendingDiscovery = false;
 				discoveryResponse.reject(new Error("network unavailable during pending discovery"));
 				await refresh;
+
 				expect(reader.find(provider, withdrawnId)).toBeUndefined();
 				expect(reader.find(provider, keptId)).toBeUndefined();
 				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
@@ -14184,20 +14204,23 @@ describe("ModelRegistry", () => {
 				expect(
 					reader.getAvailable().some(model => model.provider === scopeProvider && model.id === scopeModelId),
 				).toBe(true);
+				const restoredRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(restoredRow?.dynamicModelProvenance).toBe(restoredProvenance);
+				expect(restoredRow?.withheldModelIds).toEqual([withdrawnId]);
 			} finally {
+				configGenerationSpy.mockRestore();
 				if (pendingDiscovery) {
 					discoveryResponse.reject(new Error("pending discovery cleaned up"));
 					await refresh?.catch(() => {});
 				}
-				await writer?.dispose();
 				await reader.dispose();
 			}
 		});
 
-		test("keeps fresh discovery results when an old-version rewrite lands during a pending successful discovery", async () => {
-			const staticId = "pinned-static-pending-success";
+		test("applies verified winner snapshot models and withdrawals after a failed refresh cache CAS conflict", async () => {
+			const staticId = "pinned-static-cas-winner";
 			configureWithdrawalProvider({ staticModels: [staticId] });
-			let phase: "initial" | "withdrawal" | "race" = "initial";
+			let phase: "initial" | "race" = "initial";
 			const discoveryStarted = Promise.withResolvers<void>();
 			const discoveryResponse = Promise.withResolvers<Response>();
 			let pendingDiscovery = false;
@@ -14208,110 +14231,75 @@ describe("ModelRegistry", () => {
 					discoveryStarted.resolve();
 					return discoveryResponse.promise;
 				}
-				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
-				return Response.json(modelList([keptId], [withdrawnId]));
+				return Response.json(modelList([withdrawnId, keptId], []));
 			});
 			const reader = createRegistry();
-			let writer: ModelRegistry | undefined;
 			let refresh: Promise<void> | undefined;
+			let winnerSnapshot: { models: Model<Api>[]; staticFingerprint: string; provenance: string } | undefined;
+			const originalConfigGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
+			const configGenerationSpy = vi
+				.spyOn(authStorage, "getProviderConfigurationGeneration")
+				.mockImplementation((providerId, owner) => {
+					if (winnerSnapshot !== undefined) {
+						const snapshot = winnerSnapshot;
+						winnerSnapshot = undefined;
+						writeModelCache(
+							provider,
+							Date.now(),
+							snapshot.models,
+							true,
+							snapshot.staticFingerprint,
+							cacheDbPath,
+							[keptId],
+							snapshot.provenance,
+							undefined,
+							[withdrawnId],
+						);
+					}
+					return originalConfigGeneration(providerId, owner);
+				});
 			try {
 				await reader.refreshProvider(provider, "online");
-				const withdrawnModel = reader.find(provider, withdrawnId);
 				const keptModel = reader.find(provider, keptId);
-				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
-
-				phase = "withdrawal";
-				writer = createRegistry();
-				await writer.refreshProvider(provider, "online");
+				if (!keptModel) throw new Error("Expected initial kept model");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
 				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
-				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
+				const provenance = explicit?.dynamicModelProvenance;
+				if (!explicit || !provenance) throw new Error("Expected current cache provenance");
 
 				phase = "race";
 				refresh = reader.refreshProvider(provider, "online");
 				await discoveryStarted.promise;
-				const oldProvenance = configuredDiscoveryProvenance(
-					authStorage.getProviderEvidenceGeneration(provider, apiKey),
-					endpoint,
-					"openai-completions",
-					{ metadataParserPolicy: "advertised-metadata-v2" },
-				);
-				writeModelCache(
-					provider,
-					Date.now(),
-					[withdrawnModel, keptModel],
-					true,
-					explicit?.staticFingerprint ?? "",
-					cacheDbPath,
-					[withdrawnId, keptId],
-					oldProvenance,
-				);
-
+				// A concurrent writer updates the row with the same provenance and an
+				// explicit withdrawal between the manager's fallback reread and CAS.
+				winnerSnapshot = {
+					models: [keptModel],
+					staticFingerprint: explicit.staticFingerprint,
+					provenance,
+				};
 				pendingDiscovery = false;
-				discoveryResponse.resolve(Response.json(modelList([keptId], [withdrawnId])));
+				discoveryResponse.reject(new Error("network unavailable during pending discovery"));
 				await refresh;
+
 				expect(reader.find(provider, withdrawnId)).toBeUndefined();
 				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(true);
 				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
 				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
 					true,
 				);
+				const winnerRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(winnerRow?.withheldModelIds).toEqual([withdrawnId]);
 			} finally {
-				if (pendingDiscovery) {
-					discoveryResponse.resolve(new Response(JSON.stringify({ data: [] }), { status: 200 }));
-					await refresh?.catch(() => {});
-				}
-				await writer?.dispose();
-				await reader.dispose();
-			}
-		});
-
-		test("keeps warm dynamic models when a pending discovery fails with current cache provenance", async () => {
-			const staticId = "pinned-static-pending-failure";
-			configureWithdrawalProvider({ staticModels: [staticId] });
-			let phase: "initial" | "withdrawal" | "race" = "initial";
-			const discoveryStarted = Promise.withResolvers<void>();
-			const discoveryResponse = Promise.withResolvers<Response>();
-			let pendingDiscovery = false;
-			using _hook = hookFetch(input => {
-				expect(String(input)).toBe(`${endpoint}/models`);
-				if (phase === "race") {
-					pendingDiscovery = true;
-					discoveryStarted.resolve();
-					return discoveryResponse.promise;
-				}
-				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
-				return Response.json(modelList([keptId], [withdrawnId]));
-			});
-			const reader = createRegistry();
-			let writer: ModelRegistry | undefined;
-			let refresh: Promise<void> | undefined;
-			try {
-				await reader.refreshProvider(provider, "online");
-				expect(reader.find(provider, withdrawnId)).toBeDefined();
-				expect(reader.find(provider, keptId)).toBeDefined();
-
-				phase = "withdrawal";
-				writer = createRegistry();
-				await writer.refreshProvider(provider, "online");
-				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
-					[withdrawnId],
-				);
-
-				phase = "race";
-				refresh = reader.refreshProvider(provider, "online");
-				await discoveryStarted.promise;
-				pendingDiscovery = false;
-				discoveryResponse.reject(new Error("network unavailable during pending discovery"));
-				await refresh;
-				expect(reader.find(provider, withdrawnId)).toBeUndefined();
-				expect(reader.find(provider, keptId)).toBeDefined();
-				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
-			} finally {
+				configGenerationSpy.mockRestore();
 				if (pendingDiscovery) {
 					discoveryResponse.reject(new Error("pending discovery cleaned up"));
 					await refresh?.catch(() => {});
 				}
-				await writer?.dispose();
 				await reader.dispose();
 			}
 		});

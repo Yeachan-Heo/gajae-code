@@ -6604,17 +6604,17 @@ export class ModelRegistry {
 		}
 		// A failed non-offline refresh cannot establish current provenance when
 		// the persisted row was rejected: an old-version writer may have restored a
-		// stale snapshot and cleared withdrawal evidence. The rewrite can also land
-		// while discovery is pending, after the pre-discovery check, so re-inspect
-		// the persisted row on failure. Fail closed on dynamic rows instead of
+		// stale snapshot and cleared withdrawal evidence, including while discovery
+		// is pending. Consume the manager's actual fallback rejection signal instead
+		// of re-reading the shared row, which another process may have restored with
+		// current provenance during the race. Fail closed on dynamic rows instead of
 		// retaining previously published IDs in memory. Static and configured
 		// overrides survive the final removal pass.
 		const clearRejectedProvenanceModels =
 			strategy !== "offline" &&
 			!mergeInput.fetched &&
 			(rejectedPersistedProvenance ||
-				(mergeInput.state.error !== undefined &&
-					inspectPersistedProvenance(authGeneration).rejectedPersistedProvenance))
+				(requiresCurrentOfflineProvenance && mergeInput.fallbackSnapshotRejected === true))
 				? publishedProviderModelIds()
 				: undefined;
 		if (mergeInput.warning) {

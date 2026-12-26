@@ -108,6 +108,13 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	 * `[]` means the evidence explicitly reported no withdrawals.
 	 */
 	withheldModelIds?: readonly string[];
+	/**
+	 * True when a failed refresh rejected or could not verify its persisted cache
+	 * fallback snapshot. Callers enforcing withdrawal-aware provenance must fail
+	 * closed on previously published dynamic rows instead of re-reading the shared
+	 * row, which another process may have restored in the meantime.
+	 */
+	fallbackSnapshotRejected: boolean;
 }
 
 /**
@@ -289,6 +296,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				dynamicModelIds:
 					strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
 				withheldModelIds: cacheWithheldModelIds,
+				fallbackSnapshotRejected: false,
 			};
 		}
 		const repairedModels = mergeDynamicModels(staticModels, cachedModels);
@@ -315,6 +323,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			dynamicModelIds:
 				strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
 			withheldModelIds: cacheWithheldModelIds,
+			fallbackSnapshotRejected: false,
 		};
 	}
 
@@ -346,6 +355,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	let cacheModels =
 		dynamicFetchSucceeded || !cacheModelsServeCurrentContext ? [] : normalizeModelList<TApi>(cache?.models ?? []);
 	let fallbackWithheldModelIds: readonly string[] | undefined;
+	let fallbackSnapshotRejected = false;
 	const dynamicModels = fetchedDynamicModels?.models ?? [];
 	const mergedWithCache = mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), cacheModels);
 	const models = applyFinalCodexGpt56ContextCap(mergeDynamicModels(mergedWithCache, dynamicModels));
@@ -422,6 +432,33 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			// failure demoted — without treating its stale model list as a full
 			// authoritative replacement.
 			fallbackWithheldModelIds = fallbackCacheRetainsWithdrawals ? latestCache?.withheldModelIds : undefined;
+			fallbackSnapshotRejected =
+				latestCache === null || (!latestCacheMatchesCurrentContext && !latestCacheServesLegacyRow);
+			// A concurrent writer can win the conditional cache update after our
+			// reread. Re-read the winner and apply its model list and withdrawal
+			// evidence together; if the winner cannot be verified, fail closed.
+			const applyVerifiedWinnerOrFailClosed = (): void => {
+				const winner = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
+				const winnerMatchesCurrentContext =
+					options.cacheDynamicModelProvenance === undefined
+						? winner !== null && winner.dynamicModelIds === undefined
+						: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance);
+				const winnerIsLegacy =
+					cache?.dynamicModelIds === undefined && winner !== null && winner.dynamicModelIds === undefined;
+				const winnerServesLegacyRow = winnerIsLegacy && options.cacheDynamicModelProvenance === undefined;
+				if (winner !== null && (winnerMatchesCurrentContext || winnerServesLegacyRow)) {
+					cacheModels = normalizeModelList<TApi>(winner.models);
+					fallbackWithheldModelIds =
+						options.cacheDynamicModelProvenance !== undefined && winnerMatchesCurrentContext && winner.fresh
+							? winner.withheldModelIds
+							: undefined;
+					fallbackSnapshotRejected = false;
+					return;
+				}
+				cacheModels = [];
+				fallbackWithheldModelIds = undefined;
+				fallbackSnapshotRejected = true;
+			};
 			// #7748: If we successfully fetched from models.dev, write the cache even if the
 			// stored provenance doesn't match the current context. A provenance mismatch
 			// should trigger a rewrite, not skip the write.
@@ -454,10 +491,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						// Do not refresh the TTL of expired or unverified withdrawal evidence.
 						fallbackWithheldModelIds,
 					);
-					if (!updated) {
-						cacheModels = [];
-						fallbackWithheldModelIds = undefined;
-					}
+					if (!updated) applyVerifiedWinnerOrFailClosed();
 				} else if (latestCache == null) {
 					const inserted = insertModelCacheIfAbsent(
 						options.providerId,
@@ -470,10 +504,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
 					);
-					if (!inserted) {
-						cacheModels = [];
-						fallbackWithheldModelIds = undefined;
-					}
+					if (!inserted) applyVerifiedWinnerOrFailClosed();
 				} else if (
 					fetchedModelsDevSuccessfully &&
 					latestCache !== null &&
@@ -500,10 +531,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.discoveryUserAgent,
 						latestCache.withheldModelIds,
 					);
-					if (!updated) {
-						cacheModels = [];
-						fallbackWithheldModelIds = undefined;
-					}
+					if (!updated) applyVerifiedWinnerOrFailClosed();
 				}
 			}
 		}
@@ -532,6 +560,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			: shouldFetchFromNetwork
 				? fallbackWithheldModelIds
 				: cacheWithheldModelIds,
+		fallbackSnapshotRejected,
 	};
 }
 
