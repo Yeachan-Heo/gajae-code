@@ -3075,9 +3075,14 @@ function hasLiteralPrefix(text: string, index: number): boolean {
 	return /\b(?:b|r|rb|br|f|fr|rf|u|ur|ru|t|rt|tr|e|n|x)$/i.test(text.slice(Math.max(0, index - 3), index));
 }
 
-// Only word-internal apostrophes are ambiguous. Definite literals keep their
-// ordinary closing delimiter, including when the next literal is adjacent.
+// A word-internal apostrophe or possessive before prose is ambiguous. A later
+// literal must open its own quote instead of closing the possessive.
 function isWordApostrophe(text: string, index: number, apostrophe: number): boolean {
+	if (/\p{L}s$/iu.test(text.slice(Math.max(0, index - 3), index))) {
+		let next = apostrophe + 1;
+		while (text[next] === " " || text[next] === "\t") next++;
+		if (next > apostrophe + 1 && /^\p{L}/u.test(text.slice(next, next + 2))) return true;
+	}
 	return (
 		/\p{L}$/u.test(text.slice(Math.max(0, index - 2), index)) &&
 		/^\p{L}/u.test(text.slice(apostrophe + 1, apostrophe + 3)) &&

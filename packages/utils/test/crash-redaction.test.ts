@@ -548,12 +548,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					const end = `\n${prefix}  ]\n${diagnostics}`;
 					for (const opener of [
 						"users' '90s archive, b'alpha][",
+						"users' passwords, b'alpha][",
+						"users' private, b'alpha]",
 						"users' 'tis private, b'alpha][",
 						"'tis private\n  ]",
 						"users' private\n  ]",
 					]) {
 						const row = opener.replaceAll("'", quote).replace("\n", `\n${prefix}`);
-						const close = opener.endsWith("][") ? quote : "";
+						const close = opener.includes("b'alpha") ? quote : "";
+						if (close)
+							expect(redact(`${start}${row}\n${prefix}Error: secondCanary`)).not.toContain("secondCanary");
 						expect(redact(`${start}${row}\n${prefix}Error: secondCanary${close}${end}`)).not.toContain(
 							"secondCanary",
 						);
