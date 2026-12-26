@@ -545,7 +545,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		const aliasId = "z-ai/glm-4.7-20251222:nitro";
 		const { session, registry, initial, requests } = await setup(
 			[
-				{ id: "openrouter", baseUrl: endpointA, models: ["z-ai/glm-4.7-20251222"] },
+				{ id: "openrouter", baseUrl: endpointA, models: ["z-ai/glm-4.7-20251222"], missingKey: true },
 				{ id: "backup", baseUrl: endpointB },
 			],
 			{
@@ -560,6 +560,9 @@ describe("AgentSession active model rebind after a provider configuration change
 			value: "123",
 		});
 
+		const available = registry.getAvailable(session.credentialSessionId);
+		expect(available.some(model => model.provider === "openrouter")).toBe(false);
+		expect(available.some(model => model.provider === "backup" && model.id === modelId)).toBe(true);
 		await expect(session.prompt("hello")).rejects.toThrow("Choose the model again.");
 		expect(requests).toEqual([]);
 	});
