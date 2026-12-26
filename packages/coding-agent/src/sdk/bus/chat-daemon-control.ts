@@ -158,8 +158,8 @@ export type ChatDaemonAction = "stop" | "reload";
  * the session server.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 98,
-	slack: 105,
+	discord: 99,
+	slack: 106,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

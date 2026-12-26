@@ -332,7 +332,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 248 attests provider credential provenance bound to the exact
  * connection, replacing owners that only declare a client capability.
  */
-export const DAEMON_GENERATION = 249;
+export const DAEMON_GENERATION = 250;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
