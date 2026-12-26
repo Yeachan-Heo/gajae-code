@@ -16,6 +16,7 @@ import { resolveResumableSession, SessionManager } from "../src/session/session-
 import {
 	type AutoroutingPreflightFailure,
 	classifyAutoroutingPreflightFailure,
+	ManagedTaskPersistence,
 	runSubprocess,
 	runSubprocessOnce,
 } from "../src/task/executor";
@@ -539,6 +540,106 @@ describe("autorouting preflight contract", () => {
 		expect(lifecycle).toEqual([]);
 		await expect(stat(finalPath)).rejects.toThrow();
 	});
+
+	for (const cancelAt of ["move", "visibility"] as const) {
+		it(`settles managed executor publication before cleanup on abort at ${cancelAt}`, async () => {
+			const ctx = await createHarnessContext(true);
+			const store = ctx.parentArtifacts.getManagedStore();
+			if (!store) throw new Error("Missing managed store");
+			const id = "0-Fence";
+			const final = path.join(ctx.artifactRoot, `${id}.jsonl`);
+			const staged = path.join(ctx.stagingRoot, `${id}.jsonl`);
+			const controller = new AbortController();
+			const jobs = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
+			const eventBus = new EventBus();
+			const lifecycle: string[] = [];
+			eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload => {
+				const { status } = payload as SubagentLifecyclePayload;
+				lifecycle.push(status);
+				if (status === "started" && cancelAt === "visibility") controller.abort();
+			});
+			const model = {
+				provider: "test",
+				id: "model",
+				name: "model",
+				api: "openai-completions",
+				baseUrl: "https://example.invalid",
+				contextWindow: 128_000,
+				maxTokens: 4096,
+				input: [],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				headers: {},
+				compat: {},
+			};
+			const bootstrap = spyOn(sdkModule, "createAgentSession").mockImplementation(
+				async options =>
+					({
+						session: {
+							sessionManager: options?.sessionManager,
+							agent: { state: { systemPrompt: ["test"] } },
+							model,
+							getActiveToolNames: () => [],
+							setConfiguredModelChain: () => {},
+							seedDefaultFallbackResolution: () => {},
+							subscribe: () => () => {},
+							abort: async () => {},
+							dispose: async () => {},
+							prompt: async (_task: string, hooks: { onPreflightAcceptCommit(): Promise<void> }) => {
+								await hooks.onPreflightAcceptCommit();
+							},
+						},
+					}) as never,
+			);
+			const discard = spyOn(SessionManager.prototype, "discardStaged");
+			const move = store.moveFileNoReplace.bind(store);
+			let successor: Buffer | undefined;
+			let earlyDiscard = false;
+			const hook = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+				const snapshot = await move(...args);
+				successor = await readFile(final);
+				await writeFile(staged, successor, { flag: "wx", mode: 0o600 });
+				if (cancelAt === "move") {
+					controller.abort();
+					// Let the abort race settle while the move receipt is still withheld.
+					await stat(final);
+					earlyDiscard = discard.mock.calls.length > 0;
+				}
+				return snapshot;
+			});
+			try {
+				const result = await runSubprocessOnce({
+					cwd: ctx.cwd,
+					agent,
+					task: "fence race",
+					assignment: "fence race",
+					index: 0,
+					id,
+					modelOverride: ["test/model"],
+					settings: Settings.isolated(),
+					modelRegistry: { authStorage: {}, getAvailable: () => [model], getApiKey: async () => "key" } as never,
+					preflightDurable: true,
+					autoroutingAttemptId: id,
+					sessionFile: final,
+					managedPersistence: new ManagedTaskPersistence(ctx.parentArtifacts, id),
+					asyncJobManager: jobs,
+					eventBus,
+					signal: controller.signal,
+				});
+				expect(result.aborted).toBe(true);
+				expect(result.preflightFenceCrossed).toBe(cancelAt === "visibility");
+				expect(earlyDiscard).toBe(false);
+				expect(jobs.getLiveHandle(id)).toBeUndefined();
+				expect(lifecycle).toEqual(cancelAt === "visibility" ? ["started", "aborted"] : []);
+				expect(await readFile(staged)).toEqual(successor);
+				if (cancelAt === "move") await expect(stat(final)).rejects.toMatchObject({ code: "ENOENT" });
+				else expect(await readFile(final, "utf8")).toContain("fence race");
+			} finally {
+				hook.mockRestore();
+				discard.mockRestore();
+				bootstrap.mockRestore();
+			}
+		});
+	}
 
 	it("fails closed to terminal when the pre-fence discard cleanup itself fails", async () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-real-preflight-discard-"));

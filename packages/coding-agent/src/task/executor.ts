@@ -1896,6 +1896,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		durationMs: number;
 	}> => {
 		let openedSessionManager: SessionManager | null = null;
+		let postFencePublication: Promise<void> | undefined;
 		let liveHandleManager: AsyncJobManager | undefined;
 		const liveSubagentId = options.subagentId ?? id;
 		const sessionAbortController = new AbortController();
@@ -2710,16 +2711,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			}
 			if (options.preflightProbe || options.preflightDurable) preflightOperation = "preflight_validation";
 			const runMode = options.runMode ?? "initial";
-			let postFencePublication: Promise<void> | undefined;
 			const publishPostFence = async (): Promise<void> => {
 				if (!options.preflightDurable) return;
 				if (postFencePublication) return postFencePublication;
+				checkAbort();
 				postFencePublication = (async () => {
 					if (!openedSessionManager) throw new Error("preflight session manager unavailable");
 					try {
 						// The staged transcript and artifacts become visible only here, at
 						// the real provider acceptance fence.
 						await openedSessionManager.commitStaged({ deferArtifactFinalize: true });
+						checkAbort();
 						session.sessionManager.appendSessionInit({
 							systemPrompt: session.agent.state.systemPrompt.join("\n\n"),
 							task,
@@ -2728,11 +2730,15 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 							forkContext: options.forkContextSeed?.metadata,
 						});
 						await openedSessionManager.refreshStagedCommitSnapshot();
+						checkAbort();
 						registerLiveHandle();
 						emitLifecycleStart();
+						// Visibility is irreversible, including when a lifecycle listener cancels synchronously.
+						preflightFenceCrossed = true;
 						openedSessionManager.finalizeStagedCommit();
 					} catch (error) {
 						preflightCommitFailure = true;
+						if (preflightFenceCrossed) throw error;
 						try {
 							await openedSessionManager.rollbackCommittedStaged();
 						} catch (cleanupError) {
@@ -2905,6 +2911,14 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					setupFailure = createSetupFailureSummary(err instanceof AggregateError ? error : err);
 			}
 		} finally {
+			// The abort race can settle before the prompt's publication callback finishes.
+			if (postFencePublication) {
+				try {
+					await postFencePublication;
+				} catch (publicationError) {
+					if (publicationError instanceof AggregateError) error ??= formatExecutionError(publicationError);
+				}
+			}
 			if (options.preflightDurable && !preflightFenceCrossed && openedSessionManager) {
 				try {
 					await openedSessionManager.discardStaged();

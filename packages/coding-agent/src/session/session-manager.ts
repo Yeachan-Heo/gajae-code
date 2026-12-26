@@ -9225,7 +9225,7 @@ export class SessionManager {
 		| undefined;
 	#stagedArtifactParent: ArtifactManager | null = null;
 	#stagedCommitArtifacts: { parent: ArtifactManager; attempt: ArtifactManager } | undefined;
-	#stagedCommitInProgress = false;
+	#stagedMutation: Promise<void> | undefined;
 	#preparedNewSessionCleanupInProgress = false;
 	/** Active cold-sidecar runtime (retirement + lazy resolution). Undefined when disabled. */
 	#sidecarRuntime: SessionMemorySidecarRuntime | undefined = undefined;
@@ -13000,12 +13000,20 @@ export class SessionManager {
 		}
 	}
 
+	#assertForkSourceSettled(): void {
+		this.#assertStagedWritable();
+		const staged = this.#stagedPublication;
+		if (staged && (!staged.committed || staged.deferArtifactFinalize))
+			throw new Error("staged_session_write_refused");
+	}
+
 	/**
 	 * Fork the current session, creating a new session file with the same entries.
 	 * Returns both the old and new session file paths for artifact copying.
 	 * @returns { oldSessionFile, newSessionFile } or undefined if not persisting
 	 */
 	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
+		this.#assertForkSourceSettled();
 		using _rotation = this.#ownershipClaims.transition();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (!this.persist || !this.#sessionFile) return undefined;
@@ -13179,6 +13187,7 @@ export class SessionManager {
 		oldSessionFile: string,
 		newSessionFile: string,
 	): Promise<ForkArtifactPublication | undefined> {
+		this.#assertForkSourceSettled();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const sourceDir = oldSessionFile.slice(0, -6);
 		const finalDestinationDir = newSessionFile.slice(0, -6);
@@ -19439,6 +19448,7 @@ export class SessionManager {
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
 		if (
 			this.#stagedAuthorityRevoked() ||
+			this.#stagedPublication?.deferArtifactFinalize ||
 			stage.entryRevision !== this.#entryRevision ||
 			stage.leafRevision !== this.#leafRevision ||
 			stage.headerExportRevision !== this.#headerExportRevision ||
@@ -26127,12 +26137,19 @@ export class SessionManager {
 	}
 
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
-		if (this.#stagedCommitInProgress) throw new Error("staged_commit_in_progress");
-		this.#stagedCommitInProgress = true;
+		if (this.#stagedMutation) throw new Error("staged_commit_in_progress");
+		await this.#runStagedMutation(() => this.#commitStaged(options));
+	}
+
+	// Waiters must re-check ownership after either success or failure, not inherit the owner's error.
+	async #runStagedMutation(mutate: () => Promise<void>): Promise<void> {
+		const done = Promise.withResolvers<void>();
+		this.#stagedMutation = done.promise;
 		try {
-			await this.#commitStaged(options);
+			await mutate();
 		} finally {
-			this.#stagedCommitInProgress = false;
+			this.#stagedMutation = undefined;
+			done.resolve();
 		}
 	}
 
@@ -26245,7 +26262,8 @@ export class SessionManager {
 				cleanupErrors.push(toError(cleanupError));
 			}
 			try {
-				await this.discardStaged();
+				if (publication === "published") staged.discarded = true;
+				else await this.#discardStaged();
 			} catch (cleanupError) {
 				cleanupErrors.push(toError(cleanupError));
 			}
@@ -26349,6 +26367,11 @@ export class SessionManager {
 
 	/** Idempotently remove an unpublished staged transcript and its owned artifacts. */
 	async discardStaged(): Promise<void> {
+		while (this.#stagedMutation) await this.#stagedMutation;
+		await this.#runStagedMutation(() => this.#discardStaged());
+	}
+
+	async #discardStaged(): Promise<void> {
 		const staged = this.#stagedPublication;
 		if (!staged || staged.committed || staged.discarded) return;
 		// An unproven publish may already be visible at the destination; reclaiming its

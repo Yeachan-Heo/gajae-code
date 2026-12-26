@@ -96,6 +96,23 @@ for (const managed of [false, true]) {
 			expect(await payload()).toBe("candidate payload");
 		});
 
+		for (const missing of [false, true]) {
+			it(`refuses deferred model promotion over a ${missing ? "missing file" : "successor"}`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				await manager.commitStaged(deferred);
+				const selection = await manager.stageDefaultModelSelection("provider/model", "high");
+				try {
+					const successor = missing ? await rename(final, `${final}.retired`) : await replaceWithCopy(final);
+					expect(manager.promoteDefaultModelSelection(selection).kind).toBe("not_promoted");
+					if (missing) await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+					else expect(await readFile(final)).toEqual(successor);
+					expect(await payload()).toBe("candidate payload");
+				} finally {
+					await manager.discardDefaultModelSelectionStage(selection);
+				}
+			});
+		}
+
 		it("revokes previously staged model writes and parent artifact access on withdrawal", async () => {
 			const { manager, final, payload } = await candidate(managed);
 			await manager.commitStaged(deferred);
@@ -114,6 +131,17 @@ for (const managed of [false, true]) {
 			} finally {
 				await manager.discardDefaultModelSelectionStage(selection);
 			}
+		});
+
+		it("cannot fork a provisional or withdrawn transcript from resident entries", async () => {
+			const { manager, final } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			await expect(manager.fork()).rejects.toThrow("staged_session_write_refused");
+			await manager.rollbackCommittedStaged();
+			await expect(manager.fork()).rejects.toThrow("staged_session_write_refused");
+			await expect(manager.copyArtifactsForFork(final, `${final}.copy.jsonl`)).rejects.toThrow(
+				"staged_session_write_refused",
+			);
 		});
 
 		it("does not recreate a withdrawn transcript during a later append or flush", async () => {
@@ -163,6 +191,35 @@ for (const managed of [false, true]) {
 		});
 	});
 }
+
+it("serializes discard behind a managed move without reclaiming the reused staging name", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	const staged = manager.getSessionFile();
+	if (!store || !staged) throw new Error("Missing managed staging");
+	const move = store.moveFileNoReplace.bind(store);
+	let discard: Promise<void> | undefined;
+	let successor: Buffer | undefined;
+	const hook = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+		const snapshot = await move(...args);
+		successor = await readFile(final);
+		await writeFile(staged, successor, { mode: 0o600, flag: "wx" });
+		discard = manager.discardStaged();
+		return snapshot;
+	});
+	try {
+		await manager.commitStaged(deferred);
+		await discard;
+	} finally {
+		hook.mockRestore();
+	}
+	expect(discard).toBeDefined();
+	expect(await readFile(staged)).toEqual(successor);
+	expect(await payload()).toBe("candidate payload");
+	await manager.rollbackCommittedStaged();
+	await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+	expect(await readFile(staged)).toEqual(successor);
+	expect(await payload()).toBeUndefined();
+});
 
 it("latches a failed withdrawal before artifact compensation", async () => {
 	const { manager, store, final, payload } = await candidate(true);
