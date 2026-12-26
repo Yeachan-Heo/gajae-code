@@ -884,18 +884,25 @@ export class Container implements ViewportAnchorProvider {
 			prepared.set(sibling, rendered);
 			if (!rendered.lines.length) continue;
 			const live: Component[] = [];
-			let write = first;
+			const settled: Component[] = [];
 			for (let index = first; index <= last; index++) {
 				const child = this.children[index];
-				if (child.moveToTranscriptTail && child.isTranscriptSettled?.() === false) {
-					child.moveToTranscriptTail();
-					live.push(child);
-				} else {
-					this.children[write++] = child;
-				}
+				if (child.moveToTranscriptTail && child.isTranscriptSettled?.() === false) live.push(child);
+				else settled.push(child);
 			}
+			// Do not run component code while the child list is partially reordered.
+			let write = first;
+			for (const child of settled) this.children[write++] = child;
 			for (const child of live) this.children[write++] = child;
 			this.#advanceRenderRevision();
+			for (const child of live) {
+				try {
+					child.moveToTranscriptTail?.();
+				} catch (err) {
+					const lines = renderFailure(child, "transcript-tail", err);
+					prepared.set(child, { lines, anchors: lines.map(() => null) });
+				}
+			}
 			break;
 		}
 		return prepared;

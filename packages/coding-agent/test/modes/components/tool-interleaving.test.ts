@@ -25,6 +25,30 @@ const tools = [
 ];
 
 describe("pending tool cards interleaved with later transcript content", () => {
+	it("isolates a failing move hook without losing another pending result or duplicating its siblings", () => {
+		const chat = new Container();
+		let settled = false;
+		const first = {
+			render: () => [settled ? "result-a" : "pending-a"],
+			invalidate() {},
+			isTranscriptSettled: () => settled,
+			moveToTranscriptTail() {},
+		};
+		chat.addChild(first);
+		chat.addChild(fixed(["message-x"]));
+		chat.addChild({
+			...fixed(["pending-b"]),
+			isTranscriptSettled: () => false,
+			moveToTranscriptTail() {
+				throw new Error("broken card move");
+			},
+		});
+		chat.addChild(fixed(["message-y"]));
+		expect(chat.render(80)).toEqual(["message-x", "message-y", "pending-a", "[render error: Object]"]);
+		settled = true;
+		expect(chat.render(80)).toEqual(["message-x", "message-y", "result-a", "pending-b"]);
+	});
+
 	for (const tool of tools) {
 		for (const intermediate of ["message", "tool"] as const) {
 			for (const isError of [false, true]) {
