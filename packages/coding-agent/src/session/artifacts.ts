@@ -488,6 +488,7 @@ export class ArtifactManager {
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
 		try {
 			using _write = this.#beginWrite();
+			const proof = this.#savedFiles.get(filename);
 			if (this.#store) {
 				const staged = expected
 					? { identity: expected, bytes: Buffer.alloc(0) }
@@ -499,6 +500,8 @@ export class ArtifactManager {
 			} else {
 				await fs.unlink(path.join(this.#dir, filename));
 			}
+			// Only a confirmed explicit rollback retires the body proof. Keep the ID reserved.
+			if (proof && this.#savedFiles.get(filename) === proof) this.#savedFiles.delete(filename);
 			return true;
 		} catch {
 			return false;
@@ -744,7 +747,7 @@ export class ArtifactManager {
 			// Capture authority before exposing the shared name. A failed rename
 			// does not authorize removing either path by name.
 			const parentRoot = managedDirectoryRoot(parent);
-			const temporary = fsSync.mkdtempSync(path.join(parent, ".issuing-"));
+			const temporary = fsSync.mkdtempSync(path.join(parentRoot.canonicalPath, ".issuing-"));
 			const initial = fsSync.lstatSync(temporary, { bigint: true });
 			if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
 			pathRoot = {
@@ -752,7 +755,7 @@ export class ArtifactManager {
 				dev: canonicalFileId(initial.dev),
 				ino: canonicalFileId(initial.ino),
 			};
-			const outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, attemptDir));
+			const outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, pathRoot.canonicalPath));
 			if (mayCleanCurrentStaging(outcome)) {
 				// Never remove a reused or populated name. A filesystem without
 				// exact detach support must retain the private directory instead.
@@ -788,7 +791,8 @@ export class ArtifactManager {
 					cause: { temporary, outcome },
 				});
 		}
-		const target = this.#store ? this.#store.deriveSubtree(stagingRelativePath) : attemptDir;
+		// Never re-resolve a mutable ancestor alias for issued writes.
+		const target = this.#store ? this.#store.deriveSubtree(stagingRelativePath) : pathRoot!.canonicalPath;
 		const staging = new ArtifactManager(target, {
 			attemptId,
 			...(this.#store ? { stagingParentStore: this.#store, stagingRelativePath } : {}),
