@@ -326,10 +326,12 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 242 starts the daemon outside the project and without the `.env` of
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
- * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
  * Generation 246 reclaims scrubbed append lock files after release on Unix.
- * Generation 247 combines headless notification gate bridging with the human-authoritative goal force-drop seam.
- * Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown.
+ * Generation 247 combines headless notification gate bridging with the human-authoritative goal force-drop seam,
+ * and negotiates the provider human-reply capability so human-blocked asks only accept provider-verified chat replies.
+ * Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown,
+ * and attests provider credential provenance bound to the exact connection, replacing owners that only declare a client capability.
  * Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
  */
 export const DAEMON_GENERATION = 250;

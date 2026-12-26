@@ -10,9 +10,11 @@
  *
  * Pagination is handled by the read tool via offset/limit parameters.
  */
+import type { Dir } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@gajae-code/utils";
+import { findArtifactFilename } from "../session/artifact-filename";
 import { authorizedArtifactsDirsFromContext } from "./registry-helpers";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext } from "./types";
 
@@ -39,21 +41,16 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		let anyDirExists = false;
 
 		for (const dir of dirs) {
-			let files: string[];
+			let directory: Dir;
 			try {
-				files = await fs.readdir(dir);
+				directory = await fs.opendir(dir);
 				anyDirExists = true;
 			} catch (err) {
 				if (isEnoent(err)) continue;
 				throw err;
 			}
-			for (const f of files) {
-				if (f.endsWith(".meta.json")) continue;
-				if (f.startsWith(`${id}.`)) {
-					if (foundPath) throw new Error(`artifact://${id} ambiguous id in authorized artifacts`);
-					foundPath = path.join(dir, f);
-				}
-			}
+			const filename = await findArtifactFilename(directory, id, { alreadyFound: foundPath !== undefined });
+			if (filename) foundPath = path.join(dir, filename);
 		}
 
 		if (!anyDirExists) {

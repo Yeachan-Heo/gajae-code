@@ -69,12 +69,35 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+interface UltragoalHumanStopHarness {
+	root: TempDir;
+	session: AgentSession;
+	manager: SessionManager;
+	registry: ModelRegistry;
+	settings: Settings;
+	goal: GoalModeController;
+	errors: string[];
+	warnings: string[];
+	submissions: SubmittedUserInput[];
+	confirmMessages: () => string[];
+	statuses: () => string[];
+	started: PromiseWithResolvers<void>;
+	nextStarted: PromiseWithResolvers<void>;
+	requests: () => number;
+	aborts: () => number;
+	abortKeys: () => string[];
+	confirmations: () => number;
+	stop: () => Promise<unknown>;
+	setConfirm: (value: boolean | Promise<boolean>) => void;
+	drop: () => Promise<void>;
+}
+
 async function harness(
 	busyPromptMode: "steer" | "queue" = "steer",
 	seedPlan = true,
 	hosted = true,
 	options?: { providerSessionId?: string; goal?: "user" | "none" },
-) {
+): Promise<UltragoalHumanStopHarness> {
 	const root = TempDir.createSync("@gjc-human-stop-");
 	const auth = await AuthStorage.create(path.join(root.path(), "auth.db"));
 	auth.setRuntimeApiKey("anthropic", "test-key");
@@ -1233,11 +1256,12 @@ describe("human-authoritative Ultragoal stop", () => {
 		const jobId = jobManager.register(
 			"bash",
 			"earlier attempt goal job",
-			({ signal }) =>
-				new Promise<string>(resolve => {
-					if (signal.aborted) resolve("cancelled");
-					else signal.addEventListener("abort", () => resolve("cancelled"), { once: true });
-				}),
+			({ signal }) => {
+				const pending = Promise.withResolvers<string>();
+				if (signal.aborted) pending.resolve("cancelled");
+				else signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
+				return pending.promise;
+			},
 			{},
 		);
 		const job = jobManager.getJob(jobId)!;
@@ -1459,6 +1483,40 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.session.activePromptHandle).toBeUndefined();
 		expect(h.session.getGoalModeState()).toBeUndefined();
 		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");
+	});
+
+	test("force drop fallback stays bound to the original turn after a successor starts", async () => {
+		const h = await harness();
+		const prompt = h.session.prompt("Execute before hosted settlement");
+		await h.started.promise;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		h.session.registerHumanGoalStopAbort(async () => {
+			entered.resolve();
+			await release.promise;
+			return { turn: "uncertain", ownedWork: "uncertain" };
+		});
+		const stop = h.stop();
+		try {
+			await entered.promise;
+			await h.session.abort();
+			await prompt;
+			const successor = h.session.prompt("Independent successor turn");
+			await h.nextStarted.promise;
+			const successorHandle = h.session.activePromptHandle;
+			release.resolve();
+			const result = await stop;
+			expect(result).toMatchObject({
+				cancelled: true,
+				execution: { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" },
+			});
+			expect(h.session.activePromptHandle).toBe(successorHandle);
+			expect(h.session.isStreaming).toBe(true);
+			await h.session.abort();
+			await successor;
+		} finally {
+			release.resolve();
+		}
 	});
 
 	test("invalid goal-scoped marker destination still aborts the live turn and retries cleanup", async () => {
@@ -2153,7 +2211,7 @@ describe("human-authoritative Ultragoal stop", () => {
 	});
 
 	test("a stop fence committed under one config root still holds when restarted under another", async () => {
-		let h: Awaited<ReturnType<typeof harness>> | undefined;
+		let h: UltragoalHumanStopHarness | undefined;
 		await withTempHome(async () => {
 			const created = await harness("steer", true, true, { goal: "user" });
 			h = created;

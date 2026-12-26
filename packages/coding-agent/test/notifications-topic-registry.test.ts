@@ -847,7 +847,8 @@ test("publishes exact durable authority generation 250 at serving epoch 88", () 
 	// Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
 	// Generation 245 recovers abandoned Telegram daemon reload reservations after failed completion writes.
 	// Generation 246 reclaims scrubbed append lock files after release on Unix.
-	// Generation 247 combines headless notification gate bridging with the human-authoritative goal force-drop seam.
+	// Generation 247 combines headless notification gate bridging with the human-authoritative goal force-drop seam
+	// and negotiates provider human-reply provenance for human-blocked asks.
 	// Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown.
 	// Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
 	expect(DAEMON_GENERATION).toBe(250);
