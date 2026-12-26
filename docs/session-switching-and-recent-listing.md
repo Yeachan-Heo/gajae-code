@@ -41,7 +41,7 @@ There are two different listing pipelines:
    - Recent patches near EOF stay cheap. When a requested field is still missing, the scan continues past the historical 16KB window so buried canonical metadata remains listable without a full sequential JSONL parse of multi-MB message bodies.
    - A transcript that never emitted a requested `header_patch` cannot be recognized as such without reaching BOF, so its whole file is walked. Legacy rename/move patches stop once cwd/title resolve. Star-capable writers checkpoint current star state beside later cwd/title patches, keeping those metadata groups bounded without making read-only discovery mutate transcripts.
    - Builds `SessionInfo` objects from that projection plus prefix preview extraction.
-   - Drops sessions with zero `message` entries and sorts by `modified` descending; resume selectors and the sessions dashboard then stable-partition starred sessions ahead of unstarred sessions without changing ID-prefix resolution order.
+   - Drops sessions with zero `message` entries and sorts by `modified` descending; resume selectors then stable-partition starred sessions ahead of unstarred sessions without changing ID-prefix resolution order.
 
 ### Metadata fallback behavior
 
@@ -172,7 +172,7 @@ Empty-list render behavior:
 - Enter on empty does nothing (no callback)
 - Esc/Ctrl+C still work
 
-`/star` and `/unstar` update only the active session. The read-only sessions dashboard (`app.session.dashboard` in the command palette) displays the same star marker but never mutates session metadata. Starring is a discovery aid, not a retention or deletion guard.
+`/star` and `/unstar` update only the active session. Starring is a discovery aid, not a retention or deletion guard.
 
 Picker star changes preserve the candidate's path and do not publish a resume breadcrumb or consume its draft. The active-session row is checked against its session ID, workspace, and listed file identity inside the live manager's persistence fence; stale rows fail without changing the active session. Existing pre-star headers can gain the star capability in place through an exact-identity replacement; concurrent changes cause an error rather than overwriting the newer transcript. Formats older than v4 must be resumed/upgraded first, and files above the existing eager-read limit must use `/star` or `/unstar` inside the session.
 

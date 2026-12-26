@@ -3151,7 +3151,6 @@ describe("InputController availability-gated navigation palette entries", () => 
 	// Literal product contract, deliberately NOT derived from the production list:
 	// importing that list would make this test pass even if an id were dropped.
 	const EXPECTED_GATED_NAV_IDS = [
-		"app.session.dashboard",
 		"app.transcript.browse",
 		"app.transcript.prevTurn",
 		"app.transcript.nextTurn",
@@ -3159,7 +3158,7 @@ describe("InputController availability-gated navigation palette entries", () => 
 		"app.message.sendNow",
 	] as const;
 
-	it("gates exactly the six documented navigation ids", () => {
+	it("gates exactly the five documented navigation ids", () => {
 		expect([...AVAILABILITY_GATED_NAV_PALETTE_ACTIONS].sort()).toEqual([...EXPECTED_GATED_NAV_IDS].sort());
 	});
 
@@ -3188,7 +3187,6 @@ describe("InputController availability-gated navigation palette entries", () => 
 		expect(ids).not.toContain("app.message.sendNow");
 		// `queue.togglePane` returns true and `session.dashboard` falls to default.
 		expect(ids).toContain("app.queue.togglePane");
-		expect(ids).toContain("app.session.dashboard");
 	});
 
 	it("leaves pre-existing ungated entries listed even when their predicate is false", () => {
@@ -3220,17 +3218,15 @@ describe("InputController availability-gated navigation palette entries", () => 
 	it("labels gated entries from their keybinding description", () => {
 		const { ctx } = createContext();
 
-		const dashboard = listPalette(ctx).find(action => action.id === "app.session.dashboard");
+		const queueToggle = listPalette(ctx).find(action => action.id === "app.queue.togglePane");
 
-		expect(dashboard?.label).toBe(KEYBINDINGS["app.session.dashboard"].description);
+		expect(queueToggle?.label).toBe(KEYBINDINGS["app.queue.togglePane"].description);
 	});
 
 	it("dispatches a user remap of a gated id while its default stays empty", () => {
 		const { ctx, editor } = createContext();
 		(ctx.keybindings as unknown as { getKeys(action: string): string[] }).getKeys = action =>
 			action === "app.queue.togglePane" ? ["ctrl+alt+q"] : [];
-		const showSessionsDashboard = vi.fn();
-		ctx.showSessionsDashboard = showSessionsDashboard;
 		const getQueuedMessageEntries = vi.fn(() => [{ id: "q1", text: "queued", mode: "steer", label: "Steering" }]);
 		(ctx.session as unknown as { getQueuedMessageEntries: unknown }).getQueuedMessageEntries =
 			getQueuedMessageEntries;
@@ -3438,16 +3434,18 @@ describe("InputController availability-gated navigation palette entries", () => 
 			expect(spies.showStatus).toHaveBeenCalledWith("Send already in progress");
 		});
 
-		it("leaves the draft untouched when a navigation entry is selected", () => {
+		it("leaves the draft untouched when a navigation entry is selected", async () => {
 			const { ctx, editor, spies } = streamingContextWithDraft();
-			ctx.showSessionsDashboard = vi.fn();
+			(ctx.session as { messages: AgentMessage[] }).messages = [anchoredUserMessage("anchor-1")];
+			const showTranscriptViewer = vi.fn();
+			ctx.showTranscriptViewer = showTranscriptViewer;
 
 			const actions = listPalette(ctx);
-			actions.find(action => action.id === "app.session.dashboard")?.handler();
+			await actions.find(action => action.id === "app.transcript.browse")?.handler();
 
 			expect(spies.clearEditor).not.toHaveBeenCalled();
 			expect(editor.getText()).toBe("  the draft  ");
-			expect(ctx.showSessionsDashboard).toHaveBeenCalledTimes(1);
+			expect(showTranscriptViewer).toHaveBeenCalledTimes(1);
 		});
 	});
 });
