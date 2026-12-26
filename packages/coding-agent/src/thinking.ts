@@ -26,14 +26,6 @@ export function getThinkingLevelMetadata(level: ThinkingLevel, model?: Model): T
 }
 
 const THINKING_LEVELS = new Set<string>([ThinkingLevel.Inherit, ThinkingLevel.Off, ...THINKING_EFFORTS]);
-const EFFORT_LEVELS = new Set<string>(THINKING_EFFORTS);
-
-/**
- * Parses a provider-facing effort value.
- */
-export function parseEffort(value: string | null | undefined): Effort | undefined {
-	return value !== undefined && value !== null && EFFORT_LEVELS.has(value) ? (value as Effort) : undefined;
-}
 
 /**
  * Parses an agent-local thinking selector.

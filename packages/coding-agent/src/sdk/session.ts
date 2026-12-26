@@ -5220,9 +5220,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const parentSessionId = sessionManager.getSessionId();
 		const parentSessionFile = sessionManager.getSessionFile();
 		if (options.inheritedContext) {
-			if (!startupAuthConfig?.credentialStoreIdentity)
+			if (!activeCredentialStoreIdentity)
 				throw new Error("Inherited persisted credential authority is unavailable.");
-			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
+			options.inheritedContext.bindCredentialStore(activeCredentialStoreIdentity);
 		}
 		const parentSurface = trustedParentSurfaceFor(options);
 		// A resumed hosted child is a lifecycle ACP host without its inherited
