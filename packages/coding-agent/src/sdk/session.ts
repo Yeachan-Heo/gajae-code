@@ -5078,6 +5078,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						createNotificationsExtension(api, {
 							onRuntimeReady,
 							ephemeral: options.ephemeral,
+							notificationsOptOut: !notificationHostEligible,
 							settings,
 							primaryControlSurface,
 
@@ -5166,6 +5167,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							onRuntimeReady,
 							agentDir,
 							ephemeral: options.ephemeral,
+							notificationsOptOut: !notificationHostEligible,
 							brokerRegistrationRequired: lifecycleStartupCapability !== undefined,
 							...(lifecycleStartupCapability?.lifecycleRequestId
 								? { lifecycleRequestId: lifecycleStartupCapability.lifecycleRequestId }

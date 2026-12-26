@@ -4,7 +4,6 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 
 const SUPPORTED_VERSION = 1;
-const CURRENT_SESSION_INDEX_VERSION = 4;
 
 function isCurrentSessionIndex(relativePath: string): boolean {
 	return relativePath === path.join("sessions", "index.jsonl") || relativePath === path.join("sessions", "index.snapshot.json");
@@ -157,7 +156,7 @@ async function copyTree(
 			omissions.push({
 				path: path.join(relativeRoot, entry),
 				field: "version",
-				reason: `session index format ${CURRENT_SESSION_INDEX_VERSION} is not readable by the rollback target`,
+				reason: "session index omitted because the rollback target requires a fresh index",
 			});
 			continue;
 		}

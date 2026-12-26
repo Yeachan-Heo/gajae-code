@@ -106,6 +106,8 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	onReverseCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	/** Best-effort capabilities mirrored from the native transport for out-of-band consumers. */
 	connectionCapabilities?: (connectionId: string) => ReadonlySet<string> | undefined;
+	/** Replay-delivery gate for connections whose host-local notification consent is revoked. */
+	connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
 	/** Readiness publication mode; defaults to the stock immediate contract. */
 	readiness?: SessionReadinessMode;
 	/**
@@ -171,7 +173,44 @@ export const EXECUTION_APPROVAL_RESPONDER_CAPABILITY = "execution_approval_respo
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+/**
+ * Explicit notification-adapter role that must honor opt-out consent. A host
+ * withholds live and replayed session frames from this connection while its
+ * local opt-out is revoked, independently of a stale persisted index row.
+ */
+export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
+/**
+ * Explicit notification-adapter markers that classify a connection on their
+ * own: the current router role and the notification-specific positioned-effects
+ * capability. Shared feature capabilities (tool activity, ping/pong, ask
+ * controls, ephemeral turns, turn streaming) are negotiated by ordinary SDK
+ * clients too and must never classify such a client as a notification adapter
+ * on their own.
+ */
+export const NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	NOTIFICATION_ROUTER_CAPABILITY,
+	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
+];
+/**
+ * Narrow legacy-adapter signature for pre-router daemons: notification daemons
+ * from before the explicit router role negotiate the non-demanding observer
+ * marker together with turn streaming. The observer capability alone marks a
+ * general SDK observer, so an observer-only client must stay an ordinary client.
+ */
+export const LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	SESSION_HOST_OBSERVER_CAPABILITY,
+	TURN_STREAM_CAPABILITY,
+];
+
+/** True when negotiated capabilities identify a notification-adapter connection. */
+export function isNotificationAdapterCapabilities(capabilities: ReadonlySet<string> | undefined): boolean {
+	if (capabilities === undefined) return false;
+	return (
+		NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability)) ||
+		LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES.every(capability => capabilities.has(capability))
+	);
+}
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],
@@ -967,7 +1006,11 @@ export class SessionSdkHost {
 					const sinceSeq = rawSeq;
 					const replay = this.events.replay(sinceSeq, sinceGeneration);
 					const capabilities = this.#options.connectionCapabilities?.(connectionId) ?? EMPTY_CAPABILITIES;
-					const events = replay.events.filter(event => canDeliverSdkEvent(String(event.kind), capabilities));
+					const events = replay.events.filter(
+						event =>
+							canDeliverSdkEvent(String(event.kind), capabilities) &&
+							this.#options.connectionEventBlocked?.(connectionId, String(event.kind)) !== true,
+					);
 					const result: EventReplayResult = {
 						type: "event_replay_result",
 						id,

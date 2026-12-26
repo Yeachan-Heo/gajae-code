@@ -5404,6 +5404,7 @@ export class TelegramNotificationDaemon {
 		this.#attachmentRouter = new SessionRouter({
 			agentDir: opts.settings.getAgentDir(),
 			observer: true,
+			excludeNotificationsOptOut: true,
 			providerHumanReplyCredential: telegramProviderHumanReplyCredential(opts.botToken, opts.chatId),
 			deps: {
 				...opts.routerDeps,

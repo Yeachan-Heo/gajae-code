@@ -8,6 +8,7 @@ import { AcpAgent, acpRequestFailure, acpSessionStateFromConfig } from "../../sr
 import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
 
 function config(model: string, thinking: string = "off"): unknown {
 	return {
@@ -193,6 +194,7 @@ async function createThinkingFixture(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,

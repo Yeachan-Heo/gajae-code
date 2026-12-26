@@ -149,17 +149,23 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 96 / Slack generation 103 negotiate gate-responder and replay
  * capabilities on Router session attachments, so a pre-upgrade owner cannot retain the
  * earlier attachment contract.
- * Discord generation 97 / Slack generation 104 pass those negotiated attachment
+ * Discord generation 97 / Slack generation 104 retire owners that ignore session opt-outs and pass those negotiated attachment
  * capabilities to custom router clients as well as the default SDK client, and
  * negotiate the provider human-reply capability so human-blocked asks only accept
  * provider-verified chat replies.
- * Discord generation 98 / Slack generation 105 replace the client-advertised
+ * Discord generation 98 / Slack generation 105 enforce notification opt-out consent at
+ * delivery, permit configless stop of unconfigured daemons, and replace the client-advertised
  * capability with a connection-bound provider credential attestation verified by
  * the session server.
+ * Discord generation 99 / Slack generation 106 were independently assigned by the
+ * opt-out lifecycle and provider human-reply lineages; generation 100 / Slack 107 is
+ * the first merged fence carrying both contracts.
+ * Discord generation 101 / Slack generation 108 re-fence the notification opt-out
+ * lifecycle declarations after the merged branch converged on generation 100 / 107.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 100,
-	slack: 107,
+	discord: 101,
+	slack: 108,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
@@ -685,7 +691,8 @@ export class ChatDaemonController implements BuiltInDaemonController {
 	private async operate(action: ChatDaemonAction, opts: DaemonOperationOptions): Promise<DaemonOperationResult> {
 		const before = await this.status();
 		const warnings = before.runtime.warning ? [before.runtime.warning] : [];
-		if (!before.configured)
+		const configlessStop = !before.configured && action === "stop";
+		if (!before.configured && !configlessStop)
 			return this.result(action, false, `${this.kind} notifications are not configured`, before, before, warnings);
 		if (action === "reload" && !this.effectivelyEnabled() && !opts.allowDisabledNoop) {
 			return this.result(action, false, `${this.kind} notifications are not enabled`, before, before, warnings);
@@ -700,25 +707,28 @@ export class ChatDaemonController implements BuiltInDaemonController {
 				warnings,
 			);
 		const state = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
-		const classification = this.classify(state, this.identity());
-		if (classification === "newer")
-			return this.result(
-				action,
-				false,
-				`${this.kind} daemon is newer than this controller; upgrade this controller before ${action}`,
-				before,
-				before,
-				warnings,
-			);
-		if (classification === "malformed" || classification === "unauthorized")
-			return this.result(
-				action,
-				false,
-				`${this.kind} daemon ownership changed; refusing to signal`,
-				before,
-				await this.status(),
-				warnings,
-			);
+		const identity = this.identity();
+		const classification = this.classify(state, identity);
+		if (!configlessStop) {
+			if (classification === "newer")
+				return this.result(
+					action,
+					false,
+					`${this.kind} daemon is newer than this controller; upgrade this controller before ${action}`,
+					before,
+					before,
+					warnings,
+				);
+			if (classification === "malformed" || classification === "unauthorized")
+				return this.result(
+					action,
+					false,
+					`${this.kind} daemon ownership changed; refusing to signal`,
+					before,
+					await this.status(),
+					warnings,
+				);
+		}
 		if (!state || !this.isSignalableMatchingOwner(state)) {
 			if (action === "stop") {
 				if (state && this.isAmbiguouslyLiveState(state))
@@ -748,7 +758,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 				warnings,
 			);
 		}
-		if (state.identity !== this.identity() || !this.ownsCapturedState(state, before))
+		if (!configlessStop && (state.identity !== identity || !this.ownsCapturedState(state, before)))
 			return this.result(
 				action,
 				false,
@@ -767,10 +777,11 @@ export class ChatDaemonController implements BuiltInDaemonController {
 			incarnation: state.incarnation,
 			createdAt: Date.now(),
 		});
-		if (!(await this.signalIfOwner(state, "SIGTERM"))) return this.ownerChanged(action, requestId, before, warnings);
+		if (!(await this.signalIfOwner(state, "SIGTERM", !configlessStop)))
+			return this.ownerChanged(action, requestId, before, warnings);
 		let dead = await this.waitForDeath(state.pid, opts.gracefulTimeoutMs ?? DEFAULT_GRACEFUL_TIMEOUT_MS);
 		if (!dead && opts.force) {
-			if (!(await this.signalIfOwner(state, "SIGKILL")))
+			if (!(await this.signalIfOwner(state, "SIGKILL", !configlessStop)))
 				return this.ownerChanged(action, requestId, before, warnings);
 			dead = await this.waitForDeath(state.pid, opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS);
 		}
@@ -913,19 +924,23 @@ export class ChatDaemonController implements BuiltInDaemonController {
 			this.isSignalableMatchingOwner(state)
 		);
 	}
-	private async signalIfOwner(state: ChatDaemonState, signal: NodeJS.Signals): Promise<boolean> {
+	private async signalIfOwner(
+		state: ChatDaemonState,
+		signal: NodeJS.Signals,
+		requireConfiguredIdentity = true,
+	): Promise<boolean> {
 		const current = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
 		const identity = this.identity();
 		const classification = this.classify(current, identity);
 		if (
-			!identity ||
 			!current ||
 			current.ownerId !== state.ownerId ||
 			current.pid !== state.pid ||
 			current.identity !== state.identity ||
 			current.incarnation !== state.incarnation ||
 			current.generation !== state.generation ||
-			(classification !== "compatible" && classification !== "replaceable") ||
+			(requireConfiguredIdentity &&
+				(!identity || (classification !== "compatible" && classification !== "replaceable"))) ||
 			!this.isSignalableMatchingOwner(current)
 		)
 			return false;
