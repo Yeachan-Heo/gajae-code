@@ -255,7 +255,7 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
     - Failures: a search without hits returns no sources. With `recency` the engine can report no results for a query that has them, so an empty answer is requested once more and then becomes a `502` provider error. A body without an `organic_results` array, without a usable row, or with another `error` is a `502` provider error so the fallback chain runs.
   - **WebRouter** — `packages/coding-agent/src/web/search/providers/webrouter.ts`
     - Availability: always available once selected; no API key. A missing `uvx` is reported by the search, so the fallback chain runs.
-    - Querying: runs `uvx --python ">=3.11" --from webrouter==0.19.0 webrouter search -n <count> --no-data-apis --timeout 30 [--recency <window>] -- <query>` without a shell, from the directory that holds `uvx`. The first search downloads the package (and a Python 3.11+ if uv has none). The query is cut to 2000 characters.
+    - Querying: runs `uvx --python ">=3.11" --from webrouter==0.19.0 python -c <runner> search -n <count> --no-data-apis --timeout 30 [--recency <window>]` without a shell, from the directory that holds `uvx`; the runner reads `<query>` from stdin and runs the CLI in-process, so the query never appears in child argv (including Linux `/proc/<pid>/cmdline`). The first search downloads the package (and a Python 3.11+ if uv has none). The query is cut to 2000 characters.
     - Data flow: this release sends the query to Nimble first, then to Tavily, You.com, Exa, Parallel and Keenable in turn, only when the one before fails or returns nothing.
     - Environment: the child gets an allowlist (path, home, temp, locale, proxy, certificate and uv cache/index variables) without values a project `.env` declares, so API keys never reach it. `uvx` is looked up only in the absolute entries of the user's own `PATH`, never one a project `.env` declares.
     - Ignores `max_tokens` and `temperature`. `limit` and `num_search_results` are collapsed together before dispatch, clamped to `1..20`, default `10`.
@@ -276,7 +276,7 @@ Streaming: none. `WebSearchTool.execute()` forwards its abort signal to the prov
   - `WebSearchTool.execute()` passes its abort signal into `executeSearch()`, and many provider adapters accept it. Internal callers can pass `signal` to `runSearchQuery()`.
 
 ## Limits & Caps
-- Provider registry size: 23 providers (`SEARCH_PROVIDER_ORDER` in `packages/coding-agent/src/web/search/provider.ts`), including the keyless `duckduckgo` default/fallback and selectable `insane` safe-public-route provider. `SEARCH_PROVIDER_ORDER` no longer drives auto selection — see "Active-model-gated auto" above.
+- Provider registry size: 24 providers (`SEARCH_PROVIDER_ORDER` in `packages/coding-agent/src/web/search/provider.ts`), including the keyless `duckduckgo` default/fallback and selectable `insane` safe-public-route provider. `SEARCH_PROVIDER_ORDER` no longer drives auto selection — see "Active-model-gated auto" above.
 - Insane result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/insane.ts`).
 - Insane public-route response bodies are limited to 1 MiB after transfer/content decoding; oversized declared or streamed bodies are cancelled and that route fails closed (`packages/coding-agent/src/web/search/providers/insane.ts`).
 - `formatSearchResponseForLlm()` truncates source snippets and citation text to 240 chars (`packages/coding-agent/src/web/search/index.ts`).

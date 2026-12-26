@@ -19,6 +19,16 @@ import { withHardTimeout } from "./utils";
 
 /** Pinned exactly: the documented backend order belongs to this release. */
 const WEBROUTER_PACKAGE = "webrouter==0.19.0";
+/**
+ * Runs the pinned CLI in-process after reading the query from stdin, so the query
+ * never appears in the child's argv (readable through Linux /proc/<pid>/cmdline).
+ */
+const WEBROUTER_RUNNER = [
+	"import sys",
+	"from web_router.cli import run",
+	"query = sys.stdin.buffer.read().decode('utf-8')",
+	"sys.exit(run([*sys.argv[1:], '--', query]))",
+].join("\n");
 /** WebRouter's own deadline for one search, fallbacks between backends included. */
 const WEBROUTER_TIMEOUT_SECONDS = 30;
 const DEFAULT_NUM_RESULTS = 10;
@@ -86,15 +96,30 @@ export function buildChildEnv(env: Record<string, string | undefined>): Record<s
 	return child;
 }
 
-/** Exported for testing. The fixed `uvx` arguments; the query follows `--` so it is never read as an option. */
-export function buildArgs(params: Pick<SearchParams, "query" | "recency">, numResults: number): string[] {
-	const args = ["--python", ">=3.11", "--from", WEBROUTER_PACKAGE, "webrouter", "search"];
-	args.push("-n", String(numResults), "--no-data-apis", "--timeout", String(WEBROUTER_TIMEOUT_SECONDS));
+/** Exported for testing. The fixed `uvx` arguments; the query is supplied on stdin, never in argv. */
+export function buildArgs(params: Pick<SearchParams, "recency">, numResults: number): string[] {
+	const args = [
+		"--python",
+		">=3.11",
+		"--from",
+		WEBROUTER_PACKAGE,
+		"python",
+		"-c",
+		WEBROUTER_RUNNER,
+		"search",
+		"-n",
+		String(numResults),
+		"--no-data-apis",
+		"--timeout",
+		String(WEBROUTER_TIMEOUT_SECONDS),
+	];
 	if (params.recency) args.push("--recency", params.recency);
-	// Cut on code points so a surrogate pair is never split.
-	// A NUL cannot be passed as an argument.
-	args.push("--", sliceCodePoints(params.query.replaceAll("\0", " "), MAX_QUERY_CHARS));
 	return args;
+}
+
+/** Exported for testing. Cut on code points so a surrogate pair is never split, and replace NUL. */
+export function prepareQuery(query: string): string {
+	return sliceCodePoints(query.replaceAll("\0", " "), MAX_QUERY_CHARS);
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -199,13 +224,15 @@ async function readBoundedText(stream: ReadableStream<Uint8Array>, maxBytes: num
 	}
 }
 
-function spawnWebRouter(uvx: string, args: string[], env: Record<string, string>, signal: AbortSignal) {
+function spawnWebRouter(uvx: string, args: string[], env: Record<string, string>, signal: AbortSignal, query: Buffer) {
 	try {
 		return ptree.spawn([uvx, ...args], {
 			// Outside the project, and not a directory that its `.env` can choose (as TMPDIR would be).
 			cwd: path.dirname(uvx),
 			env,
 			signal,
+			// The query goes over stdin, keeping it out of the child's argv on shared procfs hosts.
+			stdin: query,
 			// Only diagnostics need the bounded tail; a noisy child must not grow parent memory.
 			stderrRetention: "tail",
 		});
@@ -215,9 +242,14 @@ function spawnWebRouter(uvx: string, args: string[], env: Record<string, string>
 }
 
 /** Run the CLI and return its stdout. Errors are fixed text: stderr and spawn errors can echo the query. */
-async function runWebRouter(args: string[], env: Record<string, string>, signal?: AbortSignal): Promise<string> {
+async function runWebRouter(
+	args: string[],
+	env: Record<string, string>,
+	query: string,
+	signal?: AbortSignal,
+): Promise<string> {
 	signal?.throwIfAborted();
-	// On Windows only the real executable: a .cmd shim would pass the query through cmd.exe.
+	// On Windows only the real executable: a .cmd shim would reroute arguments through cmd.exe.
 	const uvx = Bun.which(process.platform === "win32" ? "uvx.exe" : "uvx", { PATH: env.PATH ?? "" });
 	if (!uvx) {
 		throw new SearchProviderError(
@@ -227,7 +259,7 @@ async function runWebRouter(args: string[], env: Record<string, string>, signal?
 	}
 
 	const deadline = withHardTimeout(signal, "cli");
-	using child = spawnWebRouter(uvx, args, env, deadline);
+	using child = spawnWebRouter(uvx, args, env, deadline, Buffer.from(query, "utf8"));
 	const exited = child.exited.then(
 		() => undefined,
 		() => undefined,
@@ -268,7 +300,12 @@ export async function searchWebRouter(
 ): Promise<SearchResponse> {
 	const requested = params.numSearchResults ?? params.limit;
 	const numResults = Math.floor(clampNumResults(requested, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS));
-	const stdout = await runWebRouter(buildArgs(params, numResults), buildChildEnv(env), params.signal);
+	const stdout = await runWebRouter(
+		buildArgs(params, numResults),
+		buildChildEnv(env),
+		prepareQuery(params.query),
+		params.signal,
+	);
 	return { provider: "webrouter", sources: parseSources(stdout).slice(0, numResults) };
 }
 

@@ -7,6 +7,7 @@ import {
 	buildArgs,
 	buildChildEnv,
 	MAX_WEBROUTER_OUTPUT_BYTES,
+	prepareQuery,
 	searchWebRouter,
 } from "../../src/web/search/providers/webrouter";
 import { SearchProviderError } from "../../src/web/search/types";
@@ -47,33 +48,19 @@ afterEach(async () => {
 });
 
 describe("WebRouter arguments and environment", () => {
-	it("pins the package and keeps an option-like query after --", () => {
-		expect(buildArgs({ query: "--provider tavily", recency: "week" }, 5)).toEqual([
-			"--python",
-			">=3.11",
-			"--from",
-			"webrouter==0.19.0",
-			"webrouter",
-			"search",
-			"-n",
-			"5",
-			"--no-data-apis",
-			"--timeout",
-			"30",
-			"--recency",
-			"week",
-			"--",
-			"--provider tavily",
-		]);
-		expect(buildArgs({ query: "q" }, 5)).not.toContain("--recency");
+	it("pins the package and keeps the query out of argv", () => {
+		const args = buildArgs({ recency: "week" }, 5);
+		expect(args.slice(0, 5)).toEqual(["--python", ">=3.11", "--from", "webrouter==0.19.0", "python"]);
+		expect(args[5]).toBe("-c");
+		expect(args[6]).toContain("web_router.cli");
+		expect(args[6]).toContain("'--', query");
+		expect(args.slice(7)).toEqual(["search", "-n", "5", "--no-data-apis", "--timeout", "30", "--recency", "week"]);
+		expect(buildArgs({}, 5)).not.toContain("--recency");
 	});
 
-	it("replaces a NUL, which cannot be passed as an argument", () => {
-		expect(buildArgs({ query: "a\0b" }, 5).at(-1)).toBe("a b");
-	});
-
-	it("cuts a long query without splitting a surrogate pair", () => {
-		expect(buildArgs({ query: "😀".repeat(2001) }, 5).at(-1)).toBe("😀".repeat(2000));
+	it("replaces a NUL and cuts a long query without splitting a surrogate pair", () => {
+		expect(prepareQuery("a\0b")).toBe("a b");
+		expect(prepareQuery("😀".repeat(2001))).toBe("😀".repeat(2000));
 	});
 
 	it("passes only allowlisted names, in any case", () => {
@@ -104,9 +91,9 @@ describe("WebRouter arguments and environment", () => {
 });
 
 describe.skipIf(process.platform === "win32")("WebRouter search", () => {
-	it("runs uvx from its own directory with the clamped count and no keys", async () => {
+	it("runs uvx from its own directory with the clamped count, no keys, and the query on stdin", async () => {
 		await fakeUvx(
-			`printf '%s\\n' "$@" > "${dir}/args"; env > "${dir}/env"; pwd -P > "${dir}/cwd"; echo '{"results":[]}'`,
+			`printf '%s\\n' "$@" > "${dir}/args"; env > "${dir}/env"; pwd -P > "${dir}/cwd"; cat > "${dir}/stdin"; echo '{"results":[]}'`,
 		);
 		const response = await searchWebRouter(
 			{ query: QUERY, numSearchResults: 500, limit: 3 },
@@ -115,9 +102,19 @@ describe.skipIf(process.platform === "win32")("WebRouter search", () => {
 		expect(response).toEqual({ provider: "webrouter", sources: [] });
 		const args = (await Bun.file(path.join(dir, "args")).text()).trim().split("\n");
 		expect(args[args.indexOf("-n") + 1]).toBe("20");
-		expect(args.at(-1)).toBe(QUERY);
+		expect(args.join("\n")).not.toContain(QUERY);
+		expect(await Bun.file(path.join(dir, "stdin")).text()).toBe(QUERY);
 		expect(await Bun.file(path.join(dir, "env")).text()).not.toContain("secret-value");
 		expect((await Bun.file(path.join(dir, "cwd")).text()).trim()).toBe(await fs.realpath(dir));
+	});
+
+	it("delivers an option-like query only on stdin", async () => {
+		const query = "--provider tavily";
+		await fakeUvx(`printf '%s\\n' "$@" > "${dir}/args"; cat > "${dir}/stdin"; echo '{"results":[]}'`);
+		await searchWebRouter({ query }, env);
+		const args = (await Bun.file(path.join(dir, "args")).text()).trim().split("\n");
+		expect(args.join("\n")).not.toContain(query);
+		expect(await Bun.file(path.join(dir, "stdin")).text()).toBe(query);
 	});
 
 	it("maps rows, cleans text and drops links that cannot be cited", async () => {
