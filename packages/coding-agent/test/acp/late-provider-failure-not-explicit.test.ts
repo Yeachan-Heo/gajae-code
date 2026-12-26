@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mapAgentSessionEventToAcpSessionUpdates } from "../../src/modes/acp/acp-event-mapper";
 import type { AgentSessionEvent } from "../../src/session/agent-session";
 
-test("late provider agent_failed emits an explicit turn_failed diagnostic update", () => {
+test("late provider agent_failed emits a diagnostic update without claiming turn failure", () => {
 	const updates = mapAgentSessionEventToAcpSessionUpdates(
 		{
 			type: "agent_failed",
@@ -11,14 +11,15 @@ test("late provider agent_failed emits an explicit turn_failed diagnostic update
 		"session-1",
 	);
 	expect(updates).toHaveLength(1);
-	expect(updates[0]?.update).toMatchObject({
+	const update = updates[0]?.update as { sessionUpdate: string; _meta?: Record<string, unknown> };
+	expect(update).toMatchObject({
 		sessionUpdate: "session_info_update",
 		_meta: {
 			gjcPhase: "error",
-			gjcTurnFailed: true,
 			gjcAgentFailed: true,
 			gjcAgentFailedCode: "provider_unavailable",
 			gjcAgentFailedMessage: "Prompt submission failed.",
 		},
 	});
+	expect(update._meta?.gjcTurnFailed).toBeUndefined();
 });

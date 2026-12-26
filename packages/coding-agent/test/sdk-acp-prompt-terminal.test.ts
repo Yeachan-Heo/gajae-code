@@ -2591,6 +2591,42 @@ test("ACP keeps generic correlated agent_failed additive until authoritative age
 		fixture.sendStopped("end_turn");
 		expect(await bounded(pending, "authoritative agent_end settlement")).toEqual({ stopReason: "end_turn" });
 		await waitFor(() => fixture.updates.length > updatesBefore, "post-settlement failure diagnostic update");
+		expect(
+			fixture.updates.some(
+				update => (update.update as { _meta?: { gjcAgentFailed?: boolean } })._meta?.gjcAgentFailed === true,
+			),
+		).toBe(true);
+		expect(
+			fixture.updates.some(
+				update => (update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed === true,
+			),
+		).toBe(false);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("ACP emits gjcTurnFailed only from a validated terminal failed outcome", async () => {
+	const fixture = await createFixture();
+	try {
+		const pending = prompt(fixture, "terminal failure status");
+		await bounded(fixture.promptDelivered, "prompt delivery");
+		fixture.sendDiagnostic();
+		fixture.sendFailed("prompt_failed");
+		await expect(bounded(pending, "terminal failure settlement")).rejects.toMatchObject({ code: "prompt_failed" });
+		await waitFor(
+			() =>
+				fixture.updates.some(
+					update => (update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed === true,
+				),
+			"terminal turn-failed status",
+		);
+		const failedDiagnostics = fixture.updates.filter(
+			update => (update.update as { _meta?: { gjcAgentFailed?: boolean } })._meta?.gjcAgentFailed === true,
+		);
+		expect(failedDiagnostics.length).toBeGreaterThan(0);
+		for (const update of failedDiagnostics)
+			expect((update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed).toBeUndefined();
 	} finally {
 		fixture.dispose();
 	}

@@ -565,12 +565,14 @@ async function reconcileLifecycle(
 	observation: Observation,
 	completedTerminal: CompletedTerminalEvent | null,
 	startupBlocked = false,
+	ownerLossEstablished = true,
 ): Promise<SessionState> {
 	return reconcileOwnerLifecycle({
 		state,
 		observation,
 		completedTerminal,
 		startupBlocked,
+		ownerLossEstablished,
 		persist: async nextState => writeSessionState(root, nextState),
 		nowIso,
 	});
@@ -1520,11 +1522,19 @@ export default class Harness extends Command {
 		const ownerExit = !ownerLive ? await buildOwnerExitEvidence(root, state) : null;
 		const leaseReadFailed = ownerRoute === "lease-read-failed" || ownerExit?.leaseStatus === "unreadable";
 		const endpointFailure = endpointUnreachableRoute(ownerRoute);
+		const ownerLossEstablished = ownerExit?.terminal ?? true;
 		const vanishedOwnerBlock =
-			!leaseReadFailed && needsVanishedOwnerBlock(state, observation, completedTerminalEvent);
+			!leaseReadFailed && needsVanishedOwnerBlock(state, observation, completedTerminalEvent, ownerLossEstablished);
 		const startupBlocked = !leaseReadFailed && (ownerExit?.startupBlocker ?? false);
 		if (!leaseReadFailed) {
-			state = await reconcileLifecycle(root, state, observation, completedTerminalEvent, startupBlocked);
+			state = await reconcileLifecycle(
+				root,
+				state,
+				observation,
+				completedTerminalEvent,
+				startupBlocked,
+				ownerLossEstablished,
+			);
 		}
 		const includeOwnerExit = Boolean(
 			ownerExit &&
@@ -1683,6 +1693,7 @@ export default class Harness extends Command {
 			built.observation,
 			built.completedTerminalEvent,
 			ownerExit.startupBlocker,
+			ownerExit.terminal,
 		);
 		const reason = ownerFailureReason(ownerExit, ownerRoute);
 		writeJson(
@@ -1793,7 +1804,7 @@ export default class Harness extends Command {
 			process.exitCode = 1;
 			return;
 		}
-		state = await reconcileLifecycle(root, state, observation, completedTerminalEvent);
+		state = await reconcileLifecycle(root, state, observation, completedTerminalEvent, false, beforeExit.terminal);
 		const decision = classifyRecovery({
 			observation: { ...observation, lifecycle: state.lifecycle },
 			retryBudget: budget,

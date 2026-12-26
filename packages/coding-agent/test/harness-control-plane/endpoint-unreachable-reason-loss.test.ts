@@ -3,7 +3,13 @@ import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { controlSocketPath, sessionPaths } from "../../src/harness-control-plane/storage";
+import {
+	appendEvent,
+	controlSocketPath,
+	readSessionState,
+	sessionPaths,
+	writeSessionState,
+} from "../../src/harness-control-plane/storage";
 import { createHarnessCliEnv, type HarnessCliEnv } from "./cli-workspace-env";
 
 const repoRoot = path.resolve(import.meta.dir, "..", "..", "..", "..");
@@ -41,6 +47,42 @@ function runHarness(args: string[]) {
 		// assertion surfaces raw output
 	}
 	return { code: proc.exitCode ?? 0, json: json as Record<string, any>, raw };
+}
+
+async function seedObservingActivity(sessionId: string): Promise<void> {
+	const state = await readSessionState(root, sessionId);
+	if (!state) throw new Error("missing seeded state");
+	state.lifecycle = "observing";
+	state.updatedAt = "2026-06-03T00:00:00.000Z";
+	await writeSessionState(root, state);
+	for (const [cursor, signal] of [
+		[1, "prompt-accepted"],
+		[2, "tool-call"],
+		[3, "streaming"],
+	] as const) {
+		await appendEvent(root, sessionId, {
+			eventId: `evt-${signal}`,
+			cursor,
+			createdAt: `2026-06-03T00:00:0${cursor}.000Z`,
+			severity: "info",
+			kind: `rpc_${signal.replaceAll("-", "_")}`,
+			state: { sessionId, lifecycle: "observing", harness: "gajae-code", ownerLive: true, blockers: [] },
+			evidence: { signal },
+			nextAllowedActions: [],
+			writer: { ownerId: "owner-live", leaseEpoch: 1 },
+		});
+	}
+}
+
+async function listenPermissionDeniedSocket(socketPath: string): Promise<net.Server> {
+	await fs.mkdir(path.dirname(socketPath), { recursive: true });
+	const server = net.createServer(() => {});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(socketPath, () => resolve());
+	});
+	await fs.chmod(socketPath, 0o000);
+	return server;
 }
 
 async function writeLiveLease(sessionId: string, endpointPath: string): Promise<void> {
@@ -81,6 +123,59 @@ describe("endpoint-unreachable reason propagation", () => {
 			expect(res.json.ok).toBe(false);
 			expect(res.json.evidence.accepted).toBe(false);
 			expect(res.json.evidence.reason).toBe("owner-socket-permission-denied");
+		} finally {
+			await fs.chmod(socketPath, 0o600).catch(() => undefined);
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
+	});
+
+	it("observe suppresses vanished-owner blockers for a live lease during a socket permission failure", async () => {
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		expect(started.code).toBe(0);
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		await seedObservingActivity(sessionId);
+		const socketPath = controlSocketPath(root, sessionId);
+		const server = await listenPermissionDeniedSocket(socketPath);
+		try {
+			await writeLiveLease(sessionId, socketPath);
+
+			const res = runHarness(["observe", "--session", sessionId]);
+			expect(res.code).toBe(0);
+			expect(res.json.state.lifecycle).toBe("observing");
+			expect(res.json.state.blockers.filter((blocker: string) => blocker.startsWith("owner-vanished:"))).toEqual([]);
+			expect(res.json.evidence.reason).toBe("owner-socket-permission-denied");
+			expect(res.json.evidence.ownerVanished).toBeUndefined();
+
+			const persisted = await readSessionState(root, sessionId);
+			expect(persisted?.lifecycle).toBe("observing");
+			expect(persisted?.blockers.filter(blocker => blocker.startsWith("owner-vanished:"))).toEqual([]);
+		} finally {
+			await fs.chmod(socketPath, 0o600).catch(() => undefined);
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
+	});
+
+	it("submit suppresses vanished-owner blockers for a live lease during a socket permission failure", async () => {
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		expect(started.code).toBe(0);
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		await seedObservingActivity(sessionId);
+		const socketPath = controlSocketPath(root, sessionId);
+		const server = await listenPermissionDeniedSocket(socketPath);
+		try {
+			await writeLiveLease(sessionId, socketPath);
+
+			const res = runHarness(["submit", "--session", sessionId, "--input", JSON.stringify({ prompt: "go" })]);
+			expect(res.code).toBe(1);
+			expect(res.json.ok).toBe(false);
+			expect(res.json.evidence.accepted).toBe(false);
+			expect(res.json.evidence.reason).toBe("owner-socket-permission-denied");
+			expect(res.json.state.lifecycle).toBe("observing");
+			expect(res.json.state.blockers.filter((blocker: string) => blocker.startsWith("owner-vanished:"))).toEqual([]);
+
+			const persisted = await readSessionState(root, sessionId);
+			expect(persisted?.lifecycle).toBe("observing");
+			expect(persisted?.blockers.filter(blocker => blocker.startsWith("owner-vanished:"))).toEqual([]);
 		} finally {
 			await fs.chmod(socketPath, 0o600).catch(() => undefined);
 			await new Promise<void>(resolve => server.close(() => resolve()));

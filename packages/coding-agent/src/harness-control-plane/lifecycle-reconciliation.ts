@@ -16,7 +16,9 @@ export function needsVanishedOwnerBlock(
 	state: SessionState,
 	observation: Observation,
 	completedTerminal: CompletedTerminalEvent | null,
+	ownerLossEstablished = true,
 ): boolean {
+	if (!ownerLossEstablished) return false;
 	if (observation.ownerLive || state.lifecycle !== "observing") return false;
 	if (completedTerminal || observation.observedSignals.includes("completed")) return false;
 	return observation.observedSignals.some(
@@ -29,6 +31,8 @@ export async function reconcileOwnerLifecycle(input: {
 	observation: Observation;
 	completedTerminal: CompletedTerminalEvent | null;
 	startupBlocked: boolean;
+	/** False when lease evidence still shows a live owner, so vanished-owner loss is not established. */
+	ownerLossEstablished?: boolean;
 	persist: (state: SessionState) => Promise<void>;
 	nowIso: () => string;
 }): Promise<SessionState> {
@@ -45,7 +49,7 @@ export async function reconcileOwnerLifecycle(input: {
 		state.updatedAt = input.nowIso();
 		await input.persist(state);
 	}
-	if (needsVanishedOwnerBlock(state, observation, completedTerminal)) {
+	if (needsVanishedOwnerBlock(state, observation, completedTerminal, input.ownerLossEstablished ?? true)) {
 		const blocker = `owner-vanished:${observation.gitDelta}`;
 		state.lifecycle = "blocked";
 		state.blockers = state.blockers.includes(blocker) ? state.blockers : [...state.blockers, blocker];
