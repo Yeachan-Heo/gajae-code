@@ -1146,6 +1146,7 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<any>; malform
 	// aggregator that catches per-entry errors and synthesizes a combined
 	// result). Preserve the flag so agent-loop can surface it on the wire.
 	const explicitError = Boolean(rawObj && "isError" in rawObj && rawObj.isError);
+	const providerMetadata = coerceToolResultProviderMetadata(rawObj?.providerMetadata);
 
 	if (!Array.isArray(rawContent)) {
 		return {
@@ -1171,7 +1172,25 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<any>; malform
 			content.push(block as { type: "image"; data: string; mimeType: string });
 		}
 	}
-	return { result: { content, details, ...(explicitError ? { isError: true } : {}) }, malformed: false };
+	return {
+		result: {
+			content,
+			details,
+			...(explicitError ? { isError: true } : {}),
+			...(providerMetadata ? { providerMetadata } : {}),
+		},
+		malformed: false,
+	};
+}
+
+/** Keep provider replay metadata only when it is a client video result shape. */
+function coerceToolResultProviderMetadata(raw: unknown): AgentToolResult["providerMetadata"] | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const meta = raw as { type?: unknown; execution?: unknown; output?: unknown };
+	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
+	if (meta.execution !== "client") return undefined;
+	if (typeof meta.output !== "string" && (!meta.output || typeof meta.output !== "object")) return undefined;
+	return raw as AgentToolResult["providerMetadata"];
 }
 
 /**
@@ -5833,6 +5852,10 @@ function collectPayloadToolDeclarations(entry: unknown, declarations: SubmittedT
 		declarations.push({ kind: record.type === "custom" ? "custom" : "function", names: [recordName] });
 	} else if (customWireName) {
 		declarations.push({ kind: "exact", names: [customWireName], customWireName });
+	} else if (record.type === "video_read") {
+		// Responses native client tool declaration: `{ type: "video_read", execution: "client" }`.
+		// Its wire calls use the same canonical name, so admit the active video_read tool.
+		declarations.push({ kind: "generic", names: ["video_read"] });
 	}
 	const nested = record.functionDeclarations ?? record.function_declarations;
 	if (Array.isArray(nested)) {
@@ -7022,6 +7045,7 @@ async function executeToolCalls(
 			content: result.content,
 			details: result.details,
 			isError,
+			...(result.providerMetadata && !isError ? { providerMetadata: result.providerMetadata } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -7364,6 +7388,7 @@ async function executeToolCalls(
 							content: after.content ?? result.content,
 							details: after.details ?? result.details,
 							isError: after.isError ?? result.isError,
+							...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}),
 						};
 						isError = after.isError ?? isError;
 					}

@@ -27,6 +27,7 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
+	modelSupportsVideoRead,
 	type ProviderSessionState,
 	type ResolvedApiKey,
 	resolveOAuthStorageProvider,
@@ -4175,6 +4176,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
+			getVideoMessages: () => {
+				if (!modelSupportsVideoRead(session?.model) || session.sessionManager.isFilesystemConfined()) return [];
+				const messages = session.messages;
+				if (!messages.some(message => message.role === "compactionSummary")) return messages;
+				// Remote compaction retains opaque IDs but not local paths. Recover only attachment
+				// references on the active leaf, without loading or re-charging compacted media.
+				const refs = session.sessionManager.getActivePathEntriesCanonical().flatMap(entry => {
+					if (entry.type !== "message") return [];
+					const message = entry.message;
+					if (message.role === "user") return message.videoReferences ?? [];
+					if (message.role === "fileMention")
+						return message.files.flatMap(file => (file.video ? [file.video] : []));
+					return [];
+				});
+				return refs.length
+					? [...messages, { role: "user", content: [], videoReferences: refs, timestamp: 0 }]
+					: messages;
+			},
 			getToolByName: name => session?.getToolByName(name),
 			getToolForExecution: (name, toolOptions) => session?.getToolForExecution(name, toolOptions),
 			agentRegistry,
@@ -6208,6 +6227,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			hasExplicitDiscoveredBuiltinToolSelection =
 				hasExplicitToolNames &&
 				(options.toolNames!.length === 0 || explicitlyRequestedDiscoveredBuiltinToolNames.length > 0);
+		}
+
+		// Keep the built-in registered for model switches, but out of the active prompt and tools elsewhere.
+		if (!modelSupportsVideoRead(model) || sessionManager.isFilesystemConfined()) {
+			initialToolNames = initialToolNames.filter(name => name !== "video_read");
 		}
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,

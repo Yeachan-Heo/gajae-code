@@ -1,4 +1,4 @@
-import type { AgentTelemetryConfig, AgentTool } from "@gajae-code/agent-core";
+import type { AgentMessage, AgentTelemetryConfig, AgentTool } from "@gajae-code/agent-core";
 import type { Model, ServiceTier, ToolChoice } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type { AsyncJobManager, FoldReason } from "../async";
@@ -58,6 +58,7 @@ export type { FindToolDetails, FindToolInput } from "./find";
 export type { ReadToolDetails, ReadToolInput } from "./read";
 export type { SearchToolDetails, SearchToolInput } from "./search";
 export { TOOL_CATALOG } from "./tool-catalog.generated";
+export type { VideoReadToolDetails, VideoReadToolInput } from "./video-read";
 export type { WriteToolDetails, WriteToolInput } from "./write";
 
 /** Tool type (AgentTool from pi-ai) */
@@ -404,6 +405,12 @@ export interface ToolSession {
 	model?: Model;
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
+	/**
+	 * Conversation messages used to resolve attached videos and charge inline
+	 * media budget. Wired only for models with native video_read support; returns
+	 * [] elsewhere.
+	 */
+	getVideoMessages?: () => readonly AgentMessage[];
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;
 	/** Model registry for passing to subagents (avoids re-discovery) */

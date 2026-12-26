@@ -15,6 +15,8 @@
  *   with `{ summary, shortSummary? }`.
  */
 
+import { modelSupportsVideoRead } from "@gajae-code/ai/model-thinking";
+import { resolveOpenAIProviderBaseUrl } from "@gajae-code/ai/providers/openai-base-url";
 import {
 	CODEX_BASE_URL,
 	getCodexAccountId,
@@ -38,6 +40,13 @@ import {
 	getStreamFirstEventTimeoutMs,
 	iterateWithIdleTimeout,
 } from "@gajae-code/ai/utils/idle-iterator";
+import {
+	finalizeVideoInput,
+	isVideoCall,
+	videoCallItem,
+	videoInputParts,
+	videoResultItem,
+} from "@gajae-code/ai/utils/openai-responses-video";
 import {
 	assertEndpointConfiguration,
 	type EndpointConfiguration,
@@ -243,7 +252,7 @@ function shouldKeepOpenAiCompactOutputUserMessage(item: Record<string, unknown>)
 	return content.every(part => {
 		if (!part || typeof part !== "object") return false;
 		const candidate = part as { type?: unknown; text?: unknown };
-		if (candidate.type === "input_image") return true;
+		if (candidate.type === "input_image" || candidate.type === "input_video_reference") return true;
 		if (candidate.type !== "input_text" || typeof candidate.text !== "string") return false;
 		const trimmed = candidate.text.trim();
 		if (trimmed.length === 0) return false;
@@ -279,9 +288,14 @@ export function trimOpenAiCompactInput(
 	const trimmed = [...input];
 	while (trimmed.length > 0 && Math.ceil(chars / 4) > contextWindow) {
 		const last = trimmed[trimmed.length - 1];
-		if (last?.type === "function_call_output" || last?.type === "custom_tool_call_output") {
+		if (
+			last?.type === "function_call_output" ||
+			last?.type === "custom_tool_call_output" ||
+			last?.type === "video_read_call_output" ||
+			last?.type === "video_metadata_call_output"
+		) {
 			const callId = typeof last.call_id === "string" ? last.call_id : undefined;
-			const callType = last.type === "custom_tool_call_output" ? "custom_tool_call" : "function_call";
+			const callType = last.type.slice(0, -"_output".length);
 			removeAt(trimmed.length - 1);
 			if (callId) {
 				const matchingCallIndex = trimmed.findLastIndex(item => item.type === callType && item.call_id === callId);
@@ -317,6 +331,8 @@ function addOpenAiCallIds(
 		} else if (item.type === "custom_tool_call") {
 			knownCallIds.add(item.call_id);
 			customCallIds.add(item.call_id);
+		} else if (isVideoCall(item.type)) {
+			knownCallIds.add(item.call_id);
 		}
 	}
 }
@@ -343,7 +359,9 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 ): Array<Record<string, unknown>> {
 	const input: Array<Record<string, unknown>> = previousReplacementHistory ? [...previousReplacementHistory] : [];
-	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
+	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id), {
+		preserveVideoForResponsesReplay: true,
+	});
 
 	let msgIndex = 0;
 	const knownCallIds = new Set<string>();
@@ -380,6 +398,9 @@ export function buildOpenAiNativeHistory(
 						});
 					}
 				}
+			}
+			if (message.role === "user") {
+				contentBlocks.push(...videoInputParts(message.videoReferences));
 			}
 			if (contentBlocks.length > 0) {
 				input.push({ type: "message", role: message.role, content: contentBlocks });
@@ -457,6 +478,10 @@ export function buildOpenAiNativeHistory(
 						itemId = undefined;
 					}
 					knownCallIds.add(normalized.callId);
+					if (block.providerMetadata) {
+						input.push(videoCallItem(block.providerMetadata, normalized.callId));
+						continue;
+					}
 					if (block.customWireName) {
 						const rawInput = typeof block.arguments?.input === "string" ? block.arguments.input : "";
 						customCallIds.add(normalized.callId);
@@ -490,17 +515,21 @@ export function buildOpenAiNativeHistory(
 				continue;
 			}
 
-			const textOutput = message.content
-				.filter(block => block.type === "text")
-				.map(block => block.text)
-				.join("\n");
 			const hasImages = message.content.some(block => block.type === "image");
-			const outputText = textOutput.length > 0 ? textOutput : hasImages ? "(see attached image)" : "";
-			input.push({
-				type: customCallIds.has(normalized.callId) ? "custom_tool_call_output" : "function_call_output",
-				call_id: normalized.callId,
-				output: outputText.toWellFormed(),
-			});
+			if (message.providerMetadata) {
+				input.push(videoResultItem(message.providerMetadata, normalized.callId));
+			} else {
+				const textOutput = message.content
+					.filter(block => block.type === "text")
+					.map(block => block.text)
+					.join("\n");
+				const outputText = textOutput.length > 0 ? textOutput : hasImages ? "(see attached image)" : "";
+				input.push({
+					type: customCallIds.has(normalized.callId) ? "custom_tool_call_output" : "function_call_output",
+					call_id: normalized.callId,
+					output: outputText.toWellFormed(),
+				});
+			}
 
 			if (hasImages && model.input.includes("image")) {
 				const contentBlocks: Array<Record<string, unknown>> = [
@@ -521,7 +550,9 @@ export function buildOpenAiNativeHistory(
 		msgIndex++;
 	}
 
-	return input;
+	const resolvedBaseUrl =
+		model.provider === "openai" ? resolveOpenAIProviderBaseUrl(model.baseUrl, undefined, undefined) : model.baseUrl;
+	return finalizeVideoInput(input, modelSupportsVideoRead(model, resolvedBaseUrl));
 }
 
 // ============================================================================
@@ -583,11 +614,12 @@ export async function requestOpenAiRemoteCompaction(
 		);
 	}
 
+	const finalizedInput = finalizeVideoInput(compactInput, modelSupportsVideoRead(model, endpoint));
 	const request: OpenAiRemoteCompactionRequest = {
 		model: model.id,
 		input: neutralizeResponsesInputControlTokens(
 			trimOpenAiCompactInput(
-				compactInput,
+				finalizedInput,
 				resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
 				instructions,
 			),

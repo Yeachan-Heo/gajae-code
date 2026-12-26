@@ -1,0 +1,402 @@
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as fsp from "node:fs/promises";
+import * as path from "node:path";
+import { MAX_VIDEO_FRAMES, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
+import { TempDir } from "@gajae-code/utils/temp";
+import { executeVideoRead, probeVideoReadMetadata } from "../src/utils/video-read";
+
+const hasMediaBinaries = Bun.which("ffmpeg") !== null && Bun.which("ffprobe") !== null;
+
+function runFfmpeg(args: string[]): void {
+	const result = Bun.spawnSync(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", ...args], {
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	if (result.exitCode !== 0) {
+		throw new Error(`Generated fixture ffmpeg failed: ${new TextDecoder().decode(result.stderr)}`);
+	}
+}
+
+function jpegDimensionsFromBase64(dataUrl: string): { width: number; height: number } | undefined {
+	const prefix = "data:image/jpeg;base64,";
+	if (!dataUrl.startsWith(prefix)) return undefined;
+	const bytes = Buffer.from(dataUrl.slice(prefix.length), "base64");
+	if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+	let offset = 2;
+	while (offset + 9 < bytes.byteLength) {
+		if (bytes[offset] !== 0xff) {
+			offset++;
+			continue;
+		}
+		let marker = bytes[offset + 1]!;
+		while (marker === 0xff) {
+			offset++;
+			marker = bytes[offset + 1]!;
+		}
+		if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+			offset += 2;
+			continue;
+		}
+		const segmentLength = (bytes[offset + 2]! << 8) | bytes[offset + 3]!;
+		if (segmentLength < 2) return undefined;
+		if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+			const height = (bytes[offset + 5]! << 8) | bytes[offset + 6]!;
+			const width = (bytes[offset + 7]! << 8) | bytes[offset + 8]!;
+			return { width, height };
+		}
+		offset += 2 + segmentLength;
+	}
+	return undefined;
+}
+
+describe("video_read decoder", () => {
+	let testDir: TempDir;
+	let videoPath: string;
+	let silentPath: string;
+	let invalidPath: string;
+	let playlistPath: string;
+	let symlinkPath: string;
+
+	beforeAll(async () => {
+		testDir = TempDir.createSync("@gjc-video-read-decoder-test-");
+		videoPath = path.join(testDir.path(), "clip.mp4");
+		silentPath = path.join(testDir.path(), "silent.mp4");
+		invalidPath = path.join(testDir.path(), "not-a-video.txt");
+		playlistPath = path.join(testDir.path(), "playlist.m3u8");
+		symlinkPath = path.join(testDir.path(), "clip-link.mp4");
+		await Bun.write(invalidPath, "not a video\n");
+		await Bun.write(playlistPath, "#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:9/segment.ts\n");
+
+		if (hasMediaBinaries) {
+			runFfmpeg([
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc=size=64x48:rate=5:duration=1",
+				"-f",
+				"lavfi",
+				"-i",
+				"sine=frequency=440:sample_rate=24000:duration=1",
+				"-c:v",
+				"mpeg4",
+				"-q:v",
+				"5",
+				"-c:a",
+				"aac",
+				"-b:a",
+				"64k",
+				"-shortest",
+				videoPath,
+			]);
+			runFfmpeg([
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc=size=32x24:rate=5:duration=1",
+				"-an",
+				"-c:v",
+				"mpeg4",
+				"-q:v",
+				"5",
+				silentPath,
+			]);
+			if (process.platform !== "win32") await fsp.symlink(videoPath, symlinkPath);
+		}
+	});
+
+	afterAll(() => {
+		testDir.removeSync();
+	});
+
+	it("cancels before touching the file when the signal is already aborted", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		await expect(probeVideoReadMetadata(videoPath, controller.signal)).resolves.toBe("The video read was cancelled.");
+		await expect(
+			executeVideoRead(
+				videoPath,
+				{ startSeconds: 0, endSeconds: 1, modalities: ["frames"], frames: { fps: 1 } },
+				{ signal: controller.signal },
+			),
+		).resolves.toBe("The video read was cancelled.");
+	});
+
+	it("returns a sanitized diagnostic for a missing path", async () => {
+		const missingPath = path.join(testDir.path(), "missing.mp4");
+		const result = await probeVideoReadMetadata(missingPath);
+		expect(typeof result).toBe("string");
+		expect(result).not.toContain(testDir.path());
+		expect(result).not.toContain("missing.mp4");
+	});
+
+	describe.skipIf(!hasMediaBinaries)("with ffmpeg and ffprobe", () => {
+		it("probes display metadata without leaking local paths", async () => {
+			const result = await probeVideoReadMetadata(videoPath);
+			expect(typeof result).not.toBe("string");
+			if (typeof result === "string") return;
+			expect(result.width).toBe(64);
+			expect(result.height).toBe(48);
+			expect(result.source_fps).toBeCloseTo(5, 1);
+			expect(result.duration_seconds).toBeGreaterThan(0.8);
+			expect(result.duration_seconds).toBeLessThan(1.2);
+			expect(result.has_audio).toBe(true);
+		});
+
+		it.skipIf(process.platform === "win32")("rejects a canonical attachment replaced by a symlink", async () => {
+			const result = await probeVideoReadMetadata(symlinkPath);
+			if (typeof result !== "string") throw new Error("Replaced attachment was accepted");
+			expect(result).not.toContain(videoPath);
+			const read = await executeVideoRead(symlinkPath, { startSeconds: 0, endSeconds: 1, modalities: ["audio"] });
+			expect(read).toBe(result);
+		});
+
+		it("extracts JPEG frames with timestamps and bounded data URLs", async () => {
+			const output = await executeVideoRead(videoPath, {
+				startSeconds: 0,
+				endSeconds: 1,
+				modalities: ["frames"],
+				frames: { fps: 2 },
+			});
+			expect(typeof output).not.toBe("string");
+			if (typeof output === "string") return;
+			expect(output.frames?.length).toBe(2);
+			expect(output.audio).toBeUndefined();
+			let prior = Number.NEGATIVE_INFINITY;
+			for (const frame of output.frames ?? []) {
+				expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(0);
+				expect(frame.timestamp_seconds).toBeLessThan(1);
+				expect(frame.timestamp_seconds).toBeGreaterThan(prior);
+				prior = frame.timestamp_seconds;
+				expect(frame.image_url.startsWith("data:image/jpeg;base64,")).toBe(true);
+				const jpeg = Buffer.from(frame.image_url.slice("data:image/jpeg;base64,".length), "base64");
+				expect(jpeg.byteLength).toBeGreaterThan(2);
+				expect(jpeg[0]).toBe(0xff);
+				expect(jpeg[1]).toBe(0xd8);
+				expect(jpegDimensionsFromBase64(frame.image_url)).toEqual({ width: 64, height: 48 });
+			}
+		});
+
+		it("applies crop and size and returns frames with the requested dimensions", async () => {
+			const output = await executeVideoRead(videoPath, {
+				startSeconds: 0,
+				endSeconds: 0.5,
+				modalities: ["frames"],
+				frames: { fps: 1, crop: { x: 8, y: 6, width: 32, height: 24 }, size: { width: 16, height: 12 } },
+			});
+			expect(typeof output).not.toBe("string");
+			if (typeof output === "string") return;
+			expect(output.frames?.length).toBe(1);
+			expect(jpegDimensionsFromBase64(output.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
+		});
+
+		it("extracts a 24 kHz mono WAV audio slice", async () => {
+			const output = await executeVideoRead(videoPath, {
+				startSeconds: 0,
+				endSeconds: 0.5,
+				modalities: ["audio"],
+			});
+			expect(typeof output).not.toBe("string");
+			if (typeof output === "string") return;
+			expect(output.frames).toBeUndefined();
+			expect(output.audio?.start_seconds).toBe(0);
+			expect(output.audio?.audio_url.startsWith("data:audio/wav;base64,")).toBe(true);
+			const wav = Buffer.from(output.audio!.audio_url.slice("data:audio/wav;base64,".length), "base64");
+			expect(wav.byteLength).toBeGreaterThan(44);
+			expect(wav.subarray(0, 4).toString("ascii")).toBe("RIFF");
+			expect(wav.subarray(8, 12).toString("ascii")).toBe("WAVE");
+			expect(wav.readUInt16LE(22)).toBe(1);
+			expect(wav.readUInt32LE(24)).toBe(24_000);
+		});
+
+		it("extracts frames and audio together while charging both against the byte budget", async () => {
+			const output = await executeVideoRead(videoPath, {
+				startSeconds: 0,
+				endSeconds: 0.5,
+				modalities: ["frames", "audio"],
+				frames: { fps: 1 },
+			});
+			expect(typeof output).not.toBe("string");
+			if (typeof output === "string") return;
+			expect(output.frames?.length).toBe(1);
+			expect(output.audio?.audio_url.startsWith("data:audio/wav;base64,")).toBe(true);
+			const totalBytes =
+				(output.frames ?? []).reduce((sum, frame) => sum + frame.image_url.length, 0) +
+				(output.audio?.audio_url.length ?? 0);
+			const constrained = await executeVideoRead(
+				videoPath,
+				{
+					startSeconds: 0,
+					endSeconds: 0.5,
+					modalities: ["frames", "audio"],
+					frames: { fps: 1 },
+				},
+				{ remainingInlineBytes: totalBytes - 1 },
+			);
+			expect(constrained).toBe(VIDEO_LIMIT_DIAGNOSTIC);
+		});
+
+		it("rejects invalid times, modalities, frame rates, crop, and size", async () => {
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: Number.NaN,
+					endSeconds: 1,
+					modalities: ["audio"],
+				}),
+			).resolves.toBe("Specify a finite start and end time.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 1,
+					endSeconds: 2,
+					modalities: ["audio"],
+				}),
+			).resolves.toBe("Choose a nonempty interval inside the video.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: [],
+				}),
+			).resolves.toBe("Invalid modalities or frame options.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+				}),
+			).resolves.toBe("Invalid modalities or frame options.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+					frames: { fps: 0 },
+				}),
+			).resolves.toBe("Choose a positive frame rate.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+					frames: { fps: 1, crop: { x: -1, y: 0, width: 10, height: 10 } },
+				}),
+			).resolves.toBe("Choose a crop inside the display dimensions.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+					frames: { fps: 1, crop: { x: 60, y: 0, width: 10, height: 10 } },
+				}),
+			).resolves.toBe("Choose a crop inside the display dimensions.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+					frames: { fps: 1, size: { width: 0, height: 10 } },
+				}),
+			).resolves.toBe("Choose positive frame dimensions.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+					frames: { fps: 1, size: { width: 100_000, height: 10 } },
+				}),
+			).resolves.toBe("Choose smaller frame dimensions.");
+
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 0.001,
+					modalities: ["audio"],
+				}),
+			).resolves.toBe("Request at least 12.5 milliseconds of audio.");
+
+			await expect(
+				executeVideoRead(silentPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["audio"],
+				}),
+			).resolves.toBe("This video has no audio track.");
+		});
+
+		it("enforces frame-count and inline-budget limits", async () => {
+			await expect(
+				executeVideoRead(videoPath, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+					frames: { fps: MAX_VIDEO_FRAMES + 1 },
+				}),
+			).resolves.toBe(VIDEO_LIMIT_DIAGNOSTIC);
+
+			await expect(
+				executeVideoRead(
+					videoPath,
+					{
+						startSeconds: 0,
+						endSeconds: 1,
+						modalities: ["frames"],
+						frames: { fps: 1 },
+					},
+					{ remainingInlineBytes: 100 },
+				),
+			).resolves.toBe(VIDEO_LIMIT_DIAGNOSTIC);
+
+			await expect(
+				executeVideoRead(
+					videoPath,
+					{
+						startSeconds: 0,
+						endSeconds: 0.5,
+						modalities: ["audio"],
+					},
+					{ remainingInlineBytes: 1_000 },
+				),
+			).resolves.toBe(VIDEO_LIMIT_DIAGNOSTIC);
+		});
+
+		it("rejects non-video and playlist inputs with sanitized diagnostics", async () => {
+			const invalid = await probeVideoReadMetadata(invalidPath);
+			expect(typeof invalid).toBe("string");
+			expect(invalid).not.toContain(testDir.path());
+			expect(invalid).not.toContain("not-a-video");
+
+			const playlist = await probeVideoReadMetadata(playlistPath);
+			expect(typeof playlist).toBe("string");
+			expect(playlist).not.toContain(testDir.path());
+			expect(playlist).not.toContain("http://");
+
+			const readPlaylist = await executeVideoRead(playlistPath, {
+				startSeconds: 0,
+				endSeconds: 1,
+				modalities: ["frames"],
+				frames: { fps: 1 },
+			});
+			expect(typeof readPlaylist).toBe("string");
+			expect(readPlaylist).not.toContain(testDir.path());
+			expect(readPlaylist).not.toContain("http://");
+		});
+
+		it("timestamps begin at the requested offset and exclude the end", async () => {
+			const result = await executeVideoRead(videoPath, {
+				startSeconds: 0.2,
+				endSeconds: 0.8,
+				modalities: ["frames"],
+				frames: { fps: 5 },
+			});
+			if (typeof result === "string") throw new Error(result);
+			expect(result.frames?.map(frame => Number(frame.timestamp_seconds.toFixed(2)))).toEqual([0.2, 0.4, 0.6]);
+		});
+	});
+});

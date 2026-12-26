@@ -22,6 +22,7 @@ import {
 } from "../session/streaming-output";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatDimensionNote, resizeImage } from "./image-resize";
+import { createVideoReference, videoMimeType } from "./video";
 
 let fileMentionGlobLoad: Promise<typeof globFn> | undefined;
 
@@ -149,21 +150,28 @@ function matchesSegmentPrefixes(query: string, segments: string[]): boolean {
 	return visit(0, 0);
 }
 
+type ResolvedMentionPath = { path: string; exact: boolean };
+
 async function resolveMentionPath(
 	filePath: string,
 	cwd: string,
 	getMentionCandidates: () => Promise<MentionCandidate[]>,
-): Promise<string | null> {
+): Promise<ResolvedMentionPath | null> {
 	const absolutePath = resolveReadPath(filePath, cwd);
 	if (await pathExists(absolutePath)) {
-		return filePath;
+		return { path: filePath, exact: true };
+	}
+	// Video mentions are attached by exact path only; never fuzzy-resolve a video.
+	if (videoMimeType(filePath)) {
+		return null;
 	}
 
 	const queryLower = filePath.toLowerCase();
 	const candidates = await getMentionCandidates();
 	const prefixMatches = candidates.filter(candidate => candidate.pathLower.startsWith(queryLower));
 	if (prefixMatches.length === 1) {
-		return prefixMatches[0]?.path ?? null;
+		const matchPath = prefixMatches[0]?.path ?? null;
+		return matchPath && !videoMimeType(matchPath) ? { path: matchPath, exact: false } : null;
 	}
 	if (prefixMatches.length > 1) {
 		return null;
@@ -190,8 +198,8 @@ async function resolveMentionPath(
 	}
 
 	const best = scored[0];
-
-	return best?.candidate.path ?? null;
+	const bestPath = best?.candidate.path ?? null;
+	return bestPath && !videoMimeType(bestPath) ? { path: bestPath, exact: false } : null;
 }
 
 /**
@@ -351,6 +359,7 @@ export async function generateFileMentionMessages(
 		 */
 		recentlyShownPaths?: ReadonlySet<string>;
 	},
+	supportsVideoRead = false,
 ): Promise<AgentMessage[]> {
 	if (filePaths.length === 0) return [];
 
@@ -367,10 +376,11 @@ export async function generateFileMentionMessages(
 
 	const shownInBatch = new Set<string>();
 	for (const filePath of filePaths) {
-		const resolvedPath = await resolveMentionPath(filePath, cwd, getMentionCandidates);
-		if (!resolvedPath) {
+		const resolved = await resolveMentionPath(filePath, cwd, getMentionCandidates);
+		if (!resolved) {
 			continue;
 		}
+		const { path: resolvedPath, exact } = resolved;
 		const absolutePath = resolveReadPath(resolvedPath, cwd);
 		// Skip `..`, `~`, and outside absolute paths. On Windows, realpath both
 		// paths and compare exact components because directories can be case-sensitive.
@@ -393,7 +403,11 @@ export async function generateFileMentionMessages(
 		// Duplicate suppression, keyed by absolute path: same path shown earlier this
 		// batch or recently in the conversation → compact note, no re-read (the path
 		// stays referenced so the model can re-fetch via the read tool).
-		if (shownInBatch.has(absolutePath) || options?.recentlyShownPaths?.has(absolutePath)) {
+		if (
+			shownInBatch.has(absolutePath) ||
+			(options?.recentlyShownPaths?.has(absolutePath) &&
+				!(supportsVideoRead && exact && videoMimeType(canonicalPath)))
+		) {
 			files.push({
 				path: resolvedPath,
 				content: `(already shown in this conversation; not re-read — use the read tool to fetch \`${resolvedPath}\` again)`,
@@ -407,6 +421,30 @@ export async function generateFileMentionMessages(
 			if (stat.isDirectory()) {
 				const { output, lineCount } = await buildDirectoryListing(canonicalPath);
 				files.push({ path: resolvedPath, content: output, lineCount });
+				continue;
+			}
+
+			const videoMime = videoMimeType(canonicalPath);
+			if (videoMime) {
+				const sizeNote = formatBytes(stat.size);
+				if (supportsVideoRead && exact) {
+					const video = await createVideoReference(canonicalPath);
+					if (video && video.sourcePath === canonicalPath) {
+						files.push({
+							path: resolvedPath,
+							content: `Video attached: ${resolvedPath} (${video.mimeType}, ${sizeNote})`,
+							byteSize: stat.size,
+							video,
+						});
+						continue;
+					}
+				}
+				// Never read a video container as text, even when native video input is unavailable.
+				files.push({
+					path: resolvedPath,
+					content: `(video not attached: native video input is unavailable for this request; ${resolvedPath}, ${videoMime}, ${sizeNote})`,
+					byteSize: stat.size,
+				});
 				continue;
 			}
 

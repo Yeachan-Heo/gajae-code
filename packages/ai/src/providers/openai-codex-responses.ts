@@ -73,6 +73,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import { finalizeVideoInput } from "../utils/openai-responses-video";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
 	adaptSchemaForStrict,
@@ -4315,7 +4316,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	}
 	flushPendingToolResults();
 
-	return repairOrphanResponsesToolOutputs(messages);
+	return repairOrphanResponsesToolOutputs(finalizeVideoInput(messages, false));
 }
 
 function normalizeInputMessageContent(
@@ -4369,30 +4370,32 @@ export function convertOpenAICodexResponsesTools(
 	model: Model<"openai-codex-responses">,
 ): CodexToolPayload[] {
 	const allowFreeform = supportsFreeformApplyPatchCodex(model);
-	const payloads = tools.map((tool): CodexToolPayload => {
-		if (allowFreeform && tool.customFormat) {
+	const payloads = tools
+		.filter(tool => tool.name !== "video_read")
+		.map((tool): CodexToolPayload => {
+			if (allowFreeform && tool.customFormat) {
+				return {
+					type: "custom",
+					name: tool.customWireName ?? tool.name,
+					description: tool.description || "",
+					format: {
+						type: "grammar",
+						syntax: tool.customFormat.syntax,
+						definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
+					},
+				};
+			}
+			const strict = !!(!NO_STRICT && tool.strict);
+			const baseParameters = sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool)));
+			const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
 			return {
-				type: "custom",
-				name: tool.customWireName ?? tool.name,
+				type: "function",
+				name: codexToolWireName(tool.name),
 				description: tool.description || "",
-				format: {
-					type: "grammar",
-					syntax: tool.customFormat.syntax,
-					definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
-				},
+				parameters,
+				strict: effectiveStrict,
 			};
-		}
-		const strict = !!(!NO_STRICT && tool.strict);
-		const baseParameters = sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool)));
-		const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
-		return {
-			type: "function",
-			name: codexToolWireName(tool.name),
-			description: tool.description || "",
-			parameters,
-			strict: effectiveStrict,
-		};
-	});
+		});
 	// Tool definitions bypass the `input`/`instructions` sanitizers, so a
 	// leaked Harmony marker in an MCP/skill tool description or schema string
 	// makes the gate reject every request (bare `Request blocked`).

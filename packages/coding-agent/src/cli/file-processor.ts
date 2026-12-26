@@ -3,12 +3,14 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ImageContent } from "@gajae-code/ai/core";
+import type { ImageContent, VideoReferenceContent } from "@gajae-code/ai/core";
 import { getProjectDir, isEnoent, readImageMetadata } from "@gajae-code/utils";
 import chalk from "chalk";
+import { escapePromptMetadata } from "../session/messages";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatBytes } from "../tools/render-utils";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
+import { createVideoReference, videoMimeType } from "../utils/video";
 
 // Keep CLI startup responsive and avoid OOM when users pass huge files.
 // If a file exceeds these limits, we include it as a path-only <file/> block.
@@ -18,6 +20,7 @@ const MAX_CLI_IMAGE_BYTES = 25 * 1024 * 1024; // 25MB
 export interface ProcessedFiles {
 	text: string;
 	images: ImageContent[];
+	videos: VideoReferenceContent[];
 }
 
 export interface ProcessFileOptions {
@@ -30,6 +33,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	let text = "";
 	const images: ImageContent[] = [];
+	const videos: VideoReferenceContent[] = [];
 
 	for (const fileArg of fileArgs) {
 		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
@@ -39,6 +43,21 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		if (!stat) {
 			console.error(chalk.red(`Error: File not found: ${absolutePath}`));
 			process.exit(1);
+		}
+
+		const videoMime = videoMimeType(absolutePath);
+		if (videoMime) {
+			const name = escapePromptMetadata(path.basename(absolutePath));
+			// Never decode a video container as text. Keep a readable placeholder so
+			// fallback prompts remain useful when the active model cannot take video.
+			const videoReference = await createVideoReference(absolutePath);
+			if (videoReference) {
+				videos.push(videoReference);
+				text += `<file name="${name}">(video, ${videoReference.mimeType}, ${formatBytes(stat.size)})</file>\n`;
+			} else {
+				text += `<file name="${name}">(video not attached: ${videoMime}, ${formatBytes(stat.size)})</file>\n`;
+			}
+			continue;
 		}
 
 		const imageMetadata = await readImageMetadata(absolutePath);
@@ -119,5 +138,5 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		}
 	}
 
-	return { text, images };
+	return { text, images, videos };
 }

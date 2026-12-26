@@ -70296,6 +70296,9 @@
         "maxLevel": "max",
         "minLevel": "low",
         "mode": "effort"
+      },
+      "compat": {
+        "supportsVideoRead": true
       }
     }
   },

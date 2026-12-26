@@ -20,6 +20,7 @@ import {
 	Effort,
 	modelSupportsPersistentReasoning,
 	modelSupportsReasoningControl,
+	modelSupportsVideoRead,
 	requireSupportedEffort,
 } from "../model-thinking";
 import { calculateCost } from "../models";
@@ -39,11 +40,15 @@ import {
 	type ThinkingContent,
 	type ToolCall,
 	type ToolResultMessage,
+	type VideoMetadataToolCallMetadata,
+	type VideoReadFrameOptions,
+	type VideoReadToolCallMetadata,
 } from "../types";
 import { neutralizeReservedControlTokens, normalizeResponsesToolCallId, sanitizeJsonStrings } from "../utils";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import { SERVER_OVERLOADED_PROVIDER_CODE } from "../utils/fallback-transport";
 import { captureUnicodeEscapeEvidence, isCompleteJson, parseStreamingJson } from "../utils/json-parse";
+import { isVideoCall, videoCallItem, videoResultItem } from "../utils/openai-responses-video";
 import { areJsonValuesEqual } from "../utils/schema";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
 
@@ -132,13 +137,12 @@ export function normalizeResponsesToolCallIdForTransform(
 export function collectKnownCallIds(messages: ResponseInput): Set<string> {
 	const knownCallIds = new Set<string>();
 	for (const item of messages) {
-		if (item.type === "function_call" && typeof item.call_id === "string") {
-			knownCallIds.add(item.call_id);
-		} else if (
-			(item as { type?: string }).type === "custom_tool_call" &&
-			typeof (item as { call_id?: string }).call_id === "string"
+		const wire = item as { type?: string; call_id?: string };
+		if (
+			(wire.type === "function_call" || wire.type === "custom_tool_call" || isVideoCall(wire.type)) &&
+			typeof wire.call_id === "string"
 		) {
-			knownCallIds.add((item as { call_id: string }).call_id);
+			knownCallIds.add(wire.call_id);
 		}
 	}
 	return knownCallIds;
@@ -360,6 +364,10 @@ export function convertResponsesAssistantMessage<TApi extends Api>(
 			itemId = undefined;
 		}
 		knownCallIds.add(normalized.callId);
+		if (block.providerMetadata) {
+			outputItems.push(videoCallItem(block.providerMetadata, normalized.callId) as unknown as ResponseInput[number]);
+			continue;
+		}
 		if (block.customWireName) {
 			const rawInput = typeof block.arguments?.input === "string" ? block.arguments.input.toWellFormed() : "";
 			customCallIds?.add(normalized.callId);
@@ -444,6 +452,12 @@ function appendResponsesToolResultOutput(
 	const hasImages = toolResult.content.some((block): block is ImageContent => block.type === "image");
 	const omittedImages = hasImages && !supportsImages;
 	const normalized = normalizeResponsesToolCallId(toolResult.toolCallId);
+	if (toolResult.providerMetadata) {
+		messages.push(
+			videoResultItem(toolResult.providerMetadata, normalized.callId) as unknown as ResponseInput[number],
+		);
+		return;
+	}
 	if (strictResponsesPairing && !knownCallIds.has(normalized.callId)) {
 		return;
 	}
@@ -511,8 +525,10 @@ function getResponsesServiceTierCostMultiplier(serviceTier: ServiceTier | undefi
 }
 
 export interface ProcessResponsesStreamOptions {
+	/** False when the actual request did not offer the native client tool. */
+	videoReadOffered?: boolean;
 	onFirstToken?: () => void;
-	onOutputItemDone?: (item: ResponseOutputItem) => void;
+	onOutputItemDone?: (item: ResponseOutputItem | ResponsesVideoCallItem) => void;
 	serviceTier?: ServiceTier;
 	/** Adapter provenance for minting a terminal provider safety stop from a structured refusal part. */
 	providerSafetyStop?: {
@@ -554,6 +570,97 @@ export function formatResponsesRefusalMessage(refusalText: string | undefined): 
 	return text ? `Refusal: ${text}` : "Refusal";
 }
 
+// Native Responses video tool-call items postdate the installed OpenAI SDK union.
+interface ResponseVideoMetadataCall {
+	type: "video_metadata_call";
+	id: string;
+	call_id: string;
+	execution?: "client" | "server";
+	video_id?: string;
+	file_id?: string;
+}
+
+interface ResponseVideoReadCall {
+	type: "video_read_call";
+	id: string;
+	call_id: string;
+	execution?: "client" | "server";
+	video_id?: string;
+	file_id?: string;
+	start_seconds?: number;
+	end_seconds?: number;
+	modalities?: readonly ("frames" | "audio")[];
+	frames?: VideoReadFrameOptions | null;
+	compression?: number | null;
+}
+
+type ResponsesVideoCallItem = ResponseVideoMetadataCall | ResponseVideoReadCall;
+
+function isClientVideoCall(item: ResponsesVideoCallItem): boolean {
+	return item.execution === "client" && !item.file_id && !!item.call_id && !!item.id;
+}
+
+function videoMetadataToolArgs(item: ResponseVideoMetadataCall): Record<string, unknown> {
+	return {
+		action: "metadata",
+		...(item.video_id ? { video_id: item.video_id } : {}),
+		...(item.file_id ? { file_id: item.file_id } : {}),
+	};
+}
+
+function videoReadToolArgs(item: ResponseVideoReadCall): Record<string, unknown> {
+	return {
+		action: "read",
+		...(item.video_id ? { video_id: item.video_id } : {}),
+		...(item.file_id ? { file_id: item.file_id } : {}),
+		...(item.start_seconds !== undefined ? { start_seconds: item.start_seconds } : {}),
+		...(item.end_seconds !== undefined ? { end_seconds: item.end_seconds } : {}),
+		...(item.modalities !== undefined ? { modalities: [...item.modalities] } : {}),
+		...(item.frames !== undefined ? { frames: structuredCloneJSON(item.frames) } : {}),
+		...(item.compression !== undefined ? { compression: item.compression } : {}),
+	};
+}
+
+function videoMetadataCallMetadata(item: ResponseVideoMetadataCall): VideoMetadataToolCallMetadata {
+	return {
+		type: "video_metadata",
+		providerItemId: item.id,
+		execution: "client",
+		videoId: item.video_id ?? "",
+	};
+}
+
+function videoReadCallMetadata(item: ResponseVideoReadCall): VideoReadToolCallMetadata {
+	return {
+		type: "video_read",
+		providerItemId: item.id,
+		execution: "client",
+		videoId: item.video_id ?? "",
+		startSeconds: item.start_seconds ?? 0,
+		endSeconds: item.end_seconds ?? 0,
+		modalities: item.modalities ? [...item.modalities] : [],
+		...(item.frames !== undefined
+			? { frames: structuredCloneJSON(item.frames) as VideoReadFrameOptions | null }
+			: {}),
+		...(item.compression !== undefined ? { compression: item.compression } : {}),
+	};
+}
+
+function videoCallToolCall(item: ResponsesVideoCallItem): ToolCall {
+	return {
+		type: "toolCall",
+		id: encodeResponsesToolCallId(item.call_id, item.id),
+		name: "video_read",
+		arguments: item.type === "video_metadata_call" ? videoMetadataToolArgs(item) : videoReadToolArgs(item),
+		providerMetadata:
+			item.type === "video_metadata_call" ? videoMetadataCallMetadata(item) : videoReadCallMetadata(item),
+	};
+}
+
+function videoCallStreamingBlock(item: ResponsesVideoCallItem): ToolCall & { partialJson: string } {
+	return { ...videoCallToolCall(item), partialJson: "" };
+}
+
 export async function processResponsesStream<TApi extends Api>(
 	openaiStream: AsyncIterable<OpenAI.Responses.ResponseStreamEvent>,
 	output: AssistantMessage,
@@ -561,7 +668,13 @@ export async function processResponsesStream<TApi extends Api>(
 	model: Model<TApi>,
 	options?: ProcessResponsesStreamOptions,
 ): Promise<boolean> {
-	type StreamItem = ResponseReasoningItem | ResponseOutputMessage | ResponseFunctionToolCall | ResponseCustomToolCall;
+	type StreamItem =
+		| ResponseReasoningItem
+		| ResponseOutputMessage
+		| ResponseFunctionToolCall
+		| ResponseCustomToolCall
+		| ResponseVideoMetadataCall
+		| ResponseVideoReadCall;
 	type StreamBlock = ThinkingContent | TextContent | (ToolCall & { partialJson: string });
 	interface ItemEntry {
 		item: StreamItem;
@@ -595,7 +708,10 @@ export async function processResponsesStream<TApi extends Api>(
 	// Per-item argument buffer keyed on stable item identity. Multiple tool-call
 	// items can stream interleaved argument deltas in one response, so a single
 	// most-recent slot would mis-attribute deltas to the wrong item.
+	const supportsVideoRead = options?.videoReadOffered !== false && modelSupportsVideoRead(model);
+	const pendingVideo = new Set<ToolCall>();
 	const items = new Map<string, ItemEntry>();
+	const finalizedVideoCalls = new Set<string>();
 	let lastKey: string | null = null;
 	const idKey = (id: string) => `id:${id}`;
 	const callKey = (id: string) => `call:${id}`;
@@ -664,7 +780,13 @@ export async function processResponsesStream<TApi extends Api>(
 			const idxK = idxKey(outputIndex);
 			if (!items.has(idxK)) items.set(idxK, entry);
 		}
-		if ((item.type === "function_call" || item.type === "custom_tool_call") && item.call_id) {
+		if (
+			(item.type === "function_call" ||
+				item.type === "custom_tool_call" ||
+				item.type === "video_metadata_call" ||
+				item.type === "video_read_call") &&
+			item.call_id
+		) {
 			const callK = callKey(item.call_id);
 			const existing = items.get(callK);
 			// Duplicate `call_id` in one response: two distinct items claim the same
@@ -720,8 +842,10 @@ export async function processResponsesStream<TApi extends Api>(
 				sawFirstToken = true;
 				options?.onFirstToken?.();
 			}
-			const item = event.item;
+			const item = event.item as ResponseOutputItem | ResponsesVideoCallItem;
 			const outputIndex = event.output_index;
+			if ((item.type === "function_call" || item.type === "custom_tool_call") && item.name === "video_read")
+				continue;
 			observeRefusal(item);
 			if (item.type === "reasoning") {
 				const block: ThinkingContent = { type: "thinking", thinking: "", itemId: item.id };
@@ -741,6 +865,13 @@ export async function processResponsesStream<TApi extends Api>(
 				};
 				const entry = registerEntry(item, block, outputIndex);
 				stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
+			} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
+				if (supportsVideoRead && isClientVideoCall(item)) {
+					const block = videoCallStreamingBlock(item);
+					pendingVideo.add(block);
+					const entry = registerEntry(item, block, outputIndex);
+					stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
+				}
 			} else if (item.type === "custom_tool_call") {
 				const block: ToolCall & { partialJson: string } = {
 					type: "toolCall",
@@ -894,16 +1025,23 @@ export async function processResponsesStream<TApi extends Api>(
 				entry.block.arguments = { input: event.input };
 			}
 		} else if (event.type === "response.output_item.done") {
-			const item = structuredCloneJSON(event.item);
+			const item = structuredCloneJSON(event.item) as ResponseOutputItem | ResponsesVideoCallItem;
+			if ((item.type === "function_call" || item.type === "custom_tool_call") && item.name === "video_read")
+				continue;
 			observeRefusal(item);
-			options?.onOutputItemDone?.(item);
+			if (!isVideoCall(item.type)) options?.onOutputItemDone?.(item);
 			// A tool item may be registered under its call id alone (relays that omit
 			// item ids in `added`) and then introduce an item id in the terminal event,
 			// so both identities are tried before the positional fallback.
 			const isToolItem = item.type === "function_call" || item.type === "custom_tool_call";
+			const isCallItem =
+				item.type === "function_call" ||
+				item.type === "custom_tool_call" ||
+				item.type === "video_metadata_call" ||
+				item.type === "video_read_call";
 			const entry =
 				resolveEntry(item.id, event.output_index, "never") ??
-				(isToolItem && item.call_id ? resolveEntry(item.call_id, event.output_index, "never") : undefined);
+				(isCallItem && item.call_id ? resolveEntry(item.call_id, event.output_index, "never") : undefined);
 			// A duplicate terminal event for an item already finalized (dropped) must
 			// not emit a second end event. After finalization the entry is gone from
 			// the map, so a second `output_item.done` for the same tool item resolves
@@ -911,7 +1049,7 @@ export async function processResponsesStream<TApi extends Api>(
 			// An orphan terminal event (no preceding `output_item.added`, so no live
 			// entry) for a tool item must not synthesize a phantom block at a stale
 			// content index. Only finalize tool items that resolved to a live entry.
-			if (isToolItem && !entry) continue;
+			if (isToolItem && (!entry || isVideoCall(entry.item.type))) continue;
 			if (item.type === "reasoning") {
 				// Prefer the streamed summary buffer only when it carries real text. When it
 				// holds only synthetic separators (e.g. a part.done arrived before/without any
@@ -1086,6 +1224,41 @@ export async function processResponsesStream<TApi extends Api>(
 				const contentIndex = entry?.blockContentIndex ?? output.content.length - 1;
 				dropEntry(item.id, event.output_index, item.call_id);
 				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+			} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
+				if (!supportsVideoRead || !isClientVideoCall(item)) continue;
+				const identityKeys = [
+					...(item.id ? [idKey(item.id)] : []),
+					...(item.call_id ? [callKey(item.call_id)] : []),
+					...(hasIndex(event.output_index) ? [idxKey(event.output_index)] : []),
+				];
+				if (identityKeys.some(key => finalizedVideoCalls.has(key))) continue;
+				if (
+					entry &&
+					(entry.ambiguousIdentity ||
+						entry.item.type !== item.type ||
+						entry.item.id !== item.id ||
+						entry.item.call_id !== item.call_id)
+				)
+					continue;
+				options?.onOutputItemDone?.(item);
+				const toolCall = videoCallToolCall(item);
+				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
+				if (block) {
+					block.id = toolCall.id;
+					block.name = toolCall.name;
+					block.arguments = toolCall.arguments;
+					pendingVideo.delete(block);
+					block.providerMetadata = toolCall.providerMetadata;
+					delete (block as ToolCall & { partialJson?: string }).partialJson;
+				} else {
+					// A response relay may skip `output_item.added`; synthesize the final
+					// block once so the tool call still reaches the assistant message.
+					output.content.push(toolCall);
+				}
+				for (const key of identityKeys) finalizedVideoCalls.add(key);
+				const contentIndex = block ? entry!.blockContentIndex : output.content.length - 1;
+				dropEntry(item.id, event.output_index, item.call_id);
+				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
 			}
 		} else if (event.type === "response.completed" || event.type === "response.incomplete") {
 			sawTerminalEvent = true;
@@ -1153,6 +1326,10 @@ export async function processResponsesStream<TApi extends Api>(
 			// (along with any finalized-but-unparseable JSON call) so the agent loop
 			// rejects it instead of executing repaired/partial arguments.
 			const openBlocks = new Set<unknown>(Array.from(items.values(), entry => entry.block));
+			// An added-only snapshot cannot authorize a local read, even on a nominally completed turn.
+			if (pendingVideo.size) {
+				output.content = output.content.filter(block => block.type !== "toolCall" || !pendingVideo.has(block));
+			}
 			flagTruncatedToolCalls(output, output.stopReason, block => !openBlocks.has(block));
 			if (output.content.some(block => block.type === "toolCall") && output.stopReason === "stop") {
 				output.stopReason = "toolUse";

@@ -1,3 +1,4 @@
+import { modelSupportsVideoRead } from "../model-thinking";
 import turnAbortedGuidance from "../prompts/turn-aborted-guidance.md" with { type: "text" };
 import type {
 	Api,
@@ -218,6 +219,8 @@ export function transformMessages<TApi extends Api>(
 	model: Model<TApi>,
 	normalizeToolCallId?: (id: string, model: Model<TApi>, source: AssistantMessage) => string,
 	options?: {
+		/** The Responses serializer downgrades raw snapshots and regular messages together. */
+		preserveVideoForResponsesReplay?: boolean;
 		repairLatestAssistantThinking?: boolean;
 		repairAllAssistantThinking?: boolean;
 		/** Drop native thinking from messages marked with {@link markThinkingPrefixInvalidated}. */
@@ -226,10 +229,18 @@ export function transformMessages<TApi extends Api>(
 ): Message[] {
 	// Build a map of original tool call IDs to normalized IDs
 	const toolCallIdMap = new Map<string, string>();
+	const supportsVideo = options?.preserveVideoForResponsesReplay || modelSupportsVideoRead(model);
+	// Fold results into the original assistant turn before pairing. A standalone
+	// summary between parallel calls and their results breaks Anthropic adjacency.
+	const degradedVideoCalls = new Map<string, { type: "text"; text: string }>();
 
 	const latestAssistantIndex = messages.findLastIndex(msg => msg.role === "assistant");
 	// First pass: transform messages (thinking blocks, tool call ID normalization)
 	const transformed = messages.map((msg, index) => {
+		if (!supportsVideo && msg.role === "user" && msg.videoReferences) {
+			const { videoReferences: _refs, ...rest } = msg;
+			return rest;
+		}
 		// User and developer messages pass through unchanged
 		if (msg.role === "user" || msg.role === "developer") {
 			return msg;
@@ -331,6 +342,14 @@ export function transformMessages<TApi extends Api>(
 
 				if (block.type === "toolCall") {
 					const toolCall = block as ToolCall;
+					if (toolCall.providerMetadata && !supportsVideo) {
+						const note = {
+							type: "text" as const,
+							text: `[Previous video_read ${toolCall.providerMetadata.type === "video_metadata" ? "metadata " : ""}call]`,
+						};
+						degradedVideoCalls.set(toolCall.id, note);
+						return note;
+					}
 					let normalizedToolCall: ToolCall = toolCall;
 
 					if (!isSameModel && toolCall.thoughtSignature) {
@@ -459,6 +478,14 @@ export function transformMessages<TApi extends Api>(
 
 			result.push(msg);
 		} else if (msg.role === "toolResult") {
+			const videoNote = degradedVideoCalls.get(msg.toolCallId);
+			if (videoNote) {
+				videoNote.text += ` [Previous video_read result: ${msg.content
+					.filter(part => part.type === "text")
+					.map(part => part.text)
+					.join(" ")}]`;
+				continue;
+			}
 			if (pendingAbortedToolCalls.has(msg.toolCallId)) {
 				pendingAbortedToolCalls.delete(msg.toolCallId);
 				toolCallStatus.set(msg.toolCallId, ToolCallStatus.Resolved);

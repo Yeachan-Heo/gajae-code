@@ -1,0 +1,117 @@
+import { expect, test } from "bun:test";
+import * as path from "node:path";
+import { getBundledModel, type Model } from "@gajae-code/ai/core";
+import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
+import { TempDir } from "@gajae-code/utils";
+import { $ } from "bun";
+import { Settings } from "../src/config/settings";
+import { createAgentSession } from "../src/sdk/session";
+import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
+
+// Only the HTTP transport is substituted. Exercise prompt expansion, the native stream,
+// tool admission, the local decoder, result wrappers and the subsequent replay request.
+test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
+	"Astra session reads an attached clip and switches away and back",
+	async () => {
+		using tmp = TempDir.createSync("gjc-astra-session-");
+		const cwd = tmp.path();
+		const file = path.join(cwd, "demo.mp4");
+		await $`ffmpeg -v error -f lavfi -i color=c=red:s=96x64:d=1:r=4 -f lavfi -i sine=frequency=440:duration=1 -c:v mpeg4 -c:a aac -shortest ${file}`;
+		const model = getBundledModel("openai", "gpt-6.3-astra") as Model<"openai-responses">;
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir: cwd,
+			sessionManager: SessionManager.inMemory(cwd),
+			authStorage,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			model,
+			toolNames: ["video_read"],
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+		});
+		const requests: string[] = [];
+		try {
+			expect(session.getActiveToolNames()).toContain("video_read");
+			session.agent.streamFn = (_model, context) =>
+				streamOpenAIResponses(model, context, {
+					apiKey: "test-key",
+					fetch: (async (_url: unknown, init?: RequestInit) => {
+						const body = String(init?.body);
+						requests.push(body);
+						const video_id = /"video_id":"([^"]+)"/.exec(body)?.[1];
+						const n = requests.length;
+						const item =
+							n === 1
+								? { type: "video_metadata_call", id: "vmc_1", call_id: "call_1", execution: "client", video_id }
+								: n === 2
+									? {
+											type: "video_read_call",
+											id: "vrc_2",
+											call_id: "call_2",
+											execution: "client",
+											status: "completed",
+											video_id,
+											start_seconds: 0,
+											end_seconds: 0.5,
+											modalities: ["frames", "audio"],
+											frames: { fps: 2 },
+											compression: 0.05,
+										}
+									: {
+											type: "message",
+											role: "assistant",
+											id: "msg_done",
+											status: "completed",
+											content: [{ type: "output_text", text: "Done.", annotations: [] }],
+										};
+						const response = { id: `resp_${n}`, status: "completed", output: [item] };
+						const events = [
+							{ type: "response.created", response: { id: response.id } },
+							{ type: "response.output_item.added", output_index: 0, item },
+							{ type: "response.output_item.done", output_index: 0, item },
+							{ type: "response.completed", response },
+						];
+						return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+							headers: { "content-type": "text/event-stream" },
+						});
+					}) as typeof fetch,
+				});
+			await session.prompt("Inspect @demo.mp4");
+			expect(requests).toHaveLength(3);
+			expect(requests[0]).toContain("input_video_reference");
+			expect(requests[0]).not.toContain(file);
+			expect(requests[1]).toContain('"width":96');
+			expect(requests[2]).toContain("data:image/jpeg;base64,");
+			expect(requests[2]).toContain("data:audio/wav;base64,");
+			await session.setModelTemporary(getBundledModel("openai", "gpt-5-mini")!, undefined, {
+				cause: "temporary-operation",
+				reason: "temporary-cycle",
+			});
+			expect(session.getActiveToolNames()).not.toContain("video_read");
+			await session.setModelTemporary(model, undefined, { cause: "temporary-operation", reason: "temporary-cycle" });
+			expect(session.getActiveToolNames()).toContain("video_read");
+			await session.setActiveToolsByName([]);
+			await session.setModelTemporary(getBundledModel("openai", "gpt-5-mini")!, undefined, {
+				cause: "temporary-operation",
+				reason: "temporary-cycle",
+			});
+			await session.setModelTemporary(model, undefined, { cause: "temporary-operation", reason: "temporary-cycle" });
+			expect(session.getActiveToolNames()).not.toContain("video_read");
+			await session.prompt("Follow up");
+			expect(requests[3]).not.toMatch(/input_video_reference|video_read_call|base64|"type":"video_read"/);
+		} finally {
+			await session.dispose();
+			authStorage.close();
+		}
+	},
+	30_000,
+);
