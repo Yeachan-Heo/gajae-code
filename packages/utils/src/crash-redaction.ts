@@ -2961,7 +2961,7 @@ function findCredentialContainerEnd(
 				backslashCount % 2 === 1 &&
 				(nextCharacter === '"' || nextCharacter === "'" || nextCharacter === "`")
 			) {
-				if (quote === undefined) {
+				if (quote === undefined || (ambiguousApostrophe && startsFoldedLiteral(text, index))) {
 					const delimiter = backslashEnd + 1;
 					if (nextCharacter === "'" && isFoldedContraction(text, start, index, lastContraction, delimiter)) {
 						lastContraction = delimiter;
@@ -2973,9 +2973,10 @@ function findCredentialContainerEnd(
 				} else if (
 					quote === nextCharacter &&
 					quoteEscapeDepth === backslashCount &&
-					!(ambiguousApostrophe && continuesFoldedLiteral(text, index, backslashEnd + 1))
+					!(ambiguousApostrophe && isWordApostrophe(text, index, backslashEnd + 1))
 				) {
 					quote = undefined;
+					ambiguousApostrophe = false;
 					quoteEscapeDepth = 0;
 				}
 				index = backslashEnd + 1;
@@ -2995,13 +2996,25 @@ function findCredentialContainerEnd(
 			index = nextCharacter !== undefined && backslashCount % 2 === 1 ? backslashEnd + 1 : backslashEnd;
 			continue;
 		}
+		if (
+			ambiguousApostrophe &&
+			(character === "'" || character === '"' || character === "`") &&
+			startsFoldedLiteral(text, index)
+		) {
+			quote = character;
+			quoteEscapeDepth = 0;
+			ambiguousApostrophe = false;
+			continue;
+		}
 		if (quote) {
 			if (
 				character === quote &&
 				quoteEscapeDepth === 0 &&
-				!(ambiguousApostrophe && continuesFoldedLiteral(text, index, index))
-			)
+				!(ambiguousApostrophe && isWordApostrophe(text, index, index))
+			) {
 				quote = undefined;
+				ambiguousApostrophe = false;
+			}
 			continue;
 		}
 		if (mode === "folded" && character === "'" && isFoldedContraction(text, start, index, lastContraction)) {
@@ -3044,8 +3057,10 @@ function isWordApostrophe(text: string, index: number, apostrophe: number): bool
 	);
 }
 
-function continuesFoldedLiteral(text: string, index: number, apostrophe: number): boolean {
-	return hasLiteralPrefix(text, index) || /^[\p{L}\p{N}_]/u.test(text.slice(apostrophe + 1, apostrophe + 3));
+// A new token after ambiguous prose owns its own opening delimiter. In
+// particular the last character of its content cannot become a prefix.
+function startsFoldedLiteral(text: string, index: number): boolean {
+	return hasLiteralPrefix(text, index) || /[\s,;:=([{]/.test(text[index - 1] ?? "");
 }
 
 // Byte prefixes like b's and rb'd still open literals, even after a contraction.

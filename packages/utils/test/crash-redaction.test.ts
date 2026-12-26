@@ -569,6 +569,8 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 				"b'abc'b'",
 				"b'abc'b'!alpha",
 				"O'Brien and D'Angelo private, b'!alpha",
+				"O'Brien and D'Angelo private, '!alpha",
+				"O'Brien and D'Angelo private, b'x', '!alpha",
 				"rb'clock",
 				"br'am",
 				"r've",

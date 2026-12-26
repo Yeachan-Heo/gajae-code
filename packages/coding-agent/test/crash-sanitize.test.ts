@@ -181,6 +181,8 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 			"b'abc'b'",
 			"b'abc'b'!alpha",
 			"O'Brien and D'Angelo private, b'!alpha",
+			"O'Brien and D'Angelo private, '!alpha",
+			"O'Brien and D'Angelo private, b'x', '!alpha",
 			"r'all",
 			"'am",
 			"'abc'y'all",
