@@ -1935,6 +1935,7 @@ export class TUI extends Container {
 		this.#reconcileMissingViewportAnchor = false;
 		this.#viewportAnchorFrame = null;
 		this.#scrollbackResumeViewportTop = undefined;
+		this.#suffixContractionFrontier = false;
 		this.#nativeScrollbackViewportTop = 0;
 		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
@@ -6090,11 +6091,24 @@ export class TUI extends Container {
 				// would otherwise stay on screen as a blank gap above the pinned component.
 				const clearOnShrinkReplays = this.#clearOnShrinkReplays();
 				const unpaddedViewportTop = Math.max(0, newLines.length - height);
-				// A contraction below the committed frontier must keep the viewport top at or
-				// below that frontier; otherwise the repaint would paint already-committed
-				// rows into the live viewport and duplicate them in native scrollback.
+				// A smaller editor can expose committed rows even while a tool is running.
+				// A smaller preview alone must still keep its own committed boundary.
+				suffixOnlyContraction =
+					wasLiveTailActive &&
+					!widthChanged &&
+					!heightChanged &&
+					!clearOnShrinkReplays &&
+					unpaddedViewportTop < prevViewportTop &&
+					sourceTranscriptLineCount >= this.#manualTranscriptLineCount;
 				liveTailRetainedFrontier =
-					(liveTailPresent || settlingLiveTail) &&
+					wasLiveTailActive &&
+					!suffixOnlyContraction &&
+					// A cleared editor already exposed these rows. Keep the admission boundary,
+					// but do not replace the visible transcript with padding on the next tool frame.
+					!(
+						this.#suffixContractionFrontier &&
+						this.#liveTailBaselineViewportTop <= (this.#scrollbackResumeViewportTop ?? 0)
+					) &&
 					!this.#foldedHistory &&
 					!clearOnShrinkReplays &&
 					unpaddedViewportTop < this.#liveTailBaselineViewportTop;
@@ -6121,7 +6135,7 @@ export class TUI extends Container {
 				// the viewport-only repaint below still preserves native scrollback.
 				// Likewise when only the pinned suffix shrank (a closed popup, a cleared draft):
 				// the transcript is intact, so show its tail instead of a gap.
-				suffixOnlyContraction =
+				suffixOnlyContraction ||=
 					retainedFrontierContraction && sourceTranscriptLineCount >= this.#manualTranscriptLineCount;
 				const strandedContraction =
 					retainedFrontierContraction && (suffixOnlyContraction || sourceTranscriptLineCount <= prevViewportTop);
@@ -6579,8 +6593,8 @@ export class TUI extends Container {
 			}
 		}
 		// Editor rows differ on every keystroke; they do not prove new transcript output while
-		// the visible committed rows are unchanged. Rows inserted above them (an expanded
-		// header, say) move the committed frontier down by the same amount.
+		// the visible committed rows are unchanged. A header resize moves the committed
+		// frontier in either direction along with those rows.
 		let committedPrefixIntact = false;
 		if (this.#suffixContractionFrontier && this.#scrollbackResumeViewportTop !== undefined && !widthChanged) {
 			const frontier = this.#scrollbackResumeViewportTop;
@@ -6592,8 +6606,9 @@ export class TUI extends Container {
 					if (previousLines[row] !== newLines[row + offset]) return false;
 				return true;
 			};
-			const growth = Math.max(0, nextTranscriptLineCount - previousTranscriptLineCount);
-			for (let offset = 0; !committedPrefixIntact && offset <= growth; offset++) {
+			const delta = nextTranscriptLineCount - previousTranscriptLineCount;
+			const minOffset = Math.max(-prevViewportTop, Math.min(0, delta));
+			for (let offset = minOffset; !committedPrefixIntact && offset <= Math.max(0, delta); offset++) {
 				if (previousTranscriptEnd < frontier || !committedRowsMatch(offset)) continue;
 				// The viewport can start at the frontier, and the transcript tail can change in
 				// the same frame, so require most visible rows to sit at this offset.
@@ -6603,8 +6618,12 @@ export class TUI extends Container {
 				if (moved * 2 <= previousTranscriptEnd - prevViewportTop) continue;
 				committedPrefixIntact = true;
 				this.#scrollbackResumeViewportTop = frontier + offset;
+				if (offset !== 0) {
+					this.#nativeScrollbackViewportTop = frontier + offset;
+					if (wasLiveTailActive) this.#liveTailBaselineViewportTop = frontier + offset;
+				}
 			}
-			committedPrefixIntact ||= committedRowsMatch(0);
+			committedPrefixIntact ||= prevViewportTop < frontier && committedRowsMatch(0);
 		}
 		if (!committedPrefixIntact) this.#suffixContractionFrontier = false;
 		const distinctPostContractionRows =
@@ -6643,10 +6662,10 @@ export class TUI extends Container {
 					this.#nativeScrollbackViewportTop,
 					this.#scrollbackResumeViewportTop ?? 0,
 				);
-				this.#liveTailBaselineViewportTop = Math.max(
-					Math.max(0, this.#durableRenderedLines.length - height),
-					committedFrontier,
-				);
+				// A resized header moved the committed rows; the old frame length is stale.
+				this.#liveTailBaselineViewportTop = committedPrefixIntact
+					? committedFrontier
+					: Math.max(this.#durableRenderedLines.length - height, committedFrontier);
 			}
 			const top = Math.max(0, newLines.length - height);
 			if (
@@ -6682,7 +6701,8 @@ export class TUI extends Container {
 			}
 			if (viewportRepaint("live transcript tail settled", paintTop)) {
 				this.#liveTailActive = false;
-				this.#scrollbackResumeViewportTop = this.#foldedHistory && baselineTop > paintTop ? baselineTop : undefined;
+				this.#scrollbackResumeViewportTop =
+					(this.#foldedHistory || committedPrefixIntact) && baselineTop > paintTop ? baselineTop : undefined;
 				this.#foldedHistory = undefined;
 				this.#durableLineCount = Math.max(this.#durableLineCount, newLines.length);
 				this.#durableRenderedLines = newLines.slice();
@@ -6897,6 +6917,7 @@ export class TUI extends Container {
 			!coalescedWidthAppend &&
 			newLines.length > this.#previousLines.length &&
 			newLines.length <= this.#durableLineCount &&
+			!committedPrefixIntact &&
 			!distinctPostContractionRows
 		) {
 			viewportRepaint("content regrowth within durable history", true, true);

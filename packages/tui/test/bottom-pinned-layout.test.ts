@@ -106,6 +106,14 @@ describe("TUI bottom-pinned layout", () => {
 							tool.setLines(Array.from({ length: count }, (_, index) => `tool-${index}`));
 							await paint();
 							expectConsistent(`live ${count}`);
+							if (count === 6) {
+								editor.setLines(["status", "draft-1", "draft-2", "draft-3", "draft-4"]);
+								await paint();
+								expectConsistent("draft grown during tool execution");
+								editor.setLines(["status", "draft"]);
+								await paint();
+								expectConsistent("draft cleared during tool execution");
+							}
 						}
 						settled = true;
 						await paint();
@@ -131,6 +139,106 @@ describe("TUI bottom-pinned layout", () => {
 				}
 			});
 		}
+	}
+
+	for (const concurrent of [0, 2]) {
+		it(`tracks a shrinking header across draft refill and append (${concurrent} concurrent rows)`, async () => {
+			const term = new VirtualTerminal(40, 12);
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			const header = new MutableLinesComponent(["header"]);
+			const rows = Array.from({ length: 30 }, (_, index) => `t-${index}`);
+			const editor = new MutableLinesComponent(["status", "draft"]);
+			const transcript = new MutableLinesComponent(rows);
+			tui.addChild(header);
+			tui.addChild(transcript);
+			tui.addChild(editor);
+			tui.setBottomPinnedComponent(editor);
+			try {
+				tui.start();
+				await term.waitForRender();
+				for (const [headers, drafts] of [
+					[5, 1],
+					[5, 8],
+					[5, 1],
+					[3, 1],
+					[3, 8],
+				] as const) {
+					if (headers === 3) transcript.setLines([...rows, ...["t-30", "t-31"].slice(0, concurrent)]);
+					header.setLines(Array.from({ length: headers }, (_, i) => `header-${i}`));
+					editor.setLines(["status", ...Array.from({ length: drafts }, (_, i) => `draft-${i}`)]);
+					tui.requestRender();
+					await term.waitForRender();
+				}
+				const expected = [...rows, ...["t-30", "t-31"].slice(0, concurrent), "t-next"];
+				transcript.setLines(expected);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("t-")),
+				).toEqual(expected);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	for (const [before, after] of [
+		[1, 9],
+		[5, 3],
+	] as const) {
+		it(`preserves scrollback across a ${before} to ${after} row header resize and tool settlement`, async () => {
+			const term = new VirtualTerminal(40, 12);
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			const headers = (n: number) => Array.from({ length: n }, (_, i) => `header-${i}`);
+			const header = new MutableLinesComponent(headers(before));
+			const rows = Array.from({ length: 30 }, (_, i) => `t-${i}`);
+			const editor = new MutableLinesComponent(["status", "draft"]);
+			let settled = true;
+			const tool = Object.assign(new MutableLinesComponent([]), { isTranscriptSettled: () => settled });
+			tui.addChild(header);
+			tui.addChild(new LinesComponent(rows));
+			tui.addChild(tool);
+			tui.addChild(editor);
+			tui.setBottomPinnedComponent(editor);
+			const paint = async () => {
+				tui.requestRender();
+				await term.waitForRender();
+			};
+			try {
+				tui.start();
+				await term.waitForRender();
+				editor.setLines(["status", ...headers(9)]);
+				await paint();
+				editor.setLines(["status", "draft"]);
+				await paint();
+				if (before < after) {
+					settled = false;
+					tool.setLines(["live1", "live2"]);
+					await paint();
+				}
+				header.setLines(headers(after));
+				await paint();
+				settled = false;
+				tool.setLines(headers(9));
+				await paint();
+				settled = true;
+				tool.setLines(headers(11));
+				await paint();
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("t-")),
+				).toEqual(rows);
+			} finally {
+				tui.stop();
+			}
+		});
 	}
 
 	// Six refilled rows plus the pending row put the viewport exactly at the committed frontier.
@@ -1284,11 +1392,15 @@ describe("TUI bottom-pinned layout", () => {
 			const tui = new TUI(term);
 			const history = Array.from({ length: 10 }, (_, index) => `history-${index}`);
 			let settled = false;
+			let runningRows = 8;
 			const appended: string[] = [];
 			const live: Component = {
 				render: () =>
-					settled ? ["result-0", ...appended] : Array.from({ length: 8 }, (_, index) => `running-${index}`),
-				renderTranscriptStatus: () => Array.from({ length: 6 }, (_, index) => `compact-${index}`),
+					settled
+						? ["result-0", ...appended]
+						: Array.from({ length: runningRows }, (_, index) => `running-${index}`),
+				renderTranscriptStatus: () =>
+					Array.from({ length: Math.min(6, runningRows) }, (_, index) => `compact-${index}`),
 				isTranscriptSettled: () => settled,
 				invalidate() {},
 			};
@@ -1303,6 +1415,15 @@ describe("TUI bottom-pinned layout", () => {
 				tui.start();
 				await term.waitForRender();
 				expect(nativeAndScreenRows().filter(line => line.startsWith("history-"))).toEqual(history);
+
+				runningRows = 1;
+				tui.requestRender();
+				await term.waitForRender();
+				expect(nativeAndScreenRows().filter(line => line.startsWith("history-"))).toEqual(history);
+				expect(term.getViewport().map(line => line.trimEnd())).toContain("running-0");
+				runningRows = 8;
+				tui.requestRender();
+				await term.waitForRender();
 
 				settled = true;
 				tui.requestRender();
