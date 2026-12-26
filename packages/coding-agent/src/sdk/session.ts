@@ -668,7 +668,7 @@ export interface CreateAgentSessionOptions {
 	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
-	/** Require explicit user/global opt-in for all native project MCP transports, not just stdio. */
+	/** Require global opt-in for project MCP. Without it, supplied managers must enforce excludeProjectScope. */
 	requireProjectMcpOptIn?: boolean;
 	/**
 	 * Defer connecting an exact MCP config until the interactive UI is ready.
@@ -2140,6 +2140,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const startupAuthConfig = startupAuthConfigResult.value;
 	let modelRegistry: ModelRegistry;
 	try {
+		// A snapshot of connected servers cannot cover a late registration or a child catalog update.
+		if (
+			options.requireProjectMcpOptIn &&
+			nativeProjectMcpAutoload(settings, suppliedSessionManager?.isFilesystemConfined() === true, true)
+				.excludeProjectScope &&
+			[options.mcpManager, options.inheritedMcpManager].some(manager => manager && !manager.excludesProjectScope())
+		) {
+			throw new Error("Supplied MCP managers must exclude project scope without global project MCP consent");
+		}
 		modelRegistry =
 			options.modelRegistry ??
 			new ModelRegistry(authStorage, path.join(agentDir, "models.yml"), settings, { agentDir });
@@ -3616,7 +3625,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...Object.fromEntries(
 							Object.keys(pluginConfigs).map(name => [
 								name,
-								{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+								{
+									provider: "gjc-plugins",
+									providerName: "GJC plugin bundle",
+									level: projectMcp.excludeProjectScope ? "user" : "project",
+								},
 							]),
 						),
 					};
@@ -4795,7 +4808,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					...Object.fromEntries(
 						Object.keys(configs).map(name => [
 							name,
-							{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+							{
+								provider: "gjc-plugins",
+								providerName: "GJC plugin bundle",
+								level: projectMcp.excludeProjectScope ? "user" : "project",
+							},
 						]),
 					),
 				};

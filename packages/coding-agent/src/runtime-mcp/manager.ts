@@ -421,7 +421,7 @@ export interface MCPDiscoverOptions {
 export interface MCPManagerOptions {
 	/** Restrict this instance to tools from an explicit MCP config. */
 	toolsOnly?: boolean;
-	/** Exclude project-scope MCP discovery for every discovery call on this instance. */
+	/** Exclude project-scope MCP discovery and reject project-origin registrations for this manager's lifetime. */
 	excludeProjectScope?: boolean;
 	/** Whether discovery may load project-level config (default: true). */
 	enableProjectConfig?: boolean;
@@ -731,13 +731,15 @@ export class MCPManager {
 		if (this.#toolsOnly) throw new Error("Tools-only MCP manager does not allow raw MCP access");
 	}
 
-	/** A confined manager refuses a server a project MCP file declares; see {@link MCPManagerOptions.confined}. */
-	#deniesProjectSource(source: SourceMeta | undefined): boolean {
-		return this.#confined && !this.#toolsOnly && isProjectMcpFileSource(source);
+	#projectSourceRefusal(source: SourceMeta | undefined): string | undefined {
+		if (this.#confined && !this.#toolsOnly && isProjectMcpFileSource(source)) return CONFINED_PROJECT_MCP_REFUSAL;
+		if (this.#excludeProjectScope && source?.level === "project") return "Project MCP is excluded by manager policy";
+		return undefined;
 	}
 
 	#assertSourceAdmitted(source: SourceMeta | undefined): void {
-		if (this.#deniesProjectSource(source)) throw new Error(CONFINED_PROJECT_MCP_REFUSAL);
+		const refusal = this.#projectSourceRefusal(source);
+		if (refusal) throw new Error(refusal);
 	}
 	#beginScopedLifecycle(phase: "disconnecting" | "reconnecting"): number {
 		for (const name of this.#serverControlTargets.keys()) this.#advanceServerControlTarget(name);
@@ -1207,6 +1209,10 @@ export class MCPManager {
 		this.#sessionId = options.sessionId ?? crypto.randomUUID();
 	}
 
+	excludesProjectScope(): boolean {
+		return this.#excludeProjectScope;
+	}
+
 	isToolsOnly(): boolean {
 		return this.#toolsOnly;
 	}
@@ -1435,8 +1441,8 @@ export class MCPManager {
 
 		for (const [name, config] of Object.entries(configs)) {
 			if (this.#suppressedServers.has(name)) continue;
-			if (this.#deniesProjectSource(sources[name])) {
-				const reason = CONFINED_PROJECT_MCP_REFUSAL;
+			const reason = this.#projectSourceRefusal(sources[name]);
+			if (reason) {
 				errors.set(name, this.#serverError(reason));
 				reportedErrors.add(name);
 				logger.warn("Skipping MCP autoload registration", { path: `mcp:${name}`, serverName: name, reason });

@@ -468,6 +468,69 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		}
 	}, 30_000);
 
+	test.each(["direct", "inherited"])("rejects an unrestricted %s manager without project consent", async mode => {
+		const manager = new MCPManager(agentDir);
+		const disconnect = vi.spyOn(manager, "disconnectAll");
+		const getTools = vi.spyOn(manager, "getTools");
+		const settings = Settings.isolated();
+		try {
+			await expect(
+				createAgentSession({
+					cwd: agentDir,
+					agentDir,
+					settings,
+					sessionManager: SessionManager.inMemory(agentDir),
+					requireProjectMcpOptIn: true,
+					...(mode === "direct"
+						? { mcpManager: manager }
+						: { parentTaskPrefix: "0-Child", inheritedMcpManager: manager }),
+				}),
+			).rejects.toThrow("must exclude project scope");
+			expect(getTools).not.toHaveBeenCalled();
+			expect(disconnect).not.toHaveBeenCalled();
+		} finally {
+			await manager.disconnectAll();
+			await settings.close();
+		}
+	});
+
+	test.each([
+		true,
+		false,
+	])("accepts a supplied manager with global consent=%s under its lifetime policy", async consent => {
+		const manager = new MCPManager(agentDir, null, { excludeProjectScope: !consent });
+		const settings = Settings.isolated({ "mcp.enableProjectConfig": consent });
+		try {
+			const { session, mcpManager } = await createAgentSession({
+				cwd: agentDir,
+				agentDir,
+				settings,
+				sessionManager: SessionManager.inMemory(agentDir),
+				model: getBundledModel("openai", "gpt-4o-mini"),
+				mcpManager: manager,
+				requireProjectMcpOptIn: true,
+				disableExtensionDiscovery: true,
+				enableLsp: false,
+			});
+			try {
+				expect(mcpManager).toBe(manager);
+				if (!consent) {
+					const result = await manager.connectServers(
+						{ late: { type: "http", url: "http://127.0.0.1:1" } },
+						{ late: { level: "project", provider: "native", providerName: "Native", path: agentDir } },
+					);
+					expect(result.errors.get("late")).toContain("excluded by manager policy");
+					expect(manager.getAllServerNames()).not.toContain("late");
+				}
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await manager.disconnectAll();
+			await settings.close();
+		}
+	}, 30_000);
+
 	test("requireProjectMcpOptIn preserves user-scope plugin MCP", async () => {
 		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-user-consent-"));
 		tempDirs.push(cwd);
