@@ -13,6 +13,7 @@ import type { LocalProtocolOptions } from "../internal-urls/local-protocol";
 import type { WorkflowGateEmitter } from "../modes/shared/agent-wire/workflow-gate-broker";
 import type { PlanModeState } from "../plan-mode/state";
 import type { AgentRegistry } from "../registry/agent-registry";
+import type { SubsessionService } from "../sdk/subsession-service";
 import type {
 	captureMonitorNotificationDestination,
 	ForkContextSeed,
@@ -37,6 +38,7 @@ import type { BashRestrictionProfile } from "./bash-allowed-prefixes";
 import type { CheckpointState } from "./checkpoint";
 import { isComputerLoadablePlatform } from "./computer-policy";
 import type { ConfineNetworkMode } from "./confine-sandbox";
+import type { CredentialBoundary } from "./credential-boundary";
 import {
 	BUILTIN_TOOL_DESCRIPTORS,
 	BUILTIN_TOOLS,
@@ -220,6 +222,8 @@ export interface NestedToolScope {
 }
 
 export interface ToolSession {
+	/** Only installed by interactive parent bootstrap. Resolve again on every call across transitions. */
+	getSubsessions?: () => Omit<SubsessionService, "dispose"> | undefined;
 	/** Effective session-owned and inherited task role selectors. */
 	getAgentModelOverrides?: () => Record<string, ModelSelectorValue>;
 	/** Whether a role selector is explicitly owned by this session. */
@@ -370,6 +374,8 @@ export interface ToolSession {
 	 * file may be a symlink to anything, and the walker opens it before any path check.
 	 */
 	skipIgnoreFiles?: boolean;
+	/** Shared credential database boundary for a hosted child session. */
+	credentialBoundary?: CredentialBoundary;
 	/** Process-local master capability injected into direct Bash children only. */
 	getMasterBashCapability?: () => string | undefined;
 	/** Stable master lineage identity used across session switches and branches. */

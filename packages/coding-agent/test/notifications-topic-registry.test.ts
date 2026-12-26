@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 250 at serving epoch 88", () => {
+test("publishes exact durable authority generation 251 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -846,9 +846,12 @@ test("publishes exact durable authority generation 250 at serving epoch 88", () 
 	// Generation 230 composes that native ownership policy with retained replay and SDK notification-authority bindings.
 	// Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
 	// Generation 245 recovers abandoned Telegram daemon reload reservations after failed completion writes.
+	// Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
 	// Generation 246 reclaims scrubbed append lock files after release on Unix.
 	// Generation 247 negotiates provider human-reply provenance for human-blocked asks.
-	expect(DAEMON_GENERATION).toBe(250);
+	// Generation 248 attests provider credential provenance bound to the exact connection.
+	// Generation 251 carries hosted subsession parent lifecycle and notification authority changes over dev generation 250.
+	expect(DAEMON_GENERATION).toBe(251);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

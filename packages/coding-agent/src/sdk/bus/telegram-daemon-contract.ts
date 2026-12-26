@@ -327,12 +327,16 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
  * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 245 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
+ * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
  * Generation 247 negotiates the provider human-reply capability so human-blocked
  * asks only accept provider-verified chat replies.
  * Generation 248 attests provider credential provenance bound to the exact
  * connection, replacing owners that only declare a client capability.
+ * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
+ * Generation 251 carries hosted subsession parent lifecycle and notification authority changes over dev generation 250.
  */
-export const DAEMON_GENERATION = 250;
+export const DAEMON_GENERATION = 251;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

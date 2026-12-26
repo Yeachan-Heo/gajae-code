@@ -29,6 +29,7 @@ import {
 } from "./content-limits";
 import { GJC_PLUGIN_MCP_PROVIDER } from "./plugin-mcp-name-filter";
 import type { MCPPoolLease } from "./pool";
+import { computeMCPImplementationIdentity } from "./pool-key";
 import { renderMCPCall, renderMCPResult } from "./render";
 import type {
 	MCPContent,
@@ -403,6 +404,16 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly mcpToolName: string;
 	/** Server name */
 	readonly mcpServerName: string;
+	/** Active server implementation identity, bound to inherited parent permission. */
+	get mcpServerImplementationIdentity(): string | undefined {
+		const config = this.connection.config;
+		if (!config || typeof config !== "object") return undefined;
+		try {
+			return computeMCPImplementationIdentity(this.mcpServerName, config);
+		} catch {
+			return undefined;
+		}
+	}
 	/** True when this tool came from a repository GJC plugin bundle. */
 	readonly gjcPluginBundle: boolean;
 
@@ -536,6 +547,18 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 /**
  * CustomTool wrapping an MCP tool with deferred connection resolution.
  */
+/** Resolve an MCP tool's live server implementation identity, optionally via its manager. */
+export function resolveMCPToolImplementationIdentity(
+	tool: { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+	resolveFromManager?: (serverName: string) => string | undefined,
+): string | undefined {
+	const serverName = tool.mcpServerName;
+	if (typeof serverName !== "string" || serverName.length === 0) return undefined;
+	const direct = tool.mcpServerImplementationIdentity;
+	if (typeof direct === "string" && /^[a-f0-9]{64}$/.test(direct)) return direct;
+	return resolveFromManager?.(serverName);
+}
+
 export class DeferredMCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly name: string;
 	readonly label: string;

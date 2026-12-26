@@ -28,9 +28,11 @@ import {
 	assertLocalOnlyReadPaths,
 	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
+	getActiveCredentialBoundary,
 	getActiveWorkspaceConfinement,
 	resolveReadPath,
 	resolveToolSearchScope,
+	runWithCredentialBoundary,
 } from "./path-utils";
 import {
 	createCachedComponent,
@@ -285,6 +287,22 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 		_onUpdate?: AgentToolUpdateCallback<SearchToolDetails>,
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<SearchToolDetails>> {
+		const boundary = this.session.credentialBoundary;
+		if (!boundary || getActiveCredentialBoundary()) {
+			return this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext);
+		}
+		return runWithCredentialBoundary(boundary, () =>
+			this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext),
+		);
+	}
+
+	async #execute(
+		_toolCallId: string,
+		params: SearchParams,
+		signal?: AbortSignal,
+		_onUpdate?: AgentToolUpdateCallback<SearchToolDetails>,
+		_toolContext?: AgentToolContext,
+	): Promise<AgentToolResult<SearchToolDetails>> {
 		const { pattern, i, gitignore, skip, timeout } = params;
 		// Recurring real-world failure mode: models omit `paths` for repo-wide
 		// searches. Default to the working directory instead of failing the call.
@@ -499,6 +517,28 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 						throw new ToolError(err.message);
 					}
 					throw err;
+				}
+				const credentialBoundary = getActiveCredentialBoundary();
+				if (credentialBoundary) {
+					const allowedMatches: GrepMatch[] = [];
+					for (const match of result.matches) {
+						const absolute =
+							match.path === ""
+								? searchPath
+								: path.isAbsolute(match.path)
+									? match.path
+									: path.resolve(searchPath, match.path);
+						if (await credentialBoundary.isProtected(absolute)) continue;
+						allowedMatches.push(match);
+					}
+					if (allowedMatches.length !== result.matches.length) {
+						result = {
+							...result,
+							matches: allowedMatches,
+							totalMatches: allowedMatches.length,
+							filesWithMatches: new Set(allowedMatches.map(match => match.path)).size,
+						};
+					}
 				}
 				if (archiveDisplayMap.size > 0) {
 					for (const match of result.matches) {

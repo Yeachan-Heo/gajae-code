@@ -80,6 +80,7 @@ import {
 	assertRealpathInsideActiveWorkspace,
 	expandPath,
 	formatPathRelativeToCwd,
+	getActiveCredentialBoundary,
 	getActiveWorkspaceConfinement,
 	hasNonLocalFileUrlAuthority,
 	isNetworkSharePath,
@@ -88,6 +89,7 @@ import {
 	readFileBytesInsideActiveWorkspace,
 	readFileTextInsideActiveWorkspace,
 	resolveReadPath,
+	runWithCredentialBoundary,
 	splitInternalUrlSel,
 	splitPathAndSel,
 	statInsideActiveWorkspace,
@@ -2613,6 +2615,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	}
 
 	async execute(
+		_toolCallId: string,
+		params: ReadParams,
+		signal?: AbortSignal,
+		_onUpdate?: AgentToolUpdateCallback<ReadToolDetails>,
+		_toolContext?: AgentToolContext,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const boundary = this.session.credentialBoundary;
+		if (!boundary || getActiveCredentialBoundary()) {
+			return this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext);
+		}
+		return runWithCredentialBoundary(boundary, () =>
+			this.#execute(_toolCallId, params, signal, _onUpdate, _toolContext),
+		);
+	}
+
+	async #execute(
 		_toolCallId: string,
 		params: ReadParams,
 		signal?: AbortSignal,

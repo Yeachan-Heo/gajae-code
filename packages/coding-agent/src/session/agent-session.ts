@@ -547,9 +547,11 @@ import type { WorkspaceTreeRuntime } from "../runtime/workspace-tree-service";
 import { type ExactMcpServerControlResult, MCPManager, type PreparedExactMcpCatalog } from "../runtime-mcp/manager";
 import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runtime-mcp/plugin-mcp-name-filter";
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
+import { resolveMCPToolImplementationIdentity } from "../runtime-mcp/tool-bridge";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
 import { hostToolNameValidationError } from "../sdk/host/host-tools";
+import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
@@ -601,9 +603,16 @@ import { assertEditableFile } from "../tools/auto-generated-guard";
 import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
 import { outputMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
-import { normalizeLocalScheme, resolveReadPath, resolveToCwd, runWithWorkspaceConfine } from "../tools/path-utils";
+import {
+	normalizeLocalScheme,
+	resolveReadPath,
+	resolveToCwd,
+	runWithCredentialBoundary,
+	runWithWorkspaceConfine,
+} from "../tools/path-utils";
 import { closePendingAsks } from "../tools/pending-asks";
 import { registerResourceGcSession } from "../tools/resource-gc";
 import { getLatestTodoPhasesFromEntries, type TodoItem, type TodoPhase } from "../tools/todo-write";
@@ -1235,6 +1244,7 @@ export interface AgentSessionLifecycleState {
 }
 
 export interface AgentSessionConfig {
+	inheritedContext?: InheritedContextGate;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -1351,6 +1361,8 @@ export interface AgentSessionConfig {
 	discoverableToolAllowedNames?: readonly string[];
 	/** Optional accessor for live MCP server instructions, injected as untrusted user-role request data. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Resolve the live implementation identity of an MCP server from its owning manager. */
+	resolveMcpServerIdentity?: (serverName: string) => string | undefined;
 
 	/** Enable hidden-by-default MCP tool discovery for this session. */
 	mcpDiscoveryEnabled?: boolean;
@@ -3798,6 +3810,8 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 }
 
 export class AgentSession {
+	readonly #inheritedContext: InheritedContextGate | undefined;
+	#inheritedCredentialBoundary: CredentialBoundary | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -5482,6 +5496,7 @@ export class AgentSession {
 		  ) => Promise<{ systemPrompt: string[] }>)
 		| undefined;
 	#getMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
+	#resolveMcpServerIdentity: ((serverName: string) => string | undefined) | undefined;
 	#reloadSshTool: (() => Promise<AgentTool | null>) | undefined;
 	#requestedToolNames: ReadonlySet<string> | undefined;
 	#baseSystemPrompt: string[];
@@ -7561,6 +7576,7 @@ export class AgentSession {
 	}
 
 	constructor(config: AgentSessionConfig) {
+		this.#inheritedContext = config.inheritedContext;
 		this.agent = config.agent;
 		this.agent.setProvisionalAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			const contentIndex = assistantMessageEvent.contentIndex ?? 0;
@@ -8328,6 +8344,7 @@ export class AgentSession {
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
+		this.#resolveMcpServerIdentity = config.resolveMcpServerIdentity;
 		this.#reloadSshTool = config.reloadSshTool;
 		this.#baseSystemPrompt = this.agent.state.systemPrompt;
 		this.#trustedPromptOnly = config.trustedPromptOnly === true;
@@ -8480,6 +8497,12 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
+			const inheritedBinding = this.#inheritedToolBinding(this.#toolRegistry.get(ctx.toolCall.name));
+			this.#assertInheritedTool(
+				ctx.toolCall.name,
+				inheritedBinding.mcpServerIdentity,
+				inheritedBinding.builtinProvenance,
+			);
 			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
 				return {
 					block: true,
@@ -10175,6 +10198,7 @@ export class AgentSession {
 	 * new cleanup work or a verified receipt after opening, so check again before admission.
 	 */
 	#sessionTurnAdmissionGate(signal?: AbortSignal): Promise<void> | undefined {
+		this.#inheritedContext?.assertTurn();
 		const manager = this.sessionManager;
 		const generation = manager.getSessionIdentityGeneration();
 		const current = () =>
@@ -17881,6 +17905,40 @@ export class AgentSession {
 		].join("|");
 	}
 
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
+		if (!this.#inheritedContext) return;
+		this.#inheritedContext.assertTool(name, mcpServerIdentity, builtinProvenance);
+		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
+		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
+		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedToolBinding(tool: AgentTool | undefined): {
+		mcpServerIdentity: string | null | undefined;
+		builtinProvenance: boolean;
+	} {
+		if (!tool) return { mcpServerIdentity: undefined, builtinProvenance: false };
+		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		return {
+			mcpServerIdentity: this.#inheritedMcpIdentity(innerTool),
+			builtinProvenance: this.#builtinToolIdentities.has(tool),
+		};
+	}
+
+	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
+		if (!isMCPBridgeTool(tool)) return undefined;
+		const identity = resolveMCPToolImplementationIdentity(
+			tool as AgentTool & { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+			serverName => this.#resolveMcpServerIdentity?.(serverName),
+		);
+		return identity ?? null;
+	}
+
+	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
+		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir());
+		return this.#inheritedCredentialBoundary;
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -17888,6 +17946,7 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		const builtinProvenance = this.#builtinToolIdentities.has(tool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -17901,14 +17960,29 @@ export class AgentSession {
 					),
 				),
 			),
-			this.#builtinToolIdentities.has(tool),
+			builtinProvenance,
 		);
-		const wrapped = (this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded) as T;
+		const extensionWrapped = (
+			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
+		) as T;
+		const wrapped = this.#inheritedContext
+			? new Proxy(extensionWrapped, {
+					get: (target, prop) => {
+						if (prop !== "execute") return Reflect.get(target, prop, target);
+						return (...args: Parameters<AgentTool["execute"]>) => {
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool), builtinProvenance);
+							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
+								target.execute(...args),
+							);
+						};
+					},
+				})
+			: extensionWrapped;
 		// The object published into `agent.state.tools` — and therefore the object the
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
 		// from a custom, MCP, or extension tool inherits nothing.
-		if (this.#builtinToolIdentities.has(tool)) this.#builtinToolIdentities.add(wrapped);
+		if (builtinProvenance) this.#builtinToolIdentities.add(wrapped);
 		if (!wrappersByVersion) {
 			wrappersByVersion = new Map();
 			this.#guardedToolWrapperCache.set(tool, wrappersByVersion);
@@ -25504,6 +25578,15 @@ export class AgentSession {
 		}
 		return [...ids];
 	}
+	/** Internal hosted-child seam. Comparison and cancellation are synchronous; never adopt a successor. */
+	abortInheritedSeed(expectedSdkRunToken: string): boolean {
+		if (!this.#inheritedContext?.installed || this.#activeSdkRunToken !== expectedSdkRunToken) return false;
+		const handle = this.agent.activeResourceRunId;
+		if (!handle || !this.#runCancellationDomains.abort(handle).ok) return false;
+		if (handle === this.agent.activeResourceRunId) this.agent.abort();
+		return true;
+	}
+
 	async abortPromptAndWait(
 		handle: string,
 		options: {

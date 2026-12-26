@@ -1016,6 +1016,15 @@ async function defaultConfigValueResolver(config: string): Promise<string | unde
 	return envValue || config;
 }
 
+/**
+ * Stored API keys resolve command, explicit, and bare environment-name references.
+ * Persisted-only hosts must reject every reference shape, including a bare variable
+ * name such as `TERM`, rather than letting the child resolve it from its environment.
+ */
+function isStoredApiKeyReference(key: string): boolean {
+	return key.startsWith("!") || key.startsWith("$") || Object.hasOwn(process.env, key);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Usage Providers (defaults)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1813,6 +1822,9 @@ export class AuthStorage {
 	/** Provider -> credentials cache, populated from store on reload(). */
 	#data: Map<string, StoredCredential[]> = new Map();
 	#runtimeOverrides: Map<string, string> = new Map();
+	#persistedCredentialsRequired = false;
+	#persistedCredentialProvider: string | undefined;
+	#persistedCredentialRowId: number | undefined;
 	#configOverrides: Map<string, string> = new Map();
 	/** Effective config override registrations, including owner-scoped model registries. */
 	#configOverrideRegistrations: Map<string, Map<object, ConfigApiKeyRegistration>> = new Map();
@@ -1847,6 +1859,11 @@ export class AuthStorage {
 	#providerRoundRobinIndex: Map<string, number> = new Map();
 	/** Tracks the last used credential per provider for a session (used for rate-limit switching). */
 	#sessionLastCredential: Map<string, Map<string, { type: AuthCredential["type"]; index: number }>> = new Map();
+	/** Tracks the last successful API-key resolution, including non-persisted fallback evidence. */
+	#sessionApiKeyResolutions: Map<
+		string,
+		Map<string, { rowId: number | undefined; baseUrl?: string; modelId?: string }>
+	> = new Map();
 	/** Explicit soft switches, independent of automatic routing and token rotation. */
 	#sessionCredentialSwitchGenerations = new Map<string, Map<string, number>>();
 	/** Maps provider:type -> credentialIndex -> blockedUntilMs for temporary backoff. */
@@ -2017,6 +2034,7 @@ export class AuthStorage {
 		this.#sessionCredentialAutoMasks.clear();
 		this.#sessionCredentialUnavailable.clear();
 		this.#sessionLastCredential.clear();
+		this.#sessionApiKeyResolutions.clear();
 		this.#sessionCredentialSwitchGenerations.clear();
 		this.#store.close();
 	}
@@ -2696,6 +2714,10 @@ export class AuthStorage {
 			if (removed.has(previousEntries[sticky.index]?.id ?? -1))
 				this.#clearSessionCredential(storageProvider, sessionId);
 		}
+		for (const [sessionId, resolution] of this.#sessionApiKeyResolutions.get(storageProvider) ?? []) {
+			if (resolution.rowId !== undefined && removed.has(resolution.rowId))
+				this.#sessionApiKeyResolutions.get(storageProvider)?.delete(sessionId);
+		}
 		this.#resetProviderAssignments(storageProvider);
 		return result;
 	}
@@ -2777,6 +2799,66 @@ export class AuthStorage {
 		return Boolean(this.#runtimeOverrides.get(resolveOAuthStorageProvider(provider)));
 	}
 
+	/** Whether this storage only permits persisted credentials for its bound provider. */
+	get persistedCredentialsRequired(): boolean {
+		return this.#persistedCredentialsRequired;
+	}
+
+	/**
+	 * Whether this storage holds credential authority for `provider`.
+	 *
+	 * A hosted child holds exactly one persisted row inherited from its parent.
+	 * Its process still registers providers, discovers models and attributes
+	 * usage for providers outside that bind, so inspection there answers "no
+	 * credential" instead of aborting the host before it can register.
+	 * Credential-bearing paths (`getApiKey`, `peekApiKey`, `getOAuthAccess`) keep
+	 * rejecting them in {@link AuthStorage.assertPersistedCredentialContext}.
+	 */
+	#hasCredentialAuthorityFor(provider: string): boolean {
+		if (!this.#persistedCredentialsRequired || this.#persistedCredentialProvider === undefined) return true;
+		return this.#persistedCredentialProvider === resolveOAuthStorageProvider(provider);
+	}
+
+	/** Hosted children cannot adopt a host process's ambient or runtime credential authority. */
+	requirePersistedCredentials(provider: string, credentialRowId?: number): void {
+		const canonical = resolveOAuthStorageProvider(provider);
+		if (credentialRowId !== undefined && (!Number.isSafeInteger(credentialRowId) || credentialRowId < 1))
+			throw new Error("Hosted children require a valid persisted credential row.");
+		if (this.#persistedCredentialRowId !== undefined && credentialRowId !== this.#persistedCredentialRowId)
+			throw new Error("Inherited credential row cannot be changed.");
+		if (this.#persistedCredentialRowId === undefined && credentialRowId !== undefined) {
+			if (!this.#getStoredCredentials(canonical).some(entry => entry.id === credentialRowId))
+				throw new Error("Hosted children require the parent's persisted credential row.");
+			this.#persistedCredentialRowId = credentialRowId;
+		}
+		this.#persistedCredentialsRequired = true;
+		if (this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== canonical)
+			throw new Error("Inherited credential provider cannot be changed.");
+		this.#persistedCredentialProvider = canonical;
+	}
+
+	assertPersistedCredentialContext(provider: string, sessionId?: string, owner?: object): void {
+		provider = resolveOAuthStorageProvider(provider);
+		const lastResolution = sessionId ? this.#sessionApiKeyResolutions.get(provider)?.get(sessionId) : undefined;
+		if (
+			(lastResolution !== undefined && lastResolution.rowId === undefined) ||
+			(this.#persistedCredentialProvider !== undefined && this.#persistedCredentialProvider !== provider) ||
+			this.hasRuntimeApiKey(provider) ||
+			this.hasEffectiveCredentialSelector(provider, sessionId) ||
+			this.hasRuntimePreferredCredentialSelector(provider) ||
+			(this.#persistedCredentialRowId !== undefined &&
+				!this.#getStoredCredentials(provider).some(entry => entry.id === this.#persistedCredentialRowId)) ||
+			this.#hasConfigOverride(provider, owner) ||
+			this.#getCredentialsForProvider(provider).length === 0 ||
+			this.#getCredentialsForProvider(provider).some(
+				credential => credential.type === "api_key" && isStoredApiKeyReference(credential.key),
+			)
+		)
+			throw new Error(
+				"Hosted children require persisted auth login without runtime keys, selectors or command-backed credentials.",
+			);
+	}
+
 	/** Whether a provider is currently authenticated by a config API-key override. */
 	hasConfigApiKey(provider: string, owner?: object): boolean {
 		return Boolean(this.#configOverrideRegistration(provider, owner)?.apiKey);
@@ -2854,6 +2936,36 @@ export class AuthStorage {
 		const session = this.#getSessionCredential(storageProvider, sessionId);
 		if (!session) return undefined;
 		return this.#getStoredCredentials(storageProvider)[session.index]?.id;
+	}
+
+	/**
+	 * Resolve the stored row that currently represents this parent session's effective
+	 * persisted account, including an explicit /credential sticky selection.
+	 */
+	getEffectivePersistedCredentialRowId(
+		provider: string,
+		sessionId: string | undefined,
+		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
+	): number | undefined {
+		const storageProvider = resolveOAuthStorageProvider(provider);
+		if (!sessionId) return undefined;
+		const resolved = this.#sessionApiKeyResolutions.get(storageProvider)?.get(sessionId);
+		if (resolved !== undefined) {
+			if (options?.baseUrl !== undefined && resolved.baseUrl !== undefined && resolved.baseUrl !== options.baseUrl)
+				return undefined;
+			if (resolved.rowId === undefined) return undefined;
+			const row = this.#getStoredCredentials(storageProvider).find(entry => entry.id === resolved.rowId);
+			if (!row) return undefined;
+			if (options?.baseUrl !== undefined && !credentialMatchesOrigin(row.credential, options.baseUrl))
+				return undefined;
+			return row.id;
+		}
+		const sticky = this.#getSessionCredential(storageProvider, sessionId);
+		if (sticky) {
+			const row = this.#getStoredCredentials(storageProvider)[sticky.index];
+			if (row && row.credential.type === sticky.type) return row.id;
+		}
+		return this.getProspectiveCredentialRowId(storageProvider, sessionId, options);
 	}
 
 	/** Fence asynchronous work against explicit soft account switches, including switch-away-and-back. */
@@ -3697,6 +3809,22 @@ export class AuthStorage {
 		this.#credentialBackoff.set(providerKey, backoffMap);
 	}
 
+	#recordSessionApiKeyResolution(
+		provider: string,
+		sessionId: string | undefined,
+		rowId: number | undefined,
+		options?: AuthApiKeyOptions,
+	): void {
+		if (!sessionId) return;
+		const sessions = this.#sessionApiKeyResolutions.get(provider) ?? new Map();
+		sessions.set(sessionId, {
+			rowId,
+			...(options?.baseUrl === undefined ? {} : { baseUrl: options.baseUrl }),
+			...(options?.modelId === undefined ? {} : { modelId: options.modelId }),
+		});
+		this.#sessionApiKeyResolutions.set(provider, sessions);
+	}
+
 	/** Records which credential was used for a session (for rate-limit switching). */
 	#recordSessionCredential(
 		provider: string,
@@ -4058,6 +4186,16 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions,
 		sessionId?: string,
 	): IndexedStoredCredential | undefined {
+		if (this.#persistedCredentialsRequired && this.#persistedCredentialRowId !== undefined) {
+			const storageProvider = resolveOAuthStorageProvider(provider);
+			if (this.#persistedCredentialProvider !== storageProvider)
+				throw new Error("Hosted children require the parent's persisted credential provider.");
+			const stored = this.#getStoredCredentials(storageProvider);
+			const index = stored.findIndex(entry => entry.id === this.#persistedCredentialRowId);
+			const entry = index < 0 ? undefined : stored[index];
+			if (!entry) throw new Error("Hosted children require the parent's persisted credential row.");
+			return { id: entry.id, credential: entry.credential, index, revision: entry.revision };
+		}
 		const selector = this.#getCredentialSelector(provider, options, sessionId);
 		if (!selector) return undefined;
 		this.#assertCredentialSelectorUsable(resolveOAuthStorageProvider(provider), selector, options?.owner);
@@ -4841,6 +4979,12 @@ export class AuthStorage {
 		sessionId?: string,
 		options?: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
 	): OAuthCredential | undefined {
+		// A hosted child owns no credential outside the row its parent bound. Its
+		// own startup (provider registration, model discovery, usage attribution)
+		// asks about other providers, so answer "none" there instead of failing the
+		// host before registration, and never fall through to another provider's
+		// stored row.
+		if (!this.#hasCredentialAuthorityFor(provider)) return undefined;
 		const selected = this.#resolveSelectedStoredCredential(
 			resolveOAuthStorageProvider(provider),
 			options?.owner ? { owner: options.owner } : undefined,
@@ -4869,6 +5013,7 @@ export class AuthStorage {
 		options?: Pick<AuthApiKeyOptions, "owner">,
 	): string | undefined {
 		provider = resolveOAuthStorageProvider(provider);
+		if (!this.#hasCredentialAuthorityFor(provider)) return undefined;
 		const allCredentials = this.#getCredentialsForProvider(provider);
 		const oauthCredentials = allCredentials.filter((c): c is OAuthCredential => c.type === "oauth");
 		if (oauthCredentials.length === 0) return undefined;
@@ -8190,6 +8335,11 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions & { sessionId?: string },
 	): Promise<string | undefined> {
 		provider = resolveOAuthStorageProvider(provider);
+		if (this.#persistedCredentialsRequired) {
+			this.assertPersistedCredentialContext(provider, options?.sessionId, options?.owner);
+			if (options?.credentialSelector || options?.preferredCredentialSelector)
+				throw new Error("Hosted children require persisted auth without runtime selectors.");
+		}
 		const runtimeKey = this.#runtimeOverrides.get(provider);
 		if (runtimeKey) return runtimeKey;
 
@@ -8271,7 +8421,9 @@ export class AuthStorage {
 			}
 		}
 
-		return getEnvApiKey(provider) || this.#resolveFallback(provider, options?.owner);
+		return this.#persistedCredentialsRequired
+			? undefined
+			: getEnvApiKey(provider) || this.#resolveFallback(provider, options?.owner);
 	}
 
 	/**
@@ -8338,11 +8490,25 @@ export class AuthStorage {
 		onCredentialRowResolved?: (rowId: number) => void,
 	): Promise<string | undefined> {
 		provider = resolveOAuthStorageProvider(provider);
+		if (this.#persistedCredentialsRequired) {
+			this.assertPersistedCredentialContext(provider, sessionId, options?.owner);
+			if (options?.credentialSelector || options?.preferredCredentialSelector)
+				throw new Error("Hosted children require persisted auth without runtime selectors.");
+		}
 		const selectedCredential = this.#resolveSelectedStoredCredential(provider, options, sessionId);
+		const recordResolution = (rowId: number | undefined): void =>
+			this.#recordSessionApiKeyResolution(provider, sessionId, rowId, options);
+		const recordResolved = (rowId: number): void => {
+			recordResolution(rowId);
+			onCredentialRowResolved?.(rowId);
+		};
 
 		// Runtime override takes highest priority after selector validation.
 		const runtimeKey = this.#runtimeOverrides.get(provider);
-		if (runtimeKey) return runtimeKey;
+		if (runtimeKey) {
+			recordResolution(undefined);
+			return runtimeKey;
+		}
 
 		// Config override: explicit apiKey pinned in models.yml beats the broker's
 		// OAuth credentials. The user redirected a provider at a custom baseUrl
@@ -8352,7 +8518,10 @@ export class AuthStorage {
 		const configOverride = this.#configOverrideRegistration(provider, options?.owner);
 		const configKey = configOverride?.apiKey;
 		if (configKey) {
-			if (!configOverride?.envSourced) return configKey;
+			if (!configOverride?.envSourced) {
+				recordResolution(undefined);
+				return configKey;
+			}
 			// The override is an `apiKeyEnv` indirection, not a pinned value. A
 			// stored api_key credential from `auth login` is actively managed
 			// (validated at login, rotated on 401), while the pointed-to env
@@ -8363,14 +8532,22 @@ export class AuthStorage {
 			// row here would retarget the pin to a different account. Only a runtime
 			// or literal config key (both returned above) outranks the marker.
 			this.#assertSessionCredentialAvailable(provider, sessionId, options);
+			let storedRowId: number | undefined;
 			const storedApiKey = await this.#resolveStoredApiKeyOverEnvConfig(
 				provider,
 				selectedCredential,
 				options?.baseUrl,
 				sessionId,
-				onCredentialRowResolved,
+				rowId => {
+					storedRowId = rowId;
+					onCredentialRowResolved?.(rowId);
+				},
 			);
-			if (storedApiKey) return storedApiKey;
+			if (storedApiKey) {
+				recordResolution(storedRowId);
+				return storedApiKey;
+			}
+			recordResolution(undefined);
 			return configKey;
 		}
 		this.#assertSessionCredentialAvailable(provider, sessionId, options);
@@ -8379,7 +8556,7 @@ export class AuthStorage {
 			if (!credentialMatchesOrigin(selectedCredential.credential, options?.baseUrl)) return undefined;
 			this.#recordSessionCredential(provider, sessionId, "api_key", selectedCredential.index);
 			const apiKey = await this.#resolveStoredApiKey(provider, selectedCredential.credential, options?.baseUrl);
-			if (apiKey) onCredentialRowResolved?.(selectedCredential.id);
+			if (apiKey) recordResolved(selectedCredential.id);
 			return apiKey;
 		}
 
@@ -8389,7 +8566,7 @@ export class AuthStorage {
 			oauthAttempted = true;
 			if (oauthResolved) {
 				this.#captureOAuthResolution(provider, oauthResolved);
-				onCredentialRowResolved?.(oauthResolved.credentialRowId);
+				recordResolved(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
 		}
@@ -8403,7 +8580,7 @@ export class AuthStorage {
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
-					onCredentialRowResolved?.(apiKeySelection.id);
+					recordResolved(apiKeySelection.id);
 					return resolved;
 				}
 			}
@@ -8413,7 +8590,7 @@ export class AuthStorage {
 			const oauthResolved = await this.#resolveOAuthSelection(provider, sessionId, options);
 			if (oauthResolved) {
 				this.#captureOAuthResolution(provider, oauthResolved);
-				onCredentialRowResolved?.(oauthResolved.credentialRowId);
+				recordResolved(oauthResolved.credentialRowId);
 				return oauthResolved.apiKey;
 			}
 		}
@@ -8426,7 +8603,7 @@ export class AuthStorage {
 				const resolved = await this.#resolveStoredApiKey(provider, apiKeySelection.credential, options?.baseUrl);
 				if (resolved) {
 					this.#recordSessionCredential(provider, sessionId, "api_key", apiKeySelection.index);
-					onCredentialRowResolved?.(apiKeySelection.id);
+					recordResolved(apiKeySelection.id);
 					return resolved;
 				}
 			}
@@ -8437,9 +8614,18 @@ export class AuthStorage {
 		// authenticate via env/fallback, not OAuth, so clear the sticky now so that
 		// getOAuthAccountId() correctly suppresses account_uuid for this session.
 		if (sessionId) this.#sessionLastCredential.get(provider)?.delete(sessionId);
+		if (this.#persistedCredentialsRequired) return undefined;
 		const envKey = getEnvApiKey(provider);
-		if (envKey) return envKey;
-		return this.#resolveFallback(provider, options?.owner) ?? undefined;
+		if (envKey) {
+			recordResolution(undefined);
+			return envKey;
+		}
+		const fallback = this.#resolveFallback(provider, options?.owner);
+		if (fallback) {
+			recordResolution(undefined);
+			return fallback;
+		}
+		return undefined;
 	}
 
 	/** Fail closed when this scope's hard pin was marked unavailable and no explicit selector replaces it. */
@@ -8511,6 +8697,11 @@ export class AuthStorage {
 		options?: AuthApiKeyOptions,
 	): Promise<OAuthAccess | undefined> {
 		provider = resolveOAuthStorageProvider(provider);
+		if (this.#persistedCredentialsRequired) {
+			this.assertPersistedCredentialContext(provider, sessionId, options?.owner);
+			if (options?.credentialSelector || options?.preferredCredentialSelector)
+				throw new Error("Hosted children require persisted auth without runtime selectors.");
+		}
 		// Runtime / config overrides intentionally short-circuit OAuth: when the
 		// user has pinned an API key, they expect the OAuth identity to be
 		// suppressed (same contract as `getOAuthAccountId`).
