@@ -178,6 +178,25 @@ test("steer preserves an authoritative turn_not_active rejection", async () => {
 	});
 });
 
+test("prompt sends the idle or expected-turn fence to the child control surface", async () => {
+	const f = fixture(frame => {
+		if (frame.operation === "turn.prompt")
+			return { ok: true, result: { commandId: "command", turnId: "turn", accepted: true } };
+		throw new Error("unexpected request");
+	});
+	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
+	await child.prompt("idle", "idle-ref", null);
+	await child.prompt("expected", "expected-ref", seedTurn);
+	const promptFrames = f.frames.filter(frame => frame.operation === "turn.prompt");
+	expect(promptFrames.map(frame => (frame.input as { expectedSdkRunToken?: unknown }).expectedSdkRunToken)).toEqual([
+		null,
+		"seed-command:seed-turn",
+	]);
+	const forged = { ...seedTurn, commandId: "forged" };
+	await expect(child.prompt("forged", "forged-ref", forged)).rejects.toMatchObject({ code: "not_owned" });
+	expect(f.frames.filter(frame => frame.operation === "turn.prompt")).toHaveLength(2);
+});
+
 test("client_ref_conflict reconciles an accepted turn without a second dispatch", async () => {
 	let prompts = 0;
 	let queries = 0;

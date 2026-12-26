@@ -342,6 +342,7 @@ function invoke(
 				input.clientRef as string | undefined,
 				input.stagedImages,
 				requestsAwaitedHold(input),
+				Object.hasOwn(input, "expectedSdkRunToken") ? (input.expectedSdkRunToken as string | null) : undefined,
 			);
 		case "turn.image.begin":
 			if (!surface.imageBegin) invalidInput("Image uploads are not installed for this session.");
@@ -743,14 +744,25 @@ export function dispatchControl(
 	if (!isInput(request.input))
 		return Promise.resolve(failure(request.id, "invalid_input", "Control input must be an object."));
 	if (
-		row.sdkId === "turn.steer" &&
-		Object.hasOwn(request.input, "expectedSdkRunToken") &&
-		(typeof request.input.expectedSdkRunToken !== "string" ||
-			!EXPECTED_SDK_RUN_TOKEN_PATTERN.test(request.input.expectedSdkRunToken))
-	)
-		return Promise.resolve(
-			failure(request.id, "invalid_input", "expectedSdkRunToken must be a commandId:turnId pair."),
-		);
+		(row.sdkId === "turn.steer" || row.sdkId === "turn.prompt") &&
+		Object.hasOwn(request.input, "expectedSdkRunToken")
+	) {
+		const expectedSdkRunToken = request.input.expectedSdkRunToken;
+		const valid =
+			row.sdkId === "turn.prompt" && expectedSdkRunToken === null
+				? true
+				: typeof expectedSdkRunToken === "string" && EXPECTED_SDK_RUN_TOKEN_PATTERN.test(expectedSdkRunToken);
+		if (!valid)
+			return Promise.resolve(
+				failure(
+					request.id,
+					"invalid_input",
+					row.sdkId === "turn.prompt"
+						? "expectedSdkRunToken must be a commandId:turnId pair or null for idle admission."
+						: "expectedSdkRunToken must be a commandId:turnId pair.",
+				),
+			);
+	}
 	if (
 		row.sdkId === "turn.abort" &&
 		((brokerAbortFieldPresent && !brokerAbortAuthorized) ||

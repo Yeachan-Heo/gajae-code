@@ -43,7 +43,12 @@ async function fixture(options: FixtureOptions = {}) {
 		["beta", "terminal_ok"],
 	]);
 	const steerCalls: { id: string; text: string; requestKey: string; turn: SubsessionTurn }[] = [];
-	const promptCalls: { id: string; text: string; requestKey: string }[] = [];
+	const promptCalls: {
+		id: string;
+		text: string;
+		requestKey: string;
+		expectedTurn: SubsessionTurn | null | undefined;
+	}[] = [];
 	let steerHandler: (id: string, text: string, key: string) => Promise<"queued" | "acknowledged"> = async () =>
 		"queued";
 	const children = new Map<string, SubsessionChild>();
@@ -78,8 +83,8 @@ async function fixture(options: FixtureOptions = {}) {
 						steerCalls.push({ id, text, requestKey, turn });
 						return steerHandler(id, text, requestKey);
 					},
-					async prompt(text, clientRef) {
-						promptCalls.push({ id, text, requestKey: clientRef });
+					async prompt(text, clientRef, expectedTurn) {
+						promptCalls.push({ id, text, requestKey: clientRef, expectedTurn });
 						return { clientRef, turnId: `${id}-next`, commandId: `${id}-next` };
 					},
 					async close() {
@@ -331,12 +336,36 @@ test("idle hosted target opens prompt composer and accepts a turn reference with
 	f.keys("\r");
 	await flush();
 	expect(f.promptCalls).toHaveLength(1);
-	expect(f.promptCalls[0]).toMatchObject({ id: "beta", text: "summarize" });
+	expect(f.promptCalls[0]).toMatchObject({ id: "beta", text: "summarize", expectedTurn: null });
 	expect(f.promptCalls[0]!.requestKey.length).toBeGreaterThan(0);
 	expect(f.steerCalls).toHaveLength(0);
 	const accepted = f.view(120, 36);
 	expect(accepted).toMatch(/Prompt accepted for beta · turn \S+\./);
 	expect(accepted).not.toContain("summarize");
+	await f.dispose();
+});
+
+test("idle hosted prompt rejected at admission retains the draft and never becomes steering", async () => {
+	const f = await fixture({ withTasks: false });
+	const beta = f.children.get("beta")!;
+	const calls: Array<{ text: string; expectedTurn: SubsessionTurn | null | undefined }> = [];
+	beta.prompt = async (text, _clientRef, expectedTurn) => {
+		calls.push({ text, expectedTurn });
+		throw Object.assign(new Error("Session is not idle."), { code: "busy" });
+	};
+	f.focus(f.beta.handle);
+	await flush();
+	f.keys("i");
+	for (const char of "race") f.keys(char);
+	f.keys("\r");
+	await flush();
+	expect(calls).toEqual([{ text: "race", expectedTurn: null }]);
+	expect(f.steerCalls).toHaveLength(0);
+	expect(f.promptCalls).toHaveLength(0);
+	const rejected = f.view(120, 36);
+	expect(rejected).toContain("Session is not idle.");
+	expect(rejected).toContain("race");
+	expect(rejected).not.toContain("Prompt accepted");
 	await f.dispose();
 });
 

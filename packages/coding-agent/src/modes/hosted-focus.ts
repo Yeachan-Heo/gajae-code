@@ -1,5 +1,5 @@
 import type { AgentEvent } from "@gajae-code/agent-core";
-import type { HostedFocusTarget, SubsessionService } from "../sdk/subsession-service";
+import type { HostedFocusTarget, SubsessionService, SubsessionTurn } from "../sdk/subsession-service";
 import type { SessionMessageEntry } from "../session/session-manager";
 import { type ObservableSession, projectLiveEvent } from "./session-observer-registry";
 
@@ -8,8 +8,10 @@ export type FocusService = Pick<
 	"subscribeFocus" | "assertFocus" | "read" | "result" | "steer" | "prompt"
 >;
 
+type PendingRequest = { text: string; key: string; expectedTurn?: SubsessionTurn | null };
+
 // Keep an uncertain request's identity across closing and reopening the overlay.
-const unconfirmed = new WeakMap<FocusService, Map<string, { text: string; key: string }>>();
+const unconfirmed = new WeakMap<FocusService, Map<string, PendingRequest>>();
 
 function pendingKey(target: HostedFocusTarget): string {
 	return JSON.stringify([target.handle, target.turn.clientRef]);
@@ -98,19 +100,28 @@ export class HostedFocus {
 	pendingPrompt() {
 		return unconfirmed.get(this.service)?.get(JSON.stringify(["prompt", this.target.handle]));
 	}
-	async prompt(text: string) {
+	async prompt(text: string, expectedTurn?: SubsessionTurn | null) {
 		const { service, target } = this;
-		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
+		const pending = unconfirmed.get(service) ?? new Map<string, PendingRequest>();
 		unconfirmed.set(service, pending);
 		const run = JSON.stringify(["prompt", target.handle]);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
-		const request = prior ?? { text, key: crypto.randomUUID() };
+		if (prior && expectedTurn !== undefined && prior.expectedTurn !== expectedTurn)
+			throw new Error("Delivery unconfirmed; retry the original draft first.");
+		const request: PendingRequest = prior ?? {
+			text,
+			key: crypto.randomUUID(),
+			...(expectedTurn === undefined ? {} : { expectedTurn }),
+		};
 		pending.set(run, request);
 		const timeout = Promise.withResolvers<never>();
 		const timer = setTimeout(() => timeout.reject(new Error("Delivery unconfirmed; retry the same draft.")), 10000);
 		try {
-			const turn = await Promise.race([service.prompt(target.handle, text, request.key), timeout.promise]);
+			const turn = await Promise.race([
+				service.prompt(target.handle, text, request.key, request.expectedTurn),
+				timeout.promise,
+			]);
 			pending.delete(run);
 			return turn;
 		} catch (error) {
@@ -132,14 +143,14 @@ export class HostedFocus {
 	}
 	async steer(text: string) {
 		const { service, target } = this;
-		const pending = unconfirmed.get(service) ?? new Map<string, { text: string; key: string }>();
+		const pending = unconfirmed.get(service) ?? new Map<string, PendingRequest>();
 		unconfirmed.set(service, pending);
 		if (pending.has(JSON.stringify(["prompt", target.handle])))
 			throw new Error("Delivery unconfirmed; retry the original draft first.");
 		const run = pendingKey(target);
 		const prior = pending.get(run);
 		if (prior && prior.text !== text) throw new Error("Delivery unconfirmed; retry the original draft first.");
-		const request = prior ?? { text, key: crypto.randomUUID() };
+		const request: PendingRequest = prior ?? { text, key: crypto.randomUUID() };
 		pending.set(run, request);
 		const timeout = Promise.withResolvers<never>();
 		const timer = setTimeout(() => timeout.reject(new Error("Delivery unconfirmed; retry the same draft.")), 10000);

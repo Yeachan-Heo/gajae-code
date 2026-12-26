@@ -745,6 +745,80 @@ describe("AgentSession steer-on-interrupt", () => {
 				),
 			);
 
+		it("accepts an idle-fenced prompt only when the session is idle", async () => {
+			const h = buildHeldSession([{ content: ["idle-fenced done"] }]);
+			await h.s.sendUserMessage("idle-fenced accepted", { expectedSdkRunToken: null } as never);
+			await h.s.waitForIdle();
+			expect(sawText(h.mock.calls, "idle-fenced accepted")).toBe(true);
+		});
+
+		it("rejects an idle-fenced prompt while another turn is live instead of queueing steering", async () => {
+			const releaseA = Promise.withResolvers<void>();
+			const h = buildHeldSession([
+				async () => {
+					await releaseA.promise;
+					return { content: ["A done"] };
+				},
+				{ content: ["unexpected"] },
+			]);
+			let first: Promise<void> | undefined;
+			try {
+				first = h.s.prompt("task A");
+				await waitUntil(() => h.agent.state.isStreaming && h.mock.calls.length === 1);
+				await expect(
+					h.s.sendUserMessage("idle-fenced busy", { expectedSdkRunToken: null } as never),
+				).rejects.toMatchObject({ code: "busy", message: "Session is not idle." });
+				expect(h.s.getQueuedMessages()).toEqual({ steering: [], followUp: [] });
+				releaseA.resolve();
+				await first;
+				await h.s.waitForIdle();
+				expect(sawText(h.mock.calls, "idle-fenced busy")).toBe(false);
+				expect(h.mock.calls).toHaveLength(1);
+			} finally {
+				releaseA.resolve();
+				await first?.catch(() => {});
+			}
+		});
+
+		it("atomically rejects a concurrent idle-fenced prompt that lost idle admission", async () => {
+			const releaseFirst = Promise.withResolvers<void>();
+			const h = buildHeldSession([
+				async () => {
+					await releaseFirst.promise;
+					return { content: ["first done"] };
+				},
+				{ content: ["unexpected"] },
+			]);
+			let first: Promise<void> | undefined;
+			try {
+				first = h.s.sendUserMessage("idle-fence winner", { expectedSdkRunToken: null } as never);
+				await expect(
+					h.s.sendUserMessage("idle-fence loser", { expectedSdkRunToken: null } as never),
+				).rejects.toMatchObject({ code: "busy" });
+				expect(h.s.getQueuedMessages()).toEqual({ steering: [], followUp: [] });
+				releaseFirst.resolve();
+				await first;
+				await h.s.waitForIdle();
+				expect(sawText(h.mock.calls, "idle-fence winner")).toBe(true);
+				expect(sawText(h.mock.calls, "idle-fence loser")).toBe(false);
+				expect(h.mock.calls).toHaveLength(1);
+			} finally {
+				releaseFirst.resolve();
+				await first?.catch(() => {});
+			}
+		});
+
+		it("rejects a prompt fenced to an SDK turn that is no longer active", async () => {
+			const h = buildHeldSession([{ content: ["A done"] }, { content: ["unexpected"] }]);
+			await h.s.sendUserMessage("task A", { sdkRunCapability: createSdkRunCapability("command-a:turn-a") });
+			await h.s.waitForIdle();
+			await expect(
+				h.s.sendUserMessage("stale turn fence", { expectedSdkRunToken: "command-a:turn-a" } as never),
+			).rejects.toMatchObject({ code: "turn_not_active" });
+			expect(h.s.getQueuedMessages()).toEqual({ steering: [], followUp: [] });
+			expect(h.mock.calls).toHaveLength(1);
+		});
+
 		it("drops an unconsumed bound steer when its run is interrupted while unbound steers rearm", async () => {
 			const h = buildHeldSession([
 				{ content: ["A done"], delayMs: 60_000 },
