@@ -219,6 +219,28 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			(!cacheNeedsInitialDynamicRefresh && requiresBoundDynamicCache
 				? cacheDynamicModelIdsCurrent
 				: cache?.dynamicModelIds === undefined || cacheDynamicModelIdsCurrent));
+	// Copilot's picker loads offline before visiting the provider tab. Return the
+	// subscription IDs from the very same verified snapshot as the models, never
+	// from a second read that another account could have replaced.
+	const copilotOffline = options.providerId === "github-copilot" && strategy === "offline";
+	if (
+		copilotOffline &&
+		(!cache?.fresh ||
+			!cache.authoritative ||
+			!cacheRowMatchesBoundDynamicProvenance(cache, options.cacheDynamicModelProvenance))
+	) {
+		return {
+			models: staticModels,
+			stale: true,
+			cacheFresh: cache?.fresh ?? false,
+			cacheAuthoritative: false,
+			fetched: false,
+		};
+	}
+	const cachedDynamicModelIds =
+		(strategy === "online-if-uncached" || copilotOffline) && cacheDynamicModelIdsCurrent
+			? cache.dynamicModelIds
+			: undefined;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
 	const shouldFetchFromNetwork =
 		// A bound row whose dynamic IDs are defined but stale belongs to a
@@ -255,15 +277,14 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				cacheFresh: true,
 				cacheAuthoritative: true,
 				fetched: false,
-				dynamicModelIds:
-					strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
+				dynamicModelIds: cachedDynamicModelIds,
 			};
 		}
 		const repairedModels = mergeDynamicModels(staticModels, cachedModels);
 		if (options.canPublishCache?.() ?? true) {
 			writeModelCache(
 				options.providerId,
-				now(),
+				options.providerId === "github-copilot" ? cache.updatedAt : now(),
 				repairedModels,
 				true,
 				staticFingerprint,
@@ -279,8 +300,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			cacheFresh: true,
 			cacheAuthoritative: true,
 			fetched: false,
-			dynamicModelIds:
-				strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
+			dynamicModelIds: cachedDynamicModelIds,
 		};
 	}
 
@@ -296,7 +316,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	// provenance mismatch means the cache belongs to a different discovery
 	// context (e.g. another tenant's header), so a failed refetch must fail
 	// closed on those rows instead of surfacing them as selectable models. The
-	// explicit "offline" strategy keeps serving last-known rows regardless:
+	// explicit "offline" strategy normally keeps serving last-known rows:
 	// local-only mode has no network attempt whose failure would warrant
 	// withholding them.
 	const cacheModelsServeCurrentContext = !cacheProvenanceMismatch || strategy === "offline";
@@ -335,6 +355,27 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			// may have replaced the provider row. This reread filters mismatched
 			// discovery User-Agents, while the checks below enforce dynamic provenance.
 			const latestCache = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
+			// A failed Copilot probe is not a successful empty subscription. Keep the
+			// verified snapshot's original expiry and never publish it as a live fetch.
+			if (
+				options.providerId === "github-copilot" &&
+				hasDynamicFetcher &&
+				latestCache?.fresh &&
+				latestCache.authoritative &&
+				cacheRowMatchesBoundDynamicProvenance(latestCache, options.cacheDynamicModelProvenance)
+			) {
+				return {
+					models: mergeDynamicModels(
+						mergeModelSources(staticModels, modelsDevModels),
+						normalizeModelList<TApi>(latestCache.models),
+					),
+					dynamicModelIds: latestCache.dynamicModelIds,
+					fetched: false,
+					stale: true,
+					cacheFresh: true,
+					cacheAuthoritative: true,
+				};
+			}
 			const latestCacheMatchesCurrentContext =
 				options.cacheDynamicModelProvenance === undefined
 					? latestCache !== null && latestCache.dynamicModelIds === undefined
@@ -456,10 +497,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		fetched: shouldFetchFromNetwork && dynamicFetchSucceeded,
 		dynamicModelIds: dynamicFetchSucceeded
 			? dynamicModels.map(model => model.id)
-			: shouldUseFreshCacheAsAuthoritative
-				? cacheDynamicModelIdsCurrent
-					? cache?.dynamicModelIds
-					: undefined
+			: shouldUseFreshCacheAsAuthoritative || copilotOffline
+				? cachedDynamicModelIds
 				: undefined,
 	};
 }
@@ -549,6 +588,8 @@ function hasStaticTransportDrift<TApi extends Api>(
 	for (const staticModel of staticModels) {
 		const cachedModel = cachedById.get(staticModel.id);
 		if (!cachedModel) continue;
+		// A Copilot-advertised route intentionally supersedes the bundled transport.
+		if (cachedModel.provider === "github-copilot" && cachedModel.advertisedCapabilities) continue;
 		if (cachedModel.api !== staticModel.api) return true;
 	}
 	return false;
@@ -643,17 +684,23 @@ function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamic
 	// `openai-completions` and 401 with `not supported for format oa-compat`
 	// (issue #489). Keep the existing api, and only take the dynamic baseUrl
 	// when the api matches (same transport, same URL shape).
-	const baseUrl = existingModel.api === dynamicModel.api ? dynamicModel.baseUrl : existingModel.baseUrl;
+	// Explicitly advertised live capabilities own transport/reasoning metadata; the
+	// static catalog otherwise remains authoritative for transport.
+	const preferDynamicCapabilities =
+		dynamicModel.provider === "github-copilot" && dynamicModel.advertisedCapabilities === true;
+	const api = preferDynamicCapabilities ? dynamicModel.api : existingModel.api;
+	const baseUrl = api === dynamicModel.api ? dynamicModel.baseUrl : existingModel.baseUrl;
 	const merged = enrichModelThinking({
 		...existingModel,
 		...dynamicModel,
-		api: existingModel.api,
+		api,
 		baseUrl,
 		name: sanitizeModelDisplayName(
 			preferDiscoveryName(dynamicModel.name, existingModel.name, dynamicModel.id),
 			dynamicModel.id,
 		),
-		reasoning: existingModel.reasoning || dynamicModel.reasoning,
+		reasoning: preferDynamicCapabilities ? dynamicModel.reasoning : existingModel.reasoning || dynamicModel.reasoning,
+		thinking: preferDynamicCapabilities ? dynamicModel.thinking : (dynamicModel.thinking ?? existingModel.thinking),
 		input: supportsImage ? ["text", "image"] : ["text"],
 		cost: {
 			input: preferDiscoveryCost(dynamicModel.cost.input, existingModel.cost.input),
@@ -668,7 +715,11 @@ function mergeDynamicModel<TApi extends Api>(existingModel: Model<TApi>, dynamic
 			? existingModel.maxTokens
 			: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: dynamicModel.headers ? { ...existingModel.headers, ...dynamicModel.headers } : existingModel.headers,
-		compat: dynamicModel.compat ?? existingModel.compat,
+		compat: preferDynamicCapabilities
+			? dynamicModel.compat
+			: dynamicModel.provider === "github-copilot"
+				? existingModel.compat
+				: (dynamicModel.compat ?? existingModel.compat),
 		contextPromotionTarget: dynamicModel.contextPromotionTarget ?? existingModel.contextPromotionTarget,
 	});
 	const policyModels = [merged as Model<Api>];

@@ -592,7 +592,7 @@ describe("default GJC tmux launch", () => {
 			})?.innerCommand;
 		expect(plan("/repo")).toContain(`GJC_TMUX_LAUNCH_PROJECT='["/repo/.worktrees/feat","/repo"]'`);
 		// Bun would load the worktree's `.env` first, and it would win over the checkout's.
-		expect(plan("/repo")).toContain("'/bin/bun' '--no-env-file' '/gjc/cli.ts'");
+		expect(plan("/repo")).toContain("'/bin/bun' '--config=/dev/null' '--no-env-file' '/gjc/cli.ts'");
 		expect(plan()).not.toContain("GJC_TMUX_LAUNCH_PROJECT");
 	});
 
@@ -3853,7 +3853,7 @@ describe("tmux owner isolation launch gate", () => {
 			// `exec` keeps the pane PID equal to the supervisor PID that managed close pins.
 			const entry = path.join(root, "cli.ts");
 			// A macOS source launch also refuses Bun's cwd `.env` autoload in both processes.
-			const bun = platform === "darwin" ? `'/bin/bun' '--no-env-file'` : `'/bin/bun'`;
+			const bun = platform === "darwin" ? `'/bin/bun' '--config=/dev/null' '--no-env-file'` : `'/bin/bun'`;
 			expect(innerCommand).toEndWith(
 				` ${bun} '${entry}' '--internal-managed-owner-supervisor' '--' ${bun} '${entry}' 'hello'`,
 			);

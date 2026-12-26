@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import {
 	type CompactionSettings,
@@ -16,6 +17,7 @@ import {
 	shouldCompact,
 } from "@gajae-code/agent-core/compaction/compaction";
 import * as ai from "@gajae-code/ai";
+import { Effort } from "@gajae-code/ai/model-thinking";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { convertCodexResponsesMessages } from "@gajae-code/ai/providers/openai-codex-responses";
 import { encodeTextSignatureV1 } from "@gajae-code/ai/providers/openai-responses-shared";
@@ -732,7 +734,7 @@ describe("remote compaction setting", () => {
 		]);
 	});
 
-	it("uses the ChatGPT Codex compact endpoint for openai-codex models", async () => {
+	it("uses the ChatGPT Codex responses endpoint for openai-codex models", async () => {
 		const baseModel = getBundledModel("openai", "gpt-5.1");
 		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
 
@@ -817,6 +819,106 @@ describe("remote compaction setting", () => {
 				compactionItem: { type: "compaction", encrypted_content: "new_encrypted" },
 			},
 		});
+	});
+
+	it("passes the session turn reasoning level into the Codex inline compaction request", async () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const model: Model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+		const entries: SessionEntry[] = [
+			createMessageEntry(createUserMessage("Turn 1")),
+			createMessageEntry(createOpenAiAssistantMessage("Answer 1", model, createMockUsage(0, 100, 9000, 0))),
+		];
+		const preparation = prepareCompaction(entries, {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+			remoteEnabled: true,
+		});
+		if (!preparation) throw new Error("Expected compaction preparation");
+		const sseBody = [
+			{ type: "response.created", response: { id: "resp_1" } },
+			{ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "new_encrypted" } },
+			{ type: "response.completed", response: { id: "resp_1" } },
+		]
+			.map(event => `data: ${JSON.stringify(event)}\n\n`)
+			.join("");
+
+		const captured: Array<Record<string, unknown>> = [];
+		using _hook = hookFetch(async (_input, init) => {
+			captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			return new Response(sseBody, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+		});
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Short summary"));
+
+		for (const level of [Effort.Medium, undefined]) {
+			await compact(preparation, model, "test-api-key", undefined, undefined, {
+				turnReasoning: { level },
+				buildProviderContext: async summarized => ({
+					context: {
+						systemPrompt: ["Live system prompt"],
+						messages: convertToLlm(summarized),
+						tools: [],
+					},
+				}),
+				isUserAuthored: message => message.role === "user",
+			});
+		}
+
+		expect(captured[0]?.reasoning).toEqual({ effort: "medium", summary: "auto" });
+		expect(captured[1]?.reasoning).toBeUndefined();
+	});
+
+	it("falls back to the local summary after Codex inline compaction retries run out", async () => {
+		const baseModel = getBundledModel("openai", "gpt-5.1");
+		if (!baseModel) throw new Error("Expected openai/gpt-5.1 model to exist");
+		const model: Model = {
+			...baseModel,
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		};
+		const entries: SessionEntry[] = [
+			createMessageEntry(createUserMessage("Turn 1")),
+			createMessageEntry(createOpenAiAssistantMessage("Answer 1", model, createMockUsage(0, 100, 9000, 0))),
+		];
+		const preparation = prepareCompaction(entries, {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+			remoteEnabled: true,
+		});
+		if (!preparation) throw new Error("Expected compaction preparation");
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			return new Response("remote down", { status: 500, statusText: "Bad Gateway" });
+		});
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("Local history summary"));
+		const events: RemoteCompactionFallbackHealthEvent[] = [];
+
+		const result = await compact(preparation, model, "test-api-key", undefined, undefined, {
+			remoteCompactionFallbackHealth: {
+				recordRemoteCompactionFallback(event) {
+					events.push(event);
+				},
+			},
+		});
+
+		expect(calls).toBe(3);
+		expect(result.summary).toContain("Local history summary");
+		expect(events).toEqual([
+			{
+				kind: "fallback",
+				error: "Remote compaction failed (500 Bad Gateway)",
+				model: model.id,
+				provider: model.provider,
+			},
+		]);
 	});
 
 	it("keeps repeated codex user instructions distinct across compactions by turn identity", async () => {
