@@ -436,6 +436,11 @@ export interface ProviderDispatch {
 export interface ResolvedApiKey {
 	apiKey: string;
 	credentialId?: number;
+	/**
+	 * Auth configuration generation observed when this key was resolved. A request that
+	 * reaches dispatch under a different generation holds a superseded credential.
+	 */
+	credentialGeneration?: number;
 }
 
 /**
@@ -482,6 +487,8 @@ export interface StreamOptions {
 	 * unset for external, env, or otherwise unknown keys.
 	 */
 	credentialId?: number;
+	/** Auth configuration generation captured alongside `apiKey`, if known. */
+	credentialGeneration?: number;
 	/** Disables all transport-level replay; the fallback controller owns retries. */
 	fallbackManaged?: boolean;
 	/** Opaque token returned by beginAttempt for a managed transport invocation. */

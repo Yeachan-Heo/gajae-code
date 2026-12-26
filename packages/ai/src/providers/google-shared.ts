@@ -992,11 +992,15 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				headers: new Headers(requestHeaders),
 				body: serializedBody,
 			});
+			// Redirects follow inside fetch without a second dispatch approval; fail them
+			// instead of replaying the conversation body to an unobserved destination.
+			const redirectPolicy = options?.onProviderDispatch ? ({ redirect: "error" } as const) : {};
 			let response = await fetchImpl(plan.url, {
 				method: "POST",
 				headers: requestHeaders,
 				body: serializedBody,
 				signal: options?.signal,
+				...redirectPolicy,
 			});
 			if (!response.ok && sentForcedToolChoice) {
 				const errorText = await response.text().catch(() => "");
@@ -1051,6 +1055,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 						headers: requestHeaders,
 						body: retryBody,
 						signal: options?.signal,
+						...redirectPolicy,
 					});
 				} else {
 					throw error;

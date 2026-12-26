@@ -44,7 +44,7 @@ describe("provider send freshness fence", () => {
 		for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 	});
 
-	async function setup(): Promise<{ registry: ModelRegistry; modelsPath: string }> {
+	async function setup(): Promise<{ registry: ModelRegistry; modelsPath: string; authStorage: AuthStorage }> {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-provider-freshness-"));
 		dirs.push(dir);
 		const modelsPath = path.join(dir, "models.yml");
@@ -53,7 +53,7 @@ describe("provider send freshness fence", () => {
 		authStorages.push(authStorage);
 		const registry = new ModelRegistry(authStorage, modelsPath);
 		await registry.refresh("offline");
-		return { registry, modelsPath };
+		return { registry, modelsPath, authStorage };
 	}
 
 	test("waits for a pending commit, then refuses a superseded catalog row", async () => {
@@ -101,6 +101,47 @@ describe("provider send freshness fence", () => {
 		await registry.refresh("offline", undefined, Promise.resolve());
 		expect(registry.hasFailedSavedModelCommit()).toBe(true);
 		await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+	});
+
+	test("refuses a same-definition credential-only rotation before dispatch", async () => {
+		const { registry, authStorage } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		await authStorage.set(provider, { type: "api_key", key: "first-key" });
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+		await freshness(dispatch);
+
+		await authStorage.set(provider, { type: "api_key", key: "rotated-key" });
+		await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+	});
+
+	test("captures credential generation before a pending saved-model commit settles", async () => {
+		const { registry, authStorage } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		await authStorage.set(provider, { type: "api_key", key: "first-key" });
+		await registry.refresh("offline");
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+
+		const gate = Promise.withResolvers<void>();
+		const pendingRefresh = registry.refresh("offline", undefined, gate.promise);
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+		await authStorage.set(provider, { type: "api_key", key: "rotated-key" });
+
+		let settled = false;
+		const verdict = Promise.resolve(freshness(dispatch)).then(
+			() => {
+				settled = true;
+				return undefined;
+			},
+			(error: unknown) => {
+				settled = true;
+				return error;
+			},
+		);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		gate.resolve();
+		await pendingRefresh;
+		await expect(verdict).resolves.toBeInstanceOf(ModelUnavailableError);
 	});
 
 	test("leaves models this registry never published untouched", async () => {

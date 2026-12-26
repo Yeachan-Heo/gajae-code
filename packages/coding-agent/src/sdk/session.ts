@@ -231,7 +231,12 @@ import {
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm } from "../session/messages";
 import { primaryControlSurfaceFor } from "../session/primary-control-surface";
-import { composeProviderDispatchCallbacks, createProviderSendFreshness } from "../session/provider-send-freshness";
+import {
+	captureProviderSendCredentialSnapshot,
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+	type ProviderSendCredentialSnapshot,
+} from "../session/provider-send-freshness";
 import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
@@ -6475,6 +6480,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const resolvedCredentialScopes = new Map<string, string | undefined>();
 		const resolveAgentApiKey = async (provider: string, signal?: AbortSignal): Promise<ResolvedApiKey> => {
 			const liveModel = resolveLiveSessionApiKeyModel(sessionAgent?.state.model, model, provider);
+			const credentialSnapshot = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
 			const hasExplicitScopePolicy =
 				modelRegistry.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
 				modelRegistry.authStorage.hasSessionCredentialAuto(provider, credentialSessionId);
@@ -6487,9 +6493,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				signal,
 			);
 			resolvedCredentialScopes.set(provider, resolution.credentialSessionId);
-			return resolution.credentialRowId === undefined
-				? { apiKey: resolution.apiKey }
-				: { apiKey: resolution.apiKey, credentialId: resolution.credentialRowId };
+			return {
+				apiKey: resolution.apiKey,
+				credentialGeneration: credentialSnapshot.generation,
+				...(resolution.credentialRowId === undefined ? {} : { credentialId: resolution.credentialRowId }),
+			};
 		};
 		const resolvedCredentialType = (provider: string): "api_key" | "oauth" | undefined => {
 			const scope = resolvedCredentialScopes.has(provider)
@@ -6610,7 +6618,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const credentialScope = resolvedCredentialScopes.has(streamModel.provider)
 						? resolvedCredentialScopes.get(streamModel.provider)
 						: credentialSessionId;
-					const freshness = createProviderSendFreshness(modelRegistry, streamModel, credentialScope);
+					const credentialSnapshot: ProviderSendCredentialSnapshot = {
+						...(providerOptions.credentialGeneration === undefined
+							? {}
+							: { generation: providerOptions.credentialGeneration }),
+					};
+					const freshness = createProviderSendFreshness(
+						modelRegistry,
+						streamModel,
+						credentialScope,
+						credentialSnapshot,
+					);
 					const onProviderDispatch = composeProviderDispatchCallbacks(
 						providerOptions.onProviderDispatch,
 						freshness,
@@ -6643,6 +6661,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								)
 							) {
 								return undefined;
+							}
+							// The replacement credential is the one the retried dispatch will send; refresh
+							// the freshness capture so its own deliberate rotation passes this attempt.
+							if (replacement.credentialGeneration !== undefined) {
+								credentialSnapshot.generation = replacement.credentialGeneration;
 							}
 							// The retry re-dispatches this same model object, so its generated header must
 							// follow the replacement row. streamSimple permits one auth replacement on

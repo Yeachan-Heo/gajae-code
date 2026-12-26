@@ -5,18 +5,41 @@ import { ModelUnavailableError } from "../setup/model-onboarding-guidance";
 
 export type ProviderSendFreshness = NonNullable<StreamOptions["onProviderDispatch"]>;
 
+/** Mutable credential-generation capture shared with a request's auth retry path. */
+export interface ProviderSendCredentialSnapshot {
+	generation?: number;
+}
+
+function currentCredentialGeneration(registry: ModelRegistry, provider: string): number {
+	return registry.authStorage.getProviderConfigurationGeneration(provider, registry.getAuthStorageOwner());
+}
+
+/** Capture the credential configuration generation before resolving or rebuilding a provider client. */
+export function captureProviderSendCredentialSnapshot(
+	registry: ModelRegistry,
+	model: Pick<Model<Api>, "provider">,
+): Required<ProviderSendCredentialSnapshot> {
+	return { generation: currentCredentialGeneration(registry, model.provider) };
+}
+
 /**
  * Build the per-send freshness guard for a captured model handle. Catalog-owned rows must still
  * resolve to an equivalent row for the same provider/id after any pending saved-model commit
  * settles; a removed, disabled, pin-blocked, or reconfigured row refuses the send before I/O.
- * Models this registry never published are left untouched.
+ * A credential-only rotation also refuses the stale client capture, even when the model row is
+ * definition-identical. Models this registry never published are left untouched.
  */
 export function createProviderSendFreshness(
 	registry: ModelRegistry,
 	model: Model<Api>,
 	credentialSessionId: string | undefined,
+	credentialSnapshot?: ProviderSendCredentialSnapshot,
 ): ProviderSendFreshness | undefined {
 	if (registry.isCatalogModel?.(model) !== true) return undefined;
+	const credentialCapture = credentialSnapshot ?? {};
+	if (credentialCapture.generation === undefined) {
+		credentialCapture.generation = currentCredentialGeneration(registry, model.provider);
+	}
 
 	const currentConfigurationMatches = (): boolean => {
 		const row =
@@ -37,6 +60,9 @@ export function createProviderSendFreshness(
 		const pending = registry.pendingSavedModelCommit();
 		if (pending) return pending;
 		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
+			throw new ModelUnavailableError(model);
+		}
+		if (currentCredentialGeneration(registry, model.provider) !== credentialCapture.generation) {
 			throw new ModelUnavailableError(model);
 		}
 		if (!currentConfigurationMatches()) throw new ModelUnavailableError(model);

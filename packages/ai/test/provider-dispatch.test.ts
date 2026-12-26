@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { streamBedrock } from "../src/providers/amazon-bedrock";
 import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses";
 import { streamGoogle } from "../src/providers/google";
 import { streamGoogleVertex } from "../src/providers/google-vertex";
@@ -104,6 +105,33 @@ const googleTool: Tool = {
 	description: "Read",
 	parameters: { type: "object", properties: {}, additionalProperties: false },
 };
+
+const bedrockModel: Model<"bedrock-converse-stream"> = {
+	id: "anthropic.claude-test",
+	name: "Bedrock Claude Test",
+	api: "bedrock-converse-stream",
+	provider: "amazon-bedrock",
+	baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 8_192,
+};
+
+async function withBedrockFetch<T>(fetchImpl: typeof globalThis.fetch, run: () => Promise<T>): Promise<T> {
+	const originalFetch = globalThis.fetch;
+	const originalSkipAuth = process.env.AWS_BEDROCK_SKIP_AUTH;
+	globalThis.fetch = fetchImpl;
+	process.env.AWS_BEDROCK_SKIP_AUTH = "1";
+	try {
+		return await run();
+	} finally {
+		globalThis.fetch = originalFetch;
+		if (originalSkipAuth === undefined) delete process.env.AWS_BEDROCK_SKIP_AUTH;
+		else process.env.AWS_BEDROCK_SKIP_AUTH = originalSkipAuth;
+	}
+}
 
 const piNativeModel: Model<"anthropic-messages"> = {
 	id: "claude-sonnet-4-5",
@@ -441,6 +469,142 @@ describe("provider send dispatch fence", () => {
 		} finally {
 			global.WebSocket = originalWebSocket;
 		}
+	});
+
+	it("disables automatic redirects for dispatch-gated Google sends", async () => {
+		const inits: RequestInit[] = [];
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			inits.push(init ?? {});
+			return googleSseResponse();
+		}) as FetchImpl;
+		await streamGoogle(googleModel, context, {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+			onProviderDispatch: async () => {},
+		}).result();
+		await streamGoogle(googleModel, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+
+		expect(inits).toHaveLength(2);
+		expect(inits[0]?.redirect).toBe("error");
+		expect(inits[1]?.redirect).toBeUndefined();
+	});
+
+	it("fences the Google forced-tool-choice corrective resend with redirects disabled", async () => {
+		const inits: RequestInit[] = [];
+		let fetchCalls = 0;
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			inits.push(init ?? {});
+			fetchCalls++;
+			if (fetchCalls === 1) {
+				return new Response(
+					JSON.stringify({ error: { message: "tool_choice forces tool use is not compatible with this model" } }),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			return googleSseResponse();
+		}) as FetchImpl;
+		const dispatch = vi.fn(async () => {});
+		const message = await streamGoogle(
+			{
+				...googleModel,
+				id: "gemini-redirect-corrective-test",
+				compat: { toolChoiceSupport: "required" },
+			},
+			{ ...context, tools: [googleTool] },
+			{
+				apiKey: "test-key",
+				toolChoice: "required",
+				fetch: fetchImpl,
+				onProviderDispatch: dispatch,
+			},
+		).result();
+
+		expect(dispatch).toHaveBeenCalledTimes(2);
+		expect(inits).toHaveLength(2);
+		expect(inits[0]?.redirect).toBe("error");
+		expect(inits[1]?.redirect).toBe("error");
+		expect(message.stopReason).toBe("stop");
+	});
+
+	it("refuses a Bedrock dispatch before fetch and marks the local refusal", async () => {
+		const fetchImpl = vi.fn(async () => createSseResponse());
+		const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {
+			throw refusalError();
+		});
+		const message = await withBedrockFetch(fetchImpl as unknown as typeof globalThis.fetch, () =>
+			streamBedrock(bedrockModel, context, {
+				apiKey: "bedrock-test-key",
+				onProviderDispatch: dispatch,
+			}).result(),
+		);
+
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+			api: "bedrock-converse-stream",
+			url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-test/converse-stream",
+			method: "POST",
+		});
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+	});
+
+	it("fences every Bedrock retry and stops before the retried send", async () => {
+		let fetchCalls = 0;
+		const fetchImpl = (async () => {
+			fetchCalls++;
+			return new Response("retry later", { status: 429, headers: { "retry-after": "0" } });
+		}) as FetchImpl;
+		let dispatchCalls = 0;
+		const message = await withBedrockFetch(fetchImpl as unknown as typeof globalThis.fetch, () =>
+			streamBedrock(bedrockModel, context, {
+				apiKey: "bedrock-test-key",
+				requestMaxRetries: 1,
+				onProviderDispatch: async () => {
+					dispatchCalls++;
+					if (dispatchCalls === 2) throw refusalError();
+				},
+			}).result(),
+		);
+
+		expect(dispatchCalls).toBe(2);
+		expect(fetchCalls).toBe(1);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+	});
+
+	it("fences the Bedrock forced-tool-choice corrective resend before fetch", async () => {
+		let fetchCalls = 0;
+		const fetchImpl = (async () => {
+			fetchCalls++;
+			return new Response("tool_choice forces tool use is not compatible with this model", {
+				status: 400,
+				headers: { "content-type": "text/plain" },
+			});
+		}) as FetchImpl;
+		let dispatchCalls = 0;
+		const message = await withBedrockFetch(fetchImpl as unknown as typeof globalThis.fetch, () =>
+			streamBedrock(
+				{ ...bedrockModel, compat: { toolChoiceSupport: "required" } },
+				{ ...context, tools: [googleTool] },
+				{
+					apiKey: "bedrock-test-key",
+					toolChoice: "required",
+					onProviderDispatch: async () => {
+						dispatchCalls++;
+						if (dispatchCalls === 2) throw refusalError();
+					},
+				},
+			).result(),
+		);
+
+		expect(dispatchCalls).toBe(2);
+		expect(fetchCalls).toBe(1);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
 	});
 
 	for (const providerName of ["Google", "Vertex"]) {

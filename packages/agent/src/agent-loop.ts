@@ -6200,6 +6200,8 @@ async function streamAssistantResponse(
 	const resolvedApiKey = resolvedKey || config.apiKey;
 	const resolvedCredentialId =
 		resolvedKey && typeof apiKeyResolution === "object" ? apiKeyResolution.credentialId : undefined;
+	const resolvedCredentialGeneration =
+		resolvedKey && typeof apiKeyResolution === "object" ? apiKeyResolution.credentialGeneration : undefined;
 
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.
@@ -6320,6 +6322,7 @@ async function streamAssistantResponse(
 						fallbackAttempt,
 						apiKey: resolvedApiKey,
 						credentialId: resolvedCredentialId,
+						credentialGeneration: resolvedCredentialGeneration,
 						authCredentialType,
 						metadata: resolvedMetadata,
 						sessionId: config.providerSessionId ?? config.sessionId,
