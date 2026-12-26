@@ -697,10 +697,10 @@ export declare function __gjcInstallTokioRuntime(): void
  * Publish-result wire-contract sentinel.
  *
  * The loader requires this in addition to the release sentinel, so a
- * same-version modern artifact built before the retained-publish contract
- * cannot be selected over a compatible baseline.
+ * same-version addon cannot rename a file before the caller discovers that
+ * it lacks the terminal identity receipt required for compensation.
  */
-export declare function __piNativesPublishOutcomeV1(): void
+export declare function __piNativesPublishOutcomeV2(): void
 
 /**
  * Distinguishes mark-before-remove pruning from the same-signature one-pass
@@ -2600,6 +2600,7 @@ export interface NativeExactUnlinkResult {
 /** Dedicated result for an atomic no-replace namespace publication. */
 export interface NativeNoReplaceResult {
   ok: boolean
+  identity?: RecoveryFsIdentity
   code?: string
   mutationState: string
   durabilityState: string
@@ -3252,8 +3253,10 @@ export declare function renameNoReplacePath(sourcePath: string, destinationPath:
  * pool thread instead of the agent's event loop: await timeouts, sibling
  * subagents, and watchdogs keep running, and a hung publication degrades to
  * one unresolved receipt rather than a frozen process.
+ * When requested, success requires a terminal single-link regular file
+ * identity.
  */
-export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string): Promise<NativeNoReplaceResult>
+export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string, captureIdentity?: boolean | undefined | null): Promise<NativeNoReplaceResult>
 
 /**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or

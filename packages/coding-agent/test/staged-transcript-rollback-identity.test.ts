@@ -1,0 +1,413 @@
+import { describe, expect, it, spyOn } from "bun:test";
+import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import * as native from "@gajae-code/natives";
+import { SessionManager } from "../src/session/session-manager";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+const temp = trackTempDirs();
+const deferred = { deferArtifactFinalize: true };
+const metadata = { systemPrompt: "test", task: "accepted", tools: [] };
+
+async function candidate(managed: boolean) {
+	const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-staged-rollback-"));
+	const cwd = path.join(root, "cwd");
+	const agentDir = path.join(root, "agent");
+	await mkdir(cwd);
+	await mkdir(agentDir);
+	const parent = managed ? SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir)) : undefined;
+	await parent?.flush();
+	const artifacts = parent?.getArtifactManager();
+	await artifacts?.save("parent sibling", "sibling");
+	const store = artifacts?.getManagedStore();
+	if (managed && !store) throw new Error("Missing managed parent");
+	const directory = artifacts?.dir ?? path.join(root, "candidate");
+	const final = path.join(store ? directory : root, "candidate.jsonl");
+	const manager = store
+		? await SessionManager.openStagedNestedManaged(
+				final,
+				SessionManager.nestedManagedDestination(store, directory),
+				store,
+			)
+		: await SessionManager.openStaged(final);
+	const id = await manager.saveArtifact("candidate payload", "tool");
+	if (!id) throw new Error("Missing artifact");
+	manager.appendSessionInit({ ...metadata, task: `artifact://${id}` });
+	const payload = async () => {
+		const files = await readdir(directory);
+		const name = files.find(file => file.endsWith(".tool.log"));
+		return name ? readFile(path.join(directory, name), "utf8") : undefined;
+	};
+	return { manager, store, final, payload };
+}
+
+async function replaceWithCopy(final: string) {
+	const bytes = await readFile(final);
+	await writeFile(`${final}.next`, bytes, { mode: 0o600, flag: "wx" });
+	await rename(`${final}.next`, final);
+	return bytes;
+}
+
+it("keeps only the collision error when the unpublished staging name is already absent", async () => {
+	const { manager, final, payload } = await candidate(false);
+	const staged = manager.getSessionFile();
+	if (!staged) throw new Error("Missing staging path");
+	await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+	const publish = native.renameNoReplacePathAsync;
+	let collision: string | undefined;
+	const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+		const receipt = await publish(...args);
+		if (!receipt.ok && args[1] === final) {
+			collision = receipt.code;
+			await unlink(staged);
+		}
+		return receipt;
+	});
+	try {
+		const error = await manager.commitStaged(deferred).catch((cause: unknown) => cause);
+		expect(collision).toBeDefined();
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toBe(collision!);
+	} finally {
+		hook.mockRestore();
+	}
+	await manager.discardStaged();
+	await manager.discardStaged();
+	expect(await readFile(final, "utf8")).toBe("other");
+	expect(await payload()).toBeUndefined();
+});
+
+it("revokes managed writes and artifact access before withdrawal can re-enter", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	if (!store) throw new Error("Missing managed store");
+	await manager.commitStaged(deferred);
+	const remove = store.removeExpected.bind(store);
+	let observed = false;
+	using _hook = spyOn(store, "removeExpected").mockImplementation((relative, expected) => {
+		if (relative === path.basename(final)) {
+			observed = true;
+			expect(manager.getArtifactManager()).toBeNull();
+			expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+		}
+		remove(relative, expected);
+	});
+	await manager.rollbackCommittedStaged();
+	expect(observed).toBe(true);
+	await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+	expect(await payload()).toBeUndefined();
+});
+
+for (const managed of [false, true]) {
+	describe(managed ? "managed staged transcript" : "path staged transcript", () => {
+		it("withdraws the same file after the executor's session_init append", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			expect(await payload()).toBe("candidate payload");
+			manager.appendSessionInit(metadata);
+			await manager.refreshStagedCommitSnapshot();
+			expect(await readFile(final, "utf8")).toContain("accepted");
+			await manager.rollbackCommittedStaged();
+			await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await payload()).toBeUndefined();
+		});
+
+		for (const deferArtifactFinalize of [false, true]) {
+			it(`cannot withdraw after ${deferArtifactFinalize ? "deferred" : "immediate"} finalization`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				await manager.commitStaged({ deferArtifactFinalize });
+				if (deferArtifactFinalize) {
+					manager.appendSessionInit(metadata);
+					await manager.refreshStagedCommitSnapshot();
+					manager.finalizeStagedCommit();
+				}
+				const visible = await readFile(final);
+				await manager.rollbackCommittedStaged();
+				expect(await readFile(final)).toEqual(visible);
+				expect(await payload()).toBe("candidate payload");
+			});
+		}
+
+		it("does not append session_init to a successor installed before metadata publication", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			const successor = await replaceWithCopy(final);
+			expect(() => manager.appendSessionInit(metadata)).toThrow();
+			expect(await readFile(final)).toEqual(successor);
+			expect(await payload()).toBe("candidate payload");
+		});
+
+		it("does not recreate a missing transcript on a deferred metadata write", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			await rename(final, `${final}.retired`);
+			expect(() => manager.appendSessionInit(metadata)).toThrow();
+			await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await payload()).toBe("candidate payload");
+		});
+
+		for (const missing of [false, true]) {
+			it(`refuses deferred model promotion over a ${missing ? "missing file" : "successor"}`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				await manager.commitStaged(deferred);
+				const selection = await manager.stageDefaultModelSelection("provider/model", "high");
+				try {
+					const successor = missing ? undefined : await replaceWithCopy(final);
+					if (missing) await rename(final, `${final}.retired`);
+					expect(manager.promoteDefaultModelSelection(selection).kind).toBe("not_promoted");
+					if (!successor) await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+					else expect(await readFile(final)).toEqual(successor);
+					expect(await payload()).toBe("candidate payload");
+				} finally {
+					await manager.discardDefaultModelSelectionStage(selection);
+				}
+			});
+		}
+
+		it("revokes previously staged model writes and parent artifact access on withdrawal", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			const artifacts = manager.getArtifactManager();
+			if (!artifacts || !manager.isArtifactManagerAuthorized(artifacts))
+				throw new Error("Expected publication authority");
+			const selection = await manager.stageDefaultModelSelection("provider/model", "high");
+			try {
+				await manager.rollbackCommittedStaged();
+				expect(manager.promoteDefaultModelSelection(selection).kind).toBe("not_promoted");
+				await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+				expect(await payload()).toBeUndefined();
+				expect(manager.getArtifactManager()).toBeNull();
+				expect(manager.isArtifactManagerAuthorized(artifacts)).toBe(false);
+				await expect(manager.ensureArtifactManager()).rejects.toThrow("staged_session_write_refused");
+			} finally {
+				await manager.discardDefaultModelSelectionStage(selection);
+			}
+		});
+
+		for (const reuse of [false, true]) {
+			it(`blocks writes to the ${reuse ? "reused" : "missing"} staging name while awaiting the move receipt`, async () => {
+				const { manager, store, final } = await candidate(managed);
+				const staged = manager.getSessionFile();
+				if (!staged) throw new Error("Missing staging path");
+				let inspected = false;
+				const beforeReceipt = async () => {
+					const bytes = await readFile(final);
+					if (reuse) await writeFile(staged, bytes, { mode: 0o600, flag: "wx" });
+					expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+					expect(manager.getArtifactManager()).toBeNull();
+					if (reuse) expect(await readFile(staged)).toEqual(bytes);
+					else await expect(readFile(staged)).rejects.toMatchObject({ code: "ENOENT" });
+					inspected = true;
+				};
+				const move = store?.moveFileNoReplace.bind(store);
+				const publish = native.renameNoReplacePathAsync;
+				const hook =
+					store && move
+						? spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+								const receipt = await move(...args);
+								await beforeReceipt();
+								return receipt;
+							})
+						: spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+								const receipt = await publish(...args);
+								if (receipt.ok && args[1] === final) await beforeReceipt();
+								return receipt;
+							});
+				try {
+					await manager.commitStaged(deferred);
+				} finally {
+					hook.mockRestore();
+				}
+				expect(inspected).toBe(true);
+				manager.appendSessionInit(metadata);
+				await manager.refreshStagedCommitSnapshot();
+				expect(await readFile(final, "utf8")).toContain("accepted");
+				await manager.rollbackCommittedStaged();
+			});
+		}
+
+		it("cannot branch from an unpublished, provisional or withdrawn artifact reference", async () => {
+			const { manager } = await candidate(managed);
+			const leaf = manager.getLeafId();
+			if (!leaf) throw new Error("Missing artifact leaf");
+			const assertRefused = async () => {
+				const directory = manager.getSessionDir();
+				const transcripts = async () => (await readdir(directory)).filter(name => name.endsWith(".jsonl")).sort();
+				const before = await transcripts();
+				await expect(manager.prepareBranchedSession(leaf)).rejects.toThrow("staged_session_write_refused");
+				expect(() => manager.createBranchedSession(leaf)).toThrow("staged_session_write_refused");
+				expect(await transcripts()).toEqual(before);
+			};
+			await assertRefused();
+			await manager.commitStaged(deferred);
+			await assertRefused();
+			await manager.rollbackCommittedStaged();
+			await assertRefused();
+		});
+
+		it("cannot fork a provisional or withdrawn transcript from resident entries", async () => {
+			const { manager, final } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			await expect(manager.fork()).rejects.toThrow("staged_session_write_refused");
+			await manager.rollbackCommittedStaged();
+			await expect(manager.fork()).rejects.toThrow("staged_session_write_refused");
+			await expect(manager.copyArtifactsForFork(final, `${final}.copy.jsonl`)).rejects.toThrow(
+				"staged_session_write_refused",
+			);
+		});
+
+		it("does not recreate a withdrawn transcript during a later append or flush", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			manager.appendSessionInit(metadata);
+			await manager.refreshStagedCommitSnapshot();
+			await manager.rollbackCommittedStaged();
+			expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+			await manager.flush();
+			await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await payload()).toBeUndefined();
+		});
+
+		for (const refresh of [false, true]) {
+			it(`preserves an owner-only identical successor during ${refresh ? "refresh" : "rollback"}`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				await manager.commitStaged(deferred);
+				if (refresh) manager.appendSessionInit(metadata);
+				const successor = await replaceWithCopy(final);
+				if (refresh) await expect(manager.refreshStagedCommitSnapshot()).rejects.toThrow();
+				else await expect(manager.rollbackCommittedStaged()).rejects.toThrow();
+				await manager.rollbackCommittedStaged();
+				await manager.discardStaged();
+				expect(await readFile(final)).toEqual(successor);
+				expect(await payload()).toBe("candidate payload");
+			});
+		}
+
+		it("does not adopt a foreign append on the same file", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			manager.appendSessionInit(metadata);
+			await appendFile(final, "foreign\n");
+			await expect(manager.refreshStagedCommitSnapshot()).rejects.toThrow();
+			await manager.rollbackCommittedStaged();
+			expect(await readFile(final, "utf8")).toContain("foreign");
+			expect(await payload()).toBe("candidate payload");
+		});
+
+		it("preserves an identical staging successor installed before a collision receipt", async () => {
+			const { manager, store, final, payload } = await candidate(managed);
+			const staged = manager.getSessionFile();
+			if (!staged) throw new Error("Missing staging path");
+			await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+			let successor: Buffer<ArrayBuffer> | undefined;
+			const move = store?.moveFileNoReplace.bind(store);
+			const publish = native.renameNoReplacePathAsync;
+			const hook =
+				store && move
+					? spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+							try {
+								return await move(...args);
+							} catch (error) {
+								successor = await replaceWithCopy(staged);
+								throw error;
+							}
+						})
+					: spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+							const receipt = await publish(...args);
+							if (!receipt.ok && args[1] === final) successor = await replaceWithCopy(staged);
+							return receipt;
+						});
+			try {
+				await expect(manager.commitStaged(deferred)).rejects.toThrow("Staged publication and cleanup both failed");
+			} finally {
+				hook.mockRestore();
+			}
+			if (!successor) throw new Error("Collision did not reach the replacement hook");
+			expect(await readFile(staged)).toEqual(successor);
+			await expect(manager.discardStaged()).rejects.toThrow("Staged session cleanup failed");
+			expect(await readFile(staged)).toEqual(successor);
+			expect(await readFile(final, "utf8")).toBe("other");
+			expect(await payload()).toBeUndefined();
+		});
+
+		it("compensates artifacts on definite final name collision", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+			await expect(manager.commitStaged(deferred)).rejects.toThrow();
+			expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+			expect(manager.getArtifactManager()).toBeNull();
+			expect(await readFile(final, "utf8")).toBe("other");
+			expect(await payload()).toBeUndefined();
+		});
+	});
+}
+
+it("serializes discard behind a managed move without reclaiming the reused staging name", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	const staged = manager.getSessionFile();
+	if (!store || !staged) throw new Error("Missing managed staging");
+	const move = store.moveFileNoReplace.bind(store);
+	let discard: Promise<void> | undefined;
+	let successor: Buffer<ArrayBuffer> | undefined;
+	const hook = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+		const snapshot = await move(...args);
+		successor = await readFile(final);
+		await writeFile(staged, successor, { mode: 0o600, flag: "wx" });
+		discard = manager.discardStaged();
+		return snapshot;
+	});
+	try {
+		await manager.commitStaged(deferred);
+		await discard;
+	} finally {
+		hook.mockRestore();
+	}
+	expect(discard).toBeDefined();
+	if (!successor) throw new Error("Staging name was not reused");
+	expect(await readFile(staged)).toEqual(successor);
+	expect(await payload()).toBe("candidate payload");
+	await manager.rollbackCommittedStaged();
+	await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+	expect(await readFile(staged)).toEqual(successor);
+	expect(await payload()).toBeUndefined();
+});
+
+it("latches a failed withdrawal before artifact compensation", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	if (!store) throw new Error("Missing store");
+	await manager.commitStaged(deferred);
+	const remove = spyOn(store, "removeExpected").mockImplementation(() => {
+		throw new Error("injected removal failure");
+	});
+	try {
+		await expect(manager.rollbackCommittedStaged()).rejects.toThrow("injected removal failure");
+	} finally {
+		remove.mockRestore();
+	}
+	await manager.rollbackCommittedStaged();
+	await manager.discardStaged();
+	expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+	expect(await readFile(final, "utf8")).toContain("artifact://");
+	expect(await payload()).toBe("candidate payload");
+});
+
+it("never authorizes commit compensation from a successor found after a managed move", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	if (!store) throw new Error("Missing store");
+	const move = store.moveFileNoReplace.bind(store);
+	let successor: Buffer | undefined;
+	const replace = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+		const snapshot = await move(...args);
+		successor = await replaceWithCopy(final);
+		return snapshot;
+	});
+	try {
+		await expect(manager.commitStaged(deferred)).rejects.toThrow();
+	} finally {
+		replace.mockRestore();
+	}
+	await manager.discardStaged();
+	if (!successor) throw new Error("Managed move did not reach the replacement hook");
+	expect((await readFile(final)).equals(successor)).toBe(true);
+	expect(await payload()).toBe("candidate payload");
+});

@@ -60,7 +60,7 @@ import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md
 import { AgentRegistry } from "../registry/agent-registry";
 import { discoverAuthStorage } from "../sdk";
 import type { AgentSession, AgentSessionEvent, ForkContextSeed } from "../session/agent-session";
-import { ArtifactManager } from "../session/artifacts";
+import type { ArtifactManager } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import type { ClientBridge } from "../session/client-bridge";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
@@ -518,7 +518,7 @@ export class ManagedTaskPersistence {
 		session.registerManagedTranscriptRelocationResolver(this.#getArtifacts);
 		return session;
 	}
-	async openStagedSession(cwd: string, attemptId = this.#taskId, filesystemScope?: "cwd"): Promise<SessionManager> {
+	async openStagedSession(cwd: string, attemptId?: string, filesystemScope?: "cwd"): Promise<SessionManager> {
 		const store = this.#artifacts.getManagedStore();
 		if (!store) throw new Error("Managed task persistence authority is unavailable");
 		this.#artifacts.assertManagedBinding();
@@ -531,9 +531,8 @@ export class ManagedTaskPersistence {
 			attemptId,
 			filesystemScope,
 			cwd,
+			this.#artifacts,
 		);
-		const stagedArtifacts = this.#artifacts.createAttemptStaging(attemptId);
-		session.adoptArtifactManager(stagedArtifacts, this.#artifacts);
 		this.#artifacts.assertManagedBinding();
 		return session;
 	}
@@ -1896,6 +1895,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		durationMs: number;
 	}> => {
 		let openedSessionManager: SessionManager | null = null;
+		let postFencePublication: Promise<void> | undefined;
+		let finishPublicationCleanup: (() => void) | undefined;
 		let liveHandleManager: AsyncJobManager | undefined;
 		const liveSubagentId = options.subagentId ?? id;
 		const sessionAbortController = new AbortController();
@@ -1930,6 +1931,40 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				return await Promise.race([promise, abortPromise]);
 			} finally {
 				abortSignal.removeEventListener("abort", onAbort);
+			}
+		};
+
+		// Cancellation stops observation, not an in-flight filesystem operation.
+		// Only the losing acquisition needs a separate owner for its eventual result.
+		const awaitIssuance = async <T>(open: () => Promise<T>, retire: (issued: T) => Promise<void>): Promise<T> => {
+			checkAbort();
+			const jobs = options.asyncJobManager ?? AsyncJobManager.instance();
+			const finish = jobs?.beginPublicationCleanup(liveSubagentId);
+			let opening: Promise<T> | undefined;
+			let deferred = false;
+			try {
+				opening = open();
+				return await awaitAbortable(opening);
+			} catch (error) {
+				if (abortSignal.aborted && opening) {
+					deferred = true;
+					void opening
+						.then(retire)
+						.finally(finish)
+						.catch(error => logger.error("Cancelled subagent issuance or cleanup failed", { id, error }));
+				}
+				throw error;
+			} finally {
+				if (!deferred) finish?.();
+			}
+		};
+		const retireSession = async (session: SessionManager) => {
+			try {
+				await session.discardStaged();
+			} catch (error) {
+				logger.error("Cancelled subagent staging discard failed", { id, error });
+			} finally {
+				await session.close();
 			}
 		};
 
@@ -2120,26 +2155,32 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			) {
 				throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
 			}
+			const persistence = options.managedPersistence;
 			const sessionManager = options.preflightProbe
 				? SessionManager.inMemory(worktree ?? cwd)
 				: options.preflightDurable
-					? options.managedPersistence
-						? await awaitAbortable(
-								options.managedPersistence.openStagedSession(
-									childCwd,
-									options.autoroutingAttemptId ?? id,
-									options.parentFilesystemRoot ? "cwd" : undefined,
-								),
+					? persistence
+						? await awaitIssuance(
+								() =>
+									persistence.openStagedSession(
+										childCwd,
+										options.autoroutingAttemptId,
+										options.parentFilesystemRoot ? "cwd" : undefined,
+									),
+								retireSession,
 							)
 						: sessionFile
-							? await awaitAbortable(
-									SessionManager.openStaged(
-										sessionFile,
-										undefined,
-										options.autoroutingAttemptId ?? id,
-										options.parentFilesystemRoot ? "cwd" : undefined,
-										childCwd,
-									),
+							? await awaitIssuance(
+									() =>
+										SessionManager.openStaged(
+											sessionFile,
+											undefined,
+											options.autoroutingAttemptId,
+											options.parentFilesystemRoot ? "cwd" : undefined,
+											childCwd,
+											options.parentArtifactManager,
+										),
+									retireSession,
 								)
 							: SessionManager.inMemory(worktree ?? cwd)
 					: options.managedPersistence
@@ -2185,19 +2226,21 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			}
 			if (options.parentArtifactManager && !options.preflightProbe && !options.preflightDurable) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
-			} else if (options.preflightDurable && !options.managedPersistence) {
-				// Only the unmanaged durable preflight adopts its attempt staging here. With
-				// managedPersistence the session came from openStagedSession(), which already
-				// adopted exactly one task-scoped attempt root; adopting a second instance over
-				// the same root would leave the first unreachable from commit/discard.
-				const attemptId = options.autoroutingAttemptId ?? id;
-				const parentArtifacts =
-					options.parentArtifactManager ??
-					(sessionFile
-						? new ArtifactManager(sessionFile.endsWith(".jsonl") ? sessionFile.slice(0, -6) : sessionFile)
-						: undefined);
-				if (parentArtifacts)
-					sessionManager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
+			} else if (
+				options.preflightDurable &&
+				!options.managedPersistence &&
+				!sessionFile &&
+				options.parentArtifactManager
+			) {
+				// Only an in-memory session did not go through a staged session factory.
+				const parent = options.parentArtifactManager;
+				sessionManager.adoptArtifactManager(
+					await awaitIssuance(
+						() => parent.createAttemptStaging(options.autoroutingAttemptId ?? crypto.randomUUID()),
+						attempt => attempt.discardAttemptStaging(),
+					),
+					parent,
+				);
 			}
 
 			// Subagents do not inherit or discover MCP runtime tools in the GJC surface.
@@ -2710,16 +2753,18 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			}
 			if (options.preflightProbe || options.preflightDurable) preflightOperation = "preflight_validation";
 			const runMode = options.runMode ?? "initial";
-			let postFencePublication: Promise<void> | undefined;
 			const publishPostFence = async (): Promise<void> => {
 				if (!options.preflightDurable) return;
 				if (postFencePublication) return postFencePublication;
+				checkAbort();
+				finishPublicationCleanup = manager?.beginPublicationCleanup(liveSubagentId);
 				postFencePublication = (async () => {
 					if (!openedSessionManager) throw new Error("preflight session manager unavailable");
 					try {
 						// The staged transcript and artifacts become visible only here, at
 						// the real provider acceptance fence.
 						await openedSessionManager.commitStaged({ deferArtifactFinalize: true });
+						checkAbort();
 						session.sessionManager.appendSessionInit({
 							systemPrompt: session.agent.state.systemPrompt.join("\n\n"),
 							task,
@@ -2728,11 +2773,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 							forkContext: options.forkContextSeed?.metadata,
 						});
 						await openedSessionManager.refreshStagedCommitSnapshot();
+						checkAbort();
 						registerLiveHandle();
 						emitLifecycleStart();
+						// Visibility is irreversible, including when a lifecycle listener cancels synchronously.
+						preflightFenceCrossed = true;
 						openedSessionManager.finalizeStagedCommit();
+						finishPublicationCleanup?.();
+						finishPublicationCleanup = undefined;
 					} catch (error) {
 						preflightCommitFailure = true;
+						if (preflightFenceCrossed) throw error;
 						try {
 							await openedSessionManager.rollbackCommittedStaged();
 						} catch (cleanupError) {
@@ -2905,18 +2956,19 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					setupFailure = createSetupFailureSummary(err instanceof AggregateError ? error : err);
 			}
 		} finally {
-			if (options.preflightDurable && !preflightFenceCrossed && openedSessionManager) {
+			// Cancellation cannot interrupt a native move. The publication callback owns rollback;
+			// keep its manager alive until it settles, without blocking the abort receipt.
+			let deferred = false;
+			if (postFencePublication && !preflightFenceCrossed) {
 				try {
-					await openedSessionManager.discardStaged();
-				} catch (cleanupError) {
-					const primary = error ?? "Autorouting preflight candidate failed before acceptance.";
-					error = `${primary}\nCleanup failure: ${formatExecutionError(cleanupError)}`;
-					setupFailure ??= createSetupFailureSummary(error);
-					// Fail closed: a failed pre-fence discard may have left candidate-owned staging
-					// residue behind, so the zero-residue guarantee no longer holds for this attempt.
-					// Downgrade any transient classification to terminal so the ledger stops here
-					// instead of advancing to the next candidate over unknown residue.
-					preflightFailure = { kind: "local", op: "preflight_validation", transient: false };
+					await awaitAbortable(postFencePublication);
+				} catch (publicationError) {
+					if (abortSignal.aborted) {
+						deferred = true;
+						preflightCommitFailure = true;
+					} else if (publicationError instanceof AggregateError) {
+						error ??= formatExecutionError(publicationError);
+					}
 				}
 			}
 			if (abortSignal.aborted) {
@@ -2936,19 +2988,53 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				}
 				unsubscribe = null;
 			}
-			if (activeSession) {
-				const session = activeSession;
-				activeSession = null;
+			const cleanup = async () => {
+				if (options.preflightDurable && !preflightFenceCrossed && openedSessionManager) {
+					try {
+						await openedSessionManager.discardStaged();
+					} catch (cleanupError) {
+						if (deferred) logger.error("Deferred subagent discard failed", { id, error: cleanupError });
+						const primary = error ?? "Autorouting preflight candidate failed before acceptance.";
+						error = `${primary}\nCleanup failure: ${formatExecutionError(cleanupError)}`;
+						setupFailure ??= createSetupFailureSummary(error);
+						// Never advance to another candidate over unknown staging residue.
+						preflightFailure = { kind: "local", op: "preflight_validation", transient: false };
+					}
+				}
+				if (activeSession) {
+					const session = activeSession;
+					activeSession = null;
+					try {
+						// Deferred cleanup already runs outside the cancellation response.
+						// Only the job manager may bound its wait; a timeout is not disposal.
+						if (deferred) await session.dispose();
+						else await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
+					} catch (disposeError) {
+						if (deferred) logger.error("Deferred subagent disposal failed", { id, error: disposeError });
+					}
+				}
+				ownedModelRegistry?.dispose();
+				ownedModelRegistry = undefined;
+				ownedAuthStorage?.close();
+				ownedAuthStorage = undefined;
+			};
+			if (deferred && postFencePublication) {
+				void postFencePublication
+					.catch(error => {
+						if (!(error instanceof ToolAbortError)) {
+							logger.error("Deferred subagent publication failed", { id, error });
+						}
+					})
+					.finally(cleanup)
+					.finally(finishPublicationCleanup)
+					.catch(error => logger.error("Deferred subagent cleanup failed", { id, error }));
+			} else {
 				try {
-					await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
-				} catch {
-					// Ignore cleanup errors
+					await cleanup();
+				} finally {
+					finishPublicationCleanup?.();
 				}
 			}
-			ownedModelRegistry?.dispose();
-			ownedModelRegistry = undefined;
-			ownedAuthStorage?.close();
-			ownedAuthStorage = undefined;
 		}
 
 		return {
@@ -3336,6 +3422,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			continue;
 		}
 		attempts.push({ selector, phase: "probe", code: "probe_passed" });
+		// Let the staged factory issue a fresh ID unless explicitly supplied. A prior run of
+		// this job may still own its attempt directory even after transcript cleanup.
 		const durable = await runSubprocessOnce({
 			...options,
 			autoroutingPreflight: false,
@@ -3345,7 +3433,6 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			// execute the accepted candidate through the artifact-only path instead of
 			// asking an in-memory SessionManager to commit a nonexistent staged session.
 			preflightDurable: durablePublicationAvailable,
-			autoroutingAttemptId: `${options.id}-${consumed.size}`,
 			modelOverride: [selector],
 			parentActiveModelPattern: undefined,
 			autoroutingCandidates: undefined,
