@@ -396,6 +396,25 @@ describe("OpenAI responses history payload", () => {
 		expect(payload.input).toEqual(preservedHistoryItems);
 	});
 
+	it("keeps the compaction summary text before openai-codex replacement history", async () => {
+		const model = getBundledModel("openai-codex", "gpt-5.2-codex") as Model<"openai-codex-responses">;
+		const payload = (await captureCodexPayload(model, {
+			messages: [
+				{
+					role: "user",
+					content: "Local compaction summary",
+					providerPayload: createOpenAIResponsesHistoryPayload("openai-codex", preservedHistoryItems, false),
+					timestamp: Date.now(),
+				},
+			],
+		})) as { input?: unknown[] };
+
+		expect(payload.input).toEqual([
+			{ role: "user", content: [{ type: "input_text", text: "Local compaction summary" }] },
+			...preservedHistoryItems,
+		]);
+	});
+
 	it("prefers assistant native history snapshots for openai-responses", async () => {
 		const model = getOpenAIReasoningModel("openai", "gpt-5-mini");
 		const payload = (await captureResponsesPayload(model, assistantSnapshotContext)) as { input?: unknown[] };

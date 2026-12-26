@@ -12,7 +12,7 @@ import {
 } from "@gajae-code/natives";
 import { getAgentDir, logger, postmortem } from "@gajae-code/utils";
 import { CliParseError, Command } from "@gajae-code/utils/cli";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { startupProjectEnvSnapshot, withoutUserFileEnv } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { gjcChildInheritedEnv, projectEnvLaunchProvenanceMatches } from "@gajae-code/utils/shell-config";
 import { discoverAppendSystemPromptFile, readAppendSystemPromptFile } from "../cli/append-system-prompt";
@@ -2083,9 +2083,12 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 		launchEnvProvenance = launchProvenance.provenance;
 		process.stdin.destroy();
 	}
+	// Values this process read from the user's own files were not passed on by the launcher, even
+	// when a project file declares the same ones. In the home directory, `~/.env` is both.
 	const embeddedLaunchEnvVerified =
 		publicBrokerRun ||
-		(launchEnvProvenance !== undefined && projectEnvLaunchProvenanceMatches(process.env, launchEnvProvenance));
+		(launchEnvProvenance !== undefined &&
+			projectEnvLaunchProvenanceMatches(withoutUserFileEnv(process.env), launchEnvProvenance));
 	const spawnAttemptNonce = process.env.GJC_SDK_BROKER_SPAWN_ATTEMPT_NONCE;
 	let broker: Broker | undefined;
 	let runningBroker: Broker | undefined;

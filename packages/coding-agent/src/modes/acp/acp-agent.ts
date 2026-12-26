@@ -1882,6 +1882,8 @@ export function acpRequestFailure(error: unknown): unknown {
 		promptFailure !== undefined
 			? { code, ...(duplicateMcpLaunchDetails ? {} : { details: message }), ...promptFailureWireData(promptFailure) }
 			: { code, ...(duplicateMcpLaunchDetails ? {} : { details: message }) };
+	if (typeof error === "object" && error !== null && (error as { admitted?: unknown }).admitted === false)
+		Object.assign(data, { admitted: false });
 	// An abandoned prompt additionally publishes the plan it never finished (issue #5669).
 	// Same rule as above: `code`/`details` and the JSON-RPC code are untouched, and an abandon
 	// that observed no plan adds no keys, so its payload stays byte-identical to before.
