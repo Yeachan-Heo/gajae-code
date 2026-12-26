@@ -2,7 +2,11 @@ import { afterEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { isEmbeddedAppendRefused, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
+import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
+import {
+	ManagedCommittedMutationError,
+	ManagedSessionDescendantStore,
+} from "../src/session/internal/managed-session-storage";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -26,7 +30,9 @@ test("reports the committed tail and the tail this session holds once another pr
 	const { cwd, destination } = await store();
 	const app = SessionManager.create(cwd, destination);
 	// Its last write is refused below, so closing cannot flush that stale entry.
-	cleanups.push(() => app.close().catch(() => {}));
+	cleanups.push(async () => {
+		await expect(app.close()).rejects.toThrow("managed_append_identity_mismatch");
+	});
 	const own = app.appendMessage(user("app turn"));
 	await app.ensureOnDisk();
 	await app.flush();
@@ -45,6 +51,37 @@ test("reports the committed tail and the tail this session holds once another pr
 
 	expect(() => app.appendMessage(user("stale app write"))).toThrow("managed_append_identity_mismatch");
 	expect(isEmbeddedAppendRefused({ sessionManager: app })).toBe(true);
+	expect(isEmbeddedWriteUncertain({ sessionManager: app })).toBe(false);
+});
+
+test("distinguishes a committed write with failed confirmation from a refused append", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	const failure = new ManagedCommittedMutationError("append", new Error("confirmation failed"));
+	const storePrototype = ManagedSessionDescendantStore.prototype;
+	const append = storePrototype.appendExpectedIdentitySync;
+	const spy = vi.spyOn(storePrototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw failure;
+	});
+	try {
+		expect(() => sessionManager.appendMessage(user("committed once"))).toThrow();
+		expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain("committed once");
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(failure);
+	}
 });
 
 test("does not return the old transcript after the session swaps managers during a read", async () => {

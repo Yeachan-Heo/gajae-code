@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
+import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
 import {
 	buildSessionContext,
 	type FileEntry,
@@ -295,4 +296,11 @@ export function isEmbeddedAncestor(
  */
 export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["session"], "sessionManager">): boolean {
 	return session.sessionManager.getAppendIdentityMismatch() !== undefined;
+}
+
+/** A committed mutation with uncertain durability must not be retried as an uncommitted write. */
+export function isEmbeddedWriteUncertain(
+	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
+): boolean {
+	return session.sessionManager.getLatchedPersistenceFailure() instanceof ManagedCommittedMutationError;
 }

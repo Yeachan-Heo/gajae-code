@@ -305,6 +305,8 @@ Both previews require stable entry IDs: legacy version 1 and unversioned transcr
 
 `readEmbeddedTranscriptTail(session)` checks the committed tail without moving the open session's cursor. It reads one nonblocking descriptor under the eager-read size cap and returns `undefined` for an oversized, changing, or non-regular transcript, or when its persisted entry IDs are unavailable. This is a display hint, not authorization to write: a filesystem that cannot distinguish same-size rewrites by its timestamps can serve a stale result. An unavailable transcript or mismatched session identity yields `undefined`, not an empty conversation.
 
+`isEmbeddedAppendRefused(session)` reports that another writer changed the transcript and this session must reopen it. `isEmbeddedWriteUncertain(session)` instead reports a committed mutation whose durability could not be confirmed. Reconcile the transcript before retrying: the entry may already be present. Neither predicate grants permission to write.
+
 ### In-memory
 
 ```ts
