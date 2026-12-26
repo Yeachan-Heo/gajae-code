@@ -1439,55 +1439,165 @@ function preserveRecordedUserLanguage(summary: string, previousSummary: string |
 	return insertRecordedUserLanguage(summary, `- User language: ${recorded.value}`);
 }
 
+const VERIFIED_FINDINGS_HEADING = /^Verified[ \t]+findings$/i;
+
+/**
+ * Every `Verified findings` section in a stored summary. The update prompt requires carrying
+ * these entries forward, so clipping a previous summary must keep them intact. Headings inside
+ * code fences or blockquotes are not sections.
+ */
+function findVerifiedFindingsSections(summary: string): string[] {
+	const sections: string[] = [];
+	let fence: { char: string; length: number } | undefined;
+	let active: { start: number; headingLevel: number } | undefined;
+	const closeActive = (end: number) => {
+		if (!active) return;
+		const text = summary.slice(active.start, end).replace(/[ \t\n\r]+$/, "");
+		if (text) sections.push(text);
+		active = undefined;
+	};
+	let offset = 0;
+	for (const rawLine of summary.split("\n")) {
+		const index = offset;
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		offset += rawLine.length + 1;
+		const fenceMarker = MARKDOWN_FENCE.exec(line);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			continue;
+		}
+		if (/^[ \t]*>/.test(line)) continue;
+		const heading = SUMMARY_HEADING.exec(line);
+		if (!heading) continue;
+		const level = heading[1].length;
+		const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+		if (active && level <= active.headingLevel) closeActive(index);
+		if (!active && VERIFIED_FINDINGS_HEADING.test(title)) {
+			active = { start: index, headingLevel: level };
+		}
+	}
+	closeActive(summary.length);
+	return sections;
+}
+
+function summarySectionsPreserved(bounded: string, sections: readonly string[]): boolean {
+	if (sections.length === 0) return true;
+	const required = new Map<string, number>();
+	for (const section of sections) required.set(section, (required.get(section) ?? 0) + 1);
+	for (const [section, count] of required) {
+		let found = 0;
+		let from = 0;
+		while (found < count) {
+			const at = bounded.indexOf(section, from);
+			if (at < 0) return false;
+			found++;
+			from = at + section.length;
+		}
+	}
+	return true;
+}
+
 /**
  * Cut a summary to `tokenBudget` like {@link boundTextToTokens}, but keep its recorded
- * `User language:` line (or legacy `## User Language` section, normalized). The update copies that line
- * forward, and when the summarized turn holds no user text it is the only record of the user's language;
- * a middle cut must not drop it.
+ * `User language:` line (or legacy `## User Language` section, normalized) and, when asked,
+ * every `Verified findings` section. The update copies that line forward, and when the
+ * summarized turn holds no user text it is the only record of the user's language; a middle
+ * cut must not drop it. Verified findings must survive a previous-summary cut too so the update
+ * prompt can require preserving them.
  */
-function boundSummaryPreservingRecordedLanguageToTokens(
+function boundSummaryPreservingRequiredContentToTokens(
 	summary: string,
 	tokenBudget: number,
 	what: string,
 	purpose: string,
+	options?: { preserveVerifiedFindings?: boolean; verifiedFindingsOverflowMessage?: string },
 ): string {
+	const verifiedFindingsOverflowMessage =
+		options?.verifiedFindingsOverflowMessage ??
+		"Summarization failed: model context window cannot fit the previous summary Verified findings";
 	const bounded = boundTextToTokens(summary, tokenBudget, what, purpose);
 	if (bounded === summary) return summary;
 	const recorded = findRecordedUserLanguage(summary);
-	if (!recorded || bounded.includes(recorded.needle)) return bounded;
+	const verifiedSections = options?.preserveVerifiedFindings ? findVerifiedFindingsSections(summary) : [];
+	const languagePreserved = !recorded || bounded.includes(recorded.needle);
+	const findingsPreserved = summarySectionsPreserved(bounded, verifiedSections);
+	if (languagePreserved && findingsPreserved) return bounded;
 	if (tokenBudget <= 0) return bounded;
+
+	const findingsText = verifiedSections.join("\n\n");
+	const findingsTokens = findingsText ? estimateTextTokensHeuristic(findingsText) : 0;
+	if (findingsTokens > tokenBudget) {
+		throw new Error(verifiedFindingsOverflowMessage);
+	}
 	// A persisted summary line is unbounded text. Give it at most half the summary budget and truncate
 	// it when needed so preserving it cannot defeat the bound or crowd out the rest.
-	const line = truncateTextToTokens(recorded.line, Math.max(1, Math.floor(tokenBudget / 2)));
-	if (!line) return bounded;
-	const kept = `${line}\n\n`;
+	let languageLine = recorded ? truncateTextToTokens(recorded.line, Math.max(1, Math.floor(tokenBudget / 2))) : "";
+	const assembleMandatory = (line: string) => {
+		if (line && findingsText) return `${line}\n\n${findingsText}`;
+		return line || findingsText;
+	};
+	let mandatory = assembleMandatory(languageLine);
+	while (languageLine && findingsText && estimateTextTokensHeuristic(mandatory) > tokenBudget) {
+		const overflow = estimateTextTokensHeuristic(mandatory) - tokenBudget;
+		const nextBudget = estimateTextTokensHeuristic(languageLine) - overflow - 1;
+		if (nextBudget < 1) break;
+		const nextLine = truncateTextToTokens(recorded!.line, nextBudget);
+		if (!nextLine || nextLine === languageLine) break;
+		languageLine = nextLine;
+		mandatory = assembleMandatory(languageLine);
+	}
+	if (estimateTextTokensHeuristic(mandatory) > tokenBudget) {
+		if (findingsText) {
+			throw new Error(verifiedFindingsOverflowMessage);
+		}
+		return truncateTextToTokens(mandatory, tokenBudget);
+	}
+	if (!mandatory) return bounded;
+	const kept = `${mandatory}\n\n`;
 	const restBudgetTokens = tokenBudget - estimateTextTokensHeuristic(kept);
 	const rest = restBudgetTokens > 0 ? boundTextToTokens(summary, restBudgetTokens, what, purpose) : "";
-	const assembled = rest ? `${kept}${rest}` : line;
+	const assembled = rest ? `${kept}${rest}` : mandatory;
 	if (estimateTextTokensHeuristic(assembled) <= tokenBudget) return assembled;
-	return truncateTextToTokens(assembled, tokenBudget);
+	return findingsText ? mandatory : truncateTextToTokens(assembled, tokenBudget);
 }
 
 function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
-	return boundSummaryPreservingRecordedLanguageToTokens(
+	return boundSummaryPreservingRequiredContentToTokens(
 		summary,
 		inputBudgetTokens,
 		"the previous summary",
 		"so this summarization request fits within the model context window",
+		{ preserveVerifiedFindings: true },
 	);
 }
 
 /**
  * Bound a generated summary to the model output budget. Both local and generic remote endpoints can
  * return more than requested (and preserving a persisted language line can add an unbounded value),
- * so the final summary is clipped instead of persisted over budget or failing compaction.
+ * so the final summary is clipped instead of persisted over budget. Verified findings are preserved
+ * too; a summary whose findings cannot fit fails explicitly instead of silently dropping them.
  */
 function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, what: string): string {
-	const bounded = boundSummaryPreservingRecordedLanguageToTokens(
+	const bounded = boundSummaryPreservingRequiredContentToTokens(
 		summary,
 		maxTokens,
 		what,
 		"to fit within the model output budget",
+		{
+			preserveVerifiedFindings: true,
+			verifiedFindingsOverflowMessage: `Summarization failed: model output budget cannot fit the Verified findings in ${what}`,
+		},
 	);
 	if (bounded) return bounded;
 	return truncateTextToTokens(summary, maxTokens);
@@ -2264,6 +2374,7 @@ export async function compact(
 				? { previousReplacementHistoryEntryIds: previousReplacementHistoryEntryIds }
 				: {}),
 			...(summaryOptions.onPayload ? { onPayload: summaryOptions.onPayload } : {}),
+			...(summaryOptions.turnReasoning ? { turnReasoning: summaryOptions.turnReasoning } : {}),
 		};
 		try {
 			let remote: OpenAiRemoteCompactionResponse | undefined;
