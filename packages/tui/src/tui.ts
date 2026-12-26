@@ -321,8 +321,8 @@ export interface Component {
 
 	/** Freeze a running preview to a stable start row when later content needs to scroll past it. */
 	deferTranscriptResult?(appendResult: (start: Component) => void): void;
-	/** Single-row substitute when a preview would obscure durable history. */
-	renderTranscriptStatus?(width: number, rendered: readonly string[]): string;
+	/** Component-owned substitute rows when a live preview would obscure durable history. */
+	renderTranscriptStatus?(width: number, rendered: readonly string[]): string | readonly string[];
 
 	/**
 	 * Optional handler for keyboard input when component has focus
@@ -466,8 +466,12 @@ export function renderComponentWithViewportAnchors(component: Component, width: 
 	}
 	const lines = component.render(width);
 	const result: ViewportAnchorRender = { lines, anchors: lines.map(() => null) };
-	if (component.renderTranscriptStatus && component.isTranscriptSettled?.() === false) {
-		result.preview = { start: 0, compact: [component.renderTranscriptStatus(width, lines)] };
+	if (component.isTranscriptSettled?.() === false) {
+		const status = component.renderTranscriptStatus?.(width, lines);
+		result.preview = {
+			start: 0,
+			compact: status === undefined ? [] : typeof status === "string" ? [status] : status.slice(),
+		};
 	}
 	return result;
 }
@@ -810,11 +814,16 @@ export class Container implements ViewportAnchorProvider {
 					? safeRenderComponentWithViewportAnchors(child, width, "container-child")
 					: safeRenderComponentWithViewportAnchorSource(child, width, source, "container-anchor-child");
 			if (rendered.preview) {
+				const previousPreview = preview;
 				preview = {
-					start: preview?.start ?? lines.length + rendered.preview.start,
-					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
-					rewind: preview?.rewind ?? rendered.preview.rewind,
-					paddingDelta: preview?.paddingDelta ?? rendered.preview.paddingDelta,
+					start: previousPreview?.start ?? lines.length + rendered.preview.start,
+					compact: previousPreview
+						? previousPreview.compact.length === 0 || rendered.preview.compact.length === 0
+							? []
+							: previousPreview.compact.concat(rendered.preview.compact)
+						: rendered.preview.compact,
+					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
+					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
 				};
 				if (child.deferTranscriptResult) {
 					pending ??= [];
@@ -5711,11 +5720,16 @@ export class TUI extends Container {
 				const offset = childStart + (reusedAnchor?.lines.length ?? 0);
 				if (!preview) laneOffset = offset + (rendered.lanePadding ?? 0);
 				previewEnd = offset + safeLines.length;
+				const previousPreview = preview;
 				preview = {
-					start: preview?.start ?? offset + rendered.preview.start,
-					compact: preview ? preview.compact.concat(rendered.preview.compact) : rendered.preview.compact,
-					rewind: preview?.rewind ?? rendered.preview.rewind,
-					paddingDelta: preview?.paddingDelta ?? rendered.preview.paddingDelta,
+					start: previousPreview?.start ?? offset + rendered.preview.start,
+					compact: previousPreview
+						? previousPreview.compact.length === 0 || rendered.preview.compact.length === 0
+							? []
+							: previousPreview.compact.concat(rendered.preview.compact)
+						: rendered.preview.compact,
+					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
+					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
 				};
 			}
 			if (
@@ -6014,6 +6028,7 @@ export class TUI extends Container {
 			// of temporary output that would strand spacers on contraction.
 			if (
 				preview &&
+				preview.compact.length > 0 &&
 				!this.#clearOnShrinkReplays() &&
 				this.#manualViewportTop === undefined &&
 				newLines.length > height + this.#nativeScrollbackViewportTop &&
@@ -6085,12 +6100,16 @@ export class TUI extends Container {
 					frontierPreviousHeight === height &&
 					prevViewportTop > 0 &&
 					newLines.length < this.#latestRenderedLines.length - this.#latestRenderedFrontierSpacerLineCount;
+				// A stranded contraction would otherwise repaint the whole live viewport as frontier
+				// padding. Drop the frontier padding for it so the transcript tail stays visible;
+				// the viewport-only repaint below still preserves native scrollback.
+				const strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
 				const minimumLineCount =
 					liveTailPresent || settlingLiveTail
 						? liveTailRetainedFrontier
 							? this.#liveTailBaselineViewportTop + height
 							: height
-						: preserveLiveFrontier
+						: preserveLiveFrontier && !strandedContraction
 							? prevViewportTop + height
 							: height;
 				const padded = this.#padBeforeBottomPinnedComponent(

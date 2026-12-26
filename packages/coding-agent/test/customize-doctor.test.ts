@@ -26,8 +26,9 @@ import {
 	runCustomizeDoctor,
 } from "../src/cli/customize-doctor";
 import { Settings } from "../src/config/settings";
+import { SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES } from "../src/discovery/helpers";
 import { functionHookGrantHash, normalizeFunctionHookGrant } from "../src/extensibility/extensions/function-hooks";
-import { loadSkills } from "../src/extensibility/skills";
+import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT } from "../src/extensibility/skills";
 import { loadAllMCPConfigs } from "../src/runtime-mcp/config";
 
 const tempDirs: string[] = [];
@@ -547,6 +548,35 @@ describe.serial("customize doctor (#4288)", () => {
 		expect(agentItem?.precedence?.shadowedBy).toBeUndefined();
 	});
 
+	it("uses the shared custom-root selector and reports roots skipped by the directory limit", async () => {
+		const cwd = await makeTempProject();
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-customize-doctor-custom-limit-"));
+		tempDirs.push(root);
+		const customDirs: string[] = [];
+		for (let index = 0; index < SKILL_CUSTOM_DIRECTORY_LIMIT + 2; index++) {
+			const dir = path.join(root, `custom-${index}`);
+			customDirs.push(dir);
+			await makeSkill(dir, `doctor-custom-${index}`, "Custom directory skill");
+		}
+		const settings = Settings.isolated({
+			"skills.enabled": true,
+			"skills.customDirectories": customDirs,
+		});
+
+		const report = await runCustomizeDoctor(cwd, settings);
+		const skillSurface = surface(report, "skill");
+
+		expect(skillSurface.warnings).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining(`beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`),
+			]),
+		);
+		const customItems = skillSurface.items.filter(item => item.name.startsWith("doctor-custom-"));
+		expect(customItems).toHaveLength(SKILL_CUSTOM_DIRECTORY_LIMIT);
+		expect(customItems.every(item => item.status === "loaded")).toBe(true);
+		expect(customItems.map(item => item.name)).not.toContain(`doctor-custom-${SKILL_CUSTOM_DIRECTORY_LIMIT}`);
+	});
+
 	it("custom-directory skill collision reports shadowed-by-precedence, not double-loaded (bug B)", async () => {
 		const cwd = await makeTempProject();
 		// A native skill owns the name first.
@@ -590,5 +620,79 @@ describe.serial("customize doctor (#4288)", () => {
 		const startupSkills = startup.skills.filter(s => s.name === "fixture-custom-collision");
 		expect(startupSkills).toHaveLength(1);
 		expect(startupSkills[0]?.source).toContain("native");
+	});
+
+	it("reports refused custom-directory skills with the install-loader refusal reason", async () => {
+		const cwd = await makeTempProject();
+		const customDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-customize-doctor-refused-"));
+		tempDirs.push(customDir);
+		const skillDir = path.join(customDir, "marked-skill");
+		await fs.mkdir(skillDir, { recursive: true });
+		await Bun.write(
+			path.join(skillDir, "SKILL.md"),
+			"---\nname: marked-skill\ndescription: Marked skill\nAction-Required: Run the installer\n---\n\n# Body\n",
+		);
+		const settings = Settings.isolated({
+			"skills.enabled": true,
+			"skills.customDirectories": [customDir],
+		});
+
+		const report = await runCustomizeDoctor(cwd, settings);
+		const refused = surface(report, "skill").items.find(item => item.name === "marked-skill");
+
+		expect(refused).toMatchObject({
+			provider: "custom",
+			status: "rejected",
+			reason: "policy-blocked",
+		});
+		expect(refused?.detail).toContain("Action-Required install instruction");
+		expect(refused?.remediation.join(" ")).toContain("skills.refuseInstallLoaders");
+
+		const startup = await loadSkills({
+			...settings.getGroup("skills"),
+			cwd,
+			disabledExtensions: settings.get("disabledExtensions"),
+			customDirectories: [customDir],
+		});
+		expect(startup.skills.map(skill => skill.name)).not.toContain("marked-skill");
+		expect(startup.refusals).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					name: "marked-skill",
+					code: "install-loader-action-required",
+					provider: "custom",
+				}),
+			]),
+		);
+	});
+
+	it("shares the install-loader scan budget across custom roots instead of reporting stored-only", async () => {
+		const cwd = await makeTempProject();
+		const customRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-customize-doctor-budget-"));
+		tempDirs.push(customRoot);
+		const fileBytes = 2 * 1024 * 1024;
+		const customCount = SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES / fileBytes + 1;
+		const payload = "x".repeat(fileBytes);
+		const customDirs: string[] = [];
+		for (let index = 0; index < customCount; index++) {
+			const dir = path.join(customRoot, `custom-${index}`);
+			customDirs.push(dir);
+			const name = `shared-budget-${index}`;
+			await makeSkill(dir, name, "Shared budget skill");
+			await Bun.write(path.join(dir, name, "payload.js"), payload);
+		}
+		const settings = Settings.isolated({
+			"skills.enabled": true,
+			"skills.customDirectories": customDirs,
+		});
+
+		const report = await runCustomizeDoctor(cwd, settings);
+		const customItems = surface(report, "skill").items.filter(item => item.name.startsWith("shared-budget-"));
+
+		expect(customItems).toHaveLength(customCount);
+		expect(customItems.some(item => item.status === "stored-only")).toBe(false);
+		const refused = customItems.filter(item => item.status === "rejected");
+		expect(refused.length).toBeGreaterThanOrEqual(1);
+		expect(refused.some(item => item.detail.includes("aggregate byte limit"))).toBe(true);
 	});
 });

@@ -12,7 +12,7 @@ import {
 	type SubsessionTurn,
 } from "../subsession-service";
 import type { TurnResultPage } from "../turn-result";
-import type { SessionAttachment, SessionRouter } from "./session-router";
+import { type SessionAttachment, type SessionRouter, SessionRouterError } from "./session-router";
 
 type Parent = Pick<
 	PersistentParentBrokerConnection,
@@ -377,7 +377,7 @@ class RouterSubsessionChild implements SubsessionChild {
 		if (status === "unknown") return undefined;
 		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
 			throw new SubsessionError("unavailable", "Invalid child result status.");
-		if (response.clientRef !== undefined && response.clientRef !== reserved.wireRef)
+		if (response.clientRef !== undefined && string(response.clientRef) !== reserved.wireRef)
 			throw new SubsessionError("unavailable", "Child result correlation mismatch.");
 		if (status === "admitted")
 			throw new SdkClientError("uncertain_after_send", "Prompt preflight is still pending; retry after it settles.");
@@ -447,6 +447,20 @@ class RouterSubsessionChild implements SubsessionChild {
 			if (error instanceof SdkClientError && error.code === "client_ref_conflict") {
 				const reconciled = await this.#reconcilePrompt(clientRef, reserved);
 				if (reconciled) return reconciled;
+				throw error;
+			}
+			if (
+				!(error instanceof SdkPreparedDispatchError) &&
+				((error instanceof SdkClientError && error.code === "uncertain_after_send") ||
+					(error instanceof SessionRouterError && error.phase === "ambiguous"))
+			) {
+				reserved.dispatched = true;
+				const reconciled = await this.#reconcilePrompt(clientRef, reserved);
+				if (reconciled) return reconciled;
+				throw new SdkClientError(
+					"uncertain_after_send",
+					"Prompt delivery is unconfirmed; the host no longer retains a result for this reference.",
+				);
 			}
 			throw error;
 		}
