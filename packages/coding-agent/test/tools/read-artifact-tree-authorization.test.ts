@@ -161,6 +161,32 @@ describe("ReadTool managed artifact authority", () => {
 		expect(read).toHaveBeenCalledTimes(1);
 	});
 
+	for (const revoked of ["manager", "root", "permission"]) {
+		it(`rejects a revoked ${revoked} between protocol resolution and delivery`, async () => {
+			const manager = owner.getArtifactManager()!;
+			const id = await manager.save("secret", "note");
+			const store = manager.getManagedStore()!;
+			const read = store.readRangeExpectedSync.bind(store);
+			let expired = false;
+			spyOn(store, "readRangeExpectedSync").mockImplementation((...args) => {
+				const bytes = read(...args);
+				queueMicrotask(() => {
+					expired = true;
+				});
+				return bytes;
+			});
+			const expiring = {
+				...session,
+				getArtifactManager: () => (expired && revoked === "manager" ? null : manager),
+				isArtifactManagerAuthorized: () => !expired || revoked !== "permission",
+				getArtifactsDir: () => (expired && revoked === "root" ? tempDir : manager.dir),
+				getAuthorizedArtifactsDirs: () => [],
+			};
+			await expect(readInternalUrl(expiring, `artifact://${id}`)).rejects.toThrow("not authorized");
+			expect(expired).toBe(true);
+		});
+	}
+
 	it("refuses a path replaced after capture even if the size stays the same", async () => {
 		const manager = owner.getArtifactManager()!;
 		const id = await manager.save("before", "note");

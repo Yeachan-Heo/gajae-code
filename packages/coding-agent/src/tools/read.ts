@@ -21,6 +21,7 @@ import { getActiveSkills } from "../extensibility/skills";
 
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
+import { authorizedArtifactsDirsFromContext } from "../internal-urls/registry-helpers";
 import type { InternalUrl, ResolveContext } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
@@ -3492,7 +3493,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				};
 			}
 		}
-		const resource = await internalRouter.resolve(url, {
+		const context: ResolveContext = {
 			cwd: this.session.cwd,
 			getArtifactsDir: this.session.getArtifactsDir,
 			getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
@@ -3500,7 +3501,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
-		});
+		};
+		const resource = await internalRouter.resolve(url, context);
+		// The session may have released its manager or root while the router was returning the bytes.
+		if (managedArtifactReader) {
+			if (!authorizedArtifactsDirsFromContext(context).includes(path.resolve(managedArtifactReader.root)))
+				throw new ToolError("Session artifact read is not authorized");
+			managedArtifactReader.assertAuthorized();
+		}
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
 		// by their protocol handler and wrapped after selection/truncation below.
