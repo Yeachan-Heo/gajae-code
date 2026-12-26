@@ -153,7 +153,7 @@ export type ChatDaemonAction = "stop" | "reload";
  * capabilities to custom router clients as well as the default SDK client.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 98,
+	discord: 99,
 	slack: 105,
 };
 
