@@ -2,7 +2,7 @@ import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { writeModelCache } from "../src/model-cache";
+import { readModelCache, writeModelCache } from "../src/model-cache";
 import { resolveProviderModels } from "../src/model-manager";
 import { Effort, getSupportedEfforts } from "../src/model-thinking";
 import { getBundledModels } from "../src/models";
@@ -42,6 +42,40 @@ test("Copilot retains sparse live efforts over bundled defaults after a cache ro
 		expect(discovery).toHaveBeenCalledTimes(1);
 	} finally {
 		discovery.mockRestore();
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed Copilot refresh keeps the verified inventory without extending its lifetime", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "copilot-refresh-"));
+	const cacheDbPath = path.join(dir, "models.db");
+	const [base] = getBundledModels("github-copilot");
+	const model = { ...base, id: "account-only" };
+	let now = 1000;
+	const options = {
+		providerId: "github-copilot",
+		cacheDbPath,
+		cacheDynamicModelProvenance: "account-a",
+		cacheTtlMs: 1000,
+		now: () => now,
+		fetchDynamicModels: async () => null,
+	};
+	try {
+		await resolveProviderModels({ ...options, fetchDynamicModels: async () => [model] }, "online");
+		now = 1500;
+		const failed = await resolveProviderModels(options, "online");
+		expect(failed).toMatchObject({ fetched: false, stale: true, dynamicModelIds: [model.id] });
+		expect(readModelCache(options.providerId, options.cacheTtlMs, options.now, cacheDbPath)).toMatchObject({
+			authoritative: true,
+			updatedAt: 1000,
+			dynamicModelIds: [model.id],
+		});
+		const other = await resolveProviderModels({ ...options, cacheDynamicModelProvenance: "account-b" }, "online");
+		expect(other.dynamicModelIds).toBeUndefined();
+		expect(other.models.some(row => row.id === model.id)).toBe(false);
+		now = 2001;
+		expect((await resolveProviderModels(options, "online")).dynamicModelIds).toBeUndefined();
+	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
 	}
 });

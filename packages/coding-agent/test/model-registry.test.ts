@@ -4651,6 +4651,37 @@ describe("ModelRegistry", () => {
 			expect(requested).toHaveLength(1);
 		});
 
+		test("keeps the live Copilot catalog after a failed online refresh and restores it offline", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-failed-refresh";
+			let fetches = 0;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				fetches += 1;
+				return fetches === 1
+					? Response.json({ data: liveChatRows })
+					: new Response("upstream unavailable", { status: 503 });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			const online = copilotThinkingSnapshot(registry, scope);
+			expect(online).toEqual([
+				{ id: "gpt-6-luna", levels: ["off", Effort.Low, Effort.High] },
+				{ id: "gpt-6-nova", levels: [Effort.Low, Effort.High] },
+			]);
+
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(fetches).toBe(2);
+			expect(copilotThinkingSnapshot(registry, scope)).toEqual(online);
+
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await reloaded.refresh("offline", scope);
+			expect(copilotThinkingSnapshot(reloaded, scope)).toEqual(online);
+			expect(fetches).toBe(2);
+		});
+
 		test("does not reuse another OAuth account's live Copilot catalog offline", async () => {
 			await authStorage.set("github-copilot", account("first"));
 			const scope = "copilot-account-switch";

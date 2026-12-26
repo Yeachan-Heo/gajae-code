@@ -355,6 +355,27 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			// may have replaced the provider row. This reread filters mismatched
 			// discovery User-Agents, while the checks below enforce dynamic provenance.
 			const latestCache = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
+			// A failed Copilot probe is not a successful empty subscription. Keep the
+			// verified snapshot's original expiry and never publish it as a live fetch.
+			if (
+				options.providerId === "github-copilot" &&
+				hasDynamicFetcher &&
+				latestCache?.fresh &&
+				latestCache.authoritative &&
+				cacheRowMatchesBoundDynamicProvenance(latestCache, options.cacheDynamicModelProvenance)
+			) {
+				return {
+					models: mergeDynamicModels(
+						mergeModelSources(staticModels, modelsDevModels),
+						normalizeModelList<TApi>(latestCache.models),
+					),
+					dynamicModelIds: latestCache.dynamicModelIds,
+					fetched: false,
+					stale: true,
+					cacheFresh: true,
+					cacheAuthoritative: true,
+				};
+			}
 			const latestCacheMatchesCurrentContext =
 				options.cacheDynamicModelProvenance === undefined
 					? latestCache !== null && latestCache.dynamicModelIds === undefined
