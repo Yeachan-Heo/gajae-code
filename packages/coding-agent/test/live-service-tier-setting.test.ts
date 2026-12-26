@@ -302,7 +302,7 @@ describe("live Service Tier setting in the TUI /settings", () => {
 		expect(seenTiers[1]).toBe("ultrafast");
 	});
 
-	it("applies a mid-turn change on the next turn, not the next request of the active turn", async () => {
+	it("applies a mid-turn change on the next model request of the active turn", async () => {
 		const firstRequest = Promise.withResolvers<void>();
 		const releaseResponse = Promise.withResolvers<void>();
 		const seenTiers: Array<ServiceTier | undefined> = [];
@@ -341,10 +341,52 @@ describe("live Service Tier setting in the TUI /settings", () => {
 		await turn;
 		await f.session.waitForIdle();
 
-		expect(seenTiers).toEqual([undefined, undefined]);
+		expect(seenTiers).toEqual([undefined, "ultrafast"]);
 		await f.session.prompt("next turn");
 		await f.session.waitForIdle();
 		expect(seenTiers.at(-1)).toBe("ultrafast");
+	});
+
+	it("stops sending ultrafast on the next model request when turned off mid-turn", async () => {
+		const firstRequest = Promise.withResolvers<void>();
+		const releaseResponse = Promise.withResolvers<void>();
+		const seenTiers: Array<ServiceTier | undefined> = [];
+		const mock = createMockModel({
+			provider: "openai",
+			responses: (async function* () {
+				firstRequest.resolve();
+				await releaseResponse.promise;
+				yield { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
+				yield { content: ["done"] };
+			})(),
+		});
+		const probeTool: AgentTool = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe tool",
+			parameters: z.object({}),
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		};
+		const f = await fixture({
+			initialTier: "ultrafast",
+			model: mock,
+			tools: [probeTool],
+			streamFn: (model, context, options) => {
+				seenTiers.push(options?.serviceTier);
+				return mock.stream(model, context, options);
+			},
+		});
+		const harness = selectorHarness(f.session);
+
+		const turn = f.session.prompt("use the probe");
+		await firstRequest.promise;
+		f.settings.set("serviceTier", "none");
+		await harness.controller.handleSettingChange("serviceTier", "none");
+		releaseResponse.resolve();
+		await turn;
+		await f.session.waitForIdle();
+
+		expect(seenTiers).toEqual(["ultrafast", undefined]);
 	});
 
 	it("inherits the live tier for task.serviceTier inherit subagents", async () => {
