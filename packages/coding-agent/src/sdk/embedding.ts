@@ -6,12 +6,13 @@ import {
 	buildSessionContext,
 	type FileEntry,
 	migrateSessionEntries,
-	parseSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type SessionEntry,
 	type SessionManager,
+	SessionTranscriptRepairUnavailableError,
 } from "../session/session-manager";
 import type { CreateAgentSessionResult } from "./session";
+import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
 
 /** Where a transcript stands on disk relative to one open session's copy of it. */
 export interface EmbeddedTranscriptTail {
@@ -182,7 +183,9 @@ export async function readEmbeddedTranscriptTail(
 	if (!read || !current()) return undefined;
 	let entries: FileEntry[];
 	try {
-		entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes));
+		entries = parseStoredSessionEntriesStrict<FileEntry>(
+			new TextDecoder("utf-8", { fatal: true }).decode(read.bytes),
+		);
 	} catch {
 		return undefined;
 	}
@@ -238,10 +241,43 @@ export async function readEmbeddedTranscriptHistory(
 	try {
 		const read = await readBoundedTranscript(file);
 		if (!read) return undefined;
-		const entries = parseSessionEntries(new TextDecoder("utf-8", { fatal: true }).decode(read.bytes));
+		const entries = parseStoredSessionEntriesStrict<FileEntry>(
+			new TextDecoder("utf-8", { fatal: true }).decode(read.bytes),
+		);
 		return projectHistory(entries, leaf);
 	} catch {
 		return undefined;
+	}
+}
+
+function isValidTranscriptMessage(value: unknown): boolean {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const message = value as Record<string, unknown>;
+	if (typeof message.role !== "string" || typeof message.timestamp !== "number") return false;
+	const content = message.content;
+	const hasContent = typeof content === "string" || Array.isArray(content);
+	switch (message.role) {
+		case "user":
+		case "developer":
+			return hasContent;
+		case "assistant":
+		case "toolResult":
+			return Array.isArray(content);
+		case "custom":
+		case "hookMessage":
+			return typeof message.customType === "string" && hasContent;
+		case "bashExecution":
+			return typeof message.command === "string" && typeof message.output === "string";
+		case "pythonExecution":
+			return typeof message.code === "string" && typeof message.output === "string";
+		case "branchSummary":
+			return typeof message.summary === "string" && typeof message.fromId === "string";
+		case "compactionSummary":
+			return typeof message.summary === "string" && typeof message.tokensBefore === "number";
+		case "fileMention":
+			return Array.isArray(message.files);
+		default:
+			return false;
 	}
 }
 
@@ -255,9 +291,7 @@ function projectHistory(
 	if (header.version === undefined || header.version < 2) return undefined;
 	for (const entry of entries) {
 		if (entry.type !== "message") continue;
-		const message: unknown = entry.message;
-		if (typeof message !== "object" || message === null || typeof (message as { role?: unknown }).role !== "string")
-			return undefined;
+		if (!isValidTranscriptMessage(entry.message)) return undefined;
 	}
 	const sessionEntries = validatedSessionEntries(entries);
 	if (!sessionEntries) return undefined;
@@ -317,5 +351,8 @@ export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["
 export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
-	return session.sessionManager.getLatchedPersistenceFailure() instanceof ManagedCommittedMutationError;
+	const failure = session.sessionManager.getLatchedPersistenceFailure();
+	return (
+		failure instanceof ManagedCommittedMutationError || failure instanceof SessionTranscriptRepairUnavailableError
+	);
 }

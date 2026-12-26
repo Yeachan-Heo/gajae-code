@@ -160,3 +160,19 @@ export function parseStoredSessionEntries<T extends StoredSessionRecord = Stored
 	const records = parseJsonlLenient<T | StoredSessionPatchRecord>(content);
 	return buildStoredSessionEntries(records);
 }
+
+/**
+ * Parse a complete JSONL string, refusing any non-empty line that is not valid JSON, then apply
+ * the same append-only record normalization as {@link parseStoredSessionEntries}. Readers that
+ * promise a trustworthy transcript use this so a torn or corrupt line cannot silently truncate it.
+ */
+export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = StoredSessionRecord>(
+	content: string,
+): T[] {
+	const records: Array<T | StoredSessionPatchRecord> = [];
+	for (const line of content.split(/\r?\n/)) {
+		if (line.length === 0) continue;
+		records.push(JSON.parse(line) as T | StoredSessionPatchRecord);
+	}
+	return buildStoredSessionEntries(records);
+}

@@ -105,6 +105,61 @@ test.each(["message", "ttsr_injection"])("has nothing to show for a malformed %s
 	expect(await readEmbeddedTranscriptHistory(malformed)).toBeUndefined();
 });
 
+test("has nothing to show when any non-empty line is not valid JSON", async () => {
+	const { directory } = await transcript();
+	const header = { type: "session", version: 5, id: "damaged", timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const second = { type: "message", id: "second", parentId: "first", timestamp: "0", message: user("second") };
+	const lines = [header, first, second].map(record => JSON.stringify(record));
+	const cases: Array<{ name: string; content: string }> = [
+		{ name: "torn-last-line", content: [lines[0], lines[1], lines[2].slice(0, -1)].join("\n") },
+		{ name: "corrupt-middle-line", content: [lines[0], lines[1], "{bad json}", lines[2]].join("\n") },
+		{ name: "trailing-junk", content: [lines[0], lines[1], lines[2], "not json"].join("\n") },
+		{
+			name: "trailing-junk-after-record",
+			content: [lines[0], lines[1], `${lines[2]} trailing`].join("\n"),
+		},
+	];
+	for (const { name, content } of cases) {
+		const file = path.join(directory, `${name}.jsonl`);
+		await Bun.write(file, `${content}\n`);
+		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+	}
+});
+
+test("applies valid append-only patches once", async () => {
+	const { directory } = await transcript();
+	const file = path.join(directory, "patched.jsonl");
+	const header = { type: "session", version: 5, id: "patched", timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("before") };
+	const headerPatch = { type: "header_patch", patch: { title: "renamed" } };
+	const entryPatch = { type: "entry_patch", entryId: "first", patch: { message: user("after") } };
+	await Bun.write(
+		file,
+		`${[header, first, headerPatch, entryPatch].map(record => JSON.stringify(record)).join("\n")}\n`,
+	);
+	const history = await readEmbeddedTranscriptHistory(file);
+	expect(history).toMatchObject({ sessionId: "patched", tail: "first", leafId: "first" });
+	expect(texts(history!.messages)).toEqual(["after"]);
+});
+
+test("has nothing to show for a message that is not a valid AgentMessage", async () => {
+	const { directory } = await transcript();
+	const header = { type: "session", version: 5, id: "malformed-message", timestamp: "0", cwd: directory };
+	const messages = [
+		{ role: "assistant", timestamp: 1 },
+		{ role: "user", content: 1, timestamp: 1 },
+		{ role: "mystery", content: "text", timestamp: 1 },
+		{ role: "user", content: "missing timestamp" },
+	];
+	for (const [index, message] of messages.entries()) {
+		const file = path.join(directory, `malformed-message-${index}.jsonl`);
+		const entry = { type: "message", id: "broken", parentId: null, timestamp: "0", message };
+		await Bun.write(file, `${[header, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
+		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+	}
+});
+
 test("preserves a valid external entry ID containing spaces", async () => {
 	const { directory } = await transcript();
 	const file = path.join(directory, "external.jsonl");

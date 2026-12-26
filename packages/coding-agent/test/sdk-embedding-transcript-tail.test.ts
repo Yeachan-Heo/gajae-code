@@ -4,10 +4,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
 import {
+	ManagedAppendRepairUnavailableError,
 	ManagedCommittedMutationError,
 	ManagedSessionDescendantStore,
 } from "../src/session/internal/managed-session-storage";
-import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import {
+	RESUME_TRANSCRIPT_MAX_BYTES,
+	SessionManager,
+	SessionManagerTestHooks,
+	SessionTranscriptRepairUnavailableError,
+} from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -81,6 +87,38 @@ test("distinguishes a committed write with failed confirmation from a refused ap
 	} finally {
 		spy.mockRestore();
 		await expect(sessionManager.close()).rejects.toBe(failure);
+	}
+});
+
+test("treats a repair-unavailable committed append as an uncertain write", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	const failure = new ManagedCommittedMutationError("append", new ManagedAppendRepairUnavailableError());
+	const storePrototype = ManagedSessionDescendantStore.prototype;
+	const append = storePrototype.appendExpectedIdentitySync;
+	const spy = vi.spyOn(storePrototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw failure;
+	});
+	let latched: unknown;
+	try {
+		expect(() => sessionManager.appendMessage(user("committed once"))).toThrow();
+		latched = sessionManager.getLatchedPersistenceFailure();
+		expect(latched).toBeInstanceOf(SessionTranscriptRepairUnavailableError);
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain("committed once");
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(latched);
 	}
 });
 
@@ -216,6 +254,37 @@ test("has no tail when a later entry has a missing, blank, or duplicate id", asy
 		const file = path.join(directory, `malformed-tail-${index}.jsonl`);
 		await Bun.write(file, `${[header, first, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
 		expect(await readEmbeddedTranscriptTail(session(file))).toBeUndefined();
+	}
+});
+
+test("has no tail when any non-empty line is not valid JSON", async () => {
+	const { directory } = await store();
+	const sessionId = "damaged-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const second = { type: "message", id: "second", parentId: "first", timestamp: "0", message: user("second") };
+	const lines = [header, first, second].map(record => JSON.stringify(record));
+	const cases: Array<{ name: string; content: string }> = [
+		{ name: "torn-last-line", content: [lines[0], lines[1], lines[2].slice(0, -1)].join("\n") },
+		{ name: "corrupt-middle-line", content: [lines[0], lines[1], "{bad json}", lines[2]].join("\n") },
+		{ name: "trailing-junk", content: [lines[0], lines[1], lines[2], "not json"].join("\n") },
+		{
+			name: "trailing-junk-after-record",
+			content: [lines[0], lines[1], `${lines[2]} trailing`].join("\n"),
+		},
+	];
+	for (const { name, content } of cases) {
+		const file = path.join(directory, `${name}.jsonl`);
+		await Bun.write(file, `${content}\n`);
+		const session = {
+			sessionManager: {
+				getSessionFile: () => file,
+				getSessionId: () => sessionId,
+				getSessionIdentityGeneration: () => 0,
+				lastHeldEntryId: () => null,
+			} as unknown as SessionManager,
+		};
+		expect(await readEmbeddedTranscriptTail(session)).toBeUndefined();
 	}
 });
 
