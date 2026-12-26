@@ -487,6 +487,18 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks the closing row of a diff-prefixed container and ignores quoted brackets", () => {
+		for (const prefix of ["+", "-"]) {
+			const rows = ["Cookie=", "sid=one", "password=", "  [", '  "alpha]",', '  "secondCanary"]', "Error: keep"];
+			const input = rows.map(row => prefix + row).join("\r\n");
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+				const result = redact(input);
+				expect(result).not.toMatch(/sid=one|alpha|secondCanary/);
+				expect(result).toContain(`${prefix}  «redacted»]\r\n${prefix}Error: keep`);
+			}
+		}
+	});
+
 	it("masks folded values after blank lines for both LF and CRLF", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {

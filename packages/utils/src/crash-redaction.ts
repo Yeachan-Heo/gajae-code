@@ -1249,7 +1249,7 @@ function redactCredentialContainersWithPattern(
 
 type EscapedQuoteDelimiter = { delimiter: "'" | '"' | "`"; backslashCount: number };
 
-function findCredentialContainerEnd(text: string, start: number): number {
+function findCredentialContainerEnd(text: string, start: number, unclosedFallback?: number): number {
 	const closing = [text[start] === "[" ? "]" : "}"];
 	const escapedQuoteDelimiter = findEscapedQuoteDelimiter(text, start);
 	const lineFeedIndex = text.indexOf("\n", start);
@@ -1299,7 +1299,7 @@ function findCredentialContainerEnd(text: string, start: number): number {
 			if (closing.length === 0) return index + 1;
 		}
 	}
-	return unclosedEnd;
+	return unclosedFallback ?? unclosedEnd;
 }
 
 function findEscapedQuoteDelimiter(text: string, start: number): EscapedQuoteDelimiter | undefined {
@@ -1633,6 +1633,8 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 	};
 	const output: string[] = [];
 	const lines = text.split("\n");
+	let offsetLine = 0;
+	let lineOffset = 0;
 	let i = 0;
 
 	while (i < lines.length) {
@@ -1693,32 +1695,22 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 							// This line opens a container; preserve the line and redact contents
 							const openBracket = content.trim()[0];
 							const closeBracket = openBracket === "[" ? "]" : "}";
+							// Reuse the quote-aware scanner. A diff prefix can prevent the later
+							// assignment pass from seeing this container, so mask the closing row too.
+							while (offsetLine < i) lineOffset += lines[offsetLine++].length + 1;
+							const start = lineOffset + continuationLine.indexOf(openBracket);
+							const end = findCredentialContainerEnd(text, start, text.length + 1);
 							output.push(continuationLine);
 							i += 1;
-
-							// Redact all lines inside the container until we find the closing bracket
-							let bracketDepth = 1;
-							while (i < lines.length && bracketDepth > 0) {
-								const containerLine = lines[i];
-								const containerDiffPrefix = /^[+-]/.test(containerLine) ? containerLine[0] : "";
-								const containerContent = containerLine.slice(containerDiffPrefix.length);
-								// Count brackets to track nesting
-								for (const char of containerContent) {
-									if (char === openBracket) {
-										bracketDepth += 1;
-									} else if (char === closeBracket) {
-										bracketDepth -= 1;
-									}
-								}
-
-								if (bracketDepth > 0) {
-									// Inside the container: redact the content
-									output.push(`${containerDiffPrefix}  «redacted»${containerLine.endsWith("\r") ? "\r" : ""}`);
-								} else {
-									// Closing bracket line: preserve it
-									output.push(containerLine);
-								}
-								i += 1;
+							let offset = lineOffset + continuationLine.length + 1;
+							while (i < lines.length && offset < end) {
+								const row = lines[i++];
+								const prefix = /^[+-]?[ \t]*/.exec(row)?.[0] ?? "";
+								const closing = end <= offset + row.length;
+								const emptyClose = closing && row.slice(prefix.length).trim() === closeBracket;
+								const value = emptyClose ? "" : "«redacted»";
+								output.push(`${prefix}${value}${closing ? closeBracket : ""}${row.endsWith("\r") ? "\r" : ""}`);
+								offset += row.length + 1;
 							}
 							continue;
 						}
