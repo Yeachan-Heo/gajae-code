@@ -1757,6 +1757,65 @@ test("read-only deletion persists its intent before unlinking and keeps the row 
 	expect(after.pendingDeletes ?? []).toEqual([]);
 });
 
+test("a retried deletion refuses a transcript replaced at the path and keeps its pending fingerprint", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	const sdkId = h.sdk().sessionId;
+	const file = h.sdk().sessionFile!;
+	await h.call("session.release", { sessionId });
+	const spy = vi.spyOn(SessionManager, "deleteManagedCandidate").mockImplementation(async () => {
+		const catalog = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+			sessions: Array<{ id: string }>;
+			pendingDeletes?: Array<{ id: string; sessionId?: string; transcriptFingerprint?: string }>;
+		};
+		expect(catalog.sessions.some(row => row.id === sessionId)).toBe(true);
+		expect(catalog.pendingDeletes).toEqual([expect.objectContaining({ id: sessionId, sessionId: sdkId })]);
+		throw new Error("simulated interruption");
+	});
+	try {
+		await expect(h.call("session.delete", { sessionId })).rejects.toThrow("simulated interruption");
+	} finally {
+		spy.mockRestore();
+	}
+	const originalBytes = await Bun.file(file).text();
+	const originalStat = await fs.stat(file);
+	const failed = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string; sessionId?: string; transcriptFingerprint?: string }>;
+	};
+	expect(failed.sessions.some(row => row.id === sessionId)).toBe(true);
+	expect(failed.pendingDeletes).toEqual([
+		expect.objectContaining({ id: sessionId, sessionId: sdkId, transcriptFingerprint: expect.any(String) }),
+	]);
+	const originalFingerprint = failed.pendingDeletes![0]!.transcriptFingerprint!;
+	const preserved = path.join(h.dataDir, "preserved-transcript.original");
+	await fs.rename(file, preserved);
+	await Bun.write(file, originalBytes);
+	const replacementStat = await fs.stat(file);
+	expect(replacementStat.ino).not.toBe(originalStat.ino);
+	expect(JSON.parse(originalBytes.slice(0, originalBytes.indexOf("\n"))).id).toBe(sdkId);
+	expect(await Bun.file(preserved).text()).toBe(originalBytes);
+	await expect(h.call("session.delete", { sessionId })).rejects.toThrow(
+		"Transcript changed since deletion was requested",
+	);
+	expect(await Bun.file(file).text()).toBe(originalBytes);
+	expect(await Bun.file(preserved).text()).toBe(originalBytes);
+	expect(h.snapshot().sessions.some(session => session.id === sessionId)).toBe(true);
+	const after = (await Bun.file(path.join(h.dataDir, "catalog.json")).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string; sessionId?: string; transcriptFingerprint?: string }>;
+	};
+	expect(after.sessions.some(row => row.id === sessionId)).toBe(true);
+	expect(after.pendingDeletes).toEqual([
+		expect.objectContaining({
+			id: sessionId,
+			sessionId: sdkId,
+			transcriptFingerprint: originalFingerprint,
+		}),
+	]);
+});
+
 test("a row whose transcript another surface removed can still be deleted", async () => {
 	const h = await fixture();
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });

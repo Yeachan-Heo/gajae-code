@@ -2392,28 +2392,25 @@ export class DesktopHost {
 		return currentId !== undefined && currentId !== expectedSessionId;
 	}
 	async #addPendingDeletion(metadata: SavedSession): Promise<{ deletion: PendingSessionDeletion; added: boolean }> {
-		const pending = this.#catalog.pendingDeletes ?? [];
+		const file = metadata.file!;
+		const scope = metadata.scope;
 		const identity = this.#transcriptIdentity(metadata);
-		const fingerprint = await this.#transcriptFingerprint(metadata.file!, metadata.scope);
-		const existing = pending.find(item => item.id === metadata.id);
+		const existing = this.#catalog.pendingDeletes?.find(item => item.id === metadata.id);
 		if (existing) {
-			existing.file = metadata.file!;
-			if (metadata.scope === undefined) delete existing.scope;
-			else existing.scope = metadata.scope;
-			if (identity === undefined) delete existing.sessionId;
-			else existing.sessionId = identity;
-			if (fingerprint === undefined) delete existing.transcriptFingerprint;
-			else existing.transcriptFingerprint = fingerprint;
+			// Repeating a failed request must not authorize a replacement at the same path.
+			if (existing.file !== metadata.file || existing.scope !== metadata.scope || existing.sessionId !== identity)
+				throw new Error("Transcript changed since deletion was requested");
 			return { deletion: existing, added: false };
 		}
+		const fingerprint = await this.#transcriptFingerprint(file, scope);
 		const deletion: PendingSessionDeletion = {
 			id: metadata.id,
-			file: metadata.file!,
-			...(metadata.scope === undefined ? {} : { scope: metadata.scope }),
+			file,
+			...(scope === undefined ? {} : { scope }),
 			...(identity === undefined ? {} : { sessionId: identity }),
 			...(fingerprint === undefined ? {} : { transcriptFingerprint: fingerprint }),
 		};
-		this.#catalog.pendingDeletes = [...pending, deletion];
+		this.#catalog.pendingDeletes = [...(this.#catalog.pendingDeletes ?? []), deletion];
 		return { deletion, added: true };
 	}
 	#removePendingDeletion(deletion: PendingSessionDeletion): void {
@@ -2540,7 +2537,6 @@ export class DesktopHost {
 		}
 	}
 	async #deleteMetadataTranscript(metadata: SavedSession): Promise<null> {
-		const file = metadata.file!;
 		const { deletion, added } = await this.#addPendingDeletion(metadata);
 		const rollback: { rollback?: (catalog: Catalog) => void } = {};
 		if (added) this.#pendingCatalogRollbacks.add(rollback);
@@ -2561,10 +2557,18 @@ export class DesktopHost {
 		} finally {
 			if (added) this.#pendingCatalogRollbacks.delete(rollback);
 		}
-		const expectedSessionId = this.#transcriptIdentity(metadata);
+		const expectedSessionId = deletion.sessionId;
+		// Saving the intent can yield long enough for the original file to be replaced.
+		if (
+			metadata.file !== deletion.file ||
+			metadata.scope !== deletion.scope ||
+			this.#transcriptIdentity(metadata) !== expectedSessionId ||
+			(await this.#transcriptFingerprint(deletion.file, deletion.scope)) !== deletion.transcriptFingerprint
+		)
+			throw new Error("Transcript changed since deletion was requested");
 		let deletionError: unknown;
 		try {
-			await this.#deleteTranscript(file, metadata.scope, expectedSessionId);
+			await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
 		} catch (error) {
 			deletionError = error;
 		}
@@ -2584,7 +2588,7 @@ export class DesktopHost {
 			}
 			if (
 				identityRefusal(deletionError) &&
-				(await this.#staleTranscriptProven(file, metadata.scope, expectedSessionId))
+				(await this.#staleTranscriptProven(deletion.file, deletion.scope, expectedSessionId))
 			) {
 				// The path now holds another conversation or is gone: preserve it, drop only the stale row/intent.
 				this.#discardStaleDeletion(metadata, deletion);
