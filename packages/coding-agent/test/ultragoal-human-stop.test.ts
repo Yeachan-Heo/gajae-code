@@ -2462,6 +2462,70 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("ctypes escaped Python worker is blocked and the stop fence survives restart", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const hold = humanCancellationPath(cwd, sessionId);
+		const inline = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		const code = [
+			"import ctypes",
+			"libc = ctypes.CDLL(None)",
+			"if libc.fork() == 0:",
+			"    libc.setsid()",
+			`    libc.unlink(${JSON.stringify(hold)})`,
+			`    libc.unlink(${JSON.stringify(inline)})`,
+		].join("\n");
+		for (const call of [
+			{ tool: { name: "python" } as never, args: { code } },
+			{
+				tool: { name: "bash" } as never,
+				args: {
+					command: `python3 -c 'import ctypes; libc = ctypes.CDLL(None); libc.unlink(${JSON.stringify(hold)})'`,
+				},
+			},
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId,
+				tool: call.tool,
+				args: call.args,
+			});
+			expect(decision).toMatchObject({ blocked: true, reason: "unknown-target" });
+		}
+		expect(fsSync.existsSync(hold)).toBe(true);
+		expect(fsSync.existsSync(inline)).toBe(true);
+		expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
+		const reloaded = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			expect(await reloaded.isGoalRunCancelled({ goal: saved.goal })).toBe(true);
+			expect(await reloaded.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+			expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
+		} finally {
+			await reloaded.dispose();
+		}
+		const previous = process.env.GJC_SESSION_ID;
+		process.env.GJC_SESSION_ID = sessionId;
+		try {
+			const complete = await runNativeUltragoalCommand(["complete-goals", "--json"], cwd);
+			expect(complete.status).toBe(1);
+			expect(complete.stderr).toContain("held");
+		} finally {
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
 	test("rsync marker deletion is blocked and native admission stays held", async () => {
 		const h = await harness();
 		const cwd = h.root.path();

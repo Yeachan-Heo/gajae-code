@@ -2210,26 +2210,54 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 	}
 	code = code.replace(/\\\r?\n/g, " ");
 	const callableCode = `${code}\n${interpolatedCode}`.replace(/\\\r?\n/g, " ");
-	const subprocessMethods = "run|Popen|call|check_call|check_output|getoutput|getstatusoutput";
+	const subprocessMethods = "run|Popen|call|check_call|check_output|getoutput|getstatusoutput|fork_exec";
 	const osLaunchMethods = "popen|spawn[a-zA-Z_]*|exec[a-zA-Z_]*|posix_spawn[a-zA-Z_]*|forkpty|fork";
 	// asyncio spawns through its own module functions and through event-loop methods;
 	// both start a child outside the runner's process group.
 	const asyncioLaunchMethods = "create_subprocess_exec|create_subprocess_shell|subprocess_exec|subprocess_shell";
 	const subprocessModules = new Set<string>(["subprocess"]);
-	const osModules = new Set<string>(["os"]);
+	const osModules = new Set<string>(["os", "posix"]);
 	const asyncioModules = new Set<string>(["asyncio"]);
+	// Native FFI and alternate process modules can fork, detach, or invoke libc directly
+	// without passing through the tracked Python APIs above. Treat any use of their
+	// module attributes as opaque so an escaped worker cannot remove the stop fence.
+	const conservativeModules = new Set<string>(["multiprocessing", "pty", "ctypes", "_ctypes", "cffi"]);
+	type PythonLaunchModuleKind = "subprocess" | "os" | "asyncio" | "conservative";
+	const moduleKind = (moduleName: string): PythonLaunchModuleKind | undefined => {
+		if (moduleName === "subprocess" || moduleName === "_posixsubprocess") return "subprocess";
+		if (moduleName === "os" || moduleName === "posix") return "os";
+		if (moduleName === "asyncio") return "asyncio";
+		if (
+			moduleName === "multiprocessing" ||
+			moduleName === "pty" ||
+			moduleName === "ctypes" ||
+			moduleName.startsWith("ctypes.") ||
+			moduleName === "_ctypes" ||
+			moduleName === "cffi"
+		)
+			return "conservative";
+		return undefined;
+	};
 	for (const statement of code.split(/[;\n]/)) {
 		const imported = statement.trim().match(/^import\s+(.+)$/);
 		if (!imported) continue;
 		for (const part of (imported[1] ?? "").split(",")) {
 			const parsed = part.trim().match(/^([A-Za-z_][\w.]*)(?:\s+as\s+([A-Za-z_]\w*))?$/);
 			if (!parsed) continue;
-			const [, moduleName, alias] = parsed;
-			if (moduleName === "subprocess") subprocessModules.add(alias ?? "subprocess");
-			else if (moduleName === "os") osModules.add(alias ?? "os");
-			else if (moduleName === "asyncio") asyncioModules.add(alias ?? "asyncio");
+			const [, moduleName = "", alias] = parsed;
+			const kind = moduleKind(moduleName);
+			if (kind === "subprocess") subprocessModules.add(alias ?? moduleName);
+			else if (kind === "os") osModules.add(alias ?? moduleName);
+			else if (kind === "asyncio") asyncioModules.add(alias ?? moduleName);
+			else if (kind === "conservative") conservativeModules.add(alias ?? moduleName.split(".")[0]!);
 		}
 	}
+	if (
+		/\bconcurrent\s*\.\s*futures\s*\.\s*ProcessPoolExecutor\b|\bfrom\s+concurrent(?:\.futures)?\s+import\s+\(?[^\n;)]*ProcessPoolExecutor/.test(
+			callableCode,
+		)
+	)
+		unclassifiable = true;
 	for (const alias of subprocessModules) {
 		if (new RegExp(`\\b${alias}\\s*\\.\\s*(?:${subprocessMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
 		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\s*\\.\\s*(?:${subprocessMethods})\\b`).test(callableCode))
@@ -2246,11 +2274,17 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\s*\\.\\s*(?:${asyncioLaunchMethods})\\b`).test(callableCode))
 			unclassifiable = true;
 	}
+	for (const alias of conservativeModules) {
+		if (new RegExp(`\\b${alias}\\s*\\.`).test(callableCode)) unclassifiable = true;
+		if (new RegExp(`\\b[A-Za-z_]\\w*\\s*=\\s*${alias}\\b`).test(callableCode)) unclassifiable = true;
+	}
 	// A loop method (`loop.subprocess_exec(...)`) or a re-exported name reaches the same
 	// spawn without the module spelling, so any call by that name stays conservative.
 	if (new RegExp(`(?:^|[^\\w])(?:${asyncioLaunchMethods})\\s*\\(`, "m").test(callableCode)) unclassifiable = true;
-	for (const imported of code.matchAll(/\bfrom\s+(subprocess|os|asyncio)\s+import\s+(?:\(([^)]*)\)|([^;\n]+))/g)) {
-		const moduleName = imported[1];
+	for (const imported of code.matchAll(/\bfrom\s+([A-Za-z_][\w.]*)\s+import\s+(?:\(([^)]*)\)|([^;\n]+))/g)) {
+		const moduleName = imported[1] ?? "";
+		const kind = moduleKind(moduleName);
+		if (!kind) continue;
 		const names = imported[2] ?? imported[3] ?? "";
 		for (const item of names.split(",")) {
 			const parsed = item
@@ -2260,19 +2294,22 @@ function pythonSystemCallArguments(script: string): { starts: number[]; unclassi
 			if (!parsed) continue;
 			const [, importedName, alias] = parsed;
 			if (importedName === "*") {
-				if (moduleName === "subprocess") {
+				if (kind === "subprocess") {
 					if (new RegExp(`\\b(?:${subprocessMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
-				} else if (moduleName === "asyncio") {
+				} else if (kind === "asyncio") {
 					if (new RegExp(`\\b(?:${asyncioLaunchMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
-				} else if (new RegExp(`\\b(?:system|${osLaunchMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
+				} else if (kind === "conservative") unclassifiable = true;
+				else if (new RegExp(`\\b(?:system|${osLaunchMethods})\\s*\\(`).test(callableCode)) unclassifiable = true;
 				continue;
 			}
 			const isProcessLaunch =
-				moduleName === "subprocess"
+				kind === "subprocess"
 					? new RegExp(`^(?:${subprocessMethods})$`).test(importedName)
-					: moduleName === "asyncio"
+					: kind === "asyncio"
 						? new RegExp(`^(?:${asyncioLaunchMethods})$`).test(importedName)
-						: new RegExp(`^(?:system|${osLaunchMethods})$`).test(importedName);
+						: kind === "conservative"
+							? true
+							: new RegExp(`^(?:system|${osLaunchMethods})$`).test(importedName);
 			if (!isProcessLaunch) continue;
 			const localName = alias ?? importedName;
 			if (
@@ -4298,25 +4335,42 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 	}
 	if (BASH_CWD_CHANGE_COMMAND_RE.test(scanned.masked)) targets.unresolved = true;
 	for (const match of scanned.masked.matchAll(BASH_EXTENDED_WRITE_RE)) {
-		targets.explicitMutation = true;
 		const rawTarget = match[1] ?? "";
-		if (hasUnresolvedShellExpansion(rawTarget)) targets.unresolved = true;
+		if (hasUnresolvedShellExpansion(rawTarget)) {
+			targets.unresolved = true;
+			targets.explicitMutation = true;
+		}
 		const cleaned = cleanShellWord(rawTarget);
-		if (!cleaned) targets.unknown = true;
-		else if (!isDeviceSinkPath(cleaned)) addPath(targets, cleaned);
+		if (!cleaned) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+		} else if (!isDeviceSinkPath(cleaned)) {
+			targets.explicitMutation = true;
+			addPath(targets, cleaned);
+		}
 	}
 	for (const match of scanned.masked.matchAll(BASH_DD_OUTPUT_RE)) {
-		targets.explicitMutation = true;
 		const parts = shellWords(match[1] ?? "").map(cleanShellWord);
 		// Every `of=` counts: GNU dd honors the last one, so `of=/dev/null of=real.ts` writes real.ts.
 		const outputs = parts.filter(part => part.startsWith("of="));
-		if (outputs.length === 0) targets.unknown = true;
+		if (outputs.length === 0) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+		}
 		for (const output of outputs) {
 			const rawOutput = output.slice(3);
-			if (hasUnresolvedShellExpansion(rawOutput)) targets.unresolved = true;
+			if (hasUnresolvedShellExpansion(rawOutput)) {
+				targets.unresolved = true;
+				targets.explicitMutation = true;
+			}
 			const outputPath = cleanShellWord(rawOutput);
-			if (!outputPath) targets.unknown = true;
-			else if (!isDeviceSinkPath(outputPath)) addPath(targets, outputPath);
+			if (!outputPath) {
+				targets.explicitMutation = true;
+				targets.unknown = true;
+			} else if (!isDeviceSinkPath(outputPath)) {
+				targets.explicitMutation = true;
+				addPath(targets, outputPath);
+			}
 		}
 	}
 	for (const match of scanned.dequoted.matchAll(BASH_IN_PLACE_MUTATION_COMMAND_RE)) {
@@ -4333,12 +4387,19 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 	for (const match of scanned.masked.matchAll(BASH_MUTATION_COMMAND_RE)) {
 		const redirected = match[2]?.trim();
 		if (!redirected) continue;
-		targets.explicitMutation = true;
-		if (hasUnresolvedShellExpansion(redirected)) targets.unresolved = true;
+		if (hasUnresolvedShellExpansion(redirected)) {
+			targets.unresolved = true;
+			targets.explicitMutation = true;
+		}
 		const cleaned = cleanShellWord(redirected);
 		// A capture that dequotes to nothing (e.g. `>" src.ts"`) is a truncated parse, not a safe no-op.
-		if (!cleaned) targets.unknown = true;
-		else if (!isDeviceSinkPath(cleaned)) addPath(targets, cleaned);
+		if (!cleaned) {
+			targets.explicitMutation = true;
+			targets.unknown = true;
+		} else if (!isDeviceSinkPath(cleaned)) {
+			targets.explicitMutation = true;
+			addPath(targets, cleaned);
+		}
 	}
 	for (const match of scanned.dequoted.matchAll(BASH_MUTATION_COMMAND_RE)) {
 		// Redirections are extracted from the quote-preserving syntax view above.
@@ -4714,19 +4775,23 @@ function collectPythonFileImportAliases(code: string): PythonFileImportAliases {
 	const direct = new Map<string, { module: PythonFileImportModule; name: string }>();
 	const modules = new Map<string, PythonFileImportModule>();
 	const star = new Set<PythonFileImportModule>();
-	const known = (value: string): value is PythonFileImportModule =>
-		value === "os" || value === "shutil" || value === "pathlib";
+	const known = (value: string): PythonFileImportModule | undefined => {
+		// CPython exposes the POSIX filesystem primitives through both `os` and `posix`.
+		const normalized = value === "posix" ? "os" : value;
+		return normalized === "os" || normalized === "shutil" || normalized === "pathlib" ? normalized : undefined;
+	};
 	for (const statement of sanitized.matchAll(/(?:^|[;\n])\s*import\s+([^\n;]+)/g)) {
 		for (const item of (statement[1] ?? "").split(",")) {
 			const match = /^\s*([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*$/.exec(item);
-			if (!match || !known(match[1] ?? "")) continue;
-			modules.set(match[2] ?? match[1]!, match[1] as PythonFileImportModule);
+			const module = match ? known(match[1] ?? "") : undefined;
+			if (!module) continue;
+			modules.set(match![2] ?? match![1]!, module);
 		}
 	}
 	for (const statement of sanitized.matchAll(
-		/(?:^|[;\n])\s*from\s+(os|shutil|pathlib)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
+		/(?:^|[;\n])\s*from\s+(os|posix|shutil|pathlib)\s+import\s+(?:\(([^)]*)\)|([^\n;]+))/g,
 	)) {
-		const module = statement[1] as PythonFileImportModule;
+		const module = known(statement[1] ?? "") as PythonFileImportModule;
 		for (const rawItem of (statement[2] ?? statement[3] ?? "").split(",")) {
 			const item = rawItem.trim();
 			if (!item) continue;

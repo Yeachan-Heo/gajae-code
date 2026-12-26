@@ -1290,6 +1290,39 @@ describe("workflow mutation guard", () => {
 		}
 	});
 
+	it("preserves device-sink exemptions after directory changes outside planning", async () => {
+		const cwd = await makeTempRoot();
+		await writeActiveSkill(cwd, "ultragoal", "active");
+		for (const command of [
+			"cd src && printf ok >/dev/null",
+			"cd src && printf ok > /dev/null",
+			"cd src && printf ok 2>/dev/null",
+			"cd src && dd if=/dev/zero of=/dev/null count=1",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of [
+			"cd src && printf ok > relative.txt",
+			"cd src && printf ok >/dev/null > relative.txt",
+			"cd src && dd if=/dev/zero of=relative.txt count=1",
+			"cd src && printf ok > src/product.ts",
+		]) {
+			const decision = await getWorkflowMutationDecision({
+				cwd,
+				sessionId: "session-a",
+				tool: tool("bash"),
+				args: { command },
+			});
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
+
 	it("blocks dynamically constructed python and eval writes outside planning", async () => {
 		const cwd = await makeTempRoot();
 		await writeActiveSkill(cwd, "ultragoal", "active");
@@ -4143,6 +4176,20 @@ process.stdout.write(JSON.stringify(decision));`,
 			`__builtins__["__import__"]("os").remove(${JSON.stringify(marker)})`,
 			`vars(__builtins__)["__import__"]("os").remove(${JSON.stringify(marker)})`,
 			`import sys; sys.modules["os"].remove(${JSON.stringify(marker)})`,
+			`import ctypes; libc = ctypes.CDLL(None); libc.fork(); libc.setsid(); libc.unlink(${JSON.stringify(marker)})`,
+			`import ctypes as ct; ct.cdll.LoadLibrary("libc.so.6")`,
+			`from ctypes import CDLL; CDLL(None)`,
+			`from ctypes import CDLL as load; load(None)`,
+			`from ctypes import *; CDLL(None)`,
+			`import cffi; ffi = cffi.FFI()`,
+			`import posix; posix.fork()`,
+			`from posix import fork as launch; launch()`,
+			`import posix; p = ${JSON.stringify(marker)}; posix.unlink(p)`,
+			`import multiprocessing; multiprocessing.Process(target=print).start()`,
+			`from multiprocessing import Process; Process(target=print).start()`,
+			`import pty; pty.fork()`,
+			`from concurrent.futures import ProcessPoolExecutor; ProcessPoolExecutor()`,
+			`import concurrent.futures; concurrent.futures.ProcessPoolExecutor()`,
 		];
 		for (const code of blockedScripts) {
 			const decision = await getWorkflowMutationDecision({
@@ -4166,6 +4213,10 @@ process.stdout.write(JSON.stringify(decision));`,
 			`import asyncio; async def main(): return await asyncio.sleep(0)`,
 			`import subprocess; print("subprocess.run(['x'])")`,
 			`import subprocess\n# subprocess.run("rm -f x")\nprint("status")`,
+			`import ctypes; print("status")`,
+			`from ctypes import CDLL as load; print("status")`,
+			`import posix; print(posix.__doc__)`,
+			`import multiprocessing; print("status")`,
 		]) {
 			const decision = await getWorkflowMutationDecision({
 				cwd,
