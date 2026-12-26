@@ -7037,6 +7037,51 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 		// A constructed session owns resources even if a later startup check fails.
 		hasSession = true;
+		// Register terminal cleanup before any startup check can throw so a rejected
+		// construction still unregisters the agent, retires owned jobs, and closes owned
+		// settings/auth storage through session disposal.
+		{
+			let cleanupPromise: Promise<void> | undefined;
+			const finishCleanup = async (): Promise<void> => {
+				if (cleanupPromise) return cleanupPromise;
+				const cleanup = (async () => {
+					const failures: unknown[] = [];
+					try {
+						agentRegistry.unregister(resolvedAgentId);
+						releaseCredentialDisabledSubscription();
+						releaseLocalProtocolOverride();
+					} catch (error) {
+						failures.push(error);
+					} finally {
+						try {
+							if (!options.parentTaskPrefix) {
+								retireOwnedRegistrationsForEndpoint(
+									AsyncJobManager.endpointIdOf(asyncJobManager) ?? asyncJobEndpointId,
+								);
+								AsyncJobManager.unregisterManager(asyncJobManager);
+							}
+						} catch (error) {
+							failures.push(error);
+						}
+						try {
+							await closeOwnedAuthStorage();
+						} catch (error) {
+							failures.push(error);
+						}
+						try {
+							await closeOwnedSettings();
+						} catch (error) {
+							failures.push(error);
+						}
+					}
+					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
+				})();
+				cleanupPromise = cleanup;
+				void cleanup.catch(() => {});
+				return cleanup;
+			};
+			session.registerToolSessionCleanup(finishCleanup);
+		}
 		// Empty-config grants can acquire session servers later, without a deferred starter.
 		// Their restores still belong to teardown, and must never disconnect a successor.
 		if (sessionMcpGrant) {
@@ -7218,50 +7263,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Attach the live session to the pre-registered ref so peers can route IRC
 		// messages here. Refresh sessionFile in case it was unavailable at pre-register
-		// time. The registered terminal cleanup below unregisters on teardown.
+		// time. The terminal cleanup registered on construction unregisters on teardown.
 		agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null);
-		{
-			let cleanupPromise: Promise<void> | undefined;
-			const finishCleanup = async (): Promise<void> => {
-				if (cleanupPromise) return cleanupPromise;
-				const cleanup = (async () => {
-					const failures: unknown[] = [];
-					try {
-						agentRegistry.unregister(resolvedAgentId);
-						releaseCredentialDisabledSubscription();
-						releaseLocalProtocolOverride();
-					} catch (error) {
-						failures.push(error);
-					} finally {
-						try {
-							if (!options.parentTaskPrefix) {
-								retireOwnedRegistrationsForEndpoint(
-									AsyncJobManager.endpointIdOf(asyncJobManager) ?? asyncJobEndpointId,
-								);
-								AsyncJobManager.unregisterManager(asyncJobManager);
-							}
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedAuthStorage();
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedSettings();
-						} catch (error) {
-							failures.push(error);
-						}
-					}
-					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
-				})();
-				cleanupPromise = cleanup;
-				void cleanup.catch(() => {});
-				return cleanup;
-			};
-			session.registerToolSessionCleanup(finishCleanup);
-		}
 
 		if (model?.api === "openai-codex-responses") {
 			const codexModel = model;

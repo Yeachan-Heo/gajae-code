@@ -215,11 +215,13 @@ async function createInterruptedTarget(input: {
 
 async function createSdkSessionWithManager(
 	manager: SessionManager,
-	settings: Settings,
+	settings: Settings | undefined,
 	options: {
 		preferredCredentialSelector?: { provider?: string; selector: AuthCredentialSelector; raw: string };
 		extensions?: ExtensionFactory[];
 		model?: Model<Api>;
+		agentRegistry?: AgentRegistry;
+		agentId?: string;
 	} = {},
 ): Promise<AgentSession> {
 	const created = await createAgentSession({
@@ -231,10 +233,10 @@ async function createSdkSessionWithManager(
 		agentDir: tempDir.path(),
 		authStorage,
 		modelRegistry,
-		settings,
+		...(settings ? { settings } : {}),
 		sessionManager: manager,
-		agentId: `materialization-recovery-${crypto.randomUUID()}`,
-		agentRegistry: new AgentRegistry(),
+		agentId: options.agentId ?? `materialization-recovery-${crypto.randomUUID()}`,
+		agentRegistry: options.agentRegistry ?? new AgentRegistry(),
 		disableExtensionDiscovery: true,
 		extensions: [
 			api => {
@@ -1579,6 +1581,62 @@ describe("SDK model-profile materialization recovery", () => {
 			}),
 		).rejects.toThrow("invalidated by a newer durable default write");
 		expect(raced).toBe(true);
+		expect(await Bun.file(target.file).text()).toBe(targetBefore);
+	});
+
+	it("releases the agent registry entry and owned settings when startup recovery fails closed", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const newChain = [selector(newHead), selector(newFallback)];
+		const setupSettings = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+		let target: { file: string; sessionId: string; target: AgentSession };
+		try {
+			target = await createInterruptedTarget({ settings: setupSettings, oldModel: oldHead, oldChain, newChain });
+		} finally {
+			await setupSettings.close();
+		}
+		const targetBefore = await Bun.file(target.file).text();
+		const agentRegistry = new AgentRegistry();
+		const agentId = `cleanup-recovery-${crypto.randomUUID()}`;
+		const loadedScopeSettings: Settings[] = [];
+		const originalLoadForScope = Settings.loadForScope.bind(Settings);
+		vi.spyOn(Settings, "loadForScope").mockImplementation(async options => {
+			const loaded = await originalLoadForScope(options);
+			if (
+				path.resolve(options.cwd) === path.resolve(tempDir.path()) &&
+				path.resolve(options.agentDir ?? "") === path.resolve(tempDir.path())
+			) {
+				loadedScopeSettings.push(loaded);
+			}
+			return loaded;
+		});
+		const manager = await SessionManager.open(target.file);
+		let raced = false;
+		await expect(
+			createSdkSessionWithManager(manager, undefined, {
+				agentRegistry,
+				agentId,
+				extensions: [
+					async () => {
+						if (raced) return;
+						raced = true;
+						const writer = await Settings.loadForScope({ cwd: tempDir.path(), agentDir: tempDir.path() });
+						try {
+							await writer.setGlobalModelRoleAndFlush("default", selector(oldHead));
+						} finally {
+							await writer.close();
+						}
+					},
+				],
+			}),
+		).rejects.toThrow("invalidated by a newer durable default write");
+		expect(raced).toBe(true);
+		expect(agentRegistry.get(agentId)).toBeUndefined();
+		expect(loadedScopeSettings.length).toBeGreaterThan(0);
+		expect(loadedScopeSettings[0]?.getStorage()).toBeNull();
 		expect(await Bun.file(target.file).text()).toBe(targetBefore);
 	});
 
