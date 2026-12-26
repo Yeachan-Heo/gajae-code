@@ -1043,7 +1043,7 @@ async function spillLargeResultToArtifact(
 
 	// Skip if tool already saved an artifact
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
-	if (existingMeta?.truncation?.artifactId) return result;
+	if (existingMeta?.truncation?.artifactId || existingMeta?.truncation?.artifactFailureDiagnostic) return result;
 
 	// Measure total text content
 	const textParts: string[] = [];
@@ -1203,6 +1203,9 @@ async function enforceInlineResultBackstop(
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	let artifactId = existingMeta?.truncation?.artifactId;
 	const artifactCapability = artifactCapabilityForContext(context);
+	if (!artifactId && existingMeta?.truncation?.artifactFailureDiagnostic) {
+		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+	}
 	if (!artifactId && artifactCapability) {
 		try {
 			artifactId = await artifactCapability.saveArtifact(fullText, toolName);
@@ -1232,7 +1235,9 @@ function inlineExcerpt(
 	let maxInlineBytes = cap;
 	if (!artifactId) {
 		// Mask before cutting so a partial secret cannot bypass downstream redaction.
-		for (const secret of plainSecrets ?? []) fullText = fullText.replaceAll(secret, "[REDACTED]");
+		for (const secret of plainSecrets?.toSorted((a, b) => b.length - a.length) ?? []) {
+			fullText = fullText.replaceAll(secret, "[REDACTED]");
+		}
 		// Include the failure notice in the budget, even for a tail-only excerpt.
 		maxInlineBytes = Math.max(0, Math.min(cap || Infinity, headBytes + tailBytes) - 256);
 	}

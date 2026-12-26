@@ -814,6 +814,7 @@ export class ArtifactManager {
 	 * @param id Artifact ID (numeric string)
 	 */
 	async getPath(id: string): Promise<string | null> {
+		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
 		if (this.#store) {
 			const artifact = await this.#captureManagedArtifact(id);
 			return artifact ? path.join(this.#dir, artifact.filename) : null;

@@ -6,7 +6,7 @@ import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 
 const secret = "persistence-test-secret-value";
-const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret} TAIL`);
+const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix TAIL`);
 const image = { type: "image", data: "YWJj", mimeType: "image/png" } as const;
 
 for (const [path, name, cap] of [
@@ -37,8 +37,10 @@ for (const [path, name, cap] of [
 					return Promise.resolve(outcome === "saved" ? "real-id" : undefined);
 				});
 				const previous = process.env.GJC_PERSISTENCE_TEST_SECRET;
+				const previousLong = process.env.GJC_PERSISTENCE_LONG_SECRET;
 				try {
 					process.env.GJC_PERSISTENCE_TEST_SECRET = secret;
+					process.env.GJC_PERSISTENCE_LONG_SECRET = `${secret}-sensitive-suffix`;
 					const result = await tool.execute("call", {}, undefined, undefined, {
 						settings: Settings.isolated({
 							"tools.artifactSpillThreshold": 1,
@@ -73,13 +75,15 @@ for (const [path, name, cap] of [
 						expect(block.text).toContain("Artifact storage failed");
 						expect(result.details?.meta.truncation.artifactId).toBeUndefined();
 						expect(JSON.stringify(result)).not.toMatch(
-							/artifact:\/\/|private\/session|persistence-test-secret-value/,
+							/artifact:\/\/|private\/session|persistence-test-secret-value|sensitive-suffix/,
 						);
 					}
 				} finally {
 					save.mockRestore();
 					if (previous === undefined) delete process.env.GJC_PERSISTENCE_TEST_SECRET;
 					else process.env.GJC_PERSISTENCE_TEST_SECRET = previous;
+					if (previousLong === undefined) delete process.env.GJC_PERSISTENCE_LONG_SECRET;
+					else process.env.GJC_PERSISTENCE_LONG_SECRET = previousLong;
 				}
 			});
 		}

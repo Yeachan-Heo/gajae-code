@@ -10790,6 +10790,8 @@ export class AgentSession {
 
 	async #spillOversizedToolResultBeforeAdmission(message: ToolResultMessage): Promise<void> {
 		if (!this.settings.get("tools.preAdmissionArtifactSpill")) return;
+		// A failed spill already replaced the original with an excerpt. Never advertise that excerpt as the full output.
+		if (message.details?.meta?.truncation?.artifactFailureDiagnostic) return;
 
 		const textParts = message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
 		if (textParts.length === 0) return;
