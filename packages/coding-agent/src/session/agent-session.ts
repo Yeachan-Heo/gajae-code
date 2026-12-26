@@ -175,6 +175,11 @@ import {
 	STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE,
 } from "@gajae-code/ai/utils/fallback-transport";
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import {
+	isLocalDispatchRefusalError,
+	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
 import { withAcpWorkspace } from "./acp-workspace";
@@ -192,6 +197,7 @@ import {
 } from "./btw-contract";
 import { type BtwMainObservation, type BtwPrefixCandidate, BtwPrefixLedger } from "./btw-prefix-ledger";
 import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projection";
+import { composeProviderDispatchCallbacks, createProviderSendFreshness } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 import {
@@ -255,6 +261,7 @@ import {
 	hasFsCode,
 	isEacces,
 	isEnoent,
+	isLocalModelRefusal,
 	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
@@ -2161,7 +2168,19 @@ interface BtwPrefixScopeState {
 	instruction: string;
 }
 
-type BtwAttemptEnd = { kind: "done" } | { kind: "failed"; message: string } | { kind: "incomplete" };
+type BtwAttemptEnd =
+	| { kind: "done" }
+	| { kind: "failed"; message: string; localRefusal?: boolean; errorCode?: string }
+	| { kind: "incomplete" };
+
+function isModelUnavailableDispatchRefusal(error: unknown): boolean {
+	return (
+		isLocalDispatchRefusalError(error) &&
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: unknown }).code === "model_unavailable"
+	);
+}
 
 /** Detached copy of a provider dispatch: fresh headers and a copied body, so a hook cannot alter the original frame. */
 function copyProviderDispatch(dispatch: ProviderDispatch): ProviderDispatch {
@@ -31768,12 +31787,14 @@ export class AgentSession {
 				throw new Error(`No API key for ${model.provider}`);
 			}
 
+			const handoffFreshness = createProviderSendFreshness(this.#modelRegistry, model, this.credentialSessionId);
 			const handoffText = await generateHandoff(
 				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
 				model,
 				apiKey,
 				{
 					...this.#maintenanceProviderTransport(),
+					...(handoffFreshness ? { onProviderDispatch: handoffFreshness } : {}),
 					authCredentialType: this.#modelRegistry.getSessionCredentialType(
 						model.provider,
 						this.credentialSessionId,
@@ -34198,6 +34219,8 @@ export class AgentSession {
 			}
 
 			attemptedCredentials.push(apiKey);
+			const freshness = createProviderSendFreshness(this.#modelRegistry, candidate, this.credentialSessionId);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
 				const liveProviderContext =
 					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
@@ -34214,8 +34237,10 @@ export class AgentSession {
 						candidate.provider,
 						this.credentialSessionId,
 					),
+					...(onProviderDispatch ? { onProviderDispatch } : {}),
 				});
 			} catch (error) {
+				if (isLocalDispatchRefusalError(error)) throw error;
 				if (error instanceof SummarizationRefusedError) {
 					// A refused summarization call is deterministic for this history, so
 					// retrying the same candidate only re-bills the context. Walk to the
@@ -34789,6 +34814,12 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
+							const freshness = createProviderSendFreshness(
+								this.#modelRegistry,
+								candidate,
+								this.credentialSessionId,
+							);
+							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
 							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
@@ -34806,10 +34837,22 @@ export class AgentSession {
 									candidate.provider,
 									this.credentialSessionId,
 								),
+								...(onProviderDispatch ? { onProviderDispatch } : {}),
 							});
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
+								throw error;
+							}
+							if (isLocalDispatchRefusalError(error)) {
+								lastError = error;
+								recordCandidateFailure(
+									candidate,
+									(error as Error).message,
+									error,
+									"provider_error",
+									triedApiKeys,
+								);
 								throw error;
 							}
 
@@ -35327,6 +35370,7 @@ export class AgentSession {
 	}
 
 	#isRetryableError(message: AssistantMessage): boolean {
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return false;
 		if (isTerminalCodexProviderFailure(message)) return false;
 		if (this.#isTerminalProviderFirstEventTimeout(message)) return false;
 		if (message.errorMessage?.startsWith("Model fallback chain exhausted;")) return false;
@@ -35488,6 +35532,7 @@ export class AgentSession {
 	#classifyErrorForRetry(message: AssistantMessage): RetryErrorClassification {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return "terminal";
 		if (message.stopReason !== "error") return "none";
+		if (isLocalDispatchRefusalMessage(message)) return "terminal";
 		if (message.errorKind === "provider_safety_stop") return "terminal";
 		// A decode loop is deterministic for the submitted context: replaying the
 		// identical conversation re-trips the guard and re-bills the full context.
@@ -36256,6 +36301,7 @@ export class AgentSession {
 		// disable the terminal-403 guard in `#markFailedCredential`.
 	): FallbackTrigger | undefined {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return undefined;
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return undefined;
 		if (message.stopReason === "error" && message.errorKind === "provider_safety_stop") return undefined;
 		if (classifyContextOverflow(message, transportFailure, this.model?.contextWindow ?? 0)) return undefined;
 		const transport = classifyFallbackTrigger(transportFailure ?? { status: message.errorStatus });
@@ -36891,6 +36937,9 @@ export class AgentSession {
 			this.settings.has("retry.maxRetries") ||
 			this.settings.has("retry.baseDelayMs") ||
 			this.settings.has("retry.maxDelayMs");
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) {
+			return managedOutcome ? { type: "terminal", terminal: { stopReason: "error", messages: [message] } } : false;
+		}
 		const classification = this.#classifyErrorForRetry(message);
 		const localSnapshot = classification === "local_snapshot";
 		const localBufferOverflow = classification === "local_buffer_overflow";
@@ -38768,11 +38817,11 @@ export class AgentSession {
 		const existing = baseOptions.onProviderDispatch;
 		const observed: SimpleStreamOptions = {
 			...baseOptions,
-			onProviderDispatch: (dispatch: ProviderDispatch) => {
+			onProviderDispatch: async (dispatch: ProviderDispatch) => {
 				const callerCopy = existing ? copyProviderDispatch(dispatch) : undefined;
 				// The observation never throws; the caller's hook may, and that veto must propagate.
 				observation.onProviderDispatch(dispatch);
-				if (existing && callerCopy) existing(callerCopy);
+				if (existing && callerCopy) await existing(callerCopy);
 			},
 		};
 		let stream: AssistantMessageEventStream;
@@ -38919,10 +38968,13 @@ export class AgentSession {
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
+			const freshness = createProviderSendFreshness(this.#modelRegistry, model, this.credentialSessionId);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+			const streamOptions = onProviderDispatch ? { ...options, onProviderDispatch } : options;
 			for await (const event of streamSimple(
 				model,
 				context,
-				withAcpWorkspace(model, options, this.sessionManager),
+				withAcpWorkspace(model, streamOptions, this.sessionManager),
 			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
@@ -38931,6 +38983,13 @@ export class AgentSession {
 					assistantMessage = event.message;
 					break;
 				} else if (event.type === "error") {
+					if (
+						isLocalModelRefusal(event.error) &&
+						event.error.errorKind === "local_dispatch_refusal" &&
+						event.error.errorCode === "model_unavailable"
+					) {
+						throw localDispatchRefusalErrorFromMessage(event.error);
+					}
 					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
 				}
 			}
@@ -39121,14 +39180,28 @@ export class AgentSession {
 					if (!replyText) appendText(btwFinalText(event.message));
 					return { kind: "done" };
 				} else if (event.type === "error") {
-					return { kind: "failed", message: event.error.errorMessage || "Ephemeral turn failed" };
+					const localRefusal =
+						isLocalModelRefusal(event.error) &&
+						event.error.errorKind === "local_dispatch_refusal" &&
+						event.error.errorCode === "model_unavailable";
+					return {
+						kind: "failed",
+						message: event.error.errorMessage || "Ephemeral turn failed",
+						...(localRefusal ? { localRefusal: true, errorCode: event.error.errorCode } : {}),
+					};
 				}
 			}
 			return { kind: "incomplete" };
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
+			const freshness = createProviderSendFreshness(this.#modelRegistry, scope.model, this.credentialSessionId);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+			const scoped = withAcpWorkspace(
+				scope.model,
+				{ ...options, ...(onProviderDispatch ? { onProviderDispatch } : {}) },
+				this.sessionManager,
+			);
 			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
 			const consumption = consume(iterator);
 			attempts.push({ iterator, consumption });
@@ -39166,7 +39239,15 @@ export class AgentSession {
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
-			if (end.kind === "failed") throw new Error(end.message);
+			if (end.kind === "failed") {
+				if (end.localRefusal) {
+					throw localDispatchRefusalErrorFromMessage({
+						errorMessage: end.message,
+						errorCode: end.errorCode,
+					});
+				}
+				throw new Error(end.message);
+			}
 			if (end.kind !== "done") throw new Error("Ephemeral turn ended without a final message");
 		};
 		// Returns true when the prefix-preserving request produced the answer; false means no text was
@@ -39220,11 +39301,17 @@ export class AgentSession {
 				end = await runAttempt(context, options);
 			} catch (error) {
 				// Caller cancellation, timeouts and partial output keep the original error contract.
-				if (requestSignal.aborted || replyText.trim()) throw error;
+				if (requestSignal.aborted || replyText.trim() || isModelUnavailableDispatchRefusal(error)) throw error;
 				logger.debug("BTW prefix fallback", { reason: candidate.rejectionReason() ?? "provider_failure" });
 				return false;
 			}
 			requestSignal.throwIfAborted();
+			if (end.kind === "failed" && end.localRefusal) {
+				throw localDispatchRefusalErrorFromMessage({
+					errorMessage: end.message,
+					errorCode: end.errorCode,
+				});
+			}
 			if (replyText.trim()) {
 				if (end.kind === "failed") throw new Error(end.message);
 				if (end.kind === "incomplete") throw new Error("Ephemeral turn ended without a final message");
@@ -41095,8 +41182,10 @@ export class AgentSession {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
+				const branchFreshness = createProviderSendFreshness(this.#modelRegistry, model, this.credentialSessionId);
 				const result = await generateBranchSummary(entriesToSummarize, {
 					...this.#maintenanceProviderTransport(),
+					...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),
 					authCredentialType: this.#modelRegistry.getSessionCredentialType(
 						model.provider,
 						this.credentialSessionId,

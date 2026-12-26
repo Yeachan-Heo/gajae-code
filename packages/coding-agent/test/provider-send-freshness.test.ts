@@ -1,0 +1,202 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AssistantMessage } from "@gajae-code/ai";
+import { markLocalModelRefusal } from "@gajae-code/utils";
+import { ModelRegistry } from "../src/config/model-registry";
+import { providerFailureFromAgentEnd } from "../src/sdk/host/session-runtime";
+import { failedPromptOutcome } from "../src/sdk/prompt-failure";
+import { AuthStorage } from "../src/session/auth-storage";
+import { createProviderSendFreshness } from "../src/session/provider-send-freshness";
+import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE, ModelUnavailableError } from "../src/setup/model-onboarding-guidance";
+
+const provider = "freshness-test";
+const modelId = "fresh-model";
+
+function modelsConfig(baseUrl: string): string {
+	return JSON.stringify({
+		providers: {
+			[provider]: {
+				baseUrl,
+				api: "openai-responses",
+				credential: "store",
+				models: [{ id: modelId }],
+			},
+		},
+	});
+}
+
+const dispatch = {
+	api: "openai-responses" as const,
+	url: "https://example.test/v1/responses",
+	method: "POST",
+	headers: new Headers(),
+	body: "{}",
+};
+
+describe("provider send freshness fence", () => {
+	const dirs: string[] = [];
+	const authStorages: AuthStorage[] = [];
+
+	afterEach(() => {
+		for (const auth of authStorages.splice(0)) auth.close();
+		for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	async function setup(): Promise<{ registry: ModelRegistry; modelsPath: string; authStorage: AuthStorage }> {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-provider-freshness-"));
+		dirs.push(dir);
+		const modelsPath = path.join(dir, "models.yml");
+		fs.writeFileSync(modelsPath, modelsConfig("https://example.test/v1"));
+		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+		authStorages.push(authStorage);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		await registry.refresh("offline");
+		return { registry, modelsPath, authStorage };
+	}
+
+	test("waits for a pending commit, then refuses a superseded catalog row", async () => {
+		const { registry, modelsPath } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId);
+		expect(model).toBeDefined();
+		expect(registry.isCatalogModel(model!)).toBe(true);
+		const freshness = createProviderSendFreshness(registry, model!, undefined);
+		expect(freshness).toBeDefined();
+		await freshness!(dispatch);
+
+		fs.writeFileSync(modelsPath, modelsConfig("https://changed.example.test/v1"));
+		const gate = Promise.withResolvers<void>();
+		const pendingRefresh = registry.refresh("offline", undefined, gate.promise);
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+
+		let settled = false;
+		const verdict = Promise.resolve(freshness!(dispatch)).then(
+			() => {
+				settled = true;
+				return undefined;
+			},
+			(error: unknown) => {
+				settled = true;
+				return error;
+			},
+		);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+
+		gate.resolve();
+		await pendingRefresh;
+		const error = (await verdict) as Error;
+		expect(error).toBeInstanceOf(ModelUnavailableError);
+		expect(error).toMatchObject({ code: "model_unavailable", errorKind: "local_dispatch_refusal" });
+		expect(error.message).toContain(`${provider}/${modelId}`);
+	});
+
+	test("refuses after a failed saved-model commit", async () => {
+		const { registry, modelsPath } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+
+		fs.writeFileSync(modelsPath, "{ not valid yaml or json");
+		await registry.refresh("offline", undefined, Promise.resolve());
+		expect(registry.hasFailedSavedModelCommit()).toBe(true);
+		await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+	});
+
+	test("refuses a same-definition credential-only rotation before dispatch", async () => {
+		const { registry, authStorage } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		await authStorage.set(provider, { type: "api_key", key: "first-key" });
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+		await freshness(dispatch);
+
+		await authStorage.set(provider, { type: "api_key", key: "rotated-key" });
+		await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+	});
+
+	test("captures credential generation before a pending saved-model commit settles", async () => {
+		const { registry, authStorage } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		await authStorage.set(provider, { type: "api_key", key: "first-key" });
+		await registry.refresh("offline");
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+
+		const gate = Promise.withResolvers<void>();
+		const pendingRefresh = registry.refresh("offline", undefined, gate.promise);
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+		await authStorage.set(provider, { type: "api_key", key: "rotated-key" });
+
+		let settled = false;
+		const verdict = Promise.resolve(freshness(dispatch)).then(
+			() => {
+				settled = true;
+				return undefined;
+			},
+			(error: unknown) => {
+				settled = true;
+				return error;
+			},
+		);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		gate.resolve();
+		await pendingRefresh;
+		await expect(verdict).resolves.toBeInstanceOf(ModelUnavailableError);
+	});
+
+	test("leaves models this registry never published untouched", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const custom = { ...model, id: "custom-model" };
+		expect(createProviderSendFreshness(registry, custom, undefined)).toBeUndefined();
+	});
+
+	test("classifies only locally marked model_unavailable refusals as agent_runtime", () => {
+		const local = {
+			role: "assistant",
+			content: [],
+			api: "openai-responses",
+			provider,
+			model: modelId,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "Provider configuration changed.",
+			errorKind: "local_dispatch_refusal",
+			errorCode: "model_unavailable",
+			timestamp: 1,
+		} as AssistantMessage;
+		markLocalModelRefusal(local);
+
+		const published = providerFailureFromAgentEnd({ messages: [local] });
+		expect(published).toMatchObject({
+			code: "model_unavailable",
+			message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+			localRefusal: true,
+		});
+		const outcome = failedPromptOutcome({
+			code: "prompt_failed",
+			provenance: "agent_failed",
+			providerCode: "model_unavailable",
+			localRefusal: true,
+			evidence: {},
+		});
+		expect(outcome.category).toBe("agent_runtime");
+
+		const spoofed = providerFailureFromAgentEnd({ messages: [{ ...local }] });
+		expect(spoofed?.code).toBe("provider_rejected");
+		const spoofedOutcome = failedPromptOutcome({
+			code: "prompt_failed",
+			provenance: "agent_failed",
+			providerCode: "model_unavailable",
+			evidence: {},
+		});
+		expect(spoofedOutcome.category).toBe("unknown");
+	});
+});

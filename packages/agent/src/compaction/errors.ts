@@ -13,6 +13,7 @@
 
 import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai";
 import { isProviderSafetyStopAuthenticated } from "@gajae-code/ai/agent-runtime";
+import { isLocalDispatchRefusalMessage, markLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
 
 export class CompactionCancelledError extends Error {
 	readonly name = "CompactionCancelledError" as const;
@@ -40,14 +41,28 @@ export class SummarizationProviderError extends Error {
 	readonly errorStatus: number | undefined;
 	/** Revalidated closed-vocabulary provider diagnostic, when the adapter minted one. */
 	readonly providerDiagnostic: ProviderDiagnostic | undefined;
+	/** Local dispatch refusal provenance, when the rollout never reached the provider. */
+	readonly errorKind: AssistantMessage["errorKind"];
+	/** Closed local error code carried with a dispatch refusal. */
+	readonly errorCode: string | undefined;
 
-	constructor(stage: string, response: Pick<AssistantMessage, "errorMessage" | "errorStatus" | "providerDiagnostic">) {
+	constructor(
+		stage: string,
+		response: Pick<
+			AssistantMessage,
+			"errorMessage" | "errorStatus" | "providerDiagnostic" | "errorKind" | "errorCode"
+		>,
+	) {
 		super(`${stage} failed: ${response.errorMessage || "Unknown error"}`);
 		this.errorStatus =
 			typeof response.errorStatus === "number" && Number.isInteger(response.errorStatus)
 				? response.errorStatus
 				: undefined;
 		this.providerDiagnostic = sanitizeProviderDiagnostic(response.providerDiagnostic);
+		const localDispatchRefusal = isLocalDispatchRefusalMessage(response);
+		this.errorKind = localDispatchRefusal ? response.errorKind : undefined;
+		this.errorCode = localDispatchRefusal ? response.errorCode : undefined;
+		if (localDispatchRefusal) markLocalDispatchRefusalError(this);
 	}
 }
 

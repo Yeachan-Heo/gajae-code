@@ -27,6 +27,12 @@ import type {
 } from "../types";
 import { stripCredentialIds } from "../utils/credential-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
+import {
+	invokeProviderDispatch,
+	isLocalDispatchRefusalError,
+	localDispatchRefusalMessage,
+	markLocalDispatchRefusal,
+} from "../utils/provider-dispatch";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
@@ -42,6 +48,7 @@ const NON_WIRE_KEYS = new Set<keyof SimpleStreamOptions>([
 	"credentialId",
 	"onStreamCreated",
 	"fetch",
+	"onProviderDispatch",
 	"onPayload",
 	"onPayloadObserved",
 	"onResponse",
@@ -208,6 +215,26 @@ export function streamPiNative<TApi extends Api>(
 			// is the exact tool/choice admission payload for the agent loop.
 			options?.onPayloadObserved?.(requestBody, model as Model<Api>, options.attemptScope, signal);
 			const body = JSON.stringify(requestBody);
+			try {
+				await invokeProviderDispatch(options?.onProviderDispatch, {
+					api: model.api,
+					url,
+					method: "POST",
+					headers: new Headers(headers),
+					body,
+				});
+			} catch (dispatchError) {
+				if (isLocalDispatchRefusalError(dispatchError)) {
+					const output = makeSyntheticAssistant(model as Model<Api>);
+					output.stopReason = "error";
+					output.errorMessage = localDispatchRefusalMessage(dispatchError);
+					markLocalDispatchRefusal(output, dispatchError);
+					stream.push({ type: "error", reason: "error", error: output });
+					stream.end();
+					return;
+				}
+				throw dispatchError;
+			}
 
 			response = await fetchImpl(url, { method: "POST", headers, body, signal });
 			if (!response.ok) {

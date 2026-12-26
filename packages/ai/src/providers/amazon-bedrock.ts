@@ -42,6 +42,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { appendRawHttpRequestDumpFor400, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import { flattenToolRootCombinators, toolWireSchema } from "../utils/schema";
 import {
@@ -339,14 +340,25 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				);
 				const retryBodyText = JSON.stringify(commandInput);
 				const retryBody = new TextEncoder().encode(retryBodyText);
+				const retryHeaders = await buildRequestHeaders(retryBody);
 				if (rawRequestDump) rawRequestDump.body = commandInput;
 				return fetchWithRetry(url, {
 					method: "POST",
-					headers: await buildRequestHeaders(retryBody),
+					headers: retryHeaders,
 					body: retryBody,
 					redirect: "error",
 					signal: options.signal,
 					maxAttempts: 1,
+					prepareInit: async () => {
+						await invokeProviderDispatch(options.onProviderDispatch, {
+							api: model.api,
+							url,
+							method: "POST",
+							headers: new Headers(retryHeaders),
+							body: retryBodyText,
+						});
+						return {};
+					},
 				});
 			};
 
@@ -357,6 +369,16 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				redirect: "error",
 				signal: options.signal,
 				maxAttempts: resolveRetryBudget(options.requestMaxRetries, 4) + 1,
+				prepareInit: async () => {
+					await invokeProviderDispatch(options.onProviderDispatch, {
+						api: model.api,
+						url,
+						method: "POST",
+						headers: new Headers(requestHeaders),
+						body: bodyText,
+					});
+					return {};
+				},
 			});
 
 			if (!response.ok && sentForcedToolChoice) {
@@ -485,6 +507,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				delete (block as Block).partialJson;
 			}
 			output.stopReason = options.signal?.aborted ? "aborted" : "error";
+			markLocalDispatchRefusal(output, error);
 			output.errorStatus = extractHttpStatusFromError(error);
 			output.transportFailure = transportFailureFacts(error);
 			const baseMessage = error instanceof Error ? error.message : JSON.stringify(error);
