@@ -1949,6 +1949,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		const retireSession = async (session: SessionManager) => {
 			try {
 				await session.discardStaged();
+			} catch (error) {
+				logger.error("Cancelled subagent staging discard failed", { id, error });
 			} finally {
 				await session.close();
 			}
