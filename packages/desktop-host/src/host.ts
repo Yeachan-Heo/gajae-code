@@ -2485,7 +2485,8 @@ export class DesktopHost {
 			}
 			let deletionError: unknown;
 			try {
-				await this.#deleteTranscript(deletion.file, deletion.scope, deletion.sessionId);
+				if (currentFingerprint !== undefined)
+					await this.#deleteTranscript(deletion.file, deletion.scope, deletion.sessionId);
 			} catch (error) {
 				deletionError = error;
 			}
@@ -2565,9 +2566,10 @@ export class DesktopHost {
 			throw new Error("Transcript changed since deletion was requested");
 		let deletionError: unknown;
 		try {
-			// An interrupted request whose original file is gone can release its catalog row,
-			// but cannot authorize deletion of newly created files at the old path.
-			if (current !== undefined || added)
+			// Losing an observed original during persistence or retry never grants new
+			// deletion authority. A request that began absent keeps its managed cleanup
+			// contract across retries, but only while the path remains absent.
+			if (current !== undefined || (deletion.transcriptFingerprint === undefined && deletion.scope === "managed"))
 				await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
 		} catch (error) {
 			deletionError = error;

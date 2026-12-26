@@ -1825,6 +1825,31 @@ test.each([
 	},
 );
 
+test("losing the original during catalog persistence never dispatches a fresh transcript delete", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	const file = h.sdk().sessionFile!;
+	await h.call("session.release", { sessionId });
+	const catalog = path.join(h.dataDir, "catalog.json");
+	const rename = fs.rename;
+	let removed = false;
+	using _save = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		await rename(from, to);
+		if (to !== catalog || removed) return;
+		const saved = (await Bun.file(catalog).json()) as { pendingDeletes?: Array<{ id: string }> };
+		if (!saved.pendingDeletes?.some(item => item.id === sessionId)) return;
+		await fs.rename(file, `${file}.original`);
+		removed = true;
+	});
+	using deletion = vi.spyOn(SessionManager, "deleteManagedCandidate");
+	await h.call("session.delete", { sessionId });
+	expect(removed).toBe(true);
+	expect(deletion).not.toHaveBeenCalled();
+	expect(await Bun.file(`${file}.original`).exists()).toBe(true);
+	expect(h.snapshot().sessions.some(session => session.id === sessionId)).toBe(false);
+});
+
 test("a retried deletion clears the row when the original transcript vanished after failure", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
@@ -2049,6 +2074,30 @@ test("a row whose transcript another surface removed can still be deleted", asyn
 	expect(h.snapshot().sessions).toEqual([]);
 	const after: { sessions: unknown[] } = await Bun.file(path.join(h.dataDir, "catalog.json")).json();
 	expect(after.sessions).toEqual([]);
+});
+
+test("a missing transcript keeps its pending row until managed artifact cleanup succeeds", async () => {
+	const h = await fixture();
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const session = await h.call<DesktopSession>("session.create", { projectId: project.id });
+	const manager = h.created[0]!.session.sessionManager;
+	const transcript = manager.getSessionFile();
+	const artifacts = manager.getArtifactsDir();
+	if (!transcript || !artifacts) throw new Error("Expected managed transcript and artifact scope");
+	const retained = path.join(artifacts, "retained-output.txt");
+	await Bun.write(retained, "owned derived artifact");
+	await h.restart();
+	await fs.rm(transcript);
+	await fs.rename(artifacts, `${artifacts}.held`);
+	await Bun.write(artifacts, "not a directory");
+	await expect(h.call("session.delete", { sessionId: session.id })).rejects.toThrow("not a directory");
+	expect(h.snapshot().sessions.some(row => row.id === session.id)).toBe(true);
+	expect(await Bun.file(artifacts).text()).toBe("not a directory");
+	await fs.unlink(artifacts);
+	await fs.rename(`${artifacts}.held`, artifacts);
+	await h.call("session.delete", { sessionId: session.id });
+	expect(await Bun.file(retained).exists()).toBe(false);
+	expect(h.snapshot().sessions).toEqual([]);
 });
 
 test("deleting an unopened missing transcript also removes its SDK artifact directory", async () => {
