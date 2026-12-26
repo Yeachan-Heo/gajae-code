@@ -647,6 +647,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
+import { markManagedAppendIdentityMismatchNoticed } from "./internal/managed-session-storage";
 import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
@@ -7579,6 +7580,7 @@ export class AgentSession {
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
 		this.sessionManager.bindAgentSession();
+		this.#installPersistErrorObserver();
 		this.#confineNetworkMode = config.confineNetworkMode;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
@@ -10085,6 +10087,33 @@ export class AgentSession {
 			return;
 		}
 		this.#emit({ type: "notice", level, message, source });
+	}
+
+	/**
+	 * Warn the operator when the transcript stops accepting writes. The append
+	 * fence rejects pre-write, so a managed ownership loss otherwise leaves the
+	 * session running with no persisted record and no visible reason.
+	 */
+	#persistErrorObserverDisposers = new WeakMap<SessionManager, () => void>();
+
+	#detachPersistErrorObserver(manager: SessionManager): void {
+		this.#persistErrorObserverDisposers.get(manager)?.();
+		this.#persistErrorObserverDisposers.delete(manager);
+	}
+
+	#installPersistErrorObserver(): void {
+		this.#detachPersistErrorObserver(this.sessionManager);
+		const detach = this.sessionManager.setPersistErrorObserver(error => {
+			// Structural check: this callback can run before the error class binding is
+			// usable in every entry path, and the typed code is the published contract.
+			const rejection = error as { code?: unknown; operatorMessage?: unknown };
+			if (rejection.code !== "managed_append_identity_mismatch") return false;
+			if (typeof rejection.operatorMessage !== "string") return false;
+			this.emitNotice("error", rejection.operatorMessage, "session-persistence");
+			markManagedAppendIdentityMismatchNoticed(error);
+			return true;
+		});
+		this.#persistErrorObserverDisposers.set(this.sessionManager, detach);
 	}
 
 	/**
@@ -15651,6 +15680,8 @@ export class AgentSession {
 			logger.warn("Session manager close failed during dispose; continuing independent cleanup", {
 				error: String(error),
 			});
+		} finally {
+			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
 		const hindsightState = this.getHindsightSessionState();
@@ -27035,6 +27066,7 @@ export class AgentSession {
 						throw new Error("Exact MCP control retirement changed before session adoption");
 					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
+					this.#installPersistErrorObserver();
 					adopted = true;
 					if (!exactRetirement) revokeExactMcpControls(this);
 					await exactRetirement?.commit();
@@ -27046,10 +27078,16 @@ export class AgentSession {
 					try {
 						await exactRetirement?.abort();
 					} catch (abortError) {
-						if (adopted) revokeExactMcpControls(this);
+						if (adopted) {
+							revokeExactMcpControls(this);
+							this.#detachPersistErrorObserver(previousManager);
+						}
 						throw abortError;
 					}
-					if (adopted) this.sessionManager = previousManager;
+					if (adopted) {
+						this.sessionManager = previousManager;
+						this.#installPersistErrorObserver();
+					}
 					const forkedFile = forkedManager.getSessionFile();
 					const cleanupErrors: unknown[] = [];
 					try {
@@ -27060,6 +27098,8 @@ export class AgentSession {
 						logger.warn("Bounded fork successor close failed after initialization failure", {
 							error: closeError instanceof Error ? closeError.message : String(closeError),
 						});
+					} finally {
+						this.#detachPersistErrorObserver(forkedManager);
 					}
 					if (forkedFile) {
 						try {
@@ -27088,6 +27128,8 @@ export class AgentSession {
 					logger.warn("Previous session close failed after bounded fork adoption", {
 						error: error instanceof Error ? error.message : String(error),
 					});
+				} finally {
+					this.#detachPersistErrorObserver(previousManager);
 				}
 				await this.#runToolSessionTransitionCleanups();
 			} else {

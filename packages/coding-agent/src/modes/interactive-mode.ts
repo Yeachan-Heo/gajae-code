@@ -58,6 +58,7 @@ import {
 	isSessionDisposalIncompleteError,
 } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
+import { isManagedAppendIdentityMismatchNoticed } from "../session/internal/managed-session-storage";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
@@ -2823,7 +2824,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			error.sessionId !== this.sessionManager.getSessionId() ||
 			!sessionFile
 		) {
-			this.showError(operatorErrorMessage(error));
+			if (!isManagedAppendIdentityMismatchNoticed(error)) this.showError(operatorErrorMessage(error));
 			return;
 		}
 		void this.handleResumeSession(sessionFile, {
