@@ -2,6 +2,63 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Changed
+
+- Google AI Ultra OAuth (`google-ai-ultra`) now defaults to the allowlisted `oh-my-pi` Desktop OAuth client (with optional `GOOGLE_AI_ULTRA_CLIENT_ID` / `GOOGLE_AI_ULTRA_SECRET` override) and is no longer marked `desktopHidden` in the provider auth catalog.
+
+### Fixed
+
+- Codex message conversion now keeps a local compaction summary message's text before replaying its native replacement history, so post-compaction turns do not lose the summary (#8669).
+
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Added repeatable `--only provider/model-id` to `bun run generate-models` to insert selected new models and report changes to existing entries without rewriting them (#7358).
+
+- Bundled Claude Opus 5.6 (`anthropic/claude-opus-5-6`, $4/$20 per MTok) and Claude Sonnet 5.6 (`anthropic/claude-sonnet-5-6`, $2/$10 per MTok) plus the documented Amazon Bedrock global inference profiles, with 1M context, 128K output, 5% cache-read pricing, always-on adaptive thinking, and medium default effort (#8720).
+
+- Anthropic on-demand compaction: `AnthropicOptions.compaction` (and `SimpleStreamOptions.anthropicCompaction`) sends `compaction: {type: "summarize", instructions}` with the `compact-2026-09-04` beta header on that request only, drops the fields the API rejects there (`stop_sequences`, `tool_choice`), returns the `compaction` block text as the response text, and maps `stop_reason: "compaction"` to `stop` instead of failing with "Unhandled stop reason". `supportsAnthropicOnDemandCompaction(modelId)` reports the documented models (Fable, Mythos, Opus 4.6+, Sonnet 4.6+, Haiku 5.5+).
+- A compaction request that ends on an assistant turn is sent as it is: the synthetic trailing `Continue.` user turn is not appended there, so the server-side summarizer never reads it as a user reply. Ordinary requests keep the marker.
+- The thinking-replay repair (retry without thinking after a rejected signature or mutated block) does not apply to compaction requests: their rejection reaches the caller so compaction can fall back to the local summary, and it never records the session-wide repair that would strip thinking from later ordinary turns.
+- The compaction response carries an `AssistantMessage.compaction` proof flag, set only when the raw stop reason was `compaction` or a `compaction` block actually streamed, so consumers can tell a real server-side summary from a plain `stop` answer.
+- A caller-supplied pre-built Anthropic `client` skips the client-level beta setup, so the `compact-2026-09-04` beta is now sent as a request-level `anthropic-beta` header on `messages.create`, merged with the injected client's own default betas (the SDK replaces same-name header values between sources, so the request-level value carries the client's defaults plus the compaction beta, each once); the built-client path keeps the beta in the client defaults without a request-level duplicate.
+- The proactive unreplayable-thinking rebuild (dropping every native thinking block before the request when the latest assistant turn would lose a thinking block on the wire) skips compaction requests, and a compaction request also never inherits the session-wide thinking replay repair scope: the request keeps the surviving signed thinking, and the server's rejection reaches compaction for the named local fallback. Ordinary requests keep both repairs unchanged.
+
+- Run independent completions with per-shard concurrency limits, ordered results and batch cancellation using `completeBatch`.
+
+- OpenAI Responses and OpenAI Codex requests support the opt-in `persistent` thinking level on `gpt-6.3-astra`: the request omits `reasoning.effort`, sends `reasoning.experimental.persistent.deadline: "24h"`, appends the hosted `{"type":"clock"}` tool, and relaxes the stream watchdog to the 24-hour deadline for persistent mode only.
+
+### Changed
+
+- Shared the tool-call intent field as `intent` (non-underscore) from the AI layer and added a model-support policy that suppresses it for DeepSeek models so DeepSeek cannot emit it as a standalone pseudo-tool call.
+- DSML/Venice intent-label detection now uses the shared `INTENT_FIELD` constant instead of literal `_i` markup.
+
+### Fixed
+
+- Request streamed function-call arguments on Google Vertex v1 for Gemini 3+ models (excluding Flash-Lite), assembling nested arguments, chunked strings, IDs, and thought signatures before completing each tool call. Handle valueless terminal `[]`/`{}` container markers without losing populated containers, including empty containers and root objects. Preserve opaque call IDs on the native Gemini Developer API along with signatures and call/response order across tool-result round trips. Reject truncated or malformed streamed arguments without emitting a completed tool call (#7188).
+
+- Repair DeepSeek `_i` intent pseudo-tool-calls in OpenAI-compatible streams: honor `tool_call.index` across parallel calls, merge a standalone `_i` call into an adjacent real call, infer an unambiguous tool from the argument shape, and never emit a generic `Tool _i not found` error (#7465).
+
+- Devin no longer sends a cancelled prompt when session creation finishes just after cancellation. Retrying also leaves other conversations with similar IDs running (#8374).
+
+- Whitespace-padded tool call names (for example `" bash "`) are no longer trimmed and normalized into a different dispatchable tool. Only the Harmony `functions.` namespace prefix is stripped, leaving caller-visible whitespace intact.
+
+- DeepSeek models behind any OpenAI-compatible host that does not strip chat-template tokens (for example an `opencodex` provider set to `api: openai-completions`), not only Venice, now report a wrapperless intent invocation leaked into text as `deepseek_malformed_tool_call` instead of ending the turn as a plain `stop`. The detector also matches the legacy `_i` field that resumed sessions still carry, and an intent value that contains a code span. The error code was renamed from `venice_deepseek_malformed_tool_call`. Orphan `</｜DSML｜ parameter>` stripping stays Venice-only.
+
+- Preserved broker-unserved provider credentials in local agent.db. Added `HybridAuthCredentialStore` to wrap the broker store and keep logins for providers the broker stores but does not serve in the local `agent.db`, recorded in a new `auth_broker_local_providers` table. Made `RemoteAuthCredentialStore` re-read the snapshot after each upload and throw `AuthBrokerUnservedProviderError` when none of the uploaded rows come back. (#7914)
+- Kept fallback provider names canonical across reloads and inventory, retained routing after partial removal, restored atomic provider-empty imports, and retained failed revocations unless a typed HTTP 404 confirms absence. Fixed the legacy marker schema migration; legacy records without a broker identity now stop startup with recovery guidance instead of being silently attributed to a broker.
+- Preserved interrupted upload intents without treating unrelated broker rows as success; ambiguous outcomes now require explicit broker-side recovery before relogin. Added served-row confirmation and durable fallback to provider-empty imports, and blocked hard logout while remote revocations remain pending.
+- Released upload intents after definitive pre-mutation authorization rejections, added atomic owner-scoped intent acquisition and completion across processes, and serialized local writes with provider-marker removal to prevent stale routes from hiding logins.
+- Kept fallback OAuth identity matching canonical, refreshed inventory routing across connections, and cleared routing after the last local credential is disabled. Persistent fallback pins now use portable identities, and SDK account removal accepts the negative IDs returned by account listing.
+- Released replacement intents when the initial snapshot read fails before any mutation. CLI logout accepts negative fallback IDs and clears matching pins before deletion. Failed SDK discovery closes both stores.
+- Kept mixed-version auth-broker replacement working: legacy clients still receive `{ok:true}`, head clients accept that legacy acknowledgment without stranding an upload intent, and route checks reserve upload intents in the same write transaction so a concurrent fallback cannot hide a served credential.
+- Provider-wide local logout now disables credentials and drops the broker-local marker in one transaction, so a crash cannot leave an empty marker that routes later logins to agent.db. Sequence-only custom credential stores remain valid broker databases: the broker incarnation falls back to the store's persistent cache slot and is rejected before binding only when the store cannot persist it.
+- Kept missing receipt rows after an accepted broker upload unresolved instead of routing them into local fallback, preventing a logout racing readback from resurrecting credentials locally. Fallback pin reconciliation now revalidates the captured pin-store identity and originally observed selector under the settings writer lock so a concurrent broker pin update is never overwritten or unset.
+- Added authoritative broker readback status so a proven provider pause after an accepted upload falls back locally with pending revocation tracking, while concurrent disables, legacy brokers, transport failures, and epoch mismatches stay unresolved. Deterministic local-inference preflight rejections now release their upload intent and allow a later retry.
+
 ## [0.23.4] - 2026-12-20
 
 ## [0.23.3] - 2026-12-19

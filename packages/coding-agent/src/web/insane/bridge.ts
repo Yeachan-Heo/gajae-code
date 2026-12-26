@@ -287,11 +287,6 @@ export function runEngineSubprocess(
 
 let probeCache: Promise<InsaneDependencyStatus> | null = null;
 
-/** Reset the probe cache between tests so probe state never leaks. */
-export function resetInsaneProbeCacheForTest(): void {
-	probeCache = null;
-}
-
 function runProbeCommand(cmd: string, args: string[], cwd?: string): Promise<boolean> {
 	return new Promise<boolean>(resolve => {
 		let settled = false;

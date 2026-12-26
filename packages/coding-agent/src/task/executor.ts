@@ -1245,9 +1245,11 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	const settings = options.settings ?? Settings.isolated();
 	const subagentSettings = createSubagentSettings(settings, options.inheritedServiceTier);
-	if (options.trustedPromptOnly) {
-		// A trusted-prompt child reads only local evidence: no URL reads through `read`.
+	if (options.trustedPromptOnly || agent.urlReads === "forbidden") {
+		// A trusted-prompt or URL-read-denied child reads only local evidence: no URL reads through `read`.
 		subagentSettings.set("fetch.enabled", false);
+	}
+	if (options.trustedPromptOnly) {
 		// Its context is the trusted prompt alone: no memory backend starts or injects prior-session memory.
 		subagentSettings.set("memory.backend", "off");
 		subagentSettings.set("memories.enabled", false);
@@ -1279,6 +1281,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 	// Add tools if specified
 	let toolNames: string[] | undefined;
+	const hasExplicitAgentToolAllowlist = Boolean(agent.tools && agent.tools.length > 0);
 	if (agent.tools && agent.tools.length > 0) {
 		toolNames = agent.tools;
 		// Auto-include task tool if spawns defined but task not in tools
@@ -1298,6 +1301,10 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 		expanded.push("bash");
 		toolNames = Array.from(new Set(expanded));
 	}
+	// A role agent's declared tool list is a strict session allowlist, not merely a
+	// built-in selection: inherited/plugin/conventional MCP and custom/extension tools
+	// outside the declaration must never register, activate, or dispatch.
+	const strictToolAllowlist = hasExplicitAgentToolAllowlist && toolNames ? [...toolNames] : undefined;
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
 	const sessionFile = subtaskSessionFile ?? null;
@@ -2308,6 +2315,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 							? { requestedModel, reason: modelSubstitutionWarning.reason }
 							: undefined,
 					toolNames,
+					strictToolAllowlist,
 					alwaysActiveToolNames: ircEnabled ? ["irc"] : undefined,
 					outputSchema,
 					requireYieldTool: true,

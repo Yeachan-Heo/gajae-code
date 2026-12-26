@@ -80,10 +80,3 @@ export function toDsnString(dsn: SentryDsn): string {
 	if (!parts) return "";
 	return `${parts.protocol}//${dsn.publicKey}@${dsn.host}${parts.prefix}/${dsn.projectId}`;
 }
-
-/** Omit the public key from diagnostics so configuration can be logged safely. */
-export function redactDsn(dsn: SentryDsn): string {
-	const parts = endpointParts(dsn);
-	if (!parts) return "<invalid dsn>";
-	return `${parts.protocol}//${dsn.host}/${dsn.projectId}`;
-}

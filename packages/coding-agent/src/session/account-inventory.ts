@@ -567,9 +567,6 @@ export function buildAccountInventorySnapshot(input: AccountInventoryInput): Acc
 	return { generatedAt: nowMs, generation: input.authStorage.getGeneration(), rows };
 }
 
-/** Short alias used by command/report callers. */
-export const buildAccountInventory = buildAccountInventorySnapshot;
-
 function applyStoredCheck(
 	rows: AccountInventoryRow[],
 	results: CredentialHealthResult[],
@@ -670,8 +667,6 @@ export async function checkAccountInventory(input: AccountInventoryInput): Promi
 	}
 	return snapshot;
 }
-
-export const checkAccountInventorySnapshot = checkAccountInventory;
 
 function selectorMatchesRemovedRow(
 	parsed: AuthCredentialSelector,

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -41,9 +41,18 @@ function baseInput(
 	return { enabled: true, send: makeSend(), ...over };
 }
 
+const agentDirs: string[] = [];
 function tempAgentDir(): string {
-	return fs.mkdtempSync(path.join(os.tmpdir(), "gjc-tg-redteam-"));
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-tg-redteam-"));
+	agentDirs.push(dir);
+	return dir;
 }
+
+// The daemons are never stopped and may persist into their agent dir after a test
+// returns, so the dirs are removed once the whole file has finished.
+afterAll(() => {
+	for (const dir of agentDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 /** Pin getAgentDir() to a temp dir so daemon persistence never touches ~/.gjc. */
 function setPrivateAgentDir(s: Settings, agentDir: string): Settings {

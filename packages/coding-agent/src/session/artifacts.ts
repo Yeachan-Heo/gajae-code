@@ -6,10 +6,12 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
-
 import * as path from "node:path";
+import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
+import { artifactFileId, findArtifactFilename } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
 	type ManagedSessionDescendantStore,
@@ -37,6 +39,16 @@ function isSafeFilename(filename: string): boolean {
 }
 
 const MAX_ATTEMPT_ID_LENGTH = 128;
+// Allow races with other writers, but never spin indefinitely on a busy ID namespace.
+const MAX_ID_CLAIM_ATTEMPTS = 64;
+
+function observedArtifactId(file: string): number {
+	const match = artifactFileId(file) ?? /^\.artifact-id-(\d+)$/.exec(file)?.[1];
+	if (!match) return -1;
+	const id = Number(match);
+	if (!Number.isSafeInteger(id)) throw new Error("artifact_id_out_of_range");
+	return id;
+}
 
 function assertSafeAttemptId(attemptId: string): void {
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) || attemptId.length > MAX_ATTEMPT_ID_LENGTH)
@@ -128,7 +140,7 @@ export class ArtifactManager {
 	readonly #dir: string;
 	readonly #store: ManagedSessionDescendantStore | undefined;
 	#dirCreated = false;
-	#initialized: Promise<void> | undefined;
+	#scan: Promise<void> | undefined;
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
@@ -187,8 +199,14 @@ export class ArtifactManager {
 		}
 		// Memoized: concurrent first writers must not each rescan and restart the
 		// ID counter at the same value, which would collide on publish.
-		this.#initialized ??= this.#scanExistingIds();
-		await this.#initialized;
+		if (!this.#initializedComplete) await this.#refreshExistingIds();
+	}
+
+	#refreshExistingIds(): Promise<void> {
+		this.#scan ??= this.#scanExistingIds().finally(() => {
+			this.#scan = undefined;
+		});
+		return this.#scan;
 	}
 
 	#filename(id: string, toolType: string): string {
@@ -207,21 +225,24 @@ export class ArtifactManager {
 	}
 
 	async #claimNextId(): Promise<number> {
-		while (true) {
+		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const id = this.#nextCandidateId();
 			try {
 				await this.#publish("", this.#claimFilename(id));
 				return id;
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
+				// A peer may have published many IDs since we last allocated.
+				if (attempt === 0 || attempt === MAX_ID_CLAIM_ATTEMPTS / 2) await this.#refreshExistingIds();
 			}
 		}
+		throw new Error("artifact_id_claim_limit_exceeded");
 	}
 
 	#claimNextIdSync(): number {
 		if (!this.#initializedComplete)
 			throw new Error("ArtifactManager must be initialized before synchronous allocation");
-		while (true) {
+		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
 			const id = this.#nextCandidateId();
 			try {
 				const filename = this.#claimFilename(id);
@@ -230,8 +251,10 @@ export class ArtifactManager {
 				return id;
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
+				if (attempt === 0 || attempt === MAX_ID_CLAIM_ATTEMPTS / 2) this.#refreshExistingIdsSync();
 			}
 		}
+		throw new Error("artifact_id_claim_limit_exceeded");
 	}
 
 	async #publish(content: string, filename: string): Promise<void> {
@@ -358,20 +381,32 @@ export class ArtifactManager {
 	 * This ensures we don't overwrite artifacts when resuming a session.
 	 */
 	async #scanExistingIds(): Promise<void> {
-		const files = await this.listFiles();
+		// Only root names are hints for the next no-replace claim. A full tree
+		// snapshot is bounded for copy/deletion and may reject a large session;
+		// treating that failure as an empty directory replays every prior claim.
+		this.#store?.assertBound();
 		let maxId = -1;
-		for (const file of files) {
-			// Published artifacts are `{id}.{toolType}.log`; hidden claim files reserve
-			// the numeric namespace across independent managers and processes.
-			const match = file.match(/^(\d+)\..*\.log$/) ?? file.match(/^\.artifact-id-(\d+)$/);
-			if (match) {
-				const id = Number(match[1]);
-				if (!Number.isSafeInteger(id) || id < 0) throw new Error("artifact_id_out_of_range");
-				if (id > maxId) maxId = id;
-			}
+		for await (const { name: file } of await fs.opendir(this.#dir)) {
+			maxId = Math.max(maxId, observedArtifactId(file));
 		}
-		this.#nextId = maxId + 1;
+		this.#store?.assertBound();
+		this.#nextId = Math.max(this.#nextId, maxId + 1);
 		this.#initializedComplete = true;
+	}
+
+	#refreshExistingIdsSync(): void {
+		this.#store?.assertBound();
+		const directory = fsSync.opendirSync(this.#dir);
+		let maxId = -1;
+		try {
+			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+				maxId = Math.max(maxId, observedArtifactId(entry.name));
+			}
+		} finally {
+			directory.closeSync();
+		}
+		this.#store?.assertBound();
+		this.#nextId = Math.max(this.#nextId, maxId + 1);
 	}
 
 	/**
@@ -427,8 +462,7 @@ export class ArtifactManager {
 	 * @param id Artifact ID (numeric string)
 	 */
 	async exists(id: string): Promise<boolean> {
-		const files = await this.listFiles();
-		return files.some(f => f.startsWith(`${id}.`));
+		return (await this.getPath(id)) !== null;
 	}
 
 	/**
@@ -436,6 +470,8 @@ export class ArtifactManager {
 	 * Returns empty array if directory doesn't exist.
 	 */
 	async listFiles(): Promise<string[]> {
+		// A staged inventory authorizes publication; it must never mask a failed listing.
+		if (this.#attemptId !== undefined) return this.#listAttemptFiles();
 		try {
 			if (this.#store) {
 				return this.#store
@@ -448,6 +484,44 @@ export class ArtifactManager {
 			return [];
 		}
 	}
+
+	async #listAttemptFiles(): Promise<string[]> {
+		if (this.#store) {
+			const files: string[] = [];
+			for (const entry of this.#store.captureTree("").entries) {
+				if (entry.relativePath === "") continue;
+				if (entry.kind !== "file" || !isSafeFilename(entry.relativePath)) throw new Error("unsafe_staged_artifact");
+				files.push(entry.relativePath);
+			}
+			return files;
+		}
+		// An unused path-backed attempt need not have created its directory yet.
+		const root = await fs.lstat(this.#dir).catch((error: NodeJS.ErrnoException) => {
+			if (!this.#dirCreated && error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (!root) return [];
+		if (!root.isDirectory()) throw new Error("unsafe_staged_artifact");
+		const entries = await fs.readdir(this.#dir, { withFileTypes: true });
+		return entries.map(entry => {
+			if (!entry.isFile() || !isSafeFilename(entry.name)) throw new Error("unsafe_staged_artifact");
+			return entry.name;
+		});
+	}
+
+	async #readAttemptFile(source: string): Promise<Uint8Array> {
+		if (this.#store) {
+			const file = this.#store.readExpected(source);
+			if (!file) throw new Error("staged_artifact_missing");
+			return file.bytes;
+		}
+		// The remap callback and earlier publications can separate enumeration from this read.
+		const filename = path.join(this.#dir, source);
+		if (!(await fs.lstat(this.#dir)).isDirectory() || !(await fs.lstat(filename)).isFile())
+			throw new Error("unsafe_staged_artifact");
+		return fs.readFile(filename);
+	}
+
 	getAttemptId(): string | undefined {
 		return this.#attemptId;
 	}
@@ -477,9 +551,24 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		if (staging.#attemptId !== attemptId) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
-		await this.#ensureDir();
-		await staging.#ensureDir();
+		const files = await staging.listFiles();
 		const ids = staging.getAllocatedIds();
+		// Validate every source and destination before remapping references, without retaining file bodies.
+		const manifest: { id: string | undefined; source: string; name: string }[] = [];
+		const seen = new Set<string>();
+		for (const filename of files) {
+			if (/^\.artifact-id-\d+$/.test(filename)) continue;
+			const id = /^(\d+)(?:\.|$)/.exec(filename)?.[1];
+			if (id !== undefined) {
+				if (!staging.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
+				if (seen.has(id) || !/^\d+\.[a-zA-Z0-9_-]+\.log$/.test(filename))
+					throw new Error("ambiguous_staged_artifact");
+				seen.add(id);
+			}
+			manifest.push({ id, source: filename, name: filename });
+		}
+		const hasArtifacts = manifest.length > 0 || ids.length > 0;
+		if (hasArtifacts) await this.#ensureDir();
 		const start = this.#nextId;
 		this.#nextId += ids.length;
 		const mapping = new Map<string, string>();
@@ -505,19 +594,18 @@ export class ArtifactManager {
 		Object.freeze(frozenMap);
 		const publishedNames: string[] = [];
 		try {
-			await options?.beforePublish?.(frozenMap);
-			for (const filename of await staging.listFiles()) {
-				if (/^\.artifact-id-\d+$/.test(filename)) continue;
-				const bytes = staging.#store
-					? staging.#store.readExpected(filename)?.bytes
-					: await fs.readFile(path.join(staging.#dir, filename));
-				if (!bytes) continue;
-				const match = filename.match(/^(\d+)(\..*)$/);
-				const mappedFilename = match ? `${mapping.get(match[1]!) ?? match[1]}${match[2]}` : filename;
-				await this.#publishBytes(bytes, mappedFilename);
-				publishedNames.push(mappedFilename);
+			for (const entry of manifest) {
+				if (entry.id === undefined) continue;
+				const mapped = mapping.get(entry.id);
+				if (mapped === undefined) throw new Error("unmapped_staged_artifact");
+				entry.name = mapped + entry.name.slice(entry.id.length);
 			}
-			this.#reservations.set(attemptId, { start, count: ids.length, names: [...publishedNames] });
+			if (hasArtifacts) await options?.beforePublish?.(frozenMap);
+			for (const { source, name } of manifest) {
+				await this.#publishBytes(await staging.#readAttemptFile(source), name);
+				publishedNames.push(name);
+			}
+			if (hasArtifacts) this.#reservations.set(attemptId, { start, count: ids.length, names: [...publishedNames] });
 			try {
 				await staging.discardAttemptStaging();
 			} catch (error) {
@@ -642,40 +730,28 @@ export class ArtifactManager {
 		}
 	}
 
-	#captureManagedArtifact(id: string): {
+	async #captureManagedArtifact(id: string): Promise<{
 		filename: string;
 		size: number;
-		expectedDescriptor: Pick<SessionStorageStat, "dev" | "ino" | "nlink" | "size" | "mtimeNs" | "ctimeNs">;
-	} | null {
-		if (!this.#store) return null;
-		try {
-			const entry = this.#store
-				.captureTree("")
-				.entries.find(candidate => candidate.kind === "file" && candidate.relativePath.startsWith(`${id}.`));
-			if (!entry) return null;
-			const size = Number(BigInt(entry.size));
-			if (!Number.isSafeInteger(size) || size < 0) return null;
-			return {
-				filename: entry.relativePath,
-				size,
-				expectedDescriptor: {
-					dev: BigInt(entry.dev),
-					ino: BigInt(entry.ino),
-					nlink: BigInt(entry.nlink),
-					size,
-					mtimeNs: BigInt(entry.mtimeNs),
-					ctimeNs: BigInt(entry.ctimeNs),
-				},
-			};
-		} catch {
-			// listFiles historically hides an unavailable managed tree as no artifacts.
-			return null;
-		}
+		expectedDescriptor: SessionStorageStat;
+	} | null> {
+		if (!this.#store || !/^\d+$/.test(id)) return null;
+		this.#store.assertBound();
+		const filename = await findArtifactFilename(await fs.opendir(this.#dir), id);
+		this.#store.assertBound();
+		if (!filename) return null;
+		// The name is not authority. Bind this leaf through the store before
+		// reading any bytes, without snapshotting unrelated session outputs.
+		const stat = this.#store.captureArtifactDescriptor(filename);
+		if (!stat) return null;
+		if (!Number.isSafeInteger(stat.size) || stat.size < 0) throw new Error("source_changed");
+		if (stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
+		return { filename, size: stat.size, expectedDescriptor: stat };
 	}
 
 	async readRange(id: string, range: ArtifactByteRange = {}): Promise<string> {
 		if (this.#store) {
-			const artifact = this.#captureManagedArtifact(id);
+			const artifact = await this.#captureManagedArtifact(id);
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
 			const length = Math.max(0, endExclusive - start);
@@ -716,7 +792,7 @@ export class ArtifactManager {
 
 	async openReadStream(id: string, range: ArtifactByteRange = {}): Promise<ReadableStream<Uint8Array>> {
 		if (this.#store) {
-			const artifact = this.#captureManagedArtifact(id);
+			const artifact = await this.#captureManagedArtifact(id);
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
 			const lease = this.#store.openReadLease(artifact.filename, artifact.expectedDescriptor);
@@ -784,8 +860,17 @@ export class ArtifactManager {
 	 * @param id Artifact ID (numeric string)
 	 */
 	async getPath(id: string): Promise<string | null> {
-		const files = await this.listFiles();
-		const match = files.find(f => f.startsWith(`${id}.`));
-		return match ? path.join(this.#dir, match) : null;
+		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		if (this.#store) {
+			const artifact = await this.#captureManagedArtifact(id);
+			return artifact ? path.join(this.#dir, artifact.filename) : null;
+		}
+		const directory = await fs.opendir(this.#dir).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (!directory) return null;
+		const filename = await findArtifactFilename(directory, id);
+		return filename ? path.join(this.#dir, filename) : null;
 	}
 }
