@@ -101,6 +101,40 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			expect(session.getActiveToolNames()).not.toContain("video_read");
 			await session.setModelTemporary(model, undefined, { cause: "temporary-operation", reason: "temporary-cycle" });
 			expect(session.getActiveToolNames()).toContain("video_read");
+			const sm = session.sessionManager;
+			const videoId = JSON.parse(requests[0])
+				.input.flatMap((item: { content: unknown }) => item.content)
+				.find((part: { type: string }) => part.type === "input_video_reference").video_id;
+			const compact = { type: "compaction", encrypted_content: "opaque" };
+			for (const kept of [false, true]) {
+				const replacementHistory = kept
+					? [
+							{
+								role: "user",
+								content: [{ type: "input_video_reference", execution: "client", video_id: videoId }],
+							},
+							compact,
+						]
+					: [compact];
+				sm.appendCompaction("summary", "short", sm.getLeafId()!, 42, undefined, undefined, {
+					openaiRemoteCompaction: { provider: "openai", replacementHistory, compactionItem: compact },
+				});
+				session.agent.replaceMessages(sm.buildSessionContext().messages, {
+					historyRewrite: { reason: "compaction" },
+				});
+				await session.prompt("What happened after that?");
+				const body = requests.at(-1)!;
+				expect(body.match(/input_video_reference/g)).toHaveLength(1);
+				expect(body).toContain(videoId);
+				expect(body).not.toMatch(/base64|sourcePath|sourceIdentity/);
+				expect(JSON.parse(body).tools).toContainEqual({ type: "video_read", execution: "client" });
+				if (!kept)
+					expect(JSON.parse(body).input.at(-1).content).toContainEqual({
+						type: "input_video_reference",
+						video_id: videoId,
+						execution: "client",
+					});
+			}
 			await session.setActiveToolsByName([]);
 			await session.setModelTemporary(getBundledModel("openai", "gpt-5-mini")!, undefined, {
 				cause: "temporary-operation",
@@ -109,7 +143,7 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			await session.setModelTemporary(model, undefined, { cause: "temporary-operation", reason: "temporary-cycle" });
 			expect(session.getActiveToolNames()).not.toContain("video_read");
 			await session.prompt("Follow up");
-			expect(requests[3]).not.toMatch(/input_video_reference|video_read_call|base64|"type":"video_read"/);
+			expect(requests.at(-1)).not.toMatch(/input_video_reference|video_read_call|base64|"type":"video_read"/);
 		} finally {
 			await session.dispose();
 			authStorage.close();

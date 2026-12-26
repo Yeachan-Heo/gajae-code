@@ -35,6 +35,7 @@ import {
 	streamSimple,
 	type ToolResultMessage,
 } from "@gajae-code/ai/core";
+import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
@@ -3774,6 +3775,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Create or inherit the session-global task concurrency pool
 		const taskPool = options.parentTaskPool ?? new SessionTaskPool(settings);
 
+		// Recover only pre-compaction attachments on this leaf. Do not materialize old
+		// tool results, collect sibling IDs, or move a newer video into an earlier turn.
+		const compactedVideos = () => {
+			const branch = session.sessionManager.getActivePathEntriesCanonical();
+			const end = branch.findLastIndex(entry => entry.type === "compaction");
+			if (end < 0) return [];
+			return branch.slice(0, end).flatMap(entry => {
+				if (entry.type !== "message") return [];
+				const message = entry.message;
+				if (message.role === "user") return message.videoReferences ?? [];
+				if (message.role === "fileMention") return message.files.flatMap(file => (file.video ? [file.video] : []));
+				return [];
+			});
+		};
+
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -4180,16 +4196,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!modelSupportsVideoRead(session?.model) || session.sessionManager.isFilesystemConfined()) return [];
 				const messages = session.messages;
 				if (!messages.some(message => message.role === "compactionSummary")) return messages;
-				// Remote compaction retains opaque IDs but not local paths. Recover only attachment
-				// references on the active leaf, without loading or re-charging compacted media.
-				const refs = session.sessionManager.getActivePathEntriesCanonical().flatMap(entry => {
-					if (entry.type !== "message") return [];
-					const message = entry.message;
-					if (message.role === "user") return message.videoReferences ?? [];
-					if (message.role === "fileMention")
-						return message.files.flatMap(file => (file.video ? [file.video] : []));
-					return [];
-				});
+				const refs = compactedVideos();
 				return refs.length
 					? [...messages, { role: "user", content: [], videoReferences: refs, timestamp: 0 }]
 					: messages;
@@ -6297,6 +6304,34 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Final convertToLlm: chain block-images filter with secret obfuscation
 		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
 			const converted = convertToLlmWithBlockImages(messages);
+			// The compact endpoint may drop client references. Restore missing IDs on the
+			// first real follow-up, not inside encrypted history or a synthetic reminder.
+			if (
+				modelSupportsVideoRead(session?.model) &&
+				!session.sessionManager.isFilesystemConfined() &&
+				session.getActiveToolNames().includes("video_read")
+			) {
+				const history = messages.findLast(message => message.role === "compactionSummary")?.providerPayload;
+				if (history?.type === "openaiResponsesHistory" && history.provider === "openai") {
+					const summaryIndex = converted.findIndex(
+						message => message.role === "user" && message.providerPayload === history,
+					);
+					const next = converted.find(
+						(message, index) =>
+							index > summaryIndex &&
+							message.role === "user" &&
+							!message.synthetic &&
+							message.attribution === "user" &&
+							!message.providerPayload,
+					);
+					if (next?.role === "user" && summaryIndex >= 0) {
+						const retained = submittedVideoIds(history.items);
+						for (const ref of next.videoReferences ?? []) retained.add(ref.videoId);
+						const missing = compactedVideos().filter(ref => !retained.has(ref.videoId));
+						if (missing.length) next.videoReferences = [...(next.videoReferences ?? []), ...missing];
+					}
+				}
+			}
 			if (!obfuscator?.hasSecrets() || !obfuscateMessagesFn) return converted;
 			return obfuscateMessagesFn(obfuscator, converted);
 		};
