@@ -499,9 +499,10 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		false,
 	])("accepts a supplied manager with global consent=%s under its lifetime policy", async consent => {
 		const manager = new MCPManager(agentDir, null, { excludeProjectScope: !consent });
+		const replacement = new MCPManager(agentDir);
 		const settings = Settings.isolated({ "mcp.enableProjectConfig": consent });
 		try {
-			const { session, mcpManager } = await createAgentSession({
+			const options = {
 				cwd: agentDir,
 				agentDir,
 				settings,
@@ -511,7 +512,10 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 				requireProjectMcpOptIn: true,
 				disableExtensionDiscovery: true,
 				enableLsp: false,
-			});
+			};
+			const startup = createAgentSession(options);
+			options.mcpManager = replacement;
+			const { session, mcpManager } = await startup;
 			try {
 				expect(mcpManager).toBe(manager);
 				if (!consent) {
@@ -526,6 +530,7 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 				await session.dispose();
 			}
 		} finally {
+			await replacement.disconnectAll();
 			await manager.disconnectAll();
 			await settings.close();
 		}

@@ -733,7 +733,9 @@ export class MCPManager {
 
 	#projectSourceRefusal(source: SourceMeta | undefined): string | undefined {
 		if (this.#confined && !this.#toolsOnly && isProjectMcpFileSource(source)) return CONFINED_PROJECT_MCP_REFUSAL;
-		if (this.#excludeProjectScope && source?.level === "project") return "Project MCP is excluded by manager policy";
+		// Tools-only managers load one explicit file, also labelled project, and reject raw registration.
+		if (!this.#toolsOnly && this.#excludeProjectScope && source?.level === "project")
+			return "Project MCP is excluded by manager policy";
 		return undefined;
 	}
 
