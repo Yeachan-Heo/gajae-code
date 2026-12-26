@@ -1,8 +1,16 @@
 import { describe, expect, it, vi } from "bun:test";
 import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses";
+import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
 import { streamOpenAIResponses } from "../src/providers/openai-responses";
 import { streamPiNative } from "../src/providers/pi-native-client";
-import type { AssistantMessageEvent, Context, FetchImpl, Model } from "../src/types";
+import type {
+	AssistantMessageEvent,
+	Context,
+	FetchImpl,
+	Model,
+	ProviderDispatch,
+	ProviderSessionState,
+} from "../src/types";
 import { invokeProviderDispatch, isLocalDispatchRefusalError } from "../src/utils/provider-dispatch";
 
 function createSseResponse(): Response {
@@ -77,6 +85,25 @@ const piNativeModel: Model<"anthropic-messages"> = {
 	contextWindow: 200_000,
 	maxTokens: 64_000,
 	transport: "pi-native",
+};
+
+const codexToken = `aaa.${Buffer.from(
+	JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
+	"utf8",
+).toBase64()}.bbb`;
+
+const codexModel: Model<"openai-codex-responses"> = {
+	id: "gpt-5.3-codex",
+	name: "GPT-5.3 Codex",
+	api: "openai-codex-responses",
+	provider: "openai-codex",
+	baseUrl: "https://chatgpt.com/backend-api",
+	reasoning: true,
+	preferWebsockets: true,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128_000,
+	maxTokens: 128_000,
 };
 
 function refusalError(): Error {
@@ -242,6 +269,135 @@ describe("provider send dispatch fence", () => {
 		}).result();
 
 		expect(body?.options && "onProviderDispatch" in body.options).toBe(false);
+	});
+
+	it("refuses a Codex HTTP dispatch before fetch and marks the local refusal", async () => {
+		const fetchImpl = vi.fn(async () => createSseResponse());
+		const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {
+			throw refusalError();
+		});
+		const message = await streamOpenAICodexResponses(codexModel, context, {
+			apiKey: codexToken,
+			preferWebsockets: false,
+			fetch: fetchImpl as unknown as FetchImpl,
+			requestMaxRetries: 2,
+			onProviderDispatch: dispatch,
+		}).result();
+
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+			api: "openai-codex-responses",
+			url: "https://chatgpt.com/backend-api/codex/responses",
+			method: "POST",
+		});
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+		expect(message.errorMessage).toContain("Provider configuration changed");
+	});
+
+	it("fences every Codex HTTP retry and stops before the retried send", async () => {
+		let fetchCalls = 0;
+		const fetchImpl = (async () => {
+			fetchCalls++;
+			return new Response(JSON.stringify({ error: { message: "boom" } }), {
+				status: 429,
+				headers: { "content-type": "application/json", "retry-after": "0" },
+			});
+		}) as FetchImpl;
+		let dispatchCalls = 0;
+		const message = await streamOpenAICodexResponses(codexModel, context, {
+			apiKey: codexToken,
+			preferWebsockets: false,
+			fetch: fetchImpl,
+			requestMaxRetries: 1,
+			onProviderDispatch: async () => {
+				dispatchCalls++;
+				if (dispatchCalls === 2) throw refusalError();
+			},
+		}).result();
+
+		expect(dispatchCalls).toBe(2);
+		expect(fetchCalls).toBe(1);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+	});
+
+	it("refuses a Codex WebSocket dispatch before connecting or falling back to HTTP", async () => {
+		const originalWebSocket = global.WebSocket;
+		const constructed: string[] = [];
+		const sends: string[] = [];
+		class RecordingWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readyState = RecordingWebSocket.CONNECTING;
+			binaryType = "nodebuffer";
+			onopen: ((event: Event) => void) | null = null;
+			onmessage: ((event: MessageEvent) => void) | null = null;
+			onerror: ((event: Event) => void) | null = null;
+			onclose: ((event: Event) => void) | null = null;
+
+			constructor(url: string) {
+				constructed.push(url);
+				setTimeout(() => {
+					this.readyState = RecordingWebSocket.OPEN;
+					this.onopen?.(new Event("open"));
+				}, 0);
+			}
+
+			send(data: string): void {
+				sends.push(data);
+				this.onmessage?.({
+					data: JSON.stringify({
+						type: "response.completed",
+						response: {
+							id: "resp_test",
+							status: "completed",
+							usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+						},
+					}),
+				} as MessageEvent);
+			}
+
+			close(): void {
+				this.readyState = RecordingWebSocket.CLOSED;
+			}
+		}
+		global.WebSocket = RecordingWebSocket as unknown as typeof WebSocket;
+		try {
+			const fetchImpl = vi.fn(async () => createSseResponse());
+			const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {
+				throw refusalError();
+			});
+			const message = await streamOpenAICodexResponses(codexModel, context, {
+				apiKey: codexToken,
+				preferWebsockets: true,
+				sessionId: "codex-ws-dispatch-refusal",
+				providerSessionState: new Map<string, ProviderSessionState>(),
+				fetch: fetchImpl as unknown as FetchImpl,
+				onProviderDispatch: dispatch,
+			}).result();
+
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+				api: "openai-codex-responses",
+				url: "wss://chatgpt.com/backend-api/codex/responses",
+				method: "POST",
+			});
+			expect(constructed).toEqual([]);
+			expect(sends).toEqual([]);
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(message.stopReason).toBe("error");
+			expect(message.errorKind).toBe("local_dispatch_refusal");
+			expect(message.errorCode).toBe("model_unavailable");
+			expect(message.errorMessage).toContain("Provider configuration changed");
+		} finally {
+			global.WebSocket = originalWebSocket;
+		}
 	});
 
 	it("marks dispatch rejection errors as local refusals", async () => {
