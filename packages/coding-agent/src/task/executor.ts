@@ -2963,7 +2963,10 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					const session = activeSession;
 					activeSession = null;
 					try {
-						await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
+						// Deferred cleanup already runs outside the cancellation response.
+						// Only the job manager may bound its wait; a timeout is not disposal.
+						if (deferred) await session.dispose();
+						else await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
 					} catch (disposeError) {
 						if (deferred) logger.error("Deferred subagent disposal failed", { id, error: disposeError });
 					}

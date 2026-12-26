@@ -579,6 +579,7 @@ describe("autorouting preflight contract", () => {
 			const lifecycle: string[] = [];
 			const receipt = Promise.withResolvers<void>();
 			const disposed = Promise.withResolvers<void>();
+			const releaseDisposal = Promise.withResolvers<void>();
 			let disposals = 0;
 			eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload => {
 				const { status } = payload as SubagentLifecyclePayload;
@@ -613,6 +614,7 @@ describe("autorouting preflight contract", () => {
 							dispose: async () => {
 								disposals++;
 								disposed.resolve();
+								if (shutdown === "timeout") await releaseDisposal.promise;
 							},
 							prompt: async (_task: string, hooks: { onPreflightAcceptCommit(): Promise<void> }) => {
 								await hooks.onPreflightAcceptCommit();
@@ -678,7 +680,23 @@ describe("autorouting preflight contract", () => {
 						expect(await Promise.race([completion, Bun.sleep(0).then(() => "pending")])).toBe("pending");
 						expect(rollback).not.toHaveBeenCalled();
 						expect(disposals).toBe(0);
-						receipt.resolve();
+						if (shutdown === "timeout") {
+							// Expire the executor's normal dispose wait while the physical disposal is blocked.
+							const timeout = AbortSignal.timeout.bind(AbortSignal);
+							const deadline = new AbortController();
+							const timer = spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+								ms === 5000 ? deadline.signal : timeout(ms),
+							);
+							try {
+								receipt.resolve();
+								await disposed.promise;
+								deadline.abort();
+								expect(await Promise.race([completion, Bun.sleep(0).then(() => "pending")])).toBe("pending");
+							} finally {
+								timer.mockRestore();
+								releaseDisposal.resolve();
+							}
+						} else receipt.resolve();
 						expect(await completion).toBe(shutdown === "timeout" ? undefined : true);
 					}
 					expect(rollback).toHaveBeenCalledTimes(1);
@@ -698,6 +716,7 @@ describe("autorouting preflight contract", () => {
 				else expect(await readFile(final, "utf8")).toContain("fence race");
 			} finally {
 				receipt.resolve();
+				releaseDisposal.resolve();
 				rollback.mockRestore();
 				hook.mockRestore();
 				discard.mockRestore();
