@@ -39,6 +39,7 @@ import {
 import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-agent/config/settings";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { addApiCompatibleProvider } from "@gajae-code/coding-agent/setup/provider-onboarding";
+import { getSelectableThinkingLevels } from "@gajae-code/coding-agent/thinking";
 import { $credentialEnv, hookFetch, Snowflake } from "@gajae-code/utils";
 import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
 
@@ -4498,6 +4499,47 @@ describe("ModelRegistry", () => {
 	});
 
 	describe("github-copilot oauth endpoint alignment", () => {
+		const account = (name: string) => ({
+			type: "oauth" as const,
+			access: `ghu_${name}_token`,
+			refresh: `ghu_${name}_refresh`,
+			expires: Date.now() + 60 * 60 * 1000,
+			email: `${name}@example.test`,
+		});
+
+		const liveChatRows = [
+			{
+				id: "gpt-6-luna",
+				supported_endpoints: ["/chat/completions"],
+				capabilities: { supports: { reasoning_effort: ["none", "low", "high"] } },
+			},
+			{
+				id: "gpt-6-nova",
+				supported_endpoints: ["/chat/completions"],
+				capabilities: { supports: { reasoning_effort: ["low", "high"] } },
+			},
+		];
+
+		function availableCopilotModels(registry: ModelRegistry, scope: string) {
+			return registry
+				.getAvailable(scope)
+				.filter(model => model.provider === "github-copilot")
+				.sort((left, right) => left.id.localeCompare(right.id));
+		}
+
+		function bundledCopilotIds() {
+			return getBundledModels("github-copilot")
+				.map(model => model.id)
+				.sort((left, right) => left.localeCompare(right));
+		}
+
+		function copilotThinkingSnapshot(registry: ModelRegistry, scope: string) {
+			return availableCopilotModels(registry, scope).map(model => ({
+				id: model.id,
+				levels: getSelectableThinkingLevels(model),
+			}));
+		}
+
 		test("getApiKey does not mutate bundled github-copilot baseUrl", async () => {
 			await authStorage.set("github-copilot", [
 				{
@@ -4575,6 +4617,135 @@ describe("ModelRegistry", () => {
 			await registry.refreshProvider("github-copilot", "online");
 			expect(requestedUrls).toContain("https://copilot-api.ghe.example.com/models");
 			expect(requestedUrls).not.toContain("https://api.githubcopilot.com/models");
+		});
+
+		test("caches and reloads the live Copilot chat catalog per OAuth scope", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-live-chat";
+			const requested: string[] = [];
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				requested.push(url);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data: liveChatRows });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			const online = copilotThinkingSnapshot(registry, scope);
+			expect(online).toEqual([
+				{ id: "gpt-6-luna", levels: ["off", Effort.Low, Effort.High] },
+				{ id: "gpt-6-nova", levels: [Effort.Low, Effort.High] },
+			]);
+			expect(registry.find("github-copilot", "gpt-6-astra")?.id).toBe("gpt-6-astra");
+			expect(requested).toHaveLength(1);
+
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await reloaded.refresh("offline", scope);
+			expect(copilotThinkingSnapshot(reloaded, scope)).toEqual(online);
+			// The first dispatch pins the previously unpinned OAuth row.
+			await reloaded.getApiKeyForProvider("github-copilot", scope);
+			await reloaded.refreshProvider("github-copilot", "online-if-uncached", scope);
+			expect(copilotThinkingSnapshot(reloaded, scope)).toEqual(online);
+			expect(requested).toHaveLength(1);
+		});
+
+		test("does not reuse another OAuth account's live Copilot catalog offline", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-account-switch";
+			let fetches = 0;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				fetches += 1;
+				return Response.json({ data: liveChatRows });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+
+			await authStorage.set("github-copilot", account("second"));
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await reloaded.refresh("offline", scope);
+			const ids = availableCopilotModels(reloaded, scope).map(model => model.id);
+			expect(ids).toEqual(bundledCopilotIds());
+			expect(ids).toContain("gpt-6-astra");
+			expect(ids).not.toContain("gpt-6-nova");
+			expect(fetches).toBe(1);
+		});
+
+		test("preserves explicit user github-copilot models across live discovery", async () => {
+			writeRawModelsJson({
+				"github-copilot": {
+					baseUrl: "https://api.githubcopilot.com",
+					credential: "store",
+					// An OpenAI-family custom model opts into generic /v1/models discovery instead.
+					models: [{ id: "user-copilot-chat", name: "User Copilot Chat", api: "anthropic-messages" }],
+				},
+			});
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-explicit-user-model";
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data: liveChatRows });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			expect(registry.getError()).toBeUndefined();
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual([
+				"gpt-6-luna",
+				"gpt-6-nova",
+				"user-copilot-chat",
+			]);
+		});
+
+		for (const outcome of ["empty", "failure", "non-chat"] as const) {
+			test(`keeps the bundled github-copilot catalog after initial ${outcome} discovery`, async () => {
+				await authStorage.set("github-copilot", account("first"));
+				const scope = `copilot-initial-${outcome}`;
+				let fetches = 0;
+				using _hook = hookFetch(input => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+					fetches += 1;
+					if (outcome === "failure") return new Response("upstream unavailable", { status: 503 });
+					const data = outcome === "empty" ? [] : [{ id: "embedding", capabilities: { type: "embeddings" } }];
+					return Response.json({ data });
+				});
+
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, {
+					automaticRefresh: false,
+				});
+				await registry.refreshProvider("github-copilot", "online", scope);
+				expect(fetches).toBe(1);
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(bundledCopilotIds());
+			});
+		}
+
+		test("hides a dynamic Copilot model missing from a later successful response", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-dynamic-retraction";
+			let fetches = 0;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				fetches += 1;
+				return Response.json({ data: fetches === 1 ? liveChatRows : [liveChatRows[0]!] });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+
+			await registry.refreshProvider("github-copilot", "online", scope);
+			const ids = availableCopilotModels(registry, scope).map(model => model.id);
+			expect(ids).toEqual(["gpt-6-luna"]);
+			expect(ids).not.toContain("gpt-6-nova");
+			expect(ids).not.toContain("gpt-6-astra");
+			expect(fetches).toBe(2);
 		});
 	});
 

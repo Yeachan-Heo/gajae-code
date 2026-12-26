@@ -78,6 +78,7 @@ function normalizeVllmApiKey(provider: string, apiKey: string | undefined): stri
 }
 
 import { registerOAuthProvider, unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
+import { parseGitHubCopilotApiKey } from "@gajae-code/ai/utils/oauth/github-copilot";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@gajae-code/ai/utils/oauth/types";
 import { $pickCredentialEnv, $rotatingCredentialEnv, getAgentDir, isRecord, logger } from "@gajae-code/utils";
 import { parseModelString, resolveProviderModelReference, splitSelectorThinkingSuffix } from "../config/model-resolver";
@@ -1720,7 +1721,8 @@ function fingerprintDescriptorDiscoveryProvenance(
 	} catch {
 		return undefined;
 	}
-	const discoveryIdentity = undefined;
+	// Previous Copilot snapshots may contain non-chat rows and inherited efforts.
+	const discoveryIdentity = providerId === "github-copilot" ? "copilot-chat-inventory-v1" : undefined;
 	const localIdentityGuard = localIdentityGuardVersion(providerId, endpoint);
 	return crypto
 		.createHash("sha256")
@@ -2895,6 +2897,9 @@ export class ModelRegistry {
 		{
 			fresh: boolean;
 			modelIds: ReadonlySet<string>;
+			/** Copilot subscription inventory, excluding static rows merged by the model manager. */
+			subscriptionIds?: ReadonlySet<string>;
+			credentialRowId?: number;
 			authGeneration: string;
 			endpoint: string;
 			projectId?: string;
@@ -7040,6 +7045,14 @@ export class ModelRegistry {
 					this.#descriptorFetchResults.set(options.providerId, { endpoint, modelIds: result.dynamicModelIds });
 				else this.#descriptorFetchResults.delete(options.providerId);
 			}
+			const subscriptionIds =
+				options.providerId === "github-copilot" &&
+				result.dynamicModelIds?.length &&
+				this.authStorage.getEffectiveCredentialType(options.providerId, credentialSessionId, {
+					owner: this.#authStorageConfigOwner,
+				}) === "oauth"
+					? new Set(result.dynamicModelIds)
+					: undefined;
 			const preservesExistingDescriptorEvidence =
 				(result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
 				// A provenance-matched cache hit can return dynamic IDs without a new probe.
@@ -7059,6 +7072,8 @@ export class ModelRegistry {
 				this.#descriptorDiscoveryEvidence.set(options.providerId, {
 					fresh: result.fetched,
 					modelIds: new Set(models.map(model => model.id)),
+					subscriptionIds,
+					credentialRowId,
 					authGeneration,
 					// Command Code lists models at /v1 even when Claude's inference route omits it.
 					endpoint:
@@ -8528,15 +8543,52 @@ export class ModelRegistry {
 		);
 	}
 
+	/** Restrict picker candidates, not explicit find() or the fallback catalog. */
+	#copilotAvailableIds(credentialSessionId?: string): ReadonlySet<string> | undefined {
+		const provider = "github-copilot";
+		const evidence = this.#descriptorDiscoveryEvidence.get(provider);
+		if (!evidence?.subscriptionIds || this.#discoveryManager.providerIds().has(provider)) return undefined;
+		const owner = this.#authStorageConfigOwner;
+		const selected =
+			this.authStorage.getSelectedOAuthCredentialRowId(provider, credentialSessionId, { owner }) ??
+			this.authStorage.getSessionCredentialRowId(provider, credentialSessionId);
+		const key = this.#providerEvidenceApiKeys.get(provider);
+		if (
+			!key ||
+			// A first request can establish session affinity after the initial catalog peek.
+			(selected !== evidence.credentialRowId &&
+				(selected === undefined ||
+					this.authStorage.getOAuthCredentialByRowId(provider, selected)?.access !==
+						parseGitHubCopilotApiKey(key).accessToken)) ||
+			this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, { owner }) !== "oauth" ||
+			evidence.authGeneration !== this.#getProviderEvidenceGeneration(provider, key) ||
+			evidence.endpoint !==
+				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(provider) ?? "")
+		) {
+			return this.#providerActivity.get(provider)?.staticModelIds;
+		}
+		return evidence.subscriptionIds;
+	}
+
 	#isModelAvailable(
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
 		credentialSessionId?: string,
 		passiveEnvironment = false,
+		copilotIds = model.provider === "github-copilot" ? this.#copilotAvailableIds(credentialSessionId) : undefined,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
 		if (disabled.has(model.provider)) return false;
 		if (this.#keylessProviders.has(model.provider)) return true;
+		if (
+			model.provider === "github-copilot" &&
+			copilotIds &&
+			!copilotIds.has(model.id) &&
+			!this.#registryModelKeys.has(`${model.provider}\u0000${model.id}`) &&
+			!this.#customModelOverlays.some(row => row.provider === model.provider && row.id === model.id) &&
+			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
+		)
+			return false;
 		const configOverridePresent = passiveEnvironment
 			? this.#passiveConfigOverridePresence(model.provider)
 			: undefined;
@@ -8996,8 +9048,9 @@ export class ModelRegistry {
 			return cached.models;
 		}
 		const catalog = this.#getCredentialScopedCatalog(credentialSessionId);
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
 		const models = catalog.filter(model =>
-			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive),
+			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive, copilotIds),
 		);
 		this.#availableModelsCache.set(cacheKey, {
 			models,
