@@ -7,7 +7,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
-import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import packageJson from "../../package.json" with { type: "json" };
 import { BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG } from "../sdk/broker/launch-environment-provenance";
@@ -19,6 +18,7 @@ import {
 	signalOwnedProcessAlone,
 } from "./bash-shell-release";
 import { BASH_SHELL_SUPERVISOR_ARG, type BashShellWorkerRequest } from "./bash-shell-worker-protocol";
+import { helperArgv } from "./helper-argv";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
 type OwnershipRecord = { pid: number; incarnation: string; darwinUniqueId?: string | null; signature: string };
@@ -402,21 +402,9 @@ export function createDarwinAncestryTracker(
 	}
 }
 
-/**
- * The supervisor's command line. Like the runtime it starts, a source-run supervisor
- * must not reload a cwd `.env` that may have changed since this environment was
- * sanitized, nor load a cwd `bunfig.toml` and the code it preloads; the compiled binary
- * autoloads neither.
- */
+/** The supervisor's command line. */
 export function bashShellSupervisorArgv(): string[] {
-	return isCompiledBinary()
-		? [process.execPath, BASH_SHELL_SUPERVISOR_ARG]
-		: [
-				process.execPath,
-				"--no-env-file",
-				`--config=${os.devNull}`,
-				path.join(import.meta.dir, "bash-shell-supervisor-entry.ts"),
-			];
+	return helperArgv(BASH_SHELL_SUPERVISOR_ARG, path.join(import.meta.dir, "bash-shell-supervisor-entry.ts"));
 }
 
 /**
@@ -961,7 +949,7 @@ export async function runBashShellGuardian(): Promise<void> {
 	const [executable, ...args] = bashShellSupervisorArgv();
 	const supervisor = childProcess.spawn(executable!, args, {
 		detached: process.platform !== "win32",
-		// This process reloaded the project `.env` on startup; keep project hook
+		// The parent may have installed the project `.env`; keep project hook
 		// variables out of the supervisor -> runtime -> native shell chain.
 		env: projectSafeSpawnEnv(),
 		stdio: ["pipe", "inherit", "inherit"],

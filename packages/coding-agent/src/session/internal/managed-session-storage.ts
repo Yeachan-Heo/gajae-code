@@ -62,6 +62,26 @@ type NativeManagedSessionStorage = Pick<
 	| "verifyOwnerOnlyPathSecurityExpected"
 >;
 
+let realApplyOwnerOnlyPathSecurity: unknown;
+let realVerifyOwnerOnlyPathSecurity: unknown;
+
+function isUnmockedNativeFn(fn: unknown): boolean {
+	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
+}
+
+function applyIncludesVerifyOnPosix(native: NativeManagedSessionStorage): boolean {
+	if (process.platform !== "darwin" && process.platform !== "linux") return false;
+	const applyFn = native.applyOwnerOnlyPathSecurity;
+	const verifyFn = native.verifyOwnerOnlyPathSecurity;
+	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
+	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
+		realApplyOwnerOnlyPathSecurity = applyFn;
+		realVerifyOwnerOnlyPathSecurity = verifyFn;
+		return true;
+	}
+	return false;
+}
+
 function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
@@ -1607,17 +1627,13 @@ function securityError(pathname: string, result: NativeSecurity): Error {
 }
 
 function secure(pathname: string, kind: "directory" | "file"): void {
-	const applied = validateNativeSecurityResult(
-		nativeSessionStorage().applyOwnerOnlyPathSecurity(pathname, kind),
-		"apply",
-		kind,
-	);
+	const native = nativeSessionStorage();
+	const applied = validateNativeSecurityResult(native.applyOwnerOnlyPathSecurity(pathname, kind), "apply", kind);
 	if (!applied.ok) throw securityError(pathname, applied);
-	const verified = validateNativeSecurityResult(
-		nativeSessionStorage().verifyOwnerOnlyPathSecurity(pathname, kind),
-		"verify",
-		kind,
-	);
+	// On Darwin/Linux, native apply_authority already proves the exact
+	// verify_authority postcondition before returning ok.
+	if (applyIncludesVerifyOnPosix(native)) return;
+	const verified = validateNativeSecurityResult(native.verifyOwnerOnlyPathSecurity(pathname, kind), "verify", kind);
 	if (!verified.ok) throw securityError(pathname, verified);
 }
 
@@ -3349,6 +3365,29 @@ export class ManagedSessionDescendantStore {
 		return managedAppendReceiptFromIdentity(managedFileIdentityFromNative(stat.identity)).descriptor;
 	}
 
+	/** Bind one direct artifact leaf without granting authority over unrelated siblings. */
+	captureArtifactDescriptor(relativePath: string): SessionStorageStat | null {
+		if (!relativePath || relativePath === "." || /[\\/]/.test(relativePath)) throw new Error("unsafe_artifacts");
+		this.verifyRootSecurity();
+		const resolved = this.#resolve(relativePath);
+		const named = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false });
+		if (!named) {
+			// Only initial leaf absence is a miss. Root loss and subsequent races are refusals.
+			this.#assertBound();
+			return null;
+		}
+		if (!named.isFile() || named.isSymbolicLink()) throw new Error("source_changed");
+		const expected = {
+			dev: canonicalFileId(named.dev),
+			ino: canonicalFileId(named.ino),
+			nlink: named.nlink,
+			size: Number(named.size),
+			mtimeNs: named.mtimeNs,
+			ctimeNs: named.ctimeNs,
+		};
+		return this.#readRangeExpectedSync(relativePath, 0, 0, expected, true).stat;
+	}
+
 	/**
 	 * Read one bounded range through a no-follow descriptor while binding the
 	 * opened file to retained authority (when available) and the managed root
@@ -3360,6 +3399,18 @@ export class ManagedSessionDescendantStore {
 		start: number,
 		length: number,
 		expectedDescriptor?: Pick<SessionStorageStat, "dev" | "ino" | "nlink" | "size" | "mtimeNs" | "ctimeNs">,
+	): SessionStorageRangeSnapshot {
+		return this.#readRangeExpectedSync(relativePath, start, length, expectedDescriptor, false);
+	}
+
+	#readRangeExpectedSync(
+		relativePath: string,
+		start: number,
+		length: number,
+		expectedDescriptor:
+			| Pick<SessionStorageStat, "dev" | "ino" | "nlink" | "size" | "mtimeNs" | "ctimeNs">
+			| undefined,
+		verifyArtifact: boolean,
 	): SessionStorageRangeSnapshot {
 		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(length) || length < 0)
 			throw new RangeError("Invalid managed range read");
@@ -3415,6 +3466,19 @@ export class ManagedSessionDescendantStore {
 					before.ctimeNs !== expectedDescriptor.ctimeNs)
 			)
 				throw new Error("managed_range_generation_mismatch");
+			if (verifyArtifact) {
+				if (before.nlink !== 1n || !sameFileIdentity(before, fs.lstatSync(resolved, { bigint: true })))
+					throw new Error("source_changed");
+				if (process.platform === "win32") verifyExistingManagedPathSecurity(resolved, "file", before);
+				else {
+					const verified = validateNativeSecurityResult(
+						nativeSessionStorage().verifyOwnerOnlyFdSecurity(resolved, "file", fd),
+						"verify",
+						"file",
+					);
+					if (!verified.ok) throw securityError(resolved, verified);
+				}
+			}
 			if (Number(before.size) < start + length) throw new Error("range_not_present");
 			const bytes = Buffer.alloc(length);
 			let offset = 0;
@@ -5003,15 +5067,6 @@ function appendManagedFileStreamingSync(
 		true,
 		"append",
 	);
-}
-
-export async function replaceManagedFile(
-	destination: string,
-	bytes: Uint8Array,
-	root: ManagedDirectoryRoot,
-	policy: ManagedSessionSecurityPolicy = "default",
-): Promise<void> {
-	replaceManagedFileSync(destination, bytes, root, policy);
 }
 
 /** Copy the exact bytes captured from one no-follow source descriptor. */

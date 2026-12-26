@@ -416,6 +416,8 @@ export interface AgentOptions {
 	 * summary stream is suppressed. Useful when the UI hides thinking blocks anyway.
 	 */
 	hideThinkingSummary?: boolean;
+	/** Explicit agent-level Off: request reasoning-off instead of omitting effort. */
+	disableReasoning?: boolean;
 
 	/**
 	 * Maximum delay in milliseconds to wait for a retry when the server requests a long wait.
@@ -582,6 +584,7 @@ export class Agent {
 	#presencePenalty?: number;
 	#repetitionPenalty?: number;
 	#serviceTier?: ServiceTier;
+	#disableReasoning?: boolean;
 	#hideThinkingSummary?: boolean;
 	#maxRetryDelayMs?: number;
 	#requestMaxRetries?: number;
@@ -718,6 +721,7 @@ export class Agent {
 		this.#presencePenalty = opts.presencePenalty;
 		this.#repetitionPenalty = opts.repetitionPenalty;
 		this.#serviceTier = opts.serviceTier;
+		this.#disableReasoning = opts.disableReasoning;
 		this.#hideThinkingSummary = opts.hideThinkingSummary;
 		this.#maxRetryDelayMs = opts.maxRetryDelayMs;
 		this.#requestMaxRetries = opts.requestMaxRetries;
@@ -936,6 +940,14 @@ export class Agent {
 
 	set serviceTier(value: ServiceTier | undefined) {
 		this.#serviceTier = value;
+	}
+
+	get disableReasoning(): boolean | undefined {
+		return this.#disableReasoning;
+	}
+
+	set disableReasoning(value: boolean | undefined) {
+		this.#disableReasoning = value;
 	}
 
 	get hideThinkingSummary(): boolean | undefined {
@@ -1347,6 +1359,7 @@ export class Agent {
 
 	setThinkingLevel(l: Effort | undefined) {
 		this.#state.thinkingLevel = l;
+		if (l !== undefined) this.#disableReasoning = false;
 	}
 
 	setSteeringMode(mode: "all" | "one-at-a-time") {
@@ -2286,6 +2299,7 @@ export class Agent {
 			presencePenalty: this.#presencePenalty,
 			repetitionPenalty: this.#repetitionPenalty,
 			serviceTier: this.#serviceTier,
+			disableReasoning: this.#disableReasoning,
 			hideThinkingSummary: this.#hideThinkingSummary,
 			toolInterruptPolicy: this.#toolInterruptPolicy,
 			sessionId: this.#sessionId,
@@ -2346,6 +2360,11 @@ export class Agent {
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#state.tools;
 				await this.#beforeModelRequest?.(context);
+				// A live tier control (for example TUI /settings or /fast) can change
+				// while a multi-request run is in flight. Refresh the loop config before
+				// each model request so the next request uses the current tier without
+				// altering a request that is already streaming.
+				config.serviceTier = this.#serviceTier;
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),

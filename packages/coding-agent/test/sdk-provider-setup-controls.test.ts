@@ -1379,6 +1379,98 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	it("keeps a custom provider's display name in models.yml and reports it after reload", async () => {
+		await controls.execute("provider.custom.add", {
+			id: "qa-chat-local",
+			displayName: "QA Chat Local",
+			compatibility: "openai",
+			baseUrl: "https://qa.example.test/v1",
+			apiKey: "sk-qa",
+			models: ["m"],
+		});
+		expect((await models())["qa-chat-local"]).toMatchObject({ displayName: "QA Chat Local" });
+		await controls.execute("provider.custom.add", {
+			id: "qa-no-name",
+			compatibility: "openai",
+			baseUrl: "https://qa-no-name.example.test/v1",
+			apiKey: "sk-qa-no-name",
+			models: ["m"],
+		});
+		expect((await models())["qa-no-name"]).not.toHaveProperty("displayName");
+
+		const reloaded = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		const refreshProvider = spyOn(reloaded, "refreshProvider").mockResolvedValue(undefined);
+		const reloadedSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: reloaded,
+		});
+		const authorization = new AuthorizationControls(reloadedSession);
+		try {
+			expect(reloaded.getProviderDisplayName("qa-chat-local")).toBe("QA Chat Local");
+			expect(reloaded.getProviderDisplayName("qa-no-name")).toBeUndefined();
+			const status = (await authorization.execute("auth.providers.status", {})) as Array<{
+				provider: string;
+				displayName: string;
+			}>;
+			expect(status.find(row => row.provider === "qa-chat-local")?.displayName).toBe("QA Chat Local");
+			expect(status.find(row => row.provider === "qa-no-name")?.displayName).toBe("qa-no-name");
+		} finally {
+			refreshProvider.mockRestore();
+			await authorization.close();
+			await reloadedSession.dispose();
+			await reloaded.dispose();
+		}
+	});
+
+	it("rejects malformed custom provider display names", async () => {
+		for (const displayName of [
+			"",
+			" padded",
+			"line\nbreak",
+			"\u007f",
+			"\u0080",
+			"\u009f",
+			"a\u0085b",
+			"x".repeat(121),
+			`${"x".repeat(120)}😀`,
+			"😀".repeat(121),
+		]) {
+			await expect(
+				controls.execute("provider.custom.add", {
+					id: "bad-display-name",
+					displayName,
+					compatibility: "openai",
+					baseUrl: "https://bad-name.example.test/v1",
+					apiKey: "sk-bad",
+					models: ["m"],
+				}),
+			).rejects.toMatchObject({ code: "invalid_input" });
+		}
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("accepts and surfaces a 120-code-point supplementary-plane display name", async () => {
+		const displayName = "😀".repeat(120);
+		await controls.execute("provider.custom.add", {
+			id: "qa-emoji-name",
+			displayName,
+			compatibility: "openai",
+			baseUrl: "https://qa-emoji.example.test/v1",
+			apiKey: "sk-qa-emoji",
+			models: ["m"],
+		});
+		expect((await models())["qa-emoji-name"]).toMatchObject({ displayName });
+
+		const reloaded = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(reloaded.getProviderDisplayName("qa-emoji-name")).toBe(displayName);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	it("keeps a chat-completions custom provider on that API through discovery", async () => {
 		useRealRefresh();
 		const server = modelsServer(["chat-only"]);
