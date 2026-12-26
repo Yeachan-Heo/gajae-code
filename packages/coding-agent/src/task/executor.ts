@@ -1934,16 +1934,26 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 
 		// Cancellation stops observation, not an in-flight filesystem operation.
 		// Only the losing acquisition needs a separate owner for its eventual result.
-		const awaitIssuance = async <T>(opening: Promise<T>, retire: (issued: T) => Promise<void>): Promise<T> => {
+		const awaitIssuance = async <T>(open: () => Promise<T>, retire: (issued: T) => Promise<void>): Promise<T> => {
+			checkAbort();
+			const jobs = options.asyncJobManager ?? AsyncJobManager.instance();
+			const finish = jobs?.beginPublicationCleanup(liveSubagentId);
+			let opening: Promise<T> | undefined;
+			let deferred = false;
 			try {
+				opening = open();
 				return await awaitAbortable(opening);
 			} catch (error) {
-				if (abortSignal.aborted) {
+				if (abortSignal.aborted && opening) {
+					deferred = true;
 					void opening
 						.then(retire)
+						.finally(finish)
 						.catch(error => logger.error("Cancelled subagent issuance or cleanup failed", { id, error }));
 				}
 				throw error;
+			} finally {
+				if (!deferred) finish?.();
 			}
 		};
 		const retireSession = async (session: SessionManager) => {
@@ -2143,28 +2153,31 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			) {
 				throw new Error(`Task worktree escapes the confined session root (${options.parentFilesystemRoot}).`);
 			}
+			const persistence = options.managedPersistence;
 			const sessionManager = options.preflightProbe
 				? SessionManager.inMemory(worktree ?? cwd)
 				: options.preflightDurable
-					? options.managedPersistence
+					? persistence
 						? await awaitIssuance(
-								options.managedPersistence.openStagedSession(
-									childCwd,
-									options.autoroutingAttemptId,
-									options.parentFilesystemRoot ? "cwd" : undefined,
-								),
+								() =>
+									persistence.openStagedSession(
+										childCwd,
+										options.autoroutingAttemptId,
+										options.parentFilesystemRoot ? "cwd" : undefined,
+									),
 								retireSession,
 							)
 						: sessionFile
 							? await awaitIssuance(
-									SessionManager.openStaged(
-										sessionFile,
-										undefined,
-										options.autoroutingAttemptId,
-										options.parentFilesystemRoot ? "cwd" : undefined,
-										childCwd,
-										options.parentArtifactManager,
-									),
+									() =>
+										SessionManager.openStaged(
+											sessionFile,
+											undefined,
+											options.autoroutingAttemptId,
+											options.parentFilesystemRoot ? "cwd" : undefined,
+											childCwd,
+											options.parentArtifactManager,
+										),
 									retireSession,
 								)
 							: SessionManager.inMemory(worktree ?? cwd)
@@ -2221,7 +2234,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				const parent = options.parentArtifactManager;
 				sessionManager.adoptArtifactManager(
 					await awaitIssuance(
-						parent.createAttemptStaging(options.autoroutingAttemptId ?? crypto.randomUUID()),
+						() => parent.createAttemptStaging(options.autoroutingAttemptId ?? crypto.randomUUID()),
 						attempt => attempt.discardAttemptStaging(),
 					),
 					parent,
