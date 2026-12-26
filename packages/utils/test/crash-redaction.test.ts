@@ -494,6 +494,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 			expect(result).not.toContain("user's token");
 			expect(result).toContain("«redacted»");
 			expect(result.endsWith("+  ]\nError: keep")).toBe(true);
+			expect(redact(input.replace("Error: keep", "Error: can't connect"))).toEndWith("+  ]\nError: can't connect");
 		}
 		const colonInput = ["password:", "  [", "  don't", "  ]", "Error: keep"].join("\n");
 		const result = redactCrashSecretsPreservingLines(colonInput);
@@ -509,6 +510,7 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 				"\n",
 			);
 			const result = redact(folded);
+			expect(redact(folded.replace("secondCanary'", "secondCanary"))).not.toMatch(/alpha|secondCanary/);
 			expect(result).not.toMatch(/alpha|secondCanary/);
 			expect(result).toEndWith("Error: keep");
 		}

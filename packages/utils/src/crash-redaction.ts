@@ -1288,17 +1288,14 @@ function findCredentialContainerEnd(text: string, start: number, unclosedFallbac
 			if (character === quote) quote = undefined;
 			continue;
 		}
-		// Only folded prose can have an unmatched apostrophe inside a word. A
-		// paired quote (including b'...' across lines) still protects brackets.
-		// Leave historical and inline parsing untouched.
-		if (
-			unclosedFallback !== undefined &&
-			character === "'" &&
-			/\p{L}/u.test(text[index - 1] ?? "") &&
-			/\p{L}/u.test(text[index + 1] ?? "") &&
-			text.indexOf("'", index + 1) < 0
-		)
-			continue;
+		// Recognize common prose contractions only in folded values. Require
+		// a word before the suffix, leaving b'...', rb'...' and unterminated
+		// quoted literals protected regardless of punctuation on later lines.
+		if (unclosedFallback !== undefined && character === "'") {
+			const before = text.slice(Math.max(start, index - 3), index);
+			const after = text.slice(index + 1, index + 4);
+			if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) continue;
+		}
 		if (character === '"' || character === "'" || character === "`") {
 			quote = character;
 			continue;
