@@ -149,7 +149,11 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { confinedRootRefusal, confinedStoragePlacementRefusal } from "../tools/workspace-confine";
+import {
+	confinedHostEnvironmentRefusal,
+	confinedRootRefusal,
+	confinedStoragePlacementRefusal,
+} from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -21184,7 +21188,15 @@ export class SessionManager {
 		return { manager, handle: validation.handle };
 	}
 
-	async #verifyEvictedToolOutputDigest(manager: ArtifactManager, handle: EvictedToolOutputHandle): Promise<void> {
+	async #readVerifiedEvictedRange(
+		manager: ArtifactManager,
+		handle: EvictedToolOutputHandle,
+		start: number,
+		endExclusive: number,
+	): Promise<string> {
+		// Never allocate from an unverified handle size or reopen the path after hashing.
+		const decoder = new TextDecoder();
+		let text = "";
 		const stream = await manager.openReadStream(handle.artifactId);
 		const reader = stream.getReader();
 		const digest = crypto.createHash("sha256");
@@ -21198,8 +21210,12 @@ export class SessionManager {
 						"invalid_artifact_stream",
 						"eviction artifact stream is invalid",
 					);
-				bytes += next.value.byteLength;
-				digest.update(next.value);
+				const chunk = next.value;
+				digest.update(chunk);
+				const from = Math.max(0, start - bytes);
+				const to = Math.min(chunk.byteLength, endExclusive - bytes);
+				if (from < to) text += decoder.decode(chunk.subarray(from, to), { stream: true });
+				bytes += chunk.byteLength;
 			}
 		} finally {
 			reader.releaseLock();
@@ -21212,6 +21228,7 @@ export class SessionManager {
 		}
 		if (digest.digest("hex") !== handle.sha256)
 			throw new EvictedArtifactValidationError("sha256_mismatch", "evicted artifact sha256 mismatch");
+		return text + decoder.decode();
 	}
 
 	async #readValidatedEvictedToolOutput(
@@ -21237,23 +21254,19 @@ export class SessionManager {
 		handle: unknown,
 		range?: { start?: number; endExclusive?: number },
 	): Promise<{ outcome: "saved" | "unavailable" | "failed"; text?: string; diagnostic?: string }> {
-		if (
-			range &&
-			((range.start !== undefined && (!Number.isSafeInteger(range.start) || range.start < 0)) ||
-				(range.endExclusive !== undefined &&
-					(!Number.isSafeInteger(range.endExclusive) || range.endExclusive < 0)) ||
-				(range.start !== undefined && range.endExclusive !== undefined && range.start > range.endExclusive))
-		) {
+		const { start = 0, endExclusive = range ? Number.MAX_SAFE_INTEGER : 16 * 1024 * 1024 } = range ?? {};
+		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endExclusive) || start > endExclusive) {
 			return { outcome: "unavailable", diagnostic: "invalid artifact byte range" };
 		}
 		try {
 			const validated = await this.#validatedEvictedToolOutputHandle(handle);
-			await this.#verifyEvictedToolOutputDigest(validated.manager, validated.handle);
-			const boundedRange = range ?? {
-				start: 0,
-				endExclusive: Math.min(validated.handle.bytes, 16 * 1024 * 1024),
-			};
-			const text = await validated.manager.readRange(validated.handle.artifactId, boundedRange);
+			const size = validated.handle.bytes;
+			const text = await this.#readVerifiedEvictedRange(
+				validated.manager,
+				validated.handle,
+				Math.min(size, start),
+				Math.min(size, endExclusive),
+			);
 			return { outcome: "saved", text };
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -26176,18 +26189,9 @@ export class SessionManager {
 		let published = false;
 		try {
 			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				const stagedArtifactFiles = await stagedManager.listFiles();
-				if (stagedArtifactFiles.length > 0 || stagedManager.getAllocatedIds().length > 0) {
-					await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-						beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-					});
-				} else {
-					try {
-						await stagedManager.discardAttemptStaging();
-					} catch (error) {
-						if (!isAuthorizedPendingCleanup(toError(error))) throw error;
-					}
-				}
+				await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+					beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+				});
 			}
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
@@ -26453,6 +26457,10 @@ export class SessionManager {
 				growing: true,
 			});
 			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+			if (header.ok && header.inspection.cwd !== undefined) {
+				const environmentRefusal = confinedHostEnvironmentRefusal(header.inspection.cwd);
+				if (environmentRefusal) throw new Error(environmentRefusal);
+			}
 			if (header.ok && expectedConfinedRoot !== undefined) {
 				const refusal = confinedTranscriptRootRefusal(
 					{ confined: header.inspection.confined, cwd: header.inspection.cwd },
