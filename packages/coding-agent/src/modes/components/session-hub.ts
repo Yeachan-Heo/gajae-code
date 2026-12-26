@@ -112,12 +112,14 @@ export class SessionHub extends Container {
 		this.sessions.handleMouse({ ...event, localY });
 	}
 	#hubKeyLabel(): string {
-		const key = this.observeKeys[0];
-		if (!key) return "Esc";
-		const formatted = this.#formatKey(key);
-		return formatted.toLowerCase() === "esc" || formatted.toLowerCase() === "escape"
-			? "Esc"
-			: `Esc/${clean(formatted)}`;
+		if (!this.observeKeys.length) return "Esc";
+		const shortcuts = this.observeKeys
+			.filter(key => {
+				const lower = key.toLowerCase();
+				return lower !== "esc" && lower !== "escape";
+			})
+			.map(key => clean(this.#formatKey(key)));
+		return ["Esc", ...shortcuts].join("/");
 	}
 	#backHint(destination: string): string {
 		return `${this.#hubKeyLabel()}:${destination}`;

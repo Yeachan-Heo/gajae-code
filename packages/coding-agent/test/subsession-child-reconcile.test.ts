@@ -34,8 +34,15 @@ function fixture(handler: (frame: Record<string, unknown>) => Record<string, unk
 		pinnedAttachment(value: { sessionId?: string }) {
 			return value.sessionId === pin.sessionId ? attachment : null;
 		},
-		async request(_sessionId: string, frame: Record<string, unknown>) {
+		async request(
+			_sessionId: string,
+			frame: Record<string, unknown>,
+			_generation?: number,
+			_attachment?: unknown,
+			options?: { onDispatch?: (context: Record<string, unknown>) => void },
+		) {
 			frames.push(frame);
+			options?.onDispatch?.({ frame, connectionId: "connection", generation: 1 });
 			return handler(frame);
 		},
 	};
@@ -49,7 +56,7 @@ function fixture(handler: (frame: Record<string, unknown>) => Record<string, unk
 	};
 }
 
-test("retrying an uncertain prompt reconciles the reserved turn without resending", async () => {
+test("an uncertain prompt reconciles the reserved turn without resending", async () => {
 	let prompts = 0;
 	let queries = 0;
 	const f = fixture(frame => {
@@ -73,9 +80,9 @@ test("retrying an uncertain prompt reconciles the reserved turn without resendin
 		throw new Error("unexpected request");
 	});
 	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
-	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
 	const turn = await child.prompt("continue", "request-key");
 	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
+	expect(await child.prompt("continue", "request-key")).toEqual(turn);
 	expect(prompts).toBe(1);
 	expect(queries).toBe(1);
 	expect(f.prepares).toBe(1);
@@ -108,7 +115,6 @@ test("reconciliation resolves a failed turn with a missing receipt instead of re
 		throw new Error("unexpected request");
 	});
 	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
-	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
 	const turn = await child.prompt("continue", "request-key");
 	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
 	expect(prompts).toBe(1);
@@ -146,7 +152,6 @@ test("a retained preflight rejection surfaces definitively and permits a fresh a
 		throw new Error("unexpected request");
 	});
 	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
-	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
 	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({
 		code: "prompt_rejected",
 		message: expect.stringContaining("rejected before it was accepted"),
@@ -203,7 +208,7 @@ test("client_ref_conflict reconciles an accepted turn without a second dispatch"
 	expect(queries).toBe(1);
 });
 
-test("retry resends the same reserved identity when the host has no record yet", async () => {
+test("reconciliation unknown after an attempted prompt never replays the reserved identity", async () => {
 	let prompts = 0;
 	let queries = 0;
 	const promptRefs: string[] = [];
@@ -211,8 +216,7 @@ test("retry resends the same reserved identity when the host has no record yet",
 		if (frame.operation === "turn.prompt") {
 			prompts++;
 			promptRefs.push((frame.input as { clientRef: string }).clientRef);
-			if (prompts === 1) throw new SdkClientError("uncertain_after_send", "delivery uncertain");
-			return { ok: true, result: { commandId: "command", turnId: "turn", accepted: true } };
+			throw new SdkClientError("uncertain_after_send", "delivery uncertain");
 		}
 		if (frame.query === "turn.result") {
 			queries++;
@@ -222,11 +226,14 @@ test("retry resends the same reserved identity when the host has no record yet",
 	});
 	const child = await f.authority.spawn({ requestKey: "seed-key", prompt: "seed" });
 	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
-	const turn = await child.prompt("continue", "request-key");
-	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
-	expect(prompts).toBe(2);
-	expect(queries).toBe(1);
-	expect(promptRefs).toEqual(["wire-ref", "wire-ref"]);
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({
+		code: "uncertain_after_send",
+		message: expect.stringContaining("no longer retains"),
+	});
+	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
+	expect(prompts).toBe(1);
+	expect(queries).toBe(3);
+	expect(promptRefs).toEqual(["wire-ref"]);
 	expect(f.prepares).toBe(1);
 });
 
@@ -240,7 +247,7 @@ test("reconciliation keeps an admitted preflight prompt pending instead of accep
 		}
 		if (frame.query === "turn.result") {
 			queries++;
-			if (queries === 1)
+			if (queries <= 2)
 				return {
 					ok: true,
 					result: {
@@ -268,9 +275,9 @@ test("reconciliation keeps an admitted preflight prompt pending instead of accep
 	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
 	await expect(child.prompt("continue", "request-key")).rejects.toMatchObject({ code: "uncertain_after_send" });
 	expect(prompts).toBe(1);
-	expect(queries).toBe(1);
+	expect(queries).toBe(2);
 	const turn = await child.prompt("continue", "request-key");
 	expect(turn).toEqual({ clientRef: "request-key", commandId: "command", turnId: "turn" });
 	expect(prompts).toBe(1);
-	expect(queries).toBe(2);
+	expect(queries).toBe(3);
 });

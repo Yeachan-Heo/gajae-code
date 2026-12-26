@@ -128,8 +128,3 @@ export function sanitizeExternalCrashV1(text: string, maxBytes: number = CRASH_F
 export function fenceCrashText(value: string): string {
 	return value.replace(/`/g, "'").replace(/@/g, "(at)");
 }
-
-/** Sanitize a label (field name / heading) with the same rules as a value. */
-export function sanitizeLabel(label: string): SanitizeVerdict {
-	return sanitizeExternalCrashV1(label, 128);
-}

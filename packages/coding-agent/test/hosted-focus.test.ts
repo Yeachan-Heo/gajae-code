@@ -164,6 +164,42 @@ test("reopening hosted focus restores an unconfirmed steer draft", async () => {
 	reopened.dispose();
 	await f.service.dispose();
 });
+test("reopening hosted focus restores and marks an unconfirmed prompt draft", async () => {
+	const f = await fixture();
+	const child = f.children.get("alpha")!;
+	child.result = async () => ({ status: "terminal_ok" });
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("Finished");
+	const refs: string[] = [];
+	child.prompt = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1) throw Object.assign(new Error("lost"), { code: "uncertain_after_send" });
+		return { clientRef: ref, commandId: "command", turnId: "turn" };
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed; retry the same draft.");
+	expect(f.view()).toContain("retain");
+	f.overlay.dispose();
+	const reopened = new SessionObserverOverlayComponent(f.registry, () => {}, [], {
+		hosted: () => f.service.focusRoster(),
+		service: f.service,
+	});
+	await flush();
+	const reopenedView = () => Bun.stripANSI(reopened.render(80).join("\n"));
+	expect(reopenedView()).toContain("Delivery unconfirmed; retry the same draft.");
+	reopened.handleInput("i");
+	expect(reopenedView()).toContain("Delivery unconfirmed; retry the same draft.");
+	expect(reopenedView()).toContain("retain");
+	reopened.handleInput("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[1]).toBe(refs[0]);
+	expect(reopenedView()).toContain("Prompt accepted");
+	reopened.dispose();
+	await f.service.dispose();
+});
 test("agent start refreshes accepted hosted turn status", async () => {
 	const f = await fixture();
 	f.overlay.dispose();
