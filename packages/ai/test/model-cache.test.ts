@@ -204,6 +204,38 @@ describe("model cache migrations", () => {
 		legacyDb.close();
 	});
 
+	it.each([
+		["JSON object", JSON.stringify({ id: "withdrawn-model" })],
+		["JSON string", JSON.stringify("withdrawn-model")],
+		["non-string array element", JSON.stringify(["withdrawn-model", 1])],
+		["JSON null", "null"],
+	])("rejects a v6 cache row with %s in withheld_model_ids", (_label, withheldJson) => {
+		const updatedAt = 1_700_000_000_000;
+		const model = createModel("withdrawn-model", "Withdrawn Model");
+		writeModelCache(
+			"ollama-cloud",
+			updatedAt,
+			[model],
+			true,
+			"static-v6",
+			dbPath,
+			[model.id],
+			"provenance-v6",
+			"ua-v6",
+			["withdrawn-model"],
+		);
+		closeModelCache(dbPath);
+
+		const db = new Database(dbPath);
+		try {
+			db.run("UPDATE model_cache SET withheld_model_ids = ? WHERE provider_id = ?", [withheldJson, "ollama-cloud"]);
+		} finally {
+			db.close();
+		}
+
+		expect(readModelCache<"openai-completions">("ollama-cloud", TTL_MS, () => updatedAt, dbPath)).toBeNull();
+	});
+
 	it("reads v6 snapshots written by old and new writers without rejecting normal provider rows", async () => {
 		const legacyModel = createModel("legacy-snapshot-model", "Legacy Snapshot Model");
 		const legacyDb = new Database(dbPath, { create: true });

@@ -188,6 +188,14 @@ export function readModelCacheFromDatabase<TApi extends Api>(
 		const models = JSON.parse(row.models) as Model<TApi>[];
 		const ageMs = now() - row.updated_at;
 		const fresh = Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= ttlMs;
+		let withheldModelIds: string[] | undefined;
+		if (row.withheld_model_ids !== null && row.withheld_model_ids !== undefined) {
+			const parsed: unknown = JSON.parse(row.withheld_model_ids);
+			if (!Array.isArray(parsed) || !parsed.every(id => typeof id === "string")) {
+				throw new Error("Invalid withheld_model_ids");
+			}
+			withheldModelIds = parsed;
+		}
 		return {
 			models,
 			fresh,
@@ -197,10 +205,7 @@ export function readModelCacheFromDatabase<TApi extends Api>(
 			dynamicModelIds: row.dynamic_model_ids === null ? undefined : (JSON.parse(row.dynamic_model_ids) as string[]),
 			dynamicModelProvenance: row.dynamic_model_provenance ?? undefined,
 			discoveryUserAgent: row.discovery_user_agent ?? undefined,
-			withheldModelIds:
-				row.withheld_model_ids === null || row.withheld_model_ids === undefined
-					? undefined
-					: (JSON.parse(row.withheld_model_ids) as string[]),
+			withheldModelIds,
 		};
 	} catch {
 		return null;
