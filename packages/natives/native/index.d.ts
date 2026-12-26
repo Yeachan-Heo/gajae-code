@@ -431,6 +431,19 @@ export declare class Process {
    * checks exit state with a zero-timeout wait on its own handle.
    */
   static observe(pid: number): NativeProcessObservation
+  /**
+   * Kernel-reported UTC process start timestamp in milliseconds (whole-second
+   * resolution) when the platform exposes an authoritative UTC epoch matching
+   * `TZ=UTC LC_ALL=C ps -o lstart=` (macOS). Returns `null` for invalid or
+   * dead PIDs and on platforms that use other identity sources.
+   */
+  static startTimeUtcMs(pid: number): number | null
+  /**
+   * Kernel-reported UTC process start timestamp formatted identically to
+   * `TZ=UTC LC_ALL=C ps -o lstart= -p <pid>` (macOS). Returns `null` for
+   * invalid or dead PIDs and on platforms that use other identity sources.
+   */
+  static startTimeUtcLstart(pid: number): string | null
   /** Operating-system process identifier for this process reference. */
   get pid(): number
   /** Kernel-derived identity evidence for this exact process incarnation. */
@@ -706,7 +719,7 @@ export declare function __piNativesTwoPassPruneV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_23_0(): void
+export declare function __piNativesV0_24_0(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1920,6 +1933,16 @@ export interface HighlightColors {
 }
 
 /**
+ * Hardware platform UUID on macOS via `gethostuuid(2)`.
+ *
+ * Matches the lowercased `IOPlatformUUID` reported by
+ * `/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice` without spawning a
+ * subprocess. Returns `null` on other platforms or if the kernel reports an
+ * all-zero/unavailable UUID.
+ */
+export declare function hostMachineUuid(): string | null
+
+/**
  * Convert HTML source to Markdown with optional preprocessing.
  *
  * # Errors
@@ -2467,6 +2490,11 @@ export interface NativeExactFileIdentity {
   size: bigint
   mtimeNs: bigint
   /**
+   * Optional POSIX metadata-change timestamp (ctime) for atomic metadata
+   * generation validation. Ignored on platforms without ctime semantics.
+   */
+  ctimeNs?: bigint
+  /**
    * When true, atomically detach a directory rather than deleting a regular
    * file.
    */
@@ -2708,6 +2736,55 @@ export interface NativePublishSyncFailure {
   parentRole: string
   osCode: number
   kind: string
+}
+
+/** Result of [`put_resident_cache_blob`]. */
+export interface NativePutResidentBlobResult {
+  ok: boolean
+  hash?: string
+  code?: string
+  osCode?: string
+  message?: string
+}
+
+/** Verification outcome for one `history` generation inside `state.json`. */
+export interface NativeRegistryGenerationVerification {
+  /**
+   * True only when every non-signature check in `validateGenerationUncached`
+   * passed verbatim.
+   */
+  ok: boolean
+  /**
+   * Optional diagnostic reason when `ok` is false (callers fall back to JS
+   * for exact error formatting).
+   */
+  reason?: string
+  /** Canonical JSON of `manifest.signed` for Ed25519 signature verification. */
+  manifestSignedCanonicalJson?: string
+}
+
+/** Verification outcome for an entire `state.json` buffer. */
+export interface NativeRegistryStateVerification {
+  /** True when the top-level JSON and `history` array were parsed cleanly. */
+  ok: boolean
+  /** Per-generation verification outcomes matching `state.history` indices. */
+  generations: Array<NativeRegistryGenerationVerification>
+}
+
+/** Result of [`remove_tree_no_follow`]. */
+export interface NativeRemoveTreeResult {
+  ok: boolean
+  code?: string
+  message?: string
+}
+
+/** Result of [`sweep_resident_cache_root`]. */
+export interface NativeSweepResidentCacheResult {
+  ok: boolean
+  examined: number
+  reaped: number
+  code?: string
+  message?: string
 }
 
 /** Bound endpoint info returned from [`NotificationServer::start`]. */
@@ -2991,6 +3068,13 @@ export interface PtyStartOptions {
 export declare function ptyTimeoutCount(): bigint
 
 /**
+ * Write a content-addressed resident-cache blob under `dir` with owner-only
+ * `0600` permissions and `O_NOFOLLOW`, or verify an existing `EEXIST` blob in
+ * place without copying bytes back into JavaScript.
+ */
+export declare function putResidentCacheBlob(dir: string, data: Uint8Array, expectedUid: number): NativePutResidentBlobResult
+
+/**
  * Rasterize bounded SVG/SVGZ bytes into a PNG without resolving local files.
  *
  * DTD/entity declarations and SVG image elements are rejected rather than
@@ -3118,6 +3202,12 @@ export interface RecoveryFsRetainedCleanupResult {
   identity?: RecoveryFsIdentity
   treeSnapshot?: NativeDirectoryTreeSnapshot
 }
+
+/**
+ * Recursively remove a directory tree or single entry without following
+ * symlinks, using descriptor-relative `openat`/`unlinkat` on Unix.
+ */
+export declare function removeTreeNoFollow(pathname: string): NativeRemoveTreeResult
 
 /**
  * Publish a staged directory under a destination name that must not already
@@ -3436,6 +3526,12 @@ export interface SummarySegment {
  */
 export declare function supportsLanguage(lang: string): boolean
 
+/**
+ * Best-effort native sweep of abandoned resident-cache instance directories
+ * under a verified owner-only root.
+ */
+export declare function sweepResidentCacheRoot(root: string, expectedUid: number, ownedNames: Array<string>, maxDirectories: number, maxDurationMs: number): NativeSweepResidentCacheResult
+
 /** Truncate many strings to a visible width, preserving ANSI codes. */
 export declare function truncateLinesToWidth(lines: Array<string>, maxWidth: number, ellipsisKind: Ellipsis | undefined | null, pad: boolean | undefined | null, tabWidth: number): Array<string>
 
@@ -3469,6 +3565,15 @@ export declare function verifyOwnerOnlyPathSecurity(path: string, kind: "directo
  * no-follow handle identifies the expected object before and after inspection.
  */
 export declare function verifyOwnerOnlyPathSecurityExpected(path: string, kind: "directory" | "file", expectedDev: bigint, expectedIno: bigint): NativeOwnerOnlySecurityResult
+
+/**
+ * Verify all `history` generations in a raw `state.json` UTF-8 buffer.
+ *
+ * Returns per-generation structural/hash/safety/identity verification results
+ * plus each generation's canonical `manifest.signed` JSON for Ed25519
+ * verification against the caller's live `trustedKeys`.
+ */
+export declare function verifyRegistryStateBytes(bytes: Buffer): NativeRegistryStateVerification
 
 /**
  * Calculate visible width of text, excluding ANSI escape sequences.

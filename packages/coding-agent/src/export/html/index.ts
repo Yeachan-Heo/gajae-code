@@ -22,7 +22,7 @@ import {
 	SessionTranscriptBoundedOpenError,
 	SessionTranscriptOversizedError,
 } from "../../session/session-manager";
-// Pre-generated template (created by scripts/generate-template.ts at publish time)
+import { writeUserRequestedFile } from "../../tools/workspace-confine";
 import { cssColorOrFallback } from "./css-color";
 import {
 	createHtmlExportTempFile,
@@ -30,6 +30,7 @@ import {
 	openHtmlExportDestination,
 	removeHtmlExportTempFile,
 } from "./html-export-destination";
+// Pre-generated template (created by scripts/generate-template.ts at publish time)
 import { TEMPLATE } from "./template.generated";
 
 export interface ExportOptions {
@@ -478,7 +479,8 @@ export async function exportSessionToHtml(
 	if (!sessionFile) throw new Error("Cannot export in-memory session to HTML");
 
 	const outputPath = opts.outputPath || `${APP_NAME}-session-${path.basename(sessionFile, ".jsonl")}.html`;
-	await writeSessionHtml(sm, state, outputPath, opts.themeName);
+	const write = (file: string) => writeSessionHtml(sm, state, file, opts.themeName);
+	await writeUserRequestedFile(outputPath, write);
 	return outputPath;
 }
 

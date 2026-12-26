@@ -5,14 +5,15 @@ import { disposePyToolBridge } from "@gajae-code/coding-agent/eval/py/tool-bridg
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 
 class FakeKernel {
-	#onExecute?: () => Promise<void>;
+	#onExecute?: (code: string, options?: pythonKernel.KernelExecuteOptions) => Promise<void> | void;
 	executeCalls = 0;
+	readonly executedCode: string[] = [];
 	shutdownCalls = 0;
 	alive = true;
 	#exitCode: number | null = null;
 	constructor(
 		private readonly shouldThrow: boolean = false,
-		onExecute?: () => Promise<void>,
+		onExecute?: (code: string, options?: pythonKernel.KernelExecuteOptions) => Promise<void> | void,
 	) {
 		this.#onExecute = onExecute;
 	}
@@ -21,9 +22,13 @@ class FakeKernel {
 		return this.alive;
 	}
 
-	async execute(): Promise<{ status: "ok"; cancelled: false; timedOut: false; stdinRequested: false }> {
+	async execute(
+		code: string,
+		options?: pythonKernel.KernelExecuteOptions,
+	): Promise<{ status: "ok"; cancelled: false; timedOut: false; stdinRequested: false }> {
 		this.executeCalls += 1;
-		await this.#onExecute?.();
+		this.executedCode.push(code);
+		await this.#onExecute?.(code, options);
 		if (this.shouldThrow) {
 			this.alive = false;
 			throw new Error("kernel crashed");
@@ -171,5 +176,82 @@ describe("executePython session lifecycle", () => {
 		expect(bridgeEnvironments[0]!.PI_TOOL_BRIDGE_SESSION).toBe("bridge-session");
 		expect(kernel1.shutdownCalls).toBe(1);
 		expect(kernel2.executeCalls).toBe(1);
+	});
+
+	it("reuses a session kernel across calls", async () => {
+		const kernel = new FakeKernel(false, (_code, options) => {
+			options?.onChunk?.("ok\n");
+		});
+		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
+		const startSpy = vi
+			.spyOn(pythonKernel.PythonKernel, "start")
+			.mockResolvedValue(kernel as unknown as pythonKernel.PythonKernel);
+
+		const first = await executePython("print('one')", { cwd: "/tmp", sessionId: "session-reuse" });
+		const second = await executePython("print('two')", { cwd: "/tmp", sessionId: "session-reuse" });
+
+		expect(startSpy).toHaveBeenCalledTimes(1);
+		expect(kernel.executedCode).toEqual(["print('one')", "print('two')"]);
+		expect(first.output).toContain("ok");
+		expect(second.output).toContain("ok");
+	});
+
+	it("cancels queued session execution before it reaches the kernel", async () => {
+		const firstStarted = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const kernel = new FakeKernel(false, async (_code, options) => {
+			if (kernel.executeCalls === 1) {
+				options?.onChunk?.("first\n");
+				firstStarted.resolve();
+				await releaseFirst.promise;
+			}
+		});
+		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
+		const startSpy = vi
+			.spyOn(pythonKernel.PythonKernel, "start")
+			.mockResolvedValue(kernel as unknown as pythonKernel.PythonKernel);
+
+		const firstPromise = executePython("print('one')", { cwd: "/tmp", sessionId: "session-queue" });
+		await firstStarted.promise;
+
+		const abortController = new AbortController();
+		const secondPromise = executePython("print('two')", {
+			cwd: "/tmp",
+			sessionId: "session-queue",
+			signal: abortController.signal,
+		});
+		abortController.abort(Object.assign(new Error("queue wait cancelled"), { name: "AbortError" }));
+
+		const second = await secondPromise;
+		expect(second.cancelled).toBe(true);
+		expect(second.exitCode).toBeUndefined();
+		expect(second.output).toBe("");
+		expect(kernel.executedCode).toEqual(["print('one')"]);
+
+		releaseFirst.resolve();
+		const first = await firstPromise;
+
+		expect(first.cancelled).toBe(false);
+		expect(first.output).toContain("first");
+		expect(startSpy).toHaveBeenCalledTimes(1);
+		expect(kernel.executedCode).toEqual(["print('one')"]);
+	});
+
+	it("uses per-call kernels when configured", async () => {
+		const kernelA = new FakeKernel();
+		const kernelB = new FakeKernel();
+		const kernels = [kernelA, kernelB];
+		vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
+		const startSpy = vi.spyOn(pythonKernel.PythonKernel, "start").mockImplementation(async options => {
+			const kernel = kernels.shift() as unknown as pythonKernel.PythonKernel;
+			options.onKernelCreated?.(kernel);
+			return kernel;
+		});
+
+		await executePython("print('one')", { cwd: "/tmp", kernelMode: "per-call" });
+		await executePython("print('two')", { cwd: "/tmp", kernelMode: "per-call" });
+
+		expect(startSpy).toHaveBeenCalledTimes(2);
+		expect(kernelA.shutdownCalls + kernelB.shutdownCalls).toBe(2);
 	});
 });
