@@ -62,6 +62,52 @@ for (const managed of [false, true]) {
 			expect(await payload()).toBeUndefined();
 		});
 
+		for (const deferArtifactFinalize of [false, true]) {
+			it(`cannot withdraw after ${deferArtifactFinalize ? "deferred" : "immediate"} finalization`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				await manager.commitStaged({ deferArtifactFinalize });
+				if (deferArtifactFinalize) {
+					manager.appendSessionInit(metadata);
+					await manager.refreshStagedCommitSnapshot();
+					manager.finalizeStagedCommit();
+				}
+				const visible = await readFile(final);
+				await manager.rollbackCommittedStaged();
+				expect(await readFile(final)).toEqual(visible);
+				expect(await payload()).toBe("candidate payload");
+			});
+		}
+
+		it("does not append session_init to a successor installed before metadata publication", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			const successor = await replaceWithCopy(final);
+			expect(() => manager.appendSessionInit(metadata)).toThrow();
+			expect(await readFile(final)).toEqual(successor);
+			expect(await payload()).toBe("candidate payload");
+		});
+
+		it("does not recreate a missing transcript on a deferred metadata write", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			await rename(final, `${final}.retired`);
+			expect(() => manager.appendSessionInit(metadata)).toThrow();
+			await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await payload()).toBe("candidate payload");
+		});
+
+		it("does not recreate a withdrawn transcript during a later append or flush", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			manager.appendSessionInit(metadata);
+			await manager.refreshStagedCommitSnapshot();
+			await manager.rollbackCommittedStaged();
+			expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+			await manager.flush();
+			await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await payload()).toBeUndefined();
+		});
+
 		for (const refresh of [false, true]) {
 			it(`preserves an owner-only identical successor during ${refresh ? "refresh" : "rollback"}`, async () => {
 				const { manager, final, payload } = await candidate(managed);
@@ -112,6 +158,7 @@ it("latches a failed withdrawal before artifact compensation", async () => {
 	}
 	await manager.rollbackCommittedStaged();
 	await manager.discardStaged();
+	expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
 	expect(await readFile(final, "utf8")).toContain("artifact://");
 	expect(await payload()).toBe("candidate payload");
 });

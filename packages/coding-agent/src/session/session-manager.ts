@@ -7701,6 +7701,7 @@ class NdjsonFileWriter {
 			flags?: "a" | "w";
 			onError?: (err: Error) => void;
 			securityContext?: ManagedSessionSecurityContext;
+			expectedFirstAppend?: ManagedFileSnapshot["identity"];
 			appendLock?: (path: string) => SessionStorageExclusiveLock | undefined;
 		},
 	) {
@@ -7716,6 +7717,7 @@ class NdjsonFileWriter {
 			onError: (err: Error) => this.#recordError(err),
 			securityContext: options?.securityContext,
 			...(options?.appendLock ? { appendLock: options.appendLock } : {}),
+			...(options?.expectedFirstAppend ? { expectedFirstAppend: options.expectedFirstAppend } : {}),
 		});
 	}
 
@@ -9209,6 +9211,7 @@ export class SessionManager {
 				attemptId: string;
 				committed: boolean;
 				discarded: boolean;
+				withdrawalStarted?: boolean;
 				publishedFinalSnapshot?: ManagedFileSnapshot;
 				pendingInit?: { line: Buffer; receipt: ManagedFileIdentity | SessionStorageStat | undefined };
 				deferArtifactFinalize?: boolean;
@@ -14856,6 +14859,7 @@ export class SessionManager {
 	 * the managed authority (RecoveryFsRoot, identity checks, exactReplacePath).
 	 */
 	#withSessionPersistenceFenceSync<T>(operation: () => T): T {
+		this.#assertStagedWritable();
 		if (this.#persistenceFenceDepth > 0) return operation();
 		this.#persistenceFenceDepth = 1;
 		try {
@@ -14921,7 +14925,13 @@ export class SessionManager {
 				? this.#plainKnownTranscriptStat
 				: undefined;
 		const known = knownBaseline?.stat;
+		const staged = this.#stagedPublication;
+		const deferred = staged?.committed && staged.deferArtifactFinalize;
+		const expectedFirstAppend = deferred ? staged?.publishedFinalSnapshot?.identity : undefined;
+		if (deferred && (!expectedFirstAppend || !(this.#storage instanceof FileSessionStorage)))
+			throw new Error("staged_session_write_refused");
 		this.#persistWriter = new NdjsonFileWriter(this.#storage, sessionFile, {
+			...(expectedFirstAppend ? { expectedFirstAppend } : {}),
 			...(this.#storage.acquireExclusiveLockSync
 				? { appendLock: (lockPath: string) => this.#storage.acquireExclusiveLockSync!(lockPath) }
 				: {}),
@@ -18885,6 +18895,9 @@ export class SessionManager {
 	}
 
 	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
+		// A deferred publication only authorizes an append, never replacement or missing-file repair.
+		if (this.#stagedPublication?.committed && this.#stagedPublication.deferArtifactFinalize)
+			throw new Error("staged_session_write_refused");
 		// Preparation can yield while strict disposal gives up publication and releases ownership.
 		if (this.#terminalRewriteError) throw this.#terminalRewriteError;
 		this.#assertPersistedHeaderScope(entries);
@@ -20960,6 +20973,7 @@ export class SessionManager {
 		manager: ArtifactManager,
 	): void {
 		this.#assertArtifactOpen();
+		this.#assertStagedWritable();
 		if (
 			token !== this.#syncArtifactLifecycle() ||
 			sessionId !== this.#sessionId ||
@@ -21045,6 +21059,7 @@ export class SessionManager {
 	 * Use `saveArtifact` or `captureArtifactPublication` to publish content.
 	 */
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
+		this.#assertStagedWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const manager = this.#getOrCreateArtifactManager();
 		if (!manager || manager.getManagedStore()) return {};
@@ -21065,6 +21080,7 @@ export class SessionManager {
 	 * read back from the filesystem instead of being retained in memory.
 	 */
 	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
+		this.#assertStagedWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
 		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
@@ -21727,6 +21743,7 @@ export class SessionManager {
 	 *   Auto-generated titles are silently ignored when the user has already set a name.
 	 */
 	#assertRecoveryHydrationWritable(): void {
+		this.#assertStagedWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.#recoveryHydrationContext) throw new Error("recovery_hydration_not_promoted");
 		if (this.#strictClosePending) throw new Error("Session manager is closing.");
@@ -21897,6 +21914,7 @@ export class SessionManager {
 					try {
 						receipt = store.appendExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
 					} catch (err) {
+						if (this.#stagedPublication?.committed && this.#stagedPublication.deferArtifactFinalize) throw err;
 						let predecessorMissing = false;
 						try {
 							predecessorMissing = store.descriptorExpected(relativePath) === null;
@@ -26121,7 +26139,8 @@ export class SessionManager {
 
 	async #commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged || staged.discarded || staged.preservedUnproven) throw new Error("Staged session is unavailable");
+		if (!staged || staged.withdrawalStarted || staged.discarded || staged.preservedUnproven)
+			throw new Error("Staged session is unavailable");
 		if (staged.committed) return;
 		staged.deferArtifactFinalize = options?.deferArtifactFinalize === true;
 		await this.flush();
@@ -26237,20 +26256,30 @@ export class SessionManager {
 		}
 	}
 
+	#assertStagedWritable(): void {
+		const staged = this.#stagedPublication;
+		if (staged && (staged.withdrawalStarted || staged.discarded || staged.preservedUnproven))
+			throw new Error("staged_session_write_refused");
+	}
+
 	/** Finalize a staged publication whose post-fence publisher completed successfully. */
 	finalizeStagedCommit(): void {
 		const staged = this.#stagedPublication;
 		if (!staged?.committed || staged.preservedUnproven || !staged.deferArtifactFinalize) return;
 		const artifacts = this.#stagedCommitArtifacts;
 		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
-		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 		staged.deferArtifactFinalize = false;
+		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 	}
 
 	/** Only the recorded generation can authorize withdrawal and subsequent artifact rollback. */
 	#withdrawStagedTranscript(): void {
 		const staged = this.#stagedPublication!;
+		// Revoke both write and public rollback authority before cleanup can re-enter this manager.
+		staged.withdrawalStarted = true;
+		staged.deferArtifactFinalize = false;
 		try {
+			this.#closePersistWriterInternalSync();
 			const expected = staged.publishedFinalSnapshot;
 			if (!expected) throw new Error("staged_session_publish_missing");
 			this.#assertDiscardTranscriptAllowed(expected.bytes);
@@ -26268,19 +26297,18 @@ export class SessionManager {
 	/** Roll back a staged publication when post-fence visibility setup fails. */
 	async rollbackCommittedStaged(): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged?.committed || staged.preservedUnproven) return;
+		if (!staged?.committed || !staged.deferArtifactFinalize || staged.preservedUnproven) return;
 		this.#withdrawStagedTranscript();
 		const artifacts = this.#stagedCommitArtifacts;
 		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
 		staged.discarded = true;
-		staged.deferArtifactFinalize = false;
 	}
 
 	/** Refresh the owned final snapshot after post-fence session metadata is appended. */
 	async refreshStagedCommitSnapshot(): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged?.committed) return;
+		if (!staged?.committed || !staged.deferArtifactFinalize) return;
 		if (staged.preservedUnproven) throw new Error("staged_session_identity_changed");
 		try {
 			const previous = staged.publishedFinalSnapshot;
