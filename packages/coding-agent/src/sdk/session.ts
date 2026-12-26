@@ -6665,10 +6665,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						selectedModelApiChanged = true;
 						return;
 					}
+					if (!catalogModel) {
+						selectedModelRemoved = true;
+						return;
+					}
+					// Missing current-endpoint evidence is not removal: only a successful current listing
+					// that excluded the model may unlock a saved-chain successor.
 					if (
-						!catalogModel ||
-						(isAuthenticatedOrKeyless(await modelRegistry.getApiKey(catalogModel, credentialSessionId)) &&
-							!(await modelRegistry.hasCurrentModelEvidence(catalogModel, credentialSessionId)))
+						isAuthenticatedOrKeyless(await modelRegistry.getApiKey(catalogModel, credentialSessionId)) &&
+						(await modelRegistry.isModelExcludedByCurrentEndpoint(catalogModel, credentialSessionId))
 					)
 						selectedModelRemoved = true;
 				};

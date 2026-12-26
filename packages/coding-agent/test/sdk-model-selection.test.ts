@@ -2994,6 +2994,83 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a failed current-endpoint listing keeps an authenticated cached primary instead of using a successor", async () => {
+			const KEPT = "kept.commit.example.test";
+			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT }, { pin: false, keyless: false });
+			let failPrimary = false;
+			const hosts = { held: false, seen: [] as string[], afterHold: [] as string[] };
+			using _hook = hookFetch(input => {
+				const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+				hosts.seen.push(host);
+				if (hosts.held) hosts.afterHold.push(host);
+				if (failPrimary && host === OLD) return new Response("unavailable", { status: 503 });
+				return Response.json({ data: [{ id: commitModel }] });
+			});
+			await modelRegistry.refreshProvider("fixture-commit-a", "online", commitScope);
+			await modelRegistry.refreshProvider("fixture-commit-b", "online", commitScope);
+			let commit: Promise<void> | undefined;
+			const error = await startupError({
+				...commitSessionOptions(
+					commitSession(`fixture-commit-a/${commitModel}`, `fixture-commit-b/${commitModel}`),
+				),
+				extensions: [
+					async () => {
+						failPrimary = true;
+						await modelRegistry.refreshProvider("fixture-commit-a", "online", commitScope);
+						commit = queueCommit({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT });
+						hosts.held = true;
+						await commit;
+					},
+				],
+			});
+			expect(commit).toBeDefined();
+			await commit;
+			expect(error.message).toContain(`Model fixture-commit-a/${commitModel} is no longer available`);
+			expect(hosts.afterHold).toContain(OLD);
+			expect(hosts.afterHold).not.toContain(KEPT);
+		});
+
+		test("a shared registry fails closed on an authenticated cached primary without current-endpoint evidence", async () => {
+			const KEPT = "kept.commit.example.test";
+			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT }, { pin: false, keyless: false });
+			let failPrimary = false;
+			const hosts = { held: false, seen: [] as string[], afterHold: [] as string[] };
+			using _hook = hookFetch(input => {
+				const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+				hosts.seen.push(host);
+				if (hosts.held) hosts.afterHold.push(host);
+				if (failPrimary && host === OLD) return new Response("unavailable", { status: 503 });
+				return Response.json({ data: [{ id: commitModel }] });
+			});
+			await modelRegistry.refreshProvider("fixture-commit-a", "online", commitScope);
+			await modelRegistry.refreshProvider("fixture-commit-b", "online", commitScope);
+			failPrimary = true;
+			await modelRegistry.refreshProvider("fixture-commit-a", "online", commitScope);
+			using refresh = vi.spyOn(modelRegistry, "refreshProvider");
+			using reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore");
+			using invalidate = vi.spyOn(modelRegistry, "invalidateUnscopedSavedModels");
+			let commit: Promise<void> | undefined;
+			const error = await startupError({
+				...sharedRegistrySessionOptions(
+					commitSession(`fixture-commit-a/${commitModel}`, `fixture-commit-b/${commitModel}`),
+				),
+				extensions: [
+					async () => {
+						commit = queueCommit({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT });
+						hosts.held = true;
+						await commit;
+					},
+				],
+			});
+			expect(commit).toBeDefined();
+			await commit;
+			expect(error.message).toContain(`Model fixture-commit-a/${commitModel} is no longer available`);
+			expect(refresh).not.toHaveBeenCalled();
+			expect(reserve).not.toHaveBeenCalled();
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(hosts.afterHold).toEqual([]);
+		});
+
 		test("a shared registry waits for an unawaited extension commit before adopting old evidence", async () => {
 			const DROPPED = "dropped.commit.example.test";
 			const KEPT = "kept.commit.example.test";

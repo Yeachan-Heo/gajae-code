@@ -4302,6 +4302,47 @@ export class ModelRegistry {
 		);
 	}
 
+	/**
+	 * @internal Whether a successful current-endpoint response for this scope's credential
+	 * actually excluded `model`. Missing or stale evidence, including a failed provider listing,
+	 * never counts as exclusion.
+	 */
+	async isModelExcludedByCurrentEndpoint(
+		model: Model<Api>,
+		credentialSessionId: string | undefined,
+	): Promise<boolean> {
+		const provider = model.provider;
+		if (this.#providerActivity.get(provider)?.staticModelIds.has(model.id)) return false;
+		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+		const baseUrl = configured
+			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+			: this.#getProviderBaseUrlForDiscovery(provider);
+		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
+		const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
+		if (configured) {
+			const evidence = this.#configuredDiscoveryEvidence.get(provider);
+			const state = this.#discoveryManager.getState(provider);
+			return (
+				state !== undefined &&
+				state.error === undefined &&
+				!state.stale &&
+				evidence !== undefined &&
+				evidence.authGeneration === expectedAuthGeneration &&
+				evidence.endpoint === expectedEndpoint &&
+				!evidence.modelIds.has(model.id)
+			);
+		}
+		const descriptor = this.#descriptorDiscoveryEvidence.get(provider);
+		return (
+			descriptor !== undefined &&
+			descriptor.fresh &&
+			descriptor.authGeneration === expectedAuthGeneration &&
+			descriptor.endpoint === expectedEndpoint &&
+			!descriptor.modelIds.has(model.id)
+		);
+	}
+
 	admitCachedProviderForStoredLiteralCredential(providerId: string, selector: AuthCredentialSelector): boolean {
 		const cachedModels = this.#loadCachedProviderModelsForStoredLiteralCredential(providerId, selector);
 		if (!cachedModels || cachedModels.length === 0) return false;

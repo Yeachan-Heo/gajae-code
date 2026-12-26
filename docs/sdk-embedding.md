@@ -450,9 +450,13 @@ rebinds the exact selected provider/model to the committed catalog, and if that 
 came from the saved chain and the commit removed it, may use a still-valid persisted
 successor from that chain. A successor must match its saved selector, keep an available
 credential pin, authenticate, be listed by the provider's current endpoint, and keep the
-selected model's API. On a caller-owned registry without
-`refreshSavedModelProviders: true`, a commit never triggers cleanup, discovery, provider
-refresh, or a restore reservation. The SDK still waits for the pending commit reload to
+selected model's API. An authenticated cached selected model without current-endpoint
+evidence — including after a failed provider listing — is never treated as removed;
+startup fails closed instead of advancing to a successor. On a caller-owned registry
+without `refreshSavedModelProviders: true`, saved-model restore and its commit checks
+never trigger cleanup, discovery, provider refresh, or a restore reservation themselves;
+a provider-setup control sharing that registry may still perform its own post-commit
+refresh. The SDK still waits for the pending commit reload to
 finish and rejects a failed reload before considering the catalog; only a saved-chain
 model or a removed saved model's valid successor already listed there is kept. A
 discovered model must also be listed by the provider's current endpoint; if it was not,
