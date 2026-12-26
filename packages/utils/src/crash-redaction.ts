@@ -1700,13 +1700,8 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 							let bracketDepth = 1;
 							while (i < lines.length && bracketDepth > 0) {
 								const containerLine = lines[i];
-								const containerMatch = containerLine.match(/^([+-]?)(.*)$/);
-								if (!containerMatch) {
-									i += 1;
-									continue;
-								}
-
-								const [, containerDiffPrefix, containerContent] = containerMatch;
+								const containerDiffPrefix = /^[+-]/.test(containerLine) ? containerLine[0] : "";
+								const containerContent = containerLine.slice(containerDiffPrefix.length);
 								// Count brackets to track nesting
 								for (const char of containerContent) {
 									if (char === openBracket) {
@@ -1718,7 +1713,7 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 
 								if (bracketDepth > 0) {
 									// Inside the container: redact the content
-									output.push(`${containerDiffPrefix}  «redacted»`);
+									output.push(`${containerDiffPrefix}  «redacted»${containerLine.endsWith("\r") ? "\r" : ""}`);
 								} else {
 									// Closing bracket line: preserve it
 									output.push(containerLine);

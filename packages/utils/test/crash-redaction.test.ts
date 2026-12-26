@@ -477,6 +477,16 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("preserves line count and diagnostics after a folded credential container", () => {
+		for (const newline of ["\n", "\r\n"]) {
+			const input = ["Cookie=", "sid=one", "password=", "  [", "  alpha", "  ]", "Error: keep"].join(newline);
+			const result = redactCrashSecretsPreservingLines(input);
+			expect(result.split("\n")).toHaveLength(7);
+			expect(result).not.toMatch(/sid=one|alpha/);
+			expect(result.endsWith("Error: keep")).toBe(true);
+		}
+	});
+
 	it("masks folded values after blank lines for both LF and CRLF", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {
