@@ -3057,6 +3057,23 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a shared registry rejects a reload that failed before the resume baseline", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			const options = sharedRegistrySessionOptions(commitSession(`fixture-commit/${commitModel}`));
+			using reloads = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			const commit = queueCommit({ "fixture-commit": NEW });
+			reloads.mockImplementationOnce(() => {
+				throw new Error("fixture reload failure");
+			});
+			await expect(commit).rejects.toThrow("fixture reload failure");
+			hosts.held = true;
+			const error = await startupError(options);
+			expect(error.message).toContain("could not be reloaded");
+			expect(hosts.afterHold).toEqual([]);
+		});
+
 		test("a shared registry rejects a failed extension commit reload without mutating itself", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts();

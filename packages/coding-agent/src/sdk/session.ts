@@ -2781,6 +2781,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// moves the configuration beneath the selection, so a fallback picked afterwards was never
 		// selected against the configuration this startup began with.
 		const preExtensionCommitGeneration = modelRegistry.savedModelCommitGeneration;
+		const pendingAtBaseline = modelRegistry.hasPendingSavedModelCommit();
 		const settingsDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
 		const roleWrites = settings.getGlobal("modelProfile.roleWrites");
 		const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
@@ -2810,6 +2811,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Only this startup path restores a saved chain (reserved or not). Explicit models skip the
 		// lookup and a fresh session has no chain, so the pre-extension generation is not their baseline.
 		const restoresSavedChain = !hasExplicitModel && hasExistingSession && defaultModelEntries.length > 0;
+		// Queue admission, not reload completion, increments the generation. A failed or
+		// in-flight commit can therefore already belong to the baseline captured above.
+		const sharedRestore = restoresSavedChain && !savedModelProviderMutationAllowed;
+		if (sharedRestore && modelRegistry.savedModelCommitGeneration === preExtensionCommitGeneration)
+			await modelRegistry.waitForSavedModelCommit();
 		// An opt-in resume holds a registry reservation from saved-model cleanup through
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.
@@ -2824,7 +2830,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A selecting restore acquired across a commit reload or restarted after one: the reload or the
 		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
 		// Cleared only by an exact rebind with current-endpoint evidence.
-		let selectionInterrupted = false;
+		let selectionInterrupted = sharedRestore && pendingAtBaseline;
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
 		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
 		let restoredSavedSelector: string | undefined;
@@ -6515,7 +6521,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				managedFallback: defaultModelEntries.length > 1,
 				canonicalSessionId: providerSessionId,
 				isCredentialUnavailable: isCredentialPinBlocking,
-				...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
+				chatRoleFilter: "chat",
 				...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 			});
 			if (!resolved.model) return undefined;
@@ -6573,10 +6579,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return undefined;
 		};
-		while (
-			model &&
-			(savedModelCommitChanged() || (!savedModelProviderMutationAllowed && savedModelCommitPending()))
-		) {
+		while (model && (savedModelCommitChanged() || (sharedRestore && savedModelCommitPending()))) {
 			const { provider, id } = model;
 			const api = modelSelectedApi ?? model.api;
 			const findRebound = (): Model | undefined =>
