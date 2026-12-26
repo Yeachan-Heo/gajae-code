@@ -5,14 +5,23 @@ import { VirtualTerminal } from "./virtual-terminal";
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
 
 describe("rewind admission", () => {
-	for (const mode of ["forced redraw", "manual history", "header change"]) {
+	for (const mode of [
+		"forced redraw",
+		"manual history",
+		"header change",
+		"two-row header change",
+		"shared separator",
+	]) {
 		it(`admits rebuilt rows exactly once after a ${mode}`, async () => {
 			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
 			const tui = new TUI(term);
 			tui.setClearOnShrink(false);
-			const sameBody = mode === "header change";
-			const kept = rows("old", 59);
-			let transcript = sameBody ? ["header-0", ...kept] : rows("old", 60);
+			const sameBody = mode.endsWith("header change");
+			const headerSize = mode === "two-row header change" ? 2 : 1;
+			const kept = rows("old", 60 - headerSize);
+			let transcript = sameBody ? [...rows("before", headerSize), ...kept] : rows("old", 60);
+			const separator = mode === "shared separator";
+			if (separator) transcript[49] = "";
 			let output: string[] = [];
 			let settled = true;
 			let reply: string[] = [];
@@ -31,7 +40,8 @@ describe("rewind admission", () => {
 				await term.waitForRender();
 				if (mode === "manual history") expect(tui.scrollViewportPages(-1)).toBe(true);
 				tui.prepareViewportAnchorForTranscriptRebuild();
-				transcript = sameBody ? ["header-1", ...kept] : rows("new", 50);
+				transcript = sameBody ? [...rows("after", headerSize), ...kept] : rows("new", 50);
+				if (separator) transcript = [...rows("old", 48), "new-0", "", "new-1"];
 				await paint(mode === "forced redraw");
 				if (mode === "manual history") expect(tui.followLiveViewport()).toBe(true);
 				settled = false;
@@ -44,7 +54,11 @@ describe("rewind admission", () => {
 				await paint();
 				const all = term.getScrollBuffer().map(line => line.trimEnd());
 				expect(all.filter(line => /^(old|new|live|done|reply)-/.test(line))).toEqual([
-					...(sameBody ? kept : [...rows("old", 50), ...transcript]),
+					...(sameBody
+						? kept
+						: separator
+							? [...rows("old", 49), "new-0", "new-1"]
+							: [...rows("old", 50), ...transcript]),
 					...output,
 					...reply,
 				]);

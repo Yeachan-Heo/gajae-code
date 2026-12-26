@@ -76,11 +76,12 @@ async function exercise(isProcessTerminal: boolean, rebuild: boolean, prefix: st
 }
 
 describe("live transcript after a rewind", () => {
-	for (const backed of [true, false]) {
+	for (const mode of ["overlay", "page before tool", "page during tool"]) {
+		const backed = mode === "overlay";
 		it(
 			backed
 				? "keeps the overlay above the contracted card"
-				: "does not admit a transient frame by paging back to live",
+				: `does not admit a transient frame by paging back to live (${mode})`,
 			async () => {
 				const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
 				const tui = new TUI(term);
@@ -104,12 +105,14 @@ describe("live transcript after a rewind", () => {
 				try {
 					tui.start();
 					await term.waitForRender();
+					if (mode === "page before tool") expect(tui.scrollViewportPages(-1)).toBe(true);
 					settled = false;
 					output = rows("running", 10);
 					await paint();
 					if (!backed) {
-						expect(tui.scrollViewportPages(-1)).toBe(true);
+						if (mode === "page during tool") expect(tui.scrollViewportPages(-1)).toBe(true);
 						expect(tui.followLiveViewport()).toBe(true);
+						await paint();
 					}
 					output = rows("done", 2);
 					await paint();

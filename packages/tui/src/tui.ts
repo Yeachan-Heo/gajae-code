@@ -1431,6 +1431,8 @@ export class TUI extends Container {
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
 	#liveTailActive = false;
+	// The latest logical frame may have started a tool while manual history owns the screen.
+	#latestHasLiveTail = false;
 	#liveTailBaselineViewportTop = 0;
 	// First uncommitted row when a shrinking tool exposes native history.
 	#liveOverlapEnd = 0;
@@ -1965,6 +1967,7 @@ export class TUI extends Container {
 		this.#compactReplayFrontier = false;
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#liveTailActive = false;
+		this.#latestHasLiveTail = false;
 		this.#liveTailBaselineViewportTop = 0;
 		this.#liveOverlapEnd = 0;
 		this.#livePreviewStart = undefined;
@@ -2292,7 +2295,7 @@ export class TUI extends Container {
 				this.#manualFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				this.#latestRenderedLines = liveLines.slice();
 				this.#latestRenderedFrontierSpacerLineCount = liveFrontierSpacerLineCount;
-				if (!this.#liveTailActive && this.#scrollbackResumeViewportTop === undefined) {
+				if (!this.#liveTailActive && !this.#latestHasLiveTail && this.#scrollbackResumeViewportTop === undefined) {
 					this.#nativeScrollbackViewportTop = liveViewportTop;
 				}
 				this.#nativeScrollbackAdmissionPending = liveLines.length > this.#durableLineCount;
@@ -5173,12 +5176,13 @@ export class TUI extends Container {
 		const limit = Math.min(prefix, boundary);
 		let shared = 0;
 		while (shared < limit && previous[shared] === rows[leading + shared]) shared++;
-		// A regenerated header can change in place without replacing the rows
-		// below it. Never replay an unchanged run reaching the admission boundary.
-		if (shared < limit && limit === boundary && previous[shared + 1] !== undefined && shared + 1 < limit) {
-			let end = shared + 1;
-			while (end < limit && previous[end] === rows[leading + end]) end++;
-			if (end === limit) return;
+		// A rebuilt header may have several rows. Only preserve a matching body
+		// that crosses the boundary and continues to the end of the transcript;
+		// a single separator before a different reply is not proof of admission.
+		if (shared === 0 && prefix > boundary && previous.length === rows.length) {
+			let start = prefix;
+			while (start > 0 && previous[start - 1] === rows[leading + start - 1]) start--;
+			if (start < boundary) return;
 		}
 		if (shared === boundary) return;
 		this.#durableLineCount = shared;
@@ -5841,6 +5845,7 @@ export class TUI extends Container {
 			}
 		}
 		const liveTailPresent = unsettledLiveTailStart !== null;
+		this.#latestHasLiveTail = liveTailPresent;
 		const wasLiveTailActive = this.#liveTailActive;
 		const settlingLiveTail = wasLiveTailActive && !liveTailPresent;
 		const frameLineCount = renderedLines.length + (reusedAnchor?.lines.length ?? 0);
