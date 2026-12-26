@@ -520,11 +520,7 @@ describe("session derived artifact cleanup", () => {
 			const forgedSpill = forged.spillFiles.find(spill => spill.path === first.path);
 			if (!forgedSpill) throw new Error("Missing cloned spill");
 			forgedSpill.identity.ino += 1n;
-			const changed = await fixture.storage.deleteSessionDerivedArtifacts(
-				fixture.transcriptPath,
-				forged,
-				blocked,
-			);
+			const changed = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, forged, blocked);
 			expect(expectPending(changed).kind).toBe("containment");
 			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
 			const resumed = await fixture.storage.deleteSessionDerivedArtifacts(
@@ -1120,8 +1116,33 @@ describe("session derived artifact cleanup", () => {
 		expect(error.kind).toBe("identity");
 		expect(error.message).toBe("Transcript path became occupied during derived-artifact cleanup");
 		expect(pathExists(first.path)).toBe(false);
-		expect(fs.readFileSync(second.path, "utf8")).toBe(contents.get(second.path));
+		const expected = contents.get(second.path);
+		if (expected === undefined) throw new Error("Unexpected authorized spill");
+		expect(fs.readFileSync(second.path, "utf8")).toBe(expected);
 	});
+
+	for (const mode of ["strict", "explicit"] as const) {
+		it(`preserves neighboring transcripts and their indexes under a spill prefix (${mode})`, async () => {
+			const fixture = makeFixture("report.spill.old.jsonl");
+			const owned = writeSpill(fixture, "idx", "owned");
+			const sibling = writeSpill(fixture, "dict-copy.jsonl", "sibling");
+			const index = writeSpill(fixture, "dict-copy.jsonl.spill.idx", "sibling-index");
+			const other = writeSpill(fixture, "other.jsonl.spill.idx", "other-index");
+			if (mode === "strict") {
+				const authorization = await authorize(fixture, [owned]);
+				removeTranscript(fixture);
+				expect(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization)).toEqual({
+					kind: "cleaned",
+				});
+			} else {
+				await fixture.storage.deleteSessionWithArtifacts(fixture.transcriptPath);
+			}
+			expect(pathExists(owned)).toBe(false);
+			expect(fs.readFileSync(sibling, "utf8")).toBe("sibling");
+			expect(fs.readFileSync(index, "utf8")).toBe("sibling-index");
+			expect(fs.readFileSync(other, "utf8")).toBe("other-index");
+		});
+	}
 
 	it("rejects a modified authorization snapshot and preserves a replacement spill", async () => {
 		const fixture = makeFixture();

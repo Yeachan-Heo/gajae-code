@@ -3270,7 +3270,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (!isEnoent(error)) throw error;
 		}
 		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
-			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
+			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate, sessionPath)) {
 				try {
 					await this.unlink(candidate);
 				} catch (error) {
@@ -5234,8 +5234,8 @@ export class MemorySessionStorage implements SessionStorage {
 		const artifactPrefix = sessionPath.endsWith(".jsonl") ? `${sessionPath.slice(0, -6)}/` : `${sessionPath}/`;
 		for (const candidate of [...this.#files.keys()]) {
 			if (
-				(candidate.startsWith(`${sessionPath}.spill.`) || candidate.startsWith(artifactPrefix)) &&
-				isDerivedSessionMemoryFile(candidate)
+				(candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate, sessionPath)) ||
+				(candidate.startsWith(artifactPrefix) && isDerivedSessionMemoryFile(candidate))
 			)
 				this.#files.delete(candidate);
 		}
@@ -5330,7 +5330,7 @@ export class MemorySessionStorage implements SessionStorage {
 			);
 		}
 		for (const candidate of [...this.#files.keys()]) {
-			if (candidate.startsWith(`${transcriptPath}.spill.`) && isDerivedSessionMemoryFile(candidate))
+			if (candidate.startsWith(`${transcriptPath}.spill.`) && isDerivedSessionMemoryFile(candidate, transcriptPath))
 				this.#files.delete(candidate);
 		}
 		this.#files.delete(transcriptPath);

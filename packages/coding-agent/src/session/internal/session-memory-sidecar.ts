@@ -400,17 +400,13 @@ export function isDerivedSessionMemoryFile(pathname: string, transcriptPath?: st
 		if (!base.startsWith(prefix)) return false;
 		rest = base.slice(prefix.length);
 	} else {
-		const jsonlSegment = `.jsonl${SPILL_SEGMENT}`;
-		const jsonlIdx = base.lastIndexOf(jsonlSegment);
-		if (jsonlIdx !== -1) {
-			rest = base.slice(jsonlIdx + jsonlSegment.length);
-		} else {
-			const idx = base.indexOf(SPILL_SEGMENT);
-			if (idx === -1) return false;
-			rest = base.slice(idx + SPILL_SEGMENT.length);
-		}
+		const idx = base.indexOf(SPILL_SEGMENT);
+		if (idx === -1) return false;
+		rest = base.slice(idx + SPILL_SEGMENT.length);
 	}
-	if (rest.length === 0) return false;
+	// A shared prefix never authorizes another transcript or its sidecars,
+	// even when the sibling name starts with a recognized spill prefix.
+	if (!rest || /\.jsonl(?:\.spill\.|$)/i.test(rest)) return false;
 	if (DERIVED_SUFFIXES.has(rest)) return true;
 	for (const prefix of DERIVED_PREFIXES) {
 		if (rest.startsWith(prefix) && rest.length > prefix.length) return true;
