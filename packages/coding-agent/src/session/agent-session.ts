@@ -8497,7 +8497,12 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
-			this.#assertInheritedTool(ctx.toolCall.name);
+			const inheritedBinding = this.#inheritedToolBinding(this.#toolRegistry.get(ctx.toolCall.name));
+			this.#assertInheritedTool(
+				ctx.toolCall.name,
+				inheritedBinding.mcpServerIdentity,
+				inheritedBinding.builtinProvenance,
+			);
 			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
 				return {
 					block: true,
@@ -17900,12 +17905,24 @@ export class AgentSession {
 		].join("|");
 	}
 
-	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		if (!this.#inheritedContext) return;
-		this.#inheritedContext.assertTool(name, mcpServerIdentity);
+		this.#inheritedContext.assertTool(name, mcpServerIdentity, builtinProvenance);
 		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
 		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
 		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedToolBinding(tool: AgentTool | undefined): {
+		mcpServerIdentity: string | null | undefined;
+		builtinProvenance: boolean;
+	} {
+		if (!tool) return { mcpServerIdentity: undefined, builtinProvenance: false };
+		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		return {
+			mcpServerIdentity: this.#inheritedMcpIdentity(innerTool),
+			builtinProvenance: this.#builtinToolIdentities.has(tool),
+		};
 	}
 
 	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
@@ -17929,6 +17946,7 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		const builtinProvenance = this.#builtinToolIdentities.has(tool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -17942,7 +17960,7 @@ export class AgentSession {
 					),
 				),
 			),
-			this.#builtinToolIdentities.has(tool),
+			builtinProvenance,
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -17952,7 +17970,7 @@ export class AgentSession {
 					get: (target, prop) => {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
-							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool), builtinProvenance);
 							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
 								target.execute(...args),
 							);
@@ -17964,7 +17982,7 @@ export class AgentSession {
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
 		// from a custom, MCP, or extension tool inherits nothing.
-		if (this.#builtinToolIdentities.has(tool)) this.#builtinToolIdentities.add(wrapped);
+		if (builtinProvenance) this.#builtinToolIdentities.add(wrapped);
 		if (!wrappersByVersion) {
 			wrappersByVersion = new Map();
 			this.#guardedToolWrapperCache.set(tool, wrappersByVersion);
