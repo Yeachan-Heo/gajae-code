@@ -15,16 +15,25 @@
  *   with `{ summary, shortSummary? }`.
  */
 
+import { scheduler } from "node:timers/promises";
+import { clampThinkingLevelForModel, Effort, requireSupportedEffort } from "@gajae-code/ai/model-thinking";
 import {
 	CODEX_BASE_URL,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@gajae-code/ai/providers/openai-codex/constants";
-import { moveCodexInstructionsToInput } from "@gajae-code/ai/providers/openai-codex/request-transformer";
+import {
+	moveCodexInstructionsToInput,
+	transformRequestBody,
+} from "@gajae-code/ai/providers/openai-codex/request-transformer";
+import {
+	buildTransformedCodexRequestBody,
+	classifyCodexFailureEventRetryable,
+} from "@gajae-code/ai/providers/openai-codex-responses";
 import { parseTextSignature } from "@gajae-code/ai/providers/openai-responses-shared";
 import { transformMessages } from "@gajae-code/ai/providers/transform-messages";
-import type { AssistantMessage, Message, Model } from "@gajae-code/ai/types";
+import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@gajae-code/ai/types";
 import {
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
@@ -37,10 +46,12 @@ import {
 	getStreamFirstEventTimeoutMs,
 	iterateWithIdleTimeout,
 } from "@gajae-code/ai/utils/idle-iterator";
+import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "@gajae-code/ai/utils/retry-after";
 import {
 	assertEndpointConfiguration,
 	type EndpointConfiguration,
 	isDefaultOpenAIBaseUrl,
+	isRetryableError,
 	logger,
 	readEndpointConfiguration,
 	readSseJson,
@@ -64,6 +75,8 @@ export interface OpenAiRemoteCompactionPreserveData {
 	provider?: string;
 	replacementHistory: Array<Record<string, unknown>>;
 	compactionItem: OpenAiRemoteCompactionItem;
+	/** Session turn id parallel to replacementHistory; null for non-user or unknown items. */
+	retainedUserEntryIds?: Array<string | null>;
 }
 
 export interface OpenAiRemoteCompactionRequest {
@@ -160,7 +173,12 @@ export function getPreservedOpenAiRemoteCompactionData(
 ): OpenAiRemoteCompactionPreserveData | undefined {
 	const candidate = preserveData?.[OPENAI_REMOTE_COMPACTION_PRESERVE_KEY];
 	if (!candidate || typeof candidate !== "object") return undefined;
-	const maybeData = candidate as { provider?: unknown; replacementHistory?: unknown; compactionItem?: unknown };
+	const maybeData = candidate as {
+		provider?: unknown;
+		replacementHistory?: unknown;
+		compactionItem?: unknown;
+		retainedUserEntryIds?: unknown;
+	};
 	if (!Array.isArray(maybeData.replacementHistory)) return undefined;
 	const maybeItem = maybeData.compactionItem;
 	if (!maybeItem || typeof maybeItem !== "object") return undefined;
@@ -171,10 +189,16 @@ export function getPreservedOpenAiRemoteCompactionData(
 	if (!isClassicCompaction && !isSummaryCompaction) {
 		return undefined;
 	}
+	const retainedUserEntryIds =
+		Array.isArray(maybeData.retainedUserEntryIds) &&
+		maybeData.retainedUserEntryIds.length === maybeData.replacementHistory.length
+			? maybeData.retainedUserEntryIds.map(entryId => (typeof entryId === "string" ? entryId : null))
+			: undefined;
 	return {
 		provider: typeof maybeData.provider === "string" ? maybeData.provider : undefined,
 		replacementHistory: maybeData.replacementHistory as Array<Record<string, unknown>>,
 		compactionItem: compactionItem as unknown as OpenAiRemoteCompactionItem,
+		...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
 	};
 }
 
@@ -251,9 +275,10 @@ export function trimOpenAiCompactInput(
 	input: Array<Record<string, unknown>>,
 	contextWindow: number,
 	instructions: string,
+	extraChars = 0,
 ): Array<Record<string, unknown>> {
 	const itemLengths = input.map(item => JSON.stringify(item).length);
-	let chars = instructions.length;
+	let chars = instructions.length + extraChars;
 	for (const length of itemLengths) chars += length;
 
 	function removeAt(index: number): void {
@@ -513,42 +538,41 @@ export function buildOpenAiNativeHistory(
 // Endpoint requests
 // ============================================================================
 
+export interface OpenAiRemoteCompactionOptions {
+	authCredentialType?: "api_key" | "oauth";
+	endpointConfiguration?: EndpointConfiguration;
+	sessionId?: string;
+	/** Live provider context for Codex inline compaction (system prompt, tools, messages). */
+	providerContext?: Context;
+	/** User-authored messages selected before serialization for Codex retention. */
+	retainedUserMessages?: Message[];
+	/** Session turn id parallel to retainedUserMessages. */
+	retainedUserTurnIds?: Array<string | undefined>;
+	/** Previous Codex replacement history carried into retained-user candidates. */
+	previousReplacementHistory?: Array<Record<string, unknown>>;
+	/** Session turn id parallel to previousReplacementHistory. */
+	previousReplacementHistoryEntryIds?: Array<string | null>;
+	/** Session outbound payload policy applied to the serialized compaction request. */
+	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Reasoning level of the session's ordinary turns; undefined inside the wrapper means thinking is off. */
+	turnReasoning?: { level: Effort | undefined };
+}
+
 export async function requestOpenAiRemoteCompaction(
 	model: Model,
 	apiKey: string,
 	compactInput: Array<Record<string, unknown>>,
 	instructions: string,
 	signal?: AbortSignal,
-	options?: {
-		authCredentialType?: "api_key" | "oauth";
-		endpointConfiguration?: EndpointConfiguration;
-	},
+	options?: OpenAiRemoteCompactionOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
 	assertEndpointConfiguration(options?.endpointConfiguration);
 	const endpoint = resolveOpenAiCompactEndpoint(model, options?.authCredentialType, options?.endpointConfiguration);
-	const request: OpenAiRemoteCompactionRequest = {
-		model: model.id,
-		input: neutralizeResponsesInputControlTokens(
-			trimOpenAiCompactInput(
-				compactInput,
-				resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
-				instructions,
-			),
-		),
-		instructions,
-	};
 	const headers: Record<string, string> = {
 		"content-type": "application/json",
 		Authorization: `Bearer ${apiKey}`,
 		...(model.headers ?? {}),
 	};
-
-	// codex-rs routes `/responses/compact` through `build_responses_request`, so on the
-	// ChatGPT Codex backend the instructions ride as a tagged leading input item. The
-	// public OpenAI API keeps the documented top-level `instructions` field.
-	if (model.provider === "openai-codex") {
-		moveCodexInstructionsToInput(request);
-	}
 
 	// OpenAI code backend endpoints require additional auth headers
 	if (model.provider === "openai-codex") {
@@ -560,8 +584,35 @@ export async function requestOpenAiRemoteCompaction(
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 	}
 
+	if (model.provider === "openai-codex" && options?.providerContext) {
+		return requestCodexInlineCompactionWithContext(
+			model,
+			endpoint,
+			headers,
+			options.providerContext,
+			options,
+			signal,
+		);
+	}
+
+	const request: OpenAiRemoteCompactionRequest = {
+		model: model.id,
+		input: neutralizeResponsesInputControlTokens(
+			trimOpenAiCompactInput(
+				compactInput,
+				resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
+				instructions,
+			),
+		),
+		instructions,
+	};
+
+	// codex-rs routes `/responses/compact` through `build_responses_request`, so on the
+	// ChatGPT Codex backend the instructions ride as a tagged leading input item. The
+	// public OpenAI API keeps the documented top-level `instructions` field.
 	if (model.provider === "openai-codex") {
-		return requestCodexInlineCompaction(model, endpoint, headers, request, signal);
+		moveCodexInstructionsToInput(request);
+		return requestCodexInlineCompaction(model, endpoint, headers, request, signal, options);
 	}
 
 	const response = await fetch(endpoint, {
@@ -608,18 +659,26 @@ const CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000;
  * checkpoint alone, so the replacement history is rebuilt here as codex-rs does: the user's own
  * messages, newest first within the budget, in their original order, followed by the checkpoint.
  */
-function retainCodexCompactionUserMessages(input: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
-	const retained: Array<Record<string, unknown>> = [];
+function retainCodexCompactionUserMessages(candidates: CodexRetainedCandidate[]): {
+	history: Array<Record<string, unknown>>;
+	entryIds: Array<string | null>;
+} {
+	const retained: CodexRetainedCandidate[] = [];
 	let tokens = 0;
-	for (let index = input.length - 1; index >= 0; index--) {
-		const item = input[index];
+	for (let index = candidates.length - 1; index >= 0; index--) {
+		const candidate = candidates[index];
+		const item = candidate.item;
 		if (item?.type !== "message" || !shouldKeepOpenAiCompactOutputUserMessage(item)) continue;
 		const itemTokens = Math.ceil(JSON.stringify(item).length / 4);
 		if (tokens + itemTokens > CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET) break;
 		tokens += itemTokens;
-		retained.push(item);
+		retained.push(candidate);
 	}
-	return retained.reverse();
+	retained.reverse();
+	return {
+		history: retained.map(candidate => candidate.item),
+		entryIds: retained.map(candidate => candidate.entryId ?? null),
+	};
 }
 
 type CodexCompactionStreamEvent = {
@@ -629,6 +688,306 @@ type CodexCompactionStreamEvent = {
 	error?: { code?: string; message?: string };
 	message?: string;
 };
+
+type CodexRetainedCandidate = {
+	item: Record<string, unknown>;
+	entryId?: string;
+	fromPrevious?: true;
+};
+
+function normalizeCodexPayloadItem(item: Record<string, unknown>): Record<string, unknown> {
+	return item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
+}
+
+function codexPayloadItemKey(item: Record<string, unknown>): string {
+	return JSON.stringify(normalizeCodexPayloadItem(item));
+}
+
+/**
+ * Rebuild retained-user provenance from the final validated outbound input. A payload
+ * policy rewrite is persisted as sent; entry ids survive only when the rewritten item
+ * maps back to its source turn unambiguously. A removed retained turn fails closed so
+ * stale pre-hook content cannot be replayed from preserveData.
+ */
+function resolveFinalCodexRetainedCandidates(
+	preInput: Array<Record<string, unknown>>,
+	finalInput: Array<Record<string, unknown>>,
+	candidates: CodexRetainedCandidate[],
+): CodexRetainedCandidate[] {
+	const preProvenance: Array<CodexRetainedCandidate | undefined> = new Array(preInput.length);
+	const unmatchedCandidates: CodexRetainedCandidate[] = [];
+	const usedCandidates = new Set<number>();
+	// Map candidates to outbound input items as an order-preserving alignment. Repeated user turns
+	// can share identical content across the previous replacement history and new turns; matching
+	// greedily with new candidates first swaps their entry ids, so maximize matched turns first
+	// (breaking ties toward new turns) and keep their relative order.
+	const preKeys = preInput.map(item => (item ? codexPayloadItemKey(item) : ""));
+	const candidateKeys = candidates.map(candidate => codexPayloadItemKey(candidate.item));
+	const tieWeight = candidates.length + 1;
+	const alignmentWork = preInput.length * candidates.length;
+	if (alignmentWork <= 250_000) {
+		const best: number[][] = Array.from({ length: preInput.length + 1 }, () =>
+			new Array<number>(candidates.length + 1).fill(0),
+		);
+		for (let preIndex = preInput.length - 1; preIndex >= 0; preIndex--) {
+			const item = preInput[preIndex];
+			for (let candidateIndex = candidates.length - 1; candidateIndex >= 0; candidateIndex--) {
+				let score = Math.max(best[preIndex + 1]![candidateIndex]!, best[preIndex]![candidateIndex + 1]!);
+				if (item && item.type !== "compaction_trigger" && candidateKeys[candidateIndex] === preKeys[preIndex]) {
+					const gain = tieWeight + (candidates[candidateIndex]!.fromPrevious ? 0 : 1);
+					score = Math.max(score, gain + best[preIndex + 1]![candidateIndex + 1]!);
+				}
+				best[preIndex]![candidateIndex] = score;
+			}
+		}
+		let inputCursor = 0;
+		let candidateCursor = 0;
+		while (inputCursor < preInput.length && candidateCursor < candidates.length) {
+			const item = preInput[inputCursor];
+			const candidate = candidates[candidateCursor]!;
+			if (
+				item &&
+				item.type !== "compaction_trigger" &&
+				candidateKeys[candidateCursor] === preKeys[inputCursor] &&
+				tieWeight + (candidate.fromPrevious ? 0 : 1) + best[inputCursor + 1]![candidateCursor + 1]! ===
+					best[inputCursor]![candidateCursor]!
+			) {
+				usedCandidates.add(candidateCursor);
+				preProvenance[inputCursor] = candidate;
+				inputCursor++;
+				candidateCursor++;
+				continue;
+			}
+			if (best[inputCursor]![candidateCursor]! === best[inputCursor + 1]![candidateCursor]!) {
+				inputCursor++;
+			} else {
+				candidateCursor++;
+			}
+		}
+	} else {
+		// Bounded fallback for large histories: match each candidate to the next equal pre-hook
+		// item in order, preserving repeated-turn identity without a quadratic matrix.
+		const positionsByKey = new Map<string, number[]>();
+		for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+			const item = preInput[preIndex];
+			if (!item || item.type === "compaction_trigger") continue;
+			const positions = positionsByKey.get(preKeys[preIndex]!);
+			if (positions) positions.push(preIndex);
+			else positionsByKey.set(preKeys[preIndex]!, [preIndex]);
+		}
+		const nextPositionByKey = new Map<string, number>();
+		let cursor = 0;
+		for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+			const key = candidateKeys[candidateIndex]!;
+			const positions = positionsByKey.get(key);
+			if (!positions) continue;
+			let pointer = nextPositionByKey.get(key) ?? 0;
+			while (pointer < positions.length && positions[pointer]! < cursor) pointer++;
+			const preIndex = positions[pointer];
+			if (preIndex === undefined) continue;
+			nextPositionByKey.set(key, pointer + 1);
+			usedCandidates.add(candidateIndex);
+			preProvenance[preIndex] = candidates[candidateIndex]!;
+			cursor = preIndex + 1;
+		}
+	}
+	for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+		if (!usedCandidates.has(candidateIndex)) unmatchedCandidates.push(candidates[candidateIndex]!);
+	}
+	const finalToPre = new Array<number | undefined>(finalInput.length);
+	const usedPre = new Set<number>();
+	const exactAnchors: Array<{ finalIndex: number; preIndex: number }> = [];
+	const prePositionsByKey = new Map<string, number[]>();
+	for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+		const item = preInput[preIndex];
+		if (!item || item.type === "compaction_trigger") continue;
+		const positions = prePositionsByKey.get(preKeys[preIndex]!);
+		if (positions) positions.push(preIndex);
+		else prePositionsByKey.set(preKeys[preIndex]!, [preIndex]);
+	}
+	const nextPrePositionByKey = new Map<string, number>();
+	for (let finalIndex = 0; finalIndex < finalInput.length; finalIndex++) {
+		const item = finalInput[finalIndex];
+		if (!item || item.type === "compaction_trigger") continue;
+		const key = codexPayloadItemKey(item);
+		const positions = prePositionsByKey.get(key);
+		if (!positions) continue;
+		const pointer = nextPrePositionByKey.get(key) ?? 0;
+		const preIndex = positions[pointer];
+		if (preIndex === undefined) continue;
+		nextPrePositionByKey.set(key, pointer + 1);
+		usedPre.add(preIndex);
+		finalToPre[finalIndex] = preIndex;
+		exactAnchors.push({ finalIndex, preIndex });
+	}
+	const anchorsMonotonic = exactAnchors.every(
+		(anchor, index) => index === 0 || anchor.preIndex > exactAnchors[index - 1]!.preIndex,
+	);
+	if (anchorsMonotonic) {
+		// Only a single rewritten item between exact anchors is an unambiguous 1:1 mapping.
+		// Larger unmatched gaps may be reordered rewrites, so leave them unmapped and fail closed.
+		const pairUnambiguousGap = (preStart: number, preEnd: number, finalStart: number, finalEnd: number) => {
+			const unmatchedPre: number[] = [];
+			for (let preIndex = preStart; preIndex < preEnd; preIndex++) {
+				if (preInput[preIndex]?.type !== "compaction_trigger" && !usedPre.has(preIndex))
+					unmatchedPre.push(preIndex);
+			}
+			const unmatchedFinal: number[] = [];
+			for (let finalIndex = finalStart; finalIndex < finalEnd; finalIndex++) {
+				if (finalToPre[finalIndex] === undefined && finalInput[finalIndex]?.type !== "compaction_trigger") {
+					unmatchedFinal.push(finalIndex);
+				}
+			}
+			if (unmatchedPre.length === 1 && unmatchedFinal.length === 1) {
+				finalToPre[unmatchedFinal[0]!] = unmatchedPre[0];
+			}
+		};
+		let previousPre = -1;
+		let previousFinal = -1;
+		for (const anchor of exactAnchors) {
+			pairUnambiguousGap(previousPre + 1, anchor.preIndex, previousFinal + 1, anchor.finalIndex);
+			previousPre = anchor.preIndex;
+			previousFinal = anchor.finalIndex;
+		}
+		pairUnambiguousGap(previousPre + 1, preInput.length, previousFinal + 1, finalInput.length);
+	}
+	const mappedPre = new Set<number>();
+	const finalCandidates: CodexRetainedCandidate[] = [];
+	for (let finalIndex = 0; finalIndex < finalInput.length; finalIndex++) {
+		const preIndex = finalToPre[finalIndex];
+		if (preIndex === undefined) continue;
+		mappedPre.add(preIndex);
+		const provenance = preProvenance[preIndex];
+		if (!provenance) continue;
+		const item = finalInput[finalIndex];
+		if (!item) continue;
+		finalCandidates.push({
+			item: normalizeCodexPayloadItem(item),
+			...(provenance.entryId ? { entryId: provenance.entryId } : {}),
+		});
+	}
+	for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
+		if (!preProvenance[preIndex] || mappedPre.has(preIndex)) continue;
+		if (preInput[preIndex]?.type === "compaction_trigger") continue;
+		throw new Error(
+			"Codex compaction payload replacement removed a retained user turn; refusing to persist stale replay history",
+		);
+	}
+	const seenEntryIds = new Set<string>();
+	const result: CodexRetainedCandidate[] = [];
+	for (const candidate of [...unmatchedCandidates, ...finalCandidates]) {
+		if (candidate.entryId) {
+			if (seenEntryIds.has(candidate.entryId)) continue;
+			seenEntryIds.add(candidate.entryId);
+		}
+		result.push(candidate);
+	}
+	return result;
+}
+
+async function serializeCodexRetainedUserMessages(
+	model: Model<"openai-codex-responses">,
+	messages: Message[],
+	sessionId: string | undefined,
+	entryIds?: Array<string | undefined>,
+): Promise<CodexRetainedCandidate[]> {
+	const serializerOptions = sessionId ? { sessionId } : undefined;
+	const candidates: CodexRetainedCandidate[] = [];
+	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
+		const message = messages[messageIndex];
+		const entryId = entryIds?.[messageIndex];
+		const body = await buildTransformedCodexRequestBody(model, { messages: [message] }, serializerOptions);
+		if (Array.isArray(body.input)) {
+			for (const item of body.input as unknown as Array<Record<string, unknown>>) {
+				const normalized =
+					item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
+				candidates.push(entryId ? { item: normalized, entryId } : { item: normalized });
+			}
+		}
+	}
+	return candidates;
+}
+
+async function resolveCodexRetainedCandidates(
+	model: Model,
+	fallbackInput: Array<Record<string, unknown>>,
+	options: OpenAiRemoteCompactionOptions | undefined,
+): Promise<CodexRetainedCandidate[]> {
+	if (!options?.retainedUserMessages) return fallbackInput.map(item => ({ item }));
+	const serialized = await serializeCodexRetainedUserMessages(
+		model as Model<"openai-codex-responses">,
+		options.retainedUserMessages,
+		options.sessionId,
+		options.retainedUserTurnIds,
+	);
+	const previous = options.previousReplacementHistory ?? [];
+	const previousEntryIds = options.previousReplacementHistoryEntryIds ?? [];
+	const previousCandidates = previous.map((item, index): CodexRetainedCandidate => {
+		const entryId = previousEntryIds[index];
+		return typeof entryId === "string" ? { item, entryId, fromPrevious: true } : { item, fromPrevious: true };
+	});
+	const seenEntryIds = new Set(previousEntryIds.filter((entryId): entryId is string => typeof entryId === "string"));
+	const deduped = serialized.filter(candidate => {
+		if (!candidate.entryId) return true;
+		if (seenEntryIds.has(candidate.entryId)) return false;
+		seenEntryIds.add(candidate.entryId);
+		return true;
+	});
+	return [...previousCandidates, ...deduped];
+}
+
+/**
+ * Resolve the Codex reasoning effort the ordinary turn in this session sends.
+ * Matches `resolveOpenAiReasoningEffort` in the stream mapper: off/unset and
+ * non-reasoning models omit `reasoning`; a supported level (including
+ * persistent) is sent as-is; an unsupported level throws like a turn would.
+ * Without session turn reasoning the maintenance level applies, as on Anthropic.
+ */
+function resolveCodexCompactionReasoning(
+	model: Model,
+	turnReasoning: OpenAiRemoteCompactionOptions["turnReasoning"],
+): Effort | undefined {
+	if (!turnReasoning) return clampThinkingLevelForModel(model, Effort.High);
+	const level = turnReasoning.level;
+	if (level === undefined || !model.reasoning) return undefined;
+	return requireSupportedEffort(model, level);
+}
+
+/**
+ * Compact on the ChatGPT Codex backend using a live provider context serialized through the same
+ * request path as a normal turn, so the checkpoint sees the agent's real system prompt and tools.
+ */
+async function requestCodexInlineCompactionWithContext(
+	model: Model,
+	endpoint: string,
+	headers: Record<string, string>,
+	providerContext: Context,
+	options: OpenAiRemoteCompactionOptions,
+	signal: AbortSignal | undefined,
+): Promise<OpenAiRemoteCompactionResponse> {
+	const codexModel = model as Model<"openai-codex-responses">;
+	const reasoning = resolveCodexCompactionReasoning(model, options.turnReasoning);
+	const serializerOptions = {
+		...(options.sessionId ? { sessionId: options.sessionId } : {}),
+		...(reasoning !== undefined ? { reasoning } : {}),
+	};
+	const transformedBody = await buildTransformedCodexRequestBody(codexModel, providerContext, serializerOptions);
+	const toolChars = transformedBody.tools ? JSON.stringify(transformedBody.tools).length : 0;
+	const input = trimOpenAiCompactInput(
+		transformedBody.input as unknown as Array<Record<string, unknown>>,
+		resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
+		"",
+		toolChars,
+	);
+	const retainedCandidates = await resolveCodexRetainedCandidates(model, input, options);
+	const body = {
+		...transformedBody,
+		input: [...input, { type: "compaction_trigger" }],
+		stream: true,
+		store: false,
+	};
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options.onPayload);
+}
 
 /**
  * Compact on the ChatGPT Codex backend: stream the history with a trailing `compaction_trigger`
@@ -640,78 +999,275 @@ async function requestCodexInlineCompaction(
 	headers: Record<string, string>,
 	request: OpenAiRemoteCompactionRequest,
 	signal: AbortSignal | undefined,
+	options?: OpenAiRemoteCompactionOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
-	const body = {
+	const retainedCandidates = await resolveCodexRetainedCandidates(model, request.input, options);
+	const codexModel = model as Model<"openai-codex-responses">;
+	const reasoning = resolveCodexCompactionReasoning(model, options?.turnReasoning);
+	// Reuse the request transformer only as the reasoning-config source; the history items keep
+	// their existing signature metadata instead of being re-filtered through the live-turn path.
+	const reasoningProbe = await transformRequestBody({ model: request.model, input: [] }, codexModel, {
+		reasoningEffort: reasoning,
+		reasoningSummary: "auto",
+	});
+	const body: Record<string, unknown> = {
 		...request,
 		input: [...request.input, { type: "compaction_trigger" }],
 		stream: true,
 		store: false,
 	};
-	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
-	// stalled body fails into the local-summary fallback instead of holding compaction open.
+	if (reasoningProbe.reasoning !== undefined) body.reasoning = reasoningProbe.reasoning;
+	if (reasoningProbe.tools !== undefined) body.tools = reasoningProbe.tools;
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options?.onPayload);
+}
+
+/**
+ * A replacement payload must still be a usable inline compaction request. Rejecting an
+ * invalid rewrite fails into the local summary instead of POSTing the unfiltered body.
+ */
+function validateCodexCompactionRequestBody(payload: unknown): Record<string, unknown> {
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		throw new Error("Codex compaction payload replacement must be an object");
+	}
+	const body = payload as Record<string, unknown>;
+	if (typeof body.model !== "string" || body.model.length === 0) {
+		throw new Error("Codex compaction payload replacement is missing model");
+	}
+	if (body.stream !== true || body.store !== false) {
+		throw new Error("Codex compaction payload replacement changed the streaming request envelope");
+	}
+	if (!Array.isArray(body.input)) {
+		throw new Error("Codex compaction payload replacement is missing input");
+	}
+	const trigger = body.input.at(-1) as Record<string, unknown> | undefined;
+	if (!trigger || typeof trigger !== "object" || trigger.type !== "compaction_trigger") {
+		throw new Error("Codex compaction payload replacement is missing the compaction trigger");
+	}
+	return body;
+}
+
+const CODEX_COMPACTION_MAX_RETRIES = 2;
+const CODEX_COMPACTION_RETRY_BASE_DELAY_MS = 500;
+const CODEX_COMPACTION_RETRY_MAX_DELAY_MS = 5_000;
+const CODEX_CONTEXT_OVERFLOW_CODES = new Set([
+	"context_length_exceeded",
+	"request_too_large",
+	"context_window_exceeded",
+]);
+
+type CodexCompactionAttemptFailure = Error & {
+	status?: number;
+	codexCompactionRetryable?: boolean;
+	codexCompactionRetryAfterMs?: number;
+};
+
+function codexCompactionFailure(
+	message: string,
+	retryable?: boolean,
+	retryAfterMs?: number,
+): CodexCompactionAttemptFailure {
+	const error = new Error(message) as CodexCompactionAttemptFailure;
+	if (retryable !== undefined) error.codexCompactionRetryable = retryable;
+	if (retryAfterMs !== undefined) error.codexCompactionRetryAfterMs = retryAfterMs;
+	return error;
+}
+
+function isCodexCompactionContextOverflowEvent(event: Record<string, unknown>): boolean {
+	const response = event.response as { error?: { code?: unknown; type?: unknown } } | undefined;
+	const error = (event.error as { code?: unknown; type?: unknown } | undefined) ?? response?.error;
+	const rawCode =
+		typeof error?.code === "string"
+			? error.code
+			: typeof error?.type === "string"
+				? error.type
+				: typeof event.code === "string"
+					? event.code
+					: "";
+	return CODEX_CONTEXT_OVERFLOW_CODES.has(rawCode.toLowerCase());
+}
+
+function isCodexCompactionEventRetryable(event: Record<string, unknown>): boolean {
+	if (isCodexCompactionContextOverflowEvent(event)) return false;
+	return classifyCodexFailureEventRetryable(event);
+}
+
+function isCodexCompactionCallerCancellation(error: unknown, signal: AbortSignal | undefined): boolean {
+	if (signal?.aborted) return true;
+	return error instanceof Error && error.name === "AbortError";
+}
+
+function isRetryableCodexCompactionFailure(error: unknown, signal: AbortSignal | undefined): boolean {
+	if (isCodexCompactionCallerCancellation(error, signal)) return false;
+	const failure = error as CodexCompactionAttemptFailure;
+	if (failure?.codexCompactionRetryable !== undefined) return failure.codexCompactionRetryable;
+	return isRetryableError(error);
+}
+
+async function waitForCodexCompactionRetry(delayMs: number, signal: AbortSignal | undefined): Promise<void> {
+	if (delayMs <= 0) {
+		if (signal?.aborted) throw signal.reason ?? new DOMException("Compaction cancelled", "AbortError");
+		return;
+	}
+	try {
+		if (signal) await scheduler.wait(delayMs, { signal });
+		else await scheduler.wait(delayMs);
+	} catch (error) {
+		throw signal?.aborted ? (signal.reason ?? error) : error;
+	}
+}
+
+async function runCodexInlineCompactionAttempt(
+	model: Model,
+	endpoint: string,
+	headers: Record<string, string>,
+	outboundBody: Record<string, unknown>,
+	signal: AbortSignal | undefined,
+	finalRetainedCandidates: CodexRetainedCandidate[],
+): Promise<OpenAiRemoteCompactionResponse> {
 	const requestAbortController = new AbortController();
 	const requestSignal = signal
 		? AbortSignal.any([signal, requestAbortController.signal])
 		: requestAbortController.signal;
 	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
-	const response = await fetch(endpoint, {
-		method: "POST",
-		headers: { ...headers, accept: "text/event-stream" },
-		body: JSON.stringify(body),
-		signal: requestSignal,
-	});
-	if (!response.ok) {
-		throw new Error(`Remote compaction failed (${response.status} ${response.statusText})`);
-	}
-	if (!response.body) throw new Error("Remote compaction response has no body");
+	try {
+		const response = await fetch(endpoint, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(outboundBody),
+			signal: requestSignal,
+		});
+		if (!response.ok) {
+			const retryAfterMs = getRetryAfterMsFromHeaders(response.headers);
+			const shouldRetryHeader = getShouldRetryFromHeaders(response.headers);
+			const failure = codexCompactionFailure(`Remote compaction failed (${response.status} ${response.statusText})`);
+			failure.status = response.status;
+			failure.codexCompactionRetryable = shouldRetryHeader === false ? false : isRetryableError(failure);
+			if (retryAfterMs !== undefined) failure.codexCompactionRetryAfterMs = retryAfterMs;
+			void response.body?.cancel().catch(() => undefined);
+			throw failure;
+		}
+		if (!response.body) throw codexCompactionFailure("Remote compaction response has no body", false);
 
-	const outputTypes: string[] = [];
-	let compactionItem: OpenAiRemoteCompactionItem | undefined;
-	let completed = false;
-	const events = iterateWithIdleTimeout(readSseJson<CodexCompactionStreamEvent>(response.body, requestSignal), {
-		idleTimeoutMs,
-		firstItemTimeoutMs: getStreamFirstEventTimeoutMs(idleTimeoutMs),
-		firstItemErrorMessage: "Remote compaction stream timed out while waiting for the first event",
-		errorMessage: "Remote compaction stream stalled while waiting for the next event",
-		onIdle: () => requestAbortController.abort(),
-		onFirstItemTimeout: () => requestAbortController.abort(),
-		// A caller cancellation surfaces as its abort reason, not as a stream that ended early.
-		abortSignal: signal,
-	});
-	for await (const event of events) {
-		if (event.type === "response.output_item.done" && event.item) {
-			const type = typeof event.item.type === "string" ? event.item.type : typeof event.item.type;
-			outputTypes.push(type);
-			if (type === "compaction" && typeof event.item.encrypted_content === "string") {
-				compactionItem = event.item as OpenAiRemoteCompactionItem;
+		const outputTypes: string[] = [];
+		let compactionItem: OpenAiRemoteCompactionItem | undefined;
+		let completed = false;
+		const events = iterateWithIdleTimeout(readSseJson<CodexCompactionStreamEvent>(response.body, requestSignal), {
+			idleTimeoutMs,
+			firstItemTimeoutMs: getStreamFirstEventTimeoutMs(idleTimeoutMs),
+			firstItemErrorMessage: "Remote compaction stream timed out while waiting for the first event",
+			errorMessage: "Remote compaction stream stalled while waiting for the next event",
+			onIdle: () => requestAbortController.abort(),
+			onFirstItemTimeout: () => requestAbortController.abort(),
+			// A caller cancellation surfaces as its abort reason, not as a stream that ended early.
+			abortSignal: signal,
+		});
+		for await (const event of events) {
+			if (event.type === "response.output_item.done" && event.item) {
+				const type = typeof event.item.type === "string" ? event.item.type : typeof event.item.type;
+				outputTypes.push(type);
+				if (type === "compaction" && typeof event.item.encrypted_content === "string") {
+					compactionItem = event.item as OpenAiRemoteCompactionItem;
+				}
+			} else if (event.type === "response.completed" || event.type === "response.done") {
+				// The Codex transport treats both as the terminal success event, but the envelope can still
+				// report an unsuccessful status; that checkpoint must not replace the kept messages.
+				const status = event.response?.status;
+				if (status === "failed" || status === "cancelled" || status === "incomplete") {
+					const error = event.response?.error;
+					throw codexCompactionFailure(
+						`Remote compaction failed (${error?.code ?? status}: ${error?.message ?? event.type})`,
+						isCodexCompactionEventRetryable(event as unknown as Record<string, unknown>),
+					);
+				}
+				completed = true;
+				break;
+			} else if (
+				event.type === "response.failed" ||
+				event.type === "response.incomplete" ||
+				event.type === "error"
+			) {
+				const error = event.response?.error ?? event.error;
+				const detail = error?.message ?? event.message ?? event.type;
+				throw codexCompactionFailure(
+					`Remote compaction failed (${error?.code ?? event.type}: ${detail})`,
+					isCodexCompactionEventRetryable(event as unknown as Record<string, unknown>),
+				);
 			}
-		} else if (event.type === "response.completed" || event.type === "response.done") {
-			// The Codex transport treats both as the terminal success event, but the envelope can still
-			// report an unsuccessful status; that checkpoint must not replace the kept messages.
-			const status = event.response?.status;
-			if (status === "failed" || status === "cancelled" || status === "incomplete") {
-				const error = event.response?.error;
-				throw new Error(`Remote compaction failed (${error?.code ?? status}: ${error?.message ?? event.type})`);
+		}
+		if (!completed) {
+			throw codexCompactionFailure("Remote compaction stream ended before response.completed", true);
+		}
+		if (!compactionItem) {
+			throw codexCompactionFailure(
+				`Remote compaction response missing compaction item (rawOutputLength=${outputTypes.length}, outputTypes=${outputTypes.join(",")}, replacementHistoryLength=0)`,
+				false,
+			);
+		}
+		const retained = retainCodexCompactionUserMessages(finalRetainedCandidates);
+		const retainedUserEntryIds = retained.entryIds.some(entryId => entryId !== null)
+			? [...retained.entryIds, null]
+			: undefined;
+		return {
+			provider: model.provider,
+			replacementHistory: [...retained.history, compactionItem],
+			compactionItem,
+			...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
+		};
+	} catch (error) {
+		requestAbortController.abort();
+		throw error;
+	}
+}
+
+async function streamCodexInlineCompaction(
+	model: Model,
+	endpoint: string,
+	headers: Record<string, string>,
+	body: Record<string, unknown>,
+	signal: AbortSignal | undefined,
+	retainedCandidates: CodexRetainedCandidate[],
+	onPayload?: SimpleStreamOptions["onPayload"],
+): Promise<OpenAiRemoteCompactionResponse> {
+	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
+	// stalled body fails into the local-summary fallback instead of holding compaction open.
+	// Snapshot the original input before invoking the payload hook. Legacy handlers may mutate
+	// the body in place, so reconciling against the mutated body would lose the pre-hook
+	// candidates and persist content the final outbound request no longer contains.
+	const preInput = structuredClone(
+		(body.input as Array<Record<string, unknown>>).filter(item => item.type !== "compaction_trigger"),
+	);
+	const replacedBody = onPayload ? await onPayload(body, model, undefined, signal) : undefined;
+	const outboundBody = validateCodexCompactionRequestBody(replacedBody ?? body);
+	const finalInput = (outboundBody.input as Array<Record<string, unknown>>).filter(
+		item => item.type !== "compaction_trigger",
+	);
+	const finalRetainedCandidates = resolveFinalCodexRetainedCandidates(preInput, finalInput, retainedCandidates);
+	const requestHeaders = { ...headers, accept: "text/event-stream" };
+
+	let attempt = 0;
+	while (true) {
+		try {
+			return await runCodexInlineCompactionAttempt(
+				model,
+				endpoint,
+				requestHeaders,
+				outboundBody,
+				signal,
+				finalRetainedCandidates,
+			);
+		} catch (error) {
+			if (attempt >= CODEX_COMPACTION_MAX_RETRIES || !isRetryableCodexCompactionFailure(error, signal)) {
+				throw error;
 			}
-			completed = true;
-			break;
-		} else if (event.type === "response.failed" || event.type === "response.incomplete" || event.type === "error") {
-			const error = event.response?.error ?? event.error;
-			const detail = error?.message ?? event.message ?? event.type;
-			throw new Error(`Remote compaction failed (${error?.code ?? event.type}: ${detail})`);
+			const retryAfterMs = (error as CodexCompactionAttemptFailure).codexCompactionRetryAfterMs;
+			const delayMs =
+				retryAfterMs !== undefined && Number.isFinite(retryAfterMs)
+					? Math.min(Math.max(0, retryAfterMs), CODEX_COMPACTION_RETRY_MAX_DELAY_MS)
+					: CODEX_COMPACTION_RETRY_BASE_DELAY_MS * (attempt + 1);
+			await waitForCodexCompactionRetry(delayMs, signal);
+			attempt += 1;
 		}
 	}
-	if (!completed) throw new Error("Remote compaction stream ended before response.completed");
-	if (!compactionItem) {
-		throw new Error(
-			`Remote compaction response missing compaction item (rawOutputLength=${outputTypes.length}, outputTypes=${outputTypes.join(",")}, replacementHistoryLength=0)`,
-		);
-	}
-	return {
-		provider: model.provider,
-		replacementHistory: [...retainCodexCompactionUserMessages(request.input), compactionItem],
-		compactionItem,
-	};
 }
 
 export async function requestRemoteCompaction(

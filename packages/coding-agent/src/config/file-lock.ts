@@ -25,6 +25,7 @@ import { logger } from "@gajae-code/utils";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { PS_COMMAND } from "../utils/ps-command";
 
 const LOCK_INFO_ENTRY = "info";
 const LOCK_FENCED_OWNER_NAME = "owner";
@@ -819,26 +820,39 @@ async function cleanupPendingStagingOrThrow(
  * stays fail-closed: an owner whose incarnation cannot be proved is never
  * treated as reused.
  */
+let ownProcessStartTimeCached: string | undefined;
+
 export function processStartTime(pid: number): string | null {
+	if (pid === process.pid && ownProcessStartTimeCached !== undefined) return ownProcessStartTimeCached;
+	let resolved: string | null = null;
 	if (process.platform === "win32") {
 		try {
-			return nativeProcessBindings().Process.fromPid(pid)?.incarnation ?? null;
+			resolved = nativeProcessBindings().Process.fromPid(pid)?.incarnation ?? null;
+		} catch {
+			return null;
+		}
+	} else if (process.platform === "darwin") {
+		try {
+			resolved = nativeProcessBindings().Process.startTimeUtcLstart(pid);
+		} catch {
+			return null;
+		}
+	} else {
+		try {
+			const result = Bun.spawnSync([PS_COMMAND, "-o", "lstart=", "-p", String(pid)], {
+				stdout: "pipe",
+				stderr: "ignore",
+				env: { ...projectSafeSpawnEnv(), LC_ALL: "C", LANG: "C", TZ: "UTC" },
+			});
+			if (result.exitCode !== 0) return null;
+			const startTime = new TextDecoder().decode(result.stdout).trim();
+			resolved = startTime || null;
 		} catch {
 			return null;
 		}
 	}
-	try {
-		const result = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], {
-			stdout: "pipe",
-			stderr: "ignore",
-			env: { ...projectSafeSpawnEnv(), LC_ALL: "C", LANG: "C", TZ: "UTC" },
-		});
-		if (result.exitCode !== 0) return null;
-		const startTime = new TextDecoder().decode(result.stdout).trim();
-		return startTime || null;
-	} catch {
-		return null;
-	}
+	if (pid === process.pid && resolved !== null) ownProcessStartTimeCached = resolved;
+	return resolved;
 }
 
 let ownProcessStartTime: string | undefined;
@@ -1312,11 +1326,6 @@ export async function readFileLockObservationForGc(lockDir: string): Promise<Fil
 	const identity = fileLockDirIdentityFromPathState(observation.state, observation.bytes);
 	fileLockDirIdentities.set(info, identity);
 	return { info, bytes: observation.bytes, identity };
-}
-
-/** @internal */
-export async function readFileLockInfoForGc(lockDir: string): Promise<FileLockOwnerToken | null> {
-	return (await readFileLockObservationForGc(lockDir))?.info ?? null;
 }
 
 /** Owner identity stamped into a `<file>.lock/info` record. */
@@ -3303,31 +3312,6 @@ async function removeStaleLockForAcquire(
 			},
 		};
 	}
-}
-
-/**
- * @internal
- * READ-ONLY verdict on an EXISTING generic `<file>.lock/` directory that another lock
- * protocol has collided with: is its owner gone, by this protocol's own rules?
- *
- * Exposed so a foreign holder of the same path never has to reimplement this protocol's
- * owner parsing or liveness rules. Reusing them is what makes the two implementations
- * agree: `processStartTime` here is the portable `ps` value that `info.start_time` was
- * written from, so a live owner is proved live rather than compared against a value from a
- * different clock source and then reaped. A live owner is never reported stale by elapsed
- * time alone.
- *
- * Deletion is deliberately NOT offered. This protocol can only re-read an owner token and
- * then unlink a pathname, which a successor can take over in between; a caller that must
- * remove the directory has to do it under an identity-bound primitive that refuses when
- * the object is no longer the one that was judged.
- */
-export async function genericFileLockDirIsStale(
-	lockDir: string,
-	staleMs: number,
-	ownerHostId?: string,
-): Promise<boolean> {
-	return (await genericFileLockDirStaleVerdict(lockDir, staleMs, ownerHostId)).stale;
 }
 
 /**

@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { TodoCommandController } from "@gajae-code/coding-agent/modes/controllers/todo-command-controller";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import {
@@ -6,6 +9,7 @@ import {
 	type TodoPhase,
 	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "@gajae-code/coding-agent/tools/todo-write";
+import { WorkspaceConfinement } from "@gajae-code/coding-agent/tools/workspace-confine";
 import fc from "fast-check";
 
 const OSC_52 = "\u001b]52;c;c2VjcmV0\u0007";
@@ -238,5 +242,31 @@ describe("/todo status display", () => {
 			}),
 			{ seed: 693, numRuns: 128 },
 		);
+	});
+});
+
+describe("/todo files in a confined root", () => {
+	it("neither writes nor reads through a TODO.md the model replaced with a link", async () => {
+		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "todo-confined-")));
+		try {
+			const root = path.join(parent, "root");
+			const outside = path.join(parent, "outside.md");
+			await fs.mkdir(root);
+			await fs.writeFile(outside, "# Outside\n- [ ] private\n");
+			await fs.symlink(outside, path.join(root, "TODO.md"));
+			WorkspaceConfinement.forRoot(root);
+			const { controller, ctx, showError } = controllerFor([
+				{ name: "Work", tasks: [{ content: "a task", status: "pending" }] },
+			]);
+			ctx.sessionManager.getCwd = () => root;
+			for (const verb of ["export", "import"]) {
+				await controller.handleTodoCommand(verb);
+				expect(showError).toHaveBeenLastCalledWith(expect.stringContaining("confined session root"));
+			}
+			expect(await fs.readFile(outside, "utf8")).toContain("private");
+			expect(ctx.setTodos).not.toHaveBeenCalled();
+		} finally {
+			await fs.rm(parent, { recursive: true, force: true });
+		}
 	});
 });

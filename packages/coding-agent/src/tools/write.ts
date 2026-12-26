@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Component } from "@gajae-code/tui";
-import { Text } from "@gajae-code/tui";
 import { isEnoent, isRecord, pathIsWithin, prompt, sanitizeText, untilAborted } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
@@ -18,7 +17,7 @@ import {
 import { getLanguageFromPath, highlightCode, type Theme } from "../modes/theme/theme";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-import { Ellipsis, Hasher, type RenderCache, renderStatusLine, truncateToWidth } from "../tui";
+import { Ellipsis, Hasher, type RenderCache, renderStatusLine, sanitizeStatusLineText, truncateToWidth } from "../tui";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 import { parseArchivePathCandidates } from "./archive-reader";
 import { formatFileWriteError, writeFileAtomically } from "./atomic-file-write";
@@ -843,9 +842,8 @@ interface WriteRenderArgs {
 	content?: string;
 }
 
-// Streaming and final previews share one row budget: a streaming preview taller
-// than the collapsed result shrinks the transcript when the call completes, which
-// the live frontier pads with blank rows.
+// Streaming and final previews share one row budget: the streaming footer only
+// appears when the content is truncated, matching the settled hidden-line hint.
 const WRITE_PREVIEW_LINES = 6;
 
 function countLines(text: string): number {
@@ -884,9 +882,11 @@ function formatStreamingContent(content: string, language: string | undefined, u
 		const body = replaceTabs(highlighted[i] ?? "");
 		text += ` ${gutter}${body}\n`;
 	}
-	const earlier = hidden > 0 ? `${hidden} earlier line${hidden === 1 ? "" : "s"}, ` : "";
-	text += uiTheme.fg("dim", `… (${earlier}streaming)`);
-	return text;
+	if (hidden > 0) {
+		const earlier = `${hidden} earlier line${hidden === 1 ? "" : "s"}, `;
+		text += uiTheme.fg("dim", `… (${earlier}streaming)`);
+	}
+	return text.trimEnd();
 }
 
 function renderContentPreview(
@@ -922,23 +922,39 @@ function renderContentPreview(
 export const writeToolRenderer = {
 	renderCall(args: WriteRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 		const rawPath = args.file_path || args.path || "";
-		const filePath = shortenPath(rawPath);
+		const filePath = sanitizeStatusLineText(shortenPath(rawPath));
 		const lang = getLanguageFromPath(rawPath) ?? "text";
 		const langIcon = uiTheme.fg("muted", uiTheme.getLangIcon(lang));
 		const pathDisplay = filePath ? uiTheme.fg("accent", filePath) : uiTheme.fg("toolOutput", "…");
-		const spinner =
-			options?.spinnerFrame !== undefined ? formatStatusIcon("running", uiTheme, options.spinnerFrame) : "";
+		const content = typeof args.content === "string" ? args.content : "";
+		let cachedPreviewKey: string | undefined;
+		let cachedPreview = "";
 
-		let text = `${formatTitle("Write", uiTheme)} ${spinner ? `${spinner} ` : ""}${langIcon} ${pathDisplay}`;
-
-		if (!args.content) {
-			return new Text(text, 0, 0);
-		}
-
-		// Show streaming preview of content (tail)
-		text += formatStreamingContent(args.content, lang, uiTheme);
-
-		return new Text(text, 0, 0);
+		return {
+			render(width: number): string[] {
+				const spinner =
+					options?.spinnerFrame !== undefined ? formatStatusIcon("running", uiTheme, options.spinnerFrame) : "";
+				let text = `${formatTitle("Write", uiTheme)} ${spinner ? `${spinner} ` : ""}${langIcon} ${pathDisplay}`;
+				if (content) {
+					const previewKey = `${options.isPartial ? 1 : 0}|${options.expanded ? 1 : 0}|${content}`;
+					if (previewKey !== cachedPreviewKey) {
+						// Live streaming shows the tail; a settled call (e.g. a loop-failure
+						// envelope) shows the normal collapsed preview instead of a
+						// pending-only "(streaming)" footer.
+						cachedPreview = options.isPartial
+							? formatStreamingContent(content, lang, uiTheme)
+							: renderContentPreview(content, options.expanded, lang, uiTheme);
+						cachedPreviewKey = previewKey;
+					}
+					text += cachedPreview;
+				}
+				return text.split("\n").map(line => truncateToWidth(line, width, Ellipsis.Omit));
+			},
+			invalidate(): void {
+				cachedPreviewKey = undefined;
+				cachedPreview = "";
+			},
+		};
 	},
 
 	renderResult(

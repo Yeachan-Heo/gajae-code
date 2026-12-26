@@ -563,7 +563,12 @@ describe("AgentSession auto-compaction continuation", () => {
 		// terminal overflow-no-op branch with a resumable non-assistant tail.
 		await createSession({ "compaction.keepRecentTokens": 100_000 });
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedMessagesSpy = vi
+			.spyOn(session.agent, "continueQueuedMessages")
+			.mockImplementation(async options => {
+				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+				session.agent.clearFollowUpQueue();
+			});
 		const events: Array<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>> = [];
 		session.subscribe(event => {
 			if (event.type === "auto_compaction_end") events.push(event);
@@ -606,7 +611,12 @@ describe("AgentSession auto-compaction continuation", () => {
 		tempDir.removeSync();
 		await createSession({ "compaction.keepRecentTokens": 100_000 });
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedMessagesSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedMessagesSpy = vi
+			.spyOn(session.agent, "continueQueuedMessages")
+			.mockImplementation(async options => {
+				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+				session.agent.clearSteeringQueue();
+			});
 
 		sessionManager.appendMessage({ role: "user", content: "resumable boundary", timestamp: Date.now() - 1 });
 		session.agent.appendMessage({ role: "user", content: "resumable boundary", timestamp: Date.now() - 1 });
