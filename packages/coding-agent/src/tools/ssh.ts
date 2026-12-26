@@ -602,5 +602,4 @@ export const sshToolRenderer = {
 		};
 	},
 	mergeCallAndResult: true,
-	supportsSettledCall: true,
 };
