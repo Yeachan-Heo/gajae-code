@@ -19628,7 +19628,8 @@ export class SessionManager {
 						};
 					}
 					if (error instanceof ManagedCommittedMutationError) {
-						this.#recoverUncertainManagedDefaultSelectionPromotion(error, stage, attemptedBytes);
+						const kind = this.#recoverUncertainManagedDefaultSelectionPromotion(error, stage, attemptedBytes);
+						return { kind, error };
 					}
 					return { kind: "unknown", error: toError(error) };
 				}
@@ -19749,9 +19750,9 @@ export class SessionManager {
 		error: ManagedCommittedMutationError,
 		stage: DefaultModelSelectionStage,
 		attemptedBytes?: Uint8Array,
-	): void {
+	): "not_promoted" | "unknown" {
 		const sessionFile = this.#sessionFile;
-		if (!sessionFile) return;
+		if (!sessionFile) return "unknown";
 		if (stage.boundedCold) {
 			const restored =
 				stage.managedAppendExpectation && attemptedBytes
@@ -19768,7 +19769,7 @@ export class SessionManager {
 					this.#publishCommitMarkerFromCurrentTranscriptSync();
 					runtime.terminalTransition = this.#classifySidecarReopen();
 				}
-				return;
+				return "not_promoted";
 			}
 			// Without proof that the suffix belongs to this attempt, the cold view cannot be
 			// rehydrated or rewritten: keep the session in an unrecoverable stop state so
@@ -19778,7 +19779,7 @@ export class SessionManager {
 			this.#strictResumeMutationPending = false;
 			this.#coldRecoveryHydrationBlocked = true;
 			this.#recordPersistError(new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable"));
-			return;
+			return "unknown";
 		}
 		let repairIdentity = diskFullAppendIdentity(error);
 		if (!repairIdentity) {
@@ -19804,13 +19805,14 @@ export class SessionManager {
 		this.#needsFullRewriteOnNextPersist = true;
 		this.#flushed = false;
 		if (this.#readOnlyResume) this.#strictResumeMutationPending = true;
-		if (!repairIdentity) return;
+		if (!repairIdentity) return "unknown";
 		try {
 			this.#rewriteFileSync();
 		} catch {
 			// Keep the rewrite debt: the next flush retries from the old resident state,
 			// never from the refused staged selection.
 		}
+		return "unknown";
 	}
 
 	/**

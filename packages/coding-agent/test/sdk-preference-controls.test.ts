@@ -2074,27 +2074,20 @@ describe("SDK preference controls", () => {
 			});
 		const previousEagerLimit = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
 		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
-		let result: Awaited<ReturnType<SdkPreferenceControls["selectModel"]>>;
 		try {
-			result = await f.controls.selectModel({
-				provider: "fixture",
-				modelId: "nested/second",
-				scope: "session",
-				preserveGlobalProfile: true,
-			});
+			await expect(
+				f.controls.selectModel({
+					provider: "fixture",
+					modelId: "nested/second",
+					scope: "session",
+					preserveGlobalProfile: true,
+				}),
+			).rejects.toMatchObject({ code: "preference_failed" });
 		} finally {
 			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEagerLimit;
 			appendSpy.mockRestore();
 		}
 		expect(failed).toBe(true);
-		expect(result).toMatchObject({
-			provider: "fixture",
-			modelId: "nested/second",
-			scope: "session",
-			durability: "unknown",
-			applied: false,
-			application: "recovery-required",
-		});
 		expect(f.session.model).toBe(first);
 		expect(f.session.getSessionDefaultModelSelector()).not.toBe("fixture/nested/second");
 		expect(f.session.getConfiguredModelChainState("default")?.entries ?? []).not.toContainEqual(

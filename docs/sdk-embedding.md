@@ -385,7 +385,12 @@ a preserved global-profile pick so a direct SDK reopen restores the selected
 model for that session; only the requesting session's live model changes. The
 selected model and preservation marker are written together in that
 `model_selection` chain entry before the resume-default `model_change`, so an
-interrupted append keeps both. Starting a new session in that `AgentSession`,
+interrupted append cannot separate the marker from the chain. If the SDK verifies
+that a failed bounded managed append was rolled back to the previous transcript,
+`model.select` rejects with `preference_failed`. An unverified rollback instead
+reports `recovery-required` with `unknown` durability.
+
+Starting a new session in that `AgentSession`,
 including after such a reopen, restores the configured global default profile,
 its effective default selection (including any configured proxy routing) and its
 roles; if profile default candidates cannot resolve, the configured profile
@@ -404,8 +409,9 @@ preparation and again before the default model and chain are published. Roles
 restored by an in-flight restore are temporarily visible in shared `Settings`
 until that verification completes; a stale restore then rolls back the override
 paths it still owns and publishes neither its model nor its chain, and the
-current global default is re-resolved and used. A rollback restores only
-override paths still owned by its own revision, preserving a sibling's
+current global default is re-resolved and used. Model role writes claim only the
+keys they set, so a reset still clears untouched profile roles. A rollback restores
+only overrides still owned by its own revision, preserving a sibling's
 same-valued or newer write, and releases the stale session-local profile cache
 without clearing shared overrides. If that global profile has not yet been
 activated in the process, the new-session boundary activates its runtime role

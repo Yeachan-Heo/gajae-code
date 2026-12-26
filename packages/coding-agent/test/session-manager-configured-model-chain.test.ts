@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +8,11 @@ import {
 	SessionManager,
 } from "@gajae-code/coding-agent/session/session-manager";
 import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
+import {
+	ManagedAppendNoSpaceError,
+	ManagedCommittedMutationError,
+	ManagedSessionDescendantStore,
+} from "../src/session/internal/managed-session-storage";
 
 const tempDirs: string[] = [];
 const itPosix = it.skipIf(process.platform === "win32");
@@ -159,6 +164,64 @@ describe("SessionManager configured model chain persistence", () => {
 
 		expect(session.buildSessionContext().models.default).toBeUndefined();
 		expect(session.buildSessionContext().configuredModelChains.default).toBeUndefined();
+	});
+
+	itPosix("reports not_promoted after restoring a managed bounded cold selection append", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "project");
+		fs.mkdirSync(cwd);
+		const storage = new FileSessionStorage();
+		const destination = SessionManager.managedDestination(cwd, path.join(root, "agent"), storage);
+		const initial = SessionManager.create(cwd, destination, storage);
+		let sessionFile: string;
+		try {
+			initial.appendMessage({ role: "user", content: "before selection", timestamp: Date.now() });
+			initial.appendModelChange("anthropic/claude", "default");
+			const kept = initial.appendMessage({ role: "user", content: "kept", timestamp: Date.now() });
+			initial.appendMessage({ role: "user", content: "tail", timestamp: Date.now() });
+			initial.appendCompaction("summary", undefined, kept, 10_000);
+			await initial.ensureOnDisk();
+			await initial.flush();
+			initial.setSessionMemoryMode("enabled");
+			sessionFile = initial.getSessionFile() ?? "";
+			expect(sessionFile).not.toBe("");
+		} finally {
+			await initial.close();
+		}
+
+		const cold = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "enabled");
+		try {
+			expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+			const before = await Bun.file(sessionFile).text();
+			const stage = await cold.stageDefaultModelSelection("openai/gpt", "high", {
+				appendThinkingLevel: true,
+				appendTemporaryModelChange: false,
+				configuredDefaultChain: ["openai/gpt:high"],
+				configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+			});
+			let failure: ManagedCommittedMutationError | undefined;
+			const append = ManagedSessionDescendantStore.prototype.appendExpectedSync;
+			const spy = spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync").mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof append>
+			) {
+				const receipt = append.apply(this, args);
+				failure = new ManagedCommittedMutationError("append", new ManagedAppendNoSpaceError(receipt.identity));
+				throw failure;
+			});
+			try {
+				const result = cold.promoteDefaultModelSelection(stage);
+				expect(failure).toBeDefined();
+				expect(result.kind).toBe("not_promoted");
+				if (result.kind === "not_promoted") expect(result.error).toBe(failure);
+			} finally {
+				spy.mockRestore();
+			}
+			expect(await Bun.file(sessionFile).text()).toBe(before);
+			expect(cold.buildSessionContext().models.default).toBe("anthropic/claude");
+		} finally {
+			await cold.close();
+		}
 	});
 
 	itPosix(
