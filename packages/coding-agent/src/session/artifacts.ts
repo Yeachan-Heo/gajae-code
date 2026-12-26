@@ -473,6 +473,8 @@ export class ArtifactManager {
 	 * Returns empty array if directory doesn't exist.
 	 */
 	async listFiles(): Promise<string[]> {
+		// A staged inventory authorizes publication; it must never mask a failed listing.
+		if (this.#attemptId !== undefined) return this.#listAttemptFiles();
 		try {
 			if (this.#store) {
 				return this.#store
@@ -552,7 +554,7 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		if (staging.#attemptId !== attemptId) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
-		const files = await staging.#listAttemptFiles();
+		const files = await staging.listFiles();
 		const ids = staging.getAllocatedIds();
 		// Validate every source and destination before remapping references, without retaining file bodies.
 		const manifest: { id: string | undefined; source: string; name: string }[] = [];
