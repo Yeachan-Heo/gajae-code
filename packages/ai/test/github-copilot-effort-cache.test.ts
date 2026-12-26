@@ -30,8 +30,9 @@ test("Copilot retains sparse live efforts over bundled defaults after a cache ro
 			cacheDynamicModelProvenance: "copilot-test-account",
 			cacheDbPath: path.join(dir, "models.db"),
 		};
-		for (const strategy of ["online", "online-if-uncached"] as const) {
+		for (const strategy of ["online", "offline", "online-if-uncached"] as const) {
 			const result = await resolveProviderModels(options, strategy);
+			expect(result.dynamicModelIds).toEqual([id]);
 			expect(result.fetched).toBe(strategy === "online");
 			const model = result.models.find(candidate => candidate.id === id);
 			if (!model) throw new Error(`Missing ${id} after ${strategy}`);
@@ -41,6 +42,32 @@ test("Copilot retains sparse live efforts over bundled defaults after a cache ro
 		expect(discovery).toHaveBeenCalledTimes(1);
 	} finally {
 		discovery.mockRestore();
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("Copilot offline discovery rejects stale, unbound, foreign and incomplete subscription snapshots", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "copilot-offline-"));
+	const cacheDbPath = path.join(dir, "models.db");
+	const now = Date.now();
+	const [base] = getBundledModels("github-copilot");
+	const accountOnly = { ...base, id: "account-only" };
+	const options = { providerId: "github-copilot", cacheDbPath, cacheTtlMs: 1000, now: () => now };
+	try {
+		for (const [age, authoritative, provenance, ids] of [
+			[1001, true, "current", [accountOnly.id]],
+			[0, false, "current", [accountOnly.id]],
+			[0, true, "other", [accountOnly.id]],
+			[0, true, undefined, [accountOnly.id]],
+			[0, true, "current", ["missing"]],
+		] as const) {
+			writeModelCache("github-copilot", now - age, [accountOnly], authoritative, "", cacheDbPath, ids, provenance);
+			const result = await resolveProviderModels({ ...options, cacheDynamicModelProvenance: "current" }, "offline");
+			expect(result.dynamicModelIds).toBeUndefined();
+			expect(result.models.some(model => model.id === accountOnly.id)).toBe(false);
+			expect(result.models.some(model => model.id === base.id)).toBe(true);
+		}
+	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
 	}
 });

@@ -219,6 +219,28 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			(!cacheNeedsInitialDynamicRefresh && requiresBoundDynamicCache
 				? cacheDynamicModelIdsCurrent
 				: cache?.dynamicModelIds === undefined || cacheDynamicModelIdsCurrent));
+	// Copilot's picker loads offline before visiting the provider tab. Return the
+	// subscription IDs from the very same verified snapshot as the models, never
+	// from a second read that another account could have replaced.
+	const copilotOffline = options.providerId === "github-copilot" && strategy === "offline";
+	if (
+		copilotOffline &&
+		(!cache?.fresh ||
+			!cache.authoritative ||
+			!cacheRowMatchesBoundDynamicProvenance(cache, options.cacheDynamicModelProvenance))
+	) {
+		return {
+			models: staticModels,
+			stale: true,
+			cacheFresh: cache?.fresh ?? false,
+			cacheAuthoritative: false,
+			fetched: false,
+		};
+	}
+	const cachedDynamicModelIds =
+		(strategy === "online-if-uncached" || copilotOffline) && cacheDynamicModelIdsCurrent
+			? cache.dynamicModelIds
+			: undefined;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
 	const shouldFetchFromNetwork =
 		// A bound row whose dynamic IDs are defined but stale belongs to a
@@ -255,8 +277,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 				cacheFresh: true,
 				cacheAuthoritative: true,
 				fetched: false,
-				dynamicModelIds:
-					strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
+				dynamicModelIds: cachedDynamicModelIds,
 			};
 		}
 		const repairedModels = mergeDynamicModels(staticModels, cachedModels);
@@ -279,8 +300,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			cacheFresh: true,
 			cacheAuthoritative: true,
 			fetched: false,
-			dynamicModelIds:
-				strategy === "online-if-uncached" && cacheDynamicModelIdsCurrent ? cache.dynamicModelIds : undefined,
+			dynamicModelIds: cachedDynamicModelIds,
 		};
 	}
 
@@ -296,7 +316,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	// provenance mismatch means the cache belongs to a different discovery
 	// context (e.g. another tenant's header), so a failed refetch must fail
 	// closed on those rows instead of surfacing them as selectable models. The
-	// explicit "offline" strategy keeps serving last-known rows regardless:
+	// explicit "offline" strategy normally keeps serving last-known rows:
 	// local-only mode has no network attempt whose failure would warrant
 	// withholding them.
 	const cacheModelsServeCurrentContext = !cacheProvenanceMismatch || strategy === "offline";
@@ -456,10 +476,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		fetched: shouldFetchFromNetwork && dynamicFetchSucceeded,
 		dynamicModelIds: dynamicFetchSucceeded
 			? dynamicModels.map(model => model.id)
-			: shouldUseFreshCacheAsAuthoritative
-				? cacheDynamicModelIdsCurrent
-					? cache?.dynamicModelIds
-					: undefined
+			: shouldUseFreshCacheAsAuthoritative || copilotOffline
+				? cachedDynamicModelIds
 				: undefined,
 	};
 }
