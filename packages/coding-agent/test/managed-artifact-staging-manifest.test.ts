@@ -36,8 +36,8 @@ async function fixture(managed: boolean) {
 	if (store) stores.push(store);
 	const parent = new ArtifactManager(store ?? root);
 	const attemptId = "candidate";
-	function attempt() {
-		const staged = parent.createAttemptStaging(attemptId);
+	async function attempt() {
+		const staged = await parent.createAttemptStaging(attemptId);
 		const child = staged.getManagedStore();
 		if (child) stores.push(child);
 		return staged;
@@ -49,7 +49,7 @@ it.skipIf(process.platform === "win32")(
 	"never follows a path-backed attempt link at lookup or after opening a stream",
 	async () => {
 		const { root, attempt } = await fixture(false);
-		const staged = attempt();
+		const staged = await attempt();
 		expect(await staged.exists("0")).toBe(false);
 		const id = await staged.save("candidate", "bash");
 		const file = path.join(staged.dir, `${id}.bash.log`);
@@ -77,20 +77,20 @@ for (const managed of [true, false]) {
 		it("refuses a prior attempt's 0.read.log instead of aliasing the parent's 0.bash.log", async () => {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
 			expect(await parent.save("parent", "bash")).toBe("0");
-			const prior = attempt();
-			expect(attempt).toThrow("unmapped_staged_artifact");
+			const prior = await attempt();
+			await expect(attempt()).rejects.toThrow("unmapped_staged_artifact");
 			expect(await prior.save("stale", "read")).toBe("0");
-			expect(attempt).toThrow("unmapped_staged_artifact");
+			await expect(attempt()).rejects.toThrow("unmapped_staged_artifact");
 			const stale = await fs.readFile(path.join(prior.dir, "0.read.log"));
 			await prior.discardAttemptStaging().catch(async error => {
 				if (!managed || !(error instanceof Error) || error.message !== "cleanup_pending") throw error;
 				// Retained Linux cleanup uses its own recovery directory, not a busy sibling.
 				if ((await fs.readdir(path.dirname(prior.dir))).includes(`${attemptId}.removing`)) {
-					expect(attempt).toThrow("artifact_attempt_cleanup_pending");
+					await expect(attempt()).rejects.toThrow("artifact_attempt_cleanup_pending");
 					await fs.rename(`${prior.dir}.removing`, `${prior.dir}.recovered`);
 				}
 			});
-			const staged = attempt();
+			const staged = await attempt();
 			// Simulate a stale file appearing after exclusive issuance, before ID allocation.
 			await staged.publishNamedNoReplace(".artifact-id-0", new Uint8Array());
 			await staged.publishNamedNoReplace("0.read.log", stale);
@@ -113,7 +113,7 @@ for (const managed of [true, false]) {
 
 		it("rejects private writer names at issuance but accepts ordinary shared prefixes", async () => {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			const name = `.gjc-publish-${process.pid}-${crypto.randomUUID()}`;
 			await expect(staged.replaceNamed(name, "x")).rejects.toThrow("unsafe_staged_artifact");
 			await expect(staged.replaceNamedBytes(name, Buffer.from("x"))).rejects.toThrow("unsafe_staged_artifact");
@@ -126,7 +126,7 @@ for (const managed of [true, false]) {
 		for (const suffix of ["replacement", "staging"]) {
 			it(`refuses a displaced writer's private ${suffix} before remapping`, async () => {
 				const { parent, attempt, attemptId, root } = await fixture(managed);
-				const staged = attempt();
+				const staged = await attempt();
 				await staged.save("current", "bash");
 				// A prior issuer opened its temporary file after this attempt acquired
 				// the directory. Model the interval after sync but before its final fence.
@@ -147,7 +147,7 @@ for (const managed of [true, false]) {
 
 		it("refuses two tool files for the same allocated ID", async () => {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			const id = await staged.save("candidate", "bash");
 			await staged.replaceNamed(`${id}.read.log`, "duplicate");
 			const before = (await fs.readdir(root)).sort();
@@ -157,7 +157,7 @@ for (const managed of [true, false]) {
 
 		it("rejects nested content before publishing a direct sibling", async () => {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			await staged.save("candidate", "bash");
 			await fs.mkdir(path.join(staged.dir, "nested"), { mode: 0o700 });
 			const before = (await fs.readdir(root)).sort();
@@ -167,7 +167,7 @@ for (const managed of [true, false]) {
 
 		it("discards an unused attempt without rewriting references", async () => {
 			const { parent, attempt, attemptId } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			const beforePublish = vi.fn(() => {});
 			await parent.commitAttemptStaging(staged, attemptId, { beforePublish });
 			expect(beforePublish).not.toHaveBeenCalled();
@@ -176,7 +176,7 @@ for (const managed of [true, false]) {
 
 		it("rejects a missing saved body before remapping but permits unused reservations", async () => {
 			const { parent, attempt, attemptId } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			const reserved = await staged.allocatePath("read");
 			const id = await staged.save("candidate", "bash");
 			await fs.unlink(path.join(staged.dir, `${id}.bash.log`));
@@ -193,7 +193,7 @@ for (const managed of [true, false]) {
 
 		it("excludes settlement during writes and freezes writes before remapping", async () => {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			const writing = staged.save("candidate", "bash");
 			const commit = parent.commitAttemptStaging(staged, attemptId);
 			const discard = staged.discardAttemptStaging();
@@ -218,7 +218,7 @@ for (const managed of [true, false]) {
 
 		it("does not retire an unlisted file added outside the manager during remapping", async () => {
 			const { parent, attempt, attemptId } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			await staged.save("candidate", "bash");
 			const late = path.join(staged.dir, "0-Worker.md");
 			await expect(
@@ -232,7 +232,7 @@ for (const managed of [true, false]) {
 
 		it("fails if a listed file disappears before publication and keeps its ID claimed", async () => {
 			const { parent, attempt, attemptId } = await fixture(managed);
-			const staged = attempt();
+			const staged = await attempt();
 			const id = await staged.save("candidate", "bash");
 			await expect(
 				parent.commitAttemptStaging(staged, attemptId, {
@@ -245,7 +245,7 @@ for (const managed of [true, false]) {
 		it("preserves named subagent output while remapping numeric logs", async () => {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
 			await parent.save("parent", "bash");
-			const staged = attempt();
+			const staged = await attempt();
 			await staged.save("candidate", "read");
 			await staged.replaceNamed("0-Worker.md", "worker");
 			await parent.commitAttemptStaging(staged, attemptId);
@@ -258,11 +258,11 @@ for (const managed of [true, false]) {
 for (const kind of ["claim", "body"]) {
 	it(`rejects synchronous ${kind} publication after a same-ID successor replaces the root`, async () => {
 		const { attempt, parent, attemptId } = await fixture(false);
-		const stale = attempt();
+		const stale = await attempt();
 		const { id } = await stale.allocatePath("read");
 		const dir = stale.dir;
 		await fs.rename(dir, `${dir}.old`);
-		const successor = attempt();
+		const successor = await attempt();
 		expect((await successor.allocatePath("read")).id).toBe(id);
 		await fs.rename(dir, `${dir}.new`);
 		await fs.rename(`${dir}.old`, dir);
@@ -296,11 +296,11 @@ it.skipIf(process.platform === "win32")(
 		const alias = `${first.root}.alias`;
 		roots.push(alias);
 		await fs.symlink(first.root, alias);
-		const successor = second.attempt();
+		const successor = await second.attempt();
 		const { id } = await successor.allocatePath("read");
 		let issued: ArtifactManager | undefined;
 		try {
-			issued = new ArtifactManager(alias).createAttemptStaging(first.attemptId);
+			issued = await new ArtifactManager(alias).createAttemptStaging(first.attemptId);
 		} catch (error) {
 			// POSIX owner-only verification can already reject the ancestor at issuance.
 			expect(String(error)).toContain("reparse_point");
@@ -333,11 +333,11 @@ for (const managed of [false, true]) {
 			`lets a ${managed ? "managed" : "path"} successor ${settlement} when the root changed immediately before open`,
 			async () => {
 				const { attempt, parent, attemptId } = await fixture(managed);
-				const stale = attempt();
+				const stale = await attempt();
 				const { id } = await stale.allocatePath("read");
 				const dir = stale.dir;
 				await fs.rename(dir, `${dir}.old`);
-				const successor = attempt();
+				const successor = await attempt();
 				expect((await successor.allocatePath("read")).id).toBe(id);
 				await fs.rename(dir, `${dir}.new`);
 				await fs.rename(`${dir}.old`, dir);
@@ -379,7 +379,7 @@ for (const managed of [false, true]) {
 for (const phase of ["inventory", "read"]) {
 	it(`rejects same-size replacement bytes before ${phase}`, async () => {
 		const { attempt, parent, attemptId } = await fixture(false);
-		const staged = attempt();
+		const staged = await attempt();
 		const { id } = await staged.allocatePath("read");
 		staged.publishAllocatedSync(id, "read", Buffer.from("owned"));
 		const replace = async () => {
@@ -410,7 +410,7 @@ it("pins a relative parent across cwd changes before commit and rollback", async
 			`
 		import { ArtifactManager } from ${JSON.stringify(modulePath)};
 		const parent = new ArtifactManager("out");
-		const attempt = parent.createAttemptStaging("relative");
+		const attempt = await parent.createAttemptStaging("relative");
 		await attempt.save("original", "read");
 		process.chdir(${JSON.stringify(second.root)});
 		await parent.commitAttemptStaging(attempt, "relative");
@@ -429,7 +429,7 @@ it("pins a relative parent across cwd changes before commit and rollback", async
 
 it("keeps a republished body when the prior unlink resolves late", async () => {
 	const { attempt, parent, attemptId } = await fixture(false);
-	const staged = attempt();
+	const staged = await attempt();
 	const id = await staged.save("owned", "read");
 	const name = `${id}.read.log`;
 	const unlink = fs.unlink;
@@ -448,7 +448,7 @@ it("keeps a republished body when the prior unlink resolves late", async () => {
 
 it("refuses to commit unissued bytes for a matching reservation", async () => {
 	const { attempt, parent, attemptId } = await fixture(false);
-	const successor = attempt();
+	const successor = await attempt();
 	const { id } = await successor.allocatePath("read");
 	await fs.writeFile(path.join(successor.dir, `${id}.read.log`), "stale", { mode: 0o600 });
 	await expect(parent.commitAttemptStaging(successor, attemptId)).rejects.toThrow("unmapped_staged_artifact");
@@ -463,8 +463,8 @@ describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting 
 			let winner: ArtifactManager | undefined;
 			const unknown = code === "io_error";
 			const fallback = vi.spyOn(native, "renameDirectoryNoReplacePath");
-			const hook = vi.spyOn(native, "renameNoReplacePath").mockImplementationOnce(() => {
-				winner = new ArtifactManager(root).createAttemptStaging(attemptId);
+			const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementationOnce(async () => {
+				winner = await new ArtifactManager(root).createAttemptStaging(attemptId);
 				return {
 					ok: false,
 					code,
@@ -477,7 +477,7 @@ describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting 
 				};
 			});
 			try {
-				expect(attempt).toThrow(
+				await expect(attempt()).rejects.toThrow(
 					unknown
 						? "unknown"
 						: code === "not_found"
@@ -501,14 +501,14 @@ describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting 
 it("does not overwrite an empty managed winner during path issuance", async () => {
 	const { attempt, root, attemptId } = await fixture(true);
 	const peer = new ArtifactManager(root);
-	const publish = native.renameNoReplacePath;
+	const publish = native.renameNoReplacePathAsync;
 	let winner: ArtifactManager | undefined;
-	const race = vi.spyOn(native, "renameNoReplacePath").mockImplementationOnce((source, destination) => {
-		winner = attempt();
+	const race = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementationOnce(async (source, destination) => {
+		winner = await attempt();
 		return publish(source, destination);
 	});
 	try {
-		expect(() => peer.createAttemptStaging(attemptId)).toThrow("destination_conflict");
+		await expect(peer.createAttemptStaging(attemptId)).rejects.toThrow("destination_conflict");
 		if (!winner) throw new Error("managed issuer did not run");
 		await winner.replaceNamed("worker.md", "winner");
 		expect(await Bun.file(path.join(winner.dir, "worker.md")).text()).toBe("winner");
@@ -520,9 +520,9 @@ it("does not overwrite an empty managed winner during path issuance", async () =
 it("rejects a successor installed immediately after path issuance", async () => {
 	const { attempt, root, attemptId } = await fixture(false);
 	const directory = path.join(root, ".staging", attemptId);
-	const publish = native.renameNoReplacePath;
-	const race = vi.spyOn(native, "renameNoReplacePath").mockImplementationOnce((source, destination) => {
-		const result = publish(source, destination);
+	const publish = native.renameNoReplacePathAsync;
+	const race = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementationOnce(async (source, destination) => {
+		const result = await publish(source, destination);
 		if (result.ok) {
 			fsSync.renameSync(destination, `${destination}.first`);
 			fsSync.mkdirSync(destination, { mode: 0o700 });
@@ -531,7 +531,7 @@ it("rejects a successor installed immediately after path issuance", async () => 
 		return result;
 	});
 	try {
-		expect(attempt).toThrow("artifact_staging_root_changed");
+		await expect(attempt()).rejects.toThrow("artifact_staging_root_changed");
 		expect(await fs.readdir(`${directory}.first`)).toEqual([]);
 		expect(await Bun.file(path.join(directory, "worker.md")).text()).toBe("successor");
 	} finally {
@@ -542,15 +542,15 @@ it("rejects a successor installed immediately after path issuance", async () => 
 it("cannot adopt a path issuer that wins between managed probing and creation", async () => {
 	const { parent, attempt, attemptId, root } = await fixture(true);
 	const store = parent.getManagedStore()!;
-	const publish = store.moveTreeNoReplace.bind(store);
+	const publish = store.moveTreeNoReplaceAsync.bind(store);
 	const peer = new ArtifactManager(root);
 	let winner: ArtifactManager | undefined;
-	const race = vi.spyOn(store, "moveTreeNoReplace").mockImplementationOnce((...args) => {
-		winner = peer.createAttemptStaging(attemptId);
+	const race = vi.spyOn(store, "moveTreeNoReplaceAsync").mockImplementationOnce(async (...args) => {
+		winner = await peer.createAttemptStaging(attemptId);
 		return publish(...args);
 	});
 	try {
-		expect(attempt).toThrow("destination_conflict");
+		await expect(attempt()).rejects.toThrow("destination_conflict");
 		if (!winner) throw new Error("path issuer did not run");
 		await winner.replaceNamed("worker.md", "winner");
 		await peer.commitAttemptStaging(winner, attemptId);
@@ -562,7 +562,7 @@ it("cannot adopt a path issuer that wins between managed probing and creation", 
 
 it("preserves an allocated file written between inventory validation and detachment", async () => {
 	const { parent, attempt, attemptId } = await fixture(false);
-	const staged = attempt();
+	const staged = await attempt();
 	const allocated = await staged.allocatePath("read");
 	expect(allocated.path).toBeUndefined();
 	const late = `${staged.dir}.late`;
@@ -588,14 +588,14 @@ it("preserves an allocated file written between inventory validation and detachm
 
 it("does not detach a successor that replaces the issued directory at the native boundary", async () => {
 	const { parent, attempt, attemptId } = await fixture(false);
-	const staged = attempt();
+	const staged = await attempt();
 	await staged.save("first", "bash");
 	const peer = `${staged.dir}.peer`;
 	await fs.writeFile(peer, "peer", { mode: 0o600 });
 	const detach = native.exactUnlink;
 	const race = vi.spyOn(native, "exactUnlink").mockImplementationOnce((from, expected) => {
 		fsSync.renameSync(from, `${from}.first`);
-		attempt();
+		fsSync.mkdirSync(from, { mode: 0o700 });
 		fsSync.renameSync(peer, path.join(from, "worker.md"));
 		return detach(from, expected);
 	});
@@ -611,17 +611,22 @@ it("does not detach a successor that replaces the issued directory at the native
 for (const collision of [false, true]) {
 	it(`recovers an exchanged successor without overwriting a later issuer (collision=${collision})`, async () => {
 		const { parent, attempt, attemptId } = await fixture(false);
-		const staged = attempt();
+		const staged = await attempt();
 		await staged.save("first", "bash");
 		let retained = "";
 		let writes: Promise<PromiseSettledResult<unknown>[]> | undefined;
+		// Park the second issued root before the synchronous exchange callback.
+		await fs.rename(staged.dir, `${staged.dir}.first`);
+		const second = await attempt();
+		await fs.rename(staged.dir, `${staged.dir}.second`);
+		await fs.rename(`${staged.dir}.first`, staged.dir);
 		const peerFile = `${staged.dir}.third`;
 		if (collision) await fs.writeFile(peerFile, "third", { mode: 0o600 });
 		const race = vi.spyOn(native, "exactUnlink").mockImplementationOnce((from, expected) => {
 			// Reproduce the native identity_mismatch result after an exchange
 			// raced a successful issuance and removed its placeholder.
 			fsSync.renameSync(from, `${from}.first`);
-			const second = attempt();
+			fsSync.renameSync(`${from}.second`, from);
 			if (collision)
 				writes = Promise.allSettled([
 					second.replaceNamed("worker.md", "second"),
@@ -633,7 +638,7 @@ for (const collision of [false, true]) {
 			fsSync.mkdirSync(path.join(from, "peer"));
 			fsSync.renameSync(from, retained);
 			if (collision) {
-				attempt();
+				fsSync.mkdirSync(from, { mode: 0o700 });
 				fsSync.renameSync(peerFile, path.join(from, "worker.md"));
 			}
 			return { ok: false, code: "identity_mismatch", detachedPath: retained };
@@ -660,7 +665,7 @@ for (const collision of [false, true]) {
 
 it("reports explicit discard failure even on a second call", async () => {
 	const { attempt } = await fixture(false);
-	const staged = attempt();
+	const staged = await attempt();
 	await staged.save("candidate", "bash");
 	const cleanup = vi.spyOn(native, "exactUnlinkDirect").mockReturnValueOnce({ ok: false, code: "io_error" });
 	try {
@@ -677,7 +682,7 @@ for (const collision of [false, true]) {
 		`recovers an append across native unlink (collision=${collision})`,
 		async () => {
 			const { parent, attempt, attemptId } = await fixture(false);
-			const staged = attempt();
+			const staged = await attempt();
 			await staged.save("original", "bash");
 			const descriptor = fsSync.openSync(path.join(staged.dir, "0.bash.log"), "a");
 			const remove = native.exactUnlinkDirect;
@@ -709,9 +714,42 @@ for (const collision of [false, true]) {
 	);
 }
 
+it.skipIf(process.platform === "win32")("recovers a same-size overwrite with restored mtime after unlink", async () => {
+	const { parent, attempt, attemptId } = await fixture(false);
+	const staged = await attempt();
+	const prefix = "x".repeat(64 * 1024);
+	await staged.save(`${prefix}original`, "bash");
+	const descriptor = fsSync.openSync(path.join(staged.dir, "0.bash.log"), "r+");
+	const timestamp = 1_700_000_000;
+	const remove = native.exactUnlinkDirect;
+	let removedFile = "";
+	const race = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((file, expected) => {
+		const result = remove(file, expected);
+		if (file.endsWith("0.bash.log") && result.ok) {
+			fsSync.writeSync(descriptor, "modified", prefix.length);
+			fsSync.futimesSync(descriptor, timestamp, timestamp);
+			removedFile = file;
+		}
+		return result;
+	});
+	try {
+		fsSync.futimesSync(descriptor, timestamp, timestamp);
+		const before = fsSync.fstatSync(descriptor, { bigint: true });
+		await parent.commitAttemptStaging(staged, attemptId);
+		const after = fsSync.fstatSync(descriptor, { bigint: true });
+		expect(after.size).toBe(before.size);
+		expect(after.mtimeNs).toBe(before.mtimeNs);
+		expect(await Bun.file(removedFile).text()).toBe(`${prefix}modified`);
+		expect(await parent.readRange("0")).toBe(`${prefix}original`);
+	} finally {
+		fsSync.closeSync(descriptor);
+		race.mockRestore();
+	}
+});
+
 it("preserves late descriptor writes while cleaning detached files", async () => {
 	const { parent, attempt, attemptId } = await fixture(false);
-	const staged = attempt();
+	const staged = await attempt();
 	await staged.save("original", "bash");
 	const descriptor = fsSync.openSync(path.join(staged.dir, "0.bash.log"), "a");
 	const remove = native.exactUnlinkDirect;
@@ -733,7 +771,7 @@ it("preserves late descriptor writes while cleaning detached files", async () =>
 
 it("keeps publication when final empty directory cleanup fails", async () => {
 	const { parent, attempt, attemptId } = await fixture(false);
-	const staged = attempt();
+	const staged = await attempt();
 	await staged.save("candidate", "bash");
 	const cleanup = vi.spyOn(fs, "rmdir").mockRejectedValueOnce(new Error("busy"));
 	try {
@@ -747,7 +785,7 @@ it("keeps publication when final empty directory cleanup fails", async () => {
 
 it("publishes one managed file before reading the next and rolls it back on read failure", async () => {
 	const { parent, attempt, attemptId, root } = await fixture(true);
-	const staged = attempt();
+	const staged = await attempt();
 	await staged.save("one", "bash");
 	await staged.save("two", "read");
 	const store = staged.getManagedStore();
@@ -777,7 +815,7 @@ it("publishes one managed file before reading the next and rolls it back on read
 
 it("propagates a transient capture failure without consuming a named-only attempt", async () => {
 	const { parent, attempt, attemptId, root } = await fixture(true);
-	const staged = attempt();
+	const staged = await attempt();
 	await staged.replaceNamed("0-Worker.md", "worker");
 	const store = staged.getManagedStore();
 	if (!store) throw new Error("managed_attempt_store_missing");

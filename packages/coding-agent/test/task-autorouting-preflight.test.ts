@@ -581,12 +581,18 @@ describe("autorouting preflight contract", () => {
 					getApiKey: async () => "key",
 				} as never,
 				preflightDurable: true,
-				autoroutingAttemptId: "discard-cleanup",
+				autoroutingAttemptId: "explicit-attempt",
 				sessionFile: finalPath,
 			});
 			expect(result.preflightFenceCrossed).toBe(false);
 			expect(result.preflightFailure).toEqual({ kind: "local", op: "preflight_validation", transient: false });
 			expect(result.error ?? "").toContain("Cleanup failure");
+			// The explicit attempt name is independent of the public job ID and stays exclusively owned.
+			const parent = new ArtifactManager(path.join(root, "candidate"));
+			const prior = path.join(parent.dir, ".staging", "explicit-attempt", "prior.log");
+			await writeFile(prior, "prior attempt");
+			await expect(parent.createAttemptStaging("explicit-attempt")).rejects.toThrow("unmapped_staged_artifact");
+			expect(await readFile(prior, "utf8")).toBe("prior attempt");
 		} finally {
 			discardSpy.mockRestore();
 			bootstrapSpy.mockRestore();
@@ -846,7 +852,7 @@ describe("autorouting preflight contract", () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-artifact-ledger-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("attempt");
+		const staged = await parent.createAttemptStaging("attempt");
 		const oldId = await staged.save("candidate", "tool");
 		const map = await parent.commitAttemptStaging(staged, "attempt");
 		expect(map.get(String(oldId))).toBe("1");
@@ -980,7 +986,7 @@ describe("autorouting preflight contract", () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-reservation-failure-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("reservation");
+		const staged = await parent.createAttemptStaging("reservation");
 		await staged.save("candidate", "tool");
 		const before = { tree: await snapshotTree(parent.dir, true), ids: parent.getAllocatedIds() };
 		(staged as unknown as { listFiles: () => Promise<string[]> }).listFiles = async () => {
@@ -1023,7 +1029,7 @@ describe("autorouting preflight contract", () => {
 			const parentStore = parent.getManagedStore();
 			if (!parentStore) throw new Error("managed parent artifact store unavailable");
 			await parent.save("sibling", "tool");
-			const staged = parent.createAttemptStaging("managed-reservation");
+			const staged = await parent.createAttemptStaging("managed-reservation");
 			const candidateId = await staged.save("candidate", "tool");
 			const before = { ids: parent.getAllocatedIds() };
 			(staged as unknown as { listFiles: () => Promise<string[]> }).listFiles = async () => {
@@ -1310,7 +1316,7 @@ describe("managed staged publication certainty", () => {
 		manager.appendSessionInit({ systemPrompt: "test", task: "double-root", tools: [] });
 		// Simulate the double-adoption the executor guard now prevents: a staging root
 		// for a different attempt replaces the publication's own root.
-		const foreignStaging = ctx.parentArtifacts.createAttemptStaging("attempt-foreign");
+		const foreignStaging = await ctx.parentArtifacts.createAttemptStaging("attempt-foreign");
 		manager.adoptArtifactManager(foreignStaging, ctx.parentArtifacts);
 		await expect(manager.commitStagedNestedManaged()).rejects.toThrow(/does not match the staged attempt/);
 		// The pre-fence discard path must fail closed the same way (surfaced through its
