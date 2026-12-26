@@ -451,9 +451,10 @@ came from the saved chain and the commit removed it, may use a still-valid persi
 successor from that chain. A successor must match its saved selector, keep an available
 credential pin, authenticate, be listed by the provider's current endpoint, and keep the
 selected model's API. On a caller-owned registry without
-`refreshSavedModelProviders: true`, a commit never triggers cleanup, discovery, or
-provider refresh; only a saved-chain model or successor already available with that
-evidence is kept. A
+`refreshSavedModelProviders: true`, a commit never triggers cleanup, discovery, provider
+refresh, or a restore reservation. The SDK still waits for the pending commit reload to
+finish and rejects a failed reload before considering the catalog; only a saved-chain
+model or a removed saved model's valid successor already listed there is kept. A
 discovered model must also be listed by the provider's current endpoint; if it was not,
 the SDK fetches that provider's catalog once only when mutation is allowed. Startup fails
 if the model is missing, has no current-endpoint listing, is no longer authenticated, or

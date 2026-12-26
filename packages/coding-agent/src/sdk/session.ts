@@ -561,7 +561,9 @@ export interface CreateAgentSessionOptions {
 	/**
 	 * Allow a caller-owned registry to discover missing provider-qualified saved models on resume.
 	 * Uses the session's credential scope after pin replay. Does not transfer registry ownership
-	 * or enable general background refresh. Omit for shared registries that must not be mutated.
+	 * or enable general background refresh. Omit for shared registries that must not be mutated;
+	 * pending commit reloads are still awaited and failed reloads rejected without taking a restore
+	 * reservation or mutating the registry.
 	 */
 	refreshSavedModelProviders?: boolean;
 	/** @internal Allows the first-party CLI root to mutate its own registry and observe an admission attempt. */
@@ -2826,9 +2828,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
 		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
 		let restoredSavedSelector: string | undefined;
-		// Allowed catalog the restored selector was resolved against. A late restore can select from
-		// models registered by startup extensions that were absent from the initial snapshot.
-		let restoredSavedAllowedModels: Model<Api>[] | undefined;
 		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
 			if (!savedModelProviderMutationAllowed) return true;
 			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
@@ -3058,7 +3057,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				modelFromSavedChain = model !== undefined;
 				modelSelectedCommitGeneration = model === undefined ? undefined : restoredDefaultCommitGeneration;
 				modelSelectedApi = model?.api;
-				restoredSavedAllowedModels = model && interruptedMaterialization ? allowedModels : undefined;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -3077,7 +3075,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					modelFromSavedChain = false;
 					modelSelectedCommitGeneration = undefined;
 					modelSelectedApi = undefined;
-					restoredSavedAllowedModels = undefined;
 				}
 				if (model && interruptedMaterialization) {
 					recoveredMaterializationDefaultChain = {
@@ -3118,7 +3115,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								api: recovery.model.api,
 							};
 							provisionalRecoveryCommitGeneration = recoveryCommitGeneration;
-							restoredSavedAllowedModels = undefined;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -3210,7 +3206,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				modelFromSavedChain = false;
 				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 				modelSelectedApi = model.api;
-				restoredSavedAllowedModels = undefined;
 			});
 		}
 
@@ -5466,7 +5461,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						skips: [...restoredAfterExtensions.skips],
 					};
 				}
-				restoredSavedAllowedModels = lateAllowedModels;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -5532,7 +5526,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								modelRegistry.savedModelCommitGeneration !==
 								(provisionalRecoveryCommitGeneration ?? preExtensionCommitGeneration);
 						}
-						restoredSavedAllowedModels = undefined;
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5567,7 +5560,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					modelFromSavedChain = false;
 					modelSelectedCommitGeneration = undefined;
 					modelSelectedApi = undefined;
-					restoredSavedAllowedModels = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -6443,11 +6435,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// and discovery, or a late recovery that swapped provisional recovery for a different fallback
 		// across that commit, may only keep a model resolved from the saved chain; fallback selected
 		// outside it is not admissible after the configuration changed. A caller-owned registry without
-		// saved-model refresh opt-in never mutates, discovers, or refreshes providers during this check;
-		// it may only keep a saved-chain candidate already verified in the committed catalog. A model
-		// already selected before the commit still exact-rebinds below. A model-less startup has no
-		// fallback to reject and keeps its diagnostic, such as an unavailable saved credential pin. No
-		// await may separate the final check from the Agent construction.
+		// saved-model refresh opt-in never reserves, mutates, discovers, or refreshes providers during
+		// this check; it still waits for the latest commit reload to settle and rejects a failed reload.
+		// It may only keep a saved-chain candidate already verified in the committed catalog, and a
+		// successor only when the selected saved model was actually removed without an API replacement.
+		// A model already selected before the commit still exact-rebinds below. A model-less startup has
+		// no fallback to reject and keeps its diagnostic, such as an unavailable saved credential pin.
+		// No await may separate the final check from the Agent construction.
 		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
 		// selects a different id on the committed endpoint: the saved selector is authoritative, so
 		// rebind it or fail closed instead of starting on a model the transcript never named.
@@ -6455,14 +6449,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const parsed = parseModelString(selector);
 			return sanitizeDisplayLine(parsed ? `${parsed.provider}/${parsed.id}` : selector);
 		};
+		const availableModelsForSavedChain = async (): Promise<Model<Api>[]> =>
+			interruptedMaterialization
+				? await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId)
+				: modelRegistry.getAvailable(credentialSessionId);
 		if (model && selectionInterrupted) {
 			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
 			if (
 				selectedSavedSelector &&
 				!modelMatchesSavedSelector(model, selectedSavedSelector, {
-					availableModels: interruptedMaterialization
-						? (restoredSavedAllowedModels ?? allowedModels)
-						: modelRegistry.getAvailable(credentialSessionId),
+					availableModels: await availableModelsForSavedChain(),
 					modelRegistry,
 					settings,
 					matchPreferences: modelMatchPreferences,
@@ -6490,102 +6486,166 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const headLabel = defaultModelEntries[0] ? sanitizeSavedSelectorLabel(defaultModelEntries[0]) : "saved model";
 			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
 		}
-		const resolveSavedChainSuccessor = (selector: string): Model | undefined => {
-			const availableModels = interruptedMaterialization
-				? (restoredSavedAllowedModels ?? allowedModels)
-				: modelRegistry.getAvailable(credentialSessionId);
-			const resolved = resolveModelRoleValue(selector, availableModels, {
-				settings,
-				matchPreferences: modelMatchPreferences,
-				modelRegistry,
-				sessionId: providerSessionId,
-				credentialSessionId,
+		const prepareSavedModelRebind = async (selectors: readonly string[], discover: boolean): Promise<void> => {
+			if (savedModelProviderMutationAllowed) {
+				await beginSavedModelRestore(selectors, discover, true);
+				return;
+			}
+			for (;;) {
+				const generation = modelRegistry.savedModelCommitGeneration;
+				const commitPending = savedModelCommitPending();
+				await modelRegistry.waitForSavedModelCommit();
+				// A commit queued after the wait settled must also finish before using the catalog.
+				if (savedModelCommitPending()) continue;
+				const settledGeneration = modelRegistry.savedModelCommitGeneration;
+				if (commitPending || settledGeneration !== generation) selectionInterrupted = true;
+				if (settledGeneration !== generation) continue;
+				selectedCommitGeneration = settledGeneration;
+				return;
+			}
+		};
+		const resolveSavedChainSuccessor = async (
+			selectors: readonly string[],
+		): Promise<{ model: Model<Api>; selector: string; activeIndex: number } | undefined> => {
+			// Reuse managed chain resolution so auth, credential pins, and open-circuit skips match restore.
+			const registry = interruptedMaterialization
+				? allowedModelChainRegistry(modelRegistry, await availableModelsForSavedChain())
+				: modelRegistry;
+			const resolved = await resolveModelChainWithAuth(selectors, registry, settings, credentialSessionId, {
+				managedFallback: defaultModelEntries.length > 1,
+				canonicalSessionId: providerSessionId,
+				isCredentialUnavailable: isCredentialPinBlocking,
+				...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
 				...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
-			}).model;
-			if (!resolved) return undefined;
-			if (isImageOnlyModel(resolved) || isCredentialPinBlocking(resolved.provider)) return undefined;
-			if (preferredCredentialProvider && resolved.provider !== preferredCredentialProvider) return undefined;
-			return resolved;
+			});
+			if (!resolved.model) return undefined;
+			const selector = selectors[resolved.activeIndex];
+			if (!selector) return undefined;
+			return { model: resolved.model, selector, activeIndex: resolved.activeIndex };
 		};
 		const savedChainSuccessors = (): readonly string[] => {
-			if (!restoresSavedChain || defaultModelEntries.length === 0) return [];
+			if (!modelFromSavedChain || defaultModelEntries.length === 0) return [];
 			const selectedIndex = restoredSavedSelector ? defaultModelEntries.indexOf(restoredSavedSelector) : -1;
 			return defaultModelEntries.slice(selectedIndex >= 0 ? selectedIndex + 1 : 0);
 		};
-		const validateSavedSuccessor = async (
-			candidate: Model | undefined,
-			selector: string,
+		const findValidSavedSuccessor = async (
+			successors: readonly string[],
 			api: Api,
-		): Promise<Model | undefined> => {
-			if (!candidate) return undefined;
-			let current: Model | undefined = candidate;
-			if (!(await modelRegistry.hasCurrentModelEvidence(current, credentialSessionId))) {
-				if (!savedModelProviderMutationAllowed || savedModelCommitPending()) return undefined;
-				await modelRegistry.refreshProvider(current.provider, "online", credentialSessionId);
-				current = resolveSavedChainSuccessor(selector);
-				if (!current || !(await modelRegistry.hasCurrentModelEvidence(current, credentialSessionId)))
-					return undefined;
+		): Promise<{ model: Model<Api>; selector: string } | undefined> => {
+			let remaining = successors;
+			const refreshedProviders = new Set<string>();
+			while (remaining.length > 0) {
+				const resolved = await resolveSavedChainSuccessor(remaining);
+				if (!resolved || commitSinceSelection()) return undefined;
+				if (preferredCredentialProvider && resolved.model.provider !== preferredCredentialProvider) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				if (isCredentialPinBlocking(resolved.model.provider)) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				const current = resolved.model;
+				if (!(await modelRegistry.hasCurrentModelEvidence(current, credentialSessionId))) {
+					if (
+						!savedModelProviderMutationAllowed ||
+						savedModelCommitPending() ||
+						refreshedProviders.has(current.provider)
+					) {
+						remaining = remaining.slice(resolved.activeIndex + 1);
+						continue;
+					}
+					refreshedProviders.add(current.provider);
+					await modelRegistry.refreshProvider(current.provider, "online", credentialSessionId);
+					if (commitSinceSelection()) return undefined;
+					continue;
+				}
+				if (!isAuthenticatedOrKeyless(await modelRegistry.getApiKey(current, credentialSessionId))) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				if (commitSinceSelection()) return undefined;
+				if (current.api !== api) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				return { model: current, selector: resolved.selector };
 			}
-			if (!isAuthenticatedOrKeyless(await modelRegistry.getApiKey(current, credentialSessionId))) return undefined;
-			return current.api === api ? current : undefined;
+			return undefined;
 		};
-		while (model && savedModelCommitChanged()) {
+		while (
+			model &&
+			(savedModelCommitChanged() || (!savedModelProviderMutationAllowed && savedModelCommitPending()))
+		) {
 			const { provider, id } = model;
 			const api = modelSelectedApi ?? model.api;
-			selectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
 			const findRebound = (): Model | undefined =>
-				isCredentialPinBlocking(provider)
-					? undefined
-					: modelRegistry
-							.getAvailable(credentialSessionId)
-							.find(candidate => candidate.provider === provider && candidate.id === id);
-			if (savedModelProviderMutationAllowed) await beginSavedModelRestore([`${provider}/${id}`], true, true);
+				modelRegistry
+					.getAvailable(credentialSessionId)
+					.find(candidate => candidate.provider === provider && candidate.id === id);
+			await prepareSavedModelRebind([`${provider}/${id}`], true);
 			let rebound: Model | undefined;
-			try {
-				rebound = findRebound();
-				// A discovered row may be a previous endpoint's cache entry: list the current endpoint first.
-				if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
-					if (!savedModelProviderMutationAllowed || savedModelCommitPending()) {
-						rebound = undefined;
-					} else {
-						await modelRegistry.refreshProvider(provider, "online", credentialSessionId);
-						rebound = findRebound();
-						if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)))
-							rebound = undefined;
-					}
+			let selectedModelRemoved = false;
+			let selectedModelApiChanged = false;
+			const markAuthenticatedUnlistedAsRemoved = async (candidate: Model | undefined): Promise<void> => {
+				if (selectedModelRemoved || selectedModelApiChanged) return;
+				const catalogModel = candidate ?? modelRegistry.find(provider, id, credentialSessionId);
+				if (catalogModel && catalogModel.api !== api) {
+					selectedModelApiChanged = true;
+					return;
 				}
-				if (rebound && !isAuthenticatedOrKeyless(await modelRegistry.getApiKey(rebound, credentialSessionId)))
-					rebound = undefined;
+				if (
+					!catalogModel ||
+					(isAuthenticatedOrKeyless(await modelRegistry.getApiKey(catalogModel, credentialSessionId)) &&
+						!(await modelRegistry.hasCurrentModelEvidence(catalogModel, credentialSessionId)))
+				)
+					selectedModelRemoved = true;
+			};
+			try {
+				if (!isCredentialPinBlocking(provider)) {
+					rebound = findRebound();
+					if (rebound && rebound.api !== api) selectedModelApiChanged = true;
+					if (!rebound) await markAuthenticatedUnlistedAsRemoved(undefined);
+					// A discovered row may be a previous endpoint's cache entry: list the current endpoint first.
+					if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
+						if (!savedModelProviderMutationAllowed || savedModelCommitPending()) {
+							await markAuthenticatedUnlistedAsRemoved(rebound);
+							rebound = undefined;
+						} else {
+							await modelRegistry.refreshProvider(provider, "online", credentialSessionId);
+							rebound = findRebound();
+							if (rebound && rebound.api !== api) selectedModelApiChanged = true;
+							if (!rebound) await markAuthenticatedUnlistedAsRemoved(undefined);
+							else if (!(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
+								await markAuthenticatedUnlistedAsRemoved(rebound);
+								rebound = undefined;
+							}
+						}
+					}
+					if (rebound && !isAuthenticatedOrKeyless(await modelRegistry.getApiKey(rebound, credentialSessionId)))
+						rebound = undefined;
+				}
 			} finally {
 				if (savedModelProviderMutationAllowed) endSavedModelRestore();
 			}
 			// A newer commit was queued meanwhile: rebind against it instead.
 			if (commitSinceSelection()) continue;
-			if (!rebound || rebound.api !== api) {
+			// A saved-chain successor is admissible only when the selected saved model was actually removed.
+			if (!rebound && selectedModelRemoved && !selectedModelApiChanged && modelFromSavedChain) {
 				const successors = savedChainSuccessors();
 				if (successors.length > 0) {
-					if (savedModelProviderMutationAllowed)
-						await beginSavedModelRestore(restoreDiscoverySelectors(successors), true, true);
-					let matchedSelector: string | undefined;
+					await prepareSavedModelRebind(restoreDiscoverySelectors(successors), true);
+					let replacement: { model: Model<Api>; selector: string } | undefined;
 					try {
-						for (const selector of successors) {
-							const validated = await validateSavedSuccessor(
-								resolveSavedChainSuccessor(selector),
-								selector,
-								api,
-							);
-							if (commitSinceSelection()) break;
-							if (validated) {
-								rebound = validated;
-								matchedSelector = selector;
-								break;
-							}
-						}
+						replacement = await findValidSavedSuccessor(successors, api);
 					} finally {
 						if (savedModelProviderMutationAllowed) endSavedModelRestore();
 					}
 					if (commitSinceSelection()) continue;
-					if (matchedSelector !== undefined) restoredSavedSelector = matchedSelector;
+					if (replacement) {
+						rebound = replacement.model;
+						restoredSavedSelector = replacement.selector;
+					}
 				}
 			}
 			// The system prompt projected tool names for the selected model's api.

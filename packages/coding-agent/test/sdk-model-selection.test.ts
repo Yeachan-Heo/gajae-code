@@ -2994,6 +2994,99 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a shared registry waits for an unawaited extension commit before adopting old evidence", async () => {
+			const DROPPED = "dropped.commit.example.test";
+			const KEPT = "kept.commit.example.test";
+			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT });
+			using hosts = recordHosts(host => (host === DROPPED ? ["other-model"] : [commitModel]));
+			await modelRegistry.refreshProvider("fixture-commit-a", "online", commitScope);
+			await modelRegistry.refreshProvider("fixture-commit-b", "online", commitScope);
+			using invalidate = vi.spyOn(modelRegistry, "invalidateUnscopedSavedModels");
+			using refresh = vi.spyOn(modelRegistry, "refreshProvider");
+			using reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore");
+			const written = Promise.withResolvers<void>();
+			const waiting = Promise.withResolvers<void>();
+			const wait = modelRegistry.waitForSavedModelCommit.bind(modelRegistry);
+			using _wait = vi.spyOn(modelRegistry, "waitForSavedModelCommit").mockImplementation(async () => {
+				waiting.resolve();
+				await wait();
+			});
+			let commit: Promise<void> | undefined;
+			let settled = false;
+			const sessionPromise = createAgentSession({
+				...sharedRegistrySessionOptions(
+					commitSession(`fixture-commit-a/${commitModel}`, `fixture-commit-b/${commitModel}`),
+				),
+				extensions: [
+					() => {
+						commit = modelRegistry.refresh("offline", commitScope, written.promise);
+						writeProviders({ "fixture-commit-a": DROPPED, "fixture-commit-b": KEPT });
+						hosts.held = true;
+					},
+				],
+			});
+			void sessionPromise.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
+			try {
+				await waiting.promise;
+				expect(settled).toBe(false);
+				expect(hosts.afterHold).toEqual([]);
+				written.resolve();
+				await commit;
+				const { session } = await sessionPromise;
+				try {
+					expect(session.model?.provider).toBe("fixture-commit-b");
+					expect(session.model?.id).toBe(commitModel);
+					expect(session.model?.baseUrl).toContain(KEPT);
+					expect(hosts.afterHold).toEqual([]);
+					expect(invalidate).not.toHaveBeenCalled();
+					expect(refresh).not.toHaveBeenCalled();
+					expect(reserve).not.toHaveBeenCalled();
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				written.resolve();
+				await commit?.catch(() => undefined);
+			}
+		});
+
+		test("a shared registry rejects a failed extension commit reload without mutating itself", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts();
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			using invalidate = vi.spyOn(modelRegistry, "invalidateUnscopedSavedModels");
+			using refresh = vi.spyOn(modelRegistry, "refreshProvider");
+			using reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore");
+			using reloads = vi.spyOn(ConfigFile.prototype, "getMtimeMs");
+			let commit: Promise<void> | undefined;
+			const error = await startupError({
+				...sharedRegistrySessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+				extensions: [
+					() => {
+						commit = queueCommit({ "fixture-commit": NEW });
+						commit.catch(() => undefined);
+						hosts.held = true;
+						reloads.mockImplementationOnce(() => {
+							throw new Error("fixture reload failure");
+						});
+					},
+				],
+			});
+			expect(error.message).toContain("could not be reloaded");
+			await commit?.catch(() => undefined);
+			expect(hosts.afterHold).toEqual([]);
+			expect(invalidate).not.toHaveBeenCalled();
+			expect(refresh).not.toHaveBeenCalled();
+			expect(reserve).not.toHaveBeenCalled();
+		});
+
 		test("an extension-time commit whose reload fails rejects startup without OLD discovery", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts();

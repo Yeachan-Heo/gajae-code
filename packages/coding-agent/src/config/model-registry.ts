@@ -4048,6 +4048,25 @@ export class ModelRegistry {
 		return this.#savedModelCommit?.pending === true;
 	}
 
+	/**
+	 * @internal Wait for the latest queued commit reload to settle, then reject if it failed or left
+	 * a models.yml config error. This is read-only synchronization: it takes no restore reservation
+	 * and does not mutate, clean up, discover, or refresh the catalog.
+	 */
+	async waitForSavedModelCommit(): Promise<void> {
+		for (;;) {
+			if (this.#disposed) throw new Error("Model registry is disposed");
+			const commit = this.#savedModelCommit;
+			if (commit?.pending) {
+				await this.#untilDisposed(commit.settled);
+				continue;
+			}
+			if (commit?.failed)
+				throw new Error("Provider configuration changed but could not be reloaded; saved model was not restored.");
+			return;
+		}
+	}
+
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
 		// Each credential context has an isolated discovery catalog. Coalescing every
 		// request behind one global promise discarded B's refresh when A was pending.
