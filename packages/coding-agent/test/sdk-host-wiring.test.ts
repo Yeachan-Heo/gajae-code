@@ -85,7 +85,7 @@ import { sessionHostAttachedClients, sessionHostWorkLeaseActive } from "../src/s
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { formatPromptSettlementDiagnostic, PresentationArbiter } from "../src/sdk/bus";
 import { getTelegramFileSink } from "../src/sdk/bus/attachment-registry";
-import { getNotificationConfig } from "../src/sdk/bus/config";
+import { getNotificationConfig, telegramActivationIdentity } from "../src/sdk/bus/config";
 import {
 	createReconciliationStore,
 	type ReconciliationStoreDocument,
@@ -2291,6 +2291,78 @@ for (const [key, value] of [
 	}
 }
 
+test("lifecycle startup publishes an activation-marker generic-disabled session as opted out before reconciliation", async () => {
+	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-marker-opt-out-"));
+	dirs.push(cwd);
+	const agentDir = path.join(cwd, ".gjc", "agent");
+	const sessionId = `marker-opt-out-${Date.now()}`;
+	const botToken = "123456:token";
+	const chatId = "42";
+	const identity = telegramActivationIdentity(botToken, chatId);
+	const settings = isolatedNotificationSettings(agentDir, {
+		"notifications.enabled": true,
+		"notifications.telegram.enabled": true,
+		"notifications.telegram.botToken": botToken,
+		"notifications.telegram.chatId": chatId,
+		"notifications.telegram.activation": {
+			[identity]: {
+				identity,
+				state: "inactive",
+				reason: "saved_inactive",
+				updatedAt: "2026-01-01T00:00:00.000Z",
+			},
+		},
+	});
+	for (const key of ["GJC_NOTIFICATIONS", "GJC_NOTIFY"] as const) {
+		const previous = process.env[key];
+		restoreEnv.push(() => {
+			if (previous === undefined) delete process.env[key];
+			else process.env[key] = previous;
+		});
+	}
+	delete process.env.GJC_NOTIFY;
+	process.env.GJC_NOTIFICATIONS = "1";
+	const ctx = context(cwd, sessionId);
+	const capability = new SdkStartupCapability(undefined, "immediate", sessionId);
+	const initialOptOut: Array<boolean | undefined> = [];
+	const originalAppend = SessionIndex.prototype.append;
+	const appendSpy = spyOn(SessionIndex.prototype, "append").mockImplementation(function (
+		this: SessionIndex,
+		...args: Parameters<SessionIndex["append"]>
+	) {
+		const [input, expectedRegistrationSeq] = args;
+		if (input.type === "host_registered" && input.sessionId === sessionId && expectedRegistrationSeq === undefined)
+			initialOptOut.push(input.notificationsOptOut);
+		return originalAppend.apply(this, args);
+	});
+	try {
+		const handlers = start(
+			ctx,
+			settings,
+			undefined,
+			false,
+			undefined,
+			{ startupCapability: capability, lifecycleRequired: true },
+			false,
+			async () => "blocked",
+		);
+		try {
+			await handlers.get("session_start")!({ type: "session_start" }, ctx);
+			await expect(capability.promise).resolves.toEqual({ status: "started" });
+			expect(initialOptOut).toEqual([true]);
+			const index = await new SessionIndex(agentDir).open();
+			await index.refresh();
+			expect(
+				index.listSessions().sessions.find(session => session.sessionId === sessionId)?.notificationsOptOut,
+			).toBe(true);
+		} finally {
+			await handlers.get("session_shutdown")!({ type: "session_shutdown" }, ctx);
+		}
+	} finally {
+		appendSpy.mockRestore();
+	}
+}, 30_000);
+
 test("/notify on under GJC_NOTIFICATIONS=0 requires fresh consent after /new or a same-ID copy", async () => {
 	const cwd = trackedTemp.mkdtempSync(path.join(os.tmpdir(), "gjc-sdk-notify-new-"));
 	dirs.push(cwd);
@@ -2480,6 +2552,38 @@ test("ordinary /notify off persists daemon opt-out and /notify on clears it only
 			expect(controller.query(ctx).running).toBe(false);
 		} finally {
 			appendSpy.mockRestore();
+		}
+		await notify.handler("on", ctx);
+		await index.refresh();
+		expect(index.listSessions().sessions.find(session => session.sessionId === sessionId)?.notificationsOptOut).toBe(
+			false,
+		);
+		expect(controller.query(ctx).running).toBe(true);
+
+		const postCommitSpy = spyOn(SessionIndex.prototype, "append").mockImplementation(async function (
+			this: SessionIndex,
+			...args: Parameters<SessionIndex["append"]>
+		) {
+			const [input, expectedRegistrationSeq] = args;
+			const result = await originalAppend.apply(this, args);
+			if (
+				input.type === "host_registered" &&
+				input.sessionId === sessionId &&
+				input.notificationsOptOut === true &&
+				expectedRegistrationSeq !== undefined
+			)
+				throw new Error("post-commit maintenance failed");
+			return result;
+		});
+		try {
+			await notify.handler("off", ctx);
+			await index.refresh();
+			expect(
+				index.listSessions().sessions.find(session => session.sessionId === sessionId)?.notificationsOptOut,
+			).toBe(true);
+			expect(controller.query(ctx)).toMatchObject({ genericSessionEnabled: false, running: false });
+		} finally {
+			postCommitSpy.mockRestore();
 		}
 		await notify.handler("on", ctx);
 		await index.refresh();

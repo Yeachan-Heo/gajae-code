@@ -3738,6 +3738,30 @@ export class SessionIndex {
 			: undefined;
 	}
 
+	/** Latest committed registration for one exact authority, for post-commit consent recovery. */
+	findLatestHostRegistrationForAuthority(
+		expected: Pick<
+			SessionIndexEvent,
+			| "sessionId"
+			| "endpointGeneration"
+			| "pid"
+			| "processIncarnation"
+			| "hostIncarnation"
+			| "lifecycleRequestId"
+			| "endpointMtimeMs"
+			| "endpointFileId"
+			| "locator"
+		>,
+	): SessionIndexEvent | undefined {
+		const stateRoot = path.resolve(expected.locator.stateRoot);
+		return this.#events.findLast(
+			event =>
+				event.type === "host_registered" &&
+				path.resolve(event.locator.stateRoot) === stateRoot &&
+				sameRegistrationAuthority(event, expected),
+		);
+	}
+
 	findHostRegistration(
 		sessionId: string,
 		endpointGeneration: number,

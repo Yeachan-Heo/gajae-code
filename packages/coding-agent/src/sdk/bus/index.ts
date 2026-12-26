@@ -5261,14 +5261,18 @@ export function createNotificationsExtension(
 		let identityFile = ctx.sessionManager.getSessionFile?.();
 		const ownsIdentity = () => identityFile === ctx.sessionManager.getSessionFile?.();
 		const notificationsEnabledForSession = notificationStatus.genericSessionEnabled;
+		const lifecycleRequired = lifecycleStartupCapability !== undefined;
 		// Registration opt-out is also the host-side delivery fence: notification
 		// adapter connections (explicit router role or the narrow legacy
 		// observer+turn-stream signature) must be blocked from replay and live
-		// delivery while this host is opted out.
-		const notificationsOptOut = hardOptOut || (needsConsent && !notificationsEnabledForSession);
+		// delivery while this host is opted out. Lifecycle startup settles before
+		// the session_start reconciliation runs, so its initial registration must
+		// already reflect the effective generic-delivery decision; otherwise a
+		// generically disabled session would be attachable until reconciliation.
+		const notificationsOptOut =
+			hardOptOut || ((needsConsent || lifecycleRequired) && !notificationsEnabledForSession);
 		const sdkEnabledForSession =
 			(options.sdkHostModeSupported ?? true) && shouldHostSdk(settings, isNotificationEligibleContext(ctx));
-		const lifecycleRequired = lifecycleStartupCapability !== undefined;
 		const lifecycleRequestId = lifecycleRequired
 			? safeLifecycleRequestId(lifecycleStartupCapability.lifecycleRequestId)
 			: safeLifecycleRequestId(process.env.GJC_LIFECYCLE_REQUEST_ID);
@@ -10480,7 +10484,22 @@ export function createNotificationsExtension(
 							// must not leave an attached router observing frames.
 							if (optOut) initializedRuntime.revokeNotificationDelivery();
 							const { checksum: _checksum, indexSeq, version: _version, ts: _ts, ...host } = expected;
-							const updated = await index.append({ ...host, notificationsOptOut: optOut }, indexSeq);
+							let updated: typeof expected;
+							try {
+								updated = await index.append({ ...host, notificationsOptOut: optOut }, indexSeq);
+							} catch (error) {
+								// append publishes durably before audit/rotation/change-stamp work
+								// that can still reject. Rebind from the committed event under the
+								// same authority proof; otherwise keep the failure fail-closed.
+								const committed = index.findLatestHostRegistrationForAuthority(expected);
+								if (
+									!committed ||
+									committed.indexSeq <= expected.indexSeq ||
+									committed.notificationsOptOut !== optOut
+								)
+									throw error;
+								updated = committed;
+							}
 							if (registration === expected) {
 								registration = updated;
 								if (!optOut && initializedRuntime.notificationTranscriptFence === fence)

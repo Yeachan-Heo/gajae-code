@@ -1638,6 +1638,71 @@ describe("update-cli managed notification recovery", () => {
 		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
 	});
 
+	it("accepts a mixed legacy retirement when the configured target stopped and unconfigured targets have no owner", async () => {
+		const argv: string[][] = [];
+		const results = [
+			{
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				before: legacyStopStatus("telegram", {
+					configured: true,
+					health: "running",
+					pid: 4242,
+					ownerId: "owner-1",
+				}),
+				after: legacyStopStatus("telegram", { configured: true, health: "stopped", pid: 4242, ownerId: "owner-1" }),
+			},
+			...(["discord", "slack"] as const).map(kind => ({
+				kind,
+				action: "stop",
+				ok: false,
+				before: legacyStopStatus(kind),
+				after: legacyStopStatus(kind),
+			})),
+		];
+		await runPreReplaceRetirementForTest(
+			"/older/gjc",
+			async args => {
+				argv.push(args);
+				return legacyStopFailureEnvelope(results);
+			},
+			async () => false,
+		);
+		expect(argv).toEqual([["/older/gjc", "daemon", "stop", "--all", "--force", "--json"]]);
+	});
+
+	it("rejects a mixed legacy retirement when a successful stop still reports a live owner", async () => {
+		const results = [
+			{
+				kind: "telegram",
+				action: "stop",
+				ok: true,
+				before: legacyStopStatus("telegram", {
+					configured: true,
+					health: "running",
+					pid: 4242,
+					ownerId: "owner-1",
+				}),
+				after: legacyStopStatus("telegram", { configured: true, health: "running", pid: 4242, ownerId: "owner-1" }),
+			},
+			...(["discord", "slack"] as const).map(kind => ({
+				kind,
+				action: "stop",
+				ok: false,
+				before: legacyStopStatus(kind),
+				after: legacyStopStatus(kind),
+			})),
+		];
+		await expect(
+			runPreReplaceRetirementForTest(
+				"/older/gjc",
+				async () => legacyStopFailureEnvelope(results),
+				async () => false,
+			),
+		).rejects.toThrow("pre-update daemon stop exited 1");
+	});
+
 	it("rejects a legacy stop failure when a live daemon owner cannot be retired", async () => {
 		const results = [
 			{

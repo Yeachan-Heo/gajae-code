@@ -2150,19 +2150,21 @@ export async function runPreReplaceRetirementForTest(
 	// without invoking full recovery (which could restart from this candidate).
 	const result = await normalize([runtimePath, "daemon", "stop", "--all", "--force", "--json"]);
 	if (result.exitCode === 0) return;
-	if (isVerifiedLegacyUnconfiguredStopNoop(result.stdout)) return;
+	if (isVerifiedLegacyStopRetirement(result.stdout)) return;
 	throw new Error(`pre-update daemon stop exited ${result.exitCode}`);
 }
 
 const LEGACY_DAEMON_KINDS = ["telegram", "discord", "slack"] as const;
 
 /**
- * Legacy candidates with base-era controllers reject `daemon stop --all` when a
- * provider is unconfigured, even with no live owner. Accept only a structured
- * failure proving every selected target is unconfigured with no advertised
- * owner; any configured or live-owner failure stays fail-closed.
+ * Legacy candidates with base-era controllers reject `daemon stop --all` for
+ * unconfigured providers, even when a configured provider was stopped or had
+ * no live owner. Accept only a structured failure proving every selected target
+ * has no live owner: unconfigured failures carry no owner, and successful stops
+ * report a stopped/unconfigured final state. Any live or uncertain owner stays
+ * fail-closed.
  */
-function isVerifiedLegacyUnconfiguredStopNoop(stdout: string): boolean {
+function isVerifiedLegacyStopRetirement(stdout: string): boolean {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(stdout);
@@ -2183,7 +2185,7 @@ function isVerifiedLegacyUnconfiguredStopNoop(stdout: string): boolean {
 	for (const raw of results) {
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
 		const result = raw as Record<string, unknown>;
-		if (result.action !== "stop" || result.ok !== false) return false;
+		if (result.action !== "stop") return false;
 		if (
 			typeof result.kind !== "string" ||
 			!(LEGACY_DAEMON_KINDS as readonly string[]).includes(result.kind) ||
@@ -2191,6 +2193,18 @@ function isVerifiedLegacyUnconfiguredStopNoop(stdout: string): boolean {
 		)
 			return false;
 		seen.add(result.kind);
+		if (result.ok === true) {
+			const after = result.after;
+			if (!after || typeof after !== "object" || Array.isArray(after)) return false;
+			const projected = after as Record<string, unknown>;
+			if (
+				projected.kind !== result.kind ||
+				(projected.health !== "stopped" && projected.health !== "not_configured")
+			)
+				return false;
+			continue;
+		}
+		if (result.ok !== false) return false;
 		for (const phase of ["before", "after"] as const) {
 			const status = result[phase];
 			if (!status || typeof status !== "object" || Array.isArray(status)) return false;
