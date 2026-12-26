@@ -221,19 +221,53 @@ interface ReadCursor {
 	truncated: boolean;
 }
 
+function previewContent(value: unknown, body: string): unknown[] | undefined {
+	if (!Array.isArray(value)) return undefined;
+	const blocks: unknown[] = [];
+	let hasText = false;
+	for (const raw of value) {
+		if (!raw || typeof raw !== "object") continue;
+		const part = raw as Record<string, unknown>;
+		if (part.type === "toolCall" && typeof part.id === "string" && typeof part.name === "string") {
+			blocks.push({
+				type: "toolCall",
+				id: part.id.slice(0, 512),
+				name: part.name.slice(0, 128),
+				arguments: {},
+			});
+			continue;
+		}
+		if (part.type === "text" && typeof part.text === "string") hasText = true;
+	}
+	if (!blocks.length) return undefined;
+	if (hasText) blocks.unshift({ type: "text", text: body });
+	return blocks;
+}
+
 function transcriptPreview(entry: { id: string; text: string }, maxBytes: number): { id: string; text: string } {
 	const row = record(JSON.parse(entry.text));
 	const body = typeof row.body === "string" ? row.body : entry.text;
 	const characters = Array.from(body);
-	const preview = (length: number) => ({
-		id: entry.id,
-		text: JSON.stringify({
-			role: typeof row.role === "string" ? row.role.slice(0, 64) : "assistant",
-			ts: typeof row.ts === "string" ? row.ts.slice(0, 64) : "",
-			body: `${characters.slice(0, length).join("")}\n[Transcript entry truncated]`,
-			preview: true,
-		}),
-	});
+	const toolCallId = typeof row.toolCallId === "string" ? row.toolCallId.slice(0, 512) : undefined;
+	const toolName = typeof row.toolName === "string" ? row.toolName.slice(0, 128) : undefined;
+	const isError = typeof row.isError === "boolean" ? row.isError : undefined;
+	const preview = (length: number) => {
+		const previewBody = `${characters.slice(0, length).join("")}\n[Transcript entry truncated]`;
+		const content = previewContent(row.content, previewBody);
+		return {
+			id: entry.id,
+			text: JSON.stringify({
+				role: typeof row.role === "string" ? row.role.slice(0, 64) : "assistant",
+				ts: typeof row.ts === "string" ? row.ts.slice(0, 64) : "",
+				...(toolCallId ? { toolCallId } : {}),
+				...(toolName ? { toolName } : {}),
+				...(isError !== undefined ? { isError } : {}),
+				...(content ? { content } : {}),
+				body: previewBody,
+				preview: true,
+			}),
+		};
+	};
 	const fits = (length: number) => new TextEncoder().encode(JSON.stringify([preview(length)])).length <= maxBytes;
 	if (!fits(0))
 		throw new SubsessionError("unavailable", "Transcript entry identity exceeds the requested byte bound.");
@@ -424,7 +458,11 @@ class RouterSubsessionChild implements SubsessionChild {
 				{ turn: true },
 			),
 		);
-		if (response.accepted !== true) throw new SubsessionError("unavailable", "Child steer was not accepted.");
+		if (response.accepted !== true) {
+			if (response.status === "uncertain")
+				throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
+			throw new SubsessionError("unavailable", "Child steer was not accepted.");
+		}
 		return response.status === "acknowledged" ? "acknowledged" : "queued";
 	}
 	async result(turn: SubsessionTurn): Promise<TurnResultPage> {

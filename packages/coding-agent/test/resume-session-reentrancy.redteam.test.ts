@@ -116,7 +116,7 @@ function createResumeHarness(options: ResumeHarnessOptions = {}): {
 			getSessionName: () => undefined,
 			getCwd: () => "/tmp",
 		},
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
 		rebuildInitialMessages: options.rebuildInitialMessages ?? vi.fn(),
 		reloadTodos: options.reloadTodos ?? vi.fn(async () => undefined),

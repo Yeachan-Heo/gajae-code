@@ -167,8 +167,8 @@ function createContext(currentSessionFile: string): {
 		resetAssistantTextPresentation: vi.fn(() => {
 			calls.push("resetAssistantTextPresentation");
 		}),
-		resetIrcSidebarSession: vi.fn(() => {
-			calls.push("resetIrcSidebarSession");
+		resetIrcSession: vi.fn(() => {
+			calls.push("resetIrcSession");
 		}),
 
 		showHookConfirm,
@@ -523,7 +523,7 @@ describe("SelectorController session deletion", () => {
 			"editorContainer.addChild",
 			"ui.requestRender",
 			"session.newSession",
-			"resetIrcSidebarSession",
+			"resetIrcSession",
 			"resetAssistantTextPresentation",
 			"loadingAnimation.stop",
 			"statusContainer.clear",
@@ -600,7 +600,7 @@ describe("SelectorController session deletion", () => {
 		expect(deleteSessionWithArtifacts).toHaveBeenCalledWith(activeSessionPath);
 		expect(calls).toEqual([
 			"session.newSession",
-			"resetIrcSidebarSession",
+			"resetIrcSession",
 			"resetAssistantTextPresentation",
 			"loadingAnimation.stop",
 			"statusContainer.clear",

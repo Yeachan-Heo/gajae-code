@@ -29,7 +29,7 @@ const NOTIFICATION_PARAM_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
 
 export type TerminalId = "kitty" | "ghostty" | "wezterm" | "iterm2" | "vscode" | "alacritty" | "base" | "trueColor";
 
-export const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
+export const SIXEL_FALLBACK_PLACEHOLDER = "[SIXEL image hidden in this layout]";
 const SIXEL_DCS_START_REGEX = /\x1bP(?:[0-9;]*)q/u;
 /** Terminal capability details used for rendering and protocol selection. */
 export class TerminalInfo {

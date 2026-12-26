@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-import { IrcSplitViewComponent } from "@gajae-code/coding-agent/modes/components/irc-sidebar";
+import { getIrcHistorySemanticProjection } from "@gajae-code/coding-agent/modes/components/irc-history";
 import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
-import { initTheme, theme } from "@gajae-code/coding-agent/modes/theme/theme";
+import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import {
 	formatIrcMessageBlock,
@@ -79,7 +79,7 @@ describe("formatIrcMessageBlock", () => {
 		"incoming",
 		"autoreply",
 		"relay",
-	] as const)("renders exact formatter content in inline and sidebar %s surfaces", kind => {
+	] as const)("renders compact inline headers and history-only %s bodies", kind => {
 		const parsed = {
 			...message(kind, "first\tline\nsecond line"),
 			from: "alice\r\n[IRC] forged\u202e👩🏽‍💻",
@@ -91,16 +91,20 @@ describe("formatIrcMessageBlock", () => {
 		const inline = Bun.stripANSI(chatContainer.render(120).join("\n"));
 
 		const ledger = new IrcObservationLedger();
-		ledger.observe(parsed, false);
-		const split = new IrcSplitViewComponent(new Container(), ledger, theme);
-		split.setVisible(true);
-		const sidebar = Bun.stripANSI(split.render(200).join("\n"));
+		ledger.observe(parsed);
+		const history = getIrcHistorySemanticProjection(ledger, 200)
+			.lines.map(line => line.text)
+			.join("\n");
 		const block = formatIrcMessageBlock(parsed);
 		const header = `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`;
 
-		for (const content of [block.sender, block.recipient, block.time, ...block.bodyLines]) {
+		for (const content of [block.sender, block.recipient, block.time]) {
 			expect(inline).toContain(content);
-			expect(sidebar).toContain(content);
+			expect(history).toContain(content);
+		}
+		for (const content of block.bodyLines) {
+			expect(inline).not.toContain(content);
+			expect(history).toContain(content);
 		}
 		expect(inline).toContain(header);
 		expect(inline.match(/ → /g)).toHaveLength(1);
@@ -188,8 +192,8 @@ describe("formatIrcMessageBlock", () => {
 		expect(parsed?.observationId).toMatch(/^legacy:sha256:[0-9a-f]{64}$/);
 		expect(parseIrcMessage(legacyMessage)?.observationId).toBe(parsed?.observationId);
 		const ledger = new IrcObservationLedger();
-		expect(parsed && ledger.observe(parsed, false)).toBeDefined();
-		expect(ledger.getSidebarRecords()).toHaveLength(1);
+		expect(parsed && ledger.observe(parsed)).toBeDefined();
+		expect(ledger.getHistoryRecords()).toHaveLength(1);
 	});
 
 	it("length-prefixes legacy identity fields so adjacent field boundaries cannot collide", () => {

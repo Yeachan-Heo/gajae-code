@@ -331,7 +331,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
  * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
  */
-export const DAEMON_GENERATION = 249;
+export const DAEMON_GENERATION = 250;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
