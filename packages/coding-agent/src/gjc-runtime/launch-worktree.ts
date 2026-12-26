@@ -372,9 +372,22 @@ function listWorktrees(repoRoot: string): GitWorktreeEntry[] {
 		});
 }
 
-function findWorktreeByPath(entries: GitWorktreeEntry[], worktreePath: string): GitWorktreeEntry | null {
+function comparableWorktreePath(worktreePath: string): string {
 	const resolved = path.resolve(worktreePath);
-	return entries.find(entry => path.resolve(entry.path) === resolved) ?? null;
+	try {
+		return fs.realpathSync(resolved);
+	} catch {
+		try {
+			return path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved));
+		} catch {
+			return resolved;
+		}
+	}
+}
+
+function findWorktreeByPath(entries: GitWorktreeEntry[], worktreePath: string): GitWorktreeEntry | null {
+	const resolved = comparableWorktreePath(worktreePath);
+	return entries.find(entry => comparableWorktreePath(entry.path) === resolved) ?? null;
 }
 
 function describeWorktreeEntry(entry: GitWorktreeEntry): string {
@@ -1058,8 +1071,16 @@ function targetLockedError(worktreePath: string, lockPath: string): Error {
  * with `worktree_target_locked`.
  */
 export function acquireTargetLock(worktreePath: string): () => void {
-	const lockPath = path.join(path.dirname(worktreePath), `.gjc-lock-${path.basename(worktreePath)}`);
-	const canonicalWorktreePath = path.resolve(worktreePath);
+	const worktreeName = path.basename(worktreePath);
+	const parentPath = path.dirname(worktreePath);
+	let canonicalParent = path.resolve(parentPath);
+	try {
+		canonicalParent = fs.realpathSync(parentPath);
+	} catch {
+		// The bucket may not exist yet; keep the lexical parent so callers report their own error.
+	}
+	const lockPath = path.join(canonicalParent, `.gjc-lock-${worktreeName}`);
+	const canonicalWorktreePath = path.join(canonicalParent, worktreeName);
 	const ownStartTime = processStartTime(process.pid);
 	const record: TargetLockRecord = {
 		version: TARGET_LOCK_VERSION,
