@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE, providerHumanReplyProof } from "../provider-human-reply";
 import { SECURE_LOCAL_PROOF_FIELD, secureLocalFrameOperation } from "../secure-local-controls";
 import { lifecycleFingerprint } from "./lifecycle-fingerprint";
 
@@ -169,6 +170,8 @@ export interface SdkClientOptions {
 	deadline?: number;
 	/** Optional client capabilities sent in the protocol hello handshake. */
 	capabilities?: readonly string[];
+	/** Notification-provider credential used to attest this connection for human-blocked replies. */
+	providerHumanReplyCredential?: string;
 
 	reconnectAttempts?: number;
 	reconnectBackoffMs?: number;
@@ -382,6 +385,7 @@ export class SdkClient {
 	readonly #closeGraceMs: number;
 	readonly #deadline?: number;
 	readonly #capabilities?: readonly string[];
+	readonly #providerHumanReplyCredential?: string;
 	#currentSocketRecord: Incarnation | null = null;
 	#opening: Cycle | null = null;
 	#cycleGeneration = 0;
@@ -405,6 +409,10 @@ export class SdkClient {
 		this.#deadline =
 			typeof options.deadline === "number" && Number.isFinite(options.deadline) ? options.deadline : undefined;
 		this.#capabilities = options.capabilities;
+		this.#providerHumanReplyCredential =
+			typeof options.providerHumanReplyCredential === "string" && options.providerHumanReplyCredential.length > 0
+				? options.providerHumanReplyCredential
+				: undefined;
 
 		this.#reconnectAttempts = options.reconnectAttempts ?? 3;
 		this.#reconnectBackoffMs = options.reconnectBackoffMs ?? 25;
@@ -1192,6 +1200,7 @@ export class SdkClient {
 				return;
 			incarnation.connectionId = frame.connectionId;
 			this.connectionId = frame.connectionId;
+			if (!this.#sendProviderHumanReplyAttestation(incarnation, frame.connectionId)) return;
 			this.#notifyReconnectHandlers();
 		}
 		if (!this.#isActive(incarnation)) return;
@@ -1247,6 +1256,23 @@ export class SdkClient {
 		}
 	}
 
+	#sendProviderHumanReplyAttestation(incarnation: Incarnation, connectionId: string | undefined): boolean {
+		if (!connectionId || !this.#providerHumanReplyCredential) return true;
+		try {
+			incarnation.socket.send(
+				JSON.stringify({
+					type: PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE,
+					connectionId,
+					proof: providerHumanReplyProof(this.#providerHumanReplyCredential, this.#token, connectionId),
+				}),
+			);
+			return true;
+		} catch (error) {
+			this.#onSocketFailure(incarnation, error as Event);
+			return false;
+		}
+	}
+
 	#acceptHello(incarnation: Incarnation, frame: Frame): void {
 		if (!this.#isCandidate(incarnation.cycle, incarnation) || incarnation.phase !== "hello") return;
 		if (incarnation.helloTimer) clearTimeout(incarnation.helloTimer);
@@ -1261,6 +1287,7 @@ export class SdkClient {
 		this.#currentSocketRecord = incarnation;
 		incarnation.cycle.phase = "complete";
 		if (this.#opening === incarnation.cycle) this.#opening = null;
+		if (!this.#sendProviderHumanReplyAttestation(incarnation, connectionId)) return;
 		const resolveHello = incarnation.resolveHello;
 		incarnation.resolveHello = undefined;
 		incarnation.rejectHello = undefined;

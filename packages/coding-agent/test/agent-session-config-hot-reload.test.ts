@@ -47,11 +47,13 @@ describe("AgentSession configuration reload", () => {
 		todoEnabled: boolean;
 		compactionEnabled: boolean;
 		defaultProfile?: string;
+		serviceTier?: string;
 	}): string {
 		return [
 			`todo:\n  enabled: ${options.todoEnabled}`,
 			`compaction:\n  enabled: ${options.compactionEnabled}`,
 			...(options.defaultProfile ? [`modelProfile:\n  default: ${options.defaultProfile}`] : []),
+			...(options.serviceTier ? [`serviceTier: ${options.serviceTier}`] : []),
 			"",
 		].join("\n");
 	}
@@ -288,6 +290,41 @@ describe("AgentSession configuration reload", () => {
 			modelsChanged: false,
 			changedSettings: [],
 		});
+	});
+
+	it("updates the stored Service Tier without changing the live session tier", async () => {
+		const { configPath, modelsPath } = await createSession();
+		const models = await Bun.file(modelsPath).text();
+		const toUltrafast = candidate(
+			21,
+			configPath,
+			modelsPath,
+			settingsText({ todoEnabled: false, compactionEnabled: false, serviceTier: "ultrafast" }),
+			models,
+		);
+
+		await expect(session!.reloadConfiguration(toUltrafast, new AbortController().signal)).resolves.toMatchObject({
+			applied: true,
+			settingsChanged: true,
+		});
+		expect(session!.settings.get("serviceTier")).toBe("ultrafast");
+		expect(session!.serviceTier).toBeUndefined();
+
+		session!.setServiceTier("priority");
+		const toNone = candidate(
+			22,
+			configPath,
+			modelsPath,
+			settingsText({ todoEnabled: false, compactionEnabled: false, serviceTier: "none" }),
+			models,
+		);
+
+		await expect(session!.reloadConfiguration(toNone, new AbortController().signal)).resolves.toMatchObject({
+			applied: true,
+			settingsChanged: true,
+		});
+		expect(session!.settings.get("serviceTier")).toBe("none");
+		expect(session!.serviceTier).toBe("priority");
 	});
 
 	it("re-stages the same snapshot after a safe offline catalog refresh", async () => {
