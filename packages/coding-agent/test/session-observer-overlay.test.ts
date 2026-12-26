@@ -1093,3 +1093,35 @@ describe("SessionObserverOverlayComponent hosted roster polling", () => {
 		overlay.dispose();
 	});
 });
+
+test("hosted attach copy refuses non-canonical child session ids", () => {
+	const copied: string[] = [];
+	const realRegistry = new SessionObserverRegistry();
+	realRegistry.setMainSession();
+	const turn = { clientRef: "ref", commandId: "cmd", turnId: "turn" };
+	const overlay = new SessionObserverOverlayComponent(realRegistry, () => {}, [], {
+		startOnRoster: true,
+		hosted: () => [
+			{
+				sessionId: "crafted;touch /tmp/pwn",
+				label: "Crafted child",
+				cwd: "/repo",
+				hostState: "offline" as const,
+				handle: "crafted-handle",
+				turn,
+			},
+		],
+		requestRender: () => {},
+		copyToClipboard: text => copied.push(text),
+	});
+	try {
+		expect(overlay.focusChild("crafted-handle")).toBe(true);
+		expect(overlay.attachActionHint()).toBe("");
+		const view = Bun.stripANSI(overlay.render(120).join("\n"));
+		expect(view).not.toContain("gjc attach");
+		overlay.handleInput("a");
+		expect(copied).toEqual([]);
+	} finally {
+		overlay.dispose();
+	}
+});

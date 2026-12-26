@@ -5431,6 +5431,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									return session.getTerminalTurnEpoch();
 								},
+								getActiveSdkRunToken: () => {
+									if (!session) throw new Error("Terminal abort session is not initialized.");
+									return session.activeSdkRunToken;
+								},
 								cancelPendingPreflightForTerminalAbort: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									session.cancelPendingPreflightForTerminalAbort();
@@ -5540,6 +5544,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								getTerminalTurnEpoch: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									return session.getTerminalTurnEpoch();
+								},
+								getActiveSdkRunToken: () => {
+									if (!session) throw new Error("Terminal abort session is not initialized.");
+									return session.activeSdkRunToken;
 								},
 								getActivePromptHandle: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");

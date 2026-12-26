@@ -18867,6 +18867,11 @@ export class AgentSession {
 		return this.agent.activeResourceRunId;
 	}
 
+	/** Exact SDK run correlation token for the active remote run, when any. */
+	get activeSdkRunToken(): string | undefined {
+		return this.#activeSdkRunToken;
+	}
+
 	/**
 	 * All messages including custom types like BashExecutionMessage. Request-scoped
 	 * ephemeral copies are retained only in `agent.state.messages` to keep the provider

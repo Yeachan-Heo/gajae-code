@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { type Component, renderMetrics, Text, TUI } from "@gajae-code/tui";
+import { type Component, CURSOR_MARKER, renderMetrics, Text, TUI } from "@gajae-code/tui";
 import {
 	__textHelperPerfCounters,
 	Ellipsis,
@@ -33,6 +33,16 @@ describe("text utils", () => {
 	it("computes visible width for ANSI and tabs", () => {
 		const text = `\x1b[31mhi\tthere\x1b[0m`;
 		expect(visibleWidth(text)).toBe(2 + 3 + 5);
+	});
+
+	it("ignores cursor markers in visible width and truncation", () => {
+		expect(visibleWidth(`ab${CURSOR_MARKER}cd`)).toBe(4);
+		expect(visibleWidths([`ab${CURSOR_MARKER}cd`, `x${CURSOR_MARKER}`])).toEqual([4, 1]);
+		const line = `> ${"x".repeat(78)}${CURSOR_MARKER}`;
+		const truncated = truncateToWidth(line, 80);
+		expect(truncated).toContain(CURSOR_MARKER);
+		expect(truncated.includes("…")).toBe(false);
+		expect(visibleWidth(truncated)).toBe(80);
 	});
 
 	it("ignores OSC hyperlinks in visible width", () => {

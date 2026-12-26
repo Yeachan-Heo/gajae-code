@@ -108,6 +108,50 @@ remains visible while acknowledgement happens only on entering Jobs. IRC marks
 only actually presented bodies read and renders explicit elision markers for
 bounded history.
 
+`gjc attach <sessionId>` adds the narrow attached-session terminal mode without a
+separate child browser. It reuses the PR 1 SDK transcript view model and the
+production Agent Hub roster/renderers, but hosts a single `Sessions` tab with the
+`Attach · <label>` title and a target banner naming the child, its connection
+state, and that the parent owns it. Discovery and replay stay in
+`src/sdk/router/session-router.ts` as an observer-only attachment, so attaching
+never takes a writer claim, keeps the parent-owned host lifetime unchanged, and
+does not count as demand. The default is a read-only live view; pressing `c`
+enters explicit control mode and the banner changes from `READ-ONLY` to
+`CONTROL`. Read-only attempts to focus the composer, send, or answer show a notice
+and retain the draft. The focused composer reuses the shared single-line `Input`
+for prompt/steer and `x` cancels through the operator terminal abort. Pending
+asks, permissions, and workflow gates open in the shared `AttachPendingComponent`
+overlay (`p:pending(N)`) and answer through the existing SDK controls
+(`ask.answer`, `permission.respond`, `workflow.gate_answer`) with single-flight
+submission and stable idempotency keys per gate answer, so a retry or competing
+human prompt cannot double-answer or duplicate a gate decision. Closing the
+terminal or pressing Escape through detail→roster only detaches and never
+closes the child or transfers ownership; `X` arms a separate confirmed
+destructive `session.close`. Escape from the detail returns to the roster before
+detach, and the roster footer labels that Escape step `detach`. Reconnect,
+host-unavailable, retention-gap, and generation-replacement states stay explicit:
+snapshot/live overlaps deduplicate by entry identity, ring gaps trigger a fresh
+snapshot and a visible history-gap notice, and a host generation change clears
+stale state and shows `Session host generation changed; live view refreshed.`
+The Hub and `/tree` expose the command hint `gjc attach <sessionId>` for hosted
+children and copy it with `a`; `gjc attach` is deliberately distinct from
+`gjc --resume` and Continue here, which are writer-claim handovers rather than
+observer attachments. Copied attach commands are shell-quoted; native Windows
+commands use cmd.exe quoting and label the destination shell in the affordance,
+with an explicit PowerShell variant available to callers.
+
+`test/fixtures/tui/agent-hub-showcase.ts` also drives the attach terminal states
+(`attach-read-only-refusal`, `attach-control-composer`, `attach-pending-gate`,
+`attach-close-confirm`, `attach-reconnecting`, `attach-unavailable`,
+`attach-generation-replaced`, `attach-roster`, `attach-read-only-scroll`, and
+`attach-cjk-narrow`) through the production `AttachTerminalComponent` and
+`AttachedSession` with a deterministic fixture transport. The real-PTY matrix
+lives in `test/attach-pty.test.ts` and uses a deterministic provider fixture
+(`attach-pty-fixture`) through two real PTY terminals; it exercises live
+updates, resize widths, Ctrl+S draft preservation, pending-gate exactly-once
+approval, read-only refusal, and detach versus close without claiming a live
+external-provider or network run.
+
 The focused-session tests exercise roster, live, completion, and failure states
 with fake lifecycle events. `test/fixtures/tui/agent-hub-showcase.ts` drives the
 production hub, transcript, Jobs, and IRC renderers with deterministic

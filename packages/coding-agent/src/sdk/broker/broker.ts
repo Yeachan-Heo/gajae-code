@@ -41,6 +41,7 @@ import {
 	scopedSeedAbortInput,
 } from "../inherited-context";
 import { normalizeSdkRevisionInput, type SdkRevisionInput } from "../protocol/revision-contracts";
+import { EXPECTED_SDK_RUN_TOKEN_PATTERN } from "../protocol/terminal-abort-contract";
 import { getSecureLocalAuthority } from "../secure-local-authority";
 import { canonicalServiceRootDigest } from "../service-artifact-paths";
 import {
@@ -48,6 +49,7 @@ import {
 	listManagedSessionCandidates,
 	resolveManagedSessionScope,
 } from "../session-directory";
+import { isCanonicalSessionId } from "../session-id";
 import {
 	SESSION_LIST_SAVED_SESSION_OMISSION_DETAIL_CODES,
 	type SessionListSavedSessionOmission,
@@ -109,7 +111,6 @@ import {
 	hasSessionLifecycleFailureEvidence,
 	hasSessionLifecycleReadiness,
 	hasSessionLifecycleStartupCommit,
-	isCanonicalSessionId,
 	type LifecycleFailureArtifact,
 	markLifecycleRequestReceived,
 	prepareBrokerLaunchWorktree,
@@ -1533,6 +1534,7 @@ const BROKER_SESSION_CONTROL_ABORT_FIELDS = new Set([
 	"mode",
 	"scope",
 	"operator",
+	"expectedSdkRunToken",
 	"expectedTurnId",
 	"expectedHoldGeneration",
 ]);
@@ -1550,6 +1552,7 @@ type BrokerSessionControlRequest = {
 		mode: "terminal";
 		scope: "turn" | "owned";
 		operator: true;
+		expectedSdkRunToken?: string;
 		expectedTurnId?: string;
 		expectedHoldGeneration?: number;
 	};
@@ -1589,6 +1592,12 @@ function brokerSessionControlRequest(input: unknown): BrokerSessionControlReques
 	if (scope !== "turn" && scope !== "owned")
 		return error("invalid_input", 'turn.abort scope must be "turn" or "owned"');
 	if (abortInput.operator !== true) return error("invalid_input", "session.control requires operator:true");
+	if (
+		abortInput.expectedSdkRunToken !== undefined &&
+		(typeof abortInput.expectedSdkRunToken !== "string" ||
+			!EXPECTED_SDK_RUN_TOKEN_PATTERN.test(abortInput.expectedSdkRunToken))
+	)
+		return error("invalid_input", "expectedSdkRunToken must be a commandId:turnId pair");
 	const expectedTurnId = abortInput.expectedTurnId;
 	if (
 		expectedTurnId !== undefined &&
@@ -1609,6 +1618,9 @@ function brokerSessionControlRequest(input: unknown): BrokerSessionControlReques
 			mode: "terminal",
 			scope,
 			operator: true,
+			...(typeof abortInput.expectedSdkRunToken === "string"
+				? { expectedSdkRunToken: abortInput.expectedSdkRunToken }
+				: {}),
 			...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
 			...(expectedHoldGeneration !== undefined ? { expectedHoldGeneration } : {}),
 		},

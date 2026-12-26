@@ -3,18 +3,13 @@ import * as path from "node:path";
 import { visibleWidth } from "@gajae-code/tui";
 import {
 	AGENT_HUB_SHOWCASE_ENTRIES,
+	AGENT_HUB_SHOWCASE_SOURCE_PATHS,
 	AGENT_HUB_SHOWCASE_STATE_IDS,
 	type AgentHubShowcaseEntry,
 	type AgentHubShowcaseStateId,
 } from "../test/fixtures/tui/agent-hub-showcase";
 
 const FIXTURE_PATH = "packages/coding-agent/test/fixtures/tui/agent-hub-showcase.ts";
-const SOURCE_FILES = [
-	"packages/coding-agent/src/modes/components/session-hub.ts",
-	"packages/coding-agent/src/modes/components/session-observer-overlay.ts",
-	"packages/coding-agent/src/modes/components/jobs-overlay.ts",
-	"packages/coding-agent/src/modes/hosted-focus.ts",
-];
 
 function sha256(value: string): string {
 	return new Bun.CryptoHasher("sha256").update(value).digest("hex");
@@ -61,6 +56,16 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"irc-elision": ["elided"],
 	"irc-empty": ["No IRC observations yet"],
 	"return-main-draft": ["main draft preserved"],
+	"attach-read-only-refusal": ["Mode: READ-ONLY", "Read-only attach · press c to enable controls."],
+	"attach-control-composer": ["Mode: CONTROL", "Prompt Review · GJC · idle", "Keep the review read-only"],
+	"attach-pending-gate": ["Pending interactions [3]", "[WORKFLOW GATE]"],
+	"attach-close-confirm": ["Mode: CONTROL", "Close session review-2?", "Press y to confirm"],
+	"attach-reconnecting": ["reconnecting", "Mode: READ-ONLY"],
+	"attach-unavailable": ["unavailable", "Mode: READ-ONLY"],
+	"attach-generation-replaced": ["Session host generation changed; live view refreshed.", "Generation 8"],
+	"attach-roster": ["Sessions [1]", "detach"],
+	"attach-read-only-scroll": ["Attach transcript line"],
+	"attach-cjk-narrow": ["리뷰 세션", "한국어"],
 };
 
 function verifySourceHashes(key: string, recorded: unknown, expected: Record<string, string>): void {
@@ -105,6 +110,10 @@ async function verifyEntry(
 	if (entry.renderMode === "ascii-no-color") {
 		expect(!terminalAnsi.includes("\x1b"), `${key} ascii-no-color must not contain escape sequences`);
 		expect(terminalTxt === terminalAnsi, `${key} ascii-no-color text/ansi mismatch`);
+		expect(!terminalTxt.includes("▶"), `${key} ascii-no-color must use ASCII transcript cursor`);
+		if (entry.stateId.startsWith("attach-")) {
+			expect(!terminalTxt.includes("…"), `${key} ascii-no-color must use ASCII ellipsis`);
+		}
 	} else {
 		expect(terminalAnsi.includes("\x1b["), `${key} unicode-color must preserve SGR sequences`);
 		expect(terminalTxt === Bun.stripANSI(terminalAnsi), `${key} terminal.txt must match stripped ANSI rows`);
@@ -139,7 +148,7 @@ async function verifyEntry(
 		for (const state of ["Running", "Waiting", "Finished", "Error", "Paused", "Closed"])
 			expect(terminalTxt.includes(state), `${key} missing state ${state}`);
 	}
-	if (entry.stateId === "sessions-cjk-narrow") {
+	if (entry.stateId === "sessions-cjk-narrow" || entry.stateId === "attach-cjk-narrow") {
 		expect(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(terminalTxt), `${key} missing narrow CJK label`);
 	}
 	if (entry.stateId === "return-main-draft") {
@@ -160,7 +169,9 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 	expect(manifest.fixture === FIXTURE_PATH, "manifest fixture path");
 	const fixtureHash = sha256(await readText(path.resolve(FIXTURE_PATH)));
 	const sources: Record<string, string> = { fixture: fixtureHash };
-	for (const file of SOURCE_FILES) sources[file] = sha256(await readText(path.resolve(file)));
+	for (const file of AGENT_HUB_SHOWCASE_SOURCE_PATHS) {
+		sources[file] = sha256(await readText(path.resolve(file)));
+	}
 	expect(manifest.provenance?.fixture === true, "manifest fixture provenance");
 	expect(manifest.provenance?.live_pty === false, "manifest live-PTY provenance");
 	expect(manifest.provenance?.network === false, "manifest network provenance");
@@ -175,10 +186,16 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 			entries.some(entry => entry.state_id === stateId),
 			`manifest missing required state ${stateId}`,
 		);
+		if (stateId.startsWith("attach-")) {
+			expect(
+				entries.some(entry => entry.state_id === stateId && entry.render_mode === "ascii-no-color"),
+				`manifest missing ascii-no-color coverage for ${stateId}`,
+			);
+		}
 	}
 	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root, sources);
 	// Ensure scrolling states differ.
-	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll"] as const) {
+	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll", "attach-read-only-scroll"] as const) {
 		for (const viewport of [
 			{ columns: 80, rows: 24 },
 			{ columns: 120, rows: 36 },

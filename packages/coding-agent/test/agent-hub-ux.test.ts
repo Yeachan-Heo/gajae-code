@@ -1,6 +1,7 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
+import { formatAttachCommand, formatAttachCommandAffordance } from "../src/modes/attach-command";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -29,6 +30,8 @@ interface FixtureOptions {
 	id?: string;
 	jobs?: JobsSnapshot;
 	withTasks?: boolean;
+	attachAgentDir?: string;
+	copyToClipboard?: (text: string) => void;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -107,6 +110,8 @@ async function fixture(options: FixtureOptions = {}) {
 			actions.push(`steer:${id}:${text}`);
 		},
 		requestRender: () => {},
+		attachAgentDir: options.attachAgentDir ?? "/tmp/gjc-agent",
+		copyToClipboard: options.copyToClipboard,
 	});
 	const offRoster = service.onRosterChange(() => sessions.refreshFromRegistry());
 	const jobs: JobsOverlayController & { acked: boolean } = {
@@ -458,6 +463,59 @@ test("manual transcript anchor survives new output and resize until G resumes fo
 	expect(followed).not.toContain("New output — G to follow");
 	expect(followed).toContain("alpha line 15");
 	await f.dispose();
+});
+
+test("hosted detail shows the attach command hint and copies it with a", async () => {
+	const copied: string[] = [];
+	const f = await fixture({ copyToClipboard: text => copied.push(text) });
+	try {
+		f.focus("alpha");
+		await flush(6);
+		const before = f.view(120, 36);
+		expect(before).toContain("attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent");
+		expect(before).toContain("a:attach");
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir /tmp/gjc-agent"]);
+		expect(f.view(120, 36)).toContain(
+			"Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent (copied)",
+		);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("attach command quoting preserves an agent directory with spaces and quotes", async () => {
+	const copied: string[] = [];
+	const f = await fixture({
+		attachAgentDir: "/tmp/gjc agent/it's",
+		copyToClipboard: text => copied.push(text),
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		expect(f.view(120, 36)).toContain(
+			"attach from another terminal: gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'",
+		);
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'"]);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("windows attach commands default to cmd.exe quoting and offer PowerShell quoting", () => {
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32")).toBe(
+		'gjc attach alpha --agent-dir "C:\\Users\\O\'Brien\\gjc agent"',
+	);
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32", "powershell")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\O''Brien\\gjc agent'",
+	);
+	expect(formatAttachCommandAffordance('gjc attach alpha --agent-dir "C:\\gjc agent"', "win32")).toBe(
+		'cmd.exe: gjc attach alpha --agent-dir "C:\\gjc agent"',
+	);
+	expect(formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32")).toBe(
+		'gjc attach alpha --agent-dir "C:\\Users\\%%cd:~,%USERNAME%%cd:~,%\\gjc%%cd:~,%PATH%%cd:~,%"',
+	);
 });
 
 test("long CJK labels keep source and state badges inside narrow width", async () => {

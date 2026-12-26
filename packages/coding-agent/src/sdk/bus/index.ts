@@ -2792,6 +2792,7 @@ function sdkControlSurface(
 		// authorized (`TerminalAbortInput.operator`, which a public SDK caller cannot grant):
 		// it addresses the session's active turn, not the requesting connection's own prompt.
 		operatorAuthorized?: boolean,
+		expectedSdkRunToken?: string,
 		// Optional conditions bound at effect admission. A mismatch returns no_effect
 		// without stopping the current turn or cancelling pending preflights.
 		expectedTurnId?: string,
@@ -2838,6 +2839,7 @@ function sdkControlSurface(
 	},
 	terminalAbortSeams?: {
 		getTerminalTurnEpoch: () => number | undefined;
+		getActiveSdkRunToken?: () => string | undefined;
 		cancelPendingPreflightForTerminalAbort: () => void;
 		captureTerminalAbortSteeringSnapshot?: () => void;
 		discardTerminalAbortSteeringSnapshot?: (token: number) => void;
@@ -3461,6 +3463,7 @@ function sdkControlSurface(
 				// Broker-authorized operator authority is the one case where the abort
 				// addresses a turn another connection submitted (see the parameter note).
 				input.operator === true,
+				input.expectedSdkRunToken,
 				// Conditional terminal abort: bind the effect to the active turn and
 				// awaited-hold generation observed when the request was issued.
 				input.expectedTurnId,
@@ -4709,6 +4712,7 @@ export function createNotificationsExtension(
 			getTerminalRunOwnerForEvent?: (event: object) => AgentTerminalOwnerContext | undefined;
 			getRunOwnerDomain?: (handle: string) => RunCancellationDomain | undefined;
 			getTerminalTurnEpoch: () => number | undefined;
+			getActiveSdkRunToken?: () => string | undefined;
 			cancelPendingPreflightForTerminalAbort: () => void;
 			captureTerminalAbortSteeringSnapshot?: () => void;
 			discardTerminalAbortSteeringSnapshot?: (token: number) => void;
@@ -7643,9 +7647,13 @@ export function createNotificationsExtension(
 				preflightCancel,
 				noOtherConnectionPreflights,
 				operatorAuthorized = false,
+				expectedSdkRunToken,
 				expectedTurnId?: string,
 				expectedHoldGeneration?: number,
 			) => {
+				const expectedTurnActive = (): boolean =>
+					expectedSdkRunToken === undefined ||
+					terminalAbortSeams?.getActiveSdkRunToken?.() === expectedSdkRunToken;
 				// Capture the steering snapshot at ADMISSION (before the durable
 				// marker transaction): client steering admitted while the abort
 				// is in flight classifies as post-snapshot and is preserved at
@@ -7672,6 +7680,7 @@ export function createNotificationsExtension(
 						reason,
 					});
 				const conditionalIdentityMismatch = (): boolean => {
+					if (!expectedTurnActive()) return true;
 					const activeTurnId = runtime?.activePromptCorrelation?.turnId;
 					return (
 						(expectedTurnId !== undefined && activeTurnId !== expectedTurnId) ||
@@ -7715,6 +7724,7 @@ export function createNotificationsExtension(
 						JSON.stringify({
 							mode: "terminal",
 							scope,
+							...(expectedSdkRunToken !== undefined ? { expectedSdkRunToken } : {}),
 							...(expectedTurnId !== undefined ? { expectedTurnId } : {}),
 							...(expectedHoldGeneration !== undefined ? { expectedHoldGeneration } : {}),
 						}),
@@ -8134,7 +8144,11 @@ export function createNotificationsExtension(
 				// addressed: its epoch travels to the abort seam, which refuses a
 				// successor turn (#7566). A run that an SDK submission owns stays on the
 				// submission path above.
-				const operatorHostRun = active || !operatorAuthorized ? undefined : sessionRunWithoutSubmission();
+				let operatorHostRun = active || !operatorAuthorized ? undefined : sessionRunWithoutSubmission();
+				if (!expectedTurnActive()) {
+					active = undefined;
+					operatorHostRun = undefined;
+				}
 				if (!active && !operatorHostRun) {
 					// DURABLY reserve the key even for a no-active-turn abort: the
 					// generic idempotency cache is in-memory only, so after restart
@@ -8175,6 +8189,7 @@ export function createNotificationsExtension(
 							active = undefined; // Fall through to host fallback
 						}
 					}
+					if (!expectedTurnActive()) active = undefined;
 					if (!active) {
 						// A stale conditional abort must not cancel pending preflights.
 						if (conditionalIdentityMismatch()) {
@@ -8513,7 +8528,9 @@ export function createNotificationsExtension(
 				} = {};
 				const terminal = { scope, ...(steeringSnapshotToken !== undefined ? { steeringSnapshotToken } : {}) };
 				let unsettledReason: "worker_unsettled" | "active_turn_changed" = "worker_unsettled";
-				if (commandId && turnId) {
+				if (!expectedTurnActive()) {
+					unsettledReason = "active_turn_changed";
+				} else if (commandId && turnId) {
 					await terminalizePrompt(
 						{ commandId, turnId },
 						{ kind: "stopped", reason: "cancelled", provenance: "client_cancel" },

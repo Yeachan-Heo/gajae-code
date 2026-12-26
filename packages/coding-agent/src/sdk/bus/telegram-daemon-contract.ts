@@ -328,10 +328,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 243 lets a session host learn when its notification runtime is ready.
  * Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
  * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
- * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
+ * Generation 246 reclaims scrubbed append lock files after release on Unix.
  * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
+ * Generation 250 carries the attach operator-abort expectedSdkRunToken binding.
  */
-export const DAEMON_GENERATION = 249;
+export const DAEMON_GENERATION = 250;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
