@@ -4879,6 +4879,35 @@ describe("ModelRegistry", () => {
 			expect(registry.resolveModelByLookupAlias(nova.id, { sessionId: "other" })).toBeUndefined();
 		});
 
+		test("canonical availability queries read Copilot account evidence once", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-availability-once";
+			await authStorage.set(provider, [account("first")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider(provider, "online", scope);
+
+			const accountLookups = vi.spyOn(authStorage, "getCopilotDiscoveryAccount");
+			try {
+				expect(registry.getCanonicalModels({ sessionId: scope, availableOnly: true }).length).toBeGreaterThan(0);
+				expect(accountLookups).toHaveBeenCalledTimes(2);
+
+				accountLookups.mockClear();
+				expect(
+					registry.resolveModelByLookupAlias("gpt-6-luna", { sessionId: scope, availableOnly: true }),
+				).toBeDefined();
+				expect(accountLookups).toHaveBeenCalledTimes(2);
+
+				accountLookups.mockClear();
+				expect(
+					registry.getCanonicalVariants("gpt-6-luna", { sessionId: scope, availableOnly: true }),
+				).not.toHaveLength(0);
+				expect(accountLookups).toHaveBeenCalledTimes(2);
+			} finally {
+				accountLookups.mockRestore();
+			}
+		});
+
 		test("unpinned Copilot discovery uses the session's prospective dispatch row", async () => {
 			const provider = "github-copilot";
 			const baseUrl = "https://api.githubcopilot.com";
