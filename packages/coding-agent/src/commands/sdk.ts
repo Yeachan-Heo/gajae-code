@@ -523,12 +523,22 @@ export async function openLifecycleSessionManager(
 	// this early. A host-store resume checks that store's authoritative transcript rather
 	// than a stale filesystem file that may share the path. The post-open backstop below
 	// stays as the authoritative check.
+	const hostStorageForPreflight =
+		request.operation === "session.resume" || request.operation === "session.fork"
+			? await loadHostStorage()
+			: undefined;
+	if (hostStorageForPreflight && request.operation === "session.fork")
+		throw new Error("A host-supplied session store supports create and resume, not fork.");
 	if (request.operation === "session.resume" || request.operation === "session.fork") {
 		const transcriptPath = request.operation === "session.resume" ? request.sessionPath : request.sourceSessionPath;
 		if (transcriptPath) {
-			const hostStorage = request.operation === "session.resume" ? await loadHostStorage() : undefined;
-			if (await SessionManager.isConfinedTranscriptHeader(transcriptPath, hostStorage))
-				throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+			const hostStorage = request.operation === "session.resume" ? hostStorageForPreflight : undefined;
+			// A header read failure must refuse here as well: falling through would load
+			// project settings and `.env` from the confined root before the open check.
+			const confined = await SessionManager.isConfinedTranscriptHeader(transcriptPath, hostStorage).catch(
+				() => true,
+			);
+			if (confined) throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
 		}
 	}
 	const parsed = await lifecycleArgs(request, cwd, agentDir);

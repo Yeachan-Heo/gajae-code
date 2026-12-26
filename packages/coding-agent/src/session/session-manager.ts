@@ -27162,12 +27162,14 @@ export class SessionManager {
 	 * Whether the transcript at `filePath` is confined, judged from the bounded header prefix
 	 * the session listing reads: no capture, claim, or full read. A fast refusal ahead of work
 	 * a confined target must not reach; the manager opened afterwards stays authoritative.
+	 * Read errors reject instead of reporting unconfined so callers can refuse before loading
+	 * project settings from a possibly confined root.
 	 */
 	static async isConfinedTranscriptHeader(
 		filePath: string,
 		storage: SessionStorageReader = new FileSessionReader(),
 	): Promise<boolean> {
-		const [listed] = await readSessionMetadata([filePath], storage).catch(() => []);
+		const [listed] = await readSessionMetadata([filePath], storage, undefined, { throwOnReadError: true });
 		return listed !== undefined && sessionMatchesConfinement(listed, true);
 	}
 

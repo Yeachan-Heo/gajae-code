@@ -37,13 +37,26 @@ export interface HostSessionStorage extends SessionStorage {
 export type HostSessionStorageFactory = () => HostSessionStorage | Promise<HostSessionStorage>;
 
 const REQUIRED_METHODS = [
+	// SessionStorageReader methods.
+	"existsSync",
+	"readTextSync",
+	"statSync",
+	"exists",
+	"readText",
+	"readTextPrefix",
+	// Required HostSessionStorage snapshot method.
+	"readSnapshotSync",
+	// SessionStorage methods.
 	"ensureDirSync",
 	"writeTextSync",
 	"listFilesSync",
+	"writeText",
+	"rename",
+	"renameSync",
+	"unlink",
+	"unlinkSync",
+	"deleteSessionWithArtifacts",
 	"openWriter",
-	"existsSync",
-	"statSync",
-	"readSnapshotSync",
 ] as const satisfies readonly (keyof HostSessionStorage)[];
 
 const cache = new Map<string, Promise<HostSessionStorage>>();

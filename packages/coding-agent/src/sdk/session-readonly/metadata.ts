@@ -500,6 +500,7 @@ async function collectSessionFromFile(
 	storage: SessionStorageReader,
 	buffer: Buffer,
 	enrich?: SessionMetadataEnricher,
+	throwOnReadError = false,
 ): Promise<SessionMetadata | undefined> {
 	try {
 		const content = await readSessionListPrefix(file, storage, buffer);
@@ -561,7 +562,8 @@ async function collectSessionFromFile(
 		};
 		if (enrich) await enrich(session, stats);
 		return session;
-	} catch {
+	} catch (error) {
+		if (throwOnReadError) throw error;
 		return undefined;
 	}
 }
@@ -572,30 +574,37 @@ async function collectSessionsFromFileStride(
 	startIndex: number,
 	stride: number,
 	enrich?: SessionMetadataEnricher,
+	throwOnReadError = false,
 ): Promise<SessionMetadata[]> {
 	const sessions: SessionMetadata[] = [];
 	const buffer = Buffer.allocUnsafe(SESSION_LIST_PREFIX_BYTES);
 	for (let i = startIndex; i < files.length; i += stride) {
-		const session = await collectSessionFromFile(files[i], storage, buffer, enrich);
+		const session = await collectSessionFromFile(files[i], storage, buffer, enrich, throwOnReadError);
 		if (session) sessions.push(session);
 	}
 	return sessions;
 }
 
-/** Inspect already-selected transcript paths without persistence, repair, locking, or native manager construction. */
+/**
+ * Inspect already-selected transcript paths without persistence, repair, locking, or native manager construction.
+ * With `throwOnReadError`, a storage read error rejects instead of omitting that transcript, so security
+ * preflights can fail closed instead of treating an unreadable header as unconfined.
+ */
 export async function readSessionMetadata(
 	files: readonly string[],
 	storage: SessionStorageReader = new FileSessionReader(),
 	enrich?: SessionMetadataEnricher,
+	options: { throwOnReadError?: boolean } = {},
 ): Promise<SessionMetadata[]> {
 	const workerCount = getSessionListWorkerCount(files.length);
+	const throwOnReadError = options.throwOnReadError === true;
 	const sessions =
 		workerCount === 1
-			? await collectSessionsFromFileStride(files, storage, 0, 1, enrich)
+			? await collectSessionsFromFileStride(files, storage, 0, 1, enrich, throwOnReadError)
 			: (
 					await Promise.all(
 						Array.from({ length: workerCount }, (_, workerIndex) =>
-							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, enrich),
+							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, enrich, throwOnReadError),
 						),
 					)
 				).flat();

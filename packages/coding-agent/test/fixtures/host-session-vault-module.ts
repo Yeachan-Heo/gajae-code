@@ -128,6 +128,13 @@ export function createSessionStorage(): SessionStorage {
 					throw new Error("full transcript snapshot read denied");
 				};
 			if (
+				(property === "readTextPrefix" || property === "statSync") &&
+				process.env.GJC_TEST_VAULT_DENY_METADATA_READ === "1"
+			)
+				return () => {
+					throw new Error("host store metadata read denied");
+				};
+			if (
 				(property === "readRangeSync" || property === "readRange") &&
 				process.env.GJC_TEST_VAULT_NO_RANGE_READ === "1"
 			)

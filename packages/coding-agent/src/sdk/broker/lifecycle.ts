@@ -6859,8 +6859,9 @@ async function launchInput(
 		// is the authority: a stale filesystem file at the same path must not veto resume.
 		const hostStorageLoading = loadHostSessionStorage(undefined, { failOnRejected: true });
 		const transcriptStorage = hostStorageLoading ? await hostStorageLoading : undefined;
-		if (await SessionManager.isConfinedTranscriptHeader(saved.path, transcriptStorage))
-			return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
+		// A header read failure fails closed before a host can be spawned for a confined root.
+		const confined = await SessionManager.isConfinedTranscriptHeader(saved.path, transcriptStorage).catch(() => true);
+		if (confined) return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 		return {
 			id: requested,
 			cwd,
@@ -6896,8 +6897,8 @@ async function launchInput(
 	if ("ok" in source) return source;
 	// Same read-only, bounded peek as the resume path above: refuses a confined fork source
 	// before a host is spawned with its cwd in the confined root.
-	if (await SessionManager.isConfinedTranscriptHeader(source.path))
-		return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
+	const sourceConfined = await SessionManager.isConfinedTranscriptHeader(source.path).catch(() => true);
+	if (sourceConfined) return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
 	return {
 		id: randomUUID(),
 		cwd,

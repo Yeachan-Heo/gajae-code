@@ -4,12 +4,13 @@
  * boundary. These tests drive the real lifecycle entry point (`openLifecycleSessionManager`) for
  * create and resume and assert every write and read goes through the supplied store.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV } from "@gajae-code/utils/env";
 import { CONFINE_LIFECYCLE_HOST_ERROR, openLifecycleSessionManager } from "../src/commands/sdk";
+import { Settings } from "../src/config/settings";
 import {
 	deriveLifecycleDeadlines,
 	type SessionLifecycleLaunchRequest,
@@ -25,6 +26,7 @@ const missingSnapshotModuleFile = path.join(
 	"fixtures",
 	"host-session-storage-missing-snapshot-module.ts",
 );
+const missingPrefixModuleFile = path.join(import.meta.dir, "fixtures", "host-session-storage-missing-prefix-module.ts");
 
 describe("lifecycle host with a host-supplied session store", () => {
 	let root: string;
@@ -215,6 +217,55 @@ describe("lifecycle host with a host-supplied session store", () => {
 		).rejects.toThrow(CONFINE_LIFECYCLE_HOST_ERROR);
 	});
 
+	it("refuses a confined host-store transcript before loading settings when metadata reads fail", async () => {
+		const agentDir = path.join(root, "agent");
+		const created = await openLifecycleSessionManager(request("session.create"), root, agentDir);
+		const manager = created.sessionManager;
+		if (!manager) throw new Error("Expected the host store to produce a session manager");
+		await manager.ensureOnDisk();
+		const sessionFile = manager.getSessionFile();
+		const sessionId = manager.getSessionId();
+		if (!sessionFile) throw new Error("Expected a persisted session file");
+		await manager.close();
+
+		store().writeTextSync(
+			sessionFile,
+			`${JSON.stringify({
+				type: "session",
+				version: 6,
+				id: sessionId,
+				timestamp: new Date().toISOString(),
+				cwd: root,
+				filesystemScope: "cwd",
+			})}\n`,
+		);
+		const loadForScope = spyOn(Settings, "loadForScope");
+		try {
+			for (const method of ["readTextPrefix", "statSync"] as const) {
+				const storage = store();
+				const record = storage as unknown as Record<string, unknown>;
+				const original = record[method];
+				record[method] = () => {
+					throw new Error(`host store ${method} denied`);
+				};
+				try {
+					await expect(
+						openLifecycleSessionManager(
+							request("session.resume", { sessionId, sessionPath: sessionFile }),
+							root,
+							agentDir,
+						),
+					).rejects.toThrow(CONFINE_LIFECYCLE_HOST_ERROR);
+					expect(loadForScope).not.toHaveBeenCalled();
+				} finally {
+					record[method] = original;
+				}
+			}
+		} finally {
+			loadForScope.mockRestore();
+		}
+	});
+
 	it("refuses non-ephemeral creation when a configured module was scrubbed, without selecting file storage", async () => {
 		const agentDir = path.join(root, "agent");
 		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
@@ -378,5 +429,13 @@ describe("lifecycle host with a host-supplied session store", () => {
 		).rejects.toThrow("Host session storage module");
 		const onDisk = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
 		expect(onDisk).toEqual([]);
+	});
+
+	it("rejects a host store missing an inherited required reader method", async () => {
+		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = missingPrefixModuleFile;
+		resetHostSessionStorageForTests();
+		await expect(
+			openLifecycleSessionManager(request("session.create"), root, path.join(root, "agent")),
+		).rejects.toThrow("without readTextPrefix()");
 	});
 });

@@ -17,7 +17,7 @@ import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation
 import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
 import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../src/session/session-manager";
 import { createSessionStorage } from "./fixtures/host-session-vault-module";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -139,6 +139,43 @@ describe("broker session.resume with a host-supplied session store", () => {
 		// Stop the resumed host so Windows releases its handles on the workspace before cleanup.
 		expect((await broker.handleRequest("session.close", { sessionId }, "vault-resume-close")).ok).toBe(true);
 	}, 90_000);
+
+	it("refuses a host-store resume whose confined transcript metadata cannot be read", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "confined sealed");
+		storage.writeTextSync(
+			sessionPath,
+			`${JSON.stringify({
+				type: "session",
+				version: 6,
+				id: sessionId,
+				timestamp: new Date().toISOString(),
+				cwd: root,
+				filesystemScope: "cwd",
+			})}\n`,
+		);
+		const previousDeny = process.env.GJC_TEST_VAULT_DENY_METADATA_READ;
+		process.env.GJC_TEST_VAULT_DENY_METADATA_READ = "1";
+		const resolver = vi.fn(() => {
+			throw new Error("synthetic spawn stop");
+		});
+		setLifecycleCommandResolverForTest(broker, resolver);
+		try {
+			const response = await broker.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath },
+				"confined-metadata-failure-resume",
+			);
+			expect(response).toEqual({
+				ok: false,
+				error: { code: "confined_host_refused", message: CONFINE_LIFECYCLE_HOST_ERROR },
+			});
+			expect(resolver).not.toHaveBeenCalled();
+		} finally {
+			if (previousDeny === undefined) delete process.env.GJC_TEST_VAULT_DENY_METADATA_READ;
+			else process.env.GJC_TEST_VAULT_DENY_METADATA_READ = previousDeny;
+		}
+	}, 15_000);
 
 	it("admits a host-store resume when a stale confined file shares the transcript path", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
