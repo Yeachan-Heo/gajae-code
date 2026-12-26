@@ -564,7 +564,14 @@ export interface StreamOptions {
 	 * The agent loop uses it to capture the actual submitted tool list and wire
 	 * tool choice for dispatch admission without installing a user payload hook.
 	 */
-	onPayloadObserved?: (payload: unknown, model?: Model<Api>, scope?: AttemptScopeRef, signal?: AbortSignal) => void;
+	onPayloadObserved?: (
+		payload: unknown,
+		model?: Model<Api>,
+		scope?: AttemptScopeRef,
+		signal?: AbortSignal,
+		/** Final declarations and choice in the response parser's namespace when wire names differ. */
+		admission?: { canonicalNames: readonly string[]; toolChoice?: unknown },
+	) => void;
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * The `scope` parameter carries the per-attempt identity for execution attribution.
