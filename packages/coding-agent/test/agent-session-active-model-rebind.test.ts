@@ -329,7 +329,7 @@ describe("AgentSession active model rebind after a provider configuration change
 		};
 	}
 
-	it("holds a provider-setup catalog commit until the in-flight provider request settles", async () => {
+	it("refuses summarized navigation while the in-flight request holds a provider-setup commit", async () => {
 		const started = Promise.withResolvers<void>();
 		const releaseStream = Promise.withResolvers<void>();
 		const { session, registry, modelsPath } = await setup([{ id: provider, baseUrl: endpointA }], {
@@ -363,6 +363,8 @@ describe("AgentSession active model rebind after a provider configuration change
 				return stream;
 			},
 		});
+		const rootId = session.sessionManager.appendMessage({ role: "user", content: "root", timestamp: Date.now() - 2 });
+		session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
 		const prompting = session.prompt("hello");
 		await started.promise;
 
@@ -371,17 +373,26 @@ describe("AgentSession active model rebind after a provider configuration change
 		const committing = registry.refresh("offline", undefined, Promise.resolve()).then(() => {
 			committed = true;
 		});
-		expect(registry.hasPendingSavedModelCommit()).toBe(true);
-		await Bun.sleep(20);
-		expect(committed).toBe(false);
-		// The active request still targets the row it was admitted with; the commit reload waits
-		// for its transport attempt to settle instead of racing past the last dispatch check.
-		expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointA);
+		try {
+			expect(registry.hasPendingSavedModelCommit()).toBe(true);
+			await Bun.sleep(0);
+			expect(committed).toBe(false);
+			expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointA);
 
-		releaseStream.resolve();
-		await prompting;
-		await session.waitForIdle();
-		await committing;
+			const leafBefore = session.sessionManager.getLeafId();
+			const navigating = session.navigateTree(rootId, { summarize: true });
+			// The stream stays held until admission has returned. A timeout is not a refusal.
+			await expect(withTimeout(navigating, 2_000, "summary admission")).rejects.toThrow("Retry navigation");
+			expect(session.isStreaming).toBe(true);
+			expect(session.sessionManager.getLeafId()).toBe(leafBefore);
+			expect(committed).toBe(false);
+		} finally {
+			session.abortBranchSummary();
+			releaseStream.resolve();
+			await prompting;
+			await session.waitForIdle();
+			await committing;
+		}
 		expect(committed).toBe(true);
 		expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointB);
 	});

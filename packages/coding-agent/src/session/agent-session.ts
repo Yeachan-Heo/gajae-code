@@ -28294,7 +28294,7 @@ export class AgentSession {
 	 */
 	async #revalidateActiveModelBinding(
 		signal: AbortSignal,
-		options: { fallbackResolves?: boolean } = {},
+		options: { fallbackResolves?: boolean; refusePendingCommit?: boolean } = {},
 	): Promise<void> {
 		const registry = this.#modelRegistry;
 		const throwIfCancelled = () => {
@@ -28321,6 +28321,11 @@ export class AgentSession {
 			const commitGeneration = registry.savedModelCommitGeneration;
 			let candidate = this.#catalogBinding(current);
 			// A queued provider-setup commit publishes first, then the verdict is taken again.
+			if (options.refusePendingCommit && registry.hasPendingSavedModelCommit()) {
+				throw new Error(
+					"Provider configuration is being saved. Retry navigation after the active request finishes.",
+				);
+			}
 			const pending = this.#unsettledCatalog(current);
 			if (pending) {
 				retry();
@@ -41490,9 +41495,9 @@ export class AgentSession {
 
 			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
 			const summarySignal = this.#branchSummaryAbortController.signal;
-			const revalidateSummaryBinding = async (): Promise<boolean> => {
+			const revalidateSummaryBinding = async (refusePendingCommit = false): Promise<boolean> => {
 				try {
-					await this.#revalidateActiveModelBinding(summarySignal);
+					await this.#revalidateActiveModelBinding(summarySignal, { refusePendingCommit });
 					return false;
 				} catch (error) {
 					if (summarySignal.aborted) return true;
@@ -41501,8 +41506,8 @@ export class AgentSession {
 			};
 			if (needsBuiltInSummary) {
 				// A branch summary is a new request on the active model: admitted before any teardown,
-				// so a refusal leaves an in-flight prompt untouched, and like a prompt otherwise.
-				if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
+				// so a refusal leaves an in-flight prompt untouched. Its dispatch may itself block a save.
+				if (await revalidateSummaryBinding(this.isStreaming)) return { cancelled: true, aborted: true };
 			}
 
 			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
