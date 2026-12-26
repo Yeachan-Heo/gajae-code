@@ -1101,7 +1101,13 @@ async function buildCodexRequestContext(
 	if (withVideo && Array.isArray(transformedBody.input)) {
 		transformedBody = { ...transformedBody, input: finalizeVideoInput(transformedBody.input, false, true) };
 	}
-	options?.onPayloadObserved?.(transformedBody, model, options?.attemptScope, options?.signal);
+	// Never hand an observer a mutable reference to the validated video request.
+	options?.onPayloadObserved?.(
+		withVideo ? structuredCloneJSON(transformedBody) : transformedBody,
+		model,
+		options?.attemptScope,
+		options?.signal,
+	);
 
 	const requestHeaders = { ...(model.headers ?? {}), ...(options?.headers ?? {}) };
 	const rawRequestDump: RawHttpRequestDump = {

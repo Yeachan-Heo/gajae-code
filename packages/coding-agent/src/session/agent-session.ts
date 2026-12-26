@@ -17376,6 +17376,32 @@ export class AgentSession {
 		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
 	}
 
+	// Select the transport only after the model-selection fence and admission. In
+	// particular a slow first decode must not let a later follow-up start the run.
+	async #prepareVideoAttachments(
+		refs: VideoReferenceContent[],
+		signal?: AbortSignal,
+	): Promise<VideoReferenceContent[] | undefined> {
+		if (!this.#canAttachVideo()) return undefined;
+		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		const prepared: VideoReferenceContent[] = [];
+		for (const ref of refs) {
+			this.#assertPromptAdmissionFence(fence);
+			prepared.push(
+				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareCodexVideo(ref, fence.signal)),
+			);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
 	#toolNamesForModel(model: Model | undefined): string[] {
 		const names = this.getActiveToolNames().filter(name => name !== "video_read");
 		if (!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model)) names.push("video_read");
@@ -21205,11 +21231,8 @@ export class AgentSession {
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
-		let videoReferences =
-			!options?.synthetic &&
-			options?.attribution !== "agent" &&
-			options?.videoReferences?.length &&
-			this.#canAttachVideo()
+		const videoReferences =
+			!options?.synthetic && options?.attribution !== "agent" && options?.videoReferences?.length
 				? options.videoReferences
 				: undefined;
 		if (videoReferences && !text.trim()) text = "[Video]";
@@ -21350,19 +21373,6 @@ export class AgentSession {
 		const deepInterviewUserIntentEpoch =
 			claimsGenuineUserIntent && !this.isStreaming ? this.#claimDeepInterviewUserIntent() : undefined;
 		const cancellationGeneration = this.#promptPreflightCancellationGeneration;
-		if (videoReferences && modelSupportsCodexVideoFrames(this.model)) {
-			const prepared: VideoReferenceContent[] = [];
-			for (const ref of videoReferences) {
-				prepared.push(
-					await this.#awaitPromptPreflight(
-						admissionGeneration,
-						admissionSignal,
-						prepareCodexVideo(ref, admissionSignal),
-					),
-				);
-			}
-			videoReferences = prepared;
-		}
 		const onQueuedAfterAdmission = pending
 			? (message: AgentMessage, cancelQueued: () => boolean): void => {
 					// A predecessor rotates the shared turn signal without cancelling this waiter.
@@ -21530,6 +21540,9 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+				const attached = videoReferences
+					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
+					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -21539,7 +21552,7 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
-							...(videoReferences ? { videoReferences } : {}),
+							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -22845,7 +22858,14 @@ export class AgentSession {
 		const message = {
 			role: "user" as const,
 			content,
-			...(options?.videoReferences ? { videoReferences: options.videoReferences } : {}),
+			...(options?.videoReferences
+				? {
+						videoReferences: await this.#prepareVideoAttachments(
+							options.videoReferences,
+							options.reservationSignal,
+						),
+					}
+				: {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
@@ -23003,7 +23023,14 @@ export class AgentSession {
 		const message = {
 			role: "user" as const,
 			content,
-			...(options?.videoReferences ? { videoReferences: options.videoReferences } : {}),
+			...(options?.videoReferences
+				? {
+						videoReferences: await this.#prepareVideoAttachments(
+							options.videoReferences,
+							options.reservationSignal,
+						),
+					}
+				: {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
@@ -23025,7 +23052,14 @@ export class AgentSession {
 		const message = {
 			role: "user" as const,
 			content,
-			...(options?.videoReferences ? { videoReferences: options.videoReferences } : {}),
+			...(options?.videoReferences
+				? {
+						videoReferences: await this.#prepareVideoAttachments(
+							options.videoReferences,
+							options.reservationSignal,
+						),
+					}
+				: {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};

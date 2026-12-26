@@ -21,6 +21,7 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 		const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
 		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 		authStorage.setRuntimeApiKey("openai-codex", "test-key");
+		authStorage.setRuntimeApiKey("openai", "test-key");
 		const settings = Settings.isolated({ "compaction.enabled": false });
 		const { session } = await createAgentSession({
 			cwd,
@@ -110,7 +111,23 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			await session.prompt("Inspect the same video again.");
 			expect(requests.at(-1)?.match(/data:image\/jpeg/g)).toHaveLength(2);
 			const { videos } = await processFileArguments([file]);
-			await session.prompt("Another clip", { videoReferences: videos });
+			await session.setModelTemporary(getBundledModel("openai", "gpt-6.3-astra")!, undefined, {
+				cause: "temporary-operation",
+				reason: "temporary-cycle",
+			});
+			const release = Promise.withResolvers<void>();
+			const selection = session.setDefaultModelSelection(model, undefined, {
+				onBeforeMutationAdmissionForTests: () => release.promise,
+			});
+			const before = requests.length;
+			const attachment = session.prompt("Another clip", { videoReferences: videos, streamingBehavior: "followUp" });
+			const following = session.prompt("Second in order", { streamingBehavior: "followUp" });
+			release.resolve();
+			await Promise.all([selection, attachment, following]);
+			await session.waitForIdle();
+			expect(requests[before]).toContain(`video_id=${videos[0].videoId}`);
+			expect(requests.at(-1)).toContain("Second in order");
+			expect(requests.at(-1)!.indexOf("Another clip")).toBeLessThan(requests.at(-1)!.indexOf("Second in order"));
 			expect(requests.at(-1)).toContain(`video_id=${videos[0].videoId}`);
 			expect(requests.at(-1)).not.toContain(file);
 			settings.set("images.blockImages", true);

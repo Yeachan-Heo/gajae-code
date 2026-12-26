@@ -133,6 +133,23 @@ describe("Codex Astra sampled videos", () => {
 		expect(JSON.stringify(body)).toContain("Preview unavailable");
 		expect(JSON.stringify(body)).not.toMatch(/blob:|input_image/);
 	});
+	test("a payload observer cannot retarget an authorized preview", async () => {
+		let sent = "";
+		await streamOpenAICodexResponses(codex, context, {
+			apiKey: "test-key",
+			preferWebsockets: false,
+			requestMaxRetries: 0,
+			onPayloadObserved: payload => {
+				Object.assign(payload as object, { model: "other", input: [] });
+			},
+			fetch: (async (_url: unknown, init?: RequestInit) => {
+				sent = String(init?.body);
+				return new Response("stop", { status: 400 });
+			}) as typeof fetch,
+		}).result();
+		expect(JSON.parse(sent).model).toBe(codex.id);
+		expect(sent).toContain(preview);
+	});
 	test("refuses a post-hook model change before sending the preview", async () => {
 		let calls = 0;
 		const reply = await streamOpenAICodexResponses(codex, context, {
