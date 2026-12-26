@@ -3033,7 +3033,15 @@ function isFoldedContraction(
 	// Preserve punctuation (including diff prefixes) as a word boundary, but
 	// never interpret a prefix attached to a closing quote as a short word.
 	if (/['"`][a-z]{1,2}$/i.test(before)) return false;
-	if (/\bo$/i.test(before) && (/^clock\b/i.test(after) || /^\p{Lu}\p{Ll}/u.test(after))) return true;
+	// Proper names can contain an apostrophe after a single letter. Never use
+	// that heuristic on raw, byte, format or Unicode literal prefixes.
+	if (
+		/\p{L}$/u.test(before) &&
+		/^\p{Lu}\p{Ll}/u.test(after) &&
+		!/\b(?:b|r|rb|br|f|fr|rf|u|ur|ru|t|rt|tr)$/i.test(before)
+	)
+		return true;
+	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
 	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;
 	if (/\by$/i.test(before) && /^all\b/i.test(after)) return true;
 	if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) return true;
