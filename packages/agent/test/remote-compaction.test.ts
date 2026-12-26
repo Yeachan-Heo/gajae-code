@@ -1,11 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import {
 	buildOpenAiNativeHistory,
 	type OpenAiRemoteCompactionResponse,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 } from "@gajae-code/agent-core/compaction/openai";
-import type { AssistantMessage, Model, ToolResultMessage } from "@gajae-code/ai/types";
+import { streamSimple } from "@gajae-code/ai";
+import { Effort } from "@gajae-code/ai/model-thinking";
+import { getBundledModel } from "@gajae-code/ai/models";
+import type { AssistantMessage, Context, Model, ToolResultMessage } from "@gajae-code/ai/types";
 import { captureEndpointConfiguration, type EndpointConfiguration, hookFetch } from "@gajae-code/utils";
 
 function setEnvForTest(key: string, value: string): () => void {
@@ -560,6 +564,52 @@ describe("Codex inline remote compaction", () => {
 		expect(input.filter(item => item.type === "compaction_trigger")).toHaveLength(1);
 	});
 
+	test("serializes a live provider context with the live system prompt and tools", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "hook summary serialized as user", timestamp: Date.now() },
+					{ role: "user", content: "live user turn", timestamp: Date.now() },
+				],
+				tools: [
+					{
+						name: "live_tool",
+						description: "Live tool",
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			},
+			retainedUserMessages: [{ role: "user", content: "authored user", timestamp: Date.now() }],
+			sessionId: "session-123",
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(body.instructions).toBeUndefined();
+		const input = body.input as Array<Record<string, unknown>>;
+		expect(input[0]).toMatchObject({
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "Live system prompt" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
+		expect(JSON.stringify(input)).toContain("hook summary serialized as user");
+		expect(JSON.stringify(input)).toContain("live user turn");
+		expect(body.tools).toHaveLength(1);
+		expect(body.tools).toEqual([
+			expect.objectContaining({ type: "function", name: "live_tool", description: "Live tool" }),
+		]);
+		expect(input.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(result.replacementHistory).toEqual([
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "authored user" }] },
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+	});
+
 	test("keeps the returned compaction after the user's messages, dropping the rest", async () => {
 		const { result } = await compactOnCodex([
 			userMessage("first ask"),
@@ -582,6 +632,205 @@ describe("Codex inline remote compaction", () => {
 		const kept = result.replacementHistory.filter(item => item.type === "message");
 		expect(kept).toHaveLength(1);
 		expect(JSON.stringify(kept[0])).toContain("new ");
+	});
+
+	test("deduplicates retained user messages by turn identity across previous replacement history", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "shared request", timestamp: Date.now() },
+					{ role: "user", content: "new request", timestamp: Date.now() },
+				],
+			},
+			retainedUserMessages: [
+				{ role: "user", content: "shared request", timestamp: Date.now() },
+				{ role: "user", content: "new request", timestamp: Date.now() },
+			],
+			retainedUserTurnIds: ["turn-shared", "turn-new"],
+			previousReplacementHistory: [userMessage("shared request")],
+			previousReplacementHistoryEntryIds: ["turn-shared"],
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(result.replacementHistory).toEqual([
+			userMessage("shared request"),
+			userMessage("new request"),
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-shared", "turn-new", null]);
+	});
+
+	test("preserves distinct repeated user turns with identical content", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "Use Rust", timestamp: Date.now() },
+					{ role: "user", content: "Use Python", timestamp: Date.now() },
+				],
+			},
+			retainedUserMessages: [
+				{ role: "user", content: "Use Rust", timestamp: Date.now() },
+				{ role: "user", content: "Use Python", timestamp: Date.now() },
+			],
+			retainedUserTurnIds: ["turn-rust", "turn-python-new"],
+			previousReplacementHistory: [userMessage("Use Python")],
+			previousReplacementHistoryEntryIds: ["turn-python-old"],
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(result.replacementHistory).toEqual([
+			userMessage("Use Python"),
+			userMessage("Use Rust"),
+			userMessage("Use Python"),
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-python-old", "turn-rust", "turn-python-new", null]);
+	});
+
+	test("bounds retained-user alignment for large histories without losing repeated-turn order", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const count = 510;
+		const messages = Array.from({ length: count }, (_, index) => ({
+			role: "user" as const,
+			content: "repeat",
+			timestamp: index + 1,
+		}));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: { systemPrompt: ["Live system prompt"], messages },
+			retainedUserMessages: messages,
+			retainedUserTurnIds: messages.map((_, index) => `turn-${index}`),
+		});
+		expect(result.retainedUserEntryIds).toEqual([...messages.map((_, index) => `turn-${index}`), null]);
+	});
+
+	test("persists a payload rewrite in replacement history while preserving turn identity", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			},
+			retainedUserMessages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			retainedUserTurnIds: ["turn-secret"],
+			onPayload: payload => {
+				const body = payload as { input: Array<Record<string, unknown>> };
+				return {
+					...body,
+					input: body.input.map(item =>
+						JSON.stringify(item).includes("raw secret")
+							? { ...item, content: [{ type: "input_text", text: "REDACTED" }] }
+							: item,
+					),
+				};
+			},
+		});
+		expect(JSON.stringify(result.replacementHistory)).toContain("REDACTED");
+		expect(JSON.stringify(result.replacementHistory)).not.toContain("raw secret");
+		expect(result.retainedUserEntryIds).toEqual(["turn-secret", null]);
+	});
+
+	test("snapshots the original input before an in-place payload hook redaction", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			},
+			retainedUserMessages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			retainedUserTurnIds: ["turn-secret"],
+			onPayload: payload => {
+				const body = payload as { input: Array<Record<string, unknown>> };
+				for (const item of body.input) {
+					if (JSON.stringify(item).includes("raw secret")) {
+						item.content = [{ type: "input_text", text: "REDACTED" }];
+					}
+				}
+				return undefined;
+			},
+		});
+		expect(JSON.stringify(result.replacementHistory)).toContain("REDACTED");
+		expect(JSON.stringify(result.replacementHistory)).not.toContain("raw secret");
+		expect(result.retainedUserEntryIds).toEqual(["turn-secret", null]);
+	});
+
+	test("fails closed when a legacy in-place payload hook removes a retained user turn", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				},
+				retainedUserMessages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				retainedUserTurnIds: ["turn-1"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					const index = body.input.findIndex(item => JSON.stringify(item).includes("Turn 1"));
+					if (index >= 0) body.input.splice(index, 1);
+					return undefined;
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
+	});
+
+	test("fails closed when a payload rewrite reorders retained user turns", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [
+						{ role: "user", content: "Turn A", timestamp: 1 },
+						{ role: "user", content: "Turn B", timestamp: 2 },
+					],
+				},
+				retainedUserMessages: [
+					{ role: "user", content: "Turn A", timestamp: 1 },
+					{ role: "user", content: "Turn B", timestamp: 2 },
+				],
+				retainedUserTurnIds: ["turn-a", "turn-b"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					const trigger = body.input.at(-1);
+					const rewritten = body.input
+						.slice(0, -1)
+						.map((item, index) => ({
+							...item,
+							content: [{ type: "input_text", text: `rewritten-${index}` }],
+						}))
+						.reverse();
+					return { ...body, input: trigger ? [...rewritten, trigger] : rewritten };
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
+	});
+
+	test("fails closed when a payload rewrite removes a retained user turn", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				},
+				retainedUserMessages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				retainedUserTurnIds: ["turn-1"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					return { ...body, input: body.input.filter(item => item.type === "compaction_trigger") };
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
 	});
 
 	test("fails when the stream has no compaction item, so local summarization runs", async () => {
@@ -706,4 +955,398 @@ describe("Codex inline remote compaction", () => {
 			expect(String(failure)).toContain(`Remote compaction failed (${status}`);
 		});
 	}
+});
+
+function codexCompletedTurnSse(): Response {
+	const events = [
+		{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+		{ type: "response.output_text.delta", delta: "ok" },
+		{
+			type: "response.output_item.done",
+			item: {
+				type: "message",
+				id: "msg_1",
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text: "ok" }],
+			},
+		},
+		{
+			type: "response.completed",
+			response: {
+				id: "resp_1",
+				status: "completed",
+				usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } },
+			},
+		},
+	];
+	return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+function codexParityModel(id = "gpt-5.1"): Model<"openai-codex-responses"> {
+	const base = getBundledModel("openai-codex", id);
+	if (!base) throw new Error(`Expected openai-codex/${id} model to exist`);
+	return {
+		...base,
+		baseUrl: "https://chatgpt.com/backend-api",
+		preferWebsockets: false,
+	} as Model<"openai-codex-responses">;
+}
+
+async function captureCodexNormalTurnBody(
+	model: Model<"openai-codex-responses">,
+	context: Context,
+	reasoning: Effort | undefined,
+	sessionId: string,
+): Promise<Record<string, unknown>> {
+	let body: Record<string, unknown> | undefined;
+	using _hook = hookFetch(async (_input, init) => {
+		body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		return codexCompletedTurnSse();
+	});
+	const result = await streamSimple(model, context, {
+		apiKey: "test-key",
+		sessionId,
+		reasoning,
+		preferWebsockets: false,
+	}).result();
+	expect(result.stopReason).toBe("stop");
+	if (!body) throw new Error("normal Codex turn body was not captured");
+	return body;
+}
+
+async function captureCodexCompactionBody(
+	model: Model<"openai-codex-responses">,
+	context: Context,
+	turnReasoning: { level: Effort | undefined } | undefined,
+	sessionId: string,
+): Promise<Record<string, unknown>> {
+	let body: Record<string, unknown> | undefined;
+	using _hook = hookFetch(async (_input, init) => {
+		body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+		return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+	});
+	await requestOpenAiRemoteCompaction(model, "test-key", [], "ignored", undefined, {
+		providerContext: context,
+		sessionId,
+		...(turnReasoning ? { turnReasoning } : {}),
+	});
+	if (!body) throw new Error("compaction Codex body was not captured");
+	return body;
+}
+
+function parityContext(): Context {
+	return {
+		systemPrompt: ["Live system prompt"],
+		messages: [{ role: "user", content: "Summarize this", timestamp: Date.now() }],
+		tools: [
+			{
+				name: "live_tool",
+				description: "Live tool",
+				parameters: { type: "object", properties: {} },
+			},
+		],
+	};
+}
+
+describe("Codex inline compaction effort parity", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	for (const [label, level, modelId] of [
+		["off/unset", undefined, "gpt-5.1"],
+		["medium", Effort.Medium, "gpt-5.1"],
+		["persistent", Effort.Persistent, "gpt-6.3-astra"],
+	] as const) {
+		test(`matches the ordinary turn request body for ${label} reasoning`, async () => {
+			const model = codexParityModel(modelId);
+			const context = parityContext();
+			const sessionId = "session-parity";
+			const ordinary = await captureCodexNormalTurnBody(model, context, level, sessionId);
+			const compaction = await captureCodexCompactionBody(model, context, { level }, sessionId);
+
+			const { input: ordinaryInput, ...ordinaryRest } = ordinary;
+			const { input: compactionInput, ...compactionRest } = compaction;
+			expect(compactionRest).toEqual(ordinaryRest);
+			expect((compactionInput as Array<Record<string, unknown>>).slice(0, -1)).toEqual(
+				ordinaryInput as Array<Record<string, unknown>>,
+			);
+			expect((compactionInput as Array<Record<string, unknown>>).at(-1)).toEqual({ type: "compaction_trigger" });
+		});
+	}
+
+	test("rejects an unsupported reasoning level like an ordinary turn", async () => {
+		const model = codexParityModel("gpt-5.1");
+		const context = parityContext();
+		let ordinaryError: unknown;
+		try {
+			await captureCodexNormalTurnBody(model, context, Effort.Max, "session-unsupported");
+		} catch (error) {
+			ordinaryError = error;
+		}
+		expect(ordinaryError).toBeInstanceOf(Error);
+		await expect(
+			captureCodexCompactionBody(model, context, { level: Effort.Max }, "session-unsupported"),
+		).rejects.toThrow((ordinaryError as Error).message);
+	});
+
+	test("applies the session reasoning level on the history-only codex path", async () => {
+		const model = codexParityModel("gpt-5.1");
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		await requestOpenAiRemoteCompaction(model, "test-key", [], "ignored", undefined, {
+			turnReasoning: { level: Effort.Medium },
+		});
+		if (!body) throw new Error("compaction Codex body was not captured");
+		expect(body.reasoning).toEqual({ effort: "medium", summary: "auto" });
+	});
+});
+
+describe("Codex inline compaction retry", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	const userMessage = (text: string) => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+
+	test("retries a transient HTTP failure and returns the successful checkpoint", async () => {
+		const calls: Array<Record<string, unknown>> = [];
+		using _hook = hookFetch(async (_input, init) => {
+			calls.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			if (calls.length === 1) return new Response("boom", { status: 500, statusText: "Internal Server Error" });
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		const result = await requestOpenAiRemoteCompaction(
+			CODEX_MODEL,
+			"test-key",
+			[userMessage("hi")],
+			"Base instructions.",
+		);
+
+		expect(calls).toHaveLength(2);
+		expect(result.compactionItem).toMatchObject({ type: "compaction", encrypted_content: "opaque" });
+	});
+
+	test("retries a transient stream failure without keeping the discarded attempt's checkpoint", async () => {
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			if (calls === 1) {
+				return codexCompactionStream([
+					CODEX_COMPACTION_EVENTS[0],
+					{
+						type: "response.output_item.done",
+						item: { type: "compaction", id: "cmp_stale", encrypted_content: "stale" },
+					},
+					{ type: "response.failed", response: { error: { code: "server_error", message: "boom" } } },
+				]);
+			}
+			return codexCompactionStream([
+				CODEX_COMPACTION_EVENTS[0],
+				{
+					type: "response.output_item.done",
+					item: { type: "compaction", id: "cmp_fresh", encrypted_content: "fresh" },
+				},
+				CODEX_COMPACTION_EVENTS[2],
+			]);
+		});
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		const result = await requestOpenAiRemoteCompaction(
+			CODEX_MODEL,
+			"test-key",
+			[userMessage("hi")],
+			"Base instructions.",
+		);
+
+		expect(calls).toBe(2);
+		expect(result.compactionItem).toMatchObject({ encrypted_content: "fresh" });
+		expect(JSON.stringify(result.replacementHistory)).not.toContain("stale");
+	});
+
+	test("stops after two retries and propagates the last failure", async () => {
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			return new Response("down", { status: 503, statusText: "Service Unavailable" });
+		});
+		const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [userMessage("hi")], "Base instructions."),
+		).rejects.toThrow("Remote compaction failed (503 Service Unavailable)");
+
+		expect(calls).toBe(3);
+		expect(wait).toHaveBeenCalledTimes(2);
+	});
+
+	for (const [label, status, statusText] of [
+		["auth", 401, "Unauthorized"],
+		["invalid request", 400, "Bad Request"],
+		["context overflow", 413, "Payload Too Large"],
+	] as const) {
+		test(`does not retry ${label} failures`, async () => {
+			let calls = 0;
+			using _hook = hookFetch(async () => {
+				calls += 1;
+				return new Response("no", { status, statusText });
+			});
+			const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+			await expect(
+				requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [userMessage("hi")], "Base instructions."),
+			).rejects.toThrow(`Remote compaction failed (${status} ${statusText})`);
+
+			expect(calls).toBe(1);
+			expect(wait).not.toHaveBeenCalled();
+		});
+	}
+
+	test("does not retry a non-retryable stream failure", async () => {
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			return codexCompactionStream([
+				{ type: "response.failed", response: { error: { code: "invalid_request_error", message: "bad" } } },
+			]);
+		});
+		const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [userMessage("hi")], "Base instructions."),
+		).rejects.toThrow("invalid_request_error: bad");
+
+		expect(calls).toBe(1);
+		expect(wait).not.toHaveBeenCalled();
+	});
+
+	test("does not retry caller cancellation", async () => {
+		const controller = new AbortController();
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			controller.abort(new DOMException("Compaction cancelled", "AbortError"));
+			return codexCompactionStream([CODEX_COMPACTION_EVENTS[0]], true);
+		});
+		const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		const failure = await requestOpenAiRemoteCompaction(
+			CODEX_MODEL,
+			"test-key",
+			[userMessage("hi")],
+			"Base instructions.",
+			controller.signal,
+		).catch((error: unknown) => error);
+
+		expect((failure as Error).name).toBe("AbortError");
+		expect(calls).toBe(1);
+		expect(wait).not.toHaveBeenCalled();
+	});
+
+	test("runs the payload hook once and reuses its result across retries", async () => {
+		const bodies: Array<Record<string, unknown>> = [];
+		using _hook = hookFetch(async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			if (bodies.length === 1) return new Response("boom", { status: 502, statusText: "Bad Gateway" });
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+		let hookCalls = 0;
+
+		await requestOpenAiRemoteCompaction(
+			CODEX_MODEL,
+			"test-key",
+			[userMessage("hi")],
+			"Base instructions.",
+			undefined,
+			{
+				onPayload: async payload => {
+					hookCalls += 1;
+					const request = payload as Record<string, unknown>;
+					return { ...request, prompt_cache_key: "rewritten-key" };
+				},
+			},
+		);
+
+		expect(hookCalls).toBe(1);
+		expect(bodies).toHaveLength(2);
+		expect(bodies.every(body => body.prompt_cache_key === "rewritten-key")).toBe(true);
+	});
+
+	test("honors Retry-After within a small cap", async () => {
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			if (calls === 1) {
+				return new Response("slow down", {
+					status: 429,
+					statusText: "Too Many Requests",
+					headers: { "retry-after": "2" },
+				});
+			}
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [userMessage("hi")], "Base instructions.");
+
+		expect(wait).toHaveBeenCalledTimes(1);
+		expect(wait.mock.calls[0]?.[0]).toBe(2000);
+	});
+
+	test("caps an overlong Retry-After", async () => {
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			if (calls === 1) {
+				return new Response("later", {
+					status: 429,
+					statusText: "Too Many Requests",
+					headers: { "retry-after": "3600" },
+				});
+			}
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const wait = vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
+
+		await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [userMessage("hi")], "Base instructions.");
+
+		expect(wait.mock.calls[0]?.[0]).toBeGreaterThan(0);
+		expect(wait.mock.calls[0]?.[0]).toBeLessThanOrEqual(5_000);
+	});
+
+	test("aborts the retry backoff with the caller signal", async () => {
+		const controller = new AbortController();
+		let calls = 0;
+		using _hook = hookFetch(async () => {
+			calls += 1;
+			return new Response("down", { status: 503, statusText: "Service Unavailable" });
+		});
+		const wait = vi.spyOn(scheduler, "wait").mockImplementation(async (_delayMs, options) => {
+			expect((options as { signal?: AbortSignal } | undefined)?.signal).toBe(controller.signal);
+			controller.abort(new DOMException("Compaction cancelled", "AbortError"));
+			throw controller.signal.reason;
+		});
+
+		const failure = await requestOpenAiRemoteCompaction(
+			CODEX_MODEL,
+			"test-key",
+			[userMessage("hi")],
+			"Base instructions.",
+			controller.signal,
+		).catch((error: unknown) => error);
+
+		expect((failure as Error).name).toBe("AbortError");
+		expect(calls).toBe(1);
+		expect(wait).toHaveBeenCalledTimes(1);
+	});
 });

@@ -1391,6 +1391,7 @@ export function applyCommonResponsesSamplingParams<P extends CommonResponsesPara
 
 type ReasoningOptions = {
 	reasoning?: string;
+	disableReasoning?: boolean;
 	reasoningSummary?: "auto" | "detailed" | "concise" | null;
 };
 
@@ -1434,6 +1435,20 @@ export function applyResponsesReasoningParams<P extends OpenAI.Responses.Respons
 	// we must include the full content). See: https://github.com/can1357/gajae-code/issues/41
 	params.include = ["reasoning.encrypted_content"];
 	if (!modelSupportsReasoningControl(model)) return;
+
+	// Copilot defaults are model-specific. Neither a summary preference nor
+	// omitted effort should select a level or inject the GPT-5 off prompt.
+	if (model.provider === "github-copilot") {
+		if (options?.disableReasoning) {
+			if (model.thinking?.supportsOff) params.reasoning = { effort: "none" };
+			return;
+		}
+		if (!options?.reasoning) {
+			if (options?.reasoningSummary) params.reasoning = { summary: options.reasoningSummary };
+			return;
+		}
+		requireSupportedEffort(model, options.reasoning as Effort);
+	}
 
 	if (options?.reasoning || options?.reasoningSummary !== undefined) {
 		const requested = options?.reasoning || "medium";

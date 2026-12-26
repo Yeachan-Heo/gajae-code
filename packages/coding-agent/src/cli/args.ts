@@ -306,6 +306,7 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 		} else if (arg === "--no-session") {
 			result.noSession = true;
 		} else if (arg === "--confine") {
+			if (hasInlineValue) throw new CliParseError("--confine takes no value");
 			result.confine = true;
 		} else if (arg === "--confine-network") {
 			const mode = takeFlagValue(args, i++, "--confine-network");

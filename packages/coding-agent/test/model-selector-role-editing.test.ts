@@ -82,6 +82,7 @@ function createSelector(
 		roleRate?: (model: Model) => number | null;
 		configuredDefaultChain?: readonly string[];
 		currentModel?: Model;
+		sessionDefaultChain?: readonly string[];
 		/** When set, the catalog stays empty until this promise resolves. */
 		catalogGate?: Promise<void>;
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
@@ -131,6 +132,7 @@ function createSelector(
 			activeModelProfile: options.activeModelProfile,
 			roleRate: options.roleRate,
 			configuredDefaultChain: options.configuredDefaultChain,
+			sessionDefaultChain: options.sessionDefaultChain,
 			onRoleDefaultsChanged: change => {
 				changes.push(change);
 				options.onRoleDefaultsChanged?.(change);
@@ -147,6 +149,24 @@ function createSelector(
 	};
 	return { selector, settings, selections, changes, press, view, cancelled: () => cancelled };
 }
+
+test("role row actions edit the displayed session default chain instead of hidden settings", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(claude));
+	const s = createSelector(settings, DEFAULT_MODELS, {
+		currentThinkingLevel: ThinkingLevel.High,
+		sessionDefaultChain: [`${id(o3)}:high`, `${id(gpt4o)}:low`],
+	});
+	await settle();
+
+	const rendered = s.view(140);
+	expect(rendered).toContain(`${id(o3)} (high)`);
+	expect(rendered).toContain("retry 1");
+	expect(rendered).toContain(`${id(gpt4o)} (low)`);
+	s.press(down, "x");
+	await settle();
+	expect(settings.getModelRole("default")).toBe(`${id(o3)}:high`);
+});
 
 test("Roles renders fallback retry rows, cycle/compaction footer, and stays bounded at narrow widths", async () => {
 	const settings = Settings.isolated();
@@ -815,19 +835,17 @@ test("agent role chain edit atomically reconciles legacy fallback tails after pr
 	try {
 		const ids = [id(o3), id(gpt4oMini), id(claude)];
 		const options = { agentDir: dir.path(), cwd: dir.path() };
-		await Bun.write(
-			`${dir.path()}/.cursor/settings.json`,
-			JSON.stringify({ modelRoles: { default: ids[1], fast: ids[1] } }),
-		);
+		await Bun.write(`${dir.path()}/.cursor/settings.json`, JSON.stringify({ modelRoles: { fast: ids[1] } }));
 		await Bun.write(
 			`${dir.path()}/config.yml`,
 			Bun.YAML.stringify({
 				modelRoles: { default: ids[0], fast: ids[0] },
-				retry: { fallbackChains: { default: [ids[2]], fast: [ids[2]] } },
+				retry: { fallbackChains: { fast: [ids[2]] } },
 			}),
 		);
 		const settings = await Settings.loadForScope(options);
-		expect(settings.getModelRole("default")).toEqual([ids[1], ids[2]]);
+		expect(settings.getModelRole("default")).toBe(ids[0]);
+		expect(settings.getModelRole("fast")).toEqual([ids[1], ids[2]]);
 		const s = createSelector(settings, [o3, gpt4oMini, claude]);
 		await settle();
 		s.press("f", ...enterText("mini"), enter);

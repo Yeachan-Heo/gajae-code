@@ -9,6 +9,7 @@ import * as os from "node:os";
 import {
 	type AnthropicCompactionPayload,
 	type AssistantMessage,
+	type Context,
 	clampThinkingLevelForModel,
 	Effort,
 	type Message,
@@ -42,6 +43,7 @@ import {
 import {
 	buildOpenAiNativeHistory,
 	getPreservedOpenAiRemoteCompactionData,
+	type OpenAiRemoteCompactionResponse,
 	requestOpenAiRemoteCompaction,
 	requestRemoteCompaction,
 	shouldUseOpenAiRemoteCompaction,
@@ -938,6 +940,25 @@ export interface SummaryOptions {
 	/** Send `maxTokens` to `remoteEndpoint`; off by default to preserve the legacy request shape. */
 	remoteEndpointMaxTokens?: boolean;
 	remoteInstructions?: string;
+	/** Live turn system prompt fallback when buildProviderContext is not supplied. */
+	remoteSystemPrompt?: string[];
+	/**
+	 * Builds the provider context a live turn would send for the summarized and
+	 * retained messages, so provider-native compaction shares the live system
+	 * prompt, tools and serializer.
+	 */
+	buildProviderContext?: (
+		summarized: AgentMessage[],
+		retained: AgentMessage[],
+		signal: AbortSignal | undefined,
+		model: Model,
+		messageEntryIds?: ReadonlyMap<AgentMessage, string>,
+	) => Promise<CompactionProviderContext>;
+	/**
+	 * Whether an agent message was authored by the user. Remote Codex compaction
+	 * filters with this before serialization when building retained history.
+	 */
+	isUserAuthored?: (message: AgentMessage) => boolean;
 	initiatorOverride?: MessageAttribution;
 	/**
 	 * Marks this as GJC maintenance work rather than an interactive user turn.
@@ -974,7 +995,11 @@ export interface SummaryOptions {
 	 * without it, compaction uses local summarization.
 	 */
 	systemPrompt?: string[];
-	/** Live agent tool list, sent with Anthropic on-demand compaction. */
+	/**
+	 * Live agent tools. Anthropic on-demand compaction sends them natively;
+	 * Codex remote compaction uses them as a fallback when buildProviderContext
+	 * is not supplied.
+	 */
 	tools?: AgentTool<any>[];
 	/**
 	 * Whether the live agent injects the intent field into tool schemas
@@ -999,16 +1024,31 @@ export interface SummaryOptions {
 	 */
 	turnReasoning?: { level: Effort | undefined };
 	/**
-	 * Payload shaping hook for the native Anthropic compaction request
-	 * (`before_provider_request`). The request carries the live system prompt and
-	 * tools, so the hook must be able to observe and replace that payload like an
-	 * ordinary turn's before dispatch.
+	 * Payload shaping hook for provider-native compaction requests
+	 * (`before_provider_request`): the native Anthropic request and the fully
+	 * serialized Codex compaction request both carry the live system prompt and
+	 * tools, so configured redaction/replacement must reach them like an ordinary
+	 * turn's payload.
 	 */
 	onPayload?: SimpleStreamOptions["onPayload"];
 	/** Reports whether the native compaction history omitted request-scoped prefix context. */
 	anthropicNativeCompactionPrefixComplete?: () => boolean;
 	/** Obfuscates derived instruction text before it leaves the process. */
 	obfuscateText?: (text: string) => string;
+}
+
+/**
+ * The provider context a live turn would send, plus the retained user turns
+ * after the live context transform. Retained history is persisted from these
+ * transformed messages so a later replay cannot restore content a context
+ * handler rewrote or redacted.
+ */
+export interface CompactionProviderContext {
+	context: Context;
+	/** Provider messages for retained user-authored turns, after the live context transform. */
+	retainedUserMessages?: Message[];
+	/** Session entry ids parallel to `retainedUserMessages`; omitted when provenance is unknown. */
+	retainedUserEntryIds?: Array<string | undefined>;
 }
 
 /**
@@ -1399,55 +1439,165 @@ function preserveRecordedUserLanguage(summary: string, previousSummary: string |
 	return insertRecordedUserLanguage(summary, `- User language: ${recorded.value}`);
 }
 
+const VERIFIED_FINDINGS_HEADING = /^Verified[ \t]+findings$/i;
+
+/**
+ * Every `Verified findings` section in a stored summary. The update prompt requires carrying
+ * these entries forward, so clipping a previous summary must keep them intact. Headings inside
+ * code fences or blockquotes are not sections.
+ */
+function findVerifiedFindingsSections(summary: string): string[] {
+	const sections: string[] = [];
+	let fence: { char: string; length: number } | undefined;
+	let active: { start: number; headingLevel: number } | undefined;
+	const closeActive = (end: number) => {
+		if (!active) return;
+		const text = summary.slice(active.start, end).replace(/[ \t\n\r]+$/, "");
+		if (text) sections.push(text);
+		active = undefined;
+	};
+	let offset = 0;
+	for (const rawLine of summary.split("\n")) {
+		const index = offset;
+		const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		offset += rawLine.length + 1;
+		const fenceMarker = MARKDOWN_FENCE.exec(line);
+		if (fence) {
+			if (
+				fenceMarker &&
+				fenceMarker[1][0] === fence.char &&
+				fenceMarker[1].length >= fence.length &&
+				fenceMarker[2].trim() === ""
+			) {
+				fence = undefined;
+			}
+			continue;
+		}
+		if (fenceMarker) {
+			fence = { char: fenceMarker[1][0], length: fenceMarker[1].length };
+			continue;
+		}
+		if (/^[ \t]*>/.test(line)) continue;
+		const heading = SUMMARY_HEADING.exec(line);
+		if (!heading) continue;
+		const level = heading[1].length;
+		const title = heading[2].replace(/[ \t]+#+$/, "").trim();
+		if (active && level <= active.headingLevel) closeActive(index);
+		if (!active && VERIFIED_FINDINGS_HEADING.test(title)) {
+			active = { start: index, headingLevel: level };
+		}
+	}
+	closeActive(summary.length);
+	return sections;
+}
+
+function summarySectionsPreserved(bounded: string, sections: readonly string[]): boolean {
+	if (sections.length === 0) return true;
+	const required = new Map<string, number>();
+	for (const section of sections) required.set(section, (required.get(section) ?? 0) + 1);
+	for (const [section, count] of required) {
+		let found = 0;
+		let from = 0;
+		while (found < count) {
+			const at = bounded.indexOf(section, from);
+			if (at < 0) return false;
+			found++;
+			from = at + section.length;
+		}
+	}
+	return true;
+}
+
 /**
  * Cut a summary to `tokenBudget` like {@link boundTextToTokens}, but keep its recorded
- * `User language:` line (or legacy `## User Language` section, normalized). The update copies that line
- * forward, and when the summarized turn holds no user text it is the only record of the user's language;
- * a middle cut must not drop it.
+ * `User language:` line (or legacy `## User Language` section, normalized) and, when asked,
+ * every `Verified findings` section. The update copies that line forward, and when the
+ * summarized turn holds no user text it is the only record of the user's language; a middle
+ * cut must not drop it. Verified findings must survive a previous-summary cut too so the update
+ * prompt can require preserving them.
  */
-function boundSummaryPreservingRecordedLanguageToTokens(
+function boundSummaryPreservingRequiredContentToTokens(
 	summary: string,
 	tokenBudget: number,
 	what: string,
 	purpose: string,
+	options?: { preserveVerifiedFindings?: boolean; verifiedFindingsOverflowMessage?: string },
 ): string {
+	const verifiedFindingsOverflowMessage =
+		options?.verifiedFindingsOverflowMessage ??
+		"Summarization failed: model context window cannot fit the previous summary Verified findings";
 	const bounded = boundTextToTokens(summary, tokenBudget, what, purpose);
 	if (bounded === summary) return summary;
 	const recorded = findRecordedUserLanguage(summary);
-	if (!recorded || bounded.includes(recorded.needle)) return bounded;
+	const verifiedSections = options?.preserveVerifiedFindings ? findVerifiedFindingsSections(summary) : [];
+	const languagePreserved = !recorded || bounded.includes(recorded.needle);
+	const findingsPreserved = summarySectionsPreserved(bounded, verifiedSections);
+	if (languagePreserved && findingsPreserved) return bounded;
 	if (tokenBudget <= 0) return bounded;
+
+	const findingsText = verifiedSections.join("\n\n");
+	const findingsTokens = findingsText ? estimateTextTokensHeuristic(findingsText) : 0;
+	if (findingsTokens > tokenBudget) {
+		throw new Error(verifiedFindingsOverflowMessage);
+	}
 	// A persisted summary line is unbounded text. Give it at most half the summary budget and truncate
 	// it when needed so preserving it cannot defeat the bound or crowd out the rest.
-	const line = truncateTextToTokens(recorded.line, Math.max(1, Math.floor(tokenBudget / 2)));
-	if (!line) return bounded;
-	const kept = `${line}\n\n`;
+	let languageLine = recorded ? truncateTextToTokens(recorded.line, Math.max(1, Math.floor(tokenBudget / 2))) : "";
+	const assembleMandatory = (line: string) => {
+		if (line && findingsText) return `${line}\n\n${findingsText}`;
+		return line || findingsText;
+	};
+	let mandatory = assembleMandatory(languageLine);
+	while (languageLine && findingsText && estimateTextTokensHeuristic(mandatory) > tokenBudget) {
+		const overflow = estimateTextTokensHeuristic(mandatory) - tokenBudget;
+		const nextBudget = estimateTextTokensHeuristic(languageLine) - overflow - 1;
+		if (nextBudget < 1) break;
+		const nextLine = truncateTextToTokens(recorded!.line, nextBudget);
+		if (!nextLine || nextLine === languageLine) break;
+		languageLine = nextLine;
+		mandatory = assembleMandatory(languageLine);
+	}
+	if (estimateTextTokensHeuristic(mandatory) > tokenBudget) {
+		if (findingsText) {
+			throw new Error(verifiedFindingsOverflowMessage);
+		}
+		return truncateTextToTokens(mandatory, tokenBudget);
+	}
+	if (!mandatory) return bounded;
+	const kept = `${mandatory}\n\n`;
 	const restBudgetTokens = tokenBudget - estimateTextTokensHeuristic(kept);
 	const rest = restBudgetTokens > 0 ? boundTextToTokens(summary, restBudgetTokens, what, purpose) : "";
-	const assembled = rest ? `${kept}${rest}` : line;
+	const assembled = rest ? `${kept}${rest}` : mandatory;
 	if (estimateTextTokensHeuristic(assembled) <= tokenBudget) return assembled;
-	return truncateTextToTokens(assembled, tokenBudget);
+	return findingsText ? mandatory : truncateTextToTokens(assembled, tokenBudget);
 }
 
 function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number): string {
-	return boundSummaryPreservingRecordedLanguageToTokens(
+	return boundSummaryPreservingRequiredContentToTokens(
 		summary,
 		inputBudgetTokens,
 		"the previous summary",
 		"so this summarization request fits within the model context window",
+		{ preserveVerifiedFindings: true },
 	);
 }
 
 /**
  * Bound a generated summary to the model output budget. Both local and generic remote endpoints can
  * return more than requested (and preserving a persisted language line can add an unbounded value),
- * so the final summary is clipped instead of persisted over budget or failing compaction.
+ * so the final summary is clipped instead of persisted over budget. Verified findings are preserved
+ * too; a summary whose findings cannot fit fails explicitly instead of silently dropping them.
  */
 function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, what: string): string {
-	const bounded = boundSummaryPreservingRecordedLanguageToTokens(
+	const bounded = boundSummaryPreservingRequiredContentToTokens(
 		summary,
 		maxTokens,
 		what,
 		"to fit within the model output budget",
+		{
+			preserveVerifiedFindings: true,
+			verifiedFindingsOverflowMessage: `Summarization failed: model output budget cannot fit the Verified findings in ${what}`,
+		},
 	);
 	if (bounded) return bounded;
 	return truncateTextToTokens(summary, maxTokens);
@@ -1612,6 +1762,17 @@ export async function generateSummary(
 		);
 	}
 
+	let payloadHookError: unknown;
+	const onPayload: SimpleStreamOptions["onPayload"] = options?.onPayload
+		? async (payload, payloadModel, scope, payloadSignal) => {
+				try {
+					return await options.onPayload!(payload, payloadModel, scope, payloadSignal);
+				} catch (error) {
+					payloadHookError = error;
+					throw error;
+				}
+			}
+		: undefined;
 	const response = await instrumentedCompleteSimple(
 		model,
 		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
@@ -1629,10 +1790,12 @@ export async function generateSummary(
 			preferWebsockets: options?.preferWebsockets,
 			endpointConfiguration: options?.endpointConfiguration,
 			authCredentialType: options?.authCredentialType,
+			onPayload,
 		},
 		{ telemetry: options?.telemetry, oneshotKind: "compaction_summary" },
 	);
 
+	if (payloadHookError !== undefined) throw payloadHookError;
 	if (response.stopReason === "error") {
 		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
 		throw new Failure("Summarization", response);
@@ -1820,6 +1983,8 @@ export interface CompactionPreparation {
 	fileOps: FileOperations;
 	/** Compaction settions from settings.jsonl	*/
 	settings: CompactionSettings;
+	/** Session entry id keyed by each prepared message, for turn provenance. */
+	messageEntryIds?: Map<AgentMessage, string>;
 	/**
 	 * Diagnostics for the keep-window token correction (Finding 7). `ratio` is the
 	 * clamped heuristic→actual correction that was applied (1 when none supplied);
@@ -2004,28 +2169,29 @@ export function prepareCompaction(
 
 	const historyEnd = cutPoint.isSplitTurn ? cutPoint.turnStartIndex : cutPoint.firstKeptEntryIndex;
 
+	const messageEntryIds = new Map<AgentMessage, string>();
+	const collectMessages = (start: number, end: number): AgentMessage[] => {
+		const collected: AgentMessage[] = [];
+		for (let i = start; i < end; i++) {
+			const entry = pathEntries[i];
+			const msg = getMessageFromEntry(entry);
+			if (!msg) continue;
+			collected.push(msg);
+			if (entry.id) messageEntryIds.set(msg, entry.id);
+		}
+		return collected;
+	};
+
 	// Messages to summarize (will be discarded after summary)
-	const messagesToSummarize: AgentMessage[] = [];
-	for (let i = boundaryStart; i < historyEnd; i++) {
-		const msg = getMessageFromEntry(pathEntries[i]);
-		if (msg) messagesToSummarize.push(msg);
-	}
+	const messagesToSummarize = collectMessages(boundaryStart, historyEnd);
 
 	// Messages for turn prefix summary (if splitting a turn)
-	const turnPrefixMessages: AgentMessage[] = [];
-	if (cutPoint.isSplitTurn) {
-		for (let i = cutPoint.turnStartIndex; i < cutPoint.firstKeptEntryIndex; i++) {
-			const msg = getMessageFromEntry(pathEntries[i]);
-			if (msg) turnPrefixMessages.push(msg);
-		}
-	}
+	const turnPrefixMessages = cutPoint.isSplitTurn
+		? collectMessages(cutPoint.turnStartIndex, cutPoint.firstKeptEntryIndex)
+		: [];
 
 	// Messages kept after compaction (recent history)
-	const recentMessages: AgentMessage[] = [];
-	for (let i = cutPoint.firstKeptEntryIndex; i < boundaryEnd; i++) {
-		const msg = getMessageFromEntry(pathEntries[i]);
-		if (msg) recentMessages.push(msg);
-	}
+	const recentMessages = collectMessages(cutPoint.firstKeptEntryIndex, boundaryEnd);
 	// Nothing to summarize means compaction would be a no-op.
 	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) {
 		return undefined;
@@ -2087,6 +2253,7 @@ export function prepareCompaction(
 		fileOps,
 		settings,
 		tokenCorrection: { ratio: appliedRatio, keepRecentTokensCorrected },
+		messageEntryIds,
 	};
 }
 
@@ -2148,6 +2315,9 @@ export async function compact(
 		remoteEndpoint: settings.remoteEnabled === false ? undefined : settings.remoteEndpoint,
 		remoteEndpointMaxTokens: settings.remoteEndpointMaxTokens === true,
 		remoteInstructions: options?.remoteInstructions,
+		remoteSystemPrompt: options?.remoteSystemPrompt,
+		buildProviderContext: options?.buildProviderContext,
+		isUserAuthored: options?.isUserAuthored,
 		initiatorOverride: options?.initiatorOverride,
 		maintenanceCall: options?.maintenanceCall,
 		metadata: options?.metadata,
@@ -2179,47 +2349,153 @@ export async function compact(
 			previousRemoteCompaction?.provider === model.provider
 				? previousRemoteCompaction.replacementHistory
 				: undefined;
-		const remoteHistory = buildOpenAiNativeHistory(
-			(summaryOptions.convertToLlm ?? convertToLlm)(remoteMessages),
-			model,
-			previousReplacementHistory,
-		);
-		if (remoteHistory.length > 0) {
-			try {
-				const remote = await requestOpenAiRemoteCompaction(
+		const convertMessages = summaryOptions.convertToLlm ?? convertToLlm;
+		const isUserAuthored =
+			summaryOptions.isUserAuthored ?? ((message: AgentMessage): boolean => message.role === "user");
+		const authoredMessages = model.provider === "openai-codex" ? remoteMessages.filter(isUserAuthored) : [];
+		const retainedUserMessages = model.provider === "openai-codex" ? convertMessages(authoredMessages) : undefined;
+		const retainedUserTurnIds =
+			retainedUserMessages && retainedUserMessages.length === authoredMessages.length
+				? authoredMessages.map(message => preparation.messageEntryIds?.get(message))
+				: undefined;
+		const previousReplacementHistoryEntryIds =
+			previousRemoteCompaction?.provider === model.provider
+				? previousRemoteCompaction.retainedUserEntryIds
+				: undefined;
+		const remoteInstructions = summaryOptions.remoteInstructions ?? SUMMARIZATION_SYSTEM_PROMPT;
+		const requestOptions = {
+			authCredentialType: options?.authCredentialType,
+			endpointConfiguration: summaryOptions.endpointConfiguration,
+			...(summaryOptions.sessionId ? { sessionId: summaryOptions.sessionId } : {}),
+			...(retainedUserMessages ? { retainedUserMessages } : {}),
+			...(retainedUserTurnIds ? { retainedUserTurnIds } : {}),
+			...(previousReplacementHistory ? { previousReplacementHistory } : {}),
+			...(previousReplacementHistoryEntryIds
+				? { previousReplacementHistoryEntryIds: previousReplacementHistoryEntryIds }
+				: {}),
+			...(summaryOptions.onPayload ? { onPayload: summaryOptions.onPayload } : {}),
+			...(summaryOptions.turnReasoning ? { turnReasoning: summaryOptions.turnReasoning } : {}),
+		};
+		try {
+			let remote: OpenAiRemoteCompactionResponse | undefined;
+			if (
+				model.provider === "openai-codex" &&
+				(summaryOptions.buildProviderContext || summaryOptions.remoteSystemPrompt || summaryOptions.tools)
+			) {
+				const previousSummaryMessage =
+					previousSummary !== undefined
+						? createCompactionSummaryMessage(
+								previousSummary,
+								tokensBefore,
+								new Date().toISOString(),
+								undefined,
+								previousReplacementHistory
+									? {
+											type: "openaiResponsesHistory",
+											provider: model.provider,
+											items: previousReplacementHistory,
+										}
+									: undefined,
+							)
+						: undefined;
+				const liveMessages = previousSummaryMessage ? [previousSummaryMessage, ...remoteMessages] : remoteMessages;
+				const builtProviderContext = summaryOptions.buildProviderContext
+					? await summaryOptions.buildProviderContext(liveMessages, [], signal, model, preparation.messageEntryIds)
+					: ({
+							context: {
+								systemPrompt: summaryOptions.remoteSystemPrompt ?? [remoteInstructions],
+								messages: convertMessages(liveMessages),
+								tools: summaryOptions.tools as Context["tools"],
+							} satisfies Context,
+						} satisfies CompactionProviderContext);
+				// Retained users come from the transformed context, never the raw messages, so a
+				// context handler that rewrote or redacted a kept turn is what replay persists.
+				// A builder that omits the optional retention field falls back to transformed
+				// user turns, excluding unchanged non-user-authored context items such as hooks.
+				let transformedRetainedUsers = builtProviderContext.retainedUserMessages;
+				if (!transformedRetainedUsers) {
+					const nonAuthoredKeys = new Map<string, number>();
+					const contentKey = (message: Message): string =>
+						JSON.stringify({ role: message.role, content: message.content });
+					const isUserAuthored =
+						summaryOptions.isUserAuthored ?? ((message: AgentMessage): boolean => message.role === "user");
+					for (const message of liveMessages) {
+						if (isUserAuthored(message)) continue;
+						for (const converted of convertMessages([message])) {
+							const key = contentKey(converted);
+							nonAuthoredKeys.set(key, (nonAuthoredKeys.get(key) ?? 0) + 1);
+						}
+					}
+					transformedRetainedUsers = builtProviderContext.context.messages.filter(message => {
+						if (message.role !== "user") return false;
+						const key = contentKey(message);
+						const remaining = nonAuthoredKeys.get(key) ?? 0;
+						if (remaining > 0) {
+							nonAuthoredKeys.set(key, remaining - 1);
+							return false;
+						}
+						return true;
+					});
+				}
+				// Never infer per-turn provenance from list length: a context handler can
+				// reorder same-count messages. Only the provider context's explicit ids count.
+				const transformedRetainedEntryIds = builtProviderContext.retainedUserMessages
+					? builtProviderContext.retainedUserEntryIds
+					: undefined;
+				const {
+					retainedUserMessages: _rawRetainedUserMessages,
+					retainedUserTurnIds: _rawRetainedUserTurnIds,
+					...liveRequestOptions
+				} = requestOptions;
+				if (builtProviderContext.context.messages.length > 0 || (previousReplacementHistory?.length ?? 0) > 0) {
+					remote = await requestOpenAiRemoteCompaction(model, apiKey, [], remoteInstructions, signal, {
+						...liveRequestOptions,
+						providerContext: builtProviderContext.context,
+						retainedUserMessages: transformedRetainedUsers,
+						...(transformedRetainedEntryIds ? { retainedUserTurnIds: transformedRetainedEntryIds } : {}),
+					});
+				}
+			} else {
+				const remoteHistory = buildOpenAiNativeHistory(
+					convertMessages(remoteMessages),
 					model,
-					apiKey,
-					remoteHistory,
-					summaryOptions.remoteInstructions ?? SUMMARIZATION_SYSTEM_PROMPT,
-					signal,
-					{
-						authCredentialType: options?.authCredentialType,
-						endpointConfiguration: summaryOptions.endpointConfiguration,
-					},
+					previousReplacementHistory,
 				);
+				if (remoteHistory.length > 0) {
+					remote = await requestOpenAiRemoteCompaction(
+						model,
+						apiKey,
+						remoteHistory,
+						remoteInstructions,
+						signal,
+						requestOptions,
+					);
+				}
+			}
+			if (remote) {
 				preserveData = withOpenAiRemoteCompactionPreserveData(preserveData, remote);
 				summaryOptions.remoteCompactionFallbackHealth?.recordRemoteCompactionFallback({
 					kind: "success",
 					model: model.id,
 					provider: model.provider,
 				});
-			} catch (err) {
-				if (signal?.aborted || isAbortError(err)) throw err;
-				const error = err instanceof Error ? err.message : String(err);
-				if (summaryOptions.remoteCompactionFallbackHealth) {
-					summaryOptions.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
-						kind: "fallback",
-						error,
-						model: model.id,
-						provider: model.provider,
-					});
-				} else {
-					logger.warn("OpenAI remote compaction failed, falling back to local summarization", {
-						error,
-						model: model.id,
-						provider: model.provider,
-					});
-				}
+			}
+		} catch (err) {
+			if (signal?.aborted || isAbortError(err)) throw err;
+			const error = err instanceof Error ? err.message : String(err);
+			if (summaryOptions.remoteCompactionFallbackHealth) {
+				summaryOptions.remoteCompactionFallbackHealth.recordRemoteCompactionFallback({
+					kind: "fallback",
+					error,
+					model: model.id,
+					provider: model.provider,
+				});
+			} else {
+				logger.warn("OpenAI remote compaction failed, falling back to local summarization", {
+					error,
+					model: model.id,
+					provider: model.provider,
+				});
 			}
 		}
 	}
@@ -2578,6 +2854,17 @@ async function generateTurnPrefixSummary(
 		},
 	];
 
+	let payloadHookError: unknown;
+	const onPayload: SimpleStreamOptions["onPayload"] = options?.onPayload
+		? async (payload, payloadModel, scope, payloadSignal) => {
+				try {
+					return await options.onPayload!(payload, payloadModel, scope, payloadSignal);
+				} catch (error) {
+					payloadHookError = error;
+					throw error;
+				}
+			}
+		: undefined;
 	const response = await instrumentedCompleteSimple(
 		model,
 		{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
@@ -2595,10 +2882,12 @@ async function generateTurnPrefixSummary(
 			preferWebsockets: options?.preferWebsockets,
 			endpointConfiguration: options?.endpointConfiguration,
 			authCredentialType: options?.authCredentialType,
+			onPayload,
 		},
 		{ telemetry: options?.telemetry, oneshotKind: "compaction_turn_prefix" },
 	);
 
+	if (payloadHookError !== undefined) throw payloadHookError;
 	if (response.stopReason === "error") {
 		const Failure = isSummarizationRefusalResponse(response) ? SummarizationRefusedError : SummarizationProviderError;
 		throw new Failure("Turn prefix summarization", response);

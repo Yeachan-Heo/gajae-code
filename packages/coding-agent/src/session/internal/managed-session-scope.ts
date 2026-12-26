@@ -65,6 +65,26 @@ type NativeManagedScope = Pick<
 	| "verifyOwnerOnlyPathSecurityExpected"
 >;
 
+let realApplyOwnerOnlyPathSecurity: unknown;
+let realVerifyOwnerOnlyPathSecurity: unknown;
+
+function isUnmockedNativeFn(fn: unknown): boolean {
+	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
+}
+
+function applyIncludesVerifyOnPosix(native: NativeManagedScope): boolean {
+	if (process.platform !== "darwin" && process.platform !== "linux") return false;
+	const applyFn = native.applyOwnerOnlyPathSecurity;
+	const verifyFn = native.verifyOwnerOnlyPathSecurity;
+	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
+	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
+		realApplyOwnerOnlyPathSecurity = applyFn;
+		realVerifyOwnerOnlyPathSecurity = verifyFn;
+		return true;
+	}
+	return false;
+}
+
 function nativeScope(): NativeManagedScope {
 	return require("@gajae-code/natives") as NativeManagedScope;
 }
@@ -758,7 +778,8 @@ function reapplyOwnerOnlyManagedTree(directory: string): void {
 
 /** Apply and verify owner-only mode/ACL; throw mode_mismatch (or native code) on failure. */
 function assertOwnerOnlyApplied(pathname: string, kind: "directory" | "file"): void {
-	const applied = nativeScope().applyOwnerOnlyPathSecurity(pathname, kind);
+	const native = nativeScope();
+	const applied = native.applyOwnerOnlyPathSecurity(pathname, kind);
 	if (!applied || typeof applied !== "object" || (applied as { ok?: unknown }).ok !== true) {
 		const code =
 			applied && typeof applied === "object" && typeof (applied as { code?: unknown }).code === "string"
@@ -766,7 +787,8 @@ function assertOwnerOnlyApplied(pathname: string, kind: "directory" | "file"): v
 				: "mode_mismatch";
 		throw new Error(code);
 	}
-	const verified = nativeScope().verifyOwnerOnlyPathSecurity(pathname, kind);
+	if (applyIncludesVerifyOnPosix(native)) return;
+	const verified = native.verifyOwnerOnlyPathSecurity(pathname, kind);
 	if (!verified || typeof verified !== "object" || (verified as { ok?: unknown }).ok !== true) {
 		const code =
 			verified && typeof verified === "object" && typeof (verified as { code?: unknown }).code === "string"
