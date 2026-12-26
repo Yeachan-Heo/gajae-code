@@ -208,6 +208,8 @@ import {
 	ManagedTreeRemovalError,
 	managedDirectoryRoot,
 	mayCleanManagedTreeStaging,
+	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 	retainManagedDirectoryAuthority,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
@@ -2752,7 +2754,10 @@ function isDiskFull(error: unknown): boolean {
 }
 
 /** Whether two transcript identities name the same file state. */
-function sameSessionStorageStat(left: SessionStorageStat, right: SessionStorageStat): boolean {
+function sameSessionStorageStat(
+	left: SessionStorageStat | ManagedFileIdentity,
+	right: SessionStorageStat | ManagedFileIdentity,
+): boolean {
 	return (
 		left.dev === right.dev &&
 		left.ino === right.ino &&
@@ -11792,7 +11797,7 @@ export class SessionManager {
 	 * missing-file and empty-transcript outcomes of `#initSessionFile`. Callers refuse a
 	 * staged rollback candidate before calling.
 	 */
-	async #initializeFreshTranscriptAt(resolvedSessionFile: string): Promise<void> {
+	async #initializeFreshTranscriptAt(resolvedSessionFile: string, exclusiveStaging = false): Promise<void> {
 		const fresh = this.#freshSessionState(undefined, resolvedSessionFile);
 		const prepared = this.#prepareFreshSessionTransition(fresh, "memory-fallback");
 		this.#applyFreshSessionMetadata(fresh);
@@ -11801,7 +11806,33 @@ export class SessionManager {
 		// Before the breadcrumb, the first write: a factory's claim refuses here in enforce.
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(fresh.sessionId);
 		this.#writeTerminalBreadcrumb(resolvedSessionFile);
-		await this.#rewriteFile();
+		if (exclusiveStaging) {
+			const store = this.#stagedPublication?.managedStagingStore;
+			const name = path.basename(resolvedSessionFile);
+			const bytes = Buffer.from(
+				`${JSON.stringify(prepareEntryForPersistenceSync(fresh.header, this.#blobStore))}\n`,
+			);
+			this.#ownershipClaims.checkWrite("open create");
+			SessionManagerTestHooks.beforeStrictMissingCheck?.(resolvedSessionFile, this.#storage);
+			const created = store
+				? store.publishNewFileSync(name, bytes)
+				: publishManagedFileNoReplaceSync(resolvedSessionFile, bytes);
+			const published = store ? store.readExpected(name) : captureManagedFileNoFollow(resolvedSessionFile);
+			if (!published || !sameManagedTranscript(published.identity, created) || !published.bytes.equals(bytes))
+				throw new Error("staged_session_identity_changed");
+			if (store) this.#managedPersistExpectedIdentity = published.identity;
+			else
+				this.#rememberPlainTranscriptStat(
+					resolvedSessionFile,
+					plainTranscriptStatFromIdentity(published.identity),
+					published.identity.sha256,
+				);
+			if (store) this.#publishCommitMarkerFromCurrentTranscriptSync();
+			if (this.#effectiveSessionMemoryMode() !== "off") {
+				this.#buildDisposableSidecars(this.#fileEntries);
+				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
+			}
+		} else await this.#rewriteFile();
 		this.#flushed = true;
 		this.#ensuredOnDisk = true;
 	}
@@ -26053,27 +26084,21 @@ export class SessionManager {
 		};
 		assertTranscriptAbsent();
 		const attempt = await parent.createAttemptStaging(staged.attemptId);
-		let initializingTranscript = false;
 		try {
 			// Issuance reserves only the artifact root. A transcript that appeared while
 			// waiting belongs to another writer and must never enter discardStaged.
 			assertTranscriptAbsent();
-			initializingTranscript = true;
-			try {
-				await this.#initSessionFile(staged.stagedSessionFile, true);
-			} finally {
-				// Initializing a transcript resets artifact authority. Bind the issued
-				// attempt afterwards, including for cleanup of a failed initialization.
-				this.adoptArtifactManager(attempt, parent);
-			}
+			await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
+			this.adoptArtifactManager(attempt, parent);
 			staged.managedParentStore?.assertBound();
 			return this;
 		} catch (error) {
 			try {
-				if (initializingTranscript) await this.discardStaged();
-				else await attempt.discardAttemptStaging();
+				// No successful handoff: never infer authority to delete a transcript
+				// from the fact that initialization started, even on a late error.
+				await attempt.discardAttemptStaging();
 			} catch (cleanupError) {
-				if (!initializingTranscript && isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
+				if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
 				throw new AggregateError(
 					[toError(error), toError(cleanupError)],
 					"Staged session open and cleanup both failed.",
@@ -26329,29 +26354,36 @@ export class SessionManager {
 				captureCleanupError(error);
 			}
 		}
-		if (staged.managedParentStore) {
-			const stagedName = path.basename(staged.stagedSessionFile);
-			try {
-				const stagingStore = staged.managedStagingStore;
-				if (stagingStore) {
-					const expected = stagingStore.readExpected(stagedName);
-					if (expected) stagingStore.removeExpected(stagedName, expected);
-				}
-			} catch (error) {
-				captureCleanupError(error);
-			}
-			// The directory is shared by concurrent attempts. Neither a new name nor a
-			// protocol-looking suffix grants authority to remove a sibling's recovery files.
-		} else {
-			try {
-				await fs.promises.rm(staged.stagedSessionFile, { force: true });
-			} catch (error) {
-				captureCleanupError(error);
-			}
+		try {
+			this.#removeIssuedTranscript();
+		} catch (error) {
+			captureCleanupError(error);
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
 	}
+	#removeIssuedTranscript(): void {
+		const staged = this.#stagedPublication!;
+		const file = staged.stagedSessionFile;
+		const store = staged.managedStagingStore;
+		if (!store && !fs.lstatSync(file, { throwIfNoEntry: false })) return;
+		const current = store ? store.readExpected(path.basename(file)) : captureManagedFileNoFollow(file);
+		if (!current) return;
+		// Reuse the last successful write's baseline, never the current name alone.
+		const plain = this.#plainKnownTranscriptStat;
+		const expected = store
+			? this.#managedPersistExpectedIdentity
+			: plain?.sessionFile === path.resolve(file)
+				? plain.stat
+				: undefined;
+		if (!expected || !sameSessionStorageStat(current.identity, expected))
+			throw new Error("staged_session_identity_changed");
+		const digest = store ? this.#managedPersistExpectedIdentity?.sha256 : plain?.sha256;
+		if (digest && current.identity.sha256 !== digest) throw new Error("staged_session_identity_changed");
+		if (store) store.removeExpected(path.basename(file), current);
+		else removePublishedFileExpected(file, current.identity);
+	}
+
 	async commitStagedNestedManaged(): Promise<void> {
 		return this.commitStaged();
 	}

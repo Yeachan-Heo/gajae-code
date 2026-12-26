@@ -1,5 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { Dirent } from "node:fs";
+import * as fs from "node:fs";
 import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +12,7 @@ import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import * as sdkModule from "../src/sdk";
 import { ArtifactManager } from "../src/session/artifacts";
-import { ManagedTreeMoveOutcomeError } from "../src/session/internal/managed-session-storage";
+import { ManagedTreeMoveOutcomeError, ManagedTreeRemovalError } from "../src/session/internal/managed-session-storage";
 import { resolveResumableSession, SessionManager } from "../src/session/session-manager";
 import {
 	type AutoroutingPreflightFailure,
@@ -134,7 +135,11 @@ function retryCode(failure: AutoroutingPreflightFailure): AutoroutingAttemptCode
 	return "unclassified_terminal";
 }
 
-async function snapshotTree(root: string, skipStaging = false, staging?: HarnessContext): Promise<string> {
+async function snapshotTree(
+	root: string,
+	skipStaging = false,
+	staging?: Pick<HarnessContext, "stagingRoot" | "discardedTranscripts">,
+): Promise<string> {
 	const entries: string[] = [];
 	const walk = async (directory: string, relative: string): Promise<void> => {
 		let children: Dirent[];
@@ -331,7 +336,11 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			if (stagedId !== undefined)
 				manager.appendMessage({ role: "user", content: `artifact://${stagedId}`, timestamp: Date.now() });
 		}
-		if (ctx.managed && (durable.kind === "rename_failure" || durable.kind === "failure")) {
+		if (
+			durable.kind === "failure" ||
+			durable.kind === "reservation_failure" ||
+			(ctx.managed && durable.kind === "rename_failure")
+		) {
 			await manager.flush();
 			const transcript = manager.getSessionFile();
 			if (!transcript) throw new Error("missing staged transcript");
@@ -388,7 +397,6 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			break;
 		}
 		if (durable.kind === "failure") {
-			if (!ctx.managed) await manager.flush();
 			await manager.discardStaged();
 			await manager.discardStaged();
 			const code = retryCode(durable.failure);
@@ -402,7 +410,21 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			continue;
 		}
 		if (durable.kind === "rename_failure") {
-			await expect(manager.commitStaged()).rejects.toThrow();
+			// Remapping can replace the transcript, so identify it at the move boundary.
+			const publish = native.renameNoReplacePath;
+			const hook = spyOn(native, "renameNoReplacePath").mockImplementation((...args) => {
+				if (args[1] === ctx.finalPath) {
+					const file = fs.lstatSync(args[0], { bigint: true });
+					ctx.discardedTranscripts = new Set([`${file.dev}:${file.ino}`]);
+				}
+				return publish(...args);
+			});
+			try {
+				await expect(manager.commitStaged()).rejects.toThrow();
+				expect(ctx.discardedTranscripts?.size).toBe(1);
+			} finally {
+				hook.mockRestore();
+			}
 			await manager.discardStaged();
 			attempts.push({ selector: script.selector, phase: "durable", code: "post_acceptance_failure" });
 			const after = await residueSnapshot(ctx);
@@ -545,6 +567,8 @@ describe("autorouting preflight contract", () => {
 			const controller = new AbortController();
 			const release = Promise.withResolvers<void>();
 			const jobs = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: async () => {} });
+			const stagingRoot = path.join(root, ".staging");
+			const discardedTranscripts = new Set<string>();
 			const retiring = Promise.withResolvers<void>();
 			const finish = Promise.withResolvers<void>();
 			const rename = native.renameNoReplacePathAsync;
@@ -562,6 +586,9 @@ describe("autorouting preflight contract", () => {
 				if (memory) {
 					retiring.resolve();
 					await finish.promise;
+				} else {
+					const file = await stat(path.join(stagingRoot, "cancel-issue.jsonl"), { bigint: true });
+					discardedTranscripts.add(`${file.dev}:${file.ino}`);
 				}
 				await discard.call(this);
 			});
@@ -615,7 +642,10 @@ describe("autorouting preflight contract", () => {
 				await completion;
 				expect(cleanup).toHaveBeenCalledTimes(1);
 				expect(await readdir(path.join(parent.dir, ".staging"))).toEqual([]);
-				if (!memory) expect(await readdir(path.join(root, ".staging"))).toEqual([]);
+				if (!memory) {
+					expect(discardedTranscripts.size).toBe(1);
+					expect(await snapshotTree(stagingRoot, false, { stagingRoot, discardedTranscripts })).toBe("[]");
+				}
 			} finally {
 				release.resolve();
 				finish.resolve();
@@ -1141,7 +1171,33 @@ describe("autorouting preflight contract", () => {
 			try {
 				if (process.platform === "linux")
 					await expect(staged.discardAttemptStaging()).rejects.toThrow("cleanup_pending");
-				else await staged.discardAttemptStaging();
+				else {
+					const target = path.join(parent.dir, ".staging", "managed-reservation");
+					const before = await stat(target, { bigint: true });
+					const leaf = `${candidateId}.tool.log`;
+					const payload = await stat(path.join(target, leaf), { bigint: true });
+					try {
+						await staged.discardAttemptStaging();
+					} catch (error) {
+						if (!(error instanceof ManagedTreeRemovalError) || error.outcome?.route !== "exact") throw error;
+						expect(error.outcome.result).toMatchObject({
+							ok: false,
+							code: "cleanup_pending",
+							payloadDurable: true,
+							detachedPath: `${target}.removing`,
+						});
+						const detached = await stat(`${target}.removing`, { bigint: true });
+						expect([detached.dev, detached.ino]).toEqual([before.dev, before.ino]);
+						const scrubbed = await stat(path.join(`${target}.removing`, leaf), { bigint: true });
+						expect([scrubbed.dev, scrubbed.ino, scrubbed.size, scrubbed.nlink]).toEqual([
+							payload.dev,
+							payload.ino,
+							0n,
+							1n,
+						]);
+					}
+					await expect(stat(target)).rejects.toMatchObject({ code: "ENOENT" });
+				}
 			} finally {
 				removeSpy.mockRestore();
 			}
