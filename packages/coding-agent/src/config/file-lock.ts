@@ -1197,12 +1197,27 @@ export function isLockInfoChangingError(error: unknown): boolean {
  * STATUS_ACCESS_DENIED, so the descriptor must never stay open across an await, where
  * its lifetime would depend on this process's event-loop latency.
  */
-function readLockInfoFileWithoutYielding(infoPath: string, expected: LockInfoFileState): Buffer | null {
+function readLockInfoFileWithoutYielding(
+	infoPath: string,
+	expected: LockInfoFileState,
+	staging: boolean,
+): Buffer | null {
+	// Bound every staging observation, including the re-reads during exact removal.
+	if (staging && expected.size > BigInt(MAX_FILE_LOCK_REMOVAL_RECORD_BYTES)) return null;
 	const fd = fsSync.openSync(infoPath, LOCK_INFO_OPEN_FLAGS);
 	try {
 		const opened = lockInfoFileState(fsSync.fstatSync(fd, { bigint: true }));
 		if (!opened || !sameLockInfoFileState(expected, opened)) return null;
-		const bytes = fsSync.readFileSync(fd);
+		let bytes: Buffer;
+		if (staging) {
+			// A concurrent append must not turn a small stat into an unbounded read.
+			bytes = Buffer.alloc(Number(opened.size) + 1);
+			const count = fsSync.readSync(fd, bytes, 0, bytes.length, 0);
+			if (count !== bytes.length - 1) return null;
+			bytes = bytes.subarray(0, count);
+		} else {
+			bytes = fsSync.readFileSync(fd);
+		}
 		const afterRead = lockInfoFileState(fsSync.fstatSync(fd, { bigint: true }));
 		if (!afterRead || !sameLockInfoFileState(expected, afterRead)) return null;
 		return bytes;
@@ -1220,7 +1235,8 @@ async function readLockInfoObservation(lockPath: string): Promise<LockInfoObserv
 		const initial = await lockInfoPathState(lockPath);
 		if (!initial) return null;
 		const ownerPath = path.join(lockPath, ...initial.ownerRelativePath.split("/"));
-		const bytes = readLockInfoFileWithoutYielding(ownerPath, initial.file);
+		const staging = fileLockStagingOwner(path.basename(lockPath)) !== null;
+		const bytes = readLockInfoFileWithoutYielding(ownerPath, initial.file, staging);
 		if (!bytes) return null;
 		// The descriptor's file kept the initial identity throughout the read; the path
 		// must still name that same root and file afterwards.
@@ -4655,7 +4671,12 @@ export async function withFileLock<T>(
 }
 
 type FileLockStagingIdentity = { kind: "process_incarnation" | "start_time"; value: string };
-type FileLockStagingOwner = { pid: number; identity?: FileLockStagingIdentity; ownerHostIdHash?: string };
+type FileLockStagingOwner = {
+	pid: number;
+	identity?: FileLockStagingIdentity;
+	ownerHostIdHash?: string;
+	legacy: boolean;
+};
 
 const FILE_LOCK_STAGING_UNVERIFIED_GRACE_MS = 60_000;
 const FILE_LOCK_STAGING_REAPER_BATCH_SIZE = 64;
@@ -4680,16 +4701,55 @@ function fileLockStagingOwner(name: string): FileLockStagingOwner | null {
 	const pid = Number(match[1]);
 	if (!Number.isSafeInteger(pid)) return null;
 	const ownerHostIdHash = match[2];
-	if (!current) return { pid, ...(ownerHostIdHash === undefined ? {} : { ownerHostIdHash }) };
+	if (!current) {
+		return { pid, legacy: true, ...(ownerHostIdHash === undefined ? {} : { ownerHostIdHash }) };
+	}
 	const encodedIdentity = current[3] ?? "";
 	return {
 		pid,
+		legacy: false,
 		...(ownerHostIdHash === undefined ? {} : { ownerHostIdHash }),
 		identity: {
 			kind: encodedIdentity.startsWith("i") ? "process_incarnation" : "start_time",
 			value: encodedIdentity.slice(1),
 		},
 	};
+}
+
+/**
+ * A legacy hostless name cannot prove which host owns its PID. The opportunistic
+ * acquisition reaper classifies these by name and inspects only a bounded batch;
+ * a selected entry is eligible only when its persisted info record proves a current
+ * or previous local host. Unverified entries count toward the batch but a dead
+ * name PID alone never authorizes removal.
+ */
+function fileLockStagingOwnerIsHostlessLegacy(owner: FileLockStagingOwner): boolean {
+	return owner.legacy && owner.ownerHostIdHash === undefined;
+}
+
+/**
+ * A batch-selected hostless legacy name is eligible only when its persisted owner
+ * record proves local host provenance.
+ */
+async function fileLockStagingHostlessLegacyHasLocalOwner(
+	stagingPath: string,
+	ownerHostId: string | undefined,
+	previousOwnerHostIds: readonly string[],
+): Promise<boolean> {
+	if (ownerHostId === undefined) return false;
+	// Opening info can block a live publisher's rename on Windows. This probe only
+	// vetoes reads; inspection must independently recheck liveness and ownership.
+	const pid = fileLockStagingOwnerPid(path.basename(stagingPath));
+	if (pid === null || ownerLiveness(pid) !== "dead") return false;
+	let info: LockInfo | null;
+	try {
+		info = (await readFileLockObservationForGc(stagingPath))?.info ?? null;
+	} catch (error) {
+		logger.debug("Failed to inspect legacy staging owner", { stagingPath, error: String(error) });
+		return false;
+	}
+	if (!info || info.owner_host_id === undefined) return false;
+	return !lockRecordIsForeignHost(info, ownerHostId, previousOwnerHostIds);
 }
 
 function fileLockStagingIdentityHash(identity: string): string {
@@ -4778,6 +4838,110 @@ function fileLockStagingIsOldUnverifiedDirectory(snapshot: NativeDirectoryTreeSn
 	}
 }
 
+async function removeStagedFileLockTransition(
+	transitionPath: string,
+	snapshot: NativeDirectoryTreeSnapshot,
+	ownerHostId: string | undefined,
+	recordedOwner: RemovalTransitionOwnerRecord | null,
+): Promise<{ removed: boolean; reason: string }> {
+	const recordPath = removalRecordPath(transitionPath);
+	if (recordedOwner) {
+		const expectedBytes = JSON.stringify(recordedOwner);
+		const current = await readRemovalTransitionOwnerRecord(transitionPath);
+		if (!current || !sameRemovalRecordBytes(JSON.stringify(current), expectedBytes))
+			return { removed: false, reason: "removal_record_active" };
+		if (localRemovalRecords.get(recordPath)?.inFlight) return { removed: false, reason: "removal_record_busy" };
+		localRemovalRecords.set(recordPath, { bytes: expectedBytes, resumable: true, inFlight: true });
+	} else if (!(await publishRemovalRecord(transitionPath, snapshot, ownerHostId, true))) {
+		// A concurrent remover published its receipt after our absence observation.
+		// The no-replace claim failed, so leave its tree and receipt untouched.
+		return { removed: false, reason: "removal_record_busy" };
+	}
+	const recordBytes = localRemovalRecords.get(recordPath)?.bytes;
+	if (!recordBytes) return { removed: false, reason: "removal_record_busy" };
+	const finish = async (): Promise<{ removed: boolean; reason: string }> => {
+		markLocalRemovalCompleted(transitionPath, recordBytes);
+		await clearRemovalRecord(transitionPath);
+		return { removed: true, reason: "removed" };
+	};
+	try {
+		const removal = nativeFileLockBindings().exactRemoveDirectoryTree(transitionPath, snapshot);
+		if (removal.ok) {
+			return removal.code === undefined && Object.keys(removal).every(key => key === "ok")
+				? await finish()
+				: { removed: false, reason: "cleanup_failed" };
+		}
+		if (removal.code === "not_found" && Object.keys(removal).every(key => key === "ok" || key === "code"))
+			return await finish();
+		const detachedTreeWasDurablyScrubbed =
+			removal.code === "cleanup_pending" &&
+			removal.payloadDurable === true &&
+			removal.detachedPath !== undefined &&
+			sameFileLockPath(removal.detachedPath, transitionPath) &&
+			removal.retainedSuccessorPath === undefined &&
+			removal.retainedPlaceholderPath === undefined &&
+			removal.retainedUnknownPath === undefined &&
+			Object.keys(removal).every(key => ["ok", "code", "payloadDurable", "detachedPath"].includes(key));
+		if (detachedTreeWasDurablyScrubbed) {
+			const removed = await removeDetachedLockQuarantineOnDisk(transitionPath, snapshot.rootDev, snapshot.rootIno);
+			if (removed) return await finish();
+			return { removed: false, reason: "cleanup_pending" };
+		}
+		return { removed: false, reason: removal.code ?? "cleanup_failed" };
+	} finally {
+		markLocalRemovalCompleted(transitionPath, recordBytes);
+	}
+}
+
+type StagedRemovalReceiptInspection =
+	| { ok: true; recordedOwner: RemovalTransitionOwnerRecord | null }
+	| { ok: false; reason: string };
+
+/** Read-only validation of the sibling `.removing.owner` receipt before classifying a transition. */
+async function inspectStagedRemovalReceipt(
+	transitionPath: string,
+	snapshot: NativeDirectoryTreeSnapshot,
+	ownerHostId: string | undefined,
+	previousOwnerHostIds: readonly string[],
+): Promise<StagedRemovalReceiptInspection> {
+	const recordPath = removalRecordPath(transitionPath);
+	let recordExists: boolean;
+	try {
+		await fs.lstat(recordPath);
+		recordExists = true;
+	} catch (error) {
+		if (isEnoent(error)) recordExists = false;
+		else if (isLockInfoChangingError(error)) return { ok: false, reason: "removal_record_busy" };
+		else return { ok: false, reason: "removal_record_unreadable" };
+	}
+	let recordedOwner: RemovalTransitionOwnerRecord | null = null;
+	if (recordExists) {
+		// A malformed/symlinked/oversized/multiply-linked record fails the bounded
+		// reader; it still exists, so never treat it as an ownerless transition.
+		recordedOwner = await readRemovalTransitionOwnerRecord(transitionPath);
+		if (!recordedOwner) return { ok: false, reason: "removal_record_unreadable" };
+		if (recordedOwner.rootDev !== snapshot.rootDev || recordedOwner.rootIno !== snapshot.rootIno)
+			return { ok: false, reason: "removal_owner_mismatch" };
+		if (
+			await retainedRemovalRecordIsForeignHost(
+				transitionPath,
+				recordedOwner.owner,
+				FILE_LOCK_STAGING_UNVERIFIED_GRACE_MS,
+				ownerHostId,
+				previousOwnerHostIds,
+			)
+		)
+			return { ok: false, reason: "removal_owner_foreign_host" };
+		if (isLocalRemovalInFlight(transitionPath, recordedOwner)) return { ok: false, reason: "removal_record_busy" };
+		if (
+			!isResumableLocalRemoval(transitionPath, recordedOwner) &&
+			(ownerIsAlive(recordedOwner.owner) || ownerLiveness(recordedOwner.owner.pid) === "unknown")
+		)
+			return { ok: false, reason: "removal_owner_active" };
+	}
+	return { ok: true, recordedOwner };
+}
+
 /** Observe identity before probing; neither a replacement nor a symlink inherits the verdict. */
 export async function inspectFileLockStagingDir(
 	stagingPath: string,
@@ -4861,6 +5025,10 @@ export async function inspectFileLockStagingDir(
 		)
 			return kept;
 		pid = observation.info.pid;
+		// GC bypasses acquisition's legacy prefilter. Require host proof on the
+		// observed generation itself, even when the local PID is dead.
+		if (fileLockStagingOwnerIsHostlessLegacy(nameOwner) && observation.info.owner_host_id === undefined)
+			return { ...kept, pid, reason: "unverified_staging_directory" };
 		if (
 			nameOwner.ownerHostIdHash !== undefined &&
 			(observation.info.owner_host_id === undefined ||
@@ -4875,8 +5043,8 @@ export async function inspectFileLockStagingDir(
 		// the directory and its empty info file, if any, have been unchanged long
 		// enough for an interrupted publisher to be safely distinguished from a
 		// slow or paused live owner. The staging name must also prove its host,
-		// because the PID in a foreign host's name has no local liveness meaning.
-		// Non-empty malformed info remains fail-closed.
+		// because the PID in a foreign or hostless name has no local liveness
+		// meaning. Non-empty malformed info remains fail-closed.
 		if (!nameHostIdentityIsLocal || !fileLockStagingIsOldUnverifiedDirectory(captured.snapshot))
 			return { ...kept, pid: namePid, reason: "unverified_staging_directory" };
 		pid = namePid;
@@ -4891,28 +5059,23 @@ export async function inspectFileLockStagingDir(
 		removed: false,
 		reason: observation ? `file_lock_staging_owner_${status}` : `unverified_staging_directory_owner_${status}`,
 	};
-	if (status !== "dead" || !remove) return result;
-	if (path.basename(canonical).endsWith(FILE_LOCK_STAGING_REMOVING_SUFFIX)) {
-		const removal = await exactRemoveLockTree(canonical, captured.snapshot);
-		if (removal.ok || removal.code === "not_found") return { ...result, removed: true, reason: "removed" };
-		const detachedTreeWasDurablyScrubbed =
-			removal.code === "cleanup_pending" &&
-			removal.payloadDurable === true &&
-			removal.detachedPath !== undefined &&
-			sameFileLockPath(removal.detachedPath, canonical) &&
-			removal.retainedSuccessorPath === undefined &&
-			removal.retainedPlaceholderPath === undefined &&
-			removal.retainedUnknownPath === undefined &&
-			Object.keys(removal).every(key => ["ok", "code", "payloadDurable", "detachedPath"].includes(key));
-		if (detachedTreeWasDurablyScrubbed) {
-			const removed = await removeDetachedLockQuarantineOnDisk(
-				canonical,
-				captured.snapshot.rootDev,
-				captured.snapshot.rootIno,
-			);
-			return { ...result, removed, reason: removed ? "removed" : "cleanup_pending" };
-		}
-		return { ...result, reason: removal.code ?? "cleanup_failed" };
+	if (status !== "dead") return result;
+	const isRemovalTransition = path.basename(canonical).endsWith(FILE_LOCK_STAGING_REMOVING_SUFFIX);
+	let recordedOwner: RemovalTransitionOwnerRecord | null = null;
+	if (isRemovalTransition) {
+		const receipt = await inspectStagedRemovalReceipt(
+			canonical,
+			captured.snapshot,
+			ownerHostId,
+			previousOwnerHostIds,
+		);
+		if (!receipt.ok) return { ...result, status: "unknown", reason: receipt.reason };
+		recordedOwner = receipt.recordedOwner;
+	}
+	if (!remove) return result;
+	if (isRemovalTransition) {
+		const removal = await removeStagedFileLockTransition(canonical, captured.snapshot, ownerHostId, recordedOwner);
+		return { ...result, removed: removal.removed, reason: removal.reason };
 	}
 	if (observation) {
 		const removal = await removeFileLockDirForGc(canonical, observation.info, observation.identity);
@@ -4920,6 +5083,56 @@ export async function inspectFileLockStagingDir(
 	}
 	const removal = await removeVerifiedLockDirWithoutNative(canonical, captured.snapshot);
 	return { ...result, removed: removal === "removed", reason: removal };
+}
+
+/** Allocate the bounded reaper batch fairly so neither candidate queue starves. */
+function fileLockStagingReaperBatchLimits(
+	qualifiedCount: number,
+	hostlessCount: number,
+): { qualified: number; hostless: number } {
+	const total = Math.min(FILE_LOCK_STAGING_REAPER_BATCH_SIZE, qualifiedCount + hostlessCount);
+	if (qualifiedCount === 0) return { qualified: 0, hostless: total };
+	if (hostlessCount === 0) return { qualified: total, hostless: 0 };
+	const hostless = Math.min(
+		hostlessCount,
+		total - 1,
+		Math.max(1, Math.floor((total * hostlessCount) / (qualifiedCount + hostlessCount))),
+	);
+	const qualified = Math.min(qualifiedCount, total - hostless);
+	return { qualified, hostless: Math.min(hostlessCount, total - qualified) };
+}
+
+/** Select at most `limit` entries, advancing the existing per-queue rotating cursor. */
+function fileLockStagingReaperBatchSlice(cursorKey: string, candidates: readonly string[], limit: number): string[] {
+	const inspected = Math.min(candidates.length, limit);
+	if (inspected <= 0) {
+		fileLockStagingReaperCursors.delete(cursorKey);
+		return [];
+	}
+	if (candidates.length <= inspected) {
+		fileLockStagingReaperCursors.delete(cursorKey);
+		return candidates.slice();
+	}
+	let startIndex = 0;
+	const cursor = fileLockStagingReaperCursors.get(cursorKey);
+	if (cursor !== undefined) {
+		const nextIndex = candidates.findIndex(entry => entry > cursor);
+		if (nextIndex >= 0) startIndex = nextIndex;
+	} else {
+		startIndex = crypto.randomInt(candidates.length);
+	}
+	const selected: string[] = [];
+	for (let index = 0; index < inspected; index++) {
+		const entry = candidates[(startIndex + index) % candidates.length]!;
+		selected.push(entry);
+		fileLockStagingReaperCursors.delete(cursorKey);
+		fileLockStagingReaperCursors.set(cursorKey, entry);
+		if (fileLockStagingReaperCursors.size > FILE_LOCK_STAGING_REAPER_MAX_CURSORS) {
+			const oldestKey = fileLockStagingReaperCursors.keys().next().value;
+			if (oldestKey !== undefined) fileLockStagingReaperCursors.delete(oldestKey);
+		}
+	}
+	return selected;
 }
 
 /** Bounded opportunistic cleanup; the acquisition caller treats failures as diagnostic only. */
@@ -4934,36 +5147,41 @@ export async function reapOrphanedLockStagingDirs(
 	const parent = path.dirname(lockPath);
 	const prefix = `${path.basename(lockPath)}.pending.`;
 	const boundedPrefix = `.gjc-lock-${crypto.createHash("sha256").update(path.basename(lockPath)).digest("hex")}.pending.`;
-	const candidates = (await fs.readdir(parent))
-		.filter(
-			entry =>
-				(entry.startsWith(prefix) || entry.startsWith(boundedPrefix)) && fileLockStagingOwnerPid(entry) !== null,
-		)
-		.sort();
-	if (candidates.length <= FILE_LOCK_STAGING_REAPER_BATCH_SIZE) fileLockStagingReaperCursors.delete(lockPath);
-	let startIndex = 0;
-	if (candidates.length > FILE_LOCK_STAGING_REAPER_BATCH_SIZE) {
-		const cursor = fileLockStagingReaperCursors.get(lockPath);
-		if (cursor !== undefined) {
-			const nextIndex = candidates.findIndex(entry => entry > cursor);
-			if (nextIndex >= 0) startIndex = nextIndex;
-		} else {
-			startIndex = crypto.randomInt(candidates.length);
-		}
+	const previousOwnerHostIds = options.previousOwnerHostIds ?? [];
+	const qualified: string[] = [];
+	const hostless: string[] = [];
+	for (const entry of await fs.readdir(parent)) {
+		if (!entry.startsWith(prefix) && !entry.startsWith(boundedPrefix)) continue;
+		const owner = fileLockStagingOwner(entry);
+		if (!owner) continue;
+		(fileLockStagingOwnerIsHostlessLegacy(owner) ? hostless : qualified).push(entry);
 	}
-	const inspected = Math.min(candidates.length, FILE_LOCK_STAGING_REAPER_BATCH_SIZE);
-	for (let index = 0; index < inspected; index++) {
-		const entry = candidates[(startIndex + index) % candidates.length]!;
-		if (candidates.length > FILE_LOCK_STAGING_REAPER_BATCH_SIZE) {
-			fileLockStagingReaperCursors.delete(lockPath);
-			fileLockStagingReaperCursors.set(lockPath, entry);
-			if (fileLockStagingReaperCursors.size > FILE_LOCK_STAGING_REAPER_MAX_CURSORS) {
-				const oldestPath = fileLockStagingReaperCursors.keys().next().value;
-				if (oldestPath !== undefined) fileLockStagingReaperCursors.delete(oldestPath);
-			}
-		}
+	qualified.sort();
+	hostless.sort();
+	const limits = fileLockStagingReaperBatchLimits(qualified.length, hostless.length);
+	const qualifiedBatch = fileLockStagingReaperBatchSlice(lockPath, qualified, limits.qualified);
+	const hostlessBatch = fileLockStagingReaperBatchSlice(`${lockPath}\u0000hostless`, hostless, limits.hostless);
+	for (const entry of qualifiedBatch) {
 		const result = await inspectFileLockStagingDir(
 			path.join(parent, entry),
+			ownerLiveness,
+			true,
+			options.ownerHostId,
+			options.previousOwnerHostIds,
+		);
+		if (result.removed) summary.removed.push(result.path);
+		else summary.retained.push(result);
+	}
+	for (const entry of hostlessBatch) {
+		const stagingPath = path.join(parent, entry);
+		const hasLocalOwner = await fileLockStagingHostlessLegacyHasLocalOwner(
+			stagingPath,
+			options.ownerHostId,
+			previousOwnerHostIds,
+		);
+		if (!hasLocalOwner) continue;
+		const result = await inspectFileLockStagingDir(
+			stagingPath,
 			ownerLiveness,
 			true,
 			options.ownerHostId,
