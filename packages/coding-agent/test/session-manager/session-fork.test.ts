@@ -4,9 +4,9 @@ import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { TempDir } from "@gajae-code/utils";
 import {
-	type CapturedSessionTranscriptSnapshot,
 	SessionManager,
 	SessionManagerTestHooks,
+	type TranscriptSnapshotHandle,
 } from "../../src/session/session-manager";
 import {
 	FileSessionStorage,
@@ -139,8 +139,8 @@ async function exerciseForkReadbackFailure(options: {
 	const destination = options.kind === "managed" ? SessionManager.managedDestination(root, root) : root;
 	const compacted = options.operation === "forkFrom" || options.operation === "forkFromCapturedBounded";
 	const { session, sourceFile } = await createSourceSession(root, destination, { compacted });
-	let oldSessionFile: string | null = null;
-	let captured: ReturnType<typeof SessionManager.captureTranscriptStrict> | undefined;
+	let oldSessionFile: string | undefined;
+	let handle: TranscriptSnapshotHandle | undefined;
 	let sourceClosed = false;
 	let run: () => Promise<unknown>;
 	if (options.operation === "fork") {
@@ -150,24 +150,22 @@ async function exerciseForkReadbackFailure(options: {
 	} else {
 		await session.close();
 		sourceClosed = true;
-		if (options.operation === "forkFromCaptured" || options.operation === "forkFromCapturedBounded") {
-			captured = SessionManager.captureTranscriptStrict(sourceFile);
+		if (options.operation === "forkFrom") {
+			run = () =>
+				SessionManager.forkFrom(sourceFile, root, destination, new FileSessionStorage(), "copy-retain", "enabled");
+		} else {
+			const captured = SessionManager.captureTranscriptStrict(sourceFile);
 			if (captured.kind !== "captured") throw new Error(`Expected captured transcript: ${captured.reason}`);
+			handle = captured.snapshot;
+			run = () =>
+				SessionManager.forkFromCaptured(
+					captured.snapshot,
+					root,
+					destination,
+					"copy-retain",
+					compacted ? "enabled" : "shadow",
+				);
 		}
-		run =
-			options.operation === "forkFrom"
-				? () =>
-						SessionManager.forkFrom(
-							sourceFile,
-							root,
-							destination,
-							new FileSessionStorage(),
-							"copy-retain",
-							"enabled",
-						)
-				: options.operation === "forkFromCaptured"
-					? () => SessionManager.forkFromCaptured(captured!.snapshot, root, destination)
-					: () => SessionManager.forkFromCaptured(captured!.snapshot, root, destination, "copy-retain", "enabled");
 	}
 	const injection = injectPostPublicationReadbackFailure({ replaceWithSameBytes: options.replacement });
 	try {
@@ -201,7 +199,7 @@ async function exerciseForkReadbackFailure(options: {
 	} finally {
 		injection.renameSpy.mockRestore();
 		injection.openSpy.mockRestore();
-		captured?.snapshot.close();
+		handle?.close();
 		if (!sourceClosed) await session.close();
 	}
 }
@@ -311,7 +309,7 @@ describe("SessionManager fork transcript post-publication failures", () => {
 			let revalidateCalls = 0;
 			let publishedTarget: string | undefined;
 			let replacementBytes: Buffer | undefined;
-			const snapshot: CapturedSessionTranscriptSnapshot = new Proxy(captured.snapshot, {
+			const snapshot: TranscriptSnapshotHandle = new Proxy(captured.snapshot, {
 				get(target, property) {
 					if (property === "revalidate") {
 						return () => {
