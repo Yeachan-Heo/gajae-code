@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Add `getInitialPrefixStats` (`packages/stats/src/db.ts`), `getInitialPrefixDashboardStats`, and `GET /api/stats/initial-prefix` to summarize first-request (`prefix_change = 'initial'`) input token sizes and warm-start rates (`cache_read_tokens > 0`) overall and by model.
+
 ## [0.23.4] - 2026-12-20
 
 ## [0.23.3] - 2026-12-19
