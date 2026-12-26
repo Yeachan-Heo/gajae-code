@@ -317,6 +317,30 @@ test("hosted focus continues beyond 32 pages and follows newly completed output"
 	await f.service.dispose();
 });
 
+test("hosted focus restores a saved selection beyond the first 32-page batch", async () => {
+	const f = await fixture();
+	f.children.get("alpha")!.read = async ({ cursor }) => {
+		const index = cursor === undefined ? 0 : Number(cursor);
+		return {
+			entries: [{ id: `page-${index}`, text: JSON.stringify({ role: "assistant", body: `tail page ${index}` }) }],
+			...(index + 1 < 41 ? { cursor: String(index + 1) } : {}),
+			truncated: index + 1 < 41,
+			retentionGap: false,
+		};
+	};
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	const saved = f.overlay.selectedEntryId;
+	expect(saved).toBeDefined();
+	f.keys("]");
+	await flush();
+	f.keys("[");
+	await flush();
+	expect(f.overlay.selectedEntryId).toBe(saved);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
 test("bounded transcript previews remain readable without losing the subscription", async () => {
 	const f = await fixture();
 	f.children.get("alpha")!.read = async () => ({
