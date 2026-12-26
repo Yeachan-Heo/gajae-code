@@ -9,11 +9,17 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { MANAGED_ARTIFACT_MAX_FILE_BYTES, type ManagedFileSnapshot } from "../sdk/session-readonly/inspection";
+import {
+	canonicalFileId,
+	MANAGED_ARTIFACT_MAX_FILE_BYTES,
+	type ManagedFileSnapshot,
+} from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
+import { artifactFileId, findArtifactFilename } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
-	type ManagedSessionDescendantStore,
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
@@ -41,10 +47,6 @@ function isSafeFilename(filename: string): boolean {
 const MAX_ATTEMPT_ID_LENGTH = 128;
 // Allow races with other writers, but never spin indefinitely on a busy ID namespace.
 const MAX_ID_CLAIM_ATTEMPTS = 64;
-
-function artifactFileId(file: string): string | undefined {
-	return file.endsWith(".meta.json") ? undefined : /^(\d+)\./.exec(file)?.[1];
-}
 
 function observedArtifactId(file: string): number {
 	const match = artifactFileId(file) ?? /^\.artifact-id-(\d+)$/.exec(file)?.[1];
@@ -823,38 +825,57 @@ export class ArtifactManager {
 	}
 
 	async #captureManagedArtifact(id: string): Promise<{
+		store: ManagedSessionDescendantStore;
 		filename: string;
 		size: number;
 		expectedDescriptor: SessionStorageStat;
 	} | null> {
-		if (!this.#store || !/^\d+$/.test(id)) return null;
-		this.#store.assertBound();
+		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		let store = this.#store;
 		let filename: string | undefined;
-		for await (const { name } of await fs.opendir(this.#dir)) {
-			if (artifactFileId(name) !== id) continue;
-			if (filename) throw new Error(`artifact://${id} ambiguous id`);
-			filename = name;
+		if (store) {
+			store.assertBound();
+			filename = await findArtifactFilename(await fs.opendir(this.#dir), id);
+		} else {
+			// Path-backed attempts still require a strict private inventory. Never
+			// reopen a selected name via Bun.file: it would follow a later symlink.
+			const root = fsSync.lstatSync(this.#dir, { bigint: true, throwIfNoEntry: false });
+			if (!root && !this.#dirCreated) return null;
+			if (!root?.isDirectory()) throw new Error("unsafe_staged_artifact");
+			const bound = managedDirectoryRoot(this.#dir);
+			if (bound.dev !== canonicalFileId(root.dev) || bound.ino !== canonicalFileId(root.ino))
+				throw new Error("unsafe_staged_artifact");
+			store = new ManagedSessionDescendantStore(
+				bound,
+				this.#dir,
+				undefined,
+				"default",
+				this.#dir,
+				bound,
+				"read-only",
+			);
+			filename = await findArtifactFilename(await this.#listAttemptFiles(), id);
 		}
-		this.#store.assertBound();
+		store.assertBound();
 		if (!filename) return null;
 		// The name is not authority. Bind this leaf through the store before
 		// reading any bytes, without snapshotting unrelated session outputs.
-		const stat = this.#store.captureArtifactDescriptor(filename);
+		const stat = store.captureArtifactDescriptor(filename);
 		if (!stat) return null;
 		if (!Number.isSafeInteger(stat.size) || stat.size < 0) throw new Error("source_changed");
 		if (stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
-		return { filename, size: stat.size, expectedDescriptor: stat };
+		return { store, filename, size: stat.size, expectedDescriptor: stat };
 	}
 
 	async readRange(id: string, range: ArtifactByteRange = {}): Promise<string> {
-		if (this.#store) {
+		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureManagedArtifact(id);
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
 			const length = Math.max(0, endExclusive - start);
 			let bytes: Uint8Array;
 			if (length <= ARTIFACT_RANGE_READ_CHUNK_BYTES) {
-				bytes = this.#store.readRangeExpectedSync(
+				bytes = artifact.store.readRangeExpectedSync(
 					artifact.filename,
 					start,
 					length,
@@ -865,7 +886,7 @@ export class ArtifactManager {
 				let offset = 0;
 				while (offset < length) {
 					const chunkLength = Math.min(ARTIFACT_RANGE_READ_CHUNK_BYTES, length - offset);
-					const chunk = this.#store.readRangeExpectedSync(
+					const chunk = artifact.store.readRangeExpectedSync(
 						artifact.filename,
 						start + offset,
 						chunkLength,
@@ -888,11 +909,11 @@ export class ArtifactManager {
 	}
 
 	async openReadStream(id: string, range: ArtifactByteRange = {}): Promise<ReadableStream<Uint8Array>> {
-		if (this.#store) {
+		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureManagedArtifact(id);
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
-			const lease = this.#store.openReadLease(artifact.filename, artifact.expectedDescriptor);
+			const lease = artifact.store.openReadLease(artifact.filename, artifact.expectedDescriptor);
 			let offset = start;
 			let closed = false;
 			const closeLease = (): void => {
@@ -958,13 +979,16 @@ export class ArtifactManager {
 	 */
 	async getPath(id: string): Promise<string | null> {
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
-		if (this.#store) {
+		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureManagedArtifact(id);
 			return artifact ? path.join(this.#dir, artifact.filename) : null;
 		}
-		const files = await this.listFiles();
-		const matches = files.filter(file => artifactFileId(file) === id);
-		if (matches.length > 1) throw new Error(`artifact://${id} ambiguous id`);
-		return matches.length ? path.join(this.#dir, matches[0]) : null;
+		const directory = await fs.opendir(this.#dir).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (!directory) return null;
+		const filename = await findArtifactFilename(directory, id);
+		return filename ? path.join(this.#dir, filename) : null;
 	}
 }
