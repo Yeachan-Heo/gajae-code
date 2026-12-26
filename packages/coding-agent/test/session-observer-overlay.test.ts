@@ -1020,4 +1020,58 @@ describe("SessionObserverOverlayComponent hosted roster polling", () => {
 		expect(calls).toBe(3);
 		overlay.dispose();
 	});
+
+	test("derives closing, closed, and uncertain roster state from hostState instead of cached turn state", async () => {
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		const turn = { clientRef: "turn", commandId: "command", turnId: "turn" };
+		const child = {
+			sessionId: "child",
+			label: "Child",
+			cwd: "/repo",
+			hostState: "open" as "open" | "closing" | "closed" | "uncertain",
+			handle: "handle",
+			turn,
+		};
+		const service = {
+			assertFocus() {},
+			subscribeFocus() {
+				return () => {};
+			},
+			async read() {
+				return { entries: [], truncated: false, retentionGap: false };
+			},
+			async result() {
+				return { status: "terminal_ok" };
+			},
+			async steer() {
+				return "queued";
+			},
+			async prompt() {
+				return turn;
+			},
+		};
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			startOnRoster: true,
+			hosted: () => [child],
+			service: service as never,
+			requestRender: () => {},
+		});
+		const roster = () => overlay.renderHubRoster(80, 24, { focused: true }).join("\n");
+		await Bun.sleep(0);
+		expect(roster()).toContain("Finished");
+		child.hostState = "closing";
+		overlay.refreshFromRegistry();
+		expect(roster()).toContain("Waiting");
+		expect(roster()).not.toContain("Finished");
+		child.hostState = "closed";
+		overlay.refreshFromRegistry();
+		expect(roster()).toContain("Closed");
+		expect(roster()).not.toContain("Finished");
+		child.hostState = "uncertain";
+		overlay.refreshFromRegistry();
+		expect(roster()).toContain("Unavailable");
+		expect(roster()).not.toContain("Finished");
+		overlay.dispose();
+	});
 });
