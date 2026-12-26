@@ -268,11 +268,12 @@ for (const kind of ["claim", "body"]) {
 		await fs.rename(`${dir}.old`, dir);
 		// Replace the directory immediately after #beginWrite observes the old inode.
 		const observed = fsSync.lstatSync(dir, { bigint: true });
-		const hook = vi.spyOn(fsSync, "lstatSync").mockImplementationOnce((() => {
+		const statApi: { lstatSync(path: string, options: { bigint: true }): fsSync.BigIntStats } = fsSync;
+		const hook = vi.spyOn(statApi, "lstatSync").mockImplementationOnce(() => {
 			fsSync.renameSync(dir, `${dir}.old`);
 			fsSync.renameSync(`${dir}.new`, dir);
 			return observed;
-		}) as typeof fsSync.lstatSync);
+		});
 		try {
 			expect(() =>
 				kind === "claim" ? stale.allocateId() : stale.publishAllocatedSync(id, "read", Buffer.from("stale")),
@@ -287,39 +288,92 @@ for (const kind of ["claim", "body"]) {
 	});
 }
 
-for (const settlement of ["commit", "discard"]) {
-	it(`lets a successor ${settlement} when the root changed immediately before open`, async () => {
-		const { attempt, parent, attemptId } = await fixture(false);
-		const stale = attempt();
-		const { id } = await stale.allocatePath("read");
-		const dir = stale.dir;
-		await fs.rename(dir, `${dir}.old`);
-		const successor = attempt();
-		expect((await successor.allocatePath("read")).id).toBe(id);
-		await fs.rename(dir, `${dir}.new`);
-		await fs.rename(`${dir}.old`, dir);
-		const open = fsSync.openSync;
-		const hook = vi.spyOn(fsSync, "openSync").mockImplementationOnce((...args) => {
-			fsSync.renameSync(dir, `${dir}.old`);
-			fsSync.renameSync(`${dir}.new`, dir);
-			return open(...args);
-		});
+it.skipIf(process.platform === "win32")(
+	"never lets an ancestor alias redirect an issued write into another attempt",
+	async () => {
+		const first = await fixture(false);
+		const second = await fixture(false);
+		const alias = `${first.root}.alias`;
+		roots.push(alias);
+		await fs.symlink(first.root, alias);
+		const successor = second.attempt();
+		const { id } = await successor.allocatePath("read");
+		let issued: ArtifactManager | undefined;
 		try {
-			expect(() => stale.publishAllocatedSync(id, "read", Buffer.from("stale"))).toThrow(
-				"Managed root authority changed",
-			);
-		} finally {
-			hook.mockRestore();
+			issued = new ArtifactManager(alias).createAttemptStaging(first.attemptId);
+		} catch (error) {
+			// POSIX owner-only verification can already reject the ancestor at issuance.
+			expect(String(error)).toContain("reparse_point");
 		}
-		expect(await fs.readdir(dir)).toEqual([`.artifact-id-${id}`]);
-		await successor.publishNamedNoReplace(`${id}.read.log`, Buffer.from("winner"));
-		if (settlement === "discard") await successor.discardAttemptStaging();
-		else {
-			const mapping = await parent.commitAttemptStaging(successor, attemptId);
-			expect(await parent.readRange(mapping.get(id)!)).toBe("winner");
+		if (issued) {
+			expect((await issued.allocatePath("read")).id).toBe(id);
+			const open = fsSync.openSync;
+			const hook = vi.spyOn(fsSync, "openSync").mockImplementationOnce((...args) => {
+				fsSync.unlinkSync(alias);
+				fsSync.symlinkSync(second.root, alias);
+				return open(...args);
+			});
+			try {
+				issued.publishAllocatedSync(id, "read", Buffer.from("original"));
+			} finally {
+				hook.mockRestore();
+			}
+			expect(await issued.readRange(id)).toBe("original");
 		}
-		expect(fsSync.existsSync(dir)).toBe(false);
-	});
+		expect(await fs.readdir(successor.dir)).toEqual([`.artifact-id-${id}`]);
+		successor.publishAllocatedSync(id, "read", Buffer.from("winner"));
+		const mapping = await second.parent.commitAttemptStaging(successor, second.attemptId);
+		expect(await second.parent.readRange(mapping.get(id)!)).toBe("winner");
+	},
+);
+
+for (const managed of [false, true]) {
+	for (const settlement of ["commit", "discard"]) {
+		it.skipIf(managed && process.platform === "linux")(
+			`lets a ${managed ? "managed" : "path"} successor ${settlement} when the root changed immediately before open`,
+			async () => {
+				const { attempt, parent, attemptId } = await fixture(managed);
+				const stale = attempt();
+				const { id } = await stale.allocatePath("read");
+				const dir = stale.dir;
+				await fs.rename(dir, `${dir}.old`);
+				const successor = attempt();
+				expect((await successor.allocatePath("read")).id).toBe(id);
+				await fs.rename(dir, `${dir}.new`);
+				await fs.rename(`${dir}.old`, dir);
+				const open = fsSync.openSync;
+				const hook = vi.spyOn(fsSync, "openSync").mockImplementationOnce((...args) => {
+					fsSync.renameSync(dir, `${dir}.old`);
+					fsSync.renameSync(`${dir}.new`, dir);
+					return open(...args);
+				});
+				try {
+					expect(() => stale.publishAllocatedSync(id, "read", Buffer.from("stale"))).toThrow(
+						"Managed root authority changed",
+					);
+				} finally {
+					hook.mockRestore();
+				}
+				expect(await fs.readdir(dir)).toEqual([`.artifact-id-${id}`]);
+				await successor.publishNamedNoReplace(`${id}.read.log`, Buffer.from("winner"));
+				if (settlement === "discard") {
+					try {
+						await successor.discardAttemptStaging();
+					} catch (error) {
+						if (!managed) throw error;
+						expect(error).toMatchObject({
+							message: "cleanup_pending",
+							outcome: { route: "exact", result: { code: "cleanup_pending" } },
+						});
+					}
+				} else {
+					const mapping = await parent.commitAttemptStaging(successor, attemptId);
+					expect(await parent.readRange(mapping.get(id)!)).toBe("winner");
+				}
+				expect(fsSync.existsSync(dir)).toBe(false);
+			},
+		);
+	}
 }
 
 for (const phase of ["inventory", "read"]) {
