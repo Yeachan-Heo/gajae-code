@@ -174,76 +174,83 @@ export function persistedOwnerDeviceMatchesSerial(
 	return canonicalPersistedDeviceId(BigInt(persistedDev), platform) === BigInt(capturedDev);
 }
 
+type ResolvedOwnerLocatorManifest = {
+	readonly locator: TaskArtifactOwnerLocator;
+	readonly manifest: OwnerManifest;
+	readonly needsManifestWrite: boolean;
+};
+
+/**
+ * Validate a persisted locator against the owner manifest and live owner directory.
+ * On Windows, a different device serial is accepted only when the manifest's stable
+ * volume GUID matches one live observation of both the owner directory and sessions root.
+ */
+function resolveOwnerLocatorManifest(
+	context: TaskArtifactOwnerStorageContext,
+	rootStore: ManagedSessionDescendantStore,
+	locator: TaskArtifactOwnerLocator,
+	ownerPath: string,
+): ResolvedOwnerLocatorManifest {
+	const manifest = readOwnerManifestUnchecked(rootStore, locator.ownerId);
+	if (manifest.ownerId !== locator.ownerId || manifest.directoryIno !== locator.directoryIno)
+		throw new Error("task_artifact_owner_manifest_mismatch");
+	const captured = rootStore.captureDirectoryIdentity(ownerRelativePath(locator.ownerId));
+	if (captured.ino !== locator.directoryIno) throw new Error("task_artifact_owner_identity_mismatch");
+	const platform = ownerPlatform();
+	const locatorMatchesLive = persistedOwnerDeviceMatchesSerial(captured.dev, locator.directoryDev, platform);
+	const manifestMatchesLive = persistedOwnerDeviceMatchesSerial(captured.dev, manifest.directoryDev, platform);
+	if (!locatorMatchesLive || !manifestMatchesLive) {
+		if (platform !== "win32") throw new Error("task_artifact_owner_manifest_mismatch");
+		if (
+			!locatorMatchesLive &&
+			!manifestMatchesLive &&
+			!persistedOwnerDeviceMatchesSerial(locator.directoryDev, manifest.directoryDev, platform)
+		)
+			throw new Error("task_artifact_owner_manifest_mismatch");
+		const observed = observeOwnerVolumeIdentity(context, ownerPath);
+		if (
+			!observed ||
+			observed.dev.toString() !== captured.dev ||
+			observed.ino.toString() !== captured.ino ||
+			manifest.directoryVolumeGuid === undefined ||
+			manifest.directoryVolumeGuid !== observed.volumeGuid
+		)
+			throw new Error("task_artifact_owner_identity_mismatch");
+	}
+	return {
+		locator: { ...locator, directoryDev: captured.dev },
+		manifest,
+		needsManifestWrite: manifest.directoryDev !== captured.dev,
+	};
+}
+
+function persistResolvedOwnerManifest(
+	rootStore: ManagedSessionDescendantStore,
+	resolved: ResolvedOwnerLocatorManifest,
+): void {
+	if (!resolved.needsManifestWrite) return;
+	const bytes = Buffer.from(
+		`${JSON.stringify({
+			...resolved.locator,
+			sessionId: resolved.manifest.sessionId,
+			...(resolved.manifest.directoryVolumeGuid === undefined
+				? {}
+				: { directoryVolumeGuid: resolved.manifest.directoryVolumeGuid }),
+		})}\n`,
+		"utf8",
+	);
+	rootStore.replaceSync(manifestRelativePath(resolved.locator.ownerId), bytes);
+}
+
 function rebindOwnerLocator(
 	context: TaskArtifactOwnerStorageContext,
 	rootStore: ManagedSessionDescendantStore,
 	locator: TaskArtifactOwnerLocator,
 	ownerPath: string,
 ): TaskArtifactOwnerLocator {
-	const captured = rootStore.captureDirectoryIdentity(ownerRelativePath(locator.ownerId));
-	if (captured.ino !== locator.directoryIno) throw new Error("task_artifact_owner_identity_mismatch");
-	if (captured.dev === locator.directoryDev) return locator;
-	const platform = ownerPlatform();
-	const manifest = readOwnerManifestUnchecked(rootStore, locator.ownerId);
-	// A legacy writer persisted a sign-extended Windows i32 serial as a canonical u64. When that
-	// persisted value decodes to the current serial, the volume did not change: canonicalize the
-	// encoding instead of demanding volume-GUID provenance that the legacy manifest never stored.
-	if (persistedOwnerDeviceMatchesSerial(captured.dev, locator.directoryDev, platform)) {
-		if (
-			manifest.ownerId !== locator.ownerId ||
-			manifest.directoryIno !== locator.directoryIno ||
-			!persistedOwnerDeviceMatchesSerial(captured.dev, manifest.directoryDev, platform)
-		)
-			throw new Error("task_artifact_owner_manifest_mismatch");
-		const canonical: TaskArtifactOwnerLocator = { ...locator, directoryDev: captured.dev };
-		if (manifest.directoryDev !== canonical.directoryDev) {
-			const bytes = Buffer.from(
-				`${JSON.stringify({
-					...canonical,
-					sessionId: manifest.sessionId,
-					...(manifest.directoryVolumeGuid === undefined
-						? {}
-						: { directoryVolumeGuid: manifest.directoryVolumeGuid }),
-				})}\n`,
-				"utf8",
-			);
-			rootStore.replaceSync(manifestRelativePath(locator.ownerId), bytes);
-		}
-		const normalized = readOwnerManifest(rootStore, canonical);
-		if (normalized.sessionId !== manifest.sessionId) throw new Error("task_artifact_owner_manifest_mismatch");
-		return canonical;
-	}
-
-	if (
-		manifest.ownerId !== locator.ownerId ||
-		manifest.directoryIno !== locator.directoryIno ||
-		(manifest.directoryDev !== locator.directoryDev && manifest.directoryDev !== captured.dev)
-	)
-		throw new Error("task_artifact_owner_manifest_mismatch");
-	const observed = observeOwnerVolumeIdentity(context, ownerPath);
-	if (
-		!observed ||
-		observed.dev.toString() !== captured.dev ||
-		observed.ino.toString() !== captured.ino ||
-		manifest.directoryVolumeGuid === undefined ||
-		manifest.directoryVolumeGuid !== observed.volumeGuid
-	)
-		throw new Error("task_artifact_owner_identity_mismatch");
-	const rebound: TaskArtifactOwnerLocator = { ...locator, directoryDev: captured.dev };
-	if (manifest.directoryDev !== captured.dev) {
-		const bytes = Buffer.from(
-			`${JSON.stringify({
-				...rebound,
-				sessionId: manifest.sessionId,
-				directoryVolumeGuid: manifest.directoryVolumeGuid,
-			})}\n`,
-			"utf8",
-		);
-		rootStore.replaceSync(manifestRelativePath(locator.ownerId), bytes);
-	}
-	const verified = readOwnerManifest(rootStore, rebound);
-	if (verified.sessionId !== manifest.sessionId) throw new Error("task_artifact_owner_manifest_mismatch");
-	return rebound;
+	const resolved = resolveOwnerLocatorManifest(context, rootStore, locator, ownerPath);
+	persistResolvedOwnerManifest(rootStore, resolved);
+	return resolved.locator;
 }
 
 export function readOwnerManifest(
@@ -293,8 +300,10 @@ export function openOwnerStoreWithLocator(
 	if (locator.ownerId !== ownerIdForSession(sessionId)) throw new Error("task_artifact_owner_session_mismatch");
 	assertOwnerDirectoryExists(context, locator.ownerId);
 	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId));
-	const reboundLocator = rebindOwnerLocator(context, rootStore, locator, ownerPath);
-	const manifest = readOwnerManifest(rootStore, reboundLocator);
+	const resolved = resolveOwnerLocatorManifest(context, rootStore, locator, ownerPath);
+	persistResolvedOwnerManifest(rootStore, resolved);
+	const reboundLocator = resolved.locator;
+	const manifest = resolved.manifest;
 	if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
 	const identity = rootStore.captureDirectoryIdentity(ownerRelativePath(reboundLocator.ownerId));
 	if (identity.dev !== reboundLocator.directoryDev || identity.ino !== reboundLocator.directoryIno)
@@ -366,12 +375,64 @@ export function captureValidatedOwnerTree(
 ): NativeDirectoryTreeSnapshot {
 	if (locator.ownerId !== ownerIdForSession(sessionId)) throw new Error("task_artifact_owner_session_mismatch");
 	assertOwnerDirectoryExists(context, locator.ownerId);
-	const manifest = readOwnerManifest(rootStore, locator);
-	if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
-	const tree = rootStore.captureTree(ownerRelativePath(locator.ownerId));
-	if (tree.rootDev !== locator.directoryDev || tree.rootIno !== locator.directoryIno)
+	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId));
+	const resolved = resolveOwnerLocatorManifest(context, rootStore, locator, ownerPath);
+	if (resolved.manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
+	const tree = rootStore.captureTree(ownerRelativePath(resolved.locator.ownerId));
+	if (tree.rootDev !== resolved.locator.directoryDev || tree.rootIno !== resolved.locator.directoryIno)
 		throw new Error("task_artifact_owner_identity_mismatch");
 	return tree;
+}
+
+/**
+ * Recognize a transcript's persisted locator after a verified same-volume Windows serial change.
+ * The live owner directory, sessions root, and evidence must all bind to the same stable volume GUID.
+ */
+export function verifiedWindowsOwnerLocatorRebind(
+	context: TaskArtifactOwnerStorageContext,
+	sessionId: string,
+	transcriptPath: string,
+	persistedLocator: TaskArtifactOwnerLocator,
+	evidence: TaskArtifactOwnerDeletionEvidence,
+): boolean {
+	const platform = ownerPlatform();
+	if (platform !== "win32") return false;
+	if (evidence.sessionId !== sessionId || evidence.locator.ownerId !== ownerIdForSession(sessionId)) return false;
+	if (
+		persistedLocator.schemaVersion !== evidence.locator.schemaVersion ||
+		persistedLocator.ownerId !== evidence.locator.ownerId ||
+		persistedLocator.directoryIno !== evidence.locator.directoryIno ||
+		persistedLocator.directoryDev === evidence.locator.directoryDev
+	)
+		return false;
+	const evidenceVolumeGuid =
+		evidence.volumeGuid === undefined ? undefined : windowsVolumeGuidFromCanonicalPath(evidence.volumeGuid);
+	if (evidenceVolumeGuid === undefined) return false;
+	const transcriptPathname = path.dirname(transcriptPath);
+	try {
+		const transcriptStat = fs.lstatSync(transcriptPathname, { bigint: true });
+		const transcriptIdentity = captureManagedDirectoryIdentity(
+			transcriptPathname,
+			transcriptStat,
+			platform,
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity,
+		);
+		const sessionsStat = fs.lstatSync(context.sessionsRoot, { bigint: true });
+		const sessionsIdentity = captureManagedDirectoryIdentity(
+			context.sessionsRoot,
+			sessionsStat,
+			platform,
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity,
+		);
+		const evidenceDev = canonicalPersistedDeviceId(BigInt(evidence.locator.directoryDev), platform);
+		return (
+			transcriptIdentity.volumeGuid === evidenceVolumeGuid &&
+			sessionsIdentity.volumeGuid === evidenceVolumeGuid &&
+			transcriptIdentity.dev === evidenceDev
+		);
+	} catch {
+		return false;
+	}
 }
 
 export function captureOwnerTreeIfPresent(
@@ -411,24 +472,36 @@ export function captureTaskArtifactOwnerDeletionEvidence(
 ): TaskArtifactOwnerDeletionEvidence | undefined {
 	const locator = parseTaskArtifactOwnerLocator(locatorValue);
 	if (!locator) return undefined;
+	if (locator.ownerId !== ownerIdForSession(sessionId)) throw new Error("task_artifact_owner_session_mismatch");
 	const rootStore = newSessionRootReaderStore(context);
 	try {
 		rootStore.verifyRootSecurity();
 		const parentIdentity: TaskArtifactOwnerParentIdentity = rootStore.captureDirectoryIdentity(OWNER_DIRECTORY);
-		const treeSnapshot = captureValidatedOwnerTree(context, rootStore, sessionId, locator);
+		assertOwnerDirectoryExists(context, locator.ownerId);
+		const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId));
+		const resolved = resolveOwnerLocatorManifest(context, rootStore, locator, ownerPath);
+		if (resolved.manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
+		const treeSnapshot = rootStore.captureTree(ownerRelativePath(resolved.locator.ownerId));
+		if (
+			treeSnapshot.rootDev !== resolved.locator.directoryDev ||
+			treeSnapshot.rootIno !== resolved.locator.directoryIno
+		)
+			throw new Error("task_artifact_owner_identity_mismatch");
 		// This refuses to capture during publication; it does not revoke independent open descriptors.
 		if (ownerTreeHasPendingManagedPublication(treeSnapshot))
 			throw new Error("task_artifact_owner_writer_not_quiescent");
-		const finalManifest = readOwnerManifest(rootStore, locator);
-		if (finalManifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
+		const finalResolved = resolveOwnerLocatorManifest(context, rootStore, resolved.locator, ownerPath);
+		if (finalResolved.manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
+		if (
+			finalResolved.locator.directoryDev !== resolved.locator.directoryDev ||
+			finalResolved.locator.directoryIno !== resolved.locator.directoryIno
+		)
+			throw new Error("task_artifact_owner_identity_mismatch");
 		const parentAfter = rootStore.captureDirectoryIdentity(OWNER_DIRECTORY);
 		if (!sameOwnerParentIdentity(parentIdentity, parentAfter))
 			throw new Error("task_artifact_owner_parent_changed_during_capture");
-		const volumeGuid =
-			ownerPlatform() === "win32"
-				? captureOwnerVolumeGuid(path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId)))
-				: undefined;
-		return immutableDeletionEvidence(sessionId, locator, parentIdentity, treeSnapshot, volumeGuid);
+		const volumeGuid = ownerPlatform() === "win32" ? captureOwnerVolumeGuid(ownerPath) : undefined;
+		return immutableDeletionEvidence(sessionId, resolved.locator, parentIdentity, treeSnapshot, volumeGuid);
 	} finally {
 		rootStore.close();
 	}

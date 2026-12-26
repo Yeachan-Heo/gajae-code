@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import * as path from "node:path";
+import * as util from "node:util";
 import type { NativeExactUnlinkResult } from "@gajae-code/natives";
 import { isRecord } from "@gajae-code/utils";
 import { canonicalPersistedDeviceId, windowsVolumeGuidFromCanonicalPath } from "../sdk/session-readonly/inspection";
@@ -429,6 +430,18 @@ export function rebindTaskArtifactOwnerDeletionEvidence(
 		parentIdentity,
 		treeSnapshot: treeSnapshot as NativeDirectoryTreeSnapshot,
 	});
+}
+
+/** Compare deletion evidence while accepting legacy evidence without the additive Windows volume GUID. */
+export function sameTaskArtifactOwnerDeletionEvidence(
+	left: TaskArtifactOwnerDeletionEvidence,
+	right: TaskArtifactOwnerDeletionEvidence,
+): boolean {
+	if (util.isDeepStrictEqual(left, right)) return true;
+	if ((left.volumeGuid === undefined) === (right.volumeGuid === undefined)) return false;
+	const { volumeGuid: _leftVolumeGuid, ...leftFields } = left;
+	const { volumeGuid: _rightVolumeGuid, ...rightFields } = right;
+	return util.isDeepStrictEqual(leftFields, rightFields);
 }
 
 /** Parse a persisted locator. Missing metadata returns undefined; malformed metadata fails closed. */

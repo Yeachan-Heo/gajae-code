@@ -6,10 +6,13 @@ import * as path from "node:path";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
+	MANAGED_RECEIPTS_DIRECTORY,
 	type ManagedCandidate,
 	type ManagedScope,
 	ManagedSessionScopeTestHooks,
+	managedInternalDirectory,
 	resolveManagedScope,
+	scopeDigest,
 } from "../src/sdk/session-readonly/scope";
 import type {
 	ManagedGcSessionRetirementReceipt,
@@ -31,6 +34,7 @@ import { ManagedSessionDescendantStore } from "../src/session/internal/managed-s
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootStore,
+	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
 import {
 	OWNER_DIRECTORY,
@@ -38,7 +42,9 @@ import {
 	OWNER_SCHEMA_VERSION,
 	ownerIdForSession,
 	ownerRelativePath,
+	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerLocator,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 } from "../src/session/task-artifact-owner-codec";
@@ -62,6 +68,10 @@ const roots: string[] = [];
 
 afterEach(() => {
 	ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+	ManagedSessionScopeTestHooks.platform = undefined;
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+	TaskArtifactOwnerAccessTestHooks.platform = undefined;
+	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -227,7 +237,148 @@ async function addSiblingTranscript(
 	return { scope, path: transcriptPath, candidate: candidateFor(scope, transcriptPath) };
 }
 
+const WINDOWS_VOLUME_GUID = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+
+function windowsDirectoryIdentity(pathname: string) {
+	const stat = fs.lstatSync(pathname, { bigint: true });
+	return {
+		ok: true as const,
+		platform: "win32" as const,
+		canonicalPath: `${WINDOWS_VOLUME_GUID}\\${path.basename(pathname)}`,
+		dev: stat.dev.toString(),
+		ino: stat.ino.toString(),
+	};
+}
+
+function installWindowsOwnerHooks(): void {
+	ManagedSessionScopeTestHooks.platform = "win32";
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
+	TaskArtifactOwnerAccessTestHooks.platform = "win32";
+	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
+}
+
+function serialRenumberedFixture(mode: "missing" | "prepared" | "legacy"): Fixture {
+	installWindowsOwnerHooks();
+	const fixture = makeFixture();
+	const liveDev = BigInt(fixture.locator.directoryDev);
+	let oldDev = (liveDev + 1n) & 0xffffffffn;
+	if (oldDev === liveDev) oldDev = (liveDev + 2n) & 0xffffffffn;
+	const oldLocator: TaskArtifactOwnerLocator = { ...fixture.locator, directoryDev: oldDev.toString() };
+	fs.writeFileSync(
+		path.join(fixture.ownerPath, OWNER_MANIFEST),
+		`${JSON.stringify({ ...oldLocator, sessionId: fixture.sessionId, directoryVolumeGuid: WINDOWS_VOLUME_GUID })}\n`,
+		"utf8",
+	);
+	fs.writeFileSync(
+		fixture.transcriptPath,
+		`${JSON.stringify({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 4, taskArtifactOwner: oldLocator })}\n`,
+		"utf8",
+	);
+	const liveEvidence = captureTaskArtifactOwnerDeletionEvidence(
+		taskArtifactOwnerStorageContextForScope(fixture.scope),
+		fixture.sessionId,
+		oldLocator,
+	);
+	if (!liveEvidence) throw new Error("serial_rebind_live_evidence_missing");
+	let oldEvidence = rebindTaskArtifactOwnerDeletionEvidence(
+		liveEvidence,
+		liveDev,
+		oldDev,
+		"win32",
+		WINDOWS_VOLUME_GUID,
+	);
+	if (mode === "legacy") {
+		const { volumeGuid: _volumeGuid, ...legacyFields } = oldEvidence;
+		oldEvidence = parseTaskArtifactOwnerDeletionEvidence(legacyFields);
+	}
+	if (mode !== "missing") {
+		const stat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const bytes = fs.readFileSync(fixture.transcriptPath);
+		const record = {
+			schemaVersion: 1,
+			state: "prepared",
+			scope: scopeDigest(fixture.scope.platform, fixture.scope.canonicalCwd),
+			transcriptPath: fixture.transcriptPath,
+			sessionId: fixture.sessionId,
+			cwd: fixture.cwd,
+			transcriptIdentity: {
+				dev: oldDev.toString(),
+				ino: stat.ino.toString(),
+				nlink: stat.nlink.toString(),
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs.toString(),
+				sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+			},
+			taskArtifactOwnerDeletionEvidence: oldEvidence,
+		};
+		const transcriptKey = crypto
+			.createHash("sha256")
+			.update(path.resolve(fixture.transcriptPath), "utf8")
+			.digest("hex");
+		fs.writeFileSync(
+			path.join(
+				managedInternalDirectory(fixture.scope),
+				MANAGED_RECEIPTS_DIRECTORY,
+				`gc-retirement-${transcriptKey}-prepared.json`,
+			),
+			`${JSON.stringify(record)}\n`,
+			{ mode: 0o600 },
+		);
+	}
+	return fixture;
+}
+
 describe("managed task-artifact owner cleanup", () => {
+	it.each([
+		"missing",
+		"prepared",
+	] as const)("retires a Windows owner after verified serial renumbering (receipt=%s)", async mode => {
+		const fixture = serialRenumberedFixture(mode);
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		if (result.kind === "error") throw new Error(JSON.stringify(result));
+		expect(result.kind).not.toBe("error");
+		expect(["deleted", "already_deleted", "cleanup_pending"]).toContain(result.kind);
+		const receipt = await ownerReceipt(fixture);
+		if (receipt) {
+			expect(receipt.taskArtifactOwnerLocator.directoryDev).toBe(fixture.locator.directoryDev);
+			expect(receipt.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		}
+	});
+
+	it("refuses a legacy Windows receipt without volume provenance across a serial renumber", async () => {
+		const fixture = serialRenumberedFixture("legacy");
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		expect(result.kind).not.toBe("deleted");
+		expect(result.kind).not.toBe("already_deleted");
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+		expect(fs.existsSync(fixture.ownerPath)).toBe(true);
+	});
+
+	it("resumes a legacy Windows receipt after the additive volume GUID capture", async () => {
+		const fixture = makeFixture();
+		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...fixture.target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		expect(prepared.state).toBe("prepared");
+		expect(prepared.taskArtifactOwnerDeletionEvidence.volumeGuid).toBeUndefined();
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		expect(result.kind).not.toBe("error");
+		expect(["deleted", "already_deleted", "cleanup_pending"]).toContain(result.kind);
+	});
+
 	it("establishes async writer authority for an owner-bearing cold scope", async () => {
 		const fixture = makeFixture();
 		const cold = resolveManagedScope({

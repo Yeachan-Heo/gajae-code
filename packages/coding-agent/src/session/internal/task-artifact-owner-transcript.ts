@@ -557,7 +557,13 @@ export async function hasSiblingTaskArtifactOwnerTranscript(
 			const header = parseFirstJsonlLine(sibling.bytes);
 			if (header?.type !== "session" || typeof header.id !== "string") return true;
 			const siblingLocator = taskArtifactOwnerLocatorFromTranscriptBytes(sibling.bytes, header.id);
-			if (siblingLocator && JSON.stringify(siblingLocator) === JSON.stringify(locator)) return true;
+			if (
+				siblingLocator &&
+				siblingLocator.schemaVersion === locator.schemaVersion &&
+				siblingLocator.ownerId === locator.ownerId &&
+				siblingLocator.directoryIno === locator.directoryIno
+			)
+				return true;
 		} catch {
 			return true;
 		}

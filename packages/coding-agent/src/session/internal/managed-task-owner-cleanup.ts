@@ -151,6 +151,7 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 	if (!evidence) throw new Error("task_artifact_owner_deletion_evidence_missing");
 	const prepared = await authority.publishReceipt({
 		...bound,
+		taskArtifactOwnerLocator: evidence.locator,
 		state: "prepared",
 		taskArtifactOwnerDeletionEvidence: evidence,
 	});

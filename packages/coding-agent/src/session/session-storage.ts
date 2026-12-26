@@ -63,7 +63,10 @@ import {
 	type NativePublishOutcome,
 } from "./internal/native-publish-outcome";
 import { isDerivedSessionMemoryFile } from "./internal/session-memory-sidecar";
-import { captureTaskArtifactOwnerDeletionEvidence } from "./internal/task-artifact-owner-access";
+import {
+	captureTaskArtifactOwnerDeletionEvidence,
+	verifiedWindowsOwnerLocatorRebind,
+} from "./internal/task-artifact-owner-access";
 import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
@@ -72,6 +75,7 @@ import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
+	sameTaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerDeletionEvidence,
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerRetirementContinuation,
@@ -3005,8 +3009,19 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			: undefined;
 		if (ownerEvidence && ownerEvidence.sessionId !== sessionId)
 			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_session_mismatch");
-		if (ownerLocator && ownerEvidence && !util.isDeepStrictEqual(ownerLocator, ownerEvidence.locator))
-			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_locator_mismatch");
+		if (ownerLocator && ownerEvidence && !util.isDeepStrictEqual(ownerLocator, ownerEvidence.locator)) {
+			const verifiedTransition =
+				taskArtifactOwnerStorageContext !== undefined &&
+				verifiedWindowsOwnerLocatorRebind(
+					taskArtifactOwnerStorageContext,
+					sessionId,
+					transcriptPath,
+					ownerLocator,
+					ownerEvidence,
+				);
+			if (!verifiedTransition)
+				throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_locator_mismatch");
+		}
 		if (ownerLocator && !ownerEvidence && taskArtifactOwnerStorageContext)
 			ownerEvidence = withTaskArtifactOwnerFailure(() =>
 				captureTaskArtifactOwnerDeletionEvidence(taskArtifactOwnerStorageContext, sessionId, ownerLocator),
@@ -3091,7 +3106,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			const current = withTaskArtifactOwnerFailure(() =>
 				captureTaskArtifactOwnerDeletionEvidence(taskArtifactOwnerStorageContext, sessionId, ownerLocator),
 			);
-			if (!current || !util.isDeepStrictEqual(current, ownerEvidence))
+			if (!current || !sameTaskArtifactOwnerDeletionEvidence(current, ownerEvidence))
 				throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_changed_since_capture");
 		}
 		let ownerRetired = ownerRetiredValue === true;
