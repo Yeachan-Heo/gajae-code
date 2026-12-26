@@ -68,6 +68,18 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("«redacted");
 	});
 
+	it("redacts a lower-case padded Basic continuation and keeps following prose", () => {
+		const token = "ajphajphajphajp=";
+
+		const output = sanitized(`Basic\n${token} keep`);
+		expect(output).not.toContain(token);
+		expect(output).toBe("«redacted-auth»\n keep");
+
+		const escaped = sanitized(`{"detail":"Basic\\n${token} keep"}`);
+		expect(escaped).not.toContain(token);
+		expect(escaped).toContain("«redacted-auth» keep");
+	});
+
 	it("redacts unterminated multiline credentials before egress", () => {
 		for (const input of [
 			'password="first-secret\nsecret-continuation',
