@@ -1605,6 +1605,20 @@ function printPlan(paths: readonly string[], plannedTasks: readonly Task[]): voi
 	}
 }
 
+export async function collectChangedPaths(cwd: string, bases: readonly string[], head: string): Promise<string[]> {
+	const paths = new Set<string>();
+	for (const base of bases) {
+		const range = `${base}..${head}`;
+		const diff = await $`git diff --name-only -z --no-renames ${range}`.cwd(cwd).quiet().nothrow();
+		if (diff.exitCode !== 0) {
+			const stderr = diff.stderr.toString().trim();
+			throw new Error(`Failed to compute changed paths for ${range}: ${stderr}`);
+		}
+		for (const changedPath of new TextDecoder().decode(diff.stdout).split("\0").filter(Boolean)) paths.add(changedPath);
+	}
+	return [...paths].sort();
+}
+
 async function getChangedPaths(): Promise<string[]> {
 	if (isForceFullMode()) return [];
 	const explicitPaths = Bun.env.CI_DEV_CHANGED_PATHS?.trim();
@@ -1618,15 +1632,13 @@ async function getChangedPaths(): Promise<string[]> {
 
 	const base = await resolveBaseRef();
 	const head = await resolveSourceSha();
+	const targetBase = Bun.env.CI_DEV_TARGET_BASE_SHA?.trim();
+	const bases = [base];
+	if (targetBase && !ZERO_SHA.test(targetBase) && targetBase !== base) bases.push(targetBase);
 	await requireCommitObject(base, "base");
 	await requireCommitObject(head, "source head");
-	const range = `${base}..${head}`;
-	const diff = await $`git diff --name-only -z --no-renames ${range}`.cwd(repoRoot).quiet().nothrow();
-	if (diff.exitCode !== 0) {
-		const stderr = diff.stderr.toString().trim();
-		throw new Error(`Failed to compute changed paths for ${range}: ${stderr}`);
-	}
-	return new TextDecoder().decode(diff.stdout).split("\0").filter(Boolean).sort();
+	for (const extraBase of bases.slice(1)) await requireCommitObject(extraBase, "target base");
+	return await collectChangedPaths(repoRoot, bases, head);
 }
 
 async function requireCommitObject(ref: string, label: string): Promise<void> {
