@@ -12,7 +12,6 @@ import {
 	type Model,
 	modelsAreEqual,
 } from "@gajae-code/ai/core";
-
 import { logger } from "@gajae-code/utils";
 import chalk from "chalk";
 import { parseThinkingLevel, resolveThinkingLevelForModel, splitSelectorThinkingSuffix } from "../thinking";
@@ -21,6 +20,7 @@ import { compareEquivalentModelVariants, getFinalSlashSegmentAliasKey } from "./
 import { type ModelProfileDefinition, PROXY_ROUTABLE_PROVIDER_IDS } from "./model-profiles";
 import { MODEL_ROLE_IDS, type ModelRegistry, type ModelRole } from "./model-registry";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
+import { parseModelString } from "./model-string";
 import type { Settings } from "./settings";
 
 /** Default model IDs for each known provider */
@@ -48,22 +48,7 @@ export interface ScopedModel extends ScopedModelSelection {
 
 export type { SelectorThinkingSuffix } from "../thinking";
 export { splitSelectorThinkingSuffix } from "../thinking";
-
-/**
- * Parse a model string in "provider/modelId" format.
- * Returns undefined if the format is invalid.
- */
-export function parseModelString(
-	modelStr: string,
-): { provider: string; id: string; thinkingLevel?: ThinkingLevel } | undefined {
-	const slashIdx = modelStr.indexOf("/");
-	if (slashIdx <= 0) return undefined;
-	const provider = modelStr.slice(0, slashIdx);
-	const suffix = splitSelectorThinkingSuffix(modelStr);
-	return suffix.thinkingLevel
-		? { provider, id: suffix.selector.slice(slashIdx + 1), thinkingLevel: suffix.thinkingLevel }
-		: { provider, id: modelStr.slice(slashIdx + 1) };
-}
+export { parseModelString } from "./model-string";
 
 export function resolveStartupModelRefreshSelectors(
 	options: {

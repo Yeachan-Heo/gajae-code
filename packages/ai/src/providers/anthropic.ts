@@ -1184,6 +1184,17 @@ export const stripClaudeToolPrefix = (name: string, prefixOverride: string = cla
 	return name.slice(prefixOverride.length);
 };
 
+// Decode once, just as we do for tool_use. Hooks may have removed tools or replaced the choice.
+function oauthToolAdmission(params: MessageCreateParamsStreaming) {
+	const choice = params.tool_choice;
+	return {
+		canonicalNames: (params.tools ?? []).flatMap(tool =>
+			"name" in tool && typeof tool.name === "string" ? [stripClaudeToolPrefix(tool.name)] : [],
+		),
+		toolChoice: choice?.type === "tool" ? { ...choice, name: stripClaudeToolPrefix(choice.name) } : choice,
+	};
+}
+
 // Anthropic requires image `data` to be standard (RFC 4648) base64: the standard
 // alphabet only, correct quartet grouping, and padding (when present) confined to
 // a trailing `=`/`==`. A resident image whose blob went missing bakes a
@@ -2684,7 +2695,13 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
 				}
-				options?.onPayloadObserved?.(nextParams, model, options?.attemptScope, options?.signal);
+				options?.onPayloadObserved?.(
+					nextParams,
+					model,
+					options.attemptScope,
+					options.signal,
+					isOAuthToken ? oauthToolAdmission(nextParams) : undefined,
+				);
 				// The compaction request exists to summarize the thinking and persisted
 				// conversation it was sent. A payload hook may shape non-message fields,
 				// but the signed blocks and conversation content must survive unchanged.

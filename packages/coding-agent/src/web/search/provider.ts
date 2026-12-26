@@ -104,6 +104,11 @@ const PROVIDER_META: Record<SearchProviderId, ProviderMeta> = {
 		label: "TinyFish",
 		load: async () => new (await import("./providers/tinyfish")).TinyFishProvider(),
 	},
+	searchapi: {
+		id: "searchapi",
+		label: "SearchApi",
+		load: async () => new (await import("./providers/searchapi")).SearchApiProvider(),
+	},
 	duckduckgo: {
 		id: "duckduckgo",
 		label: "DuckDuckGo",
@@ -160,6 +165,7 @@ export const SEARCH_PROVIDER_ORDER: SearchProviderId[] = [
 	"sofya",
 	"contextdev",
 	"tinyfish",
+	"searchapi",
 ];
 
 const MODEL_PROVIDER_TO_SEARCH: Record<string, SearchProviderId> = {

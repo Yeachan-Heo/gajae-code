@@ -6,8 +6,8 @@
 	"source": {
 		"url": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
 		"retrievedAt": "2026-07-18",
-		"providerSourceBlobOid": "bebba54543e6981ca865c4206826c0b9a7ecc334",
-		"providerSourceSha256": "fee067be7f9990e4dbb2295f23a5ada5f48c6d491c988d7870155caa79634b20",
+		"providerSourceBlobOid": "380cc5d29b78dc7407fcf409826be11a1bc28cd2",
+		"providerSourceSha256": "288bb4e357ce47b89434c44c1d1def00d37929811eb81da36215b2d59c09f502",
 		"inputFixtureSha256": "562926fba79f003eff4d45c0da2292ac66d84302e3960b2d7493441ade1f9e04"
 	},
 	"derivationCommands": [

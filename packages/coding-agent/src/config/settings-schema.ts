@@ -4236,6 +4236,7 @@ export const SETTINGS_SCHEMA = {
 			"sofya",
 			"contextdev",
 			"tinyfish",
+			"searchapi",
 		] as const,
 		default: "auto",
 		ui: {
@@ -4302,6 +4303,7 @@ export const SETTINGS_SCHEMA = {
 				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
 				{ value: "tinyfish", label: "TinyFish", description: "Requires TINYFISH_API_KEY" },
+				{ value: "searchapi", label: "SearchApi", description: "Requires SEARCHAPI_API_KEY" },
 			],
 		},
 	},
