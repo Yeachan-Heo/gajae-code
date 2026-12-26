@@ -1896,6 +1896,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	}> => {
 		let openedSessionManager: SessionManager | null = null;
 		let postFencePublication: Promise<void> | undefined;
+		let finishPublicationCleanup: (() => void) | undefined;
 		let liveHandleManager: AsyncJobManager | undefined;
 		const liveSubagentId = options.subagentId ?? id;
 		const sessionAbortController = new AbortController();
@@ -2714,6 +2715,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				if (!options.preflightDurable) return;
 				if (postFencePublication) return postFencePublication;
 				checkAbort();
+				finishPublicationCleanup = manager?.beginPublicationCleanup(liveSubagentId);
 				postFencePublication = (async () => {
 					if (!openedSessionManager) throw new Error("preflight session manager unavailable");
 					try {
@@ -2735,6 +2737,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						// Visibility is irreversible, including when a lifecycle listener cancels synchronously.
 						preflightFenceCrossed = true;
 						openedSessionManager.finalizeStagedCommit();
+						finishPublicationCleanup?.();
+						finishPublicationCleanup = undefined;
 					} catch (error) {
 						preflightCommitFailure = true;
 						if (preflightFenceCrossed) throw error;
@@ -2977,9 +2981,14 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						}
 					})
 					.finally(cleanup)
+					.finally(finishPublicationCleanup)
 					.catch(error => logger.error("Deferred subagent cleanup failed", { id, error }));
 			} else {
-				await cleanup();
+				try {
+					await cleanup();
+				} finally {
+					finishPublicationCleanup?.();
+				}
 			}
 		}
 

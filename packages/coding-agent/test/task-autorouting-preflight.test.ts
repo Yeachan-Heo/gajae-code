@@ -555,8 +555,15 @@ describe("autorouting preflight contract", () => {
 		await expect(stat(finalPath)).rejects.toThrow();
 	});
 
-	for (const cancelAt of ["move", "failed move", "visibility"] as const) {
-		it(`settles managed executor publication before cleanup on abort at ${cancelAt}`, async () => {
+	for (const [cancelAt, shutdown] of [
+		["move", "none"],
+		["failed move", "none"],
+		["visibility", "none"],
+		["move", "drain"],
+		["move", "timeout"],
+	] as const) {
+		const suffix = shutdown === "none" ? "" : ` (shutdown ${shutdown})`;
+		it(`settles managed executor publication before cleanup on abort at ${cancelAt}${suffix}`, async () => {
 			const ctx = await createHarnessContext(true);
 			const store = ctx.parentArtifacts.getManagedStore();
 			if (!store) throw new Error("Missing managed store");
@@ -648,15 +655,27 @@ describe("autorouting preflight contract", () => {
 					eventBus,
 					signal: controller.signal,
 				});
-				expect(result.aborted).toBe(true);
+				expect(result.aborted, result.error).toBe(true);
 				expect(result.preflightFenceCrossed).toBe(cancelAt === "visibility");
 				if (cancelAt !== "visibility") {
 					expect(result.preflightCommitFailure).toBe(true);
 					expect(rollback).not.toHaveBeenCalled();
 					expect(discard).not.toHaveBeenCalled();
 					expect(disposals).toBe(0);
-					receipt.resolve();
-					await disposed.promise;
+					if (shutdown === "none") {
+						receipt.resolve();
+						await disposed.promise;
+					} else {
+						expect(await readFile(final)).toEqual(successor);
+						const disposal = jobs.dispose({ timeoutMs: shutdown === "timeout" ? 10 : 2_000 });
+						if (shutdown === "timeout") expect(await disposal).toBe(false);
+						const completion = shutdown === "timeout" ? jobs.awaitRetainedDisposalCompletion() : disposal;
+						expect(await Promise.race([completion, Bun.sleep(0).then(() => "pending")])).toBe("pending");
+						expect(rollback).not.toHaveBeenCalled();
+						expect(disposals).toBe(0);
+						receipt.resolve();
+						expect(await completion).toBe(shutdown === "timeout" ? undefined : true);
+					}
 					expect(rollback).toHaveBeenCalledTimes(1);
 					expect(discard).toHaveBeenCalledTimes(1);
 				}
