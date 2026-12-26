@@ -3,15 +3,28 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
+import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
+import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import {
 	ActivityControls,
 	type CreateAgentSessionResult,
 	createAgentSession,
 	discoverAuthStorage,
 	type ExtensionFactory,
+	SessionHeldError,
 	Settings,
 } from "@gajae-code/coding-agent/sdk";
+import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { DesktopHost } from "../src/host";
 import { createDesktopMcpController, DESKTOP_MCP_LIMITS, type DesktopMcpController } from "../src/mcp-controls";
+import type { DesktopMcpSnapshot } from "../src/mcp-protocol";
+import {
+	type DesktopFrame,
+	type DesktopProject,
+	type DesktopRequest,
+	type DesktopSession,
+	parseRequest,
+} from "../src/protocol";
 
 const cleanups: Array<() => Promise<void>> = [];
 const secret = "owned-fixture-mcp-secret";
@@ -742,6 +755,111 @@ describe("desktop factory-bound MCP controls", () => {
 		expect(f.result.session.sessionId).toBe(id);
 		await expect(f.primary.operate(original, "reconnect")).rejects.toMatchObject({ code: "stale_session" });
 	}, 30_000);
+
+	test("a held-session admission refusal maps to live_session and keeps the SDK refusal for host held handling", async () => {
+		const f = await fixture();
+		const refusal = new SessionHeldError("held-session-desktop", { surface: "terminal", pid: 4444 });
+		const admission = vi.spyOn(f.result.session, "withMcpControlAdmission").mockRejectedValue(refusal);
+		try {
+			const ref = server(f.primary).ref;
+			const error: unknown = await f.primary.operate(ref, "suspend").catch(value => value);
+			expect(error).toMatchObject({
+				code: "live_session",
+				message: "Another process holds this session for writing. Only one process can write a session at a time.",
+				cause: refusal,
+			});
+			expect(server(f.primary).state).toBe("connected");
+		} finally {
+			admission.mockRestore();
+		}
+	}, 30_000);
+
+	test("host marks the conversation held when an MCP action is refused for a held session", async () => {
+		const mcp = await fixture({ names: ["server0"] });
+		const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-mcp-host-")));
+		const dataDir = path.join(directory, "app");
+		const agentDir = path.join(dataDir, "agent");
+		const projectDir = path.join(directory, "project");
+		const environment = { ...process.env };
+		const previousAgentDir = getAgentDir();
+		const frames: DesktopFrame[] = [];
+		const created: CreateAgentSessionResult[] = [];
+		let holder: SessionHeldError | undefined;
+		const host = new DesktopHost({
+			dataDir,
+			emit: frame => frames.push(frame),
+			createSession: async options => {
+				if (holder) throw holder;
+				const result = await createAgentSession({
+					...options,
+					model: getBundledModel("openai", "gpt-4o-mini"),
+					extensions: [],
+					disableExtensionDiscovery: true,
+					enableMcpAutoload: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableLsp: false,
+					toolNames: [],
+				});
+				created.push(result);
+				return result;
+			},
+		});
+		const respond = async (method: DesktopRequest["method"], params: Record<string, unknown> = {}) => {
+			const id = crypto.randomUUID();
+			await host.handle(parseRequest(JSON.stringify({ id, method, params })));
+			const frame = frames.find(candidate => candidate.type === "response" && candidate.id === id);
+			if (frame?.type !== "response") throw new Error("Missing response");
+			return frame;
+		};
+		try {
+			process.env.GJC_DESKTOP_ISOLATED = "1";
+			await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+			await fs.mkdir(projectDir, { recursive: true });
+			await setModelPresetRegistryDisabled({ agentDir, disabled: true });
+			await Bun.write(
+				path.join(agentDir, "mcp.json"),
+				JSON.stringify({ mcpServers: { server0: mcp.config("server0") } }),
+			);
+			vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+			await host.initialize();
+			const opened = await respond("project.open", { path: projectDir });
+			if (!opened.ok) throw new Error(opened.error);
+			const project = opened.result as DesktopProject;
+			const createdFrame = await respond("session.create", { projectId: project.id });
+			if (!createdFrame.ok) throw new Error(createdFrame.error);
+			const session = createdFrame.result as DesktopSession;
+			const selected = await respond("session.select", { sessionId: session.id });
+			if (!selected.ok) throw new Error(selected.error);
+			const snapshotFrame = await respond("mcp.get", { sessionId: session.id });
+			if (!snapshotFrame.ok) throw new Error(snapshotFrame.error);
+			const ref = (snapshotFrame.result as DesktopMcpSnapshot).servers[0]!.ref;
+			const refusal = new SessionHeldError("held-session-host", { surface: "terminal", pid: 4444 });
+			const admission = vi.spyOn(created[0]!.session, "withMcpControlAdmission").mockRejectedValue(refusal);
+			holder = refusal;
+			try {
+				const refused = await respond("mcp.operate", { sessionId: session.id, ref, action: "suspend" });
+				expect(refused).toMatchObject({ ok: false, connectionRefusal: "held" });
+				if (refused.ok) throw new Error("Expected refusal");
+				expect(refused.error).toContain("open for writing in another terminal");
+				expect(host.snapshot().sessions.find(row => row.id === session.id)?.connection).toEqual({
+					state: "held",
+					holder: { surface: "terminal", pid: 4444 },
+				});
+			} finally {
+				admission.mockRestore();
+			}
+		} finally {
+			await host.close();
+			await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
+			await fs.rm(directory, { recursive: true, force: true });
+			for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key];
+			Object.assign(process.env, environment);
+			setAgentDir(previousAgentDir);
+		}
+	}, 60_000);
 
 	test("parallel mutations and backend errors do not produce false success or leak error text", async () => {
 		const f = await fixture();
