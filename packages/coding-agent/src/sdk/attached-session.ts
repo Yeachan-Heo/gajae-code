@@ -813,6 +813,7 @@ export class AttachedSession {
 
 	async #requireHostedChildAuthority(
 		lifecycle: SessionLifecycleService,
+		options: { requireLive?: boolean } = {},
 	): Promise<{ relationId: string; endpointGeneration: number; endpointIncarnation: string }> {
 		const listed = await lifecycle.list({
 			actor: ATTACH_LIFECYCLE_ACTOR,
@@ -840,7 +841,7 @@ export class AttachedSession {
 			);
 		}
 		const row = rows[0]!;
-		if (row.live !== true || row.terminalUncertain === true) {
+		if (options.requireLive !== false && (row.live !== true || row.terminalUncertain === true)) {
 			throw new AttachedSessionError(
 				"session_unavailable",
 				`SDK session ${this.sessionId} is unavailable. Start or resume it first, or check the session id.`,
@@ -1498,7 +1499,7 @@ export class AttachedSession {
 		const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
 		let authority = this.#closeAuthority;
 		if (!authority) {
-			const current = await this.#requireHostedChildAuthority(lifecycle);
+			const current = await this.#requireHostedChildAuthority(lifecycle, { requireLive: false });
 			if (
 				this.#authorizedHostedChild !== undefined &&
 				current.relationId !== this.#authorizedHostedChild.relationId
