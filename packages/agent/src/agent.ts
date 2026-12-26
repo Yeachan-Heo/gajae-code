@@ -2346,6 +2346,11 @@ export class Agent {
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#state.tools;
 				await this.#beforeModelRequest?.(context);
+				// A live tier control (for example TUI /settings or /fast) can change
+				// while a multi-request run is in flight. Refresh the loop config before
+				// each model request so the next request uses the current tier without
+				// altering a request that is already streaming.
+				config.serviceTier = this.#serviceTier;
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),
