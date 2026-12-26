@@ -411,6 +411,8 @@ const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string
 	["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
 	["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value.trim().toLowerCase())]],
 	["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
+	["GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN", ["1", value => value === "1"]],
+	["GJC_DISABLE_PROJECT_PLUGINS", ["1", value => value === "1"]],
 	["HINDSIGHT_AUTO_RECALL", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
 	["HINDSIGHT_AUTO_RETAIN", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
 	["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
