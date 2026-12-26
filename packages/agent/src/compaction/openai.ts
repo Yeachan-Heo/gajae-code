@@ -665,7 +665,7 @@ export async function requestOpenAiRemoteCompaction(
 
 /** Kept user messages share this budget, newest first, as codex-rs `RETAINED_MESSAGE_TOKEN_BUDGET`. */
 const CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000;
-const CODEX_RETAINED_TRUNCATION_MARKER = "[truncated to fit the Codex retained-message budget]";
+export const CODEX_RETAINED_TRUNCATION_MARKER = "[truncated to fit the Codex retained-message budget]";
 
 /**
  * Estimate a retained user item without counting base64 image data as text. Images
@@ -815,6 +815,9 @@ function retainCodexCompactionUserMessages(candidates: CodexRetainedCandidate[])
 		}
 		const shortened = shortenCodexRetainedItem(item, remaining);
 		if (!shortened) continue;
+		// Replay reconciles shortened turns by session entry id. Without one, persisting
+		// the shortened copy would replay beside the full kept turn.
+		if (candidate.entryId === undefined) continue;
 		tokens += codexRetainedItemCost(shortened);
 		retained.push({ ...candidate, item: shortened, truncated: true });
 	}
@@ -1384,7 +1387,9 @@ async function runCodexInlineCompactionAttempt(
 			replacementHistory: [...retained.history, compactionItem],
 			compactionItem,
 			...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
-			...(retained.truncatedEntryIds.length > 0 ? { truncatedRetainedUserEntryIds: retained.truncatedEntryIds } : {}),
+			...(retained.truncatedEntryIds.length > 0
+				? { truncatedRetainedUserEntryIds: retained.truncatedEntryIds }
+				: {}),
 		};
 	} catch (error) {
 		requestAbortController.abort();

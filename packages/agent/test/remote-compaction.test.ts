@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
-import { IMAGE_TOKEN_ESTIMATE } from "@gajae-code/agent-core/compaction";
+import { IMAGE_TOKEN_ESTIMATE } from "@gajae-code/agent-core/compaction/compaction";
 import {
 	buildOpenAiNativeHistory,
 	type OpenAiRemoteCompactionResponse,
@@ -10,7 +10,7 @@ import {
 import { streamSimple } from "@gajae-code/ai";
 import { Effort } from "@gajae-code/ai/model-thinking";
 import { getBundledModel } from "@gajae-code/ai/models";
-import type { AssistantMessage, Context, Model, ToolResultMessage } from "@gajae-code/ai/types";
+import type { AssistantMessage, Context, Message, Model, ToolResultMessage } from "@gajae-code/ai/types";
 import { captureEndpointConfiguration, type EndpointConfiguration, hookFetch } from "@gajae-code/utils";
 
 function setEnvForTest(key: string, value: string): () => void {
@@ -142,7 +142,7 @@ const ZERO_USAGE = {
 // result survives) with a `providerPayload` function/custom call of the same id.
 // `dt: true` appends to the running history; `dt: false` is a full snapshot that
 // replaces it.
-const CODEX_MODEL = makeOpenAiModel({ provider: "openai-codex" });
+const CODEX_MODEL = makeOpenAiModel({ provider: "openai-codex", input: ["text", "image"] });
 
 function codexAssistant(calls: Array<{ callId: string; custom?: boolean }>, dt: boolean): AssistantMessage {
 	const content = calls.map(c => ({
@@ -535,10 +535,28 @@ describe("Codex inline remote compaction", () => {
 		content: [{ type: "output_text", text }],
 	});
 
+	const wireUserToMessage = (item: Record<string, unknown>, index: number): Message => {
+		if (!Array.isArray(item.content)) {
+			return { role: "user", content: String(item.content ?? ""), timestamp: index + 1 };
+		}
+		const parts: Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }> = [];
+		for (const part of item.content as Array<Record<string, unknown>>) {
+			if (part.type === "input_text" && typeof part.text === "string") {
+				parts.push({ type: "text", text: part.text });
+			}
+			if (part.type === "input_image" && typeof part.image_url === "string") {
+				const match = /^data:([^;]+);base64,(.*)$/.exec(part.image_url);
+				if (match) parts.push({ type: "image", mimeType: match[1]!, data: match[2]! });
+			}
+		}
+		return { role: "user", content: parts, timestamp: index + 1 };
+	};
+
 	async function compactOnCodex(
 		input: Array<Record<string, unknown>>,
 		events: Array<Record<string, unknown>> = CODEX_COMPACTION_EVENTS,
 		keepOpen = false,
+		retainedUserTurnIds?: string[],
 	): Promise<{
 		url: string | undefined;
 		body: Record<string, unknown> | undefined;
@@ -551,7 +569,19 @@ describe("Codex inline remote compaction", () => {
 			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
 			return codexCompactionStream(events, keepOpen);
 		});
-		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", input, "Base instructions.");
+		const result = await requestOpenAiRemoteCompaction(
+			CODEX_MODEL,
+			"test-key",
+			input,
+			"Base instructions.",
+			undefined,
+			retainedUserTurnIds
+				? {
+						retainedUserMessages: input.map(wireUserToMessage),
+						retainedUserTurnIds,
+					}
+				: undefined,
+		);
 		return { url, body, result };
 	}
 
@@ -629,12 +659,26 @@ describe("Codex inline remote compaction", () => {
 
 	test("keeps only the newest user messages that fit the retained budget", async () => {
 		const large = "x".repeat(200_000);
-		const { result } = await compactOnCodex([userMessage(`old ${large}`), userMessage(`new ${large}`)]);
+		const { result } = await compactOnCodex(
+			[userMessage(`old ${large}`), userMessage(`new ${large}`)],
+			CODEX_COMPACTION_EVENTS,
+			false,
+			["turn-old", "turn-new"],
+		);
 		const kept = result.replacementHistory.filter(item => item.type === "message");
 		expect(kept).toHaveLength(2);
 		expect(JSON.stringify(kept[0])).toContain("old ");
 		expect(JSON.stringify(kept[0])).toContain("[truncated");
 		expect(JSON.stringify(kept[1])).toContain("new ");
+	});
+
+	test("does not persist a shortened retained turn without session identity", async () => {
+		const large = "x".repeat(200_000);
+		const { result } = await compactOnCodex([userMessage(`old ${large}`), userMessage(`new ${large}`)]);
+		const kept = userItems(result);
+		expect(kept).toHaveLength(1);
+		expect(JSON.stringify(kept[0])).toContain("new ");
+		expect(result.truncatedRetainedUserEntryIds).toBeUndefined();
 	});
 
 	const userMessageWithImages = (text: string, base64Lengths: number[]) => ({
@@ -715,7 +759,11 @@ describe("Codex inline remote compaction", () => {
 		] as const;
 
 		for (const row of cases) {
-			const { result } = await compactOnCodex([rule, row.middle, continuation]);
+			const { result } = await compactOnCodex([rule, row.middle, continuation], CODEX_COMPACTION_EVENTS, false, [
+				"turn-rule",
+				"turn-middle",
+				"turn-continue",
+			]);
 			const kept = userItems(result);
 			expect(kept, row.name).toHaveLength(row.kept);
 			expect(userItemText(kept.at(-1)!), row.name).toBe("continue");
@@ -751,7 +799,11 @@ describe("Codex inline remote compaction", () => {
 		const continuation = userMessage("continue");
 		const longText = "a".repeat(300_000);
 		const middle = userMessageWithImages(longText, [200_000, 50_000]);
-		const { result } = await compactOnCodex([rule, middle, continuation]);
+		const { result } = await compactOnCodex([rule, middle, continuation], CODEX_COMPACTION_EVENTS, false, [
+			"turn-rule",
+			"turn-middle",
+			"turn-continue",
+		]);
 		const kept = userItems(result);
 		expect(kept).toHaveLength(2);
 		const shortened = kept[0]!;
@@ -824,7 +876,11 @@ describe("Codex inline remote compaction", () => {
 		const rule = userMessage("RULE: never push to main");
 		const continuation = userMessage("continue");
 		const middle = userMessage("😀".repeat(150_000));
-		const { result } = await compactOnCodex([rule, middle, continuation]);
+		const { result } = await compactOnCodex([rule, middle, continuation], CODEX_COMPACTION_EVENTS, false, [
+			"turn-rule",
+			"turn-middle",
+			"turn-continue",
+		]);
 		const kept = userItems(result);
 		expect(kept).toHaveLength(2);
 		const shortened = userItemText(kept[0]!);

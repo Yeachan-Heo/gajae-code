@@ -68,6 +68,8 @@ import {
 	upsertFileOperations,
 } from "./utils";
 
+export { IMAGE_TOKEN_ESTIMATE } from "./utils";
+
 // ============================================================================
 // File Operation Tracking
 // ============================================================================

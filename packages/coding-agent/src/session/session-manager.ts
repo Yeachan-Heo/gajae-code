@@ -7,6 +7,7 @@ import * as path from "node:path";
 import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
 import {
+	CODEX_RETAINED_TRUNCATION_MARKER,
 	getAnthropicNativeCompactionProviderPayload,
 	getPreservedAnthropicNativeCompactionData,
 	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
@@ -3910,6 +3911,18 @@ function projectSessionContext(
 			}
 			return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
 		};
+		const isTruncatedReplacementContent = (content: unknown): boolean => {
+			if (!Array.isArray(content)) return false;
+			return content.some(block => {
+				if (!block || typeof block !== "object") return false;
+				const record = block as Record<string, unknown>;
+				return (
+					record.type === "input_text" &&
+					typeof record.text === "string" &&
+					record.text.endsWith(CODEX_RETAINED_TRUNCATION_MARKER)
+				);
+			});
+		};
 		const toolResultImageKey = (content: unknown): string | undefined => {
 			if (!Array.isArray(content)) return undefined;
 			const images: string[] = [];
@@ -3957,6 +3970,7 @@ function projectSessionContext(
 			);
 			const entryIds = new Set<string>();
 			const truncatedReplacementIndicesByEntryId = new Map<string, number[]>();
+			const idlessTruncatedReplacementIndices: number[] = [];
 			const unmatchedContentCounts = new Map<string, number>();
 			const legacyToolImageIndicesByKey = new Map<string, number[]>();
 			for (let index = 0; index < remoteReplacementHistory.length; index++) {
@@ -3965,14 +3979,21 @@ function projectSessionContext(
 				const record = item as Record<string, unknown>;
 				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
 				const entryId = rawEntryIds?.[index];
+				const truncated = isTruncatedReplacementContent(record.content);
 				if (typeof entryId === "string") {
-					if (truncatedEntryIds.has(entryId)) {
+					if (truncatedEntryIds.has(entryId) || truncated) {
 						const indices = truncatedReplacementIndicesByEntryId.get(entryId);
 						if (indices) indices.push(index);
 						else truncatedReplacementIndicesByEntryId.set(entryId, [index]);
 					} else {
 						entryIds.add(entryId);
 					}
+					continue;
+				}
+				// A shortened item without an id cannot be matched to a session turn; drop it
+				// instead of replaying beside the full kept turn it was shortened from.
+				if (truncated) {
+					idlessTruncatedReplacementIndices.push(index);
 					continue;
 				}
 				// Legacy ID-less items have no turn identity; only an exact content correspondence
@@ -3990,12 +4011,13 @@ function projectSessionContext(
 			return {
 				entryIds,
 				truncatedReplacementIndicesByEntryId,
+				idlessTruncatedReplacementIndices,
 				unmatchedContentCounts,
 				legacyToolImageIndicesByKey,
 			};
 		})();
 		const suppressedKeptEntryIds = new Set<string>();
-		const droppedRemoteReplacementIndices = new Set<number>();
+		const droppedRemoteReplacementIndices = new Set<number>(codexRetained?.idlessTruncatedReplacementIndices ?? []);
 		if (codexRetained) {
 			const keptWireUserEntries: SessionEntry[] = [];
 			let collectingKept = false;
