@@ -801,35 +801,33 @@ export const vimToolRenderer = {
 		const argsDescription = describeStepsForDisplay(args);
 
 		// Reuse the last real vim result for the same file while the next call is still streaming.
-		const details = lastVimDetails?.file === args.file ? lastVimDetails : undefined;
+		const details = options.isPartial && lastVimDetails?.file === args.file ? lastVimDetails : undefined;
 		if (details?.viewportLines && details.viewportLines.length > 0) {
 			const lang = getLanguageFromPath(details.file);
 			const langIcon = uiTheme.getLangIcon(lang);
 			const modified = details.modified ? " [+]" : "";
 			const position = `L${details.cursor.line}:${details.cursor.col}`;
 			const padWidth = String(details.viewport.end).length;
-			const viewportLines = details.viewportLines;
+			const viewportLines = details.viewportLines.slice(0, VIM_DEFAULT_VIEWPORT_LINES);
 			const highlightedLines = highlightCode(viewportLines.map(line => line.text).join("\n"), lang);
 			const renderedLines = viewportLines.map((line, index) =>
 				renderViewportLine(line, highlightedLines[index] ?? line.text, padWidth, uiTheme),
 			);
-			if (details.statusMessage) {
-				renderedLines.push(uiTheme.fg("dim", details.statusMessage));
-			}
 
 			const outputBlock = new CachedOutputBlock();
 			let cached: { key: string; result: string[] } | undefined;
 
 			return {
 				render: (width: number): string[] => {
-					const cacheKey = `${width}|${options.spinnerFrame ?? -1}|${argsDescription}`;
+					const cacheKey = `${width}|${options.isPartial ? 1 : 0}|${options.spinnerFrame ?? -1}|${argsDescription}`;
 					if (cached?.key === cacheKey) {
 						return cached.result;
 					}
 
+					const settled = options.isPartial === false;
 					const header = renderStatusLine(
 						{
-							icon: "pending",
+							icon: settled ? "error" : "pending",
 							spinnerFrame: options.spinnerFrame,
 							title: "Edit",
 							description: argsDescription || details.file + modified,
@@ -841,7 +839,7 @@ export const vimToolRenderer = {
 					const lines = outputBlock.render(
 						{
 							header,
-							state: "running",
+							state: settled ? "error" : "running",
 							sections: [{ lines: renderedLines }],
 							width,
 						},
@@ -862,16 +860,17 @@ export const vimToolRenderer = {
 		const outputBlock = new CachedOutputBlock();
 		return {
 			render: (width: number): string[] => {
+				const settled = options.isPartial === false;
 				const header = renderStatusLine(
 					{
-						icon: "pending",
+						icon: settled ? "error" : "pending",
 						spinnerFrame: options.spinnerFrame,
 						title: "Edit",
 						description,
 					},
 					uiTheme,
 				);
-				return outputBlock.render({ header, state: "running", sections: [], width }, uiTheme);
+				return outputBlock.render({ header, state: settled ? "error" : "running", sections: [], width }, uiTheme);
 			},
 			invalidate: () => {
 				outputBlock.invalidate();

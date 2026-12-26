@@ -142,4 +142,14 @@ describe("component disposal lifecycle red-team", () => {
 		expect(freshParent.render(20)).toEqual(["leaf:20"]);
 		expect(inner.children).toHaveLength(1);
 	});
+
+	it("dispose() is idempotent and does not double-dispose children", () => {
+		const container = new Container();
+		const leaf = new ProbeComponent("idempotent");
+		container.addChild(leaf);
+
+		container.dispose();
+		container.dispose();
+		expect(leaf.disposeCount).toBe(1);
+	});
 });

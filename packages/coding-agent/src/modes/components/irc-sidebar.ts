@@ -358,8 +358,22 @@ export class IrcSplitViewComponent implements ViewportAnchorProvider {
 			// The right lane is bottom-aligned. Compact only the left preview,
 			// then pair the sidebar with the rows now beside it.
 			const start = leftOffset + leftRender.preview.start;
-			const compact: string[] = [];
 			const statuses = leftRender.preview.compact;
+			if (statuses.length === 0) {
+				return {
+					lines,
+					anchors,
+					laneWidth: leftWidth,
+					lanePadding: leftOffset,
+					preview: {
+						start,
+						compact: [],
+						rewind: leftRender.preview.rewind,
+						paddingDelta: leftRender.preview.paddingDelta,
+					},
+				};
+			}
+			const compact: string[] = [];
 			const preceding = Math.max(0, rightLines.length - statuses.length);
 			for (let i = -preceding; i < statuses.length; i++) {
 				const left = i < 0 ? leftRender.lines[leftRender.preview.start + i] : statuses[i];

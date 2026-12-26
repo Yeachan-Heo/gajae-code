@@ -307,7 +307,7 @@ const builtInOAuthProviders: OAuthProviderInfo[] = [
 const googleAiUltraProvider: OAuthProviderInterface & { description: string } = {
 	id: "google-ai-ultra",
 	name: "Google AI Ultra (Gemini, Ultra plan only)",
-	description: "Ultra subscription required. An app-owned approved Google Desktop OAuth client is required.",
+	description: "Ultra subscription required. Sign in with Google using the built-in Desktop OAuth client.",
 	async login(callbacks) {
 		const { loginGoogleAiUltra } = await import("./google-ai-ultra");
 		return loginGoogleAiUltra(callbacks);
