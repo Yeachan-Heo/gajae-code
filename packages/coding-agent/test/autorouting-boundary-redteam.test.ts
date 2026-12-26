@@ -213,6 +213,28 @@ async function tree(root: string): Promise<string[]> {
 	return output;
 }
 
+async function issuedTranscriptId(file: string): Promise<string> {
+	const stat = await fs.lstat(file, { bigint: true });
+	expect(stat.isFile()).toBe(true);
+	return `${stat.dev}:${stat.ino}`;
+}
+
+async function unretiredStaging(root: string, issued: ReadonlySet<string>): Promise<string[]> {
+	const staging = path.join(root, ".staging");
+	const remaining: string[] = [];
+	for (const name of await tree(staging)) {
+		if (!name.startsWith(`.gjc-remove-${process.pid}-`)) {
+			remaining.push(name);
+			continue;
+		}
+		const file = await fs.lstat(path.join(staging, name), { bigint: true });
+		expect(file.isFile()).toBe(true);
+		expect(issued.has(`${file.dev}:${file.ino}`)).toBe(true);
+		expect(file).toMatchObject({ size: 0n, nlink: 1n });
+	}
+	return remaining;
+}
+
 async function fileBytes(filePath: string): Promise<string | null> {
 	try {
 		return (await readFile(filePath)).toString("base64");
@@ -945,6 +967,8 @@ describe("autorouting boundary red-team: routing evidence, retries, and residue"
 			adjacentNumber: "10",
 			decimal: "0.5",
 		});
+		await failed.flush();
+		const issued = new Set([await issuedTranscriptId(failed.getSessionFile()!)]);
 		const failedBeforeDiscard = {
 			final: await fileBytes(finalPath),
 			staging: await tree(path.join(root, ".staging")),
@@ -954,7 +978,7 @@ describe("autorouting boundary red-team: routing evidence, retries, and residue"
 		await failed.discardStaged();
 		const failedAfterDiscard = {
 			final: await fileBytes(finalPath),
-			staging: await tree(path.join(root, ".staging")),
+			staging: await unretiredStaging(root, issued),
 			breadcrumb: await terminalBreadcrumbBytes(),
 		};
 		const accepted = await SessionManager.openStaged(finalPath, undefined, "attempt-accepted");
@@ -2406,13 +2430,20 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 		vi.spyOn(modelRegistry, "getAll").mockReturnValue(models);
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(models);
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async () => "key");
+		const issued = new Set<string>();
 		const transientFailure = Object.assign(new Error("normal transient durable failure"), { transient: true });
 		const originalCreate = sdkModule.createAgentSession;
 		let createCalls = 0;
 		const createErrors: string[] = [];
 		const createSpy = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			createCalls++;
-			if (createCalls === 2) throw transientFailure;
+			if (createCalls === 2) {
+				const staging = path.join(root, ".staging");
+				const names = (await readdir(staging)).filter(name => name.endsWith(".jsonl"));
+				expect(names).toHaveLength(1);
+				issued.add(await issuedTranscriptId(path.join(staging, names[0]!)));
+				throw transientFailure;
+			}
 			try {
 				const result = await originalCreate(options);
 				vi.spyOn(result.session, "prompt").mockImplementation(async (_message, promptOptions) => {
@@ -2473,7 +2504,7 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 				const failed = await runSubprocess(options);
 				expect(failed.routing?.terminal).toBe("preflight_exhausted");
 				expect(createCalls).toBe(2);
-				expect(await tree(path.join(root, ".staging"))).toEqual([]);
+				expect(await unretiredStaging(root, issued)).toEqual([]);
 				expect(await readFile(orphan, "utf8")).toBe("prior attempt");
 			} finally {
 				discard.mockRestore();
@@ -2481,7 +2512,7 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 			createCalls = 0;
 			result = await runSubprocess(options);
 			expect(await readFile(orphan, "utf8")).toBe("prior attempt");
-			stagingTree = await tree(path.join(root, ".staging"));
+			stagingTree = await unretiredStaging(root, issued);
 			finalExists = await fileBytes(finalPath).then(value => value !== null);
 		} finally {
 			createSpy.mockRestore();
