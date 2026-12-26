@@ -209,6 +209,7 @@ import {
 	managedDirectoryRoot,
 	mayCleanManagedTreeStaging,
 	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 	retainManagedDirectoryAuthority,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
@@ -2753,7 +2754,10 @@ function isDiskFull(error: unknown): boolean {
 }
 
 /** Whether two transcript identities name the same file state. */
-function sameSessionStorageStat(left: SessionStorageStat, right: SessionStorageStat): boolean {
+function sameSessionStorageStat(
+	left: SessionStorageStat | ManagedFileIdentity,
+	right: SessionStorageStat | ManagedFileIdentity,
+): boolean {
 	return (
 		left.dev === right.dev &&
 		left.ino === right.ino &&
@@ -9216,8 +9220,9 @@ export class SessionManager {
 				preservedUnproven?: boolean;
 		  }
 		| undefined;
-	#stagedArtifactParent: ArtifactManager | null = null;
-	#stagedCommitArtifactParent: ArtifactManager | null = null;
+	#stagedArtifactOwner?: { parent: ArtifactManager; attempt: ArtifactManager };
+	#stagedCommitArtifacts: { parent: ArtifactManager; attempt: ArtifactManager } | undefined;
+	#stagedCommitInProgress = false;
 	#preparedNewSessionCleanupInProgress = false;
 	/** Active cold-sidecar runtime (retirement + lazy resolution). Undefined when disabled. */
 	#sidecarRuntime: SessionMemorySidecarRuntime | undefined = undefined;
@@ -11792,7 +11797,7 @@ export class SessionManager {
 	 * missing-file and empty-transcript outcomes of `#initSessionFile`. Callers refuse a
 	 * staged rollback candidate before calling.
 	 */
-	async #initializeFreshTranscriptAt(resolvedSessionFile: string): Promise<void> {
+	async #initializeFreshTranscriptAt(resolvedSessionFile: string, exclusiveStaging = false): Promise<void> {
 		const fresh = this.#freshSessionState(undefined, resolvedSessionFile);
 		const prepared = this.#prepareFreshSessionTransition(fresh, "memory-fallback");
 		this.#applyFreshSessionMetadata(fresh);
@@ -11801,7 +11806,33 @@ export class SessionManager {
 		// Before the breadcrumb, the first write: a factory's claim refuses here in enforce.
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(fresh.sessionId);
 		this.#writeTerminalBreadcrumb(resolvedSessionFile);
-		await this.#rewriteFile();
+		if (exclusiveStaging) {
+			const store = this.#stagedPublication?.managedStagingStore;
+			const name = path.basename(resolvedSessionFile);
+			const bytes = Buffer.from(
+				`${JSON.stringify(prepareEntryForPersistenceSync(fresh.header, this.#blobStore))}\n`,
+			);
+			this.#ownershipClaims.checkWrite("open create");
+			SessionManagerTestHooks.beforeStrictMissingCheck?.(resolvedSessionFile, this.#storage);
+			const created = store
+				? store.publishNewFileSync(name, bytes)
+				: publishManagedFileNoReplaceSync(resolvedSessionFile, bytes);
+			const published = store ? store.readExpected(name) : captureManagedFileNoFollow(resolvedSessionFile);
+			if (!published || !sameManagedTranscript(published.identity, created) || !published.bytes.equals(bytes))
+				throw new Error("staged_session_identity_changed");
+			if (store) this.#managedPersistExpectedIdentity = published.identity;
+			else
+				this.#rememberPlainTranscriptStat(
+					resolvedSessionFile,
+					plainTranscriptStatFromIdentity(published.identity),
+					published.identity.sha256,
+				);
+			if (store) this.#publishCommitMarkerFromCurrentTranscriptSync();
+			if (this.#effectiveSessionMemoryMode() !== "off") {
+				this.#buildDisposableSidecars(this.#fileEntries);
+				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
+			}
+		} else await this.#rewriteFile();
 		this.#flushed = true;
 		this.#ensuredOnDisk = true;
 	}
@@ -20899,7 +20930,7 @@ export class SessionManager {
 		this.#assertArtifactOpen();
 		if (this.#adoptedArtifactManager !== manager) this.#artifactLifecycle = Symbol("artifact-adoption");
 		this.#adoptedArtifactManager = manager;
-		if (parent) this.#stagedArtifactParent = parent;
+		if (parent) this.#stagedArtifactOwner ??= { parent, attempt: manager };
 	}
 
 	/** Release only the matching externally adopted manager. */
@@ -21040,7 +21071,7 @@ export class SessionManager {
 	/**
 	 * Allocate a new artifact path and ID for the current session.
 	 * Returns an empty object when the session is not persisted, or when its
-	 * artifacts live in a managed store, which never hands out a writable path.
+	 * artifacts live in a managed store or a staged attempt. Neither grants writable paths.
 	 * An ID is reserved only together with a path: callers write through the
 	 * path, so an ID alone would name an artifact that is never written.
 	 * Use `saveArtifact` or `captureArtifactPublication` to publish content.
@@ -21048,7 +21079,7 @@ export class SessionManager {
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const manager = this.#getOrCreateArtifactManager();
-		if (!manager || manager.getManagedStore()) return {};
+		if (!manager || manager.getManagedStore() || manager.getAttemptId() !== undefined) return {};
 		const token = this.#syncArtifactLifecycle();
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
@@ -21083,10 +21114,7 @@ export class SessionManager {
 		const published = truncated
 			? `${truncated.text}\n[artifact truncated after ${truncated.bytes} bytes; omitted at least ${contentBytes - truncated.bytes} bytes]\n`
 			: content;
-		const filename = `${id}.${toolType}.log`;
-		const store = manager.getManagedStore();
-		if (store) store.publishNoReplaceSync(filename, Buffer.from(published, "utf8"));
-		else publishManagedFileNoReplaceSync(path.join(manager.dir, filename), Buffer.from(published, "utf8"));
+		manager.publishAllocatedSync(id, toolType, Buffer.from(published, "utf8"));
 		return id;
 	}
 
@@ -25962,6 +25990,7 @@ export class SessionManager {
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
+		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
@@ -25994,23 +26023,9 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		if (fs.existsSync(stagedSessionFile)) throw new Error("Staged session attempt already exists");
-		try {
-			await manager.#initSessionFile(stagedSessionFile, true);
-			const parentArtifacts = new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
-			return manager;
-		} catch (error) {
-			try {
-				await manager.discardStaged();
-			} catch (cleanupError) {
-				throw new AggregateError(
-					[toError(error), toError(cleanupError)],
-					"Staged session open and cleanup both failed.",
-				);
-			}
-			throw error;
-		}
+		const parentArtifacts =
+			artifactParent ?? new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
+		return manager.#initializeStagedSession(parentArtifacts);
 	}
 
 	/** Managed-authority variant of {@link openStaged}. */
@@ -26022,11 +26037,14 @@ export class SessionManager {
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
+		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
 		assertSafeStagedAttemptId(attemptId);
 
 		if (destination.kind !== "managed" || !trustedSessionDestinations.has(destination))
 			throw new Error("Nested managed session authority is unavailable");
+		if (artifactParent && artifactParent.getManagedStore() !== store)
+			throw new Error("Artifact staging ownership mismatch");
 		if (isStagedSessionPath(finalSessionFile)) throw new Error("Final session path cannot be staged");
 		store.assertBound();
 		const finalPath = path.resolve(finalSessionFile);
@@ -26059,17 +26077,34 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		if (fs.existsSync(stagedSessionFile)) throw new Error("Staged session attempt already exists");
+		return manager.#initializeStagedSession(artifactParent ?? new ArtifactManager(store));
+	}
+
+	async #initializeStagedSession(parent: ArtifactManager): Promise<SessionManager> {
+		const staged = this.#stagedPublication!;
+		const assertTranscriptAbsent = (): void => {
+			staged.managedParentStore?.assertBound();
+			staged.managedStagingStore?.assertBound();
+			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
+				throw new Error("Staged session attempt already exists");
+		};
+		assertTranscriptAbsent();
+		const attempt = await parent.createAttemptStaging(staged.attemptId);
 		try {
-			await manager.#initSessionFile(stagedSessionFile, true);
-			const parentArtifacts = new ArtifactManager(store);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
-			store.assertBound();
-			return manager;
+			// Issuance reserves only the artifact root. A transcript that appeared while
+			// waiting belongs to another writer and must never enter discardStaged.
+			assertTranscriptAbsent();
+			await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
+			this.adoptArtifactManager(attempt, parent);
+			staged.managedParentStore?.assertBound();
+			return this;
 		} catch (error) {
 			try {
-				await manager.discardStaged();
+				// No successful handoff: never infer authority to delete a transcript
+				// from the fact that initialization started, even on a late error.
+				await attempt.discardAttemptStaging();
 			} catch (cleanupError) {
+				if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
 				throw new AggregateError(
 					[toError(error), toError(cleanupError)],
 					"Staged session open and cleanup both failed.",
@@ -26100,33 +26135,42 @@ export class SessionManager {
 	}
 
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
+		if (this.#stagedCommitInProgress) throw new Error("staged_commit_in_progress");
+		this.#stagedCommitInProgress = true;
+		try {
+			await this.#commitStaged(options);
+		} finally {
+			this.#stagedCommitInProgress = false;
+		}
+	}
+
+	async #commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged || staged.discarded) throw new Error("Staged session is unavailable");
+		if (!staged || staged.discarded || staged.preservedUnproven) throw new Error("Staged session is unavailable");
 		if (staged.committed) return;
 		staged.deferArtifactFinalize = options?.deferArtifactFinalize === true;
 		await this.flush();
 		await this.#closePersistWriter();
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
+		const stagedManager = this.#adoptedArtifactManager;
+		const parentArtifacts = this.#stagedArtifactOwner?.parent;
 		// Lifecycle invariant: while a staged publication is uncommitted, the session must
 		// carry exactly the attempt-rooted staging manager it opened with. openStaged,
 		// stagedNestedManaged, and openStagedSession all pre-adopt an attempt-rooted
 		// manager, so an adopted manager that is absent or foreign means a second root
 		// replaced the first — orphaning the original from commit/discard cleanup.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId)
+		if (
+			!stagedManager ||
+			stagedManager !== this.#stagedArtifactOwner?.attempt ||
+			!parentArtifacts?.ownsAttemptStaging(stagedManager, staged.attemptId)
+		)
 			throw new Error("Staged session artifact root does not match the staged attempt.");
-		const parentArtifacts =
-			this.#stagedArtifactParent ??
-			new ArtifactManager(
-				staged.finalSessionFile.endsWith(".jsonl") ? staged.finalSessionFile.slice(0, -6) : staged.finalSessionFile,
-			);
-		this.#stagedCommitArtifactParent = parentArtifacts;
+		let artifactsPublished = false;
 		let published = false;
 		try {
-			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-					beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-				});
-			}
+			await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+				beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+			});
+			artifactsPublished = true;
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
 				const relative = path.posix.join(SESSION_STAGING_DIRNAME, stagedName);
@@ -26160,10 +26204,11 @@ export class SessionManager {
 			this.#artifactManager = parentArtifacts;
 			this.#artifactManagerSessionFile = staged.finalSessionFile;
 			this.#adoptedArtifactManager = parentArtifacts;
+			this.#stagedCommitArtifacts = { parent: parentArtifacts, attempt: stagedManager };
 			staged.committed = true;
 			if (!staged.deferArtifactFinalize) {
 				writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
-				parentArtifacts.finalizeLastAttemptCommit(staged.attemptId);
+				parentArtifacts.finalizeLastAttemptCommit(stagedManager);
 			}
 		} catch (error) {
 			const cleanupErrors: Error[] = [];
@@ -26204,7 +26249,7 @@ export class SessionManager {
 				}
 			}
 			try {
-				await parentArtifacts.rollbackLastAttemptCommit(staged.attemptId);
+				if (artifactsPublished) await parentArtifacts.rollbackLastAttemptCommit(stagedManager);
 			} catch (cleanupError) {
 				cleanupErrors.push(toError(cleanupError));
 			}
@@ -26223,7 +26268,8 @@ export class SessionManager {
 	finalizeStagedCommit(): void {
 		const staged = this.#stagedPublication;
 		if (!staged?.committed || !staged.deferArtifactFinalize) return;
-		this.#stagedCommitArtifactParent?.finalizeLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
 		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 		staged.deferArtifactFinalize = false;
 	}
@@ -26242,8 +26288,8 @@ export class SessionManager {
 				current.identity.dev === staged.publishedFinalSnapshot.identity.dev &&
 				current.identity.ino === staged.publishedFinalSnapshot.identity.ino
 			) {
-				if (this.#stagedCommitArtifactParent) {
-					const removed = await this.#stagedCommitArtifactParent.removeNamedBestEffort(
+				if (this.#stagedCommitArtifacts) {
+					const removed = await this.#stagedCommitArtifacts.parent.removeNamedBestEffort(
 						path.basename(staged.finalSessionFile),
 					);
 					if (!removed) throw new Error("staged_final_cleanup_failed");
@@ -26254,7 +26300,8 @@ export class SessionManager {
 			if (current?.equals(staged.publishedFinalBytes))
 				await fs.promises.rm(staged.finalSessionFile, { force: true });
 		}
-		await this.#stagedCommitArtifactParent?.rollbackLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
 		staged.discarded = true;
 		staged.deferArtifactFinalize = false;
@@ -26284,7 +26331,13 @@ export class SessionManager {
 		const cleanupErrors: Error[] = [];
 		// Same strict single-root invariant as commitStaged: an absent or foreign adopted
 		// manager means the publication's own attempt root was replaced or released.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId) {
+		const stagedManager = this.#adoptedArtifactManager;
+		const owner = this.#stagedArtifactOwner;
+		const owned =
+			stagedManager &&
+			owner?.attempt === stagedManager &&
+			owner.parent.ownsAttemptStaging(stagedManager, staged.attemptId);
+		if (!owned) {
 			cleanupErrors.push(new Error("Staged session artifact root does not match the staged attempt."));
 		}
 		const captureCleanupError = (error: unknown): void => {
@@ -26300,37 +26353,43 @@ export class SessionManager {
 		const currentTranscript = staged.managedStagingStore?.readExpected(stagedName);
 		if (currentTranscript) this.#assertDiscardTranscriptAllowed(currentTranscript.bytes);
 
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
-		if (stagedManager?.getAttemptId() === staged.attemptId) {
+		if (owned && stagedManager) {
 			try {
 				await stagedManager.discardAttemptStaging();
 			} catch (error) {
 				captureCleanupError(error);
 			}
 		}
-		if (staged.managedParentStore) {
-			const stagedName = path.basename(staged.stagedSessionFile);
-			try {
-				const stagingStore = staged.managedStagingStore;
-				if (stagingStore) {
-					const expected = stagingStore.readExpected(stagedName);
-					if (expected) stagingStore.removeExpected(stagedName, expected);
-				}
-			} catch (error) {
-				captureCleanupError(error);
-			}
-			// The directory is shared by concurrent attempts. Neither a new name nor a
-			// protocol-looking suffix grants authority to remove a sibling's recovery files.
-		} else {
-			try {
-				await fs.promises.rm(staged.stagedSessionFile, { force: true });
-			} catch (error) {
-				captureCleanupError(error);
-			}
+		try {
+			this.#removeIssuedTranscript();
+		} catch (error) {
+			captureCleanupError(error);
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
 	}
+	#removeIssuedTranscript(): void {
+		const staged = this.#stagedPublication!;
+		const file = staged.stagedSessionFile;
+		const store = staged.managedStagingStore;
+		if (!store && !fs.lstatSync(file, { throwIfNoEntry: false })) return;
+		const current = store ? store.readExpected(path.basename(file)) : captureManagedFileNoFollow(file);
+		if (!current) return;
+		// Reuse the last successful write's baseline, never the current name alone.
+		const plain = this.#plainKnownTranscriptStat;
+		const expected = store
+			? this.#managedPersistExpectedIdentity
+			: plain?.sessionFile === path.resolve(file)
+				? plain.stat
+				: undefined;
+		if (!expected || !sameSessionStorageStat(current.identity, expected))
+			throw new Error("staged_session_identity_changed");
+		const digest = store ? this.#managedPersistExpectedIdentity?.sha256 : plain?.sha256;
+		if (digest && current.identity.sha256 !== digest) throw new Error("staged_session_identity_changed");
+		if (store) store.removeExpected(path.basename(file), current);
+		else removePublishedFileExpected(file, current.identity);
+	}
+
 	async commitStagedNestedManaged(): Promise<void> {
 		return this.commitStaged();
 	}

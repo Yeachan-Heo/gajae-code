@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import { ArtifactManager } from "../src/session/artifacts";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -23,13 +24,158 @@ async function fixture() {
 	}
 	const parent = manager();
 	const store = parent.getManagedStore()!;
-	const staged = parent.createAttemptStaging("candidate");
+	const staged = await parent.createAttemptStaging("candidate");
 	stores.push(staged.getManagedStore()!);
 	await staged.save("candidate", "bash");
 	await staged.allocatePath("read");
 	const beforePublish = vi.fn(() => {});
 	return { parent, store, staged, manager, beforePublish };
 }
+
+for (const managed of [true, false]) {
+	it(`refuses to publish or discard inherited named files (${managed ? "managed" : "path"})`, async () => {
+		const { parent, staged, manager } = await fixture();
+		const root = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
+		const owner = managed ? staged : await root.createAttemptStaging("candidate");
+		await owner.replaceNamed("worker.md", "prior owner");
+		const peer = managed ? manager() : new ArtifactManager(root.dir);
+		await expect(peer.createAttemptStaging("candidate")).rejects.toThrow("unmapped_staged_artifact");
+		expect(await Bun.file(path.join(owner.dir, "worker.md")).text()).toBe("prior owner");
+		expect(await Bun.file(path.join(root.dir, "worker.md")).exists()).toBe(false);
+	});
+}
+
+it("does not give a retired attempt deletion rights over a new attempt at its old path", async () => {
+	const { parent } = await fixture();
+	const explicit = new ArtifactManager(path.join(parent.dir, "explicit"));
+	const first = await explicit.createAttemptStaging("candidate");
+	await first.replaceNamed("worker.md", "first");
+	await explicit.commitAttemptStaging(first, "candidate");
+	explicit.finalizeLastAttemptCommit(first);
+	const second = await explicit.createAttemptStaging("candidate");
+	await second.replaceNamed("worker.md", "second");
+	expect(await first.removeNamedBestEffort("worker.md")).toBe(false);
+	await first.discardAttemptStaging();
+	expect(await Bun.file(path.join(second.dir, "worker.md")).text()).toBe("second");
+});
+
+it("preserves the first failed discard instead of reporting success with staging still present", async () => {
+	const { parent } = await fixture();
+	const attempt = await new ArtifactManager(path.join(parent.dir, "explicit")).createAttemptStaging("candidate");
+	await attempt.replaceNamed("worker.md", "preserved");
+	const error = Object.assign(new Error("removal denied"), { code: "EACCES" });
+	const remove = vi.spyOn(native, "exactUnlink").mockImplementationOnce(() => {
+		throw error;
+	});
+	try {
+		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);
+		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);
+		expect(remove).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(path.join(attempt.dir, "worker.md")).text()).toBe("preserved");
+	} finally {
+		remove.mockRestore();
+	}
+});
+
+it("rejects a foreign issuer even when the parent directory and attempt ID match", async () => {
+	const { parent, staged, manager, beforePublish } = await fixture();
+	const peer = manager();
+	await expect(peer.commitAttemptStaging(staged, "candidate", { beforePublish })).rejects.toThrow(
+		"Artifact staging ownership mismatch",
+	);
+	expect(beforePublish).not.toHaveBeenCalled();
+	const mapping = await parent.commitAttemptStaging(staged, "candidate");
+	await peer.rollbackLastAttemptCommit(staged);
+	expect(await parent.readRange(mapping.get("0")!)).toBe("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
+	expect(await parent.exists("0")).toBe(false);
+});
+
+// A path-backed native detach can leave its exact quarantine name busy. Model
+// recovery taking custody before testing a second generation under the same ID.
+async function transferPendingCleanup(parent: ArtifactManager, first: ArtifactManager) {
+	const pending = `${first.dir}.removing`;
+	if (!(await fs.readdir(path.dirname(pending))).includes(path.basename(pending))) return;
+	await expect(parent.createAttemptStaging(first.getAttemptId()!)).rejects.toThrow("artifact_attempt_cleanup_pending");
+	await fs.rename(pending, `${pending}.recovered`);
+}
+
+for (const managed of [true, false]) {
+	it(`issues an empty root once and isolates a rejected successor (${managed ? "managed" : "path"})`, async () => {
+		const { parent, manager } = await fixture();
+		const root = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
+		const peer = managed ? manager() : new ArtifactManager(root.dir);
+		const first = await root.createAttemptStaging("empty");
+		if (managed) stores.push(first.getManagedStore()!);
+		await expect(root.createAttemptStaging("empty")).rejects.toThrow("unmapped_staged_artifact");
+		await expect(peer.createAttemptStaging("empty")).rejects.toThrow("unmapped_staged_artifact");
+		await first.replaceNamed("worker.md", "owner");
+		await first.save("first", "bash");
+		const publishing = root.commitAttemptStaging(first, "empty");
+		await expect(first.discardAttemptStaging()).rejects.toThrow("artifact_attempt_already_claimed");
+		await publishing;
+		if (managed) await transferPendingCleanup(root, first);
+		const second = await root.createAttemptStaging("empty");
+		if (managed) stores.push(second.getManagedStore()!);
+		await second.replaceNamed("worker.md", "successor");
+		await expect(root.commitAttemptStaging(second, "empty")).rejects.toThrow("artifact_attempt_already_claimed");
+		await expect(root.commitAttemptStaging(first, "empty")).rejects.toThrow("artifact_attempt_already_claimed");
+		const discard = async (attempt: ArtifactManager) =>
+			attempt.discardAttemptStaging().catch(error => {
+				if (!managed || !(error instanceof Error) || error.message !== "cleanup_pending") throw error;
+			});
+		await discard(first);
+		expect(await Bun.file(path.join(second.dir, "worker.md")).text()).toBe("successor");
+		await root.rollbackLastAttemptCommit(second);
+		await discard(second);
+		expect(await fs.lstat(second.dir).catch(error => error.code)).toBe("ENOENT");
+		expect(await Bun.file(path.join(root.dir, "worker.md")).text()).toBe("owner");
+		expect(await root.readRange("0")).toBe("first");
+		await root.rollbackLastAttemptCommit(first);
+		expect(await root.exists("0")).toBe(false);
+		expect(await Bun.file(path.join(root.dir, "worker.md")).exists()).toBe(false);
+	});
+}
+
+it("excludes reentrant and repeated commits before another mapping can be issued", async () => {
+	const { parent, staged, beforePublish } = await fixture();
+	await parent.commitAttemptStaging(staged, "candidate", {
+		beforePublish: async () => {
+			await expect(parent.commitAttemptStaging(staged, "candidate", { beforePublish })).rejects.toThrow(
+				"artifact_attempt_already_claimed",
+			);
+		},
+	});
+	parent.finalizeLastAttemptCommit(staged);
+	await expect(staged.save("again", "bash")).rejects.toThrow("artifact_attempt_retired");
+	expect(() => staged.allocateId()).toThrow("artifact_attempt_retired");
+	await expect(parent.commitAttemptStaging(staged, "candidate", { beforePublish })).rejects.toThrow(
+		"artifact_attempt_already_claimed",
+	);
+	expect(beforePublish).not.toHaveBeenCalled();
+	await parent.rollbackLastAttemptCommit(staged);
+	expect(await parent.readRange("0")).toBe("candidate");
+	expect(await parent.save("next", "tool")).toBe("2");
+});
+
+it("never releases a deferred publication on a failed same-ID attempt's rollback or finalize", async () => {
+	const { parent, staged, beforePublish } = await fixture();
+	await parent.commitAttemptStaging(staged, "candidate");
+	await transferPendingCleanup(parent, staged);
+	const other = await parent.createAttemptStaging("candidate");
+	stores.push(other.getManagedStore()!);
+	await other.save("second", "tool");
+	await expect(parent.commitAttemptStaging(other, "candidate", { beforePublish })).rejects.toThrow(
+		"artifact_attempt_already_claimed",
+	);
+	expect(beforePublish).not.toHaveBeenCalled();
+	await parent.rollbackLastAttemptCommit(other);
+	parent.finalizeLastAttemptCommit(other);
+	expect(await parent.readRange("0")).toBe("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
+	expect(await parent.exists("0")).toBe(false);
+	expect(await other.readRange("0")).toBe("second");
+});
 
 it("claims the whole mapping, including an unpublished ID, before a stale peer can save another tool", async () => {
 	const { parent, store, staged, manager } = await fixture();
@@ -44,7 +190,7 @@ it("claims the whole mapping, including an unpublished ID, before a stale peer c
 		},
 	});
 	expect(await parent.readRange(mapping.get("0")!)).toBe("candidate");
-	await parent.rollbackLastAttemptCommit("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
 	expect(await peer.readRange("2")).toBe("peer");
 	expect(await parent.exists("0")).toBe(false);
 });
@@ -89,7 +235,7 @@ it("keeps a partial prefix and skips the unclaimed suffix on a middle conflict",
 	expect(store.readExpected(".artifact-id-0")).not.toBeNull();
 	expect(await fs.readFile(path.join(parent.dir, ".artifact-id-1"), "utf8")).toBe("peer");
 	expect(store.readExpected(".artifact-id-2")).toBeNull();
-	await parent.rollbackLastAttemptCommit("candidate");
+	await parent.rollbackLastAttemptCommit(staged);
 	expect(await manager().save("resumed", "read")).toBe("6");
 });
 
