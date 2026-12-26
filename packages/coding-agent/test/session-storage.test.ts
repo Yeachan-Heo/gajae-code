@@ -5998,6 +5998,108 @@ describe("FileSessionStorage staged publication evidence", () => {
 		expect(storage.existsSync(destination)).toBe(false);
 	});
 
+	it("closes the staged descriptor when size validation fails and preserves the error across retries", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const realOpenSync = fs.openSync;
+		let stagedFd: number | undefined;
+		const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((
+			pathname: fs.PathLike,
+			flags?: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const fd = realOpenSync(pathname, flags ?? "r", mode);
+			if (typeof pathname === "string" && pathname.endsWith(".staged")) stagedFd = fd;
+			return fd;
+		}) as typeof fs.openSync);
+		const writer = storage.openStagedWriter!(destination);
+		openSpy.mockRestore();
+		expect(stagedFd).toBeDefined();
+		writer.writeLine(Buffer.from("alpha", "utf8"));
+		const staged = fs.readdirSync(root).find(name => name.endsWith(".staged"));
+		if (!staged) throw new Error("Missing staged transcript");
+		fs.truncateSync(path.join(root, staged), 3);
+
+		const realCloseSync = fs.closeSync;
+		const closedDescriptors: number[] = [];
+		const closeSpy = vi.spyOn(fs, "closeSync").mockImplementation((fd: number) => {
+			realCloseSync(fd);
+			closedDescriptors.push(fd);
+		});
+
+		let first: unknown;
+		try {
+			writer.closeSync();
+		} catch (error) {
+			first = error;
+		}
+		expect(first).toBeInstanceOf(Error);
+		expect((first as Error).message).toContain("staged_size_changed");
+		expect(closedDescriptors).toEqual([stagedFd]);
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+		let inspectError: unknown;
+		try {
+			fs.fstatSync(stagedFd!);
+		} catch (error) {
+			inspectError = error;
+		}
+		expect(inspectError).toMatchObject({ code: "EBADF" });
+
+		let second: unknown;
+		try {
+			writer.closeSync();
+		} catch (error) {
+			second = error;
+		}
+		expect(second).toBe(first);
+		expect(closeSpy).toHaveBeenCalledTimes(1);
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+		expect(fs.existsSync(destination)).toBe(false);
+	});
+
+	it("preserves the staged size error when descriptor cleanup also fails", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter!(destination);
+		writer.writeLine(Buffer.from("alpha", "utf8"));
+		const staged = fs.readdirSync(root).find(name => name.endsWith(".staged"));
+		if (!staged) throw new Error("Missing staged transcript");
+		fs.truncateSync(path.join(root, staged), 3);
+
+		const realCloseSync = fs.closeSync;
+		const closeFailure = new Error("staged_descriptor_close_failed");
+		let closeCalls = 0;
+		vi.spyOn(fs, "closeSync").mockImplementation((fd: number) => {
+			closeCalls++;
+			realCloseSync(fd);
+			throw closeFailure;
+		});
+
+		let first: unknown;
+		try {
+			writer.closeSync();
+		} catch (error) {
+			first = error;
+		}
+		expect(first).toBeInstanceOf(Error);
+		expect((first as Error).message).toContain("staged_size_changed");
+		expect(first).toBeInstanceOf(AggregateError);
+		expect((first as AggregateError).errors[1]).toBe(closeFailure);
+		expect(closeCalls).toBe(1);
+
+		let second: unknown;
+		try {
+			writer.closeSync();
+		} catch (error) {
+			second = error;
+		}
+		expect(second).toBe(first);
+		expect(closeCalls).toBe(1);
+		expect(fs.existsSync(destination)).toBe(false);
+	});
+
 	it("pins exact identity for same-length patched output", () => {
 		const root = makeTempRoot();
 		const destination = path.join(root, "fork.jsonl");

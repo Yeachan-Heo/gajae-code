@@ -2165,9 +2165,12 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 	}
 
 	closeSync(): void {
-		if (this.#closed) return;
-		if (this.#error) throw this.#error;
+		if (this.#closed) {
+			if (this.#error) throw this.#error;
+			return;
+		}
 		try {
+			if (this.#error) throw this.#error;
 			secureOwnerOnlyFileDescriptor(this.#stagingPath, this.#fd, "verify", this.#securityContext);
 			const stat = fs.fstatSync(this.#fd, { bigint: true });
 			if (!stat.isFile()) throw new Error("staged_descriptor_not_regular");
@@ -2180,12 +2183,18 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 				mtimeNs: stat.mtimeNs,
 			};
 			this.#pinnedSha256 = this.#outputHash.digest("hex");
-			fs.closeSync(this.#fd);
 		} catch (err) {
-			throw this.#recordError(err);
+			this.#recordError(err);
 		}
+		// Once close is dispatched, the OS can recycle the descriptor even on failure.
 		this.#closed = true;
 		writerRegistry.unregister(this);
+		try {
+			fs.closeSync(this.#fd);
+		} catch (error) {
+			this.#error = this.#error ? new AggregateError([this.#error, error], this.#error.message) : toError(error);
+		}
+		if (this.#error) throw this.#error;
 	}
 
 	getPublicationIdentity(): SessionStorageFileIdentity | undefined {
