@@ -319,8 +319,8 @@ export interface Component {
 	 */
 	isTranscriptSettled?(): boolean;
 
-	/** Freeze a running preview to a stable start row when later content needs to scroll past it. */
-	deferTranscriptResult?(appendResult: (start: Component) => void): void;
+	/** Opt into moving the original preview after intervening settled output. */
+	moveToTranscriptTail?(): void;
 	/** Component-owned substitute rows when a live preview would obscure durable history. */
 	renderTranscriptStatus?(width: number, rendered: readonly string[]): string | readonly string[];
 
@@ -820,15 +820,16 @@ export class Container implements ViewportAnchorProvider {
 		width = Math.max(1, width);
 		let preview: ViewportAnchorRender["preview"];
 		let alignTail = false;
-		let pending: { child: Component; start: number; count: number }[] | undefined;
+		const prepared = this.prepareTranscriptTail(width, null);
 		const lines: string[] = [];
 		const anchors: Array<ViewportAnchorRow | null> = [];
 		for (const child of this.children) {
 			const source = this.#viewportAnchorSources.get(child);
 			const rendered =
-				source === undefined
+				prepared?.get(child) ??
+				(source === undefined
 					? safeRenderComponentWithViewportAnchors(child, width, "container-child")
-					: safeRenderComponentWithViewportAnchorSource(child, width, source, "container-anchor-child");
+					: safeRenderComponentWithViewportAnchorSource(child, width, source, "container-anchor-child"));
 			if (rendered.lines.length) alignTail = rendered.alignTail === true;
 			if (rendered.preview) {
 				const previousPreview = preview;
@@ -843,20 +844,7 @@ export class Container implements ViewportAnchorProvider {
 					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
 					backed: previousPreview?.backed !== false && rendered.preview.backed !== false,
 				};
-				if (child.deferTranscriptResult) {
-					pending ??= [];
-					pending.push({ child, start: lines.length, count: rendered.lines.length });
-				}
 			} else if (preview && rendered.lines.length > 0) {
-				// A real sibling (not an empty placeholder) must be able to scroll
-				// past these previews. Replace them before composing the IRC pane.
-				for (const item of pending?.reverse() ?? []) {
-					deferTranscriptResult(this, item.child, null);
-					const marker = safeRenderComponent(item.child, width, "transcript-start");
-					lines.splice(item.start, item.count, ...marker);
-					anchors.splice(item.start, item.count, ...marker.map(() => null));
-				}
-				pending = undefined;
 				preview = undefined;
 			}
 			for (let index = 0; index < rendered.lines.length; index++) {
@@ -869,48 +857,49 @@ export class Container implements ViewportAnchorProvider {
 		if (alignTail) result.alignTail = true;
 		return result;
 	}
-}
 
-/** Only a trailing run of previews may hold the scrollback frontier. Once a
- * durable sibling follows, its rows cannot be inserted into history later. */
-function prepareTranscriptTail(
-	parent: Container,
-	pinned: Component | null,
-	width: number,
-): Map<number, ViewportAnchorRender> | undefined {
-	let prepared: Map<number, ViewportAnchorRender> | undefined;
-	const children = parent.children;
-	const boundary = pinned === null ? -1 : children.indexOf(pinned);
-	const end = boundary < 0 ? children.length : boundary;
-	for (let i = 0; i < end - 1; i++) {
-		const child = children[i];
-		if (!child.deferTranscriptResult || child.isTranscriptSettled?.() !== false) continue;
-		let next = i + 1;
-		for (; next < end; next++) {
-			const sibling = children[next];
-			if (sibling.isTranscriptSettled?.() === false) continue;
-			// A settled sibling is a boundary only if it contributes a row.
-			// Reuse this render in the main pass, including empty results.
-			prepared ??= new Map();
-			const rendered = prepared.get(next) ?? safeRenderComponentWithViewportAnchors(sibling, width, "tui-child");
-			prepared.set(next, rendered);
-			if (rendered.lines.length) break;
+	/** Keep live cards after durable siblings without leaving a marker in history.
+	 * Retain the same instances, anchor registrations and relative call order. */
+	prepareTranscriptTail(width: number, pinned: Component | null): Map<Component, ViewportAnchorRender> | undefined {
+		const boundary = pinned === null ? -1 : this.children.indexOf(pinned);
+		const end = boundary < 0 ? this.children.length : boundary;
+		let first = 0;
+		while (first < end - 1) {
+			const child = this.children[first];
+			if (child.moveToTranscriptTail && child.isTranscriptSettled?.() === false) break;
+			first++;
 		}
-		if (next === end) break;
-		deferTranscriptResult(parent, child, pinned);
+		if (first >= end - 1) return;
+		let prepared: Map<Component, ViewportAnchorRender> | undefined;
+		// Probe from the tail. Empty placeholders do not count as intervening output.
+		for (let last = end - 1; last > first; last--) {
+			const sibling = this.children[last];
+			if (sibling.isTranscriptSettled?.() === false) continue;
+			const source = this.#viewportAnchorSources.get(sibling);
+			const rendered =
+				source === undefined
+					? safeRenderComponentWithViewportAnchors(sibling, width, "transcript-sibling")
+					: safeRenderComponentWithViewportAnchorSource(sibling, width, source, "container-anchor-child");
+			prepared ??= new Map();
+			prepared.set(sibling, rendered);
+			if (!rendered.lines.length) continue;
+			const live: Component[] = [];
+			let write = first;
+			for (let index = first; index <= last; index++) {
+				const child = this.children[index];
+				if (child.moveToTranscriptTail && child.isTranscriptSettled?.() === false) {
+					child.moveToTranscriptTail();
+					live.push(child);
+				} else {
+					this.children[write++] = child;
+				}
+			}
+			for (const child of live) this.children[write++] = child;
+			this.#advanceRenderRevision();
+			break;
+		}
+		return prepared;
 	}
-	return prepared;
-}
-
-function deferTranscriptResult(parent: Container, child: Component, pinned: Component | null): void {
-	child.deferTranscriptResult?.(start => {
-		if (!parent.hasLiveChild(child)) return;
-		const index = parent.children.indexOf(child);
-		parent.detachChild(child);
-		parent.children.splice(index, 0, start);
-		const footer = pinned === null ? -1 : parent.children.indexOf(pinned);
-		parent.children.splice(footer < 0 ? parent.children.length : footer, 0, child);
-	});
 }
 
 const MAX_REPORTED_RENDER_ERRORS = 200;
@@ -5724,7 +5713,7 @@ export class TUI extends Container {
 		let previousKittyPlacementSpans = this.#kittyPlacementSpans;
 		const placementOwners = new Map<string, KittyPlacementOwner>();
 		const anchorRenderFailureCountBefore = viewportAnchorRenderFailureCount;
-		const prepared = prepareTranscriptTail(this, this.#bottomPinnedComponent, width);
+		const prepared = this.prepareTranscriptTail(width, this.#bottomPinnedComponent);
 		const pinnedChildIndex =
 			this.#bottomPinnedComponent === null ? -1 : this.children.indexOf(this.#bottomPinnedComponent);
 		const hasStickySuffix = pinnedChildIndex >= 0;
@@ -5740,7 +5729,7 @@ export class TUI extends Container {
 			const componentRevision = child.getRenderRevision?.();
 			const source = child === this.#viewportAnchorComponent ? this.#viewportOutputSource : null;
 			const cached = this.#viewportAnchorRenderCache;
-			const preparedChild = prepared?.get(childIndex);
+			const preparedChild = prepared?.get(child);
 			const reuseCached =
 				!preparedChild &&
 				renderScope === "layout" &&

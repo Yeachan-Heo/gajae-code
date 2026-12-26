@@ -96,7 +96,7 @@ describe("painted tool cards", () => {
 		expect(raw).not.toContain("fallback-marker");
 	});
 
-	it("strips bidi controls from running and started transcript placeholders", () => {
+	it("keeps the sanitized call card when later output passes a pending tool", () => {
 		const tool = { label: "mcp\u202Etool\u2066" } as unknown as AgentTool;
 		const component = new ToolExecutionComponent("remote_tool", {}, {}, tool, uiStub, process.cwd());
 		const running = component.renderTranscriptStatus(120).join("\n");
@@ -104,11 +104,12 @@ describe("painted tool cards", () => {
 		expect(running).not.toContain("\u2066");
 		expect(Bun.stripANSI(running)).toContain("mcptool");
 
-		component.deferTranscriptResult(() => {});
+		component.moveToTranscriptTail();
 		const started = component.render(120).join("\n");
 		expect(started).not.toContain("\u202E");
 		expect(started).not.toContain("\u2066");
-		expect(Bun.stripANSI(started)).toContain("mcptool started");
+		expect(Bun.stripANSI(started)).toContain("mcptool");
+		expect(Bun.stripANSI(started)).not.toMatch(/mcptool (started|running)/i);
 	});
 
 	it("keeps the delete operation when one guarded path collides after control removal", () => {

@@ -429,11 +429,11 @@ describe("Provider-resolved tool calls settle on normal stop", () => {
 				});
 				expect(ctx.pendingTools.has(call.id)).toBe(true);
 				await expectVisible(terminal, command);
-				// A durable sibling in this same response forces the call into its
-				// deferred start marker before the provider ends the message.
+				// A sibling can settle first without replacing the pending call card.
 				chatContainer.addChild(new Text("SIBLING-ROW", 0, 0));
 				ui.requestRender();
-				await expectVisible(terminal, "bash started", "SIBLING-ROW");
+				await expectVisible(terminal, command, "SIBLING-ROW");
+				expect(terminal.getScrollBuffer().join("\n")).not.toMatch(/bash (?:started|running)/i);
 				ctx.session.getLastAssistantMessage = () => completed;
 				await controller.handleEvent({ type: "message_end", message: completed });
 				expect(ctx.pendingTools.has(call.id)).toBe(false);
@@ -445,6 +445,8 @@ describe("Provider-resolved tool calls settle on normal stop", () => {
 				await controller.handleEvent({ type: "message_end", message: followUp });
 				await expectVisible(terminal, "FOLLOW-UP-MESSAGE", "SIBLING-ROW", command, expectedStatus);
 				const transcript = terminal.getScrollBuffer().join("\n");
+				expect(transcript).not.toMatch(/bash (?:started|running)/i);
+				expect(transcript.split(command)).toHaveLength(2);
 				expect(transcript.indexOf(expectedStatus)).toBeGreaterThan(transcript.indexOf("SIBLING-ROW"));
 				expect(transcript.split(expectedStatus)).toHaveLength(2);
 				expect(ctx.pendingTools.size).toBe(0);
