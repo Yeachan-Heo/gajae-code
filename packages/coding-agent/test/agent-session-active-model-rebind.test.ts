@@ -329,73 +329,92 @@ describe("AgentSession active model rebind after a provider configuration change
 		};
 	}
 
-	it("refuses summarized navigation while the in-flight request holds a provider-setup commit", async () => {
-		const started = Promise.withResolvers<void>();
-		const releaseStream = Promise.withResolvers<void>();
-		const { session, registry, modelsPath } = await setup([{ id: provider, baseUrl: endpointA }], {
-			stream: (model, request) => {
-				if (request !== 1) return undefined;
-				started.resolve();
-				const stream = new AssistantMessageEventStream();
-				void releaseStream.promise.then(() => {
-					queueMicrotask(() => {
-						const message: AssistantMessage = {
-							role: "assistant",
-							content: [{ type: "text", text: "ok" }],
-							api: model.api,
-							provider: model.provider,
-							model: model.id,
-							usage: {
-								input: 0,
-								output: 0,
-								cacheRead: 0,
-								cacheWrite: 0,
-								totalTokens: 0,
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-							},
-							stopReason: "stop",
-							timestamp: Date.now(),
-						};
-						stream.push({ type: "start", partial: message });
-						stream.push({ type: "done", reason: "stop", message });
+	for (const timing of ["before navigation", "during endpoint evidence lookup"] as const)
+		it(`refuses summarized navigation when a held request blocks a save ${timing}`, async () => {
+			const started = Promise.withResolvers<void>();
+			const releaseStream = Promise.withResolvers<void>();
+			const { session, registry, modelsPath } = await setup([{ id: provider, baseUrl: endpointA }], {
+				stream: (model, request) => {
+					if (request !== 1) return undefined;
+					started.resolve();
+					const stream = new AssistantMessageEventStream();
+					void releaseStream.promise.then(() => {
+						queueMicrotask(() => {
+							const message: AssistantMessage = {
+								role: "assistant",
+								content: [{ type: "text", text: "ok" }],
+								api: model.api,
+								provider: model.provider,
+								model: model.id,
+								usage: {
+									input: 0,
+									output: 0,
+									cacheRead: 0,
+									cacheWrite: 0,
+									totalTokens: 0,
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+								},
+								stopReason: "stop",
+								timestamp: Date.now(),
+							};
+							stream.push({ type: "start", partial: message });
+							stream.push({ type: "done", reason: "stop", message });
+						});
 					});
+					return stream;
+				},
+			});
+			const rootId = session.sessionManager.appendMessage({
+				role: "user",
+				content: "root",
+				timestamp: Date.now() - 2,
+			});
+			session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
+			const prompting = session.prompt("hello");
+			await started.promise;
+
+			await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: endpointB }]));
+			let committed = false;
+			let committing: Promise<void> | undefined;
+			const save = () => {
+				committing = registry.refresh("offline", undefined, Promise.resolve()).then(() => {
+					committed = true;
 				});
-				return stream;
-			},
-		});
-		const rootId = session.sessionManager.appendMessage({ role: "user", content: "root", timestamp: Date.now() - 2 });
-		session.sessionManager.appendMessage({ role: "user", content: "leaf", timestamp: Date.now() - 1 });
-		const prompting = session.prompt("hello");
-		await started.promise;
+			};
+			using refresh = vi.spyOn(registry, "refreshProvider");
+			using evidence = vi.spyOn(registry, "hasCurrentModelEvidence");
+			try {
+				if (timing === "before navigation") {
+					save();
+					await Bun.sleep(0);
+					expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointA);
+				} else {
+					await registry.refresh("offline");
+					evidence.mockImplementationOnce(async () => {
+						save();
+						return false;
+					});
+				}
 
-		await Bun.write(modelsPath, modelsText([{ id: provider, baseUrl: endpointB }]));
-		let committed = false;
-		const committing = registry.refresh("offline", undefined, Promise.resolve()).then(() => {
-			committed = true;
+				const leafBefore = session.sessionManager.getLeafId();
+				const navigating = session.navigateTree(rootId, { summarize: true });
+				// The stream stays held until admission has returned. A timeout is not a refusal.
+				await expect(withTimeout(navigating, 2_000, "summary admission")).rejects.toThrow("Retry navigation");
+				expect(session.isStreaming).toBe(true);
+				expect(session.sessionManager.getLeafId()).toBe(leafBefore);
+				expect(registry.hasPendingSavedModelCommit()).toBe(true);
+				expect(refresh).not.toHaveBeenCalled();
+				expect(committed).toBe(false);
+			} finally {
+				session.abortBranchSummary();
+				releaseStream.resolve();
+				await prompting;
+				await session.waitForIdle();
+				await committing;
+			}
+			expect(committed).toBe(true);
+			expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointB);
 		});
-		try {
-			expect(registry.hasPendingSavedModelCommit()).toBe(true);
-			await Bun.sleep(0);
-			expect(committed).toBe(false);
-			expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointA);
-
-			const leafBefore = session.sessionManager.getLeafId();
-			const navigating = session.navigateTree(rootId, { summarize: true });
-			// The stream stays held until admission has returned. A timeout is not a refusal.
-			await expect(withTimeout(navigating, 2_000, "summary admission")).rejects.toThrow("Retry navigation");
-			expect(session.isStreaming).toBe(true);
-			expect(session.sessionManager.getLeafId()).toBe(leafBefore);
-			expect(committed).toBe(false);
-		} finally {
-			session.abortBranchSummary();
-			releaseStream.resolve();
-			await prompting;
-			await session.waitForIdle();
-			await committing;
-		}
-		expect(committed).toBe(true);
-		expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointB);
-	});
 
 	it("refuses an overflow compaction summary after the active model is removed without a provider request", async () => {
 		let serverHits = 0;

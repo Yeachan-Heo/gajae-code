@@ -28294,7 +28294,7 @@ export class AgentSession {
 	 */
 	async #revalidateActiveModelBinding(
 		signal: AbortSignal,
-		options: { fallbackResolves?: boolean; refusePendingCommit?: boolean } = {},
+		options: { fallbackResolves?: boolean; streamingSummary?: boolean } = {},
 	): Promise<void> {
 		const registry = this.#modelRegistry;
 		const throwIfCancelled = () => {
@@ -28321,7 +28321,7 @@ export class AgentSession {
 			const commitGeneration = registry.savedModelCommitGeneration;
 			let candidate = this.#catalogBinding(current);
 			// A queued provider-setup commit publishes first, then the verdict is taken again.
-			if (options.refusePendingCommit && registry.hasPendingSavedModelCommit()) {
+			if (options.streamingSummary && registry.hasPendingSavedModelCommit()) {
 				throw new Error(
 					"Provider configuration is being saved. Retry navigation after the active request finishes.",
 				);
@@ -28346,11 +28346,17 @@ export class AgentSession {
 				// A discovered row may be a previous endpoint's cache entry, rebased onto the current one.
 				if (!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) {
 					throwIfCancelled();
-					await cancellable(registry.refreshProvider(current.provider, "online", scope));
-					throwIfCancelled();
-					candidate = this.#catalogBinding(current);
-					row = typeof candidate === "string" ? undefined : candidate;
-					if (row && !(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) row = undefined;
+					// Refresh may wait for a restore and then enqueue behind a save blocked by
+					// this stream. Pre-teardown navigation can only use already verified rows.
+					if (options.streamingSummary) {
+						row = undefined;
+					} else {
+						await cancellable(registry.refreshProvider(current.provider, "online", scope));
+						throwIfCancelled();
+						candidate = this.#catalogBinding(current);
+						row = typeof candidate === "string" ? undefined : candidate;
+						if (row && !(await cancellable(registry.hasCurrentModelEvidence(row, scope)))) row = undefined;
+					}
 				}
 				throwIfCancelled();
 				if (row && !isAuthenticatedOrKeyless(await cancellable(registry.getApiKey(row, scope, { signal }))))
@@ -41495,9 +41501,9 @@ export class AgentSession {
 
 			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
 			const summarySignal = this.#branchSummaryAbortController.signal;
-			const revalidateSummaryBinding = async (refusePendingCommit = false): Promise<boolean> => {
+			const revalidateSummaryBinding = async (streamingSummary = false): Promise<boolean> => {
 				try {
-					await this.#revalidateActiveModelBinding(summarySignal, { refusePendingCommit });
+					await this.#revalidateActiveModelBinding(summarySignal, { streamingSummary });
 					return false;
 				} catch (error) {
 					if (summarySignal.aborted) return true;
