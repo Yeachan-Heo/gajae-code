@@ -1493,6 +1493,7 @@ export class CommandController {
 			this.ctx.pendingBashComponents.push(this.ctx.bashComponent);
 		} else {
 			this.ctx.chatContainer.addChild(this.ctx.bashComponent);
+			this.ctx.recordVisibleTranscriptMutation?.();
 		}
 		this.ctx.ui.requestRender();
 
@@ -1534,6 +1535,7 @@ export class CommandController {
 			if (this.ctx.pendingMessagesContainer.hasLiveChild(bashComponent)) {
 				this.ctx.pendingMessagesContainer.detachChild(bashComponent);
 				addChatChild(this.ctx, bashComponent);
+				this.ctx.recordVisibleTranscriptMutation?.();
 			}
 			syncPendingExecutionComponents(this.ctx);
 		}
@@ -1552,6 +1554,7 @@ export class CommandController {
 			this.ctx.pendingPythonComponents.push(this.ctx.pythonComponent);
 		} else {
 			this.ctx.chatContainer.addChild(this.ctx.pythonComponent);
+			this.ctx.recordVisibleTranscriptMutation?.();
 		}
 		this.ctx.ui.requestRender();
 
