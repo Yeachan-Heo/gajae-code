@@ -7212,7 +7212,9 @@ async function deleteManagedSessionCandidateInternal(
 		try {
 			await releaseManagedFences(destinationFence, lock);
 		} catch (error) {
-			if (!transcriptUnlinked) throw error;
+			// Only verified callers can consume the committed-unlink result. Ordinary
+			// callers rely on the outer migration_busy mapping for a lost lock.
+			if (!transcriptUnlinked || expected === undefined) throw error;
 			return cleanupPending(
 				"transcript",
 				error instanceof Error ? error.message : "Managed deletion release failed.",
