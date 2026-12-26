@@ -872,7 +872,7 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("standard-compute")?.id).toBe("standardcompute");
 	});
 
-	it("adds UberLLM with text-only automatic discovery", async () => {
+	it("adds MartLLM (formerly UberLLM) with text-only automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "uberllm", modelsPath });
 		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
@@ -891,9 +891,9 @@ describe("provider onboarding setup core", () => {
 		const provider = parsed.providers?.uberllm;
 
 		expect(result.providerId).toBe("uberllm");
-		expect(result.presetName).toBe("UberLLM");
+		expect(result.presetName).toBe("MartLLM");
 		expect(provider).toMatchObject({
-			baseUrl: "https://api.uberllm.dev/v1",
+			baseUrl: "https://api.martllm.com/v1",
 			api: "openai-completions",
 			apiKeyEnv: "UBERLLM_API_KEY",
 			discovery: { type: "openai-models-list", outputModalities: ["text"] },
@@ -902,6 +902,7 @@ describe("provider onboarding setup core", () => {
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
 		expect(findProviderPreset("uberllm-dev")?.id).toBe("uberllm");
+		expect(findProviderPreset("martllm")?.id).toBe("uberllm");
 	});
 
 	it("adds Requesty with a seeded vendor/model list", async () => {

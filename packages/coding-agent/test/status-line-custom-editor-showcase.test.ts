@@ -8,6 +8,10 @@ import {
 	STATUS_LINE_CUSTOM_EDITOR_SHOWCASE_EXPECTED_ENTRY_COUNT,
 } from "./fixtures/tui/status-line-custom-editor-showcase";
 
+// The capture and verify scripts are addressed from the repository root, while
+// `bun test` may run from the package directory (its own `test` script does).
+const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
+
 describe("status line custom editor showcase", () => {
 	it("defines unique canonical showcase entries", () => {
 		const keys = STATUS_LINE_CUSTOM_EDITOR_SHOWCASE_ENTRIES.map(
@@ -84,6 +88,7 @@ describe("status line custom editor showcase", () => {
 					"--out",
 					outputRoot,
 				],
+				cwd: REPO_ROOT,
 				stdout: "pipe",
 				stderr: "pipe",
 			});
@@ -96,6 +101,7 @@ describe("status line custom editor showcase", () => {
 					"--root",
 					outputRoot,
 				],
+				cwd: REPO_ROOT,
 				stdout: "pipe",
 				stderr: "pipe",
 			});
@@ -109,6 +115,7 @@ describe("status line custom editor showcase", () => {
 					outputRoot,
 					"--require-independent-review",
 				],
+				cwd: REPO_ROOT,
 				stdout: "pipe",
 				stderr: "pipe",
 			});
@@ -142,6 +149,7 @@ describe("status line custom editor showcase", () => {
 					outputRoot,
 					"--require-independent-review",
 				],
+				cwd: REPO_ROOT,
 				stdout: "pipe",
 				stderr: "pipe",
 			});

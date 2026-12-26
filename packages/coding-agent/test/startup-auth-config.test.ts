@@ -8,7 +8,10 @@ import { Settings } from "../src/config/settings";
 import { validateSettingPatch } from "../src/config/settings-schema";
 import { discoverAuthStorage } from "../src/sdk/session";
 import {
+	brokerCredentialStoreIdentity,
 	isValidPersistedCredentialSelector,
+	parseBrokerCredentialStoreIdentity,
+	parseBrokerCredentialStoreIncarnation,
 	resolveStartupAuthConfig,
 	StartupAuthConfigError,
 	type StartupAuthConfigErrorKind,
@@ -392,6 +395,23 @@ describe("startup auth config", () => {
 		expect(validateSettingPatch({ "auth.credentialPins": { anthropic: "operator@example.com" } })).toEqual([
 			{ path: "auth.credentialPins.anthropic", detail: "Expected credential-selector." },
 		]);
+	});
+
+	it("parses broker store identities at the first delimiter after the broker prefix", () => {
+		expect(parseBrokerCredentialStoreIdentity("broker:https://broker.example#old#tag")).toEqual({
+			url: "https://broker.example",
+			incarnation: "old#tag",
+		});
+		expect(parseBrokerCredentialStoreIdentity("broker:https://broker.example")).toEqual({
+			url: "https://broker.example",
+		});
+		expect(parseBrokerCredentialStoreIncarnation("broker:https://broker.example#old#tag")).toBe("old#tag");
+		expect(parseBrokerCredentialStoreIncarnation("broker:https://broker.example")).toBeUndefined();
+		expect(brokerCredentialStoreIdentity("https://broker.example", "old#tag")).toBe(
+			"broker:https://broker.example#old#tag",
+		);
+		expect(parseBrokerCredentialStoreIdentity("broker:https://broker.example#")).toBeUndefined();
+		expect(parseBrokerCredentialStoreIdentity("broker:")).toBeUndefined();
 	});
 
 	it("validates preference records with the startup parser grammar", () => {

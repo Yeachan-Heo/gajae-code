@@ -200,6 +200,37 @@ jobs:
             echo "::error::Resolved common ancestor is malformed for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha}."
             exit 1
           fi
+          # Criss-cross histories have multiple best merge bases. A regular Git
+          # merge feeds all of them to the recursive strategy (which builds a
+          # virtual merge base); passing only one can report a false conflict.
+          # Keep the single base above for stack comparison coverage, but use the
+          # complete base set for integration verification. The planner also
+          # unions the immutable target-to-head diff into its changed-path plan.
+          all_bases_status=0
+          all_bases="$(git merge-base --all "$dev_sha" "$PR_HEAD_SHA" 2>/dev/null)" || all_bases_status=$?
+          if [ "$all_bases_status" -ne 0 ]; then
+            echo "::error::Could not resolve common ancestors for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha} (merge-base --all exit ${all_bases_status})."
+            exit 1
+          fi
+          merge_bases=()
+          while IFS= read -r candidate; do
+            [ -n "$candidate" ] || continue
+            if ! [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Resolved common ancestor is malformed for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha}."
+              exit 1
+            fi
+            merge_bases+=("$candidate")
+          done <<< "$all_bases"
+          if [ "${#merge_bases[@]}" -eq 0 ]; then
+            echo "::error::Resolved common ancestor set is empty for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha}."
+            exit 1
+          fi
+          # The merge-recursive wrapper silently ignores bases after the first 20.
+          # Fail closed instead of trusting a truncated virtual-base merge.
+          if [ "${#merge_bases[@]}" -gt 20 ]; then
+            echo "::error::Resolved ${#merge_bases[@]} best common ancestors for stacked PR head ${PR_HEAD_SHA} and dev ${dev_sha}, exceeding merge-recursive's 20-base limit; rebase the stack onto dev."
+            exit 1
+          fi
           # Verify this exact dev tip merges cleanly with the head. Use portable
           # plumbing: `merge-tree --write-tree` needs git >= 2.38 while CI still
           # ships 2.34, so perform the merge against a disposable index/worktree.
@@ -217,7 +248,7 @@ jobs:
           merge_status=0
           GIT_INDEX_FILE="$merge_index" GIT_WORK_TREE="$merge_worktree" git \
             -c user.name=ci -c user.email=ci@example.invalid \
-            merge-recursive "$base_sha" -- "$dev_sha" "$PR_HEAD_SHA" >"$merge_log" 2>&1 || merge_status=$?
+            merge-recursive "${merge_bases[@]}" -- "$dev_sha" "$PR_HEAD_SHA" >"$merge_log" 2>&1 || merge_status=$?
           if [ "$merge_status" -eq 1 ]; then
             echo "::error::Stacked PR head ${PR_HEAD_SHA} conflicts with current dev ${dev_sha} at common ancestor ${base_sha}; rebase the stack onto dev."
             cat "$merge_log"
@@ -271,6 +302,7 @@ jobs:
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
       GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
@@ -1476,6 +1508,7 @@ jobs:
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
       GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
@@ -1510,6 +1543,7 @@ jobs:
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
       GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
