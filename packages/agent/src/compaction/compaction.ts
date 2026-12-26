@@ -2264,6 +2264,7 @@ export async function compact(
 				? { previousReplacementHistoryEntryIds: previousReplacementHistoryEntryIds }
 				: {}),
 			...(summaryOptions.onPayload ? { onPayload: summaryOptions.onPayload } : {}),
+			...(summaryOptions.turnReasoning ? { turnReasoning: summaryOptions.turnReasoning } : {}),
 		};
 		try {
 			let remote: OpenAiRemoteCompactionResponse | undefined;
