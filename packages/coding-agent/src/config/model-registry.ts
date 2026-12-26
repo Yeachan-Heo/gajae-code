@@ -78,7 +78,7 @@ function normalizeVllmApiKey(provider: string, apiKey: string | undefined): stri
 }
 
 import { registerOAuthProvider, unregisterOAuthProviders } from "@gajae-code/ai/utils/oauth";
-import { parseGitHubCopilotApiKey } from "@gajae-code/ai/utils/oauth/github-copilot";
+import { getGitHubCopilotBaseUrl, parseGitHubCopilotApiKey } from "@gajae-code/ai/utils/oauth/github-copilot";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@gajae-code/ai/utils/oauth/types";
 import { $pickCredentialEnv, $rotatingCredentialEnv, getAgentDir, isRecord, logger } from "@gajae-code/utils";
 import { parseModelString, resolveProviderModelReference, splitSelectorThinkingSuffix } from "../config/model-resolver";
@@ -1714,6 +1714,7 @@ function fingerprintDescriptorDiscoveryProvenance(
 	authEvidence: string,
 	endpoint: string,
 	projectId?: string,
+	copilotAccount?: { rowId: number; host: string },
 ): string | undefined {
 	try {
 		const parsed = new URL(endpoint);
@@ -1732,7 +1733,7 @@ function fingerprintDescriptorDiscoveryProvenance(
 				authEvidence,
 				endpoint,
 				...(projectId !== undefined ? { projectId } : {}),
-				...(discoveryIdentity !== undefined ? { discoveryIdentity } : {}),
+				...(discoveryIdentity !== undefined ? { discoveryIdentity, copilotAccount } : {}),
 				...(localIdentityGuard !== undefined ? { localIdentityGuard } : {}),
 			}),
 		)
@@ -6716,13 +6717,23 @@ export class ModelRegistry {
 			// may establish affinity; explicit switches are fenced by switchGeneration below.
 			const hasSessionRow =
 				this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId) !== undefined;
-			const selectedRowId = () =>
-				this.authStorage.getSelectedOAuthCredentialRowId(descriptor.providerId, credentialSessionId, {
+			const copilotOAuth =
+				descriptor.providerId === "github-copilot" &&
+				this.authStorage.getEffectiveCredentialType(descriptor.providerId, credentialSessionId, {
 					owner: this.#authStorageConfigOwner,
-				}) ??
-				(hasSessionRow
-					? this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId)
-					: undefined);
+				}) === "oauth";
+			const selectedRowId = () =>
+				copilotOAuth
+					? this.authStorage.getCopilotDiscoveryAccount(credentialSessionId, {
+							owner: this.#authStorageConfigOwner,
+							baseUrl,
+						})?.rowId
+					: (this.authStorage.getSelectedOAuthCredentialRowId(descriptor.providerId, credentialSessionId, {
+							owner: this.#authStorageConfigOwner,
+						}) ??
+						(hasSessionRow
+							? this.authStorage.getSessionCredentialRowId(descriptor.providerId, credentialSessionId)
+							: undefined));
 			const switchGeneration = this.authStorage.getSessionCredentialSwitchGeneration(
 				descriptor.providerId,
 				credentialSessionId,
@@ -6738,6 +6749,9 @@ export class ModelRegistry {
 			// Capture the credential row identity before any async operations so we can detect
 			// selector changes during refresh.
 			const effectiveRowId = selectedRowId();
+			if (copilotOAuth && effectiveRowId === undefined) {
+				return { apiKey: undefined, authGeneration: undefined, credentialRowId: undefined };
+			}
 			// For online-if-uncached strategy, never trigger preemptive OAuth refresh.
 			// For other strategies, refresh near-expiry tokens so network discovery proceeds with valid credentials.
 			let refreshOAuth = false;
@@ -6767,7 +6781,9 @@ export class ModelRegistry {
 			let apiKey: string | undefined;
 			try {
 				apiKey =
-					(strategy === "offline" ? this.#offlineDiscoveryEvidenceKey(descriptor.providerId) : undefined) ??
+					(strategy === "offline" && !copilotOAuth
+						? this.#offlineDiscoveryEvidenceKey(descriptor.providerId)
+						: undefined) ??
 					(await this.#peekApiKeyForProvider(descriptor.providerId, {
 						baseUrl,
 						credentialSessionId,
@@ -6903,6 +6919,7 @@ export class ModelRegistry {
 		const discoveryContextChanged =
 			previousEvidence !== undefined &&
 			(previousEvidence.authGeneration !== authGeneration ||
+				(options.providerId === "github-copilot" && previousEvidence.credentialRowId !== credentialRowId) ||
 				previousEvidence.endpoint !== endpoint ||
 				previousEvidence.projectId !== projectId);
 		const isGoogleProjectScopedProvider = false;
@@ -6914,9 +6931,22 @@ export class ModelRegistry {
 			this.#providerOverrides.get("xiaomi")?.baseUrl === undefined &&
 			resolveProviderBaseUrlFromEnv("xiaomi") === undefined;
 		let credentialDerivedEndpoint: string | undefined;
-		const reusableCacheProvenance = endpointContainsUserinfo
-			? undefined
-			: fingerprintDescriptorDiscoveryProvenance(options.providerId, authGeneration, endpoint, projectId);
+		// A token can be shared across enterprise hosts. Bind the catalog to the
+		// row used for the probe and the host carried by its structured key.
+		const currentProvenance = () =>
+			fingerprintDescriptorDiscoveryProvenance(
+				options.providerId,
+				authGeneration,
+				endpoint,
+				projectId,
+				options.providerId === "github-copilot" && credentialRowId !== undefined && apiKey
+					? {
+							rowId: credentialRowId,
+							host: getGitHubCopilotBaseUrl(parseGitHubCopilotApiKey(apiKey).enterpriseUrl),
+						}
+					: undefined,
+			);
+		const reusableCacheProvenance = endpointContainsUserinfo ? undefined : currentProvenance();
 		// Signed/userinfo endpoints may still publish a sanitized best-effort row,
 		// but each refresh gets a new opaque nonce. The nonce contains no endpoint
 		// secret and can never match a previous invocation, so constructor loads,
@@ -6991,9 +7021,7 @@ export class ModelRegistry {
 				...options,
 				cacheDbPath: this.#cacheDbPath,
 				get cacheDynamicModelProvenance() {
-					return reusableCacheProvenance === undefined
-						? cacheDynamicModelProvenance
-						: fingerprintDescriptorDiscoveryProvenance(options.providerId, authGeneration, endpoint, projectId);
+					return reusableCacheProvenance === undefined ? cacheDynamicModelProvenance : currentProvenance();
 				},
 				canPublishCache,
 				...(options.fetchDynamicModels ||
@@ -7095,9 +7123,10 @@ export class ModelRegistry {
 					subscriptionIds,
 					credentialRowId,
 					authGeneration,
-					// Command Code lists models at /v1 even when Claude's inference route omits it.
+					// The configured endpoint can differ from the first model's route.
+					// Copilot enterprise routing is also checked against the account key.
 					endpoint:
-						options.providerId === "commandcode-goat"
+						options.providerId === "commandcode-goat" || options.providerId === "github-copilot"
 							? endpoint
 							: this.#normalizeDiscoveryEvidenceEndpoint(models[0]?.baseUrl ?? endpoint),
 					projectId,
@@ -7992,6 +8021,8 @@ export class ModelRegistry {
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ??
 			this.#providerOverrides.get(provider)?.baseUrl ??
 			resolveProviderBaseUrlFromEnv(provider) ??
+			// Never infer the next account's discovery base from an enterprise model.
+			(provider === "github-copilot" ? getGitHubCopilotBaseUrl() : undefined) ??
 			(provider === "commandcode-goat"
 				? providerPresets.find(preset => preset.id === provider)?.baseUrl
 				: undefined) ??
@@ -8583,22 +8614,18 @@ export class ModelRegistry {
 		const evidence = this.#descriptorDiscoveryEvidence.get(provider);
 		if (!evidence?.subscriptionIds || this.#discoveryManager.providerIds().has(provider)) return undefined;
 		const owner = this.#authStorageConfigOwner;
-		const selected =
-			this.authStorage.getSelectedOAuthCredentialRowId(provider, credentialSessionId, { owner }) ??
-			this.authStorage.getSessionCredentialRowId(provider, credentialSessionId);
+		const baseUrl = this.#getProviderBaseUrlForDiscovery(provider);
+		const account = this.authStorage.getCopilotDiscoveryAccount(credentialSessionId, { owner, baseUrl });
 		const key = this.#providerEvidenceApiKeys.get(provider);
 		if (
 			!evidence.subscriptionIds.size ||
 			!key ||
-			// A first request can establish session affinity after the initial catalog peek.
-			(selected !== evidence.credentialRowId &&
-				(selected === undefined ||
-					this.authStorage.getOAuthCredentialByRowId(provider, selected)?.access !==
-						parseGitHubCopilotApiKey(key).accessToken)) ||
-			this.authStorage.getEffectiveCredentialType(provider, credentialSessionId, { owner }) !== "oauth" ||
+			!account ||
+			account.rowId !== evidence.credentialRowId ||
+			getGitHubCopilotBaseUrl(account.enterpriseUrl) !==
+				getGitHubCopilotBaseUrl(parseGitHubCopilotApiKey(key).enterpriseUrl) ||
 			evidence.authGeneration !== this.#getProviderEvidenceGeneration(provider, key) ||
-			evidence.endpoint !==
-				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(provider) ?? "")
+			evidence.endpoint !== this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "")
 		) {
 			return null;
 		}

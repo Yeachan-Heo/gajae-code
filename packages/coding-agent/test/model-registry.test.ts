@@ -29,9 +29,12 @@ import {
 } from "@gajae-code/coding-agent/config/model-registry";
 import {
 	type ChainResolutionRegistry,
+	resolveAllowedModelsSync,
 	resolveModelFromString,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
+	resolveModelScope,
+	resolveRoleSelection,
 } from "@gajae-code/coding-agent/config/model-resolver";
 import {
 	buildProviderSelectionCatalog,
@@ -4874,6 +4877,100 @@ describe("ModelRegistry", () => {
 				expect(registry.resolveModelByLookupAlias(nova.id, query)).toEqual(nova);
 			}
 			expect(registry.resolveModelByLookupAlias(nova.id, { sessionId: "other" })).toBeUndefined();
+		});
+
+		test("unpinned Copilot discovery uses the session's prospective dispatch row", async () => {
+			const provider = "github-copilot";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const scopes = ["scope-a", "scope-b"];
+			const rows = scopes.map(scope => authStorage.getProspectiveCredentialRowId(provider, scope));
+			expect(rows[0]).not.toBe(rows[1]);
+			const probes: string[] = [];
+			using _hook = hookFetch((input, init) => {
+				const authorization = (input instanceof Request ? input.headers : new Headers(init?.headers)).get(
+					"Authorization",
+				);
+				const id = authorization === "Bearer ghu_second_token" ? "only-second" : "only-first";
+				probes.push(id);
+				return Response.json({ data: [{ id }] });
+			});
+			await registry.refreshProvider(provider, "online", "scope-a");
+			expect(availableCopilotModels(registry, "scope-b").some(row => row.id === "only-first")).toBe(false);
+			await registry.refreshProvider(provider, "online-if-uncached", "scope-b");
+			expect(probes).toEqual(["only-first", "only-second"]);
+			expect(availableCopilotModels(registry, "scope-b").map(row => row.id)).toEqual(["only-second"]);
+			await registry.getApiKeyForProvider(provider, "scope-b");
+			expect(authStorage.getSessionCredentialRowId(provider, "scope-b")).toBe(rows[1]);
+		});
+
+		test("Copilot accounts sharing a token cannot reuse an enterprise host's catalog", async () => {
+			const provider = "github-copilot";
+			const scope = "enterprise-switch";
+			await authStorage.set(provider, [
+				{ ...account("first"), enterpriseUrl: "one.example.test" },
+				{ ...account("second"), enterpriseUrl: "two.example.test", access: account("first").access },
+			]);
+			const hosts: string[] = [];
+			using _hook = hookFetch(input => {
+				const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+				hosts.push(host);
+				return Response.json({ data: [{ id: host.startsWith("copilot-api.one.") ? "only-one" : "only-two" }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+			expect(availableCopilotModels(registry, scope).map(row => row.id)).toEqual(["only-one"]);
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			expect(availableCopilotModels(registry, scope).some(row => row.id === "only-one")).toBe(false);
+			await registry.refreshProvider(provider, "offline", scope);
+			expect(availableCopilotModels(registry, scope).some(row => row.id === "only-one")).toBe(false);
+			await registry.refreshProvider(provider, "online-if-uncached", scope);
+			expect(hosts).toEqual(["copilot-api.one.example.test", "copilot-api.two.example.test"]);
+			expect(availableCopilotModels(registry, scope).map(row => row.id)).toEqual(["only-two"]);
+		});
+
+		test("resolves a session-scoped live-only equivalence override across resolver surfaces", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-live-only-canonical";
+			const canonicalId = "my-canonical-model";
+			writeRawModelsConfig({
+				equivalence: { overrides: { [`${provider}/gpt-6-nova`]: canonicalId } },
+			});
+			await Settings.init({
+				inMemory: true,
+				overrides: {
+					enabledModels: [canonicalId],
+					modelRoles: { default: canonicalId },
+				},
+			});
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+
+			const available = availableCopilotModels(registry, scope);
+			const nova = available.find(model => model.id === "gpt-6-nova");
+			if (!nova) throw new Error("Expected live github-copilot/gpt-6-nova");
+
+			const scoped = await resolveModelScope([canonicalId], registry, undefined, scope);
+			expect(scoped.map(entry => entry.model)).toEqual([nova]);
+			expect(resolveAllowedModelsSync(registry, settings, undefined, scope)).toEqual([nova]);
+			expect(resolveModelOverride([canonicalId], registry, settings, undefined, undefined, scope).model).toEqual(
+				nova,
+			);
+			expect(resolveRoleSelection(["default"], settings, available, registry, scope)?.model).toEqual(nova);
+			const canonical = registry
+				.getCanonicalModelSelections({
+					sessionId: "role",
+					credentialSessionId: scope,
+					availableOnly: true,
+					candidates: available,
+				})
+				.find(entry => entry.record.id === canonicalId);
+			expect(canonical?.model).toEqual(nova);
 		});
 
 		test("keeps runtime OAuth Copilot models after live empty responses and account switches", async () => {
