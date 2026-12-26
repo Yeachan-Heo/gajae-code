@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Added crash fingerprint version 3 (`computeCrashFingerprintV3` and `computeHandledErrorFingerprintV3`), which fingerprints crash records with the stricter persistence-time redactor while preserving version 1 and 2 identities for existing records.
+
+### Fixed
+
+- Crash redaction now keeps multiline quoted credentials and unterminated credential tails masked through the end of the input instead of stopping at a diagnostic-looking line.
+
+- Crash redaction now masks unterminated and closed multiline quoted credential values through their boundary, including closed values followed by a suffix expression, instead of leaving continuation lines in crash reports.
+
 ## [0.23.4] - 2026-12-20
 
 ## [0.23.3] - 2026-12-19
