@@ -2209,6 +2209,80 @@ function b() {
 			expect(hasInteriorMiddleLine(artifact)).toBe(true);
 		});
 
+		for (const mode of ["foreground", "folded", "async"] as const) {
+			for (const status of ["completed", "failed"] as const) {
+				it(`settles a ${status} ${mode} bash job while its final observer is pending`, async () => {
+					const deliveries: string[] = [];
+					const manager = new AsyncJobManager({
+						maxRunningJobs: 1,
+						onJobComplete: (_id, text) => {
+							deliveries.push(text);
+						},
+					});
+					AsyncJobManager.setInstance(manager);
+					const observer = Promise.withResolvers<void>();
+					const updates: Array<{ text: string; state?: string; hadCapacity: boolean }> = [];
+					try {
+						const tool = new BashTool(
+							createTestToolSession(
+								testDir,
+								Settings.isolated({ "async.enabled": true, "bash.autoBackground.enabled": false }),
+								{
+									registerForegroundFoldParticipant: adapter => {
+										if (mode === "folded") foldViaAdapter(adapter);
+										return () => {};
+									},
+								},
+							),
+						);
+						// Silent commands produce only the final update, including in the foreground.
+						const execution = tool.execute(
+							"pending-observer",
+							{ command: status === "completed" ? "true" : "exit 7", async: mode === "async" },
+							undefined,
+							update => {
+								updates.push({
+									text: getTextOutput(update),
+									state: update.details?.async?.state,
+									hadCapacity: manager.hasCapacity(),
+								});
+								return observer.promise;
+							},
+						);
+						const expected = status === "completed" ? "(no output)" : "Command exited with code 7";
+						if (mode === "foreground" && status === "failed") {
+							await expect(execution).rejects.toThrow(expected);
+						} else {
+							const result = await execution;
+							if (mode === "foreground") expect(getTextOutput(result)).toContain(expected);
+							else expect(result.details?.async?.state).toBe("running");
+						}
+						const id = manager.getJobsSnapshot().jobs[0]?.id;
+						const job = id && manager.getJob(id);
+						if (!job) throw new Error("expected a managed bash job");
+						const settled = await Promise.race([job.promise.then(() => true), Bun.sleep(2000).then(() => false)]);
+						expect(settled).toBe(true);
+						expect(job.status).toBe(status);
+						expect(manager.hasCapacity()).toBe(true);
+						expect(updates).toEqual([
+							{
+								text: expect.stringContaining(expected),
+								state: mode === "foreground" ? undefined : status,
+								hadCapacity: false,
+							},
+						]);
+						await manager.drainDeliveries({ timeoutMs: 1000 });
+						expect(deliveries).toEqual(mode === "foreground" ? [] : [expect.stringContaining(expected)]);
+					} finally {
+						// A late rejection must still be handled by the manager's progress wrapper.
+						if (updates.length) observer.reject(new Error("observer disconnected"));
+						else observer.resolve();
+						await manager.dispose();
+					}
+				});
+			}
+		}
+
 		it("should keep short commands inline when auto-background is enabled", async () => {
 			const deliveries: string[] = [];
 			const asyncJobManager = new AsyncJobManager({

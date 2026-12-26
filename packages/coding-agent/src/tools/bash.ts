@@ -1122,7 +1122,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		directMasterSpawn: boolean;
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>;
 		startBackgrounded: boolean;
-		onCompletion?: () => void;
+		onCompletion?: (jobId: string, backgrounded: boolean) => void;
 		/** Immutable attempt-scoped tool call id, when executed via a tool call. */
 		toolCallId?: string;
 		artifactPublication: SessionArtifactPublication | undefined;
@@ -1220,17 +1220,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
-					options.onCompletion?.();
+					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "completed", result: finalResult });
-					await reportProgress(finalText, completedDetails(jobId));
+					// The manager catches observer errors; never tie job lifetime to UI progress.
+					void reportProgress(finalText, completedDetails(jobId));
 					return finalText;
 				} catch (error) {
 					awaitingInput.dispose();
 					const message = error instanceof Error ? error.message : String(error);
 					latestText = message;
-					options.onCompletion?.();
+					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "failed", error, result: executionResult });
-					await reportProgress(message, failedDetails(jobId));
+					void reportProgress(message, failedDetails(jobId));
 					throw error;
 				}
 			},
@@ -2109,8 +2110,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				directMasterSpawn,
 				onUpdate,
 				startBackgrounded,
-				onCompletion: () => {
+				onCompletion: (jobId, backgrounded) => {
 					managedForegroundSettled = true;
+					// The manager can enqueue delivery before the foreground waiter resumes.
+					if (!backgrounded) ownedManager.acknowledgeDeliveries([jobId]);
 				},
 				toolCallId,
 				artifactPublication,
@@ -2180,7 +2183,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				unregisterBackgroundRequest?.();
 			}
 			if (waitResult.kind === "completed") {
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2189,7 +2191,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				return waitResult.result;
 			}
 			if (waitResult.kind === "failed") {
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2200,7 +2201,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (waitResult.kind === "aborted") {
 				ownedManager.cancel(job.jobId);
 				const terminal = await job.completion;
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
