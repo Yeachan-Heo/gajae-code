@@ -20,8 +20,16 @@ const VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".wmv": "video/x-ms-wmv",
 };
 
-/** Preserve full-width device, inode and timestamps across JSONL round trips. */
-export function videoFileIdentity(stat: nodeFs.BigIntStats): string {
+/**
+ * Preserve full-width identity fields across JSONL round trips. On macOS APFS
+ * `st_dev` changes across reboots (#5990), so Darwin binds birthtime instead.
+ */
+export function videoFileIdentity(
+	stat: Pick<nodeFs.BigIntStats, "dev" | "ino" | "birthtimeNs" | "size" | "mtimeNs" | "ctimeNs">,
+): string {
+	if (process.platform === "darwin") {
+		return `${stat.ino}:${stat.birthtimeNs}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+	}
 	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 

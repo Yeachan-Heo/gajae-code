@@ -76,6 +76,21 @@ export interface VideoReadExecutionOptions {
 	readonly remainingAudioBytes?: number;
 }
 
+async function matchesVideoFile(file: string, sourceIdentity: string, handle: fs.FileHandle): Promise<boolean> {
+	if ((await fs.realpath(file)) !== file) return false;
+	const current = await fs.lstat(file, { bigint: true });
+	if (!current.isFile() || !current.size || videoFileIdentity(current) !== sourceIdentity) return false;
+	// Compare devices only within this live snapshot, never across APFS boots.
+	const opened = await handle.stat({ bigint: true });
+	return (
+		opened.isFile() &&
+		opened.size > 0n &&
+		opened.dev === current.dev &&
+		opened.ino === current.ino &&
+		videoFileIdentity(opened) === sourceIdentity
+	);
+}
+
 async function withVideo<T>(
 	{ sourcePath: file, sourceIdentity }: VideoReferenceContent,
 	signal: AbortSignal | undefined,
@@ -89,23 +104,14 @@ async function withVideo<T>(
 		const { constants } = nodeFs;
 		const flags = process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK;
 		handle = await fs.open(file, constants.O_RDONLY | flags);
-		const stat = await handle.stat({ bigint: true });
-		if (
-			!stat.isFile() ||
-			!stat.size ||
-			videoFileIdentity(stat) !== sourceIdentity ||
-			(await fs.realpath(file)) !== file
-		)
-			return REATTACH;
+		if (!(await matchesVideoFile(file, sourceIdentity, handle))) return REATTACH;
 		// On POSIX reuse the same open file for inspection and both extraction passes.
 		const arg = process.platform === "win32" ? file : process.platform === "linux" ? "/proc/self/fd/0" : "/dev/fd/0";
 		const input = { arg, fd: handle.fd, signal };
 		const info = await probe(input);
 		const output = await run(input, info);
 		// Discard media if a writer modified the file during the decode. Windows opens by path.
-		const after =
-			process.platform === "win32" ? await fs.lstat(file, { bigint: true }) : await handle.stat({ bigint: true });
-		if (videoFileIdentity(after) !== sourceIdentity) return REATTACH;
+		if (!(await matchesVideoFile(file, sourceIdentity, handle))) return REATTACH;
 		return signal?.aborted ? CANCELLED : output;
 	} catch (error) {
 		if (signal?.aborted) return CANCELLED;

@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
 import { MAX_VIDEO_FRAMES, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
 import { TempDir } from "@gajae-code/utils/temp";
-import { createVideoReference } from "../src/utils/video";
+import { createVideoReference, videoFileIdentity } from "../src/utils/video";
 import { executeVideoRead, probeVideoReadMetadata } from "../src/utils/video-read";
 
 const hasMediaBinaries = Bun.which("ffmpeg") !== null && Bun.which("ffprobe") !== null;
@@ -159,6 +159,18 @@ describe("video_read decoder", () => {
 		expect(await executeVideoRead(replaced, { startSeconds: 0, endSeconds: 1, modalities: ["audio"] })).toContain(
 			"Attach the file again",
 		);
+	});
+
+	it("accepts a changed device number only on Darwin and still checks birth time there", async () => {
+		if (!invalidRef.sourceIdentity) throw new Error("Missing attachment identity");
+		const stat = await fsp.stat(invalidRef.sourcePath, { bigint: true });
+		const rebooted = videoFileIdentity({ ...stat, dev: stat.dev + 1n });
+		if (process.platform === "darwin") {
+			expect(rebooted).toBe(invalidRef.sourceIdentity);
+			expect(videoFileIdentity({ ...stat, birthtimeNs: stat.birthtimeNs + 1n })).not.toBe(invalidRef.sourceIdentity);
+		} else {
+			expect(rebooted).not.toBe(invalidRef.sourceIdentity);
+		}
 	});
 
 	describe.skipIf(!hasMediaBinaries)("with ffmpeg and ffprobe", () => {
