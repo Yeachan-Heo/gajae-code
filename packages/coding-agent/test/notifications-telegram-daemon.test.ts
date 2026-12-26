@@ -3111,6 +3111,66 @@ async function startGapHost(agentDir: string, sessionId: string) {
 	};
 }
 
+async function attachThroughHostPumpingReplays(
+	daemon: TelegramNotificationDaemon,
+	host: SessionSdkHost,
+	sessionId: string,
+	subscriptionId: string,
+	receive: (connectionId: string, frame: Record<string, unknown>) => void,
+	delivered: Record<string, unknown>[],
+): Promise<{ session: AttachmentSession; sent: Record<string, unknown>[]; cancelReasons: Array<string | undefined> }> {
+	const routing = daemon.attachmentRoutingHarnessForTest();
+	const sent: Record<string, unknown>[] = [];
+	const cancelReasons: Array<string | undefined> = [];
+	const base = notificationSubscription(sessionId, host.generation, subscriptionId);
+	const subscription = {
+		...base,
+		send: (frame: Record<string, unknown>) => {
+			sent.push(frame);
+		},
+		cancel: (reason?: string) => {
+			cancelReasons.push(reason);
+			base.cancel();
+		},
+	};
+	routing.attach(subscription);
+	const session = daemon.sessions.get(sessionId);
+	if (!session) throw new Error("Expected a routed attachment session.");
+	await routing.ready(subscription);
+	let index = 0;
+	let rounds = 0;
+	while (index < sent.length && rounds < 8) {
+		rounds += 1;
+		while (index < sent.length) {
+			const frame = sent[index++]!;
+			if (frame.type !== "event_replay") continue;
+			const before = delivered.length;
+			receive("telegram", frame);
+			for (let attempt = 0; attempt < 20; attempt++) {
+				await Bun.sleep(0);
+				if (delivered.slice(before).some(result => result.type === "event_replay_result" && result.id === frame.id))
+					break;
+			}
+			const result = delivered
+				.slice(before)
+				.find(result => result.type === "event_replay_result" && result.id === frame.id);
+			if (!result) throw new Error("Expected the host to answer the replay request.");
+			await daemon.handleSessionMessage(session, result);
+		}
+	}
+	return { session, sent, cancelReasons };
+}
+
+async function mutatePersistedTopicsState(
+	agentDir: string,
+	mutate: (state: { topics: Record<string, Record<string, unknown>> }) => void,
+): Promise<void> {
+	const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
+	const state = (await Bun.file(statePath).json()) as { topics: Record<string, Record<string, unknown>> };
+	mutate(state);
+	await Bun.write(statePath, `${JSON.stringify(state)}\n`);
+}
+
 async function persistedTopic(agentDir: string, sessionId: string): Promise<Record<string, unknown> | undefined> {
 	const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
 	const file = Bun.file(statePath);
@@ -3336,6 +3396,185 @@ test("an action_needed whose request fell inside an admitted gap is not re-surfa
 	} finally {
 		await host.stop();
 		daemon.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("an idle session admitted past the grace re-attaches to its existing topic after a daemon restart", async () => {
+	const agentDir = tempAgentDir();
+	const { bot, calls } = topicAdmissionBot();
+	const sessionId = "idle-expired-grace-session";
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: bot,
+		installationHostId: "provider-owner",
+	});
+	const { host, delivered, receive } = await startGapHost(agentDir, sessionId);
+	try {
+		await first.loadTopics();
+		host.emitEvent({
+			kind: "identity_header",
+			payload: { type: "identity_header", sessionId, telegramTopicsEnabled: true },
+		});
+		const initial = await attachThroughHostPumpingReplays(
+			first,
+			host,
+			sessionId,
+			"router:idle-first",
+			receive,
+			delivered,
+		);
+		expect(initial.cancelReasons).toEqual([]);
+		expect(initial.session.replayPending).toBe(false);
+		const topicBefore = await persistedTopic(agentDir, sessionId);
+		expect(topicBefore?.topicId).toBe("555");
+		const cursorGeneration = topicBefore?.replayGeneration as number;
+		const cursorSeq = topicBefore?.replaySeq as number;
+		expect(cursorSeq).toBeGreaterThan(0);
+		expect(calls.filter(call => call.method === "createForumTopic")).toHaveLength(1);
+		first.requestStop();
+
+		await mutatePersistedTopicsState(agentDir, state => {
+			const topic = state.topics[sessionId]!;
+			topic.authorityState = "disconnect_grace";
+			topic.orphanedAt = 1;
+			topic.disconnectGraceExpiresAt = 1;
+		});
+		const secondBot = topicAdmissionBot();
+		const second = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: "provider-owner",
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: secondBot.bot,
+			installationHostId: "provider-owner",
+		});
+		try {
+			await second.loadTopics();
+			const attached = await attachThroughHostPumpingReplays(
+				second,
+				host,
+				sessionId,
+				"router:idle-second",
+				receive,
+				delivered,
+			);
+			expect(attached.cancelReasons).toEqual([]);
+			expect(attached.session.replayPending).toBe(false);
+			expect(second.sessions.get(sessionId)).toBe(attached.session);
+			const replayRequests = attached.sent.filter(frame => frame.type === "event_replay");
+			expect(replayRequests).toHaveLength(2);
+			expect(replayRequests[0]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: cursorSeq });
+			expect(replayRequests[1]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: 0 });
+			const topicAfter = await persistedTopic(agentDir, sessionId);
+			expect(topicAfter?.topicId).toBe("555");
+			expect(topicAfter?.authorityState).toBe("active");
+			expect(secondBot.calls.filter(call => call.method === "createForumTopic")).toEqual([]);
+		} finally {
+			second.requestStop();
+		}
+	} finally {
+		await host.stop();
+		first.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test.each([
+	"foreign lease",
+	"different chat",
+	"duplicate topic id",
+])("expired grace re-attach refuses a topic with %s", async condition => {
+	const agentDir = tempAgentDir();
+	const { bot } = topicAdmissionBot();
+	const sessionId = `expired-grace-fence-${condition.replaceAll(" ", "-")}`;
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: bot,
+		installationHostId: "provider-owner",
+	});
+	const { host, delivered, receive } = await startGapHost(agentDir, sessionId);
+	try {
+		await first.loadTopics();
+		host.emitEvent({
+			kind: "identity_header",
+			payload: { type: "identity_header", sessionId, telegramTopicsEnabled: true },
+		});
+		const initial = await attachThroughHostPumpingReplays(
+			first,
+			host,
+			sessionId,
+			`router:fence-first-${condition}`,
+			receive,
+			delivered,
+		);
+		expect(initial.session.replayPending).toBe(false);
+		first.requestStop();
+
+		const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
+		await mutatePersistedTopicsState(agentDir, state => {
+			const topic = state.topics[sessionId]!;
+			topic.authorityState = "disconnect_grace";
+			topic.orphanedAt = 1;
+			topic.disconnectGraceExpiresAt = 1;
+			if (condition === "foreign lease") {
+				topic.leaseOwner = "foreign";
+				topic.leaseExpiresAt = Date.now() + 600_000;
+			}
+			if (condition === "different chat") {
+				topic.chatId = "99";
+				topic.telegramBinding = { chatId: "99", transport: "telegram" };
+			}
+			if (condition === "duplicate topic id") {
+				const duplicate: Record<string, unknown> = {
+					...topic,
+					authorityState: "active",
+					sessionUuid: crypto.randomUUID(),
+				};
+				delete duplicate.disconnectGraceExpiresAt;
+				delete duplicate.orphanedAt;
+				state.topics.other = duplicate;
+			}
+		});
+		const before = await Bun.file(statePath).text();
+		const secondBot = topicAdmissionBot();
+		const second = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: "provider-owner",
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: secondBot.bot,
+			installationHostId: "provider-owner",
+		});
+		try {
+			await second.loadTopics();
+			const attached = await attachThroughHostPumpingReplays(
+				second,
+				host,
+				sessionId,
+				`router:fence-second-${condition}`,
+				receive,
+				delivered,
+			);
+			expect(attached.cancelReasons).toContain("recovery_rejected");
+			expect(second.sessions.has(sessionId)).toBe(false);
+			expect(attached.sent.filter(frame => frame.type === "event_replay")).toHaveLength(1);
+			expect(await Bun.file(statePath).text()).toBe(before);
+			expect(
+				secondBot.calls.filter(call => call.method === "createForumTopic" || call.method === "sendMessage"),
+			).toEqual([]);
+		} finally {
+			second.requestStop();
+		}
+	} finally {
+		await host.stop();
+		first.requestStop();
 		await fs.promises.rm(agentDir, { recursive: true, force: true });
 	}
 });
