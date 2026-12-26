@@ -1694,6 +1694,37 @@ describe("model selector profiles", () => {
 		expect(defaultRow).not.toContain("provider-a/alternate");
 	});
 
+	test("unavailable profile DEFAULT does not borrow the retry model label", async () => {
+		setThemeInstance(testTheme);
+		const selector = createSelector(() => {}, {
+			rolesFirst: true,
+			activeModelProfile: profile.name,
+			configuredDefaultChain: ["provider-a/missing", "provider-a/alternate:low"],
+			currentModel: providerBDefault,
+		});
+		await Bun.sleep(10);
+		const lines = selector.render(220).map(line => normalizeRenderedText(line));
+		expect(lines.find(line => line.includes("DEFAULT"))).toContain("provider-a/missing (unavailable)");
+		expect(lines.find(line => line.includes("retry 1"))).toContain("provider-a/alternate (low)");
+	});
+
+	for (const temporary of [alternateModel, providerBDefault]) {
+		test(`active profile keeps DEFAULT and retry rows when temporarily using ${temporary.provider}/${temporary.id}`, async () => {
+			setThemeInstance(testTheme);
+			const selector = createSelector(() => {}, {
+				rolesFirst: true,
+				activeModelProfile: profile.name,
+				configuredDefaultChain: ["provider-a/default:high", "provider-a/alternate:low"],
+				currentModel: temporary,
+				currentThinkingLevel: ThinkingLevel.Low,
+			});
+			await Bun.sleep(10);
+			const lines = selector.render(220).map(line => normalizeRenderedText(line));
+			expect(lines.find(line => line.includes("DEFAULT"))).toContain("provider-a/default (high)");
+			expect(lines.find(line => line.includes("retry 1"))).toContain("provider-a/alternate (low)");
+		});
+	}
+
 	test("temporary model matching a saved fallback tail does not replace the saved DEFAULT head", async () => {
 		setThemeInstance(testTheme);
 		const { ctx, settings, session } = createControllerContext();

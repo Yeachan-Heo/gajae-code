@@ -962,17 +962,7 @@ export class ModelSelectorComponent extends Container {
 
 	#isActiveDefaultFallback(): boolean {
 		if (!this.#currentModel) return false;
-		// A saved session default chain is shown as its persisted head. Do not
-		// collapse the DEFAULT row into the live model just because a temporary
-		// model happens to match one of its fallback entries.
-		if (!this.#activeModelProfile && this.#sessionDefaultChain?.length) return false;
-		const configuredChain =
-			this.#configuredDefaultChain ??
-			normalizeModelSelectorValue(
-				!this.#activeModelProfile
-					? this.#settings.getGlobal("modelRoles")?.default
-					: this.#settings.getModelRole("default"),
-			);
+		const configuredChain = normalizeModelSelectorValue(this.#settings.getGlobal("modelRoles")?.default);
 		if (configuredChain.length < 2) return false;
 
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
@@ -982,7 +972,6 @@ export class ModelSelectorComponent extends Container {
 				settings: this.#settings,
 				matchPreferences,
 				modelRegistry: this.#modelRegistry,
-				aliasIntent: this.#activeModelProfile ? "preset-equivalent" : undefined,
 				credentialSessionId: this.#authSessionId,
 			});
 			return resolved.model !== undefined && modelsAreEqual(resolved.model, this.#currentModel);
@@ -1039,14 +1028,15 @@ export class ModelSelectorComponent extends Container {
 		return true;
 	}
 
+	#savedDefaultChain(): readonly string[] | undefined {
+		const chain = this.#activeModelProfile ? this.#configuredDefaultChain : this.#sessionDefaultChain;
+		return chain?.length ? chain : undefined;
+	}
+
 	#effectiveRoleChain(role: ModelRoleTarget): string[] {
 		if (role.path === "modelRoles" && role.name === "default") {
-			if (this.#activeModelProfile && this.#configuredDefaultChain && this.#configuredDefaultChain.length > 0) {
-				return [...this.#configuredDefaultChain];
-			}
-			if (!this.#activeModelProfile && this.#sessionDefaultChain && this.#sessionDefaultChain.length > 0) {
-				return [...this.#sessionDefaultChain];
-			}
+			const saved = this.#savedDefaultChain();
+			if (saved) return [...saved];
 		}
 		return normalizeModelSelectorValue(this.#effectiveRoleValue(role));
 	}
@@ -1109,22 +1099,16 @@ export class ModelSelectorComponent extends Container {
 		const allModels = this.#modelRegistry.getAll(this.#authSessionId);
 		const matchPreferences = { usageOrder: this.#settings.getStorage()?.getModelUsageOrder() };
 		const agentModelOverrides = this.#settings.get("task.agentModelOverrides");
+		const savedDefault = this.#savedDefaultChain();
 		const activeProfile = this.#activeModelProfile
 			? this.#modelRegistry.getModelProfile(this.#activeModelProfile)
 			: undefined;
 		const activeProfileBindings = activeProfile ? resolveProfileBindings(activeProfile) : undefined;
 		for (const roleTarget of this.#roleDescriptors()) {
 			const role = roleTarget.name;
-			const usesSessionDefaultChain =
-				!this.#activeModelProfile &&
-				roleTarget.path === "modelRoles" &&
-				role === "default" &&
-				this.#sessionDefaultChain !== undefined &&
-				this.#sessionDefaultChain.length > 0;
-			const roleValue = usesSessionDefaultChain
-				? this.#sessionDefaultChain
-				: roleTarget.path === "modelRoles" && role === "default" && !this.#activeModelProfile
-					? this.#settings.getGlobal("modelRoles")?.default
+			const roleValue =
+				roleTarget.path === "modelRoles" && role === "default"
+					? (savedDefault?.[0] ?? this.#effectiveRoleValue(roleTarget))
 					: roleTarget.path === "modelRoles"
 						? this.#settings.getModelRole(role)
 						: agentModelOverrides[role];
@@ -1153,11 +1137,11 @@ export class ModelSelectorComponent extends Container {
 				};
 			}
 		}
+		// Current can be a temporary model. Never replace the saved chain that row actions edit.
 		if (
-			((this.#configuredDefaultChain?.length ?? 0) > 0 ||
-				this.#activeModelProfile ||
-				this.#isActiveDefaultFallback()) &&
-			this.#currentModel
+			!savedDefault &&
+			this.#currentModel &&
+			(this.#activeModelProfile || this.#configuredDefaultChain?.length || this.#isActiveDefaultFallback())
 		) {
 			roles.default = {
 				model: this.#currentModel,
@@ -4238,12 +4222,7 @@ export class ModelSelectorComponent extends Container {
 
 	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
 		const savedSessionDefault =
-			!this.#activeModelProfile &&
-			role.path === "modelRoles" &&
-			role.name === "default" &&
-			this.#sessionDefaultChain?.length
-				? this.#sessionDefaultChain
-				: undefined;
+			role.path === "modelRoles" && role.name === "default" ? this.#savedDefaultChain() : undefined;
 		const configured =
 			savedSessionDefault ??
 			(role.path === "modelRoles" && role.name === "default" && !this.#activeModelProfile
