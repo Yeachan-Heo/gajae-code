@@ -719,7 +719,7 @@ paths, endpoint replies and exception text are not included.
 | --- | --- | --- |
 | `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured, configuredBaseUrl }]` |
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
-| `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.custom.add` | `{ id, displayName?, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
 | `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
 
@@ -752,7 +752,11 @@ paths, endpoint replies and exception text are not included.
   also declares it): that is refused with `invalid_input`.
   `api` is `openai-responses` (default) or `openai-completions` for an OpenAI
   provider, `anthropic-messages` for an Anthropic one; listed and discovered
-  models use it. `discover: true` with no `models` listed probes `/v1/models`
+  models use it. `displayName` is optional (1–120 visible characters) and is
+  stored as `displayName` on the models.yml provider entry, so provider status
+  and the TUI picker show it after a reload. Replacing a provider without
+  `displayName` keeps the entry's existing display name. `discover: true` with
+  no `models` listed probes `/v1/models`
   before writing and fails with `discovery_failed` when that finds no models;
   with `models` listed nothing is probed before the write, the add is saved, and
   the catalog fetch after it (see `catalogStatus`) reports whether discovery
