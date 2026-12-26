@@ -111,6 +111,8 @@ interface CredentialRedactionRules {
 	readonly camelKeySuffix: RegExp;
 	readonly assignmentPrefix: string;
 	readonly camelAssignmentPrefix: string;
+	readonly emptyAssignment: RegExp;
+	readonly emptyCamelAssignment: RegExp;
 	readonly assignmentCandidatePattern: RegExp;
 	readonly containerCandidatePattern: RegExp;
 	readonly containerAssignmentPattern: RegExp;
@@ -154,6 +156,8 @@ function createCredentialRedactionRules(
 		camelKeySuffix: new RegExp(`^${camelKeyPattern}$`),
 		assignmentPrefix,
 		camelAssignmentPrefix,
+		emptyAssignment: new RegExp(`^${assignmentPrefix}$`, "i"),
+		emptyCamelAssignment: new RegExp(`^${camelAssignmentPrefix}$`),
 		assignmentCandidatePattern: new RegExp(String.raw`(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*)`, "i"),
 		containerCandidatePattern: new RegExp(String.raw`(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*[\[{])`, "i"),
 		containerAssignmentPattern: new RegExp(String.raw`${assignmentPrefix}(?=[\[{])`, "gi"),
@@ -1661,8 +1665,13 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 					// the key as part of this value would orphan the next line of secret text.
 					const nextHeader = continuationLine.trimEnd();
 					if (nextHeader.endsWith("=") || nextHeader.endsWith(":")) {
-						const key = nextHeader.slice(/^[+-]/.test(nextHeader) ? 1 : 0, -1).trim();
-						if (/^(?:set-)?cookies?$/i.test(key) || isCredentialKeyWithRules(key, rules)) break;
+						const assignment = nextHeader.replace(/^[+-]?[ \t]*/, "");
+						if (
+							/^(?:set-)?cookies?[ \t]*[=:]$/i.test(assignment) ||
+							rules.emptyAssignment.test(assignment) ||
+							rules.emptyCamelAssignment.test(assignment)
+						)
+							break;
 					}
 
 					// Check if this line is indented or is an opening bracket (which starts a container)

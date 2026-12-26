@@ -456,6 +456,8 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 				"password=\ncorrect horse",
 				"Set-Cookie=\nid = secondCanary",
 				"\tpassword=\ncorrect horse",
+				'"password"=\ncorrect horse',
+				'"apiToken"=\ncorrect horse',
 			]) {
 				const result = redact(`Cookie=\nsid=one\n${next}`);
 				expect(result).not.toMatch(/sid=one|correct horse|secondCanary/);
