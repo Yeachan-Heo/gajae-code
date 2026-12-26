@@ -1593,6 +1593,14 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 		);
 	};
 	const lastApostrophe = text.lastIndexOf("'");
+	const lastCloser = Math.max(text.lastIndexOf("]"), text.lastIndexOf("}"));
+	const isHeader = (header: string, key: string) =>
+		/cookies?$/i.test(key) ||
+		isEmptyAssignment(header) ||
+		(header.endsWith(":") &&
+			(isCredentialKeyWithRules(key, rules) ||
+				/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?$/i.test(key)));
+	const headerKey = (header: string) => header.slice(/^[+-]/.test(header) ? 1 : 0, -1).trim();
 	const lines: FoldedHeaderLine[] = [];
 	let position = 0;
 	while (position <= text.length) {
@@ -1604,38 +1612,18 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 		if (newline < 0) break;
 		position = next;
 	}
-	// The two readings can consume different subsequent headers. Collect whole
-	// passes independently; the shared range merger protects their union.
-	collectFoldedLines(text, lines, isEmptyAssignment, rules, out, lastApostrophe, false);
-	if (lastApostrophe >= 0) collectFoldedLines(text, lines, isEmptyAssignment, rules, out, lastApostrophe, true);
-}
-
-function collectFoldedLines(
-	text: string,
-	lines: readonly FoldedHeaderLine[],
-	isEmptyAssignment: (header: string) => boolean,
-	rules: CredentialRedactionRules,
-	out: RedactionRange[],
-	lastApostrophe: number,
-	elisions: boolean,
-): void {
+	// Each header owns its own quote interpretation. A prior quoted value can
+	// span another credential header, so do not skip that header during discovery.
 	const lineScan = createLineEndScan();
+	let remaining = 4 * text.length;
 	let i = 0;
 	while (i < lines.length) {
 		const line = lines[i].content;
 		const headerLine = line.trimEnd();
 		if (headerLine.endsWith(":") || headerLine.endsWith("=")) {
-			const trimmedHeader = headerLine.slice(/^[+-]/.test(headerLine) ? 1 : 0, -1).trim();
-			const cookie = /cookies?$/i.test(trimmedHeader);
-			if (
-				cookie ||
-				isEmptyAssignment(headerLine) ||
-				(headerLine.endsWith(":") &&
-					(isCredentialKeyWithRules(trimmedHeader, rules) ||
-						/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?$/i.test(
-							trimmedHeader,
-						)))
-			) {
+			const trimmedHeader = headerKey(headerLine);
+			if (isHeader(headerLine, trimmedHeader)) {
+				const cookie = /cookies?$/i.test(trimmedHeader);
 				i += 1;
 				let sourceLabel = false;
 				let awaitingValue = cookie || headerLine.endsWith("=");
@@ -1665,21 +1653,37 @@ function collectFoldedLines(
 						if (openBracket === "[" || openBracket === "{") {
 							const closeBracket = openBracket === "[" ? "]" : "}";
 							const start = current.start + continuationLine.indexOf(openBracket);
-							const end = findCredentialContainerEnd(
-								text,
-								start,
-								text.length - start,
-								lineScan,
-								"folded",
-								lastApostrophe,
-								elisions,
-							).value;
+							// Overlapping headers can be adversarial. Charge each scan against
+							// a linear work budget and mask the remaining lines on exhaustion.
+							const scan = (elisions: boolean) => {
+								const result = findCredentialContainerEnd(
+									text,
+									start,
+									Math.min(remaining, text.length - start),
+									lineScan,
+									"folded",
+									lastApostrophe,
+									elisions,
+									lastCloser,
+								);
+								remaining = Math.max(0, remaining - result.scanned);
+								return result.value > start + result.scanned ? text.length + 1 : result.value;
+							};
+							const quoted = scan(false);
+							const end =
+								lastApostrophe > start && quoted <= text.length ? Math.max(quoted, scan(true)) : quoted;
 							if (content.trim() !== openBracket) {
 								out.push({ start, end: current.end, label: "«redacted»" });
 							}
 							i++;
+							let nextHeader: number | undefined;
 							while (i < lines.length && lines[i].start < end) {
 								const row = lines[i++];
+								if (nextHeader === undefined) {
+									const label = row.content.trimEnd();
+									if ((label.endsWith(":") || label.endsWith("=")) && isHeader(label, headerKey(label)))
+										nextHeader = i - 1;
+								}
 								const prefix = /^[+-]?[ \t]*/.exec(row.content)?.[0] ?? "";
 								const closing = end <= row.end;
 								if (closing && row.content.slice(prefix.length).trim() === closeBracket) continue;
@@ -1688,6 +1692,11 @@ function collectFoldedLines(
 									end: row.end,
 									label: closing ? "«redacted»" + closeBracket : "«redacted»",
 								});
+							}
+							if (end > text.length) return;
+							if (nextHeader !== undefined) {
+								i = nextHeader;
+								break;
 							}
 							continue;
 						}
@@ -2968,6 +2977,7 @@ function findCredentialContainerEnd(
 	mode: "current" | "folded" | "historical" = "current",
 	lastApostrophe = -1,
 	elisions = false,
+	lastCloser = -1,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -3001,7 +3011,7 @@ function findCredentialContainerEnd(
 					const delimiter = backslashEnd + 1;
 					if (
 						nextCharacter === "'" &&
-						isFoldedContraction(text, start, index, lastContraction, lastApostrophe, delimiter)
+						isFoldedContraction(text, start, index, lastContraction, lastApostrophe, lastCloser, delimiter)
 					) {
 						lastContraction = delimiter;
 					} else {
@@ -3076,7 +3086,7 @@ function findCredentialContainerEnd(
 		if (
 			mode === "folded" &&
 			character === "'" &&
-			isFoldedContraction(text, start, index, lastContraction, lastApostrophe)
+			isFoldedContraction(text, start, index, lastContraction, lastApostrophe, lastCloser)
 		) {
 			lastContraction = index;
 			continue;
@@ -3133,6 +3143,7 @@ function isFoldedContraction(
 	index: number,
 	lastContraction: number,
 	lastApostrophe: number,
+	lastCloser: number,
 	apostrophe = index,
 ): boolean {
 	const before = text.slice(Math.max(start, index - 3), index);
@@ -3158,8 +3169,7 @@ function isFoldedContraction(
 		const tail = text.slice(apostrophe + 1);
 		const closer = /^[\p{L} \t]*\r?\n[+-]?[ \t]*[\]}](?=[ \t]*\r?\n)/u.exec(tail);
 		// A later closer could be the real end of an unterminated value.
-		if (closer && apostrophe + closer[0].length === Math.max(text.lastIndexOf("]"), text.lastIndexOf("}")))
-			return true;
+		if (closer && apostrophe + closer[0].length === lastCloser) return true;
 	}
 	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
 	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;

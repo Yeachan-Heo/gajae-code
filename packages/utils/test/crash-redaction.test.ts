@@ -573,6 +573,23 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 						const pair = `${start}${first.replaceAll("'", quote)}\n${start}${quote}beta]\n${prefix}Error: secondCanary${quote}${end}`;
 						expect(redact(pair)).not.toMatch(/secondCanary|playlist|alpha|beta/);
 					}
+					const triple = [
+						"password:",
+						"  [",
+						"    users' favorite '90s archive, b'alpha'",
+						"  ]",
+						"password:",
+						"  [",
+						"    'beta]",
+						"password:",
+						"  [",
+						"    users' favorite '90s archive, b'alpha]",
+						"Error: secondCanary'",
+						"  ]",
+					]
+						.map(line => prefix + line.replaceAll("'", quote))
+						.join("\n");
+					expect(redact(triple)).not.toContain("secondCanary");
 					const nested = `${start}users${quote} [${quote}alpha]\n${prefix}Error: secondCanary`;
 					expect(redact(nested)).not.toContain("secondCanary");
 					const output = redact(`${nested}${quote}]${end}`);

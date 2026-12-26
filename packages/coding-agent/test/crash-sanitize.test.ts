@@ -174,6 +174,8 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 				const pair = `+password:\n+  [\n+    ${first.replaceAll("'", quote)}\n+password:\n+  [\n+    ${quote}beta]\n+Error: secondCanary${quote}\n+  ]\nError: keep`;
 				expect(sanitized(pair)).not.toMatch(/secondCanary|playlist|alpha|beta/);
 			}
+			const triple = `+password:\n+  [users' favorite '90s "playlist"]\n+password:\n+  ['tis private]\n+password:\n+  [users' favorite '90s archive, b'alpha][\n+Error: secondCanary'\n+  ]\nError: keep`;
+			expect(sanitized(triple.replaceAll("'", quote))).not.toContain("secondCanary");
 			const input = `password:\n  [\n    users${quote} [${quote}alpha]\nError: secondCanary`;
 			expect(sanitized(input)).not.toContain("secondCanary");
 			const output = sanitized(`${input}${quote}]\n  ]\nError: keep\n    at main (app.ts:2:3)`);
