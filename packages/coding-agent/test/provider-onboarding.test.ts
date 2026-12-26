@@ -42,6 +42,7 @@ import {
 	redactSecret,
 	reloadAndRefreshDiscoveryCatalog,
 	validateModelApi,
+	validateModelContextWindow,
 	validateModelInput,
 	validateModelReasoningEfforts,
 } from "../src/setup/provider-onboarding";
@@ -1034,6 +1035,51 @@ describe("provider onboarding setup core", () => {
 		expect(result.modelIds).toEqual(seeded);
 		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
 		expect(findProviderPreset("hopscotch-labs")?.id).toBe("hopscotch");
+	});
+
+	it("adds DropRouter with seeded text models and their listed context window", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "droprouter", modelsPath });
+		const seeded = ["deepseek-v4.1-flash", "glm-5.4", "kimi-k3.1-pro"];
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { discovery?: unknown; models?: unknown }>;
+		};
+		const provider = parsed.providers?.droprouter;
+
+		expect(result.providerId).toBe("droprouter");
+		expect(result.presetName).toBe("DropRouter");
+		expect(provider).toMatchObject({
+			baseUrl: "https://droprouter.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "DROPROUTER_API_KEY",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models).toEqual(seeded.map(id => ({ id, input: ["text"], contextWindow: 128_000 })));
+		expect(findProviderPreset("drop-router")?.id).toBe("droprouter");
+
+		// The bundled references advertise larger windows; the gateway limit must win.
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("droprouter", "test-key");
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			for (const id of seeded) {
+				expect(registry.find("droprouter", id)).toMatchObject({ contextWindow: 128_000, input: ["text"] });
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("rejects preset context windows for unknown models or invalid sizes", () => {
+		expect(() => validateModelContextWindow({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
+		for (const value of [0, -1, 1.5, Number.NaN]) {
+			expect(() => validateModelContextWindow({ model: value }, ["model"], "example")).toThrow(
+				"invalid modelContextWindow",
+			);
+		}
 	});
 
 	it("rejects cached mixed rows from a generic models list when switching to Kunavo offline", async () => {

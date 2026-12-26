@@ -324,6 +324,7 @@ describe("/provider preset CLI surface", () => {
 			"bf16",
 			"cheaper-inference",
 			"cloudgpu",
+			"droprouter",
 			"hopscotch",
 			"impact-relay",
 			"ionet",
