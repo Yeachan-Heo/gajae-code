@@ -17,6 +17,7 @@ import {
 	type SessionRouterFrame,
 } from "./router";
 import { SESSION_REQUEST_TIMEOUT_MS } from "./session-reconnect";
+import { isSpawnRelationV1, relationMatchesChild } from "./subsession-relation";
 import type { HostedFocusTarget, SubsessionTurn } from "./subsession-service";
 import type { TurnResultPage } from "./turn-result";
 
@@ -571,6 +572,7 @@ export class AttachedSession {
 	#lifecycle: SessionLifecycleService | undefined;
 	#closeAuthority: { endpointGeneration: number; endpointIncarnation: string } | undefined;
 	#closeAuthorityStale = false;
+	#authorizedHostedChild: { relationId: string; endpointIncarnation: string } | undefined;
 	#routerDeps: SessionRouterDeps | undefined;
 	#attachmentReadyTimeoutMs: number;
 	#router: SessionRouter | undefined;
@@ -707,12 +709,29 @@ export class AttachedSession {
 		try {
 			if (!this.#transport) {
 				if (!this.#routerDeps) await ensureBroker({ agentDir: this.#agentDir });
+				const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
+				let hostedChild: { relationId: string; endpointGeneration: number; endpointIncarnation: string };
+				try {
+					hostedChild = await this.#requireHostedChildAuthority(lifecycle);
+				} catch (error) {
+					if (
+						error instanceof AttachedSessionError &&
+						(error.code === "session_unavailable" || error.code === "not_hosted_child")
+					)
+						this.#connectionState = "unavailable";
+					throw error;
+				}
+				this.#authorizedHostedChild = {
+					relationId: hostedChild.relationId,
+					endpointIncarnation: hostedChild.endpointIncarnation,
+				};
 				this.#router = new SessionRouter({
 					agentDir: this.#agentDir,
 					observer: true,
 					gateResponder: true,
 					executionApprovalResponder: true,
 					sessionIds: [this.sessionId],
+					requiredEndpointIncarnation: hostedChild.endpointIncarnation,
 					deps: {
 						...this.#routerDeps,
 						onFrame: (attachment, frame) => {
@@ -790,6 +809,64 @@ export class AttachedSession {
 		} finally {
 			this.#startInFlight = false;
 		}
+	}
+
+	async #requireHostedChildAuthority(
+		lifecycle: SessionLifecycleService,
+	): Promise<{ relationId: string; endpointGeneration: number; endpointIncarnation: string }> {
+		const listed = await lifecycle.list({
+			actor: ATTACH_LIFECYCLE_ACTOR,
+			capability: "session.list",
+			target: { resolveSessionId: this.sessionId },
+		});
+		if (!listed.ok) throw new AttachedSessionError(listed.error.code, listed.error.message);
+		if (!("sessions" in listed.result)) {
+			throw new AttachedSessionError(
+				"malformed_response",
+				"Broker returned a scoped result for hosted-child lookup.",
+			);
+		}
+		const rows = listed.result.sessions.filter(session => session.sessionId === this.sessionId);
+		if (rows.length === 0) {
+			throw new AttachedSessionError(
+				"session_unavailable",
+				`SDK session ${this.sessionId} is unavailable. Start or resume it first, or check the session id.`,
+			);
+		}
+		if (rows.length !== 1) {
+			throw new AttachedSessionError(
+				"not_hosted_child",
+				`Session ${this.sessionId} has conflicting Broker hosted-child relations; attach is refused.`,
+			);
+		}
+		const row = rows[0]!;
+		if (row.live !== true || row.terminalUncertain === true) {
+			throw new AttachedSessionError(
+				"session_unavailable",
+				`SDK session ${this.sessionId} is unavailable. Start or resume it first, or check the session id.`,
+			);
+		}
+		const relation = row.spawnRelation;
+		if (relation === undefined || !isSpawnRelationV1(relation) || !relationMatchesChild(relation, this.sessionId)) {
+			throw new AttachedSessionError(
+				"not_hosted_child",
+				`Session ${this.sessionId} has no authoritative Broker hosted-child relation; attach is refused.`,
+			);
+		}
+		if (
+			typeof row.endpointGeneration !== "number" ||
+			!Number.isSafeInteger(row.endpointGeneration) ||
+			row.endpointGeneration <= 0 ||
+			typeof row.endpointIncarnation !== "string" ||
+			!/^[a-f0-9]{64}$/u.test(row.endpointIncarnation)
+		) {
+			throw new AttachedSessionError("session_unavailable", "Hosted-child endpoint authority is unavailable.");
+		}
+		return {
+			relationId: relation.relationId,
+			endpointGeneration: row.endpointGeneration,
+			endpointIncarnation: row.endpointIncarnation,
+		};
 	}
 
 	#unavailableError(): AttachedSessionError {
@@ -1421,29 +1498,19 @@ export class AttachedSession {
 		const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
 		let authority = this.#closeAuthority;
 		if (!authority) {
-			const listed = await lifecycle.list({
-				actor: ATTACH_LIFECYCLE_ACTOR,
-				capability: "session.list",
-				target: { resolveSessionId: this.sessionId },
-			});
-			if (!listed.ok) throw new AttachedSessionError(listed.error.code, listed.error.message);
-			if (!("sessions" in listed.result)) {
-				throw new AttachedSessionError("malformed_response", "Broker returned a scoped result for session close.");
-			}
-			const row = listed.result.sessions.find(session => session.sessionId === this.sessionId);
-			if (!row) throw new AttachedSessionError("not_found", `Session ${this.sessionId} was not found.`);
+			const current = await this.#requireHostedChildAuthority(lifecycle);
 			if (
-				typeof row.endpointGeneration !== "number" ||
-				!Number.isSafeInteger(row.endpointGeneration) ||
-				row.endpointGeneration <= 0 ||
-				typeof row.endpointIncarnation !== "string" ||
-				!/^[a-f0-9]{64}$/u.test(row.endpointIncarnation)
+				this.#authorizedHostedChild !== undefined &&
+				current.relationId !== this.#authorizedHostedChild.relationId
 			) {
-				throw new AttachedSessionError("session_unavailable", "Session close authority is unavailable.");
+				throw new AttachedSessionError(
+					"not_hosted_child",
+					`Session ${this.sessionId} has a conflicting Broker hosted-child relation; close is refused.`,
+				);
 			}
 			authority = {
-				endpointGeneration: row.endpointGeneration,
-				endpointIncarnation: row.endpointIncarnation,
+				endpointGeneration: current.endpointGeneration,
+				endpointIncarnation: current.endpointIncarnation,
 			};
 			this.#closeAuthority = authority;
 			this.#closeAuthorityStale = false;

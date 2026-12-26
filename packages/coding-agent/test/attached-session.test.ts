@@ -5,11 +5,13 @@ import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { AttachedSession, type AttachedSessionTransport } from "../src/sdk/attached-session";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import type { SessionIndex } from "../src/sdk/broker/session-index";
 import { SdkClient } from "../src/sdk/client";
 import type { SessionLifecycleService } from "../src/sdk/lifecycle/service";
 import { type SessionRouterClient, SessionRouterError, type SessionRouterFrame } from "../src/sdk/router";
 import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
+import type { SpawnRelationV1 } from "../src/sdk/subsession-relation";
 
 const flush = async (rounds = 8) => {
 	for (let i = 0; i < rounds; i += 1) await Bun.sleep(0);
@@ -241,6 +243,52 @@ async function writeAttachEndpoint(repo: string, sessionId: string): Promise<num
 		JSON.stringify({ sessionId, url: "ws://attach-fixture.test", token: "secret", pid: process.pid }),
 	);
 	return (await fs.stat(file)).mtimeMs;
+}
+
+function hostedChildRelation(repo: string, sessionId: string): SpawnRelationV1 {
+	return {
+		version: 1,
+		relationId: "relation-1",
+		parentSessionId: "parent-session",
+		rootSessionId: "parent-session",
+		childSessionId: sessionId,
+		createdAt: 1,
+		workspace: { cwd: repo, worktreeRoot: null },
+	};
+}
+
+function hostedChildLifecycle(
+	repo: string,
+	sessionId: string,
+	endpointMtimeMs: number,
+	options: { present?: boolean; live?: boolean; relation?: SpawnRelationV1 | null } = {},
+): SessionLifecycleService {
+	const incarnation = endpointIncarnation({ endpointGeneration: 1, endpointMtimeMs, pid: process.pid }, sessionId);
+	return {
+		list: async () => ({
+			ok: true,
+			operation: "session.list",
+			result: {
+				indexSeq: 1,
+				warnings: [],
+				sessions:
+					options.present === false
+						? []
+						: [
+								{
+									sessionId,
+									live: options.live !== false,
+									...(incarnation === undefined
+										? {}
+										: { endpointGeneration: 1, endpointIncarnation: incarnation }),
+									...(options.relation === null
+										? {}
+										: { spawnRelation: options.relation ?? hostedChildRelation(repo, sessionId) }),
+								},
+							],
+			},
+		}),
+	} as unknown as SessionLifecycleService;
 }
 
 function attachRouterClient(sessionId: string, repo: string, activeSdkRunToken?: string): SessionRouterClient {
@@ -858,6 +906,7 @@ describe("attached session model", () => {
 			agentDir,
 			sessionId,
 			pollIntervalMs: 0,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs),
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
 				createClient: async authority => {
@@ -889,6 +938,7 @@ describe("attached session model", () => {
 			sessionId,
 			pollIntervalMs: 0,
 			attachmentReadyTimeoutMs: 2_000,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs),
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
 				createClient: async () => {
@@ -928,6 +978,7 @@ describe("attached session model", () => {
 			sessionId,
 			pollIntervalMs: 0,
 			attachmentReadyTimeoutMs: 80,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs),
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
 				createClient: async () => {
@@ -960,6 +1011,7 @@ describe("attached session model", () => {
 			sessionId: "missing-session",
 			pollIntervalMs: 0,
 			attachmentReadyTimeoutMs: 2_000,
+			lifecycle: hostedChildLifecycle(repo, "missing-session", 1, { present: false }),
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, undefined),
 				createClient: async () => {
@@ -983,12 +1035,115 @@ describe("attached session model", () => {
 		}
 	});
 
+	test("refuses live sessions without an authoritative Broker hosted-child relation", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-non-child-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "non-child-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		let connectAttempts = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs, { relation: null }),
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					connectAttempts += 1;
+					throw new Error("non-child session must not connect");
+				},
+				startupAttachBudgetMs: 25,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ code: "not_hosted_child" });
+			expect(attached.connectionState).toBe("unavailable");
+			expect(connectAttempts).toBe(0);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses a hosted-child relation for a different child", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-wrong-child-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "wrong-child-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		const wrongRelation = {
+			...hostedChildRelation(repo, sessionId),
+			childSessionId: "another-child",
+		};
+		let connectAttempts = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs, { relation: wrongRelation }),
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					connectAttempts += 1;
+					throw new Error("mismatched child relation must not connect");
+				},
+				startupAttachBudgetMs: 25,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ code: "not_hosted_child" });
+			expect(attached.connectionState).toBe("unavailable");
+			expect(connectAttempts).toBe(0);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("fails closed when the authorized hosted-child endpoint is replaced before attachment", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-replaced-child-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "replaced-child-session";
+		const authorizedMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		let connectAttempts = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle: hostedChildLifecycle(repo, sessionId, authorizedMtimeMs),
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, authorizedMtimeMs + 1),
+				createClient: async () => {
+					connectAttempts += 1;
+					throw new Error("replaced endpoint must not connect");
+				},
+				startupAttachBudgetMs: 25,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ code: "session_unavailable" });
+			expect(attached.connectionState).toBe("unavailable");
+			expect(connectAttempts).toBe(0);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
 	test("refreshes cached close authority after definitive endpoint_stale and observed generation replacement", async () => {
 		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-close-stale-"));
 		const agentDir = path.join(repo, ".gjc", "agent");
 		const sessionId = "close-stale-session";
 		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
-		const incarnationA = "a".repeat(64);
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs, pid: process.pid },
+			sessionId,
+		)!;
 		const incarnationB = "b".repeat(64);
 		let currentGeneration = 1;
 		let currentIncarnation = incarnationA;
@@ -1003,7 +1158,13 @@ describe("attached session model", () => {
 					operation: "session.list",
 					result: {
 						sessions: [
-							{ sessionId, endpointGeneration: currentGeneration, endpointIncarnation: currentIncarnation },
+							{
+								sessionId,
+								live: true,
+								endpointGeneration: currentGeneration,
+								endpointIncarnation: currentIncarnation,
+								spawnRelation: hostedChildRelation(repo, sessionId),
+							},
 						],
 					},
 				};
@@ -1038,6 +1199,7 @@ describe("attached session model", () => {
 		});
 		try {
 			await attached.start();
+			listCalls = 0;
 			await expect(attached.closeSession()).rejects.toMatchObject({ code: "endpoint_stale" });
 			expect(listCalls).toBe(1);
 			expect(closeRequests[0]?.target).toMatchObject({
@@ -1068,7 +1230,10 @@ describe("attached session model", () => {
 		const agentDir = path.join(repo, ".gjc", "agent");
 		const sessionId = "close-same-generation-session";
 		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
-		const incarnationA = "e".repeat(64);
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs, pid: process.pid },
+			sessionId,
+		)!;
 		const incarnationB = "f".repeat(64);
 		let currentIncarnation = incarnationA;
 		let listCalls = 0;
@@ -1081,7 +1246,15 @@ describe("attached session model", () => {
 					ok: true,
 					operation: "session.list",
 					result: {
-						sessions: [{ sessionId, endpointGeneration: 1, endpointIncarnation: currentIncarnation }],
+						sessions: [
+							{
+								sessionId,
+								live: true,
+								endpointGeneration: 1,
+								endpointIncarnation: currentIncarnation,
+								spawnRelation: hostedChildRelation(repo, sessionId),
+							},
+						],
 					},
 				};
 			},
@@ -1115,6 +1288,7 @@ describe("attached session model", () => {
 		});
 		try {
 			await attached.start();
+			listCalls = 0;
 			await expect(attached.closeSession()).rejects.toMatchObject({ code: "endpoint_stale" });
 			expect(listCalls).toBe(1);
 			currentIncarnation = incarnationB;
@@ -1143,7 +1317,10 @@ describe("attached session model", () => {
 		const agentDir = path.join(repo, ".gjc", "agent");
 		const sessionId = "close-ambiguous-session";
 		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
-		const incarnationA = "c".repeat(64);
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs, pid: process.pid },
+			sessionId,
+		)!;
 		const incarnationB = "d".repeat(64);
 		let currentGeneration = 1;
 		let currentIncarnation = incarnationA;
@@ -1158,7 +1335,13 @@ describe("attached session model", () => {
 					operation: "session.list",
 					result: {
 						sessions: [
-							{ sessionId, endpointGeneration: currentGeneration, endpointIncarnation: currentIncarnation },
+							{
+								sessionId,
+								live: true,
+								endpointGeneration: currentGeneration,
+								endpointIncarnation: currentIncarnation,
+								spawnRelation: hostedChildRelation(repo, sessionId),
+							},
 						],
 					},
 				};
@@ -1193,6 +1376,7 @@ describe("attached session model", () => {
 		});
 		try {
 			await attached.start();
+			listCalls = 0;
 			await expect(attached.closeSession()).rejects.toMatchObject({ code: "timeout" });
 			expect(listCalls).toBe(1);
 			currentGeneration = 2;
@@ -1247,6 +1431,7 @@ describe("attached session model", () => {
 			sessionId,
 			pollIntervalMs: 0,
 			controlMode: true,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs),
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
 				createClient: async () => attachRouterClient(sessionId, repo, "cmd-long:turn-long"),
@@ -1396,6 +1581,7 @@ describe("attached session model", () => {
 			sessionId,
 			pollIntervalMs: 0,
 			controlMode: true,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs),
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
 				createClient: async () => attachRouterClient(sessionId, repo, "cmd-late:turn-late"),

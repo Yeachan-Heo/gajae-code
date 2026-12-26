@@ -313,6 +313,8 @@ export interface SessionRouterOptions {
 	secureLocalOperations?: readonly SecureLocalOperation[];
 	/** Limits attachment to exact ids selected by a Broker-scoped operation. */
 	sessionIds?: readonly string[];
+	/** Pins attachment to one Broker-validated live endpoint incarnation. */
+	requiredEndpointIncarnation?: string;
 	/** Dynamically limits attachment to sessions currently owned by the caller. */
 	attachFilter?: (sessionId: string) => boolean;
 	/** Marks default SDK clients as notification-only observers; demanding by default. */
@@ -667,6 +669,7 @@ export class SessionRouter {
 	#secureLocalAuthority: string | undefined;
 	readonly #sensitivePending = new Map<AttachedSession, Set<string>>();
 	readonly #sessionIds: ReadonlySet<string> | undefined;
+	readonly #requiredEndpointIncarnation: string | undefined;
 	readonly #attachFilter: ((sessionId: string) => boolean) | undefined;
 	readonly #observer: boolean;
 	readonly #gateResponder: boolean;
@@ -721,6 +724,7 @@ export class SessionRouter {
 		}
 		this.#secureLocalOperations = new Set(options.secureLocalOperations ?? []);
 		this.#sessionIds = options.sessionIds === undefined ? undefined : new Set(options.sessionIds);
+		this.#requiredEndpointIncarnation = options.requiredEndpointIncarnation;
 		this.#attachFilter = options.attachFilter;
 		this.#observer = options.observer === true;
 		this.#gateResponder = options.gateResponder === true;
@@ -1035,9 +1039,15 @@ export class SessionRouter {
 		const session = listing.sessions.find(candidate => candidate.sessionId === sessionId);
 		if (!session) return this.#indexRefreshed ? "absent" : "pending";
 		if (!session.live || !isSessionAuthorityEligible(session) || session.terminalUncertain) return "absent";
+		if (!this.#matchesRequiredEndpointIncarnation(session)) return "absent";
 		if (session.endpointMtimeMs === undefined) return "absent";
 		return "pending";
 	}
+	#matchesRequiredEndpointIncarnation(indexed: IndexedSession): boolean {
+		if (this.#requiredEndpointIncarnation === undefined) return true;
+		return endpointIncarnation(indexed, indexed.sessionId) === this.#requiredEndpointIncarnation;
+	}
+
 	#prepareFrame(attached: AttachedSession, frame: Record<string, unknown>, request = false): Record<string, unknown> {
 		// Run caller getters/toJSON exactly once, before adding any SDK authority.
 		// Only this plain JSON snapshot is admitted, signed, and sent.
@@ -1557,6 +1567,7 @@ export class SessionRouter {
 				isSessionAuthorityEligible(session) &&
 				!session.terminalUncertain &&
 				(this.#sessionIds === undefined || this.#sessionIds.has(session.sessionId)) &&
+				this.#matchesRequiredEndpointIncarnation(session) &&
 				(this.#attachFilter === undefined || this.#attachFilter(session.sessionId)),
 		);
 		const liveIds = new Set(live.map(session => session.sessionId));
@@ -1573,6 +1584,7 @@ export class SessionRouter {
 				indexedSession?.live === true &&
 				isSessionAuthorityEligible(indexedSession) &&
 				!indexedSession.terminalUncertain &&
+				this.#matchesRequiredEndpointIncarnation(indexedSession) &&
 				indexedSession.endpointGeneration === adopted.generation &&
 				indexedSession.pid === adopted.pid &&
 				indexedSession.endpointMtimeMs === adopted.endpointMtimeMs;
@@ -1873,6 +1885,7 @@ export class SessionRouter {
 		const retirement = this.#retirements.get(indexed.sessionId);
 		if (retirement) await retirement;
 		if (!this.#running(runEpoch)) return false;
+		if (!this.#matchesRequiredEndpointIncarnation(indexed)) return false;
 		if (indexed.endpointMtimeMs === undefined) return false;
 		// The identity travels with the endpoint from its authority read (#4730
 		// review). A pre-resolved endpoint (adoption/lifecycle handoff) had no
