@@ -4316,14 +4316,17 @@ type ForkTranscriptPublication =
 
 type ForkTranscriptPublicationRecorder = {
 	readonly record: (confirmation: ForkTranscriptPublishConfirmation) => void;
+	readonly retarget: (sessionFile: string) => void;
 	readonly current: () => ForkTranscriptPublication | undefined;
 };
 
 function createForkTranscriptPublicationRecorder(input: {
 	readonly destination: SessionDestination;
+	readonly storage: SessionStorage;
 	readonly sessionFile: string;
 	readonly managedStore: () => ManagedSessionDescendantStore;
 }): ForkTranscriptPublicationRecorder {
+	const { sessionFile } = input;
 	let publication: ForkTranscriptPublication | undefined;
 	return {
 		record: confirmation => {
@@ -4331,25 +4334,35 @@ function createForkTranscriptPublicationRecorder(input: {
 				publication = {
 					kind: "managed",
 					store: input.managedStore(),
-					relativePath: path.basename(input.sessionFile),
-					sessionFile: input.sessionFile,
+					relativePath: path.basename(sessionFile),
+					sessionFile,
 					publishedSha256: confirmation.publishedSha256,
 					...(confirmation.publishedIdentity ? { publishedIdentity: confirmation.publishedIdentity } : {}),
 				};
 			} else if (confirmation.publishedIdentity) {
 				publication = {
 					kind: "explicit-file",
-					sessionFile: input.sessionFile,
+					sessionFile,
 					publishedSha256: confirmation.publishedSha256,
 					publishedIdentity: confirmation.publishedIdentity,
 				};
-			} else {
+			} else if (input.storage instanceof MemorySessionStorage) {
 				publication = {
 					kind: "explicit-storage",
-					sessionFile: input.sessionFile,
+					sessionFile,
+					publishedSha256: confirmation.publishedSha256,
+				};
+			} else {
+				publication = {
+					kind: "explicit-file",
+					sessionFile,
 					publishedSha256: confirmation.publishedSha256,
 				};
 			}
+		},
+		retarget: nextSessionFile => {
+			// Only an explicit file destination publishes via a private staging directory.
+			if (publication?.kind === "explicit-file") publication = { ...publication, sessionFile: nextSessionFile };
 		},
 		current: () => publication,
 	};
@@ -9845,13 +9858,13 @@ export class SessionManager {
 
 	async #cleanupForkTranscriptPublication(publication: ForkTranscriptPublication): Promise<void> {
 		if (publication.kind === "managed") {
+			if (!publication.publishedIdentity) throw new Error("fork_transcript_identity_unavailable");
 			const snapshot = publication.store.readExpected(publication.relativePath);
 			if (!snapshot) return;
 			if (snapshot.identity.sha256 !== publication.publishedSha256) throw new Error("fork_transcript_changed");
 			if (
-				publication.publishedIdentity &&
-				(!samePublishedTranscriptIdentity(publication.publishedIdentity, snapshot.identity) ||
-					snapshot.identity.sha256 !== publication.publishedIdentity.sha256)
+				!samePublishedTranscriptIdentity(publication.publishedIdentity, snapshot.identity) ||
+				snapshot.identity.sha256 !== publication.publishedIdentity.sha256
 			)
 				throw new Error("fork_transcript_changed");
 			publication.store.removeExpected(publication.relativePath, snapshot);
@@ -13159,6 +13172,7 @@ export class SessionManager {
 		let transition: PreparedResidentStoreTransition | undefined;
 		const forkTranscriptRecorder = createForkTranscriptPublicationRecorder({
 			destination: this.destination,
+			storage: this.#storage,
 			sessionFile: newSessionFile,
 			managedStore: () => this.#managedTranscriptStore(newSessionFile),
 		});
@@ -25586,6 +25600,7 @@ export class SessionManager {
 		});
 		const forkTranscriptRecorder = createForkTranscriptPublicationRecorder({
 			destination: this.destination,
+			storage: this.#storage,
 			sessionFile: fresh.sessionFile,
 			managedStore: () => this.#managedTranscriptStore(fresh.sessionFile),
 		});
@@ -25808,6 +25823,7 @@ export class SessionManager {
 		});
 		const forkTranscriptRecorder = createForkTranscriptPublicationRecorder({
 			destination: this.destination,
+			storage: snapshot.storage,
 			sessionFile: fresh.sessionFile,
 			managedStore: () => this.#managedTranscriptStore(fresh.sessionFile),
 		});
@@ -27802,6 +27818,7 @@ export class SessionManager {
 		let authorityFailure: StrictSessionOpenFailure | undefined;
 		let privateStagingSnapshot: native.NativeDirectoryTreeSnapshot | undefined;
 		let privateStagingPublished = false;
+		let privateStagingDurable = false;
 		let forkTranscriptRecorder: ForkTranscriptPublicationRecorder | undefined;
 
 		try {
@@ -27841,6 +27858,7 @@ export class SessionManager {
 			const activeManager = manager;
 			const recorder = createForkTranscriptPublicationRecorder({
 				destination,
+				storage: snapshot.storage,
 				sessionFile,
 				managedStore: () => activeManager.#managedTranscriptStore(sessionFile),
 			});
@@ -27923,6 +27941,7 @@ export class SessionManager {
 						throw new Error(outcome.code ?? "fork_destination_publish_failed");
 					}
 					privateStagingPublished = true;
+					recorder.retarget(finalSessionFile);
 					const terminal = nativeSessionManager().snapshotDirectoryTree(dir);
 					if (
 						!terminal.ok ||
@@ -27938,6 +27957,7 @@ export class SessionManager {
 						!retainedTreeSnapshotEqualsAfterRename(durableTerminal.snapshot, privateStagingSnapshot)
 					)
 						throw new Error("fork_destination_durability_identity_changed");
+					privateStagingDurable = true;
 					manager.sessionDir = dir;
 					manager.destination = destination;
 					manager.#sessionFile = finalSessionFile;
@@ -27974,8 +27994,14 @@ export class SessionManager {
 				const cleanupErrors: Error[] = [];
 				const stagingTreeCleanupOwnsTranscript =
 					privateStagingDir !== undefined && !privateStagingPublished && privateStagingSnapshot !== undefined;
+				// A failed directory durability barrier leaves published evidence for reconciliation.
+				const preservePublishedStagingBeforeDurability = privateStagingPublished && !privateStagingDurable;
 				const forkTranscriptPublication = forkTranscriptRecorder?.current();
-				if (forkTranscriptPublication && !stagingTreeCleanupOwnsTranscript) {
+				if (
+					forkTranscriptPublication &&
+					!stagingTreeCleanupOwnsTranscript &&
+					!preservePublishedStagingBeforeDurability
+				) {
 					try {
 						await manager.#cleanupForkTranscriptPublication(forkTranscriptPublication);
 					} catch (cleanupError) {
