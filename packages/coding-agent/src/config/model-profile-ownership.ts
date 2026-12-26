@@ -857,10 +857,3 @@ export async function commitDurableModelProfileOwnership(
 		)
 	).ownership;
 }
-
-export function modelProfileOwnershipMarkersEqual(
-	left: ModelProfileOwnershipMarker | undefined,
-	right: ModelProfileOwnershipMarker | undefined,
-): boolean {
-	return markersEqual(left ?? { kind: "inherit" }, right ?? { kind: "inherit" });
-}
