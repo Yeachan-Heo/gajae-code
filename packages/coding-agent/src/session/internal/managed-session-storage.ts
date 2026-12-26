@@ -94,6 +94,18 @@ export class ManagedAppendIdentityMismatchError extends Error {
 	}
 }
 
+const noticedManagedAppendIdentityMismatches = new WeakSet<object>();
+
+/** Marks a mismatch already surfaced through the session persistence notice. */
+export function markManagedAppendIdentityMismatchNoticed(error: unknown): void {
+	if (error && typeof error === "object") noticedManagedAppendIdentityMismatches.add(error);
+}
+
+/** Whether a mismatch already produced an interactive persistence notice. */
+export function isManagedAppendIdentityMismatchNoticed(error: unknown): boolean {
+	return !!error && typeof error === "object" && noticedManagedAppendIdentityMismatches.has(error);
+}
+
 export class ManagedPublishError extends Error {
 	readonly classification:
 		| "destination_conflict"
