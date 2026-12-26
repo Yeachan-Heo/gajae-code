@@ -2968,13 +2968,15 @@ function findCredentialContainerEnd(
 			if (character === quote) quote = undefined;
 			continue;
 		}
-		// Recognize common prose contractions only in folded values. Require
-		// a word before the suffix, leaving b'...', rb'...' and unterminated
-		// quoted literals protected regardless of punctuation on later lines.
+		// Allow only known short contractions so byte prefixes like b's and rb'd
+		// still open quoted literals, even when the closing quote is missing.
 		if (mode === "folded" && character === "'") {
 			const before = text.slice(Math.max(start, index - 3), index);
 			const after = text.slice(index + 1, index + 4);
 			if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) continue;
+			if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) continue;
+			if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) continue;
+			if (/\b(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after)) continue;
 		}
 		if (
 			(character === '"' || character === "'" || character === "`") &&

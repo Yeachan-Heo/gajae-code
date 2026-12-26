@@ -518,6 +518,24 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(result.endsWith("  ]\nError: keep")).toBe(true);
 	});
 
+	it("keeps diagnostics after short contractions but masks quoted multiline values", () => {
+		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const word of ["it's", "I'm", "we're", "he'd", "I'll", "we've"]) {
+				const result = redact(`password:\n  [\n    ${word} private\n  ]\n${diagnostics}`);
+				expect(result).not.toContain("private");
+				expect(result).toEndWith(diagnostics);
+			}
+			for (const opener of ["b's", "rb'd", "br'll", "'m"]) {
+				const input = `password:\n  [\n    ${opener}]\nError: secondCanary`;
+				expect(redact(input)).not.toContain("secondCanary");
+				const result = redact(`${input}'\n  ]\n${diagnostics}`);
+				expect(result).not.toContain("secondCanary");
+				expect(result).toEndWith(diagnostics);
+			}
+		}
+	});
+
 	it("keeps quoted brackets inside byte strings and leaves the v1 scanner frozen", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			expect(redact("credentials=[b'abc]', b'secondCanary'] note=keep")).not.toContain("secondCanary");
