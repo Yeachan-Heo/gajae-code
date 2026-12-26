@@ -148,6 +148,7 @@ test("has nothing to show for a message that is not a valid built-in AgentMessag
 	const header = { type: "session", version: 5, id: "malformed-message", timestamp: "0", cwd: directory };
 	const messages = [
 		{ role: "assistant", timestamp: 1 },
+		{ role: "assistant", content: [], timestamp: 1 },
 		{ role: "assistant", content: "text", timestamp: 1 },
 		{ role: "user", content: [null], timestamp: 1 },
 		{ role: "user", content: [{ type: "text", text: 1 }], timestamp: 1 },
@@ -180,6 +181,18 @@ test("keeps valid built-in messages and app extension roles", async () => {
 		{ role: "developer", content: [{ type: "text", text: "dev" }], timestamp: 1 },
 		{
 			role: "assistant",
+			api: "openai-responses",
+			provider: "openai",
+			model: "test-model",
+			stopReason: "toolUse",
+			usage: {
+				input: 1,
+				output: 2,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 3,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
 			content: [
 				{ type: "text", text: "hi" },
 				{ type: "thinking", thinking: "why" },
@@ -212,7 +225,7 @@ test("keeps valid built-in messages and app extension roles", async () => {
 	}));
 	await Bun.write(file, `${[header, ...entries].map(record => JSON.stringify(record)).join("\n")}\n`);
 	const history = await readEmbeddedTranscriptHistory(file);
-	expect(history?.messages).toEqual(messages);
+	expect<unknown>(history?.messages).toEqual(messages);
 });
 
 test("preserves a valid external entry ID containing spaces", async () => {

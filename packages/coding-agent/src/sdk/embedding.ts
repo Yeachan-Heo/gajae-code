@@ -283,6 +283,10 @@ function isAssistantBlock(value: unknown): boolean {
 	}
 }
 
+function hasUsageBuckets(value: unknown): value is Record<string, unknown> {
+	return isRecord(value) && ["input", "output", "cacheRead", "cacheWrite"].every(key => Number.isFinite(value[key]));
+}
+
 function isValidTranscriptMessage(value: unknown): boolean {
 	if (!isRecord(value)) return false;
 	if (typeof value.role !== "string" || typeof value.timestamp !== "number") return false;
@@ -291,7 +295,19 @@ function isValidTranscriptMessage(value: unknown): boolean {
 		case "developer":
 			return isUserContent(value.content);
 		case "assistant":
-			return Array.isArray(value.content) && value.content.every(isAssistantBlock);
+			return (
+				typeof value.api === "string" &&
+				typeof value.provider === "string" &&
+				typeof value.model === "string" &&
+				typeof value.stopReason === "string" &&
+				["stop", "length", "toolUse", "error", "aborted"].includes(value.stopReason) &&
+				hasUsageBuckets(value.usage) &&
+				Number.isFinite(value.usage.totalTokens) &&
+				hasUsageBuckets(value.usage.cost) &&
+				Number.isFinite(value.usage.cost.total) &&
+				Array.isArray(value.content) &&
+				value.content.every(isAssistantBlock)
+			);
 		case "toolResult":
 			return (
 				typeof value.toolCallId === "string" &&
