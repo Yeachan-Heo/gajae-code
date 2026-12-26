@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AttemptRunHandle } from "@gajae-code/agent-core/attempt-scope";
 import type { AssistantMessage } from "@gajae-code/ai/core";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -2427,6 +2428,92 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
 		const catalog: { sessions: Array<{ id: string }> } = await Bun.file(path.join(h.dataDir, "catalog.json")).json();
 		expect(catalog.sessions.map(session => session.id)).toEqual([h.source.id]);
+	});
+
+	test("a failed-turn banner survives unrelated operations and pre-admission refusals, then clears on prompt acceptance", async () => {
+		const h = await launch();
+		const listeners = new Set<Parameters<typeof h.sdk.subscribe>[0]>();
+		const subscribe = h.sdk.subscribe.bind(h.sdk);
+		spies.push(
+			vi.spyOn(h.sdk, "subscribe").mockImplementation((listener, options) => {
+				listeners.add(listener);
+				const unsubscribe = subscribe(listener, options);
+				return () => {
+					listeners.delete(listener);
+					unsubscribe();
+				};
+			}),
+			vi.spyOn(h.sdk, "generateAutoSessionTitle").mockResolvedValue({ kind: "skipped", reason: "disabled" }),
+		);
+		const emit = (event: Parameters<Parameters<typeof h.sdk.subscribe>[0]>[0]) => {
+			for (const listener of [...listeners]) listener(event);
+		};
+		let mode: "fail" | "refuse" | "accept" = "fail";
+		const prompt = vi.spyOn(h.sdk, "prompt").mockImplementation(async (_text, options) => {
+			if (mode === "refuse") throw new Error("preflight refused");
+			await options?.onPreflightAcceptCommit?.();
+			if (mode === "accept") return;
+			const scope = { lineage: "main", generation: 0, attemptId: "failed-turn" } as const;
+			const handle: AttemptRunHandle = { logicalRunId: 1, scope };
+			await options?.onRunAccepted?.(handle);
+			emit({
+				type: "agent_end",
+				scope,
+				stopReason: "completed",
+				messages: [
+					{
+						role: "assistant",
+						stopReason: "error",
+						content: [],
+						api: "openai-completions",
+						provider: "fixture",
+						model: "fixture",
+						timestamp: 1,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					},
+				],
+			} as Parameters<Parameters<typeof h.sdk.subscribe>[0]>[0]);
+		});
+		spies.push(prompt);
+		const sessionState = async () => {
+			const snapshot = await h.call<DesktopSnapshot>("bootstrap");
+			const session = snapshot.sessions.find(item => item.id === h.source.id);
+			if (!session) throw new Error("Missing desktop session");
+			return session;
+		};
+		await expect(h.call("prompt", { sessionId: h.source.id, text: "failed turn" })).rejects.toThrow("Prompt failed");
+		const failed = await sessionState();
+		expect(failed).toMatchObject({ status: "error", error: "Prompt failed" });
+		const owner = failed.errorOwner;
+		expect(owner).toBeTruthy();
+		await h.call("session.rename", { sessionId: h.source.id, title: "Renamed after failure" });
+		expect(await sessionState()).toMatchObject({
+			title: "Renamed after failure",
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: owner,
+		});
+		mode = "refuse";
+		await expect(h.call("prompt", { sessionId: h.source.id, text: "refused prompt" })).rejects.toThrow(
+			"preflight refused",
+		);
+		expect(await sessionState()).toMatchObject({
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: owner,
+		});
+		mode = "accept";
+		await h.call("prompt", { sessionId: h.source.id, text: "replacement prompt" });
+		const accepted = await sessionState();
+		expect(accepted.error).toBeUndefined();
+		expect(accepted.errorOwner).toBeUndefined();
 	});
 });
 

@@ -3873,6 +3873,7 @@ export class DesktopHost {
 					throw error;
 				}
 				accepted = true;
+				this.#clearSessionError(live);
 				this.#startAutoTitle(live, text);
 			},
 		};
@@ -3985,6 +3986,12 @@ export class DesktopHost {
 		if (turn) live.claimedUserTurns.add(turn);
 		return turn;
 	}
+	#clearSessionError(live: LiveSession): void {
+		if (live.error === undefined && live.errorOwner === undefined) return;
+		live.error = undefined;
+		live.errorOwner = undefined;
+		this.#publish(live);
+	}
 	#recordScopeFailure(
 		live: LiveSession,
 		scope: { lineage: string; generation: number; attemptId: string },
@@ -4016,8 +4023,8 @@ export class DesktopHost {
 		const done = Promise.withResolvers<void>();
 		live.exclusiveDone = done.promise;
 		live.gateMutation = retireGates;
-		live.error = undefined;
-		live.errorOwner = undefined;
+		// The failed-turn banner stays visible through unrelated operations and
+		// refused prompts; only an admitted prompt clears it.
 		live.errorScopeGeneration = undefined;
 		live.errorScopeKey = undefined;
 		live.scopeOwners.clear();
@@ -5756,6 +5763,7 @@ export class DesktopHost {
 							throw error;
 						}
 						accepted = true;
+						this.#clearSessionError(live);
 						this.#startAutoTitle(live, text);
 					},
 				};
