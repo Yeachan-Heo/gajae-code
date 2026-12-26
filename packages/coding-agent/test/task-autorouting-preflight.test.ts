@@ -11,7 +11,10 @@ import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import * as sdkModule from "../src/sdk";
 import { ArtifactManager } from "../src/session/artifacts";
-import { ManagedTreeMoveOutcomeError } from "../src/session/internal/managed-session-storage";
+import {
+	classifyManagedTreePayloadRetirement,
+	ManagedTreeMoveOutcomeError,
+} from "../src/session/internal/managed-session-storage";
 import { resolveResumableSession, SessionManager } from "../src/session/session-manager";
 import {
 	type AutoroutingPreflightFailure,
@@ -666,7 +669,9 @@ describe("autorouting preflight contract", () => {
 						receipt.resolve();
 						await disposed.promise;
 					} else {
+						if (!successor) throw new Error("Missing moved transcript before shutdown");
 						expect(await readFile(final)).toEqual(successor);
+						expect(jobs.beginIdleRelease()).toBeUndefined();
 						const disposal = jobs.dispose({ timeoutMs: shutdown === "timeout" ? 10 : 2_000 });
 						if (shutdown === "timeout") expect(await disposal).toBe(false);
 						const completion = shutdown === "timeout" ? jobs.awaitRetainedDisposalCompletion() : disposal;
@@ -1210,7 +1215,20 @@ describe("autorouting preflight contract", () => {
 			try {
 				if (process.platform === "linux")
 					await expect(staged.discardAttemptStaging()).rejects.toThrow("cleanup_pending");
-				else await staged.discardAttemptStaging();
+				else if (process.platform === "darwin") {
+					const attempt = path.join(parent.dir, ".staging", "managed-reservation");
+					const name = `${candidateId}.tool.log`;
+					const initial = await lstat(path.join(attempt, name), { bigint: true });
+					const failure = await staged.discardAttemptStaging().catch((error: unknown) => error);
+					const retired = classifyManagedTreePayloadRetirement(failure);
+					if (!retired) throw failure ?? new Error("Missing native retirement evidence");
+					expect(retired.detachedPath).toBe(`${attempt}.removing`);
+					expect(retired.retainedPlaceholderPath).toBeUndefined();
+					await expect(lstat(attempt)).rejects.toMatchObject({ code: "ENOENT" });
+					const scrubbed = await lstat(path.join(retired.detachedPath, name), { bigint: true });
+					expect(scrubbed.isFile()).toBe(true);
+					expect(scrubbed).toMatchObject({ dev: initial.dev, ino: initial.ino, nlink: 1n, size: 0n });
+				} else await staged.discardAttemptStaging();
 			} finally {
 				removeSpy.mockRestore();
 			}

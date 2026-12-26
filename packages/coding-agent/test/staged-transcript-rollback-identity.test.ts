@@ -78,6 +78,26 @@ it("keeps only the collision error when the unpublished staging name is already 
 	expect(await payload()).toBeUndefined();
 });
 
+it("revokes managed writes and artifact access before withdrawal can re-enter", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	if (!store) throw new Error("Missing managed store");
+	await manager.commitStaged(deferred);
+	const remove = store.removeExpected.bind(store);
+	let observed = false;
+	using _hook = spyOn(store, "removeExpected").mockImplementation((relative, expected) => {
+		if (relative === path.basename(final)) {
+			observed = true;
+			expect(manager.getArtifactManager()).toBeNull();
+			expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
+		}
+		remove(relative, expected);
+	});
+	await manager.rollbackCommittedStaged();
+	expect(observed).toBe(true);
+	await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+	expect(await payload()).toBeUndefined();
+});
+
 for (const managed of [false, true]) {
 	describe(managed ? "managed staged transcript" : "path staged transcript", () => {
 		it("withdraws the same file after the executor's session_init append", async () => {

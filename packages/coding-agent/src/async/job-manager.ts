@@ -2879,6 +2879,7 @@ export class AsyncJobManager {
 				!this.#disposePromise &&
 				this.#pendingAdmissions === 0 &&
 				this.#activeExecutions.size === 0 &&
+				this.#publicationCleanups.size === 0 &&
 				this.getRunningJobs().length === 0 &&
 				this.#resumeQueue.length === 0 &&
 				!this.#drainingResumeQueue &&
