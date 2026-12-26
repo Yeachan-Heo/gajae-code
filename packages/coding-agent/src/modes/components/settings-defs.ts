@@ -12,7 +12,6 @@ import { TERMINAL } from "@gajae-code/tui";
 import type { Settings } from "../../config/settings";
 import {
 	type AnyUiMetadata,
-	getDefault,
 	getEnumValues,
 	getPathsForTab,
 	getType,
@@ -173,17 +172,4 @@ export function getAllSettingDefs(): SettingDef[] {
 /** Get settings for a specific tab */
 export function getSettingsForTab(tab: SettingTab): SettingDef[] {
 	return getAllSettingDefs().filter(def => def.tab === tab);
-}
-
-/** Get a setting definition by path */
-export function getSettingDef(path: SettingPath): SettingDef | undefined {
-	return getAllSettingDefs().find(def => def.path === path);
-}
-
-/** Get default value for display */
-export function getDisplayDefault(path: SettingPath): string {
-	const value = getDefault(path);
-	if (value === undefined) return "";
-	if (typeof value === "boolean") return value ? "true" : "false";
-	return String(value);
 }

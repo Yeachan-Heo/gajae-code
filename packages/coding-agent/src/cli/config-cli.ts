@@ -113,59 +113,6 @@ function getSettingValues(def: CliSettingDef): readonly string[] | undefined {
 }
 
 // =============================================================================
-// Argument Parser
-// =============================================================================
-
-const VALID_ACTIONS: ConfigAction[] = ["list", "get", "set", "reset", "path", "doctor", "init-xdg"];
-
-/**
- * Parse config subcommand arguments.
- * Returns undefined if not a config command.
- */
-export function parseConfigArgs(args: string[]): ConfigCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "config") {
-		return undefined;
-	}
-
-	if (args.length < 2 || args[1] === "--help" || args[1] === "-h") {
-		return { action: "list", flags: {} };
-	}
-
-	const action = args[1];
-	if (!VALID_ACTIONS.includes(action as ConfigAction)) {
-		console.error(chalk.red(`Unknown config command: ${action}`));
-		console.error(`Valid commands: ${VALID_ACTIONS.join(", ")}`);
-		process.exit(1);
-	}
-
-	const result: ConfigCommandArgs = {
-		action: action as ConfigAction,
-		flags: {},
-	};
-
-	const positionalArgs: string[] = [];
-	for (let i = 2; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--json") {
-			result.flags.json = true;
-		} else if (arg === "--show-secrets") {
-			result.flags.showSecrets = true;
-		} else if (!arg.startsWith("-")) {
-			positionalArgs.push(arg);
-		}
-	}
-
-	if (positionalArgs.length > 0) {
-		result.key = positionalArgs[0];
-	}
-	if (positionalArgs.length > 1) {
-		result.value = positionalArgs.slice(1).join(" ");
-	}
-
-	return result;
-}
-
-// =============================================================================
 // Value Formatting
 // =============================================================================
 
@@ -619,42 +566,4 @@ export async function inspectConfigFile(configPath: string): Promise<ConfigDocto
 			report.legacyShapes.push(`unable to parse config: ${String(error)}`);
 	}
 	return report;
-}
-
-// =============================================================================
-// Help
-// =============================================================================
-
-export function printConfigHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} config`)} - Manage settings
-
-${chalk.bold("Commands:")}
-  list               List all settings with current values
-  get <key>          Get a specific setting value
-  set <key> <value>  Set a setting value
-  reset <key>        Reset a setting to its default value
-  doctor             Report unknown, invalid, and pending settings migrations
-  path               Print the config directory path
-  init-xdg           Initialize XDG Base Directory structure
-  doctor             Report unknown, invalid, and legacy config entries
-
-${chalk.bold("Options:")}
-  --json             Output as JSON
-  --show-secrets     Show secret-like setting values without redaction (unsafe)
-
-${chalk.bold("Examples:")}
-  ${APP_NAME} config list
-  ${APP_NAME} config get theme
-  ${APP_NAME} config set theme catppuccin-mocha
-  ${APP_NAME} config set compaction.enabled false
-  ${APP_NAME} config set defaultThinkingLevel medium
-  ${APP_NAME} config reset steeringMode
-  ${APP_NAME} config list --json
-  ${APP_NAME} config get auth.broker.token --show-secrets
-  ${APP_NAME} config init-xdg
-  ${APP_NAME} config doctor --json
-
-${chalk.bold("Boolean Values:")}
-  true, false, yes, no, on, off, 1, 0
-`);
 }

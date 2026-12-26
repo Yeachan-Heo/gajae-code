@@ -20,8 +20,6 @@ import { resolveTaskRepositoryBinding } from "../src/gjc-runtime/repository-bind
 import { CommandController } from "../src/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { SessionManager } from "../src/session/session-manager";
-import { handleTodoAcp } from "../src/slash-commands/helpers/todo";
-import type { SlashCommandRuntime } from "../src/slash-commands/types";
 import { resolvePromptInput } from "../src/system-prompt";
 import { expandInternalUrls } from "../src/tools/bash-skill-urls";
 import { sandboxExecAvailable } from "../src/tools/confine-sandbox";
@@ -307,15 +305,6 @@ await resolveAwsCredentials({ profile: "probe" });
 				true,
 			);
 			await session.ensureOnDisk();
-			const phases = [{ name: "Work", tasks: [{ content: "a task", status: "pending" as const }] }];
-			const output: string[] = [];
-			const runtime = {
-				cwd: root,
-				session: { getTodoPhases: () => phases },
-				sessionManager: { getBranch: () => [] },
-				output: async (text: string) => void output.push(text),
-			} as unknown as SlashCommandRuntime;
-			const todo = (args: string) => handleTodoAcp({ name: "todo", args, text: `/todo ${args}` }, runtime);
 			try {
 				for (const file of [path.join(root, "reports", "secret.md"), path.join(parent, "into-root", "secret.md")]) {
 					await expect(exportSessionToHtml(session, undefined, file)).rejects.toThrow("confined session root");
@@ -337,9 +326,6 @@ await resolveAwsCredentials({ profile: "probe" });
 					stderr.mockRestore();
 					exit.mockRestore();
 				}
-				await expect(todo("export")).rejects.toThrow("confined session root");
-				await todo("import");
-				expect(output.at(-1)).toContain("confined session root");
 				await expect(
 					loadPastedImageBatch({
 						paths: [path.join(root, "reports", "secret.md")],

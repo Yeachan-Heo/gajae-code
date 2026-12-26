@@ -601,6 +601,9 @@ pub struct NativeExactFileIdentity {
 	pub parent_ino:        Option<BigInt>,
 	pub size:              BigInt,
 	pub mtime_ns:          BigInt,
+	/// Optional POSIX metadata-change timestamp (ctime) for atomic metadata
+	/// generation validation. Ignored on platforms without ctime semantics.
+	pub ctime_ns:          Option<BigInt>,
 	/// When true, atomically detach a directory rather than deleting a regular
 	/// file.
 	pub directory:         Option<bool>,
@@ -634,6 +637,7 @@ struct ExactFileIdentity {
 	parent_ino:        Option<u64>,
 	size:              u64,
 	mtime_ns:          i64,
+	ctime_ns:          Option<i64>,
 	directory:         bool,
 	detach_only:       bool,
 	quarantine_name:   Option<String>,
@@ -1670,6 +1674,16 @@ fn exact_file_identity(identity: &NativeExactFileIdentity) -> Option<ExactFileId
 	};
 	let (size_negative, size, size_lossless) = identity.size.get_u64();
 	let (mtime_ns, mtime_lossless) = identity.mtime_ns.get_i64();
+	let ctime_ns = match identity.ctime_ns.as_ref() {
+		Some(value) => {
+			let (ctime_ns, ctime_lossless) = value.get_i64();
+			if !ctime_lossless {
+				return None;
+			}
+			Some(ctime_ns)
+		},
+		None => None,
+	};
 	if dev_negative
 		|| ino_negative
 		|| size_negative
@@ -1704,6 +1718,7 @@ fn exact_file_identity(identity: &NativeExactFileIdentity) -> Option<ExactFileId
 		parent_ino,
 		size,
 		mtime_ns,
+		ctime_ns,
 		directory: identity.directory.unwrap_or(false),
 		detach_only: identity.detach_only.unwrap_or(false),
 		quarantine_name,
@@ -5108,6 +5123,7 @@ pub(crate) mod platform {
 	// SAFETY: these declarations match the platform C ABI.
 	unsafe extern "C" {
 		fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+		fn acl_to_text(acl: *mut libc::c_void, len_p: *mut libc::ssize_t) -> *mut libc::c_char;
 		fn acl_init(count: libc::c_int) -> *mut libc::c_void;
 		fn acl_set_fd(fd: libc::c_int, acl: *mut libc::c_void) -> libc::c_int;
 		fn acl_get_entry(
@@ -5425,15 +5441,21 @@ pub(crate) mod platform {
 			return NativeOwnerOnlySecurityResult::failure("owner_mismatch");
 		}
 		let mode = if kind == "directory" { 0o700 } else { 0o600 };
-		// SAFETY: authority.file is retained and live, and mode is exactly 0600 or
-		// 0700.
-		if unsafe { libc::fchmod(authority.file.as_raw_fd(), mode) } != 0 {
-			return NativeOwnerOnlySecurityResult::failure(security_code(
-				&std::io::Error::last_os_error(),
-			));
-		}
+		let mode_changed = if (metadata.st_mode & 0o7777) == mode {
+			false
+		} else {
+			// SAFETY: authority.file is retained and live, and mode is exactly 0600 or
+			// 0700.
+			if unsafe { libc::fchmod(authority.file.as_raw_fd(), mode) } != 0 {
+				return NativeOwnerOnlySecurityResult::failure(security_code(
+					&std::io::Error::last_os_error(),
+				));
+			}
+			true
+		};
 		#[cfg(target_os = "linux")]
 		{
+			let _ = mode_changed;
 			// Each attribute is cleared and then immediately queried. In particular, do
 			// not let a successful access-ACL clear authorize mutating the default ACL.
 			let access_clear = match clear_extended_acl(&authority.file, AclAttribute::Access) {
@@ -5468,8 +5490,18 @@ pub(crate) mod platform {
 			}
 		}
 		#[cfg(target_os = "macos")]
-		if let Err(result) = clear_extended_acl(&authority.file) {
-			return result;
+		match has_extended_acl(&authority.file) {
+			Ok(true) => {
+				if let Err(result) = clear_extended_acl(&authority.file) {
+					return result;
+				}
+			},
+			Ok(false) => {
+				if !mode_changed {
+					return NativeOwnerOnlySecurityResult::success();
+				}
+			},
+			Err(result) => return result,
 		}
 		#[cfg(not(target_os = "linux"))]
 		verify_authority(&authority, kind)
@@ -6516,6 +6548,7 @@ pub(crate) mod platform {
 			parent_ino: Some(parent_stat.st_ino as u64),
 			size: 0,
 			mtime_ns,
+			ctime_ns: None,
 			directory: false,
 			detach_only: false,
 			quarantine_name: Some(quarantine_name.to_owned()),
@@ -7003,6 +7036,7 @@ pub(crate) mod platform {
 			parent_ino:        Some(parent.st_ino as u64),
 			size:              current.st_size as u64,
 			mtime_ns:          stat_mtime_ns(&current) as i64,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(format!(
@@ -7376,6 +7410,261 @@ pub(crate) mod platform {
 		})
 	}
 
+	#[derive(Debug, Eq, PartialEq)]
+	struct UnixMetadataSnapshot {
+		dev:      u64,
+		ino:      u64,
+		nlink:    u64,
+		mode:     u32,
+		uid:      u32,
+		gid:      u32,
+		size:     u64,
+		mtime_ns: i128,
+		xattrs:   Vec<(Vec<u8>, Vec<u8>)>,
+		#[cfg(target_os = "macos")]
+		acl:      Option<Vec<u8>>,
+	}
+
+	type XattrSnapshot = Result<Vec<(Vec<u8>, Vec<u8>)>, &'static str>;
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	const fn is_absent_xattr_errno(errno: i32) -> bool {
+		errno == libc::ENODATA || errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP
+	}
+
+	#[cfg(target_os = "macos")]
+	const fn is_absent_xattr_errno(errno: i32) -> bool {
+		errno == libc::ENOATTR
+			|| errno == libc::ENODATA
+			|| errno == libc::ENOTSUP
+			|| errno == libc::EOPNOTSUPP
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+	const fn is_unsupported_xattr_errno(errno: i32) -> bool {
+		errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP || errno == libc::ENOSYS
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn read_fd_xattr_value(fd: libc::c_int, name: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+		let mut c_name = name.to_vec();
+		c_name.push(0);
+		// SAFETY: fd is live, c_name is NUL-terminated, and a null zero-length
+		// buffer is a size query.
+		let size = unsafe { libc::fgetxattr(fd, c_name.as_ptr().cast(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let errno = std::io::Error::last_os_error().raw_os_error();
+			if errno.is_some_and(is_absent_xattr_errno) {
+				return Ok(None);
+			}
+			return Err("io_error");
+		}
+		let mut value = vec![0u8; size as usize];
+		if size > 0 {
+			// SAFETY: fd is live, c_name is NUL-terminated, and value is writable
+			// for its full length.
+			let actual = unsafe {
+				libc::fgetxattr(fd, c_name.as_ptr().cast(), value.as_mut_ptr().cast(), value.len())
+			};
+			if actual < 0 {
+				return Err("io_error");
+			}
+			value.truncate(actual as usize);
+		}
+		Ok(Some(value))
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	fn snapshot_fd_xattrs(fd: libc::c_int) -> XattrSnapshot {
+		use std::collections::BTreeMap;
+
+		let mut attributes = BTreeMap::new();
+		// SAFETY: fd is live and a null zero-length buffer is a size query.
+		let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+			if !is_unsupported_xattr_errno(errno) {
+				return Err("io_error");
+			}
+		} else if size > 0 {
+			let mut buffer = vec![0u8; size as usize];
+			// SAFETY: fd is live and buffer is writable for its full length.
+			let actual = unsafe { libc::flistxattr(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+			if actual < 0 {
+				let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+				if !is_unsupported_xattr_errno(errno) {
+					return Err("io_error");
+				}
+			} else {
+				buffer.truncate(actual as usize);
+				for name in buffer
+					.split(|byte| *byte == 0)
+					.filter(|name| !name.is_empty())
+				{
+					if let Some(value) = read_fd_xattr_value(fd, name)? {
+						attributes.insert(name.to_vec(), value);
+					}
+				}
+			}
+		}
+		// Listxattr may omit POSIX ACL names, so observe them explicitly.
+		for name in [b"system.posix_acl_access".as_slice(), b"system.posix_acl_default".as_slice()] {
+			if attributes.contains_key(name) {
+				continue;
+			}
+			if let Some(value) = read_fd_xattr_value(fd, name)? {
+				attributes.insert(name.to_vec(), value);
+			}
+		}
+		Ok(attributes.into_iter().collect())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn snapshot_fd_xattrs(fd: libc::c_int) -> XattrSnapshot {
+		let mut attributes = Vec::new();
+		// SAFETY: fd is live and a null zero-length buffer is a size query.
+		let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
+		if size < 0 {
+			let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+			if !is_unsupported_xattr_errno(errno) {
+				return Err("io_error");
+			}
+		} else if size > 0 {
+			let mut buffer = vec![0u8; size as usize];
+			// SAFETY: fd is live and buffer is writable for its full length.
+			let actual = unsafe { libc::flistxattr(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+			if actual < 0 {
+				let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+				if !is_unsupported_xattr_errno(errno) {
+					return Err("io_error");
+				}
+			} else {
+				buffer.truncate(actual as usize);
+				for name in buffer
+					.split(|byte| *byte == 0)
+					.filter(|name| !name.is_empty())
+				{
+					let mut c_name = name.to_vec();
+					c_name.push(0);
+					// SAFETY: fd is live, c_name is NUL-terminated, and a null
+					// zero-length buffer is a size query.
+					let value_size = unsafe {
+						libc::fgetxattr(fd, c_name.as_ptr().cast(), std::ptr::null_mut(), 0, 0, 0)
+					};
+					if value_size < 0 {
+						let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+						if is_absent_xattr_errno(errno) {
+							continue;
+						}
+						return Err("io_error");
+					}
+					let mut value = vec![0u8; value_size as usize];
+					if value_size > 0 {
+						// SAFETY: fd is live, c_name is NUL-terminated, and
+						// value is writable for its full length.
+						let actual = unsafe {
+							libc::fgetxattr(
+								fd,
+								c_name.as_ptr().cast(),
+								value.as_mut_ptr().cast(),
+								value.len(),
+								0,
+								0,
+							)
+						};
+						if actual < 0 {
+							return Err("io_error");
+						}
+						value.truncate(actual as usize);
+					}
+					attributes.push((name.to_vec(), value));
+				}
+			}
+		}
+		attributes.sort_by(|left, right| left.0.cmp(&right.0));
+		Ok(attributes)
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+	fn snapshot_fd_xattrs(_fd: libc::c_int) -> XattrSnapshot {
+		Ok(Vec::new())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn snapshot_darwin_acl_fd(fd: libc::c_int) -> Result<Option<Vec<u8>>, &'static str> {
+		// SAFETY: fd is live; the returned ACL allocation is freed exactly once.
+		let acl = unsafe { acl_get_fd(fd) };
+		if acl.is_null() {
+			let errno = std::io::Error::last_os_error().raw_os_error();
+			if matches!(errno, Some(libc::ENOENT | libc::ENOTSUP)) {
+				return Ok(None);
+			}
+			return Err("io_error");
+		}
+		let mut len: libc::ssize_t = 0;
+		// SAFETY: acl is a live ACL allocation and len is writable.
+		let text = unsafe { acl_to_text(acl, &mut len) };
+		if text.is_null() {
+			// SAFETY: acl is owned here and not used after this free.
+			unsafe { acl_free(acl) };
+			return Err("io_error");
+		}
+		let bytes = if len > 0 {
+			// SAFETY: text points to len initialized bytes returned by acl_to_text.
+			unsafe { std::slice::from_raw_parts(text.cast::<u8>(), len as usize) }.to_vec()
+		} else {
+			Vec::new()
+		};
+		// SAFETY: both text and acl are owned allocations freed exactly once.
+		unsafe {
+			acl_free(text.cast());
+			acl_free(acl);
+		}
+		Ok(Some(bytes))
+	}
+
+	fn snapshot_unix_metadata(fd: libc::c_int) -> Result<UnixMetadataSnapshot, &'static str> {
+		// SAFETY: zero is a valid initialized representation for fstat output.
+		let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: fd is live and stat is writable.
+		if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+			return Err("io_error");
+		}
+		if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+			return Err("identity_mismatch");
+		}
+		let xattrs = snapshot_fd_xattrs(fd)?;
+		#[cfg(target_os = "macos")]
+		let acl = snapshot_darwin_acl_fd(fd)?;
+		Ok(UnixMetadataSnapshot {
+			dev: stat.st_dev as u64,
+			ino: stat.st_ino as u64,
+			nlink: stat.st_nlink as u64,
+			mode: stat.st_mode as u32,
+			uid: stat.st_uid as u32,
+			gid: stat.st_gid as u32,
+			size: stat.st_size as u64,
+			mtime_ns: stat_mtime_ns(&stat),
+			xattrs,
+			#[cfg(target_os = "macos")]
+			acl,
+		})
+	}
+
+	fn open_predecessor_metadata_matches(
+		parent_fd: libc::c_int,
+		name: &CString,
+		expected: &UnixMetadataSnapshot,
+	) -> bool {
+		let Ok((fd, _stat)) = open_publication_source(parent_fd, name) else {
+			return false;
+		};
+		let matches = snapshot_unix_metadata(fd).ok().as_ref() == Some(expected);
+		// SAFETY: fd is owned here and not used after this close.
+		unsafe { libc::close(fd) };
+		matches
+	}
+
 	fn exact_regular_matches(
 		parent_fd: libc::c_int,
 		name: &CString,
@@ -7425,6 +7714,9 @@ pub(crate) mod platform {
 				&& opened.st_ino as u64 == identity.ino
 				&& opened.st_size as u64 == identity.size
 				&& stat_mtime_ns(&opened) == i128::from(identity.mtime_ns)
+				&& identity
+					.ctime_ns
+					.is_none_or(|ctime_ns| stat_ctime_ns(&opened) == i128::from(ctime_ns))
 				&& if identity.require_hard_link {
 					opened.st_nlink >= 2 && identity.nlink.is_none_or(|nlink| nlink >= 2)
 				} else if identity.allow_hard_link {
@@ -7657,6 +7949,19 @@ pub(crate) mod platform {
 					return NativeExactUnlinkResult::failure("parent_mismatch");
 				}
 			}
+			let destination_metadata_before =
+				match open_publication_source(destination_parent, &destination_name) {
+					Ok((fd, _stat)) => {
+						let snapshot = snapshot_unix_metadata(fd);
+						// SAFETY: fd is owned here and not used after this close.
+						unsafe { libc::close(fd) };
+						match snapshot {
+							Ok(snapshot) => snapshot,
+							Err(code) => return NativeExactUnlinkResult::failure(code),
+						}
+					},
+					Err(code) => return NativeExactUnlinkResult::failure(code),
+				};
 			if !matches!(exact_regular_matches(source_parent, &source_name, expected_source), Ok(true))
 				|| !matches!(
 					exact_regular_matches(destination_parent, &destination_name, expected_destination),
@@ -7679,6 +7984,9 @@ pub(crate) mod platform {
 			let mut pinned_source_identity = expected_source.clone();
 			pinned_source_identity.nlink = None;
 			pinned_source_identity.allow_hard_link = true;
+			pinned_source_identity.ctime_ns = None;
+			let mut expected_destination_post_exchange = expected_destination.clone();
+			expected_destination_post_exchange.ctime_ns = None;
 			let link_result =
 				link_no_replace(source_parent, &source_name, source_parent, &private_name);
 			let pinned = matches!(link_result, Ok(()))
@@ -7708,8 +8016,16 @@ pub(crate) mod platform {
 				exact_regular_matches(destination_parent, &destination_name, &pinned_source_identity),
 				Ok(true)
 			) || !matches!(
-				exact_regular_matches(source_parent, &private_name, expected_destination),
+				exact_regular_matches(
+					source_parent,
+					&private_name,
+					&expected_destination_post_exchange
+				),
 				Ok(true)
+			) || !open_predecessor_metadata_matches(
+				source_parent,
+				&private_name,
+				&destination_metadata_before,
 			) {
 				return NativeExactUnlinkResult::detached_failure_with_unknown(
 					"identity_mismatch",
@@ -7720,6 +8036,7 @@ pub(crate) mod platform {
 			let mut source_cleanup_identity = expected_source.clone();
 			source_cleanup_identity.nlink = None;
 			source_cleanup_identity.allow_hard_link = true;
+			source_cleanup_identity.ctime_ns = None;
 			source_cleanup_identity.quarantine_name = Some(format!(
 				".gjc-exact-replace-source-cleanup-{:x}-{:x}",
 				expected_source.ino,
@@ -7732,6 +8049,7 @@ pub(crate) mod platform {
 				&source_cleanup_identity,
 			);
 			let mut destination_cleanup_identity = expected_destination.clone();
+			destination_cleanup_identity.ctime_ns = None;
 			destination_cleanup_identity.quarantine_name = Some(format!(
 				".gjc-exact-replace-destination-{:x}-{:x}",
 				expected_destination.ino,
@@ -7772,7 +8090,7 @@ pub(crate) mod platform {
 				);
 			}
 			if !matches!(
-				exact_regular_matches(destination_parent, &destination_name, expected_source),
+				exact_regular_matches(destination_parent, &destination_name, &pinned_source_identity),
 				Ok(true)
 			) {
 				return NativeExactUnlinkResult::detached_failure_with_unknown(
@@ -9442,7 +9760,6 @@ pub(crate) mod platform {
 	#[cfg(target_os = "macos")]
 	// SAFETY: these declarations match the platform C ABI.
 	unsafe extern "C" {
-		fn acl_to_text(acl: *mut libc::c_void, len: *mut libc::ssize_t) -> *mut libc::c_char;
 		fn acl_valid(acl: *mut libc::c_void) -> libc::c_int;
 		fn acl_get_permset_mask_np(entry: *mut libc::c_void, mask: *mut u64) -> libc::c_int;
 		fn acl_size(acl: *mut libc::c_void) -> libc::ssize_t;
@@ -12948,6 +13265,32 @@ mod platform {
 			&& mtime_ns == i128::from(identity.mtime_ns)
 	}
 
+	/// Validate the mutable Windows metadata generation (ChangeTime) recorded in
+	/// the destination snapshot. ACL, ownership, and attribute changes can leave
+	/// size and LastWriteTime unchanged while advancing ChangeTime; a staged
+	/// replacement must not publish a stale copied security descriptor over
+	/// them.
+	fn handle_metadata_change_time_matches(handle: HANDLE, identity: &ExactFileIdentity) -> bool {
+		let Some(expected_ctime_ns) = identity.ctime_ns else {
+			return true;
+		};
+		let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+		// SAFETY: handle is live and basic is a writable FILE_BASIC_INFO output.
+		if unsafe {
+			GetFileInformationByHandleEx(
+				handle,
+				FileBasicInfo,
+				(&raw mut basic).cast(),
+				u32::try_from(size_of::<FILE_BASIC_INFO>()).expect("FILE_BASIC_INFO size fits u32"),
+			)
+		} == 0
+		{
+			return false;
+		}
+		let change_ns = i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128;
+		change_ns == i128::from(expected_ctime_ns)
+	}
+
 	fn handles_same_object_checked(left: HANDLE, right: HANDLE) -> Result<bool, &'static str> {
 		let mut left_information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 		let mut right_information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -13263,6 +13606,7 @@ mod platform {
 		}
 		if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
 			|| !handle_identity_matches(&information, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
@@ -13273,6 +13617,7 @@ mod platform {
 		let mut revalidated: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 		if unsafe { GetFileInformationByHandle(destination.target, &mut revalidated) } == 0
 			|| !handle_identity_matches(&revalidated, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
@@ -13321,6 +13666,7 @@ mod platform {
 		let mut destination_revalidated: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 		if unsafe { GetFileInformationByHandle(destination.target, &mut destination_revalidated) }
 			== 0 || !handle_identity_matches(&destination_revalidated, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
 		{
 			return NativeExactUnlinkResult::detached_failure(
@@ -13751,6 +14097,7 @@ mod platform {
 		}
 		if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
 			|| !handle_identity_matches(&information, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
 			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
@@ -13782,6 +14129,18 @@ mod platform {
 		let backup_path_string = backup_path.to_string_lossy().into_owned();
 		let backup_name_wide: Vec<u16> = backup_name.encode_utf16().collect();
 		let destination_name_wide: Vec<u16> = destination_name.encode_wide().collect();
+		let mut destination_pre_retirement: BY_HANDLE_FILE_INFORMATION =
+			unsafe { std::mem::zeroed() };
+		if unsafe { GetFileInformationByHandle(destination.target, &mut destination_pre_retirement) }
+			== 0 || !handle_identity_matches(&destination_pre_retirement, expected_destination)
+			|| !handle_metadata_change_time_matches(destination.target, expected_destination)
+			|| digest_handle(destination.target).ok().as_ref() != expected_destination.sha256.as_ref()
+		{
+			return NativeExactUnlinkResult::failure("identity_mismatch");
+		}
+		if destination_pre_retirement.nNumberOfLinks != 1 {
+			return NativeExactUnlinkResult::failure("hard_link_unsupported");
+		}
 		// Retire the predecessor directly into the caller-preauthorized backup_name
 		// slot -- this handle already denies external delete/write (opened above
 		// with FILE_SHARE_READ | FILE_SHARE_DELETE at most), so no unrecorded
@@ -13939,6 +14298,7 @@ mod platform {
 				size:              (u64::from(information.nFileSizeHigh) << 32)
 					| u64::from(information.nFileSizeLow),
 				mtime_ns:          i64::try_from(mtime_ns).expect("mtime fits i64"),
+				ctime_ns:          None,
 				directory:         false,
 				detach_only:       false,
 				quarantine_name:   None,
@@ -16017,6 +16377,7 @@ mod platform {
 				parent_ino:        expected_parent.map(|value| value.1),
 				size:              root_entry.size.parse().unwrap_or_default(),
 				mtime_ns:          root_entry.mtime_ns.parse().unwrap_or_default(),
+				ctime_ns:          None,
 				directory:         true,
 				detach_only:       true,
 				quarantine_name:   Some(quarantine_name.clone()),
@@ -16093,6 +16454,111 @@ mod platform {
 		_budget_ms: u32,
 	) -> Result<DiagnosticSnapshotLease, &'static str> {
 		Err("unsupported")
+	}
+
+	#[cfg(test)]
+	mod metadata_generation_tests {
+		use std::{
+			fs,
+			path::{Path, PathBuf},
+			sync::atomic::{AtomicU64, Ordering},
+		};
+
+		use super::*;
+		use crate::path_identity::{ExactFileIdentity, sha256};
+
+		static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+		struct TempDir(PathBuf);
+
+		impl TempDir {
+			fn new() -> Self {
+				let path = std::env::temp_dir().join(format!(
+					"gjc-metadata-generation-{}-{}",
+					std::process::id(),
+					NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+				));
+				fs::create_dir(&path).expect("create metadata generation temp directory");
+				Self(path)
+			}
+		}
+
+		impl Drop for TempDir {
+			fn drop(&mut self) {
+				let _ = fs::remove_dir_all(&self.0);
+			}
+		}
+
+		fn identity(path: &Path) -> ExactFileIdentity {
+			let handle = match open_exact(path, "file", FILE_READ_ATTRIBUTES | FILE_READ_DATA) {
+				Ok(handle) => handle,
+				Err(result) => panic!("open metadata generation identity file: {:?}", result.code),
+			};
+			let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+			assert_ne!(unsafe { GetFileInformationByHandle(handle.target, &mut info) }, 0);
+			let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+			let basic_read = unsafe {
+				GetFileInformationByHandleEx(
+					handle.target,
+					FileBasicInfo,
+					(&raw mut basic).cast(),
+					u32::try_from(std::mem::size_of::<FILE_BASIC_INFO>())
+						.expect("FILE_BASIC_INFO size fits u32"),
+				)
+			};
+			assert_ne!(basic_read, 0);
+			let parent = handle.parent().expect("retained parent handle");
+			let mut parent_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+			assert_ne!(unsafe { GetFileInformationByHandle(parent, &mut parent_info) }, 0);
+			let mtime_ns = i128::from(basic.LastWriteTime) * 100 - 11_644_473_600_000_000_000i128;
+			let ctime_ns = i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128;
+			ExactFileIdentity {
+				dev:               u64::from(info.dwVolumeSerialNumber),
+				ino:               (u64::from(info.nFileIndexHigh) << 32)
+					| u64::from(info.nFileIndexLow),
+				nlink:             Some(u64::from(info.nNumberOfLinks)),
+				parent_dev:        Some(u64::from(parent_info.dwVolumeSerialNumber)),
+				parent_ino:        Some(
+					(u64::from(parent_info.nFileIndexHigh) << 32) | u64::from(parent_info.nFileIndexLow),
+				),
+				size:              (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+				mtime_ns:          i64::try_from(mtime_ns).expect("mtime fits i64"),
+				ctime_ns:          Some(i64::try_from(ctime_ns).expect("ctime fits i64")),
+				directory:         false,
+				detach_only:       false,
+				quarantine_name:   None,
+				sha256:            Some(sha256(&fs::read(path).expect("read identity file bytes"))),
+				allow_hard_link:   false,
+				require_hard_link: false,
+			}
+		}
+
+		#[test]
+		fn exact_replace_path_rejects_destination_metadata_change_after_snapshot() {
+			let temporary = TempDir::new();
+			let staged = temporary.0.join("staged.tmp");
+			let destination = temporary.0.join("destination.tmp");
+			fs::write(&staged, b"new bytes").expect("write staged file");
+			fs::write(&destination, b"old bytes").expect("write destination file");
+			let expected_source = identity(&staged);
+			let expected_destination = identity(&destination);
+			let mut attributes = fs::metadata(&destination)
+				.expect("stat destination file")
+				.permissions();
+			attributes.set_readonly(true);
+			fs::set_permissions(&destination, attributes).expect("set destination readonly");
+			let mut attributes = fs::metadata(&destination)
+				.expect("stat destination file")
+				.permissions();
+			attributes.set_readonly(false);
+			fs::set_permissions(&destination, attributes).expect("clear destination readonly");
+			let result =
+				exact_replace_path(&staged, &destination, &expected_source, &expected_destination);
+			assert!(!result.ok);
+			assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+			assert_eq!(fs::read(&destination).expect("read destination"), b"old bytes");
+			assert_eq!(fs::read(&staged).expect("read staged"), b"new bytes");
+		}
 	}
 }
 
@@ -16702,6 +17168,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -16773,6 +17240,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         target_is_directory,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -16851,6 +17319,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         target_is_directory,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -16933,6 +17402,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         target_is_directory,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -17014,6 +17484,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino: None,
 			size: metadata.size(),
 			mtime_ns: metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns: None,
 			directory: false,
 			detach_only,
 			quarantine_name: Some(".quarantine".to_owned()),
@@ -17115,6 +17586,7 @@ mod exact_unlink_placeholder_tests {
 			parent_ino:        None,
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(".quarantine".to_owned()),
@@ -18022,6 +18494,7 @@ mod exact_replace_path_tests {
 			parent_ino:        Some(parent.ino()),
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   None,
@@ -18247,6 +18720,82 @@ mod exact_replace_path_tests {
 		assert_eq!(fs::read(&source).expect("read untouched successor"), b"successor");
 		assert_eq!(fs::read(&authorized).expect("read authorized predecessor"), b"predecessor");
 		assert_no_replace_debris(&temporary.0);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn exact_replace_path_detects_predecessor_xattr_change_after_pre_exchange_check() {
+		let _guard = EXACT_REPLACE_HOOK_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let temporary = TempDir::new();
+		let source = temporary.0.join("staging");
+		let destination = temporary.0.join("session.json");
+		fs::write(&source, b"successor").expect("seed staged successor");
+		fs::write(&destination, b"predecessor").expect("seed destination predecessor");
+		let expected_source = identity(&source, &temporary.0, b"successor");
+		let expected_destination = identity(&destination, &temporary.0, b"predecessor");
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_before_exchange_hook(Some((entered_tx, resume_rx)));
+		let source_for_replace = source.clone();
+		let destination_for_replace = destination.clone();
+		let replace = thread::spawn(move || {
+			platform::exact_replace_path(
+				&source_for_replace,
+				&destination_for_replace,
+				&expected_source,
+				&expected_destination,
+			)
+		});
+		entered_rx
+			.recv()
+			.expect("wait for exact replacement pre-exchange hook");
+		let destination_c = std::ffi::CString::new(destination.to_string_lossy().into_owned())
+			.expect("destination path contains no NUL");
+		let name_c =
+			std::ffi::CString::new("user.gjc-predecessor-race").expect("xattr name contains no NUL");
+		let value = b"changed";
+		// SAFETY: both paths and the value pointer remain live for the call.
+		let set_result = unsafe {
+			libc::setxattr(
+				destination_c.as_ptr(),
+				name_c.as_ptr(),
+				value.as_ptr().cast(),
+				value.len(),
+				0,
+			)
+		};
+		assert_eq!(set_result, 0, "set predecessor race xattr: {}", std::io::Error::last_os_error());
+		resume_tx.send(()).expect("resume exact replacement");
+		let result = replace.join().expect("exact replacement thread");
+		platform::set_before_exchange_hook(None);
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+		let detached = result
+			.detached_path
+			.as_deref()
+			.expect("retained private predecessor path");
+		assert_eq!(
+			result.retained_unknown_path.as_deref(),
+			Some(destination.to_string_lossy().as_ref())
+		);
+		assert_eq!(fs::read(&destination).expect("read published successor"), b"successor");
+		assert_eq!(fs::read(detached).expect("read retained predecessor"), b"predecessor");
+		let retained_c = std::ffi::CString::new(detached).expect("detached path contains no NUL");
+		let mut observed = [0u8; 16];
+		// SAFETY: the retained path is live and observed is writable.
+		let observed_len = unsafe {
+			libc::getxattr(
+				retained_c.as_ptr(),
+				name_c.as_ptr(),
+				observed.as_mut_ptr().cast(),
+				observed.len(),
+			)
+		};
+		assert_eq!(observed_len, value.len() as isize);
+		assert_eq!(&observed[..value.len()], value);
 	}
 
 	#[test]
@@ -18658,6 +19207,7 @@ mod sdk_readiness_lifecycle_tests {
 			parent_ino:        Some(parent.ino()),
 			size:              metadata.size(),
 			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
 			directory:         false,
 			detach_only:       false,
 			quarantine_name:   Some(".readiness-cleanup".to_owned()),

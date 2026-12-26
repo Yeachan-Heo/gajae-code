@@ -9,7 +9,7 @@ import * as fssync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { WorkspaceConfinement } from "../tools/workspace-confine";
-import { type GitRepository, head, repo } from "../utils/git";
+import { head, repo } from "../utils/git";
 
 export const REPOSITORY_BINDING_SCHEMA = "gjc.repository_binding.v1" as const;
 
@@ -287,20 +287,4 @@ export async function assertExecutionRootMatchesRepositoryBinding(
 	binding: RepositoryBinding,
 ): Promise<RepositoryBinding> {
 	return await assertCwdMatchesRepositoryBinding(executionRoot, binding);
-}
-
-/** Optional helper for tests and diagnostics. */
-export function bindingFromGitRepository(
-	repository: GitRepository,
-	options: { relativeSubdir?: string; displayPath?: string; head?: string; branch?: string } = {},
-): RepositoryBinding {
-	return {
-		schema: REPOSITORY_BINDING_SCHEMA,
-		worktreeRoot: path.resolve(repository.repoRoot),
-		commonDir: path.resolve(repository.commonDir),
-		...(options.relativeSubdir ? { relativeSubdir: normalizeRelativeSubdir(options.relativeSubdir) } : {}),
-		...(options.displayPath ? { displayPath: options.displayPath } : {}),
-		...(options.head ? { head: options.head } : {}),
-		...(options.branch ? { branch: options.branch } : {}),
-	};
 }

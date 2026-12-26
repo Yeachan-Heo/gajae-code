@@ -76,6 +76,7 @@ import {
 	InvalidModelProfileOwnershipError,
 	MODEL_PROFILE_OWNERSHIP_ENTRY,
 	type ModelProfileOwnershipMarker,
+	readConfiguredModelChainEntryId,
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
@@ -820,6 +821,7 @@ export interface SessionManagerObservabilityStats {
 	materializedEntriesCachePopulateCount: number;
 	materializedCacheDemotedCount: number;
 	pathOnlyContextBuildCount: number;
+	modelProfileHistoryScanCount: number;
 }
 
 export type SessionMemoryMode = "off" | "shadow" | "enabled" | "auto";
@@ -3855,7 +3857,7 @@ function projectSessionContext(
 	};
 
 	if (compaction) {
-		const providerPayload: ProviderPayload | undefined = (() => {
+		let providerPayload: ProviderPayload | undefined = (() => {
 			const anthropic = getAnthropicNativeCompactionProviderPayload(compaction.preserveData);
 			if (anthropic) return anthropic;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
@@ -3871,6 +3873,169 @@ function projectSessionContext(
 		})();
 		const remoteReplacementHistory =
 			providerPayload?.type === "openaiResponsesHistory" ? providerPayload.items : undefined;
+		// Find compaction index in path
+		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+
+		const remoteCoversKeptMessages =
+			Boolean(remoteReplacementHistory) && providerPayload?.provider !== "openai-codex";
+		// Every kept entry that reaches the provider as a user turn, regardless of attribution:
+		// legacy Codex retention could keep an agent-attributed custom message, and replaying it
+		// beside the projected local entry duplicates the same input.
+		const isWireUserEntry = (entry: SessionEntry): boolean => {
+			if (entry.type === "message") return entry.message.role === "user";
+			return entry.type === "custom_message";
+		};
+		const userContentSignature = (content: unknown): string | undefined => {
+			if (typeof content === "string") {
+				return JSON.stringify([{ type: "input_text", text: content }]);
+			}
+			if (!Array.isArray(content)) return undefined;
+			const normalized: Array<Record<string, unknown>> = [];
+			for (const block of content) {
+				if (!block || typeof block !== "object") return undefined;
+				const record = block as Record<string, unknown>;
+				if ((record.type === "text" || record.type === "input_text") && typeof record.text === "string") {
+					normalized.push({ type: "input_text", text: record.text });
+				} else if (
+					record.type === "image" &&
+					typeof record.mimeType === "string" &&
+					typeof record.data === "string"
+				) {
+					normalized.push({ type: "input_image", image_url: `data:${record.mimeType};base64,${record.data}` });
+				} else if (record.type === "input_image" && typeof record.image_url === "string") {
+					normalized.push({ type: "input_image", image_url: record.image_url });
+				} else {
+					return undefined;
+				}
+			}
+			return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
+		};
+		const toolResultImageKey = (content: unknown): string | undefined => {
+			if (!Array.isArray(content)) return undefined;
+			const images: string[] = [];
+			for (const block of content) {
+				if (!block || typeof block !== "object") continue;
+				const record = block as Record<string, unknown>;
+				if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string") {
+					images.push(`data:${record.mimeType};base64,${record.data}`);
+				} else if (record.type === "input_image" && typeof record.image_url === "string") {
+					images.push(record.image_url);
+				}
+			}
+			return images.length > 0 ? JSON.stringify(images) : undefined;
+		};
+		const legacyToolResultImageKey = (content: unknown): string | undefined => {
+			if (!Array.isArray(content) || content.length < 2) return undefined;
+			const first = content[0];
+			if (!first || typeof first !== "object") return undefined;
+			const head = first as Record<string, unknown>;
+			if (head.type !== "input_text" || head.text !== "Attached image(s) from tool result:") return undefined;
+			const images: string[] = [];
+			for (let index = 1; index < content.length; index++) {
+				const block = content[index];
+				if (!block || typeof block !== "object") return undefined;
+				const record = block as Record<string, unknown>;
+				if (record.type !== "input_image" || typeof record.image_url !== "string") return undefined;
+				images.push(record.image_url);
+			}
+			return JSON.stringify(images);
+		};
+		const codexRetained = (() => {
+			if (providerPayload?.provider !== "openai-codex" || !remoteReplacementHistory) return undefined;
+			const candidate = compaction.preserveData?.openaiRemoteCompaction;
+			const raw =
+				candidate && typeof candidate === "object"
+					? (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds
+					: undefined;
+			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
+			const entryIds = new Set<string>();
+			const unmatchedContentCounts = new Map<string, number>();
+			const legacyToolImageIndicesByKey = new Map<string, number[]>();
+			for (let index = 0; index < remoteReplacementHistory.length; index++) {
+				const item = remoteReplacementHistory[index];
+				if (!item || typeof item !== "object") continue;
+				const record = item as Record<string, unknown>;
+				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
+				const entryId = rawEntryIds?.[index];
+				if (typeof entryId === "string") {
+					entryIds.add(entryId);
+					continue;
+				}
+				// Legacy ID-less items have no turn identity; only an exact content correspondence
+				// establishes that a kept entry is already present in replacement history.
+				const imageKey = legacyToolResultImageKey(record.content);
+				if (imageKey) {
+					const indices = legacyToolImageIndicesByKey.get(imageKey);
+					if (indices) indices.push(index);
+					else legacyToolImageIndicesByKey.set(imageKey, [index]);
+					continue;
+				}
+				const signature = userContentSignature(record.content);
+				if (signature) unmatchedContentCounts.set(signature, (unmatchedContentCounts.get(signature) ?? 0) + 1);
+			}
+			return { entryIds, unmatchedContentCounts, legacyToolImageIndicesByKey };
+		})();
+		const suppressedKeptEntryIds = new Set<string>();
+		if (codexRetained) {
+			const keptWireUserEntries: SessionEntry[] = [];
+			let collectingKept = false;
+			for (let i = 0; i < compactionIdx; i++) {
+				const entry = path[i];
+				if (entry.id === compaction.firstKeptEntryId) collectingKept = true;
+				if (collectingKept && isWireUserEntry(entry)) keptWireUserEntries.push(entry);
+			}
+			for (let index = keptWireUserEntries.length - 1; index >= 0; index--) {
+				const entry = keptWireUserEntries[index];
+				if (!entry) continue;
+				if (codexRetained.entryIds.has(entry.id)) {
+					suppressedKeptEntryIds.add(entry.id);
+					continue;
+				}
+				const content =
+					entry.type === "message"
+						? (entry.message as { content?: unknown }).content
+						: entry.type === "custom_message"
+							? entry.content
+							: undefined;
+				const signature = codexRetained.unmatchedContentCounts.size > 0 ? userContentSignature(content) : undefined;
+				const remaining = signature ? (codexRetained.unmatchedContentCounts.get(signature) ?? 0) : 0;
+				if (signature && remaining > 0) {
+					codexRetained.unmatchedContentCounts.set(signature, remaining - 1);
+					suppressedKeptEntryIds.add(entry.id);
+				}
+			}
+		}
+
+		// A legacy Codex record can hold a synthetic user image item produced by a kept
+		// tool-result entry; drop that old copy from provider history so replaying the kept
+		// tool result does not serialize the same image twice.
+		if (codexRetained && codexRetained.legacyToolImageIndicesByKey.size > 0) {
+			const legacyImageIndicesToDrop = new Set<number>();
+			let firstKeptIndex = -1;
+			for (let i = 0; i < compactionIdx; i++) {
+				if (path[i]?.id === compaction.firstKeptEntryId) {
+					firstKeptIndex = i;
+					break;
+				}
+			}
+			if (firstKeptIndex >= 0) {
+				for (let i = compactionIdx - 1; i >= firstKeptIndex; i--) {
+					const entry = path[i];
+					if (entry?.type !== "message" || entry.message.role !== "toolResult") continue;
+					const key = toolResultImageKey(entry.message.content);
+					if (!key) continue;
+					const indices = codexRetained.legacyToolImageIndicesByKey.get(key);
+					const matched = indices?.pop();
+					if (matched !== undefined) legacyImageIndicesToDrop.add(matched);
+				}
+			}
+			if (legacyImageIndicesToDrop.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
+				providerPayload = {
+					...providerPayload,
+					items: providerPayload.items.filter((_, index) => !legacyImageIndicesToDrop.has(index)),
+				};
+			}
+		}
 
 		// Emit summary first
 		messages.push(
@@ -3884,7 +4049,6 @@ function projectSessionContext(
 		);
 
 		// Find compaction index in path
-		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 		const audit = compactedAudit(path, compactionIdx);
 		let retainedAudit = false;
 		if (!remoteReplacementHistory && audit) {
@@ -3911,7 +4075,7 @@ function projectSessionContext(
 		const isDurableThinkingPrefix = (entry: SessionEntry): boolean =>
 			entry.type === "message" && entry.thinkingPrefixProvenance === "durable-v1";
 
-		if (!remoteReplacementHistory) {
+		if (!remoteCoversKeptMessages) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
 			let foundFirstKept = false;
 			for (let i = 0; i < compactionIdx; i++) {
@@ -3920,6 +4084,8 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
+					if (codexRetained && isWireUserEntry(entry) && suppressedKeptEntryIds.has(entry.id)) continue;
+					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
 					appendMessage(entry, true, preserveKeptThinking && isDurableThinkingPrefix(entry));
 				}
 			}
@@ -8937,6 +9103,11 @@ export class SessionManager {
 	#persistError: Error | undefined;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
+	/** Observer for persistence errors; returning false declines the error so the notice latch stays open. */
+	#persistErrorObserver: ((error: Error) => boolean | undefined) | undefined;
+	/** One-shot latch so the operator hears about the first lost-transcript cause per transcript. */
+	#persistenceLossNotified = false;
+	#persistenceLossNotifiedSessionFile: string | undefined;
 	/**
 	 * A prepared publication abandoned because the logical session changed under it. It is
 	 * deliberately not `#persistError`: the successor session stays writable, but close()
@@ -9112,6 +9283,10 @@ export class SessionManager {
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
+	/** Ordered default-chain entry ids from the transcript; invalidated only when that history can change. */
+	#modelProfileDefaultChainEntryIds: string[] | undefined;
+	#modelProfileMaterializationHistoryRevision = 0;
+	#modelProfileHistoryScanCount = 0;
 	#contextClearRootCache: { branchGeneration: number; rootId: string | null } | undefined;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
@@ -9632,6 +9807,7 @@ export class SessionManager {
 		const predecessor = this.#residentTextBlobStore;
 		const successor = prepared.store;
 		this.#fileEntries = prepared.entries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = undefined;
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
@@ -10042,6 +10218,7 @@ export class SessionManager {
 			this.#titleSource = issued.titleSource;
 			this.#sessionFile = issued.coldRestoreFile;
 			this.#fileEntries = candidate.#fileEntries;
+			this.#invalidateModelProfileMaterializationHistory();
 			this.#hasResidentSentinel = undefined;
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
@@ -14396,6 +14573,52 @@ export class SessionManager {
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
 	}
+
+	/**
+	 * Observe the first persistence error of this manager so the owning session can
+	 * warn the operator instead of silently running without a transcript. Return
+	 * false when the observer did not report the error, leaving the notice latch
+	 * open for a later report. Replacing the observer detaches the previous one.
+	 * The owner must call the returned disposer after its in-flight persistence and
+	 * close have settled.
+	 */
+	setPersistErrorObserver(observer: ((error: Error) => boolean | undefined) | undefined): () => void {
+		this.#persistErrorObserver = observer;
+		return () => {
+			if (this.#persistErrorObserver === observer) this.#persistErrorObserver = undefined;
+		};
+	}
+	/**
+	 * The transcript can no longer take writes. The first reported problem of each
+	 * manager transcript is reported exactly once, whether it arrived as a recorded
+	 * persistence error or as a pre-write ownership loss (which leaves the
+	 * transcript untouched and is therefore not stored as `#persistError`). An
+	 * absent observer, or one that declines the error by returning false, leaves
+	 * the latch open, so an ignored generic failure cannot suppress later
+	 * ownership-loss guidance.
+	 */
+	#notifyPersistErrorObserver(error: Error): void {
+		if (this.#persistenceLossNotified && this.#persistenceLossNotifiedSessionFile === this.#sessionFile) return;
+		// Reserve the latch before invoking the observer so synchronous re-entry from
+		// a subscriber cannot notify a second time before this call returns.
+		const previousNotified = this.#persistenceLossNotified;
+		const previousSessionFile = this.#persistenceLossNotifiedSessionFile;
+		this.#persistenceLossNotified = true;
+		this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
+		let reported = false;
+		try {
+			const observer = this.#persistErrorObserver;
+			if (observer && observer(error) !== false) reported = true;
+		} catch (observerError) {
+			logger.warn("Session persistence error observer failed", {
+				error: observerError instanceof Error ? observerError.message : String(observerError),
+			});
+		}
+		if (!reported) {
+			this.#persistenceLossNotified = previousNotified;
+			this.#persistenceLossNotifiedSessionFile = previousSessionFile;
+		}
+	}
 	/** Validate a restored plain repair fence against the transcript it names. */
 	#assertPlainRepairSnapshotCurrent(
 		sessionFile: string | undefined,
@@ -14591,6 +14814,7 @@ export class SessionManager {
 				error: normalized.message,
 				stack: normalized.stack,
 			});
+			this.#notifyPersistErrorObserver(normalized);
 		}
 		return normalized;
 	}
@@ -17839,6 +18063,7 @@ export class SessionManager {
 		if (accountedDelta < 0) runtime.accountant.release(-accountedDelta);
 		const aggregateUsageStatistics = this.#usageStatistics;
 		this.#fileEntries = nextEntries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#byId = new Map(
 			nextEntries.filter((entry): entry is SessionEntry => entry.type !== "session").map(entry => [entry.id, entry]),
 		);
@@ -18007,6 +18232,11 @@ export class SessionManager {
 		} catch {
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 		}
+	}
+
+	#invalidateModelProfileMaterializationHistory(): void {
+		this.#modelProfileDefaultChainEntryIds = undefined;
+		this.#modelProfileMaterializationHistoryRevision++;
 	}
 
 	/** True when the cold sidecar region is active and usable. */
@@ -19003,6 +19233,7 @@ export class SessionManager {
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
+			this.#invalidateModelProfileMaterializationHistory();
 			if (this.#effectiveSessionMemoryMode() !== "off") {
 				this.#buildDisposableSidecars(this.#fileEntries);
 				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19041,6 +19272,7 @@ export class SessionManager {
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
 		});
+		this.#invalidateModelProfileMaterializationHistory();
 		if (this.#effectiveSessionMemoryMode() !== "off") {
 			this.#buildDisposableSidecars(this.#fileEntries);
 			if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19591,6 +19823,7 @@ export class SessionManager {
 			this.#sidecarRuntime = undefined;
 		}
 		this.#fileEntries = [];
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = false;
 		this.#byId.clear();
 		this.#labelsById.clear();
@@ -22057,6 +22290,9 @@ export class SessionManager {
 		const previousHasResidentSentinel = this.#hasResidentSentinel;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
+		if (residentEntry.type === "configured_model_chain" && residentEntry.role === "default") {
+			this.#invalidateModelProfileMaterializationHistory();
+		}
 		if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry)) {
 			this.#hasResidentSentinel = true;
 		}
@@ -22124,7 +22360,10 @@ export class SessionManager {
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain
 			// append. Preserve its type after rolling back the rejected entry.
-			if (error instanceof ManagedAppendIdentityMismatchError) throw error;
+			if (error instanceof ManagedAppendIdentityMismatchError) {
+				this.#notifyPersistErrorObserver(error);
+				throw error;
+			}
 			// So is enforce's write gate: another process holds the session, or its claim failed
 			// (nothing was written).
 			if (isOwnershipWriteRefusal(error)) throw error;
@@ -22887,6 +23126,82 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Cache the ordered default-chain entry ids from the transcript. Ordinary message
+	 * appends do not change that history; default-chain appends, rewrites, hydration,
+	 * and session replacement invalidate it.
+	 */
+	#getModelProfileDefaultChainEntryIds(scanColdTranscript: boolean): string[] {
+		if (this.#modelProfileDefaultChainEntryIds) return this.#modelProfileDefaultChainEntryIds;
+		const ids: string[] = [];
+		const observe = (entry: FileEntry | SessionPatchRecord) => {
+			if (entry.type === "configured_model_chain" && entry.role === "default") ids.push(entry.id);
+		};
+		if (scanColdTranscript && this.#sessionFile) {
+			// The hot tail alone cannot prove that a sibling has no later chain. Read
+			// metadata in append order without hydrating the full transcript or blobs.
+			const size = this.#snapshotScanIdentity
+				? this.#assertSnapshotSourceRetained(this.#snapshotScanIdentity)
+				: this.#statSync(this.#sessionFile).size;
+			this.#modelProfileHistoryScanCount++;
+			const failure = scanTranscriptLinesBounded(
+				this.#boundedReadStorage(),
+				this.#sessionFile,
+				size,
+				(_offset, bytes) => {
+					observe(JSON.parse(decodeBoundedJsonLine(bytes)) as FileEntry | SessionPatchRecord);
+				},
+			);
+			if (failure) throw new Error(`Cannot verify default model chain history: ${failure}`);
+		} else {
+			for (const entry of this.#fileEntries) observe(entry);
+		}
+		this.#modelProfileDefaultChainEntryIds = ids;
+		return ids;
+	}
+
+	/**
+	 * Changes whenever the persisted or resident default-chain history may have changed, so
+	 * callers can cache receipt validation across ordinary message appends and turn resets.
+	 */
+	getModelProfileMaterializationHistoryRevision(): number {
+		return this.#modelProfileMaterializationHistoryRevision;
+	}
+
+	/**
+	 * Durable identity of this manager's transcript file. Materialization receipts bind
+	 * to it so a copied transcript at another path cannot authorize recovery.
+	 */
+	getModelProfileMaterializationTranscriptIdentity(): string | undefined {
+		return this.#sessionFile ? canonicalizeTrustedPath(this.#sessionFile) : undefined;
+	}
+
+	/** A completed default-chain append must invalidate the receipt even after a branch rewind. */
+	getModelProfileMaterializationKey(
+		branch: readonly SessionEntry[] = this.getBranch(),
+		visitPriorKey?: (key: string | undefined) => void,
+	): string | undefined {
+		const active = readConfiguredModelChainEntryId(branch, "default");
+		let latest: string | undefined;
+		// Preserve the original key for linear history and scalar-only transcripts.
+		const key = () => (active === latest ? active : JSON.stringify([active, latest]));
+		const scanColdTranscript = this.#coldSidecarActive() && Boolean(this.#sessionFile);
+		if (scanColdTranscript || visitPriorKey) {
+			for (const id of this.#getModelProfileDefaultChainEntryIds(scanColdTranscript)) {
+				visitPriorKey?.(key());
+				latest = id;
+			}
+		} else {
+			for (let i = this.#fileEntries.length - 1; i >= 0; i--) {
+				const entry = this.#fileEntries[i];
+				if (entry?.type !== "configured_model_chain" || entry.role !== "default") continue;
+				latest = entry.id;
+				break;
+			}
+		}
+		return key();
+	}
+
 	getModelProfileOwnershipMarker(): ModelProfileOwnershipMarker | undefined {
 		let marker: ModelProfileOwnershipMarker | undefined;
 		const markers = this.#materializeBranch(
@@ -23578,6 +23893,7 @@ export class SessionManager {
 			materializedEntriesCachePopulateCount: this.#materializedEntriesCachePopulateCount,
 			materializedCacheDemotedCount: this.#materializedCacheDemotedCount,
 			pathOnlyContextBuildCount: this.#pathOnlyContextBuildCount,
+			modelProfileHistoryScanCount: this.#modelProfileHistoryScanCount,
 		};
 	}
 
@@ -24331,9 +24647,18 @@ export class SessionManager {
 			if (compactionIndex >= 0 && firstKeptIndex >= 0) break;
 		}
 		const remote = activeCompaction.preserveData?.openaiRemoteCompaction;
-		const hasRemoteReplacement = isRecord(remote) && Array.isArray(remote.replacementHistory);
+		const remoteProvider =
+			isRecord(remote) && typeof remote.provider === "string" && remote.provider.length > 0
+				? remote.provider
+				: undefined;
+		const hasRemoteReplacement =
+			remoteProvider !== undefined && isRecord(remote) && Array.isArray(remote.replacementHistory);
+		// Codex replacement history carries retained user turns but not the kept assistant/tool tail,
+		// so the kept range must still be materialized rather than treated as fully covered.
+		const remoteCoversKeptMessages = hasRemoteReplacement && remoteProvider !== "openai-codex";
 		for (let i = 0; i < pathEntries.length; i++) {
-			const covered = i < compactionIndex && (hasRemoteReplacement || (firstKeptIndex >= 0 && i < firstKeptIndex));
+			const covered =
+				i < compactionIndex && (remoteCoversKeptMessages || (firstKeptIndex >= 0 && i < firstKeptIndex));
 			pathEntries[i] = this.#entryForProviderContext(
 				pathEntries[i],
 				covered ? "covered" : undefined,

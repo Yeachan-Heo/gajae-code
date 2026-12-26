@@ -1,6 +1,10 @@
+import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as util from "node:util";
+import { logger } from "@gajae-code/utils";
+import { withAtomicYamlConfigTransaction } from "./atomic-yaml-patch";
 import { resolveModelProfileName } from "./model-profile-contract";
+import { normalizeModelSelectorValue } from "./model-selector-value";
 import type { SettingsAtomicPatch } from "./settings";
 
 const OWNERSHIP_PROJECTION_PATHS = new Set(["modelProfile.ownership", "modelProfile.default"]);
@@ -20,6 +24,11 @@ export interface ModelProfileOwnershipSettings {
 	getGlobal(path: "modelProfile.ownership" | "modelProfile.default"): unknown;
 }
 
+export interface ModelProfileMaterializationEvidenceSettings {
+	getGlobalConfigPath(): string | null;
+	getGlobal(path: "modelProfile.roleWrites" | "modelProfile.ownership" | "modelProfile.default"): unknown;
+}
+
 export interface DurableModelProfileOwnershipCommit {
 	ownership: DurableModelProfileOwnership;
 	wrote: boolean;
@@ -36,12 +45,38 @@ export interface DurableModelProfileOwnershipStore extends ModelProfileOwnership
 export const MODEL_PROFILE_OWNERSHIP_ENTRY = "model_profile_ownership";
 export const MODEL_PROFILE_ROLE_WRITES_SETTING_PATH = "modelProfile.roleWrites" as const;
 export const MAX_MODEL_PROFILE_ROLE_WRITE_GENERATIONS = 256;
+export const MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY = "$materializationReceipt";
+// The receipt binds its digest to the default-role generation, but that binding only
+// proves the writer saw a generation: the generation itself must be persisted so a
+// later writer cannot preserve the opaque receipt across a default-role write.
+export const MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY = "$materializationReceiptGeneration";
 
 export type ModelProfileRoleWriteSettingsPath = "modelRoles" | "task.agentModelOverrides";
+
+export interface ModelProfileMaterializationChainSnapshot {
+	role?: string;
+	entries: readonly string[];
+	origin: string;
+	identity?: string;
+	explicitHead: boolean;
+	cleared?: boolean;
+}
+
+export interface ConfiguredModelChainEntryLike {
+	type?: string;
+	id?: string;
+	role?: string;
+	cleared?: boolean;
+}
 
 export interface DurableModelProfileRoleWrites {
 	schemaVersion: 1;
 	generations: Record<string, number>;
+}
+
+export interface DurableModelProfileMaterializationReceipt {
+	digest: number;
+	defaultRoleGeneration: number;
 }
 
 export class InvalidModelProfileRoleWritesError extends Error {
@@ -129,7 +164,12 @@ export function readDurableModelProfileRoleWrites(value: unknown): Record<string
 	if (value === undefined) return {};
 	const validated = validateDurableModelProfileRoleWrites(value);
 	if (!validated) throw new InvalidModelProfileRoleWritesError();
-	return { ...validated.generations };
+	const generations = { ...validated.generations };
+	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY];
+	// Strip the retired pre-receipt schema marker from older ledgers.
+	delete generations.$receiptSchema;
+	return generations;
 }
 
 export function readDurableModelProfileRoleWritesFromRaw(
@@ -138,13 +178,53 @@ export function readDurableModelProfileRoleWritesFromRaw(
 	return readDurableModelProfileRoleWrites(rawValueAtPath(raw, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
 }
 
+function readStoredModelProfileMaterializationReceipt(
+	value: unknown,
+): DurableModelProfileMaterializationReceipt | undefined {
+	const generations = validateDurableModelProfileRoleWrites(value)?.generations;
+	if (!generations) return undefined;
+	const digest = generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+	const defaultRoleGeneration = generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY];
+	if (digest === undefined || defaultRoleGeneration === undefined) return undefined;
+	return { digest, defaultRoleGeneration };
+}
+
+export function readDurableModelProfileMaterializationReceipt(
+	value: unknown,
+): DurableModelProfileMaterializationReceipt | undefined {
+	const receipt = readStoredModelProfileMaterializationReceipt(value);
+	if (!receipt) return undefined;
+	const generations = validateDurableModelProfileRoleWrites(value)?.generations;
+	if (!generations) return undefined;
+	const currentDefaultGeneration = generations[modelProfileRoleWriteKey("modelRoles", "default")] ?? 0;
+	return currentDefaultGeneration === receipt.defaultRoleGeneration ? receipt : undefined;
+}
+
+export function readConfiguredModelChainEntryId(
+	branch: readonly ConfiguredModelChainEntryLike[],
+	role = "default",
+): string | undefined {
+	for (let index = branch.length - 1; index >= 0; index -= 1) {
+		const entry = branch[index];
+		if (entry?.type !== "configured_model_chain") continue;
+		if (typeof entry.role !== "string" || entry.role.length === 0 || entry.role !== role) continue;
+		if (entry.cleared === true || typeof entry.id !== "string" || entry.id.trim() === "") return undefined;
+		return entry.id;
+	}
+	return undefined;
+}
+
 export function buildDurableModelProfileRoleWritePatch(
 	current: Readonly<Record<string, unknown>>,
 	roles: Iterable<readonly [ModelProfileRoleWriteSettingsPath, string]>,
 ): SettingsAtomicPatch | undefined {
-	const generations = readDurableModelProfileRoleWritesFromRaw(current);
+	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
+	const generations = readDurableModelProfileRoleWrites(rawRoleWrites);
+	const materializationReceipt = readStoredModelProfileMaterializationReceipt(rawRoleWrites);
 	let changed = false;
+	let defaultRoleWritten = false;
 	for (const [settingsPath, role] of roles) {
+		if (settingsPath === "modelRoles" && role === "default") defaultRoleWritten = true;
 		const key = modelProfileRoleWriteKey(settingsPath, role);
 		const next = (generations[key] ?? 0) + 1;
 		if (!Number.isSafeInteger(next)) throw new RangeError("Model-profile role-write generation is exhausted.");
@@ -170,11 +250,261 @@ export function buildDurableModelProfileRoleWritePatch(
 			if (!activeKeys.has(key) && !touchedKeys.has(key)) delete generations[key];
 		}
 	}
+	if (!defaultRoleWritten && materializationReceipt !== undefined) {
+		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = materializationReceipt.digest;
+		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY] = materializationReceipt.defaultRoleGeneration;
+	}
 	return {
 		path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
 		op: "set",
 		value: { schemaVersion: 1, generations } satisfies DurableModelProfileRoleWrites,
 	};
+}
+
+type NormalizedModelProfileMaterializationChain = {
+	role: string;
+	entries: string[];
+	origin: string;
+	identity?: string;
+	explicitHead: boolean;
+	cleared: boolean;
+};
+
+function normalizeMaterializationChain(
+	chain: ModelProfileMaterializationChainSnapshot,
+): NormalizedModelProfileMaterializationChain {
+	return {
+		role: chain.role ?? "default",
+		entries: [...chain.entries],
+		origin: chain.origin,
+		...(chain.identity !== undefined ? { identity: chain.identity } : {}),
+		explicitHead: chain.explicitHead,
+		cleared: chain.cleared === true,
+	};
+}
+
+function normalizeMaterializationChainEntryId(value: string | undefined): string | undefined {
+	return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function normalizeMaterializationTranscriptIdentity(value: string | undefined): string | undefined {
+	return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function modelProfileMaterializationReceiptDigest(input: {
+	sessionId: string;
+	transcriptIdentity: string;
+	previousChainEntryId: string | undefined;
+	previousChain: ModelProfileMaterializationChainSnapshot;
+	committedDefaultEntries: readonly string[];
+	ownershipVersion: number;
+}): number {
+	const chain = normalizeMaterializationChain(input.previousChain);
+	const payload = JSON.stringify([
+		"gjc.model-profile.materialization-receipt.v1",
+		input.sessionId,
+		input.transcriptIdentity,
+		input.previousChainEntryId ?? null,
+		chain.role,
+		chain.entries,
+		chain.origin,
+		chain.identity ?? null,
+		chain.explicitHead,
+		chain.cleared,
+		normalizeModelSelectorValue(input.committedDefaultEntries),
+		input.ownershipVersion,
+	]);
+	const digest = createHash("sha256").update(payload).digest("hex");
+	return Number.parseInt(digest.slice(0, 13), 16);
+}
+
+export function createModelProfileMaterializationReceiptDigest(input: {
+	sessionId: string | undefined;
+	transcriptIdentity: string | undefined;
+	previousChainEntryId?: string;
+	ownershipVersion: number;
+	previousChain: ModelProfileMaterializationChainSnapshot | undefined;
+	committedDefaultEntries: readonly string[];
+}): number | undefined {
+	if (!input.sessionId || input.sessionId.trim() === "") return undefined;
+	const transcriptIdentity = normalizeMaterializationTranscriptIdentity(input.transcriptIdentity);
+	if (!transcriptIdentity) return undefined;
+	if (!Number.isSafeInteger(input.ownershipVersion) || input.ownershipVersion < 0) return undefined;
+	if (!input.previousChain) return undefined;
+	const committedDefaultEntries = normalizeModelSelectorValue(input.committedDefaultEntries);
+	if (committedDefaultEntries.length === 0) return undefined;
+	return modelProfileMaterializationReceiptDigest({
+		sessionId: input.sessionId,
+		transcriptIdentity,
+		previousChainEntryId: normalizeMaterializationChainEntryId(input.previousChainEntryId),
+		previousChain: input.previousChain,
+		committedDefaultEntries,
+		ownershipVersion: input.ownershipVersion,
+	});
+}
+
+function bindModelProfileMaterializationReceiptDigest(digest: number, defaultRoleGeneration: number): number {
+	const payload = JSON.stringify([
+		"gjc.model-profile.materialization-receipt-generation.v1",
+		digest,
+		defaultRoleGeneration,
+	]);
+	const bound = createHash("sha256").update(payload).digest("hex");
+	return Number.parseInt(bound.slice(0, 13), 16);
+}
+
+export function withModelProfileMaterializationReceiptDigest(
+	patch: SettingsAtomicPatch | undefined,
+	digest: number | undefined,
+): SettingsAtomicPatch | undefined {
+	if (patch?.op !== "set" || patch.path !== MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) return patch;
+	const value = patch.value as DurableModelProfileRoleWrites;
+	const generations = { ...value.generations };
+	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY];
+	delete generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY];
+	if (digest !== undefined) {
+		if (!Number.isSafeInteger(digest) || digest < 0) return patch;
+		const defaultRoleGeneration = generations[modelProfileRoleWriteKey("modelRoles", "default")] ?? 0;
+		if (!Number.isSafeInteger(defaultRoleGeneration) || defaultRoleGeneration < 0) return patch;
+		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = bindModelProfileMaterializationReceiptDigest(
+			digest,
+			defaultRoleGeneration,
+		);
+		generations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY] = defaultRoleGeneration;
+	}
+	return { ...patch, value: { schemaVersion: 1, generations } };
+}
+
+export function isInterruptedModelProfileMaterialization(input: {
+	sessionId: string | undefined;
+	transcriptIdentity: string | undefined;
+	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
+	persistedChainEntryId?: string;
+	ownership: DurableModelProfileOwnership | undefined;
+	receiptDigest: DurableModelProfileMaterializationReceipt | undefined;
+	currentDefaultEntries: readonly string[];
+}): boolean {
+	if (!input.sessionId || input.sessionId.trim() === "") return false;
+	const transcriptIdentity = normalizeMaterializationTranscriptIdentity(input.transcriptIdentity);
+	if (!transcriptIdentity) return false;
+	if (!input.persistedChain) return false;
+	const ownership = input.ownership;
+	if (ownership?.marker.kind !== "cleared") return false;
+	const currentDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
+	if (currentDefaultEntries.length === 0) return false;
+	const persisted = normalizeMaterializationChain(input.persistedChain);
+	if (input.receiptDigest === undefined) return false;
+	const expectedDigest = bindModelProfileMaterializationReceiptDigest(
+		modelProfileMaterializationReceiptDigest({
+			sessionId: input.sessionId,
+			transcriptIdentity,
+			previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
+			previousChain: persisted,
+			committedDefaultEntries: currentDefaultEntries,
+			ownershipVersion: ownership.version,
+		}),
+		input.receiptDigest.defaultRoleGeneration,
+	);
+	return expectedDigest === input.receiptDigest.digest;
+}
+
+function readDurableModelProfileDefaultEntriesFromRaw(raw: Readonly<Record<string, unknown>>): string[] {
+	const value = rawValueAtPath(raw, "modelRoles.default");
+	if (typeof value === "string") return normalizeModelSelectorValue(value);
+	if (!Array.isArray(value) || !value.every(entry => typeof entry === "string")) return [];
+	return normalizeModelSelectorValue(value);
+}
+
+/** Serialize the final check and synchronous transcript append with durable settings writers. */
+export async function withMaterializationEvidence(
+	settings: ModelProfileMaterializationEvidenceSettings,
+	publish: (snapshot: Readonly<Record<string, unknown>> | undefined) => void,
+): Promise<void> {
+	const path = settings.getGlobalConfigPath();
+	if (path === null) return publish(undefined);
+	let entered = false;
+	let completed = false;
+	try {
+		await withAtomicYamlConfigTransaction(path, async ({ current }) => {
+			entered = true;
+			publish(current);
+			completed = true;
+		});
+	} catch (error) {
+		// Never downgrade a transcript failure (including an aggregate with a release error).
+		if (entered && !completed) throw error;
+		// Unavailable evidence skips optional recovery. A release error after publication
+		// must not roll back an adopted session or retry its already committed append.
+		logger.warn(
+			completed
+				? "Could not release profile recovery lock"
+				: "Skipping profile recovery: durable evidence unavailable",
+			{ error },
+		);
+	}
+}
+
+/**
+ * Re-read the durable materialization evidence and persisted chain from current state.
+ * Import and switch paths perform asynchronous work between their initial read and
+ * the recovery append; a newer durable default write or chain append during that
+ * window invalidates the earlier evidence and must prevent the stale append.
+ * Disk-backed settings validate the actual durable snapshot rather than the cached
+ * in-memory global state; in-memory settings keep their existing cached behavior.
+ */
+export function isCurrentInterruptedModelProfileMaterialization(input: {
+	settings: ModelProfileMaterializationEvidenceSettings;
+	durableSnapshot: Readonly<Record<string, unknown>> | undefined;
+	sessionId: string | undefined;
+	transcriptIdentity: string | undefined;
+	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
+	persistedChainEntryId?: string;
+	currentDefaultEntries: readonly string[];
+}): boolean {
+	const { settings } = input;
+	if (settings.getGlobalConfigPath() !== null) {
+		const { durableSnapshot } = input;
+		if (!durableSnapshot) return false;
+		const durableDefaultEntries = readDurableModelProfileDefaultEntriesFromRaw(durableSnapshot);
+		const candidateDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
+		if (
+			durableDefaultEntries.length !== candidateDefaultEntries.length ||
+			!durableDefaultEntries.every((entry, index) => entry === candidateDefaultEntries[index])
+		)
+			return false;
+		const receiptDigest = readDurableModelProfileMaterializationReceipt(
+			rawValueAtPath(durableSnapshot, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH),
+		);
+		if (receiptDigest === undefined) return false;
+		let ownership: DurableModelProfileOwnership;
+		try {
+			ownership = readDurableModelProfileOwnershipFromRaw(durableSnapshot);
+		} catch (error) {
+			if (error instanceof InvalidModelProfileOwnershipError) return false;
+			throw error;
+		}
+		return isInterruptedModelProfileMaterialization({
+			sessionId: input.sessionId,
+			transcriptIdentity: input.transcriptIdentity,
+			persistedChain: input.persistedChain,
+			persistedChainEntryId: input.persistedChainEntryId,
+			ownership,
+			receiptDigest,
+			currentDefaultEntries: durableDefaultEntries,
+		});
+	}
+	const roleWrites = settings.getGlobal("modelProfile.roleWrites");
+	const receiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
+	if (receiptDigest === undefined) return false;
+	return isInterruptedModelProfileMaterialization({
+		sessionId: input.sessionId,
+		transcriptIdentity: input.transcriptIdentity,
+		persistedChain: input.persistedChain,
+		persistedChainEntryId: input.persistedChainEntryId,
+		ownership: readDurableModelProfileOwnership(settings),
+		receiptDigest,
+		currentDefaultEntries: input.currentDefaultEntries,
+	});
 }
 
 /** Process-independent evidence that the durable config file changed since a snapshot. */
@@ -221,7 +551,11 @@ export function buildDurableModelProfileRoleWriteRestorePatch(
 	changedGenerations: ReadonlyMap<string, number | undefined>,
 	previousRecordExisted: boolean,
 ): SettingsAtomicPatch {
-	const currentGenerations = readDurableModelProfileRoleWritesFromRaw(current);
+	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
+	const currentGenerations = readDurableModelProfileRoleWrites(rawRoleWrites);
+	const materializationReceipt = readStoredModelProfileMaterializationReceipt(rawRoleWrites);
+	const defaultRoleKey = modelProfileRoleWriteKey("modelRoles", "default");
+	const defaultRoleRestored = changedGenerations.has(defaultRoleKey);
 	for (const key of changedGenerations.keys()) {
 		if (currentGenerations[key] !== selectedGenerations[key]) {
 			throw new Error("A newer owner or default selection prevented durable recovery");
@@ -231,6 +565,11 @@ export function buildDurableModelProfileRoleWriteRestorePatch(
 	for (const [key, previousGeneration] of changedGenerations) {
 		if (previousGeneration === undefined) delete restoredGenerations[key];
 		else restoredGenerations[key] = previousGeneration;
+	}
+	if (!defaultRoleRestored && materializationReceipt !== undefined) {
+		restoredGenerations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_KEY] = materializationReceipt.digest;
+		restoredGenerations[MODEL_PROFILE_MATERIALIZATION_RECEIPT_GENERATION_KEY] =
+			materializationReceipt.defaultRoleGeneration;
 	}
 	if (!previousRecordExisted && Object.keys(restoredGenerations).length === 0) {
 		return { path: MODEL_PROFILE_ROLE_WRITES_SETTING_PATH, op: "unset" };
@@ -513,11 +852,4 @@ export async function commitDurableModelProfileOwnership(
 			observedOwnership,
 		)
 	).ownership;
-}
-
-export function modelProfileOwnershipMarkersEqual(
-	left: ModelProfileOwnershipMarker | undefined,
-	right: ModelProfileOwnershipMarker | undefined,
-): boolean {
-	return markersEqual(left ?? { kind: "inherit" }, right ?? { kind: "inherit" });
 }
