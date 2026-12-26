@@ -9,6 +9,8 @@ import {
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
 } from "../src/session/internal/managed-session-storage";
+import { SessionManager } from "../src/session/session-manager";
+import { SESSION_STAGING_DIRNAME } from "../src/session/session-staging-paths";
 import { expectedDirectoryRoot } from "./helpers/managed-directory-root";
 
 const roots: string[] = [];
@@ -43,6 +45,52 @@ async function fixture(managed: boolean) {
 		return staged;
 	}
 	return { parent, attempt, attemptId, root };
+}
+
+for (const managed of [false, true]) {
+	for (const issue of [false, true]) {
+		it(`keeps a late transcript (managed=${managed}, issued=${issue})`, async () => {
+			const { parent, root } = await fixture(managed);
+			const attemptId = "late-transcript";
+			const transcript = path.join(root, SESSION_STAGING_DIRNAME, `${attemptId}.jsonl`);
+			const final = path.join(root, "final.jsonl");
+			const store = parent.getManagedStore();
+			const create = parent.createAttemptStaging.bind(parent);
+			let issuedRoot: string | undefined;
+			const spy = vi.spyOn(parent, "createAttemptStaging").mockImplementation(async id => {
+				const attempt = issue ? await create(id) : undefined;
+				const child = attempt?.getManagedStore();
+				if (child) stores.push(child);
+				issuedRoot = attempt?.dir;
+				await fs.writeFile(transcript, "other writer\n", { flag: "wx", mode: 0o600 });
+				if (!attempt) throw new Error("issuance refused");
+				return attempt;
+			});
+			try {
+				const opening = store
+					? SessionManager.stagedNestedManaged(
+							final,
+							SessionManager.nestedManagedDestination(store, root),
+							store,
+							undefined,
+							attemptId,
+							undefined,
+							root,
+							parent,
+						)
+					: SessionManager.openStaged(final, undefined, attemptId, undefined, root, parent);
+				const refusal = issue ? "Staged session attempt already exists" : "issuance refused";
+				await expect(opening).rejects.toThrow(refusal);
+				expect(await fs.readFile(transcript, "utf8")).toBe("other writer\n");
+				if (issue) {
+					expect(issuedRoot).toBe(path.join(root, SESSION_STAGING_DIRNAME, attemptId));
+					expect(fsSync.existsSync(issuedRoot!)).toBe(false);
+				}
+			} finally {
+				spy.mockRestore();
+			}
+		});
+	}
 }
 
 it.skipIf(process.platform === "win32")(

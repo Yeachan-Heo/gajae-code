@@ -731,7 +731,9 @@ describe("autorouting preflight contract", () => {
 			const parent = new ArtifactManager(path.join(root, "artifacts"));
 			const controller = new AbortController();
 			const release = Promise.withResolvers<void>();
-			const retired = Promise.withResolvers<void>();
+			const jobs = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: async () => {} });
+			const retiring = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
 			const rename = native.renameNoReplacePathAsync;
 			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (from, to) => {
 				if (path.basename(to) === "cancel-issue") {
@@ -744,17 +746,22 @@ describe("autorouting preflight contract", () => {
 			const cleanup = spyOn(ArtifactManager.prototype, "discardAttemptStaging").mockImplementation(async function (
 				this: ArtifactManager,
 			) {
+				if (memory) {
+					retiring.resolve();
+					await finish.promise;
+				}
 				await discard.call(this);
-				if (memory) retired.resolve();
 			});
 			const close = SessionManager.prototype.close;
 			const closing = spyOn(SessionManager.prototype, "close").mockImplementation(async function (
 				this: SessionManager,
 				...args
 			) {
-				const result = await close.apply(this, args);
-				if (!memory) retired.resolve();
-				return result;
+				if (!memory) {
+					retiring.resolve();
+					await finish.promise;
+				}
+				return close.apply(this, args);
 			});
 			try {
 				const model = {
@@ -778,19 +785,27 @@ describe("autorouting preflight contract", () => {
 					modelRegistry: { authStorage: {}, getAvailable: () => [model], getApiKey: async () => "key" } as never,
 					preflightDurable: true,
 					autoroutingAttemptId: "cancel-issue",
+					asyncJobManager: jobs,
 					signal: controller.signal,
 					parentArtifactManager: parent,
 					sessionFile: memory ? undefined : path.join(root, "candidate.jsonl"),
 				});
 				expect(result.aborted, result.error).toBe(true);
 				expect(cleanup).not.toHaveBeenCalled();
+				expect(jobs.beginIdleRelease()).toBeUndefined();
+				expect(await jobs.dispose({ timeoutMs: 10 })).toBe(false);
+				const completion = jobs.awaitRetainedDisposalCompletion();
 				release.resolve();
-				await retired.promise;
+				await retiring.promise;
+				expect(await Promise.race([completion, Bun.sleep(0).then(() => "pending")])).toBe("pending");
+				finish.resolve();
+				await completion;
 				expect(cleanup).toHaveBeenCalledTimes(1);
 				expect(await readdir(path.join(parent.dir, ".staging"))).toEqual([]);
 				if (!memory) expect(await readdir(path.join(root, ".staging"))).toEqual([]);
 			} finally {
 				release.resolve();
+				finish.resolve();
 				closing.mockRestore();
 				cleanup.mockRestore();
 				hook.mockRestore();
