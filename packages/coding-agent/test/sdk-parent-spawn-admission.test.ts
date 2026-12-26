@@ -586,6 +586,39 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("reconciles a post-send uncertain prompt through turn.result instead of replaying turn.prompt", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		const originalRequest = f.router.request.bind(f.router);
+		let injected = false;
+		const request = spyOn(f.router, "request").mockImplementation(
+			async (...args: Parameters<SessionRouter["request"]>) => {
+				const response = await originalRequest(...args);
+				const frame = args[1] as { operation?: string };
+				if (!injected && frame.operation === "turn.prompt") {
+					injected = true;
+					throw new SdkClientError("uncertain_after_send", "lost prompt reply", { operation: "turn.prompt" });
+				}
+				return response;
+			},
+		);
+		try {
+			const child = await authority.spawn({ requestKey: "prompt-reconcile", prompt: "start" });
+			const before = f.seedAttempts.filter(frame => frame.operation === "turn.prompt").length;
+			const turn = await child.prompt("continue", "next");
+			expect(turn).toMatchObject({ commandId: "router-command", turnId: "router-turn" });
+			const prompts = () => f.seedAttempts.filter(frame => frame.operation === "turn.prompt");
+			expect(prompts()).toHaveLength(before + 1);
+			expect(request.mock.calls.some(call => (call[1] as { query?: string }).query === "turn.result")).toBe(true);
+			// The same logical prompt returns the reconciled turn without replaying turn.prompt.
+			expect(await child.prompt("continue", "next")).toEqual(turn);
+			expect(prompts()).toHaveLength(before + 1);
+		} finally {
+			request.mockRestore();
+			await f.dispose();
+		}
+	});
+
 	it("returns stale_turn for a superseded reserved run without aborting its successor", async () => {
 		const f = await fixture("supported", true);
 		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);

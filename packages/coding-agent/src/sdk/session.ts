@@ -5065,9 +5065,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const parentSessionId = sessionManager.getSessionId();
 		const parentSessionFile = sessionManager.getSessionFile();
 		if (options.inheritedContext) {
-			if (!startupAuthConfig?.credentialStoreIdentity)
+			if (!activeCredentialStoreIdentity)
 				throw new Error("Inherited persisted credential authority is unavailable.");
-			options.inheritedContext.bindCredentialStore(startupAuthConfig.credentialStoreIdentity);
+			options.inheritedContext.bindCredentialStore(activeCredentialStoreIdentity);
 		}
 		const createParentGrant = async (cwdRoot: string): Promise<ParentCapabilityGrant> => {
 			const expectedSessionFile = sessionManager.getSessionFile();
