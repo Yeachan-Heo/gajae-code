@@ -109,6 +109,20 @@ describe("ReadTool managed artifact authority", () => {
 		await owner.close();
 	});
 
+	it("does not pass artifact capabilities to unrelated protocol handlers", async () => {
+		InternalUrlRouter.instance().register({
+			scheme: "probe",
+			immutable: true,
+			async resolve(url, context) {
+				expect(context).not.toHaveProperty("managedArtifactReader");
+				expect(context).not.toHaveProperty("getArtifactManager");
+				expect(context).not.toHaveProperty("isArtifactManagerAuthorized");
+				return { url: url.href, content: "isolated", contentType: "text/plain", size: 8 };
+			},
+		});
+		expect(textOf(await readInternalUrl(session, "probe://example"))).toContain("isolated");
+	});
+
 	it("reads an inclusive SSH range through one captured descriptor", async () => {
 		const manager = owner.getArtifactManager()!;
 		const id = await manager.save("abcREMOTEdef", "ssh");
@@ -182,6 +196,12 @@ describe("ReadTool managed artifact authority", () => {
 		fs.writeFileSync(path.join(tempDir, "83.other"), "fallback");
 		await expect(readInternalUrl(multi, `artifact://${id}`)).rejects.toThrow("ambiguous id");
 		await expect(readInternalUrl(multi, "artifact://83")).rejects.toThrow("artifact://83 not found");
+		const extra = path.join(tempDir, "extra");
+		fs.mkdirSync(extra);
+		fs.writeFileSync(path.join(extra, "83.duplicate"), "also not authorized for bytes");
+		await expect(
+			readInternalUrl({ ...multi, getAuthorizedArtifactsDirs: () => [tempDir, extra] }, "artifact://83"),
+		).rejects.toThrow("ambiguous id");
 	});
 });
 

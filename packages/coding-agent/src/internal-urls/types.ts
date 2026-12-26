@@ -67,9 +67,16 @@ export interface ResolveContext {
 	getArtifactsDir?: () => string | null;
 	/** Additional artifacts directories explicitly authorized for this caller (for parent/child agent trees). */
 	getAuthorizedArtifactsDirs?: () => readonly string[];
-	/** Managed reads require live manager authority in addition to directory scope. */
-	getArtifactManager?: () => ArtifactManager | null;
-	isArtifactManagerAuthorized?: (manager: ArtifactManager) => boolean;
+	/**
+	 * For managed artifact:// reads, only this root supplies bytes. Additional
+	 * authorized directories participate in duplicate detection, not fallback.
+	 * Authorization is checked at capture and delivery, not a lifecycle epoch.
+	 */
+	managedArtifactReader?: {
+		readonly root: string;
+		capture: ArtifactManager["captureManagedRead"];
+		assertAuthorized(): void;
+	};
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
 	/** Scope-held MCP facade used for mcp:// resolution; never inferred from process-global state. */

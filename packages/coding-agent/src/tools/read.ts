@@ -21,7 +21,7 @@ import { getActiveSkills } from "../extensibility/skills";
 
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
-import type { InternalUrl } from "../internal-urls/types";
+import type { InternalUrl, ResolveContext } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -3447,13 +3447,30 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError("Cannot combine query extraction with line selectors");
 		}
 
-		// Resolve the internal URL
+		// Do not expose the session's writable manager to protocol handlers.
+		let managedArtifactReader: ResolveContext["managedArtifactReader"];
+		if (scheme === "artifact" && this.session.getArtifactManager) {
+			const manager = this.session.getArtifactManager();
+			if (!manager) throw new ToolError("Session artifact read is not authorized");
+			if (manager.getManagedStore()) {
+				managedArtifactReader = {
+					root: manager.dir,
+					capture: manager.captureManagedRead.bind(manager),
+					assertAuthorized: () => {
+						if (
+							this.session.getArtifactManager?.() !== manager ||
+							!this.session.isArtifactManagerAuthorized?.(manager)
+						)
+							throw new ToolError("Session artifact read is not authorized");
+					},
+				};
+			}
+		}
 		const resource = await internalRouter.resolve(url, {
 			cwd: this.session.cwd,
 			getArtifactsDir: this.session.getArtifactsDir,
 			getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
-			getArtifactManager: this.session.getArtifactManager,
-			isArtifactManagerAuthorized: this.session.isArtifactManagerAuthorized,
+			...(managedArtifactReader && { managedArtifactReader }),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),

@@ -37,27 +37,18 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			throw new Error("No session - artifacts unavailable");
 		}
 
-		const manager = context?.getArtifactManager?.();
-		if (context?.getArtifactManager && !manager) throw new Error("Session artifact read is not authorized");
-		const managed = manager?.getManagedStore() ? manager : undefined;
-		const root = managed && path.resolve(managed.dir);
+		const managed = context?.managedArtifactReader;
+		const root = managed && path.resolve(managed.root);
 		const assertAuthority = () => {
-			if (
-				!managed ||
-				!root ||
-				!dirs.includes(root) ||
-				context?.getArtifactManager?.() !== managed ||
-				!context?.isArtifactManagerAuthorized?.(managed) ||
-				!authorizedArtifactsDirsFromContext(context).includes(root)
-			) {
+			if (!managed || !root || !dirs.includes(root) || !authorizedArtifactsDirsFromContext(context).includes(root)) {
 				throw new Error("Session artifact read is not authorized");
 			}
+			managed.assertAuthorized();
 		};
 		if (managed) assertAuthority();
-		const captured = managed ? await managed.captureManagedRead(id) : null;
-		if (managed && !captured) throw new Error(`artifact://${id} not found`);
+		const captured = managed ? await managed.capture(id) : null;
 		let foundPath = captured && root ? path.join(root, captured.filename) : undefined;
-		let anyDirExists = !!captured;
+		let anyDirExists = !!managed;
 
 		// Other roots can make a managed ID ambiguous, never supply its bytes.
 		for (const dir of dirs) {
@@ -78,7 +69,7 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			throw new Error("No artifacts directory found");
 		}
 
-		if (!foundPath) {
+		if (!foundPath || (managed && !captured)) {
 			throw new Error(`artifact://${id} not found`);
 		}
 
