@@ -1603,6 +1603,30 @@ test("an existing private transcript keeps opening in place after the store chan
 	expect(await Bun.file(legacyFile).exists()).toBe(true);
 });
 
+test("a missing private transcript cannot authorize cleanup or a replacement on retry", async () => {
+	const h = await fixture();
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const sessionId = crypto.randomUUID();
+	const file = path.join(project.id, `${sessionId}.jsonl`);
+	const transcript = path.join(h.dataDir, "sessions", file);
+	const artifact = path.join(transcript.slice(0, -6), "retained.txt");
+	await Bun.write(artifact, "retained");
+	await Bun.write(path.join(h.dataDir, "catalog.json"), JSON.stringify({
+		version: 1,
+		projects: [{ id: project.id, name: "project", path: h.projectDir }],
+		sessions: [{ id: sessionId, projectId: project.id, title: "Private", starred: false, file }],
+	}));
+	await h.restart();
+	using deletion = vi.spyOn(sdk, "deleteEmbeddedSession");
+	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("Cannot verify cleanup");
+	await Bun.write(transcript, "replacement");
+	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("Transcript changed");
+	expect(deletion).not.toHaveBeenCalled();
+	expect(await Bun.file(transcript).text()).toBe("replacement");
+	expect(await Bun.file(artifact).text()).toBe("retained");
+	expect(h.snapshot().sessions.some(row => row.id === sessionId)).toBe(true);
+});
+
 test("a creation interrupted before its transcript was recorded still loads", async () => {
 	const h = await fixture();
 	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
@@ -1842,7 +1866,7 @@ test("losing the original during catalog persistence never dispatches a fresh tr
 		await fs.rename(file, `${file}.original`);
 		removed = true;
 	});
-	using deletion = vi.spyOn(SessionManager, "deleteManagedCandidate");
+	using deletion = vi.spyOn(sdk, "deleteEmbeddedSession");
 	await h.call("session.delete", { sessionId });
 	expect(removed).toBe(true);
 	expect(deletion).not.toHaveBeenCalled();

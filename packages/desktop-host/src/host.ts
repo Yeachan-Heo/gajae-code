@@ -2569,7 +2569,9 @@ export class DesktopHost {
 			// Losing an observed original during persistence or retry never grants new
 			// deletion authority. A request that began absent keeps its managed cleanup
 			// contract across retries, but only while the path remains absent.
-			if (current !== undefined || (deletion.transcriptFingerprint === undefined && deletion.scope === "managed"))
+			if (current === undefined && deletion.transcriptFingerprint === undefined && deletion.scope !== "managed")
+				throw new Error("Cannot verify cleanup of a missing private transcript. Its catalog entry was retained.");
+			if (current !== undefined || deletion.transcriptFingerprint === undefined)
 				await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
 		} catch (error) {
 			deletionError = error;
