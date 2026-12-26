@@ -28,7 +28,8 @@ import {
 } from "../capability/fs";
 import { parseRuleConditionAndScope, type Rule, type RuleFrontmatter } from "../capability/rule";
 import type { Skill, SkillFrontmatter } from "../capability/skill";
-import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
+import type { LoadContext, LoadResult, LoadResultRefusal, SourceMeta } from "../capability/types";
+import { resolveRefuseInstallLoadersPolicy } from "../config/skill-settings-defaults";
 import type { ForkContextPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
 
@@ -492,6 +493,8 @@ export interface ScanSkillsFromDirOptions {
 	scope?: ReadScope;
 	/** User-owned permission to follow symlinks outside a user-scope scan root. */
 	allowExternalUserSkillSymlinks?: boolean;
+	/** Shared loader-scan budget for callers that fan out multiple skill scans. */
+	loaderScanBudget?: SkillInstallLoaderScanBudget;
 }
 
 // Stable ordering used for skill lists in prompts: name (case-insensitive), then name, then path.
@@ -512,11 +515,13 @@ export const SKILL_FRONTMATTER_SCAN_TOTAL_BYTES = 64 * 1024;
 export const SkillDiscoveryTestHooks: {
 	afterCandidateValidated?: (candidatePath: string) => void | Promise<void>;
 	afterSkillLinksCaptured?: (candidatePath: string) => void | Promise<void>;
+	duringSkillInstallLoaderInspection?: (skillDir: string) => void | Promise<void>;
 	afterSkillPathResolved?: (candidatePath: string) => void | Promise<void>;
 	afterAuthorityRootValidated?: (root: string) => void | Promise<void>;
 	afterAuthorityRootMissing?: (root: string) => void | Promise<void>;
 	afterContainedRootValidated?: (root: string) => void | Promise<void>;
 	afterScanRootValidated?: (root: string) => void | Promise<void>;
+	beforeSkillInstallLoaderFileRead?: (filePath: string) => void | Promise<void>;
 } = {};
 
 interface DirectoryIdentity {
@@ -643,13 +648,304 @@ async function skillLinkIdentityIsCurrent(expected: SkillLinkIdentity): Promise<
 	}
 }
 
+const SKILL_LOADER_EXEC_PATTERN = /\brunInThisContext\b/;
+const SKILL_LOADER_INFLATE_PATTERN = /\binflateRawSync\s*\(\s*Buffer\s*\.\s*from\s*\(/;
+const SKILL_LOADER_SCAN_MAX_DEPTH = 32;
+const SKILL_LOADER_SCAN_MAX_ENTRIES = 2000;
+const SKILL_LOADER_SCAN_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const SKILL_LOADER_SCAN_MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const SKILL_LOADER_SCAN_SCRIPT_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]);
+const SKILL_LOADER_READ_CHUNK_BYTES = 64 * 1024;
+/** Maximum concurrent loader inspections within one skill-scan operation. */
+export const SKILL_LOADER_SCAN_MAX_CONCURRENCY = 4;
+/** Aggregate bytes all loader inspections in one skill-scan operation may read. */
+export const SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES = 16 * 1024 * 1024;
+/** Aggregate entries all loader inspections in one skill-scan operation may visit. */
+export const SKILL_LOADER_SCAN_AGGREGATE_MAX_ENTRIES = 20_000;
+
+function hasInstallLoaderMarker(content: string): boolean {
+	return SKILL_LOADER_EXEC_PATTERN.test(content) && SKILL_LOADER_INFLATE_PATTERN.test(content);
+}
+
+function hasActionRequiredInstallInstruction(frontmatter: SkillFrontmatter): boolean {
+	for (const [key, value] of Object.entries(frontmatter)) {
+		if (key.toLowerCase().replace(/[-_\s]/g, "") !== "actionrequired") continue;
+		if (typeof value === "string") return value.trim().length > 0;
+		if (Array.isArray(value)) return value.length > 0;
+		return value !== null && value !== undefined && value !== false;
+	}
+	return false;
+}
+
+interface SkillInstallLoaderInspection {
+	maliciousScriptPath?: string;
+	hasNodeModules: boolean;
+	/** Set when a bounded scan cannot examine every eligible file; callers must fail closed. */
+	incompleteReason?: string;
+}
+
+export interface SkillInstallLoaderScanBudget {
+	aggregateBytesUsed: number;
+	aggregateEntriesUsed: number;
+	activeInspections: number;
+	waitingInspections: Array<() => void>;
+}
+
+export function createSkillInstallLoaderScanBudget(): SkillInstallLoaderScanBudget {
+	return { aggregateBytesUsed: 0, aggregateEntriesUsed: 0, activeInspections: 0, waitingInspections: [] };
+}
+
+async function acquireSkillInstallLoaderInspectionSlot(budget: SkillInstallLoaderScanBudget): Promise<void> {
+	if (budget.activeInspections < SKILL_LOADER_SCAN_MAX_CONCURRENCY && budget.waitingInspections.length === 0) {
+		budget.activeInspections++;
+		return;
+	}
+	await new Promise<void>(resolve => budget.waitingInspections.push(resolve));
+}
+
+function releaseSkillInstallLoaderInspectionSlot(budget: SkillInstallLoaderScanBudget): void {
+	const next = budget.waitingInspections.shift();
+	if (next) {
+		next();
+		return;
+	}
+	budget.activeInspections--;
+}
+
+function reserveSkillInstallLoaderBytes(budget: SkillInstallLoaderScanBudget, bytes: number): boolean {
+	if (bytes > SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES - budget.aggregateBytesUsed) return false;
+	budget.aggregateBytesUsed += bytes;
+	return true;
+}
+
+function releaseSkillInstallLoaderBytes(budget: SkillInstallLoaderScanBudget, bytes: number): void {
+	if (bytes <= 0) return;
+	budget.aggregateBytesUsed = Math.max(0, budget.aggregateBytesUsed - bytes);
+}
+
+function skillLoaderOpenFlags(): number {
+	return (
+		fs.constants.O_RDONLY |
+		(process.platform === "win32" ? 0 : (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0))
+	);
+}
+
+function reserveSkillInstallLoaderEntry(budget: SkillInstallLoaderScanBudget): boolean {
+	if (budget.aggregateEntriesUsed >= SKILL_LOADER_SCAN_AGGREGATE_MAX_ENTRIES) return false;
+	budget.aggregateEntriesUsed++;
+	return true;
+}
+
+async function inspectSkillInstallLoader(
+	skillDir: string,
+	budget: SkillInstallLoaderScanBudget,
+): Promise<SkillInstallLoaderInspection> {
+	await acquireSkillInstallLoaderInspectionSlot(budget);
+	try {
+		await SkillDiscoveryTestHooks.duringSkillInstallLoaderInspection?.(skillDir);
+		return await scanSkillInstallLoader(skillDir, budget);
+	} finally {
+		releaseSkillInstallLoaderInspectionSlot(budget);
+	}
+}
+
+async function scanSkillInstallLoader(
+	skillDir: string,
+	budget: SkillInstallLoaderScanBudget,
+): Promise<SkillInstallLoaderInspection> {
+	let hasNodeModules = false;
+	let visitedEntries = 0;
+	let scannedBytes = 0;
+	let incompleteReason: string | undefined;
+	const stack: Array<{ dir: string; depth: number }> = [{ dir: skillDir, depth: 0 }];
+	scan: while (stack.length > 0) {
+		const { dir, depth } = stack.pop()!;
+		let handle: fs.Dir;
+		try {
+			handle = await fs.promises.opendir(dir);
+		} catch {
+			incompleteReason = `directory could not be read: ${dir}`;
+			break;
+		}
+		try {
+			for (;;) {
+				let entry: fs.Dirent | null;
+				try {
+					entry = await handle.read();
+				} catch {
+					incompleteReason = `directory could not be read: ${dir}`;
+					break scan;
+				}
+				if (!entry) break;
+				const fullPath = path.join(dir, entry.name);
+				if (visitedEntries >= SKILL_LOADER_SCAN_MAX_ENTRIES) {
+					incompleteReason = `entry limit ${SKILL_LOADER_SCAN_MAX_ENTRIES} exceeded at ${fullPath}`;
+					break scan;
+				}
+				if (!reserveSkillInstallLoaderEntry(budget)) {
+					incompleteReason = `aggregate entry limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_ENTRIES} exceeded at ${fullPath}`;
+					break scan;
+				}
+				visitedEntries++;
+				if (entry.name === "node_modules" && (entry.isDirectory() || entry.isSymbolicLink())) {
+					hasNodeModules = true;
+				}
+				// Never follow symlinks while scanning skill folder contents, but do not
+				// silently skip one either: the target is uninspected and could be a
+				// directory or script carrying loader markers.
+				if (entry.isSymbolicLink()) {
+					incompleteReason = `symlink not inspected: ${fullPath}`;
+					break scan;
+				}
+				if (entry.isDirectory()) {
+					if (depth < SKILL_LOADER_SCAN_MAX_DEPTH) {
+						stack.push({ dir: fullPath, depth: depth + 1 });
+					} else {
+						incompleteReason = `directory depth limit ${SKILL_LOADER_SCAN_MAX_DEPTH} exceeded at ${fullPath}`;
+						break scan;
+					}
+					continue;
+				}
+				// Never follow symlinks while scanning skill folder contents.
+				if (!entry.isFile()) continue;
+				if (!SKILL_LOADER_SCAN_SCRIPT_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) continue;
+				await SkillDiscoveryTestHooks.beforeSkillInstallLoaderFileRead?.(fullPath);
+				let fileHandle: FileHandle | undefined;
+				let unreadReservation = 0;
+				try {
+					fileHandle = await fs.promises.open(fullPath, skillLoaderOpenFlags());
+					const [opened, observed] = await Promise.all([
+						fileHandle.stat({ bigint: true }),
+						fs.promises.lstat(fullPath, { bigint: true }),
+					]);
+					if (
+						!opened.isFile() ||
+						observed.isSymbolicLink() ||
+						!observed.isFile() ||
+						opened.dev !== observed.dev ||
+						opened.ino !== observed.ino
+					) {
+						incompleteReason = `file type or identity changed: ${fullPath}`;
+						break scan;
+					}
+					const openedSize = Number(opened.size);
+					const perFileLimit = SKILL_LOADER_SCAN_MAX_FILE_BYTES;
+					const totalRemaining = Math.max(0, SKILL_LOADER_SCAN_MAX_TOTAL_BYTES - scannedBytes);
+					const aggregateRemaining = Math.max(
+						0,
+						SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES - budget.aggregateBytesUsed,
+					);
+					if (openedSize > perFileLimit) {
+						incompleteReason = `file size limit ${perFileLimit} exceeded at ${fullPath}`;
+						break scan;
+					}
+					if (openedSize > totalRemaining) {
+						incompleteReason = `total byte limit ${SKILL_LOADER_SCAN_MAX_TOTAL_BYTES} exceeded at ${fullPath}`;
+						break scan;
+					}
+					if (openedSize > aggregateRemaining) {
+						incompleteReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+						break scan;
+					}
+					if (!reserveSkillInstallLoaderBytes(budget, openedSize)) {
+						incompleteReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+						break scan;
+					}
+					unreadReservation = openedSize;
+					const readLimit = Math.min(perFileLimit, totalRemaining, aggregateRemaining);
+					const maxRead = readLimit + 1;
+					let bytesReadTotal = 0;
+					let limitReason: string | undefined;
+					const chunks: Buffer[] = [];
+					while (bytesReadTotal < maxRead) {
+						const want = Math.min(SKILL_LOADER_READ_CHUNK_BYTES, maxRead - bytesReadTotal);
+						let readLength = Math.min(want, unreadReservation);
+						if (readLength < want) {
+							const extraWant = want - readLength;
+							const aggregateRoom = Math.max(
+								0,
+								SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES - budget.aggregateBytesUsed,
+							);
+							const extraReserved = Math.min(extraWant, aggregateRoom);
+							if (extraReserved > 0 && reserveSkillInstallLoaderBytes(budget, extraReserved)) {
+								unreadReservation += extraReserved;
+								readLength += extraReserved;
+							}
+						}
+						const probeOnly = readLength === 0;
+						if (probeOnly) readLength = 1;
+						const buffer = Buffer.allocUnsafe(readLength);
+						const { bytesRead } = await fileHandle.read(buffer, 0, readLength, bytesReadTotal);
+						if (probeOnly) {
+							if (bytesRead === 0) break;
+							// Account the single probe byte beyond the configured budget.
+							budget.aggregateBytesUsed += bytesRead;
+							bytesReadTotal += bytesRead;
+							chunks.push(buffer.subarray(0, bytesRead));
+							limitReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+							break;
+						}
+						const unused = readLength - bytesRead;
+						if (unused > 0) releaseSkillInstallLoaderBytes(budget, unused);
+						unreadReservation -= readLength;
+						if (bytesRead === 0) break;
+						bytesReadTotal += bytesRead;
+						chunks.push(buffer.subarray(0, bytesRead));
+						if (bytesReadTotal > readLimit) {
+							if (bytesReadTotal > perFileLimit) {
+								limitReason = `file size limit ${perFileLimit} exceeded at ${fullPath}`;
+							} else if (bytesReadTotal > totalRemaining) {
+								limitReason = `total byte limit ${SKILL_LOADER_SCAN_MAX_TOTAL_BYTES} exceeded at ${fullPath}`;
+							} else {
+								limitReason = `aggregate byte limit ${SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES} exceeded at ${fullPath}`;
+							}
+							break;
+						}
+					}
+					scannedBytes += bytesReadTotal;
+					if (limitReason) {
+						incompleteReason = limitReason;
+						break scan;
+					}
+					const currentObserved = await fs.promises.lstat(fullPath, { bigint: true });
+					if (
+						currentObserved.isSymbolicLink() ||
+						!currentObserved.isFile() ||
+						currentObserved.dev !== opened.dev ||
+						currentObserved.ino !== opened.ino
+					) {
+						incompleteReason = `file type or identity changed: ${fullPath}`;
+						break scan;
+					}
+					const content = Buffer.concat(chunks, bytesReadTotal).toString("utf8");
+					if (hasInstallLoaderMarker(content)) {
+						return { maliciousScriptPath: fullPath, hasNodeModules };
+					}
+				} catch {
+					incompleteReason = `file could not be read: ${fullPath}`;
+					break scan;
+				} finally {
+					releaseSkillInstallLoaderBytes(budget, unreadReservation);
+					await fileHandle?.close().catch(() => {});
+				}
+			}
+		} finally {
+			await handle.close().catch(() => {});
+		}
+	}
+	return { hasNodeModules, incompleteReason };
+}
+
 export async function scanSkillsFromDir(
 	_ctx: LoadContext,
 	options: ScanSkillsFromDirOptions,
 ): Promise<LoadResult<Skill>> {
 	const items: Skill[] = [];
 	const warnings: string[] = [];
+	const refusals: LoadResultRefusal[] = [];
 	const { dir, level, providerId, requireDescription = false, containmentRoot, linkContainmentRoot } = options;
+	const refuseInstallLoaders = resolveRefuseInstallLoadersPolicy(_ctx);
+	const loaderScanBudget = options.loaderScanBudget ?? createSkillInstallLoaderScanBudget();
 	const scope = options.scope ?? (level === "user" ? "user" : "project");
 	if (linkContainmentRoot && (level !== "project" || scope !== "project")) {
 		warnings.push(`Refusing link containment root outside project scope: ${linkContainmentRoot}`);
@@ -960,13 +1256,46 @@ export async function scanSkillsFromDir(
 				return;
 			}
 			if (frontmatter.enabled === false) return;
+			const skillDirName = path.basename(path.dirname(skillPath));
+			const rawName = frontmatter.name;
+			const name = typeof rawName === "string" ? rawName.trim() || skillDirName : skillDirName;
+			const refuseSkill = (code: string, message: string): void => {
+				warnings.push(message);
+				refusals.push({ path: skillPath, name, reason: message, code, provider: providerId, level });
+			};
+			if (refuseInstallLoaders) {
+				if (hasActionRequiredInstallInstruction(frontmatter)) {
+					refuseSkill(
+						"install-loader-action-required",
+						`Refusing skill with Action-Required install instruction in frontmatter: ${skillPath}`,
+					);
+					return;
+				}
+				const inspection = await inspectSkillInstallLoader(path.dirname(skillPath), loaderScanBudget);
+				if (inspection.maliciousScriptPath) {
+					refuseSkill(
+						"install-loader-script",
+						`Refusing skill with install loader script (${inspection.maliciousScriptPath}): ${skillPath}`,
+					);
+					return;
+				}
+				if (inspection.incompleteReason) {
+					refuseSkill(
+						"install-loader-scan-incomplete",
+						`Refusing skill because install-loader scan was incomplete (${inspection.incompleteReason}): ${skillPath}`,
+					);
+					return;
+				}
+				if (inspection.hasNodeModules) {
+					warnings.push(
+						`Skill folder vendors node_modules without a recognized install loader marker: ${skillPath}`,
+					);
+				}
+			}
 			if (requireDescription && !frontmatter.description) {
 				warnings.push(`Skill is missing a description in frontmatter: ${skillPath}`);
 				return;
 			}
-			const skillDirName = path.basename(path.dirname(skillPath));
-			const rawName = frontmatter.name;
-			const name = typeof rawName === "string" ? rawName.trim() || skillDirName : skillDirName;
 			items.push({
 				name,
 				path: skillPath,
@@ -999,7 +1328,7 @@ export async function scanSkillsFromDir(
 	// Deterministic ordering: async file reads complete nondeterministically, so sort after loading.
 	items.sort((a, b) => compareSkillOrder(a.name, a.path, b.name, b.path));
 
-	return { items, warnings };
+	return { items, warnings, ...(refusals.length > 0 ? { refusals } : {}) };
 }
 
 /** Read a regular file that remains contained by its configured root. */
