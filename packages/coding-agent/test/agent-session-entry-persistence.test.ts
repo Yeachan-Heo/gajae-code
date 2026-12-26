@@ -530,7 +530,8 @@ describe("AgentSession entry persistence", () => {
 		// Queue directly on the agent: the session's own follow-up path would schedule
 		// delivery itself and hide whether this callback path reserved the continuation.
 		f.session.agent.followUp(user("queued legacy follow-up"));
-		const continueQueued = vi.spyOn(f.session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueued = vi.spyOn(f.session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			f.session.agent.clearFollowUpQueue();
 		});
 		const continueAll = vi.spyOn(f.session.agent, "continue").mockResolvedValue(undefined);
