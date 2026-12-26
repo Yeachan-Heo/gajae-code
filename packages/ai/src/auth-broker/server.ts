@@ -14,6 +14,7 @@ import { logger } from "@gajae-code/utils";
 import { isNoAuthBrowserOriginRequest, timingSafeEqual } from "../auth-gateway/http";
 import type { AuthCredential, AuthCredentialSnapshotEntry, AuthStorage } from "../auth-storage";
 import type { Provider } from "../types";
+import { resolveOAuthStorageProvider } from "../utils/oauth";
 import { assertAuthenticatedOrLoopback, hostHeaderMatchesBind, parseBind } from "../utils/parse-bind";
 import { AUTH_BROKER_EPOCH_HEADER } from "./client";
 import {
@@ -683,10 +684,14 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 			});
 	refresher?.start();
 	const generationGate = new GenerationGate(opts.storage);
+	const canonicalCredentialProvider = (provider: string): string => resolveOAuthStorageProvider(provider);
 	const originRequiredProviders = new Set<string>();
-	const originRequiredCacheKey = (provider: string): string => `${ORIGIN_REQUIRED_CACHE_PREFIX}${provider}`;
-	const legacyOriginPinCacheKey = (provider: string): string => `${LEGACY_ORIGIN_PIN_CACHE_PREFIX}${provider}`;
+	const originRequiredCacheKey = (provider: string): string =>
+		`${ORIGIN_REQUIRED_CACHE_PREFIX}${canonicalCredentialProvider(provider)}`;
+	const legacyOriginPinCacheKey = (provider: string): string =>
+		`${LEGACY_ORIGIN_PIN_CACHE_PREFIX}${canonicalCredentialProvider(provider)}`;
 	const originRequiredFor = (provider: string): boolean => {
+		provider = canonicalCredentialProvider(provider);
 		if (originRequiredProviders.has(provider)) return true;
 		// Expired entries still record that the provider went through an origin transition; the
 		// legacy pin value is deliberately not reused as a destination for future uploads.
@@ -697,6 +702,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		return required;
 	};
 	const markOriginRequired = (provider: string): void => {
+		provider = canonicalCredentialProvider(provider);
 		const key = originRequiredCacheKey(provider);
 		opts.storage.setCache(key, "1", Math.floor(Date.now() / 1000) + ORIGIN_REQUIRED_TTL_SECONDS);
 		if (opts.storage.getCache(key) !== "1") {
@@ -708,6 +714,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		provider: string,
 		credentials: readonly AuthCredential[],
 	): Response | undefined => {
+		provider = canonicalCredentialProvider(provider);
 		if (!originRequiredFor(provider)) return undefined;
 		if (credentials.every(credential => credential.origin !== undefined)) return undefined;
 		return json(400, {
@@ -717,6 +724,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 	const ORIGIN_GUARD_TTL_MS = 30_000;
 	const originGuards = new Map<string, { token: string; expiresAt: number }>();
 	const activeOriginGuard = (provider: string): { token: string; expiresAt: number } | undefined => {
+		provider = canonicalCredentialProvider(provider);
 		const guard = originGuards.get(provider);
 		if (guard && guard.expiresAt <= Date.now()) {
 			originGuards.delete(provider);
@@ -725,6 +733,7 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 		return guard;
 	};
 	const rejectWhileOriginGuarded = (provider: string): Response | undefined => {
+		provider = canonicalCredentialProvider(provider);
 		if (!activeOriginGuard(provider)) return undefined;
 		return json(409, { error: `Credential origin transition is in progress for ${provider}` });
 	};
@@ -882,16 +891,17 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
-					const blocked = rejectWhileOriginGuarded(provider);
+					const storageProvider = canonicalCredentialProvider(provider);
+					const blocked = rejectWhileOriginGuarded(storageProvider);
 					if (blocked) return blocked;
-					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
+					const rejected = rejectLocalInferenceBrokerWrite(storageProvider, [credential]);
 					if (rejected) return rejected;
-					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, storageProvider);
 					if (localRejected) return localRejected;
-					const missingOrigin = rejectMissingCredentialOrigin(provider, [credential]);
+					const missingOrigin = rejectMissingCredentialOrigin(storageProvider, [credential]);
 					if (missingOrigin) return missingOrigin;
 					try {
-						const result = await opts.storage.importCredentialIfAbsent(provider, credential);
+						const result = await opts.storage.importCredentialIfAbsent(storageProvider, credential);
 						logger.info("auth-broker credential import-if-absent", {
 							provider,
 							type: credential.type,
@@ -917,18 +927,19 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
-					const blocked = rejectWhileOriginGuarded(provider);
+					const storageProvider = canonicalCredentialProvider(provider);
+					const blocked = rejectWhileOriginGuarded(storageProvider);
 					if (blocked) return blocked;
-					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
+					const rejected = rejectLocalInferenceBrokerWrite(storageProvider, [credential]);
 					if (rejected) return rejected;
-					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, storageProvider);
 					if (localRejected) return localRejected;
-					const missingOrigin = rejectMissingCredentialOrigin(provider, [credential]);
+					const missingOrigin = rejectMissingCredentialOrigin(storageProvider, [credential]);
 					if (missingOrigin) return missingOrigin;
 					try {
 						// Checked and inserted in the broker store's transaction: a row another client
 						// committed first makes this skipped-existing, never an update of that row.
-						const result = await opts.storage.importCredentialIfProviderEmpty(provider, credential);
+						const result = await opts.storage.importCredentialIfProviderEmpty(storageProvider, credential);
 						logger.info("auth-broker credential import-if-provider-empty", {
 							provider,
 							type: credential.type,
@@ -954,24 +965,26 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialOriginGuardCheckRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, baseUrl, guard } = parsed.data;
-					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					const storageProvider = canonicalCredentialProvider(provider);
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, storageProvider);
 					if (localRejected) return localRejected;
-					const active = activeOriginGuard(provider);
+					const active = activeOriginGuard(storageProvider);
 					if (!active || active.token !== guard)
-						return json(409, { error: `Credential origin guard is not active for ${provider}` });
+						return json(409, { error: `Credential origin guard is not active for ${storageProvider}` });
 					try {
-						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
+						const bound = await opts.storage.bindUnboundCredentialsToOrigin(storageProvider, baseUrl, {
 							excludeBrokerRestrictedLocalInference: true,
 						});
 						const unbound = opts.storage
 							.exportSnapshot()
 							.credentials.filter(
 								entry =>
-									entry.provider === provider &&
+									entry.provider === storageProvider &&
 									entry.credential.origin === undefined &&
-									!isBrokerRestrictedLocalInferenceCredential(provider, entry.credential),
+									!isBrokerRestrictedLocalInferenceCredential(storageProvider, entry.credential),
 							);
-						if (unbound.length > 0) return json(409, { error: `Unbound credentials remain for ${provider}` });
+						if (unbound.length > 0)
+							return json(409, { error: `Unbound credentials remain for ${storageProvider}` });
 						const response: CredentialOriginGuardCheckResponse = { bound };
 						return json(200, response);
 					} catch (error) {
@@ -983,10 +996,11 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialOriginGuardReleaseRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, guard } = parsed.data;
-					const active = activeOriginGuard(provider);
+					const storageProvider = canonicalCredentialProvider(provider);
+					const active = activeOriginGuard(storageProvider);
 					if (!active || active.token !== guard)
-						return json(409, { error: `Credential origin guard is not active for ${provider}` });
-					originGuards.delete(provider);
+						return json(409, { error: `Credential origin guard is not active for ${storageProvider}` });
+					originGuards.delete(storageProvider);
 					const response: CredentialOriginGuardReleaseResponse = { ok: true };
 					return json(200, response);
 				}
@@ -994,17 +1008,20 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialBindOriginRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, baseUrl, hold } = parsed.data;
-					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					const storageProvider = canonicalCredentialProvider(provider);
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, storageProvider);
 					if (localRejected) return localRejected;
-					if (activeOriginGuard(provider))
-						return json(409, { error: `Credential origin transition is already in progress for ${provider}` });
-					const localInferenceProvider = isUnboundLocalInferenceCredential(provider, {
+					if (activeOriginGuard(storageProvider))
+						return json(409, {
+							error: `Credential origin transition is already in progress for ${storageProvider}`,
+						});
+					const localInferenceProvider = isUnboundLocalInferenceCredential(storageProvider, {
 						type: "api_key",
 						key: "",
 					});
 					if (
 						localInferenceProvider &&
-						!isLoopbackBoundLocalInferenceCredential(provider, {
+						!isLoopbackBoundLocalInferenceCredential(storageProvider, {
 							type: "api_key",
 							key: "",
 							origin: new URL(baseUrl).origin,
@@ -1013,16 +1030,20 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 							.exportSnapshot()
 							.credentials.some(
 								entry =>
-									entry.provider === provider && isUnboundLocalInferenceCredential(provider, entry.credential),
+									entry.provider === storageProvider &&
+									isUnboundLocalInferenceCredential(storageProvider, entry.credential),
 							)
 					)
-						return json(400, { error: unboundLocalInferenceCredentialError(provider) });
+						return json(400, { error: unboundLocalInferenceCredentialError(storageProvider) });
 					const guardToken = hold === true ? crypto.randomUUID() : undefined;
 					if (guardToken)
-						originGuards.set(provider, { token: guardToken, expiresAt: Date.now() + ORIGIN_GUARD_TTL_MS });
+						originGuards.set(storageProvider, {
+							token: guardToken,
+							expiresAt: Date.now() + ORIGIN_GUARD_TTL_MS,
+						});
 					try {
-						markOriginRequired(provider);
-						const bound = await opts.storage.bindUnboundCredentialsToOrigin(provider, baseUrl, {
+						markOriginRequired(storageProvider);
+						const bound = await opts.storage.bindUnboundCredentialsToOrigin(storageProvider, baseUrl, {
 							excludeBrokerRestrictedLocalInference: true,
 						});
 						logger.info("auth-broker credential origins bound", {
@@ -1036,7 +1057,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						};
 						return json(200, response);
 					} catch (error) {
-						if (guardToken && originGuards.get(provider)?.token === guardToken) originGuards.delete(provider);
+						if (guardToken && originGuards.get(storageProvider)?.token === guardToken)
+							originGuards.delete(storageProvider);
 						const message = cleanReason(error) ?? "Credential origin binding failed";
 						logger.warn("auth-broker credential origin binding failed", { provider, peer, error: message });
 						return json(500, { error: message });
@@ -1069,17 +1091,18 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialReplaceRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credentials } = parsed.data;
-					const blocked = rejectWhileOriginGuarded(provider);
+					const storageProvider = canonicalCredentialProvider(provider);
+					const blocked = rejectWhileOriginGuarded(storageProvider);
 					if (blocked) return blocked;
-					const rejected = rejectLocalInferenceBrokerWrite(provider, credentials);
+					const rejected = rejectLocalInferenceBrokerWrite(storageProvider, credentials);
 					if (rejected) return rejected;
-					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, storageProvider);
 					if (localRejected) return localRejected;
-					const missingOrigin = rejectMissingCredentialOrigin(provider, credentials);
+					const missingOrigin = rejectMissingCredentialOrigin(storageProvider, credentials);
 					if (missingOrigin) return missingOrigin;
 					try {
 						// AuthStorage.set replaces all provider rows in one SQLite transaction.
-						const entries = await opts.storage.setWithReceipt(provider, credentials);
+						const entries = await opts.storage.setWithReceipt(storageProvider, credentials);
 						const wantsReceipt =
 							req.headers.get(AUTH_BROKER_REPLACE_RECEIPT_HEADER) === AUTH_BROKER_REPLACE_RECEIPT_VERSION;
 						return json(
@@ -1095,16 +1118,17 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialUploadRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, credential } = parsed.data;
-					const blocked = rejectWhileOriginGuarded(provider);
+					const storageProvider = canonicalCredentialProvider(provider);
+					const blocked = rejectWhileOriginGuarded(storageProvider);
 					if (blocked) return blocked;
-					const rejected = rejectLocalInferenceBrokerWrite(provider, [credential]);
+					const rejected = rejectLocalInferenceBrokerWrite(storageProvider, [credential]);
 					if (rejected) return rejected;
-					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, storageProvider);
 					if (localRejected) return localRejected;
-					const missingOrigin = rejectMissingCredentialOrigin(provider, [credential]);
+					const missingOrigin = rejectMissingCredentialOrigin(storageProvider, [credential]);
 					if (missingOrigin) return missingOrigin;
 					try {
-						const entries = opts.storage.upsertCredential(provider, credential);
+						const entries = opts.storage.upsertCredential(storageProvider, credential);
 						const identity =
 							credential.type === "oauth"
 								? (credential.email ?? credential.accountId ?? credential.projectId ?? "(no identity)")

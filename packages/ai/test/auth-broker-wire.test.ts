@@ -230,6 +230,54 @@ describe("auth-broker wire surface", () => {
 		}
 	});
 
+	test("broker origin guards and requirements canonicalize provider aliases", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const canonical = "openai-codex";
+		const alias = "openai-codex-device";
+		const oldOrigin = "https://old.codex.example.test";
+		const newOrigin = "https://new.codex.example.test";
+		await storage!.set(canonical, { type: "api_key", key: "codex-legacy" });
+
+		const held = await client.bindCredentialsToOriginHeld(alias, `${oldOrigin}/v1`);
+		expect(held.bound).toBe(1);
+		expect(store!.listAuthCredentials(canonical).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "codex-legacy", origin: oldOrigin },
+		]);
+
+		// The guard held for the alias blocks the canonical provider and the alias itself while active.
+		await expect(
+			client.replaceCredentials(canonical, [{ type: "api_key", key: "guard-bypass-canonical" }]),
+		).rejects.toMatchObject({ status: 409 });
+		await expect(
+			client.replaceCredentials(alias, [{ type: "api_key", key: "guard-bypass-alias" }]),
+		).rejects.toMatchObject({ status: 409 });
+		await expect(
+			client.uploadCredential(alias, { type: "api_key", key: "guard-bypass-upload" }),
+		).rejects.toMatchObject({
+			status: 409,
+		});
+		await expect(client.checkCredentialOriginGuard(canonical, `${oldOrigin}/v1`, held.guard)).resolves.toEqual({
+			bound: 0,
+		});
+		await client.releaseCredentialOriginGuard(alias, held.guard);
+
+		// After release, the durable origin requirement still applies across both names.
+		for (const provider of [canonical, alias] as const) {
+			await expect(
+				client.replaceCredentials(provider, [{ type: "api_key", key: `originless-${provider}` }]),
+			).rejects.toMatchObject({ status: 400 });
+		}
+		await expect(
+			client.uploadCredential(alias, { type: "api_key", key: "originless-upload-alias" }),
+		).rejects.toMatchObject({ status: 400 });
+
+		await client.replaceCredentials(alias, [{ type: "api_key", key: "explicit-alias", origin: newOrigin }]);
+		expect(store!.listAuthCredentials(canonical).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "explicit-alias", origin: newOrigin },
+		]);
+		expect(store!.listAuthCredentials(alias)).toEqual([]);
+	});
+
 	test("broker origin binding never binds host-local local-inference keys even to loopback origins", async () => {
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		for (const provider of ["vllm", "sglang"] as const) {
