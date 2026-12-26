@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Fixed
+
+- Closing an autocomplete popup or clearing a multi-line draft in a long conversation no longer leaves blank rows above the editor. The end of the conversation fills the space, and native scrollback is preserved.
+
+- Budget combined live preview runs to the unpinned viewport, preserve neighboring live previews that have no compact status rows, and keep a shorter settled live tail on its retained frontier so native scrollback is never duplicated.
+
 ## [0.24.0] - 2026-12-25
 
 ### Added
