@@ -149,23 +149,87 @@ describe("W4 artifact outcomes and version-skew gates", () => {
 				const artifactManager = manager.getArtifactManager();
 				expect(artifactManager).not.toBeNull();
 				if (!artifactManager) return;
-				const originalReadRange = artifactManager.readRange.bind(artifactManager);
-				const observedRanges: Array<{ start?: number; endExclusive?: number }> = [];
-				artifactManager.readRange = async (id, range = {}) => {
-					observedRanges.push(range);
-					return await originalReadRange(id, range);
+				const open = artifactManager.openReadStream.bind(artifactManager);
+				let opens = 0;
+				artifactManager.openReadStream = async (id, range) => {
+					opens++;
+					return open(id, range);
+				};
+				artifactManager.readRange = async () => {
+					throw new Error("inspection must not reopen the artifact");
 				};
 				const inspected = await manager.inspectEvictedToolOutput(evictedHandle, { start: 123, endExclusive: 157 });
 				expect(inspected.outcome).toBe("saved");
 				expect(inspected.text).toBe(text.slice(123, 157));
-				expect(observedRanges).toEqual([{ start: 123, endExclusive: 157 }]);
+				expect(opens).toBe(1);
 				const bounded = await manager.inspectEvictedToolOutput(evictedHandle);
 				expect(bounded.outcome).toBe("saved");
-				expect(bounded.text?.length).toBeLessThanOrEqual(16 * 1024 * 1024);
-				expect(observedRanges).toEqual([
-					{ start: 123, endExclusive: 157 },
-					{ start: 0, endExclusive: 16 * 1024 * 1024 },
-				]);
+				expect(bounded.text?.length).toBe(16 * 1024 * 1024);
+				expect(opens).toBe(2);
+				const explicit = await manager.inspectEvictedToolOutput(evictedHandle, { start: 1 });
+				expect(explicit.text?.length).toBe(text.length - 1);
+				expect(opens).toBe(3);
+			} finally {
+				await manager.close();
+			}
+		});
+	});
+
+	test("inspection returns the verified range even when the path changes at stream EOF", async () => {
+		await withTempDir(async dir => {
+			const manager = SessionManager.create(process.cwd(), dir);
+			try {
+				await manager.ensureOnDisk();
+				const artifacts = manager.getArtifactManager();
+				if (!artifacts) throw new Error("missing artifact manager");
+				const published = await artifacts.publishExactText("prefix-original");
+				if (published.outcome !== "saved") throw new Error(published.outcome);
+				const file = await artifacts.getPath(published.handle.artifactId);
+				if (!file) throw new Error("missing artifact path");
+				const open = artifacts.openReadStream.bind(artifacts);
+				artifacts.openReadStream = async (id, range) => {
+					const stream = await open(id, range);
+					return stream.pipeThrough(
+						new TransformStream<Uint8Array, Uint8Array>({
+							async flush() {
+								await writeFile(file, "prefix-replaced");
+							},
+						}),
+					);
+				};
+				const inspected = await manager.inspectEvictedToolOutput(published.handle, { start: 7 });
+				expect(inspected).toEqual({ outcome: "saved", text: "original" });
+				expect(await Bun.file(file).text()).toBe("prefix-replaced");
+			} finally {
+				await manager.close();
+			}
+		});
+	});
+
+	test("inspection decodes the selected bytes once across split BOM and UTF-8 boundaries", async () => {
+		await withTempDir(async dir => {
+			const manager = SessionManager.create(process.cwd(), dir);
+			try {
+				await manager.ensureOnDisk();
+				const artifacts = manager.getArtifactManager();
+				if (!artifacts) throw new Error("missing artifact manager");
+				const bytes = Buffer.from(`x${String.fromCharCode(0xfeff)}漢字`);
+				const published = await artifacts.publishExactText(bytes.toString());
+				if (published.outcome !== "saved") throw new Error(published.outcome);
+				artifacts.openReadStream = async () =>
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+							controller.close();
+						},
+					});
+				for (const endExclusive of [1, 8, 100]) {
+					const inspected = await manager.inspectEvictedToolOutput(published.handle, { start: 1, endExclusive });
+					expect(inspected).toEqual({
+						outcome: "saved",
+						text: new TextDecoder().decode(bytes.subarray(1, endExclusive)),
+					});
+				}
 			} finally {
 				await manager.close();
 			}
@@ -268,6 +332,9 @@ describe("W4 artifact outcomes and version-skew gates", () => {
 				await expect(manager.rehydrateToolResultMessage(published.handle)).resolves.toBe("stable payload");
 				const byteMismatch = { ...published.handle, bytes: published.handle.bytes + 1 };
 				await expect(manager.rehydrateToolResultMessage(byteMismatch)).rejects.toThrow(/byte length/i);
+				const wrongSize = await manager.inspectEvictedToolOutput(byteMismatch, { endExclusive: 6 });
+				expect(wrongSize.diagnostic).toMatch(/byte length/i);
+				expect(wrongSize.text).toBeUndefined();
 
 				const incomplete = { ...published.handle, complete: false } as unknown;
 				await expect(manager.rehydrateToolResultMessage(incomplete)).rejects.toThrow(/not complete|incomplete/i);
@@ -276,8 +343,9 @@ describe("W4 artifact outcomes and version-skew gates", () => {
 				const artifactPath = await artifactManager.getPath(published.handle.artifactId);
 				expect(artifactPath).not.toBeNull();
 				if (!artifactPath) return;
-				await writeFile(artifactPath, "tampered bytes");
-				const inspected = await manager.inspectEvictedToolOutput(published.handle);
+				await writeFile(artifactPath, "stable altered");
+				const inspected = await manager.inspectEvictedToolOutput(published.handle, { endExclusive: 6 });
+				expect(inspected.text).toBeUndefined();
 				expect(inspected.outcome).toBe("unavailable");
 				expect(inspected.diagnostic).toMatch(/sha256|mismatch/i);
 				await expect(manager.rehydrateToolResultMessage(published.handle)).rejects.toThrow(/sha256/i);

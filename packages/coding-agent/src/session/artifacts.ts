@@ -11,6 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
+import { artifactFileId, findArtifactFilename } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
 	type ManagedSessionDescendantStore,
@@ -40,10 +41,6 @@ function isSafeFilename(filename: string): boolean {
 const MAX_ATTEMPT_ID_LENGTH = 128;
 // Allow races with other writers, but never spin indefinitely on a busy ID namespace.
 const MAX_ID_CLAIM_ATTEMPTS = 64;
-
-function artifactFileId(file: string): string | undefined {
-	return file.endsWith(".meta.json") ? undefined : /^(\d+)\./.exec(file)?.[1];
-}
 
 function observedArtifactId(file: string): number {
 	const match = artifactFileId(file) ?? /^\.artifact-id-(\d+)$/.exec(file)?.[1];
@@ -473,6 +470,8 @@ export class ArtifactManager {
 	 * Returns empty array if directory doesn't exist.
 	 */
 	async listFiles(): Promise<string[]> {
+		// A staged inventory authorizes publication; it must never mask a failed listing.
+		if (this.#attemptId !== undefined) return this.#listAttemptFiles();
 		try {
 			if (this.#store) {
 				return this.#store
@@ -485,6 +484,44 @@ export class ArtifactManager {
 			return [];
 		}
 	}
+
+	async #listAttemptFiles(): Promise<string[]> {
+		if (this.#store) {
+			const files: string[] = [];
+			for (const entry of this.#store.captureTree("").entries) {
+				if (entry.relativePath === "") continue;
+				if (entry.kind !== "file" || !isSafeFilename(entry.relativePath)) throw new Error("unsafe_staged_artifact");
+				files.push(entry.relativePath);
+			}
+			return files;
+		}
+		// An unused path-backed attempt need not have created its directory yet.
+		const root = await fs.lstat(this.#dir).catch((error: NodeJS.ErrnoException) => {
+			if (!this.#dirCreated && error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (!root) return [];
+		if (!root.isDirectory()) throw new Error("unsafe_staged_artifact");
+		const entries = await fs.readdir(this.#dir, { withFileTypes: true });
+		return entries.map(entry => {
+			if (!entry.isFile() || !isSafeFilename(entry.name)) throw new Error("unsafe_staged_artifact");
+			return entry.name;
+		});
+	}
+
+	async #readAttemptFile(source: string): Promise<Uint8Array> {
+		if (this.#store) {
+			const file = this.#store.readExpected(source);
+			if (!file) throw new Error("staged_artifact_missing");
+			return file.bytes;
+		}
+		// The remap callback and earlier publications can separate enumeration from this read.
+		const filename = path.join(this.#dir, source);
+		if (!(await fs.lstat(this.#dir)).isDirectory() || !(await fs.lstat(filename)).isFile())
+			throw new Error("unsafe_staged_artifact");
+		return fs.readFile(filename);
+	}
+
 	getAttemptId(): string | undefined {
 		return this.#attemptId;
 	}
@@ -514,9 +551,24 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		if (staging.#attemptId !== attemptId) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
-		await this.#ensureDir();
-		await staging.#ensureDir();
+		const files = await staging.listFiles();
 		const ids = staging.getAllocatedIds();
+		// Validate every source and destination before remapping references, without retaining file bodies.
+		const manifest: { id: string | undefined; source: string; name: string }[] = [];
+		const seen = new Set<string>();
+		for (const filename of files) {
+			if (/^\.artifact-id-\d+$/.test(filename)) continue;
+			const id = /^(\d+)(?:\.|$)/.exec(filename)?.[1];
+			if (id !== undefined) {
+				if (!staging.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
+				if (seen.has(id) || !/^\d+\.[a-zA-Z0-9_-]+\.log$/.test(filename))
+					throw new Error("ambiguous_staged_artifact");
+				seen.add(id);
+			}
+			manifest.push({ id, source: filename, name: filename });
+		}
+		const hasArtifacts = manifest.length > 0 || ids.length > 0;
+		if (hasArtifacts) await this.#ensureDir();
 		const start = this.#nextId;
 		this.#nextId += ids.length;
 		const mapping = new Map<string, string>();
@@ -542,19 +594,18 @@ export class ArtifactManager {
 		Object.freeze(frozenMap);
 		const publishedNames: string[] = [];
 		try {
-			await options?.beforePublish?.(frozenMap);
-			for (const filename of await staging.listFiles()) {
-				if (/^\.artifact-id-\d+$/.test(filename)) continue;
-				const bytes = staging.#store
-					? staging.#store.readExpected(filename)?.bytes
-					: await fs.readFile(path.join(staging.#dir, filename));
-				if (!bytes) continue;
-				const match = filename.match(/^(\d+)(\..*)$/);
-				const mappedFilename = match ? `${mapping.get(match[1]!) ?? match[1]}${match[2]}` : filename;
-				await this.#publishBytes(bytes, mappedFilename);
-				publishedNames.push(mappedFilename);
+			for (const entry of manifest) {
+				if (entry.id === undefined) continue;
+				const mapped = mapping.get(entry.id);
+				if (mapped === undefined) throw new Error("unmapped_staged_artifact");
+				entry.name = mapped + entry.name.slice(entry.id.length);
 			}
-			this.#reservations.set(attemptId, { start, count: ids.length, names: [...publishedNames] });
+			if (hasArtifacts) await options?.beforePublish?.(frozenMap);
+			for (const { source, name } of manifest) {
+				await this.#publishBytes(await staging.#readAttemptFile(source), name);
+				publishedNames.push(name);
+			}
+			if (hasArtifacts) this.#reservations.set(attemptId, { start, count: ids.length, names: [...publishedNames] });
 			try {
 				await staging.discardAttemptStaging();
 			} catch (error) {
@@ -686,12 +737,7 @@ export class ArtifactManager {
 	} | null> {
 		if (!this.#store || !/^\d+$/.test(id)) return null;
 		this.#store.assertBound();
-		let filename: string | undefined;
-		for await (const { name } of await fs.opendir(this.#dir)) {
-			if (artifactFileId(name) !== id) continue;
-			if (filename) throw new Error(`artifact://${id} ambiguous id`);
-			filename = name;
-		}
+		const filename = await findArtifactFilename(await fs.opendir(this.#dir), id);
 		this.#store.assertBound();
 		if (!filename) return null;
 		// The name is not authority. Bind this leaf through the store before
@@ -819,9 +865,12 @@ export class ArtifactManager {
 			const artifact = await this.#captureManagedArtifact(id);
 			return artifact ? path.join(this.#dir, artifact.filename) : null;
 		}
-		const files = await this.listFiles();
-		const matches = files.filter(file => artifactFileId(file) === id);
-		if (matches.length > 1) throw new Error(`artifact://${id} ambiguous id`);
-		return matches.length ? path.join(this.#dir, matches[0]) : null;
+		const directory = await fs.opendir(this.#dir).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (!directory) return null;
+		const filename = await findArtifactFilename(directory, id);
+		return filename ? path.join(this.#dir, filename) : null;
 	}
 }
