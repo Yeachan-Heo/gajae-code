@@ -104,6 +104,12 @@ export interface ProtocolHandler {
 	 */
 	readonly immutable: boolean;
 	/**
+	 * Whether resolving this scheme performs remote network access. Policies
+	 * that deny URL reads (such as `fetch.enabled=false`) block these schemes
+	 * before dispatch while preserving local-only internal URL reads.
+	 */
+	readonly remoteBacked?: boolean;
+	/**
 	 * Resolve an internal URL to its content. The router stamps the
 	 * {@link InternalResource.immutable} flag from {@link ProtocolHandler.immutable}.
 	 *
