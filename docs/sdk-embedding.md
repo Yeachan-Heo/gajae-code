@@ -390,6 +390,12 @@ that a failed bounded managed append was rolled back to the previous transcript,
 `model.select` rejects with `preference_failed`. An unverified rollback instead
 reports `recovery-required` with `unknown` durability.
 
+If an exact replacement of a plain transcript is confirmed published but a later
+sync or cleanup fails, the SDK closes the stale session and reports
+`committed-unapplied` with `session` durability and no global version. Reopen the
+transcript to inspect the selection rather than retrying the write. Publication
+does not guarantee that the directory entry survived a power loss.
+
 Starting a new session in that `AgentSession`,
 including after such a reopen, restores the configured global default profile,
 its effective default selection (including any configured proxy routing) and its

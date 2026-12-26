@@ -755,6 +755,7 @@ import {
 	transferSessionMessageIdentity,
 } from "./session-manager";
 import { getEntriesForInternalRead, getSessionContextForInternalRead } from "./session-manager-internal";
+import { SessionStorageExactReplacementCommittedError } from "./session-storage";
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
@@ -30474,9 +30475,8 @@ export class AgentSession {
 		try {
 			if (preservesGlobalProfileDefault) {
 				// Stage the preservation marker, its model receipt, and any thinking
-				// change as one verified atomic publication before changing the live
-				// model, so a refused or uncertain write leaves live and resume state
-				// on the previous selection.
+				// change together before changing the live model. A verified publication
+				// followed by a durability failure must retire the stale live session.
 				const stage = await this.sessionManager.stageDefaultModelSelection(
 					`${model.provider}/${model.id}`,
 					// A reset needs an explicit inherit marker: null replays as Off.
@@ -30510,12 +30510,21 @@ export class AgentSession {
 				try {
 					promotion = this.sessionManager.promoteDefaultModelSelection(stage);
 				} catch (error) {
-					await this.sessionManager.discardDefaultModelSelectionStage(stage).catch(() => {});
+					await this.#discardDefaultModelSelectionStage(stage);
 					if (error instanceof ManagedCommittedMutationError) throw recoveryError();
 					throw error;
 				}
 				if (promotion.kind !== "promoted") {
-					await this.sessionManager.discardDefaultModelSelectionStage(stage).catch(() => {});
+					if (
+						promotion.kind === "unknown" &&
+						promotion.error instanceof SessionStorageExactReplacementCommittedError
+					) {
+						// The canonical transcript already contains the verified successor. The
+						// staging name is no longer ours to discard after the exchange.
+						sessionDefaultCommitted = true;
+						throw promotion.error;
+					}
+					await this.#discardDefaultModelSelectionStage(stage);
 					if (promotion.kind === "unknown" && promotion.error instanceof ManagedCommittedMutationError) {
 						throw recoveryError();
 					}

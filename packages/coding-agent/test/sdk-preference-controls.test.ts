@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Agent, type StreamFn, ThinkingLevel } from "@gajae-code/agent-core";
 import { type AssistantMessage, bindCredentialToOrigin, Effort, type Model } from "@gajae-code/ai";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import * as native from "@gajae-code/natives";
 import { getSidecarCacheRootDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { AsyncJobManager } from "../src/async";
@@ -324,8 +325,8 @@ async function assertColdManagedReselectionRejected(
 	).toBe(false);
 }
 
-/** Append a compaction boundary and retire the managed prefix so selections use the cold path. */
-async function activateManagedCold(f: Fixture): Promise<void> {
+/** Append a compaction boundary and retire the transcript prefix so selections use the cold path. */
+async function activateCold(f: Fixture): Promise<void> {
 	const manager = f.session.sessionManager;
 	const coldOldId = manager.appendMessage({ role: "user", content: "cold-old", timestamp: 2 });
 	manager.appendMessage({ role: "user", content: "cold-kept", timestamp: 3 });
@@ -1958,13 +1959,80 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"reports a cold file preserved selection as committed-unapplied when directory fsync fails after exact replacement",
+		async () => {
+			const f = await fixture(true);
+			await f.controls.writeModelDefaults({
+				roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+			});
+			await activateCold(f);
+			const sessionFile = f.session.sessionFile;
+			if (!sessionFile) throw new Error("Expected durable session file");
+			const directory = fsSync.statSync(path.dirname(sessionFile), { bigint: true });
+			using discard = vi.spyOn(f.session.sessionManager, "discardDefaultModelSelectionStage");
+			const realExactReplace = native.exactReplacePath;
+			const realFsyncSync = fsSync.fsyncSync;
+			let replaced = false;
+			let failedDirectoryFsync = false;
+			const replaceSpy = vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) => {
+				const outcome = realExactReplace(source, target, from, to);
+				if (target === sessionFile && outcome.ok) replaced = true;
+				return outcome;
+			});
+			const fsyncSpy = vi.spyOn(fsSync, "fsyncSync").mockImplementation((fd: number) => {
+				if (replaced && !failedDirectoryFsync) {
+					const stat = fsSync.fstatSync(fd, { bigint: true });
+					if (stat.isDirectory() && stat.dev === directory.dev && stat.ino === directory.ino) {
+						failedDirectoryFsync = true;
+						throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+					}
+				}
+				return realFsyncSync(fd);
+			});
+			const result = await f.controls
+				.selectModel({
+					provider: "fixture",
+					modelId: "nested/second",
+					scope: "session",
+					preserveGlobalProfile: true,
+				})
+				.finally(() => {
+					fsyncSpy.mockRestore();
+					replaceSpy.mockRestore();
+				});
+			expect(replaced).toBe(true);
+			expect(failedDirectoryFsync).toBe(true);
+			expect(discard).not.toHaveBeenCalled();
+			expect(result).toMatchObject({
+				provider: "fixture",
+				modelId: "nested/second",
+				scope: "session",
+				durability: "session",
+				applied: false,
+				application: "committed-unapplied",
+			});
+			expect(result).not.toHaveProperty("committedVersion");
+			expect(f.session.sessionLifecycle.disposed).toBe(true);
+			const { session, manager, settings } = await reopenSession(f, sessionFile);
+			try {
+				expect(session.model).toBe(second);
+				expect(session.getSessionDefaultModelSelector()).toBe("fixture/nested/second");
+			} finally {
+				await session.dispose();
+				await manager.close();
+				await settings.close();
+			}
+		},
+	);
+
 	it("keeps a cold managed preserved selection and the following message after direct reopen", async () => {
 		if (process.platform === "win32") return;
 		const f = await fixture(true, true, undefined, undefined, true);
 		await f.controls.writeModelDefaults({
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
 		});
-		await activateManagedCold(f);
+		await activateCold(f);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		const originalAppend = ManagedSessionDescendantStore.prototype.appendExpectedSync;
@@ -2045,7 +2113,7 @@ describe("SDK preference controls", () => {
 		await f.controls.writeModelDefaults({
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
 		});
-		await activateManagedCold(f);
+		await activateCold(f);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		const beforeTranscript = await Bun.file(sessionFile).text();
@@ -2277,7 +2345,7 @@ describe("SDK preference controls", () => {
 		await f.controls.writeModelDefaults({
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
 		});
-		await activateManagedCold(f);
+		await activateCold(f);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		const beforeTranscript = await Bun.file(sessionFile).text();
@@ -2370,7 +2438,7 @@ describe("SDK preference controls", () => {
 		await f.controls.writeModelDefaults({
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
 		});
-		await activateManagedCold(f);
+		await activateCold(f);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		const beforeTranscript = await Bun.file(sessionFile).text();
@@ -2465,7 +2533,7 @@ describe("SDK preference controls", () => {
 		await f.controls.writeModelDefaults({
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
 		});
-		await activateManagedCold(f);
+		await activateCold(f);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		const beforeTranscript = await Bun.file(sessionFile).text();
@@ -2566,7 +2634,7 @@ describe("SDK preference controls", () => {
 		await f.controls.writeModelDefaults({
 			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
 		});
-		await activateManagedCold(f);
+		await activateCold(f);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable session file");
 		const beforeTranscript = await Bun.file(sessionFile).text();
