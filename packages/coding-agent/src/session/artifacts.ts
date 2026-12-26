@@ -36,7 +36,7 @@ import {
 	removePublishedFileExpected,
 	replaceManagedFileSync,
 } from "./internal/managed-session-storage";
-import { classifyNativePublishOutcome } from "./internal/native-publish-outcome";
+import { classifyNativePublishOutcome, mayCleanCurrentStaging } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 
@@ -722,6 +722,17 @@ export class ArtifactManager {
 			pathRoot = fsSync.lstatSync(temporary, { bigint: true });
 			if (!pathRoot.isDirectory()) throw new Error("unsafe_staged_artifact");
 			const outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, attemptDir));
+			// mkdirat + renameat can overwrite an empty successor installed after
+			// mkdirat. Reject unsupported mounts before issuing any write authority.
+			if (
+				process.platform === "linux" &&
+				outcome.primitive === "renameat2_noreplace" &&
+				mayCleanCurrentStaging(outcome) &&
+				outcome.code === outcome.reason &&
+				(outcome.reason === "atomic_unavailable" || outcome.reason === "invalid_request")
+			) {
+				throw new Error("artifact_staging_requires_atomic_directory_rename", { cause: { temporary, outcome } });
+			}
 			if (!outcome.ok)
 				throw new Error(outcome.reason === "destination_exists" ? "destination_conflict" : outcome.reason, {
 					cause: { temporary, outcome },
