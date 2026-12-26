@@ -3262,6 +3262,7 @@ describe("SDK preference controls", () => {
 			role: "default",
 			entries: ["fixture/nested/second"],
 			origin: "model_selection",
+			explicitHead: true,
 		});
 		targetManager.appendModelChange("fixture/nested/second", "default");
 		await targetManager.ensureOnDisk();
