@@ -2,7 +2,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger, pathIdentityKey, tryParseJson } from "@gajae-code/utils";
-import { endpointIncarnation, matchesIndexedEndpointFile } from "../broker/endpoint-authority";
+import {
+	endpointIncarnation,
+	matchesIndexedEndpointFile,
+	matchesSpawnPin,
+	type SpawnHostRegistration,
+} from "../broker/endpoint-authority";
 import {
 	canonicalSessionCwd,
 	SessionIndex as DefaultSessionIndex,
@@ -669,6 +674,7 @@ export class SessionRouter {
 	readonly #correlateFrame: SessionRouterFrameCorrelator;
 	readonly #index: SessionIndex;
 	readonly #sessions = new Map<string, AttachedSession>();
+	readonly #attachmentListeners = new WeakMap<SessionAttachment, Set<(frame?: SessionRouterFrame) => void>>();
 	readonly #adopted = new Map<string, AdoptedSession>();
 	readonly #retirements = new Map<string, Promise<void>>();
 	readonly #retirementVersions = new Map<string, number>();
@@ -966,6 +972,33 @@ export class SessionRouter {
 	}
 
 	/** Returns an opaque lease only while the exact attachment generation is live. */
+	pinnedAttachment(pin: SpawnHostRegistration): SessionAttachment | null {
+		const attached = this.#sessions.get(pin.sessionId);
+		if (!attached || !matchesSpawnPin(attached.indexed, pin)) return null;
+		return this.attachment(pin.sessionId, pin.endpointGeneration);
+	}
+
+	/** Exact attachment notifications carry no authority. A final undefined frame signals retirement. */
+	subscribeAttachment(attachment: SessionAttachment, listener: (frame?: SessionRouterFrame) => void): () => void {
+		if (!attachment.isCurrent()) throw new SessionRouterError("pre_send", "SDK session attachment is stale.");
+		const listeners = this.#attachmentListeners.get(attachment) ?? new Set<(frame?: SessionRouterFrame) => void>();
+		listeners.add(listener);
+		this.#attachmentListeners.set(attachment, listeners);
+		return () => {
+			listeners.delete(listener);
+		};
+	}
+
+	#notifyAttachment(attachment: SessionAttachment, frame?: SessionRouterFrame): void {
+		for (const listener of this.#attachmentListeners.get(attachment) ?? []) {
+			try {
+				listener(frame);
+			} catch (error) {
+				logger.warn(`SDK attachment listener failed: ${String(error)}`);
+			}
+		}
+	}
+
 	attachment(sessionId: string, expectedGeneration?: number): SessionAttachment | null {
 		const attached = this.#sessions.get(sessionId);
 		if (!attached || !this.#attachmentPublished(attached)) return null;
@@ -2054,6 +2087,8 @@ export class SessionRouter {
 				disposeFrames();
 				disposeReconnect?.();
 				barrier.detached = true;
+				this.#notifyAttachment(capability);
+				this.#attachmentListeners.delete(capability);
 				if (!attached?.published)
 					publication.reject(
 						new SessionRouterError("pre_send", "SDK session publication was detached before completion."),
@@ -2535,6 +2570,7 @@ export class SessionRouter {
 		if (correlated.sessionId !== undefined && correlated.sessionId !== attached.sessionId) return;
 		const notificationFrame = coordinateFreeRouterFrame(correlated);
 		this.#dispatchNotificationFrame(attached, notificationFrame);
+		this.#notifyAttachment(attached.capability, notificationFrame);
 		void Promise.resolve(this.#deps.onFrame?.(attached.capability, notificationFrame)).catch(error =>
 			logger.warn(`SDK provider frame hook failed: ${String(error)}`),
 		);
@@ -2587,6 +2623,7 @@ export class SessionRouter {
 						: { ...coordinateFree, generation: outerGeneration, publicationId, seq };
 				try {
 					this.#dispatchNotificationFrame(attached, notificationFrame);
+					this.#notifyAttachment(attached.capability, notificationFrame);
 					await this.#deps.onFrame?.(attached.capability, notificationFrame);
 				} catch (error) {
 					if (!this.#attachmentLive(attached)) return;

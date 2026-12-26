@@ -29,6 +29,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal run-resource ledger domain lookup for exact consuming-run ownership; not a public SDK operation",
 	"agent_session:getTaskPool":
 		"internal session-wide task concurrency pool enforcement; not a user-facing SDK control seam",
+	"agent_session:abortInheritedSeed":
+		"internal inherited-run cancellation guard checked by the parent host when a delegated SDK run token is revoked; not a user-facing SDK control seam",
 	"agent_session:cancelPendingPreflightForTerminalAbort":
 		"internal terminal-abort bus seam, threaded via terminalAbortSeams; not a user-facing SDK control seam",
 	"agent_session:pendingToolExecutions":

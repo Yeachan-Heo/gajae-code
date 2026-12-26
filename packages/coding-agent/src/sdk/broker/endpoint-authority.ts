@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import { resolveEquivalentPath } from "@gajae-code/utils";
+import type { IndexedSession } from "./session-index";
 
 const MAX_ENDPOINT_BYTES = 4_096n;
 
@@ -20,6 +22,28 @@ export type IndexedEndpointAuthority = {
 	endpointMtimeMs?: number;
 	endpointFileId?: string;
 };
+
+/** Complete five-leg child endpoint pin captured at registration. */
+export type SpawnHostRegistration = {
+	sessionId: string;
+	endpointGeneration: number;
+	pid: number;
+	processIncarnation: string;
+	/** Workspace the child was launched into; bound so a colliding pid elsewhere cannot pass. */
+	cwd: string;
+	stateRoot: string;
+};
+
+/** Exact match of a live index row against a complete endpoint pin. */
+export function matchesSpawnPin(candidate: IndexedSession, pinned: SpawnHostRegistration): boolean {
+	return (
+		candidate.endpointGeneration === pinned.endpointGeneration &&
+		candidate.pid === pinned.pid &&
+		(candidate.hostIncarnation ?? candidate.processIncarnation) === pinned.processIncarnation &&
+		resolveEquivalentPath(candidate.locator.cwd) === resolveEquivalentPath(pinned.cwd) &&
+		resolveEquivalentPath(candidate.locator.stateRoot) === resolveEquivalentPath(pinned.stateRoot)
+	);
+}
 
 /** Derive the broker-compatible opaque authority for one indexed endpoint generation. */
 export function endpointIncarnation(

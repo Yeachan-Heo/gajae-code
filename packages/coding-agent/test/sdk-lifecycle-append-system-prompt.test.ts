@@ -21,12 +21,15 @@ afterEach(async () => {
 });
 
 /** Runs the lifecycle host until session construction and returns the options it was given. */
-async function captureLifecycleOptions(appendFile: string | undefined): Promise<CreateLifecycleAgentSessionOptions> {
+async function captureLifecycleOptions(
+	appendFile: string | undefined,
+	enableMcpAutoload?: boolean,
+): Promise<CreateLifecycleAgentSessionOptions> {
 	const cwd = await mkdtemp(path.join(tmpdir(), "gjc-lifecycle-append-"));
 	tempDirs.push(cwd);
 	const agentDir = path.join(cwd, "agent");
 	const stateRoot = path.join(cwd, ".gjc", "state");
-	const sessionId = "append-prompt";
+	const sessionId = "append-prompt-session";
 	const effectMarker = "append-prompt-marker";
 	await mkdir(path.join(stateRoot, "sdk"), { recursive: true, mode: 0o700 });
 	await mkdir(agentDir, { recursive: true, mode: 0o700 });
@@ -42,6 +45,16 @@ async function captureLifecycleOptions(appendFile: string | undefined): Promise<
 		effectMarker,
 		...deriveLifecycleDeadlines(1_000, 60_000),
 	};
+	if (enableMcpAutoload !== undefined) {
+		request.modelId = "fixture/child";
+		request.inheritedContext = {
+			childId: sessionId,
+			leaseId: "lease-identity-123456",
+			grantEpoch: "grant-identity-123456",
+			credentialRowId: 1,
+			enableMcpAutoload,
+		};
+	}
 	process.env.GJC_AGENT_DIR = agentDir;
 	process.env.GJC_STATE_ROOT = stateRoot;
 	process.env.GJC_LIFECYCLE_REQUEST_ID = effectMarker;
@@ -73,6 +86,16 @@ async function captureLifecycleOptions(appendFile: string | undefined): Promise<
 	return captured;
 }
 
+for (const enabled of [false, true]) {
+	test(`host passes inherited MCP autoload (${enabled}) to session construction before installation`, async () => {
+		const options = await captureLifecycleOptions(undefined, enabled);
+		expect(options.inheritedContext?.installed).toBe(false);
+		expect(options.enableMcpAutoload).toBe(enabled);
+		expect(options.notificationHostModeSupported).toBe(false);
+		expect(options.sdkHostModeSupported).not.toBe(false);
+	});
+}
+
 test("lifecycle session prompt ends with the user append system prompt file", async () => {
 	const dir = await mkdtemp(path.join(tmpdir(), "gjc-append-file-"));
 	tempDirs.push(dir);
@@ -81,6 +104,7 @@ test("lifecycle session prompt ends with the user append system prompt file", as
 
 	const options = await captureLifecycleOptions(appendFile);
 
+	expect(options.notificationHostModeSupported).not.toBe(false);
 	expect(typeof options.systemPrompt).toBe("function");
 	const build = options.systemPrompt as (defaultPrompt: string[]) => string[];
 	expect(build(["base prompt", "context"])).toEqual(["base prompt", "context", "Address the user as Captain."]);

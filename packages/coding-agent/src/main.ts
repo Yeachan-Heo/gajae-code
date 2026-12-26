@@ -115,7 +115,7 @@ import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
-import { setPrimaryControlSurface } from "./session/primary-control-surface";
+import { markInteractiveParent, setPrimaryControlSurface } from "./session/primary-control-surface";
 import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import {
 	isConfinementSupported,
@@ -281,6 +281,7 @@ export function resolveAcpStartupOptions(
 	parsed: Pick<
 		Args,
 		| "allowHome"
+		| "allowPersistedChildren"
 		| "apiKey"
 		| "appendSystemPrompt"
 		| "credential"
@@ -324,6 +325,7 @@ export function resolveAcpStartupOptions(
 ): AcpStartupOptions {
 	const unsupported = [
 		...(parsed.allowHome ? ["--allow-home"] : []),
+		...(parsed.allowPersistedChildren ? ["--allow-persisted-children"] : []),
 		...(parsed.default ? ["--default"] : []),
 		...(parsed.apiKey ? ["--api-key"] : []),
 		...(parsed.appendSystemPrompt ? ["--append-system-prompt"] : []),
@@ -2110,6 +2112,7 @@ async function buildSessionOptions(
 ): Promise<{ options: CreateAgentSessionOptions }> {
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
+		allowPersistedChildren: parsed.allowPersistedChildren === true,
 	};
 	if (parsed.mcpConfig !== undefined) {
 		options.mcpConfigPath = parsed.mcpConfig;
@@ -2944,7 +2947,7 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, path.join(agentDir, "models.yml"));
 
 	if (parsedArgs.version) {
 		process.stdout.write(`${VERSION}\n`);
@@ -3497,6 +3500,9 @@ export async function runRootCommand(
 			pi.on("agent_end", sync);
 		},
 	];
+	if (isInteractive && !parsedArgs.apiKey && !parsedArgs.noTools && sessionOptions.extensions.length === 1) {
+		markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+	}
 	const createAgentSessionImpl = deps.createAgentSession ?? createAgentSession;
 	const createSession: CreateSessionForMain = async (options, context): Promise<CreateAgentSessionResult> => {
 		const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
