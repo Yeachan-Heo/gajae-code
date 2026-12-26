@@ -3483,6 +3483,119 @@ test("an idle session admitted past the grace re-attaches to its existing topic 
 	}
 });
 
+test("expired-grace identity replay restores an unresolved ask covered by the persisted cursor", async () => {
+	const agentDir = tempAgentDir();
+	const firstBot = topicAdmissionBot();
+	const withRichReceipt = (fixture: { bot: BotApi; calls: Array<{ method: string; body: unknown }> }): BotApi => ({
+		call: async (method, body, callOpts) => {
+			const result = await fixture.bot.call(method, body, callOpts);
+			if (
+				method === "sendRichMessage" &&
+				result &&
+				typeof result === "object" &&
+				(result as { ok?: unknown }).ok === true
+			)
+				return { ok: true, result: { message_id: fixture.calls.length } };
+			return result;
+		},
+	});
+	const sessionId = "expired-grace-ask-session";
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: withRichReceipt(firstBot),
+		installationHostId: "provider-owner",
+	});
+	const { host, delivered, receive } = await startGapHost(agentDir, sessionId);
+	try {
+		await first.loadTopics();
+		host.emitEvent({
+			kind: "identity_header",
+			payload: { type: "identity_header", sessionId, telegramTopicsEnabled: true },
+		});
+		host.emitEvent(gapAsk(sessionId, "ask-expired-grace", "still waiting?"));
+		const initial = await attachThroughHostPumpingReplays(
+			first,
+			host,
+			sessionId,
+			"router:ask-first",
+			receive,
+			delivered,
+		);
+		expect(initial.cancelReasons).toEqual([]);
+		expect(initial.session.replayPending).toBe(false);
+		expect(initial.session.pending.has("ask-expired-grace")).toBe(true);
+		expect(
+			firstBot.calls.filter(
+				call =>
+					(call.method === "sendMessage" || call.method === "sendRichMessage") &&
+					JSON.stringify(call.body).includes("still waiting?"),
+			),
+		).toHaveLength(1);
+		const before = await persistedTopic(agentDir, sessionId);
+		const cursorGeneration = before?.replayGeneration as number;
+		const cursorSeq = before?.replaySeq as number;
+		expect(cursorSeq).toBeGreaterThanOrEqual(2);
+		first.requestStop();
+
+		await mutatePersistedTopicsState(agentDir, state => {
+			const topic = state.topics[sessionId]!;
+			topic.authorityState = "disconnect_grace";
+			topic.orphanedAt = 1;
+			topic.disconnectGraceExpiresAt = 1;
+		});
+		const secondBot = topicAdmissionBot();
+		const second = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: "provider-owner",
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: withRichReceipt(secondBot),
+			installationHostId: "provider-owner",
+		});
+		try {
+			await second.loadTopics();
+			await second.publicationReceiptHarnessForTest().loadPresentationState();
+			const attached = await attachThroughHostPumpingReplays(
+				second,
+				host,
+				sessionId,
+				"router:ask-second",
+				receive,
+				delivered,
+			);
+			expect(attached.cancelReasons).toEqual([]);
+			expect(attached.session.replayPending).toBe(false);
+			expect(second.sessions.get(sessionId)).toBe(attached.session);
+			const replayRequests = attached.sent.filter(frame => frame.type === "event_replay");
+			expect(replayRequests).toHaveLength(2);
+			expect(replayRequests[0]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: cursorSeq });
+			expect(replayRequests[1]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: 0 });
+			expect(attached.session.pending.get("ask-expired-grace")).toEqual({
+				sessionId,
+				actionId: "ask-expired-grace",
+			});
+			expect(
+				secondBot.calls.filter(
+					call =>
+						(call.method === "sendMessage" || call.method === "sendRichMessage") &&
+						JSON.stringify(call.body).includes("still waiting?"),
+				),
+			).toHaveLength(0);
+			const topicAfter = await persistedTopic(agentDir, sessionId);
+			expect(topicAfter?.authorityState).toBe("active");
+		} finally {
+			second.requestStop();
+		}
+	} finally {
+		await host.stop();
+		first.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
 test.each([
 	"foreign lease",
 	"different chat",

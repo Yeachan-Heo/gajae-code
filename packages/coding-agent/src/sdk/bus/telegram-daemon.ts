@@ -4275,7 +4275,9 @@ export interface ReplayAdmissionState {
 	replayPublicationIds: WeakMap<Record<string, unknown>, string>;
 }
 
-export interface PendingIdentityReplay extends ReplayAdmissionState {
+export interface PendingIdentityReplay {
+	generation: number;
+	lastSeq: number;
 	requestId: string;
 }
 
@@ -5666,7 +5668,7 @@ export class TelegramNotificationDaemon {
 			const expiredGrace =
 				!hasGap && ownsLiveOpenEndpoint ? this.#expiredGraceResumeAuthority(endpointBinding, session) : undefined;
 			if (expiredGrace?.state === "unique" && expiredGrace.sessionId === session.sessionId) {
-				await this.#requestIdentityReplay(session, { generation, lastSeq, replayed, replayPublicationIds });
+				await this.#requestIdentityReplay(session, { generation, lastSeq });
 				return;
 			}
 			this.#dropRejectedRecovery(session, `no admissible identity (endpoint authority ${endpointAuthority.state})`);
@@ -5703,9 +5705,20 @@ export class TelegramNotificationDaemon {
 		const identityIndex = latestIdentity ? replayed.lastIndexOf(latestIdentity) : -1;
 		const currentGeneration = identityIndex < 0 ? replayed : replayed.slice(identityIndex);
 		const latestActions = new Map<string, Record<string, unknown>>();
+		const logicalSessionId = this.#logicalSessionId(session);
 		for (const frame of currentGeneration) {
-			if ((frame.type === "action_needed" || frame.type === "action_resolved") && typeof frame.id === "string")
-				latestActions.set(frame.id, frame);
+			if (
+				(frame.type !== "action_needed" && frame.type !== "action_resolved") ||
+				typeof frame.id !== "string" ||
+				!frame.id
+			)
+				continue;
+			latestActions.set(frame.id, frame);
+			// A delivered ask's publication receipt suppresses duplicate presentation, but
+			// host ask state still needs pending routing for reply and callback handling.
+			if (frame.type === "action_resolved") session.pending.delete(frame.id);
+			else if (frame.kind === "ask")
+				session.pending.set(frame.id, { sessionId: logicalSessionId, actionId: frame.id });
 		}
 		const replayState = [...(latestIdentity ? [latestIdentity] : []), ...latestActions.values()];
 		const replayCounts = new Map<string, number>();
@@ -5764,7 +5777,10 @@ export class TelegramNotificationDaemon {
 			await this.persistTopics();
 	}
 
-	async #requestIdentityReplay(session: AttachmentSession, replay: ReplayAdmissionState): Promise<void> {
+	async #requestIdentityReplay(
+		session: AttachmentSession,
+		replay: Pick<ReplayAdmissionState, "generation" | "lastSeq">,
+	): Promise<void> {
 		const requestId = `telegram-identity-replay:${session.sessionId}:${crypto.randomUUID()}`;
 		session.identityReplay = { ...replay, requestId };
 		try {
@@ -5810,16 +5826,20 @@ export class TelegramNotificationDaemon {
 			this.#dropRejectedRecovery(session, "identity replay did not match the attached generation");
 			return;
 		}
+		const rawEvents = events as Record<string, unknown>[];
+		const replayed = rawEvents.map(event => {
+			const payload = event.payload;
+			return payload && typeof payload === "object" && !Array.isArray(payload)
+				? (payload as Record<string, unknown>)
+				: event;
+		});
+		const replayPublicationIds = new WeakMap<Record<string, unknown>, string>();
 		let latestIdentity: Record<string, unknown> | undefined;
-		let latestIdentityEvent: Record<string, unknown> | undefined;
 		let malformedIdentity = false;
 		const identities = new Set<string>();
-		for (const event of events as Record<string, unknown>[]) {
-			const payload = event.payload;
-			const frame =
-				payload && typeof payload === "object" && !Array.isArray(payload)
-					? (payload as Record<string, unknown>)
-					: event;
+		for (const [index, frame] of replayed.entries()) {
+			const publicationId = publicationIdForEvent(session.sessionId, pending.generation, rawEvents[index]);
+			if (publicationId) replayPublicationIds.set(frame, publicationId);
 			if (frame.type !== "identity_header") continue;
 			if (typeof frame.sessionId !== "string" || !frame.sessionId.trim()) {
 				malformedIdentity = true;
@@ -5827,7 +5847,6 @@ export class TelegramNotificationDaemon {
 			}
 			identities.add(frame.sessionId);
 			latestIdentity = frame;
-			latestIdentityEvent = event;
 		}
 		if (malformedIdentity || identities.size > 1) {
 			this.#dropSession(session, "invalid_replay");
@@ -5844,19 +5863,11 @@ export class TelegramNotificationDaemon {
 		}
 		session.replayGeneration = pending.generation;
 		session.logicalSessionIdTrusted = true;
-		if (latestIdentityEvent) {
-			const identityPublicationId = publicationIdForEvent(
-				session.sessionId,
-				pending.generation,
-				latestIdentityEvent,
-			);
-			if (identityPublicationId) pending.replayPublicationIds.set(latestIdentity, identityPublicationId);
-		}
 		await this.#admitReplay(session, {
 			generation: pending.generation,
 			lastSeq: pending.lastSeq,
-			replayed: [latestIdentity, ...pending.replayed],
-			replayPublicationIds: pending.replayPublicationIds,
+			replayed,
+			replayPublicationIds,
 			latestIdentity,
 			hasGap: false,
 		});
@@ -6586,46 +6597,48 @@ export class TelegramNotificationDaemon {
 		body: unknown,
 		callOpts?: { signal?: AbortSignal; noRetry?: boolean },
 	): Promise<BotApiCallResult> {
-		const signal = callOpts?.signal
-			? AbortSignal.any([this.#deliveryAbort.signal, callOpts.signal])
-			: this.#deliveryAbort.signal;
-		const cooldownRemaining = (): number =>
-			method === "getUpdates" ? 0 : Math.max(0, this.botCooldownUntil - (this.opts.now?.() ?? Date.now()));
-		for (;;) {
-			let remaining = cooldownRemaining();
-			while (remaining > 0) {
+		return await this.#withProviderWait(async () => {
+			const signal = callOpts?.signal
+				? AbortSignal.any([this.#deliveryAbort.signal, callOpts.signal])
+				: this.#deliveryAbort.signal;
+			const cooldownRemaining = (): number =>
+				method === "getUpdates" ? 0 : Math.max(0, this.botCooldownUntil - (this.opts.now?.() ?? Date.now()));
+			for (;;) {
+				let remaining = cooldownRemaining();
+				while (remaining > 0) {
+					if (signal.aborted)
+						return await this.#failPublicationPreSend(publicationId, "provider delivery aborted during cooldown");
+					if (this.effects.stopping)
+						return await this.#failPublicationPreSend(
+							publicationId,
+							"provider effects are stopping during cooldown",
+						);
+					await this.runtime.sleep(Math.min(remaining, 1_000));
+					remaining = cooldownRemaining();
+				}
+				if (this.#publicationTerminal(publicationId))
+					throw new Error("Telegram publication became terminal before provider dispatch.");
 				if (signal.aborted)
-					return await this.#failPublicationPreSend(publicationId, "provider delivery aborted during cooldown");
-				if (this.effects.stopping)
+					return await this.#failPublicationPreSend(publicationId, "provider delivery aborted before dispatch");
+				await this.#beginPublicationAttempt(publicationId);
+				if (cooldownRemaining() > 0) {
+					await this.#restorePublicationQueued(publicationId);
+					continue;
+				}
+				if (this.#publicationTerminal(publicationId))
+					throw new Error("Telegram publication became terminal during provider dispatch admission.");
+				if (signal.aborted) {
+					await this.#restorePublicationQueued(publicationId);
 					return await this.#failPublicationPreSend(
 						publicationId,
-						"provider effects are stopping during cooldown",
+						"provider delivery aborted during dispatch admission",
 					);
-				await this.runtime.sleep(Math.min(remaining, 1_000));
-				remaining = cooldownRemaining();
+				}
+				const result = await this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true });
+				if (publicationId) this.#publicationLastOutcomes.set(publicationId, result.outcome.kind);
+				return result;
 			}
-			if (this.#publicationTerminal(publicationId))
-				throw new Error("Telegram publication became terminal before provider dispatch.");
-			if (signal.aborted)
-				return await this.#failPublicationPreSend(publicationId, "provider delivery aborted before dispatch");
-			await this.#beginPublicationAttempt(publicationId);
-			if (cooldownRemaining() > 0) {
-				await this.#restorePublicationQueued(publicationId);
-				continue;
-			}
-			if (this.#publicationTerminal(publicationId))
-				throw new Error("Telegram publication became terminal during provider dispatch admission.");
-			if (signal.aborted) {
-				await this.#restorePublicationQueued(publicationId);
-				return await this.#failPublicationPreSend(
-					publicationId,
-					"provider delivery aborted during dispatch admission",
-				);
-			}
-			const result = await this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true });
-			if (publicationId) this.#publicationLastOutcomes.set(publicationId, result.outcome.kind);
-			return result;
-		}
+		});
 	}
 
 	async #failPublicationPreSend(publicationId: string | undefined, reason: string): Promise<never> {
