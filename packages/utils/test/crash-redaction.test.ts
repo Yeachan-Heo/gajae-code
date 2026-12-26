@@ -555,6 +555,20 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("recognizes a literal directly after a diff marker on a new line after prose", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const prefix of ["+", "-"]) {
+				for (const quote of ["'", "\\'"]) {
+					const input = `${prefix}password=\n${prefix}  [\n${prefix}O'Brien and D'Angelo,\n${prefix}${quote}alpha][\n${prefix}Error: secondCanary`;
+					expect(redact(input)).not.toContain("secondCanary");
+					const result = redact(`${input}${quote}\n${prefix}  ]\nError: keep`);
+					expect(result).not.toContain("secondCanary");
+					expect(result).toEndWith("Error: keep");
+				}
+			}
+		}
+	});
+
 	it("keeps literal openers after chained contractions inside folded credentials", () => {
 		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
