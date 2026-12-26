@@ -240,6 +240,30 @@ describe("auth-broker wire surface", () => {
 		}
 	});
 
+	test("broker bind-origin rejects broker-local fallback scopes in a shared agent.db", async () => {
+		const authority = "wire-authority";
+		const provider = "wire-fallback-provider";
+		const qualified = `${authority}:${provider}`;
+		const localStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		try {
+			const credential = { type: "api_key" as const, key: "local-fallback-key" };
+			localStore.markBrokerLocalProvider(authority, provider);
+			localStore.upsertAuthCredentialForProvider(qualified, credential);
+			await storage!.reload();
+
+			const client = new AuthBrokerClient({ url: handle!.url, token });
+			const baseUrl = "https://moved.fallback.example.test/v1";
+			await expect(client.bindCredentialsToOriginHeld(qualified, baseUrl)).rejects.toMatchObject({
+				status: 400,
+				message: expect.stringContaining("stored locally by a hybrid client"),
+			});
+			await expect(client.bindCredentialsToOrigin(qualified, baseUrl)).rejects.toMatchObject({ status: 400 });
+			expect(localStore.listAuthCredentials(qualified).map(row => row.credential)).toEqual([credential]);
+		} finally {
+			localStore.close();
+		}
+	});
+
 	test("credential import and upsert responses omit pre-existing legacy local-inference keys", async () => {
 		const client = new AuthBrokerClient({ url: handle!.url, token });
 		const legacyCases = [

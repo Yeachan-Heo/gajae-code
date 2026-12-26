@@ -954,6 +954,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialOriginGuardCheckRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, baseUrl, guard } = parsed.data;
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					if (localRejected) return localRejected;
 					const active = activeOriginGuard(provider);
 					if (!active || active.token !== guard)
 						return json(409, { error: `Credential origin guard is not active for ${provider}` });
@@ -992,6 +994,8 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const parsed = await parseBody(req, credentialBindOriginRequestSchema);
 					if (!parsed.ok) return parsed.response;
 					const { provider, baseUrl, hold } = parsed.data;
+					const localRejected = rejectBrokerLocalProviderWrite(opts.storage, provider);
+					if (localRejected) return localRejected;
 					if (activeOriginGuard(provider))
 						return json(409, { error: `Credential origin transition is already in progress for ${provider}` });
 					const localInferenceProvider = isUnboundLocalInferenceCredential(provider, {
