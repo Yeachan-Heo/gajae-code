@@ -2968,7 +2968,11 @@ function findCredentialContainerEnd(
 						quote = nextCharacter;
 						quoteEscapeDepth = backslashCount;
 					}
-				} else if (quote === nextCharacter && quoteEscapeDepth === backslashCount) {
+				} else if (
+					quote === nextCharacter &&
+					quoteEscapeDepth === backslashCount &&
+					!continuesFoldedLiteral(text, backslashEnd + 1)
+				) {
 					quote = undefined;
 					quoteEscapeDepth = 0;
 				}
@@ -2990,7 +2994,12 @@ function findCredentialContainerEnd(
 			continue;
 		}
 		if (quote) {
-			if (character === quote && quoteEscapeDepth === 0) quote = undefined;
+			if (
+				character === quote &&
+				quoteEscapeDepth === 0 &&
+				(mode !== "folded" || !continuesFoldedLiteral(text, index))
+			)
+				quote = undefined;
 			continue;
 		}
 		if (mode === "folded" && character === "'" && isFoldedContraction(text, start, index, lastContraction)) {
@@ -3018,6 +3027,12 @@ function findCredentialContainerEnd(
 	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: preScanned + (limit - start) };
 }
 
+// A single quote followed by a word can start a prefixed literal or belong
+// to a name. Neither is evidence that a preceding, ambiguous quote ended.
+function continuesFoldedLiteral(text: string, apostrophe: number): boolean {
+	return text[apostrophe] === "'" && /^[\p{L}\p{N}_]/u.test(text.slice(apostrophe + 1, apostrophe + 3));
+}
+
 // Byte prefixes like b's and rb'd still open literals, even after a contraction.
 function isFoldedContraction(
 	text: string,
@@ -3033,14 +3048,6 @@ function isFoldedContraction(
 	// Preserve punctuation (including diff prefixes) as a word boundary, but
 	// never interpret a prefix attached to a closing quote as a short word.
 	if (/['"`][a-z]{1,2}$/i.test(before)) return false;
-	// Proper names can contain an apostrophe after a single letter. Never use
-	// that heuristic on raw, byte, format or Unicode literal prefixes.
-	if (
-		/\p{L}$/u.test(before) &&
-		/^\p{Lu}\p{Ll}/u.test(after) &&
-		!/\b(?:b|r|rb|br|f|fr|rf|u|ur|ru|t|rt|tr)$/i.test(before)
-	)
-		return true;
 	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
 	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;
 	if (/\by$/i.test(before) && /^all\b/i.test(after)) return true;

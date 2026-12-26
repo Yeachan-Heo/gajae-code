@@ -534,7 +534,15 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 	it("keeps literal openers after punctuation and diff-prefixed contractions", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const prefix of ["+", "-"]) {
-				for (const lead of ["it's", "wait—it's", "we'd've", "O'Brien", "O'Brien and D'Angelo", "o'clock"]) {
+				for (const lead of [
+					"it's",
+					"wait—it's",
+					"we'd've",
+					"O'Brien",
+					"O'Brien and D'Angelo",
+					"D'Angelo and O'NEILL",
+					"o'clock",
+				]) {
 					for (const quote of ["'", "\\'"]) {
 						const input = `${prefix}password=\n${prefix}  [\n${prefix}${lead.replaceAll("'", quote)} private, b${quote}alpha]\n${prefix}Error: secondCanary`;
 						expect(redact(input)).not.toContain("secondCanary");
@@ -556,6 +564,8 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 				"rb'Alpha",
 				"f'Alpha",
 				"u'Alpha",
+				"E'Alpha",
+				"N'Alpha",
 				"rb'clock",
 				"br'am",
 				"r've",
