@@ -20990,6 +20990,12 @@ export class SessionManager {
 		return this.#currentArtifactManager();
 	}
 
+	/** Read-only authority for the source artifact root, never a substitute for a released live manager. */
+	getSnapshotArtifactsDir(): string | null {
+		if (!this.#readOnlySnapshot || this.#artifactClosing || this.#strictClosePending) return null;
+		return this.getArtifactsDir();
+	}
+
 	#currentArtifactManager(): ArtifactManager | null {
 		if (this.#artifactClosing || this.#strictClosePending) return null;
 		return this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
