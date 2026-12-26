@@ -6384,6 +6384,15 @@ export class TUI extends Container {
 				let shared = Math.min(bodyStart, limit);
 				while (shared < limit && previous[previousOffset + shared - bodyStart] === current[leading + shared])
 					shared++;
+				// An unanchored child is not necessarily chrome. When it grows
+				// before an unchanged, already committed sibling, admit the new
+				// prefix rows separately rather than replaying the sibling or
+				// silently skipping the insertion.
+				if (!this.#viewportAnchorComponent && bodyStart > oldBodyStart && bodyStart <= naturalViewportTop) {
+					let start = 0;
+					while (start < oldBodyStart && previous[previousLeading + start] === current[start]) start++;
+					if (!this.#commitSettledRowsToScrollback(current, width, height, start, bodyStart)) return;
+				}
 				if (shared !== boundary) this.#resetAdmissionBoundary(shared);
 			}
 		}

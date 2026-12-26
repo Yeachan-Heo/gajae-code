@@ -178,8 +178,8 @@ describe("rewind admission review cases", () => {
 		}
 	});
 
-	for (const anchored of [false, true]) {
-		it(`keeps all 60 body rows once when the header grows (anchored=${anchored})`, async () => {
+	for (const mode of ["anchored header", "unanchored header", "earlier message"]) {
+		it(`keeps all 60 body rows once when the ${mode} grows`, async () => {
 			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
 			const tui = new TUI(term);
 			tui.setClearOnShrink(false);
@@ -193,7 +193,7 @@ describe("rewind admission review cases", () => {
 			const body = new Container();
 			body.addChild({ render: () => bodyRows, invalidate() {} });
 			tui.addChild(body);
-			if (anchored) tui.setViewportAnchorComponent(body);
+			if (mode === "anchored header") tui.setViewportAnchorComponent(body);
 			tui.addChild({ render: () => output, isTranscriptSettled: () => settled, invalidate() {} });
 			tui.addChild({ render: () => reply, invalidate() {} });
 			tui.addChild(pinned);
@@ -207,7 +207,7 @@ describe("rewind admission review cases", () => {
 				await term.waitForRender();
 				tui.prepareViewportAnchorForTranscriptRebuild();
 				header = ["header-0", "header-1"];
-				await paint();
+				if (mode !== "earlier message") await paint();
 				settled = false;
 				output = rows("live", 2);
 				await paint();
@@ -218,6 +218,7 @@ describe("rewind admission review cases", () => {
 				await paint();
 				const all = term.getScrollBuffer().map(line => line.trimEnd());
 				expect(all.filter(line => line.startsWith("body-"))).toEqual(bodyRows);
+				if (mode !== "anchored header") expect(all.filter(line => line.startsWith("header-"))).toEqual(header);
 			} finally {
 				tui.stop();
 			}
