@@ -142,6 +142,20 @@ describe("status line command segment", () => {
 		}
 	});
 
+	it("does not run a configured command in a confined session", async () => {
+		const marker = path.join(os.tmpdir(), `gjc-status-line-confined-${Date.now()}.txt`);
+		const quotedMarker = marker.replaceAll("'", "'\\''");
+		const component = makeComponent(`printf ran > '${quotedMarker}'`, { confined: true });
+		try {
+			component.render(120);
+			await Bun.sleep(150);
+			await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			component.dispose();
+			await fs.rm(marker, { force: true });
+		}
+	});
+
 	it("does not abort a committed command when a draft preview hides it", async () => {
 		const marker = path.join(os.tmpdir(), `gjc-status-line-preview-${Date.now()}.txt`);
 		const quotedMarker = marker.replaceAll("'", "'\\''");
@@ -341,7 +355,7 @@ async function waitForRendered(
 
 function makeComponent(
 	command: string,
-	overrides: { timeoutMs?: number; refreshMs?: number } = {},
+	overrides: { timeoutMs?: number; refreshMs?: number; confined?: boolean } = {},
 	sessionSettings?: Settings,
 	onUpdate?: () => void,
 ): StatusLineComponent {
@@ -367,6 +381,7 @@ function makeComponent(
 			isUltrafastActive: () => false,
 			modelRegistry: { isUsingOAuth: () => false },
 			sessionManager: {
+				isFilesystemConfined: () => overrides.confined === true,
 				getUsageStatistics: () => ({
 					input: 0,
 					output: 0,

@@ -87,6 +87,7 @@ import type {
 	SessionLifecycleActor,
 	SessionResumeOutcome,
 } from "../lifecycle/service";
+import { telegramProviderHumanReplyCredential } from "../provider-human-reply";
 import {
 	type NotificationSubscription,
 	SessionRouter,
@@ -5404,6 +5405,7 @@ export class TelegramNotificationDaemon {
 			agentDir: opts.settings.getAgentDir(),
 			observer: true,
 			excludeNotificationsOptOut: true,
+			providerHumanReplyCredential: telegramProviderHumanReplyCredential(opts.botToken, opts.chatId),
 			deps: {
 				...opts.routerDeps,
 				onNotificationSubscription: subscription => this.#onAttachment(subscription),

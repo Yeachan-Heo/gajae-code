@@ -150,13 +150,20 @@ export type ChatDaemonAction = "stop" | "reload";
  * capabilities on Router session attachments, so a pre-upgrade owner cannot retain the
  * earlier attachment contract.
  * Discord generation 97 / Slack generation 104 retire owners that ignore session opt-outs and pass those negotiated attachment
- * capabilities to custom router clients as well as the default SDK client.
+ * capabilities to custom router clients as well as the default SDK client, and
+ * negotiate the provider human-reply capability so human-blocked asks only accept
+ * provider-verified chat replies.
  * Discord generation 98 / Slack generation 105 enforce notification opt-out consent at
- * delivery and permit configless stop of unconfigured daemons.
+ * delivery, permit configless stop of unconfigured daemons, and replace the client-advertised
+ * capability with a connection-bound provider credential attestation verified by
+ * the session server.
+ * Discord generation 99 / Slack generation 106 were independently assigned by the
+ * opt-out lifecycle and provider human-reply lineages; generation 100 / Slack 107 is
+ * the first merged fence carrying both contracts.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 99,
-	slack: 106,
+	discord: 100,
+	slack: 107,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
