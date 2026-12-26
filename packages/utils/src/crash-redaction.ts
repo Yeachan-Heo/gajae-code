@@ -2946,6 +2946,7 @@ function findCredentialContainerEnd(
 	const preScanned = delimiterScan?.scanned ?? 0;
 	let quoteEscapeDepth = 0;
 	let lastContraction = -1;
+	let ambiguousApostrophe = false;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
 	for (let index = start + 1; index < limit; index++) {
@@ -2966,12 +2967,13 @@ function findCredentialContainerEnd(
 						lastContraction = delimiter;
 					} else {
 						quote = nextCharacter;
+						ambiguousApostrophe = quote === "'" && isWordApostrophe(text, index, delimiter);
 						quoteEscapeDepth = backslashCount;
 					}
 				} else if (
 					quote === nextCharacter &&
 					quoteEscapeDepth === backslashCount &&
-					!continuesFoldedLiteral(text, backslashEnd + 1)
+					!(ambiguousApostrophe && continuesFoldedLiteral(text, index, backslashEnd + 1))
 				) {
 					quote = undefined;
 					quoteEscapeDepth = 0;
@@ -2997,7 +2999,7 @@ function findCredentialContainerEnd(
 			if (
 				character === quote &&
 				quoteEscapeDepth === 0 &&
-				(mode !== "folded" || !continuesFoldedLiteral(text, index))
+				!(ambiguousApostrophe && continuesFoldedLiteral(text, index, index))
 			)
 				quote = undefined;
 			continue;
@@ -3013,6 +3015,7 @@ function findCredentialContainerEnd(
 				/(?:^|\W)(?:rb|br|b)$/i.test(text.slice(Math.max(start, index - 3), index)))
 		) {
 			quote = character;
+			ambiguousApostrophe = mode === "folded" && character === "'" && isWordApostrophe(text, index, index);
 			continue;
 		}
 		if (character === "[") closing.push("]");
@@ -3027,10 +3030,22 @@ function findCredentialContainerEnd(
 	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: preScanned + (limit - start) };
 }
 
-// A single quote followed by a word can start a prefixed literal or belong
-// to a name. Neither is evidence that a preceding, ambiguous quote ended.
-function continuesFoldedLiteral(text: string, apostrophe: number): boolean {
-	return text[apostrophe] === "'" && /^[\p{L}\p{N}_]/u.test(text.slice(apostrophe + 1, apostrophe + 3));
+function hasLiteralPrefix(text: string, index: number): boolean {
+	return /\b(?:b|r|rb|br|f|fr|rf|u|ur|ru|t|rt|tr|e|n|x)$/i.test(text.slice(Math.max(0, index - 3), index));
+}
+
+// Only word-internal apostrophes are ambiguous. Definite literals keep their
+// ordinary closing delimiter, including when the next literal is adjacent.
+function isWordApostrophe(text: string, index: number, apostrophe: number): boolean {
+	return (
+		/\p{L}$/u.test(text.slice(Math.max(0, index - 2), index)) &&
+		/^\p{L}/u.test(text.slice(apostrophe + 1, apostrophe + 3)) &&
+		!hasLiteralPrefix(text, index)
+	);
+}
+
+function continuesFoldedLiteral(text: string, index: number, apostrophe: number): boolean {
+	return hasLiteralPrefix(text, index) || /^[\p{L}\p{N}_]/u.test(text.slice(apostrophe + 1, apostrophe + 3));
 }
 
 // Byte prefixes like b's and rb'd still open literals, even after a contraction.
