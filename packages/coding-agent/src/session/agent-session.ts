@@ -22821,6 +22821,8 @@ export class AgentSession {
 		}
 	}
 
+	#videoSteerTail?: Promise<void>;
+
 	async #queueSteer(
 		text: string,
 		images?: ImageContent[],
@@ -22853,19 +22855,43 @@ export class AgentSession {
 		});
 		assertImagePlaceholdersHavePayload(text, images);
 		const displayText = text || (images && images.length > 0 ? "[Image]" : "");
+		// Keep steer order while an earlier video is decoding. Steers must still be
+		// able to interrupt the current run independently of the follow-up queue.
+		let videoReferences: VideoReferenceContent[] | undefined;
+		const prior = this.#videoSteerTail;
+		if (prior || options?.videoReferences) {
+			const ready = Promise.withResolvers<void>();
+			this.#videoSteerTail = ready.promise;
+			const sessionId = this.sessionId;
+			const cancellation = this.#promptPreflightCancellationGeneration;
+			try {
+				if (prior) await prior;
+				if (
+					options?.reservationSignal?.aborted ||
+					sessionId !== this.sessionId ||
+					cancellation !== this.#promptPreflightCancellationGeneration
+				)
+					throw promptPreflightCancelledError();
+				if (options?.videoReferences)
+					videoReferences = await this.#prepareVideoAttachments(
+						options.videoReferences,
+						options.reservationSignal,
+					);
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: options?.allowDuringSessionTransition,
+					allowCancelAndSubmit: options?.allowCancelAndSubmit,
+				});
+			} finally {
+				if (this.#videoSteerTail === ready.promise) this.#videoSteerTail = undefined;
+				ready.resolve();
+			}
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
 		const message = {
 			role: "user" as const,
 			content,
-			...(options?.videoReferences
-				? {
-						videoReferences: await this.#prepareVideoAttachments(
-							options.videoReferences,
-							options.reservationSignal,
-						),
-					}
-				: {}),
+			...(videoReferences ? { videoReferences } : {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
@@ -23023,14 +23049,6 @@ export class AgentSession {
 		const message = {
 			role: "user" as const,
 			content,
-			...(options?.videoReferences
-				? {
-						videoReferences: await this.#prepareVideoAttachments(
-							options.videoReferences,
-							options.reservationSignal,
-						),
-					}
-				: {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
@@ -23052,14 +23070,6 @@ export class AgentSession {
 		const message = {
 			role: "user" as const,
 			content,
-			...(options?.videoReferences
-				? {
-						videoReferences: await this.#prepareVideoAttachments(
-							options.videoReferences,
-							options.reservationSignal,
-						),
-					}
-				: {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
@@ -23201,6 +23211,11 @@ export class AgentSession {
 					undefined,
 					transitionGeneration,
 				);
+			}
+			if (options?.videoReferences && message.role === "user") {
+				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
+				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				if (refs) message.videoReferences = refs;
 			}
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({

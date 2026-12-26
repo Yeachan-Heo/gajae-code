@@ -41,6 +41,7 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			enableLsp: false,
 		});
 		const requests: string[] = [];
+		let hold: { started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> } | undefined;
 		try {
 			session.agent.streamFn = (_model, context) =>
 				streamOpenAICodexResponses(model, context, {
@@ -50,6 +51,10 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 					fetch: (async (_url: unknown, init?: RequestInit) => {
 						const body = String(init?.body);
 						requests.push(body);
+						if (hold) {
+							hold.started.resolve();
+							await hold.release.promise;
+						}
 						const n = requests.length;
 						const video_id = /video_id=([\w-]+)/.exec(body)?.[1];
 						const item =
@@ -130,6 +135,29 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			expect(requests.at(-1)!.indexOf("Another clip")).toBeLessThan(requests.at(-1)!.indexOf("Second in order"));
 			expect(requests.at(-1)).toContain(`video_id=${videos[0].videoId}`);
 			expect(requests.at(-1)).not.toContain(file);
+			for (const streamingBehavior of ["followUp", "steer"] as const) {
+				hold = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+				const active = session.prompt("Hold this turn");
+				try {
+					await hold.started.promise;
+					const first = session.prompt("Queued video", { streamingBehavior, videoReferences: videos });
+					const second = session.prompt("Queued text", { streamingBehavior });
+					await Promise.all([first, second]);
+					const queue =
+						streamingBehavior === "followUp"
+							? session.agent.snapshotFollowUp()
+							: session.agent.snapshotSteering();
+					expect(queue).toMatchObject([
+						{ content: [{ text: "Queued video" }], videoReferences: [{ videoId: videos[0].videoId }] },
+						{ content: [{ text: "Queued text" }] },
+					]);
+				} finally {
+					hold.release.resolve();
+					hold = undefined;
+					await active;
+					await session.waitForIdle();
+				}
+			}
 			settings.set("images.blockImages", true);
 			await session.prompt("No images");
 			expect(requests.at(-1)).not.toContain("base64");
