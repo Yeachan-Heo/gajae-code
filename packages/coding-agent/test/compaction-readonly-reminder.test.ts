@@ -26,7 +26,10 @@ function toolStub(name: string): AgentTool {
 	};
 }
 
-async function createSession(tools: AgentTool[]) {
+async function createSession(
+	tools: AgentTool[],
+	options: { registryTools?: AgentTool[]; trustedToolIdentities?: boolean } = {},
+) {
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-compaction-reminder-"));
 	const authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
 	cleanup.push(async () => {
@@ -67,11 +70,19 @@ async function createSession(tools: AgentTool[]) {
 			tools,
 		},
 	});
+	const toolRegistry = new Map<string, AgentTool>();
+	const builtinToolIdentities = new Set<object>();
+	for (const tool of [...tools, ...(options.registryTools ?? [])]) {
+		toolRegistry.set(tool.name, tool);
+		if (options.trustedToolIdentities !== false) builtinToolIdentities.add(tool);
+	}
 	const session = new AgentSession({
 		agent,
 		sessionManager,
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
+		toolRegistry,
+		builtinToolIdentities,
 	});
 	cleanup.push(async () => {
 		await session.dispose();
@@ -92,9 +103,9 @@ async function createSession(tools: AgentTool[]) {
 }
 
 function reminderMessages(session: AgentSession) {
-	return session
-		.buildDisplaySessionContext()
-		.messages.filter(message => message.role === "custom" && message.customType === "read-only-compaction-reminder");
+	return session.agent.state.messages.filter(
+		message => message.role === "custom" && message.customType === "read-only-compaction-reminder",
+	);
 }
 
 describe("read-only compaction reminder", () => {
@@ -150,5 +161,57 @@ describe("read-only compaction reminder", () => {
 		await compact(2);
 
 		expect(reminderMessages(session)).toHaveLength(1);
+	});
+
+	it("does not add the reminder when search_tool_bm25 could activate mutation-capable tools", async () => {
+		const { session, compact } = await createSession([toolStub("read"), toolStub("search_tool_bm25")]);
+
+		await compact(1);
+		await compact(2);
+
+		expect(reminderMessages(session)).toHaveLength(0);
+	});
+
+	it("does not add the reminder when an untrusted tool shadows an allowlisted built-in name", async () => {
+		const { session, compact } = await createSession([toolStub("read")], { trustedToolIdentities: false });
+
+		await compact(1);
+		await compact(2);
+
+		expect(reminderMessages(session)).toHaveLength(0);
+	});
+
+	it("removes the reminder when the session gains a mutation-capable tool", async () => {
+		const read = toolStub("read");
+		const write = toolStub("write");
+		const { session, compact } = await createSession([read], { registryTools: [read, write] });
+
+		await compact(1);
+		await compact(2);
+		expect(reminderMessages(session)).toHaveLength(1);
+
+		await session.setActiveToolsByName(["write"]);
+
+		expect(reminderMessages(session)).toHaveLength(0);
+	});
+
+	it("keeps the reminder out of durable history and filters restored copies", async () => {
+		const { session, sessionManager, compact } = await createSession([toolStub("read")]);
+
+		await compact(1);
+		await compact(2);
+		expect(reminderMessages(session)).toHaveLength(1);
+		const durableReminderEntries = sessionManager
+			.getActivePathEntriesCanonical()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "read-only-compaction-reminder");
+		expect(durableReminderEntries).toHaveLength(0);
+
+		sessionManager.appendCustomMessageEntry("read-only-compaction-reminder", "stale reminder", false);
+		const restoredContext = session.buildDisplaySessionContext();
+		expect(
+			restoredContext.messages.some(
+				message => message.role === "custom" && message.customType === "read-only-compaction-reminder",
+			),
+		).toBe(false);
 	});
 });

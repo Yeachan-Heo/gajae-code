@@ -820,6 +820,7 @@ const MAX_RECENT_FILE_MUTATIONS = 12;
  * Tools that cannot mutate workspace files, session state, or external state. Any active tool
  * outside this allowlist -- including custom, MCP, and newly added tools -- is treated as
  * mutation-capable so the read-only reminder never terminates a session that can still act.
+ * Discovery tools that can activate other tools (for example `search_tool_bm25`) are excluded.
  */
 const READ_ONLY_TOOLS = new Set([
 	"read",
@@ -829,14 +830,13 @@ const READ_ONLY_TOOLS = new Set([
 	"web_search",
 	"calc",
 	"skill_discovery",
-	"search_tool_bm25",
 	"yield",
 	"report_finding",
 	"report_metric",
 ]);
 
-function isReadOnlyToolSet(toolNames: readonly string[]): boolean {
-	return toolNames.every(name => READ_ONLY_TOOLS.has(name));
+function isReadOnlyCompactionReminder(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === READ_ONLY_COMPACTION_REMINDER_TYPE;
 }
 
 function collectFileMutationPaths(toolName: string, args: unknown): string[] {
@@ -8317,6 +8317,7 @@ export class AgentSession {
 			),
 		);
 		this.agent.setBeforeModelRequest(async context => {
+			this.#reconcileReadOnlyCompactionReminder(context);
 			this.#deliverQueuedResponseLanguageReminder(context);
 			this.#requestThinkingPrefixDurable = !context.messages.some(
 				message => this.#requestScopedType(message) !== undefined,
@@ -17847,10 +17848,35 @@ export class AgentSession {
 	#setGuardedAgentTools(tools: AgentTool[], onPublished?: () => void): void {
 		this.#activeToolSelectionRevision++;
 		this.agent.setTools(tools.map(tool => this.#prepareToolForExecution(tool)));
+		if (!this.#isReadOnlyActiveToolSet()) this.#removeReadOnlyCompactionReminderFromLiveMessages();
 		// Anchor ownership before observers run: a throwing observer must not leave
 		// the published tool set unattributed to this operation.
 		onPublished?.();
 		this.#onToolNamesChanged?.(tools.map(tool => tool.name));
+	}
+
+	/**
+	 * Every active tool must be an allowlisted built-in by identity provenance. A custom or
+	 * extension tool that shadows an allowlisted name is not read-only.
+	 */
+	#isReadOnlyActiveToolSet(): boolean {
+		return this.agent.state.tools.every(
+			tool => READ_ONLY_TOOLS.has(tool.name) && this.#builtinToolIdentities.has(tool),
+		);
+	}
+
+	#removeReadOnlyCompactionReminderFromLiveMessages(): void {
+		const messages = this.agent.state.messages;
+		if (!messages.some(isReadOnlyCompactionReminder)) return;
+		this.agent.replaceMessages(messages.filter(message => !isReadOnlyCompactionReminder(message)));
+	}
+
+	#reconcileReadOnlyCompactionReminder(context: AgentContext): void {
+		if (this.#isReadOnlyActiveToolSet()) return;
+		for (let i = context.messages.length - 1; i >= 0; i--) {
+			if (isReadOnlyCompactionReminder(context.messages[i]!)) context.messages.splice(i, 1);
+		}
+		this.#removeReadOnlyCompactionReminderFromLiveMessages();
 	}
 
 	/** Returns the committed selection revision, or undefined when this candidate was superseded. */
@@ -20525,7 +20551,8 @@ export class AgentSession {
 		return (
 			customType === "volatile-project-context" ||
 			customType === "untrusted-mcp-server-instructions" ||
-			customType === RESPONSE_LANGUAGE_REMINDER_TYPE
+			customType === RESPONSE_LANGUAGE_REMINDER_TYPE ||
+			customType === READ_ONLY_COMPACTION_REMINDER_TYPE
 		);
 	}
 
@@ -24934,18 +24961,22 @@ export class AgentSession {
 		const compactionCount = this.sessionManager
 			.getActivePathEntriesCanonical()
 			.filter(entry => entry.type === "compaction").length;
+		const shouldAddReadOnlyReminder = compactionCount >= 2 && this.#isReadOnlyActiveToolSet();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
-		if (compactionCount >= 2 && isReadOnlyToolSet(this.getActiveToolNames())) {
-			await this.#appendCustomMessageEntry(
-				READ_ONLY_COMPACTION_REMINDER_TYPE,
-				prompt.render(readOnlyCompactionReminderTemplate, { compactionCount }),
-				false,
-			);
-		}
 		this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});
+		if (shouldAddReadOnlyReminder) {
+			this.agent.appendMessage({
+				role: "custom",
+				customType: READ_ONLY_COMPACTION_REMINDER_TYPE,
+				content: prompt.render(readOnlyCompactionReminderTemplate, { compactionCount }),
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+		}
 		// Compaction can evict a previously injected goal/plan-mode-context copy from
 		// live context; clear the static-once signatures so the next prompt re-injects.
 		this.#resetInjectedContextSignatures();
