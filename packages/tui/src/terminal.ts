@@ -166,6 +166,9 @@ export interface Terminal {
 	// True for the real process stdin/stdout terminal (not virtual test terminals).
 	readonly isProcessTerminal?: boolean;
 
+	// A width reduction physically rewraps printed cells into native history.
+	readonly reflowsOnResize?: boolean;
+
 	// Get terminal dimensions
 	get columns(): number;
 	get rows(): number;
@@ -317,6 +320,8 @@ type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
+	// Do not infer the outer terminal's reflow behavior through a multiplexer.
+	readonly reflowsOnResize = $env.TERM_PROGRAM === "herdr" && !$env.TMUX && !$env.STY;
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;

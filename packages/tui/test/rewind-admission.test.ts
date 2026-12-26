@@ -98,6 +98,191 @@ describe("rewind admission", () => {
 	}
 });
 
+describe("anchored conversation during normal CLI interaction", () => {
+	it("replaces the bootstrap prompt without wrapping the first banner into history", async () => {
+		const term = new VirtualTerminal(40, 8, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const title = "GJC workspace".padEnd(39, "─");
+		const body = new Container();
+		const pinned = { render: () => ["status", "editor"], invalidate() {} };
+		tui.addChild({ render: () => [title, ...rows("header", 5)], invalidate() {} });
+		tui.addChild(body);
+		tui.addChild(pinned);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(pinned);
+		tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			term.write("shell\r\nGJC warming workspace\r\n\r\n> ");
+			await term.flush();
+			tui.start();
+			await term.waitForRender();
+			expect(term.getViewport()[0]).toBe(title);
+			body.addChild({ render: () => rows("reply", 20), invalidate() {} });
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			await term.waitForRender();
+			expect(term.getScrollBuffer().filter(line => /shell|GJC workspace/.test(line))).toEqual(["shell", title]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps selected and background-filled spaces when repainting the anchored viewport", async () => {
+		const term = new VirtualTerminal(40, 8, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const body = new Container();
+		const pinned = { render: () => ["status", "editor"], invalidate() {} };
+		body.addChild({
+			render: () => [...rows("row", 12), "\x1b[38;5;1;7mselected    ", "\x1b[38;2;1;2;3;44mcard    "],
+			invalidate() {},
+		});
+		tui.addChild(body);
+		tui.addChild(pinned);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(pinned);
+		tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			expect(tui.followLiveViewport()).toBe(true);
+			await term.flush();
+			const screen = term.getViewportAnsi();
+			expect(screen).toContain("\x1b[7;31mselected    \x1b[0m");
+			expect(screen).toContain("\x1b[38;2;1;2;3;44mcard    \x1b[0m");
+		} finally {
+			tui.stop();
+		}
+	});
+
+	for (const { position, live, wide } of [
+		{ position: 0, live: false, wide: false },
+		{ position: 1, live: false, wide: false },
+		{ position: 0, live: true, wide: false },
+		{ position: 0, live: false, wide: true },
+	]) {
+		it(`keeps a displaced row once at line ${position} (live: ${live}, wide glyph: ${wide})`, async () => {
+			class ReflowTerminal extends VirtualTerminal {
+				readonly reflowsOnResize = true;
+			}
+			const term = new ReflowTerminal(158, 12, { isProcessTerminal: true });
+			const tui = new TUI(term, undefined, { widthSettleMs: 10 });
+			const body = new Container();
+			const text = rows("line", live ? 9 : 10);
+			text[position] = wide ? `${"a".repeat(69)}한${"b".repeat(29)}` : "a".repeat(70) + "b".repeat(30);
+			let pending = live;
+			body.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			if (live)
+				body.addChild({
+					render: () => (pending ? ["running"] : []),
+					isTranscriptSettled: () => !pending,
+					invalidate() {},
+				});
+			const pinned = { render: () => ["status", "editor"], invalidate() {} };
+			tui.addChild(body);
+			tui.addChild(pinned);
+			tui.setViewportAnchorComponent(body);
+			tui.setBottomPinnedComponent(pinned);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				term.resize(70, 12);
+				if (wide) text.push("coalesced");
+				await term.waitForRender();
+				await Bun.sleep(50);
+				const all = () =>
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(Boolean)
+						.join("");
+				expect(all()).toBe(["prior-shell", ...text, pending ? "running" : "", "status", "editor"].join(""));
+				if (live) {
+					pending = false;
+					text.push("done");
+					tui.requestRender();
+					await term.waitForRender();
+					expect(all()).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+				}
+				term.resize(158, 12);
+				await term.waitForRender();
+				await Bun.sleep(50);
+				expect(all()).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+				text.push(...rows("next", 24));
+				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+				await term.waitForRender();
+				expect(all()).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	it("keeps output once when Working, a multiline draft and a model picker resize the header", async () => {
+		const term = new VirtualTerminal(52, 16, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const body = new Container();
+		let busy = false;
+		let editorRows = 1;
+		let revision = 0n;
+		const content = rows("history", 70);
+		const editor = { render: () => ["status", ...rows("input", editorRows)], invalidate() {} };
+		tui.addChild({ render: () => rows("header", 15 - editorRows - (busy ? 2 : 0)), invalidate() {} });
+		body.addChild({ render: () => content.slice(), invalidate() {} });
+		tui.addChild(body);
+		tui.setViewportAnchorComponent(body);
+		tui.addChild({ render: () => (busy ? ["", "Working"] : []), invalidate() {} });
+		tui.addChild(editor);
+		tui.setBottomPinnedComponent(editor);
+		const record = () => tui.setViewportOutputSource({ identity: "chat", revision: revision++ });
+		const paint = async () => {
+			tui.requestRender();
+			await term.waitForRender();
+		};
+		const assertBody = () => {
+			const buffer = term.getScrollBuffer().map(line => line.trimEnd());
+			expect(buffer.filter(line => /^(history|answer|error)-/.test(line))).toEqual(content);
+			expect(term.getViewport().at(-3)?.trimEnd()).toBe(content.at(-1));
+		};
+		try {
+			record();
+			tui.start();
+			await term.waitForRender();
+			busy = true;
+			content.push(...rows("error", 7));
+			record();
+			await paint();
+			busy = false;
+			await paint();
+			assertBody();
+			const before = term.getViewport();
+			for (const count of [4, 12]) {
+				editorRows = count;
+				await paint();
+				editorRows = 1;
+				await paint();
+				expect(term.getViewport()).toEqual(before);
+				assertBody();
+			}
+			busy = true;
+			content.push(...rows("answer", 35));
+			record();
+			await paint();
+			busy = false;
+			await paint();
+			assertBody();
+		} finally {
+			tui.stop();
+		}
+	});
+});
+
 describe("rewind admission review cases", () => {
 	it("admits old-0 once after preparing a rebuild in the done frame", async () => {
 		const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
