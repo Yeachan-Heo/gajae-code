@@ -18,7 +18,7 @@ import { SessionManager } from "../src/session/session-manager";
 import { lookupOwnedRegistration } from "../src/session/terminal-abort";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
-function observeEnqueues(session: AgentSession, expected: ReadonlySet<string>) {
+function observeEnqueues(session: AgentSession, expected: ReadonlySet<string>, jobOrder?: string[]) {
 	if (expected.size === 0) return Promise.resolve();
 	const ready = Promise.withResolvers<void>();
 	const enqueue = session.yieldQueue.enqueue.bind(session.yieldQueue);
@@ -27,6 +27,7 @@ function observeEnqueues(session: AgentSession, expected: ReadonlySet<string>) {
 		enqueue(kind, entry);
 		const receipt = entry as { jobId?: string; message?: { details?: { taskId?: string } } };
 		const id = receipt.jobId ?? receipt.message?.details?.taskId;
+		if (receipt.jobId && expected.has(receipt.jobId)) jobOrder?.push(receipt.jobId);
 		if (id && expected.has(id)) seen.add(id);
 		if (seen.size === expected.size) ready.resolve();
 	});
@@ -308,7 +309,12 @@ describe("SDK production ACP fold path", () => {
 		return { entered: entered.promise, release: () => admission.resolve({ status: "none" }) };
 	}
 
-	function expectSingleDelivery(session: AgentSession, context: unknown, payloads: readonly string[]) {
+	function expectSingleDelivery(
+		session: AgentSession,
+		context: unknown,
+		payloads: readonly string[],
+		jobRuns?: string[][],
+	) {
 		const entries = deliveryEntries(session);
 		const transcript = JSON.stringify(entries.map(entry => entry.content));
 		const messages = JSON.stringify(context);
@@ -318,9 +324,15 @@ describe("SDK production ACP fold path", () => {
 		}
 		const monitorCount = payloads.filter(payload => payload.startsWith("monitor-payload-")).length;
 		expect(entries.filter(entry => entry.customType === "task-notification")).toHaveLength(monitorCount);
-		expect(entries.filter(entry => entry.customType === "async-result")).toHaveLength(
-			payloads.length > monitorCount ? 1 : 0,
-		);
+		const results = entries.filter(entry => entry.customType === "async-result");
+		if (jobRuns) {
+			expect(results).toHaveLength(jobRuns.length);
+			expect(results.map(entry => entry.details)).toMatchObject(
+				jobRuns.map(run => ({ jobs: run.map(jobId => ({ jobId })) })),
+			);
+		} else {
+			expect(results).toHaveLength(payloads.length > monitorCount ? 1 : 0);
+		}
 	}
 
 	function expectSingleMonitorExit(session: AgentSession, context: unknown, id: string, payload: string) {
@@ -337,13 +349,14 @@ describe("SDK production ACP fold path", () => {
 			const finishJobs = Promise.withResolvers<void>();
 			const monitorPayloads = ["monitor-payload-alpha", "monitor-payload-beta"];
 			const jobPayloads = ["ordinary-completion-alpha", "ordinary-failure-beta", "awaited-failure-gamma"];
+			const jobOrder: string[] = [];
+			const jobIds: string[] = [];
 			let compacting: Promise<void> | undefined;
 			let replacing: Promise<unknown> | undefined;
 			let stopping: Promise<void> | undefined;
 			try {
 				const monitorIds: string[] = [];
 				const stdout: Array<(chunk: string) => void> = [];
-				const jobIds: string[] = [];
 				if (scenario !== "no event") {
 					for (const command of commands) {
 						monitorIds.push(await startMonitor(session, command));
@@ -364,7 +377,7 @@ describe("SDK production ACP fold path", () => {
 						);
 					}
 				}
-				const queued = observeEnqueues(session, new Set([...monitorIds, ...jobIds]));
+				const queued = observeEnqueues(session, new Set([...monitorIds, ...jobIds]), jobOrder);
 				compacting = session.runIdleCompaction();
 				const signal = await reachCompaction(compacting, autoEntered.promise);
 				expect(session.isCompacting).toBe(true);
@@ -438,7 +451,12 @@ describe("SDK production ACP fold path", () => {
 					}),
 				]);
 				expect(mock.calls).toHaveLength(1);
-				expectSingleDelivery(session, mock.calls[0]?.context.messages, [...monitorPayloads, ...jobPayloads]);
+				// The awaited job separates ordinary FIFO runs, regardless of completion order.
+				expect(jobOrder.toSorted()).toEqual(jobIds.toSorted());
+				const split = jobOrder.indexOf(jobIds[2]);
+				expect(split).toBeGreaterThanOrEqual(0);
+				const runs = [jobOrder.slice(0, split), [jobIds[2]], jobOrder.slice(split + 1)].filter(run => run.length);
+				expectSingleDelivery(session, mock.calls[0]?.context.messages, [...monitorPayloads, ...jobPayloads], runs);
 			}
 			expect(session.yieldQueue.has()).toBe(false);
 			const history = JSON.stringify(transcript.getBranch());

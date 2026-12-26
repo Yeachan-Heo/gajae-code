@@ -3296,11 +3296,12 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 					const lines = projectCommand
 						? projectCommand.render(getOutputBlockContentWidth(width, uiTheme), expanded).lines
 						: commandLines;
-					const header = renderStatusLine({ icon: "pending", title }, uiTheme);
+					const settled = renderOptions.isPartial === false;
+					const header = renderStatusLine({ icon: settled ? "error" : "pending", title }, uiTheme);
 					return outputBlock.render(
 						{
 							header,
-							state: "running",
+							state: settled ? "error" : "running",
 							sections: [{ lines }, { label: uiTheme.fg("toolTitle", "Output"), lines: [] }],
 							width,
 						},
