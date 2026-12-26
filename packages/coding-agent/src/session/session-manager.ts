@@ -26104,18 +26104,9 @@ export class SessionManager {
 		let published = false;
 		try {
 			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				const stagedArtifactFiles = await stagedManager.listFiles();
-				if (stagedArtifactFiles.length > 0 || stagedManager.getAllocatedIds().length > 0) {
-					await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-						beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-					});
-				} else {
-					try {
-						await stagedManager.discardAttemptStaging();
-					} catch (error) {
-						if (!isAuthorizedPendingCleanup(toError(error))) throw error;
-					}
-				}
+				await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+					beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+				});
 			}
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
