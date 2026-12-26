@@ -216,6 +216,7 @@ import {
 	captureMonitorNotificationDestination,
 	type ForkContextSeed,
 	isSessionDisposalIncompleteError,
+	postToolSessionCleanupCapability,
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
 	sendMonitorNotification,
@@ -7127,16 +7128,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						} catch (error) {
 							failures.push(error);
 						}
-						try {
-							await closeOwnedAuthStorage();
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedSettings();
-						} catch (error) {
-							failures.push(error);
-						}
 					}
 					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
 				})();
@@ -7144,7 +7135,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				void cleanup.catch(() => {});
 				return cleanup;
 			};
+			let ownedResourceCleanupPromise: Promise<void> | undefined;
+			const finishOwnedResourceCleanup = async (): Promise<void> => {
+				if (ownedResourceCleanupPromise) return ownedResourceCleanupPromise;
+				const cleanup = (async () => {
+					const failures: unknown[] = [];
+					try {
+						await closeOwnedAuthStorage();
+					} catch (error) {
+						failures.push(error);
+					}
+					try {
+						await closeOwnedSettings();
+					} catch (error) {
+						failures.push(error);
+					}
+					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
+				})();
+				ownedResourceCleanupPromise = cleanup;
+				void cleanup.catch(() => {});
+				return cleanup;
+			};
 			session.registerToolSessionCleanup(finishCleanup);
+			// Owned registry/auth/settings close only after every registered tool cleanup settles.
+			session[postToolSessionCleanupCapability](finishOwnedResourceCleanup);
 		}
 
 		if (model?.api === "openai-codex-responses") {
