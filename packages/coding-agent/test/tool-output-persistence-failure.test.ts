@@ -1,4 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { wrapUntrustedContent } from "@gajae-code/coding-agent/session/messages";
@@ -8,6 +11,50 @@ import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-me
 const secret = "persistence-test-secret-value";
 const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix-private-end TAIL`);
 const image = { type: "image", data: "YWJj", mimeType: "image/png" } as const;
+
+test("failed spill masks dense nested secrets, suffixes and bridged overlaps before cutting", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-excerpt-secrets-"));
+	const settings = Settings.isolated({
+		"secrets.enabled": true,
+		"tools.artifactSpillThreshold": 256,
+		"tools.maxInlineResultBytes": 1,
+	});
+	const project = vi.spyOn(settings, "getCwd").mockReturnValue(cwd);
+	const agent = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(cwd, "agent"));
+	const manager = SessionManager.inMemory();
+	const save = vi.spyOn(manager, "saveArtifact").mockRejectedValue(new Error("offline"));
+	try {
+		const secrets = Array.from({ length: 600 }, (_, i) => "a".repeat(i + 1));
+		// xy is inherited at the nonterminal zxy; bcdef bridges bc and de.
+		secrets.push("xy", "zxyq", "bc", "de", "bcdef", "한글한");
+		await Bun.write(
+			path.join(cwd, ".gjc", "secrets.yml"),
+			secrets.map(value => `- type: plain\n  content: "${value}"`).join("\n"),
+		);
+		const text = `${"a".repeat(262145)}|zxy|bcdef|bcde|한글한글한`;
+		const tool = wrapToolWithMetaNotice({
+			name: "probe",
+			description: "",
+			parameters: {},
+			execute: async () => ({ content: [{ type: "text", text }] }),
+		} as unknown as AgentTool);
+		const result = await tool.execute("call", {}, undefined, undefined, {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as AgentToolContext);
+		expect(save.mock.calls).toEqual([[text, "probe"]]);
+		const block = result.content[0];
+		if (block.type !== "text") throw new Error("Missing text excerpt");
+		expect(block.text).toStartWith("[REDACTED]|z[REDACTED]|[REDACTED]|[REDACTED][REDACTED]|[REDACTED]");
+		expect(block.text).toContain("Artifact storage failed");
+		expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(1024);
+	} finally {
+		save.mockRestore();
+		agent.mockRestore();
+		project.mockRestore();
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
 
 for (const [path, name, cap] of [
 	["threshold", "probe", 0],
