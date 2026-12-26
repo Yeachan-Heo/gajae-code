@@ -130,6 +130,7 @@ describe("tool descriptor compatibility gate", () => {
 			"goal",
 			"move_session",
 			"report_issue",
+			"video_read",
 		];
 		expect(Object.keys(BUILTIN_TOOLS)).toEqual(expectedBuiltin);
 		expect(Object.keys(BUILTIN_TOOL_DESCRIPTORS)).toEqual(expectedBuiltin);

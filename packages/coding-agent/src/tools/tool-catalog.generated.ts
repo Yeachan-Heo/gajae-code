@@ -3026,6 +3026,135 @@ export const TOOL_CATALOG: Readonly<Record<string, ToolCatalogEntry>> = {
 		"summary": "Record a tool that behaved inconsistently with its description",
 		"intent": "omit"
 	},
+	"video_read": {
+		"name": "video_read",
+		"label": "Video Read",
+		"description": "Inspect metadata, frames, and audio segments from videos attached to or read in this conversation.\n\n<instruction>\n- Only videos attached to this conversation can be inspected. Identify them by the opaque `video_id` from the attachment; never pass a filesystem path as `video_id`.\n- Use `action: \"metadata\"` to read duration, resolution, frame rate, and whether an audio track exists.\n- Use `action: \"read\"` with `start_seconds` and `end_seconds` to extract a segment.\n- Set `modalities` to `[\"frames\"]`, `[\"audio\"]`, or both. Frames require `frames.fps` and accept optional `crop` and `size`; audio requires the video to have an audio track.\n- On Codex, automatic previews are sparse and visual only. Use `video_read` to sample the original file between previews or inspect a crop. Request frames only (no audio); `modalities` defaults to `[\"frames\"]`, `frames` defaults to `{ \"fps\": 1 }`. Choose an interval and rate that yield at most 12 frames per call.\n- Keep requested intervals short and frame rates modest so the inline media budget is not exceeded. If a read reports that it exceeded the limit, retry with a shorter interval or smaller frames.\n</instruction>\n\n<output>\nReturns a short text summary of the metadata or extracted media. Extracted frames and audio are attached separately by the client; raw media is never rendered as text.\n</output>",
+		"parameters": {
+			"type": "object",
+			"properties": {
+				"action": {
+					"type": "string",
+					"enum": [
+						"metadata",
+						"read"
+					]
+				},
+				"video_id": {
+					"type": "string"
+				},
+				"start_seconds": {
+					"type": "number"
+				},
+				"end_seconds": {
+					"type": "number"
+				},
+				"modalities": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"enum": [
+							"frames",
+							"audio"
+						]
+					}
+				},
+				"frames": {
+					"anyOf": [
+						{
+							"type": "object",
+							"properties": {
+								"fps": {
+									"type": "number"
+								},
+								"crop": {
+									"anyOf": [
+										{
+											"type": "object",
+											"properties": {
+												"x": {
+													"type": "number"
+												},
+												"y": {
+													"type": "number"
+												},
+												"width": {
+													"type": "number"
+												},
+												"height": {
+													"type": "number"
+												}
+											},
+											"required": [
+												"x",
+												"y",
+												"width",
+												"height"
+											],
+											"additionalProperties": false
+										},
+										{
+											"type": "null"
+										}
+									]
+								},
+								"size": {
+									"anyOf": [
+										{
+											"type": "object",
+											"properties": {
+												"width": {
+													"type": "number"
+												},
+												"height": {
+													"type": "number"
+												}
+											},
+											"required": [
+												"width",
+												"height"
+											],
+											"additionalProperties": false
+										},
+										{
+											"type": "null"
+										}
+									]
+								}
+							},
+							"required": [
+								"fps"
+							],
+							"additionalProperties": false
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"compression": {
+					"anyOf": [
+						{
+							"type": "number"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"action"
+			],
+			"additionalProperties": false
+		},
+		"strict": false,
+		"deferrable": false,
+		"loadMode": "essential",
+		"summary": "Inspect metadata, frames, and audio segments from attached videos",
+		"concurrency": "exclusive",
+		"intent": "omit"
+	},
 	"yield": {
 		"name": "yield",
 		"label": "Submit Result",

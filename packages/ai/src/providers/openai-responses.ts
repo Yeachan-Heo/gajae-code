@@ -14,6 +14,7 @@ import type {
 } from "openai/resources/responses/responses";
 import packageJson from "../../package.json" with { type: "json" };
 import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
+import { modelSupportsVideoRead } from "../model-thinking";
 import { IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -64,6 +65,12 @@ import {
 } from "../utils/idle-iterator";
 import { resolveProviderFetch } from "../utils/loopback-transport";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
+import {
+	finalizeVideoInput,
+	hasResponsesVideoItems,
+	submittedVideoIds,
+	videoInputParts,
+} from "../utils/openai-responses-video";
 import { isLoopbackHostname } from "../utils/parse-bind";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { callWithCopilotModelRetry } from "../utils/retry";
@@ -385,6 +392,23 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
+			// A payload hook can change the wire model, remove tools or replace the entire
+			// input. Recheck the actual outgoing request, not the pre-hook snapshot.
+			rejectVideoReadToolChoice(params.tool_choice);
+			let videoReadOffered = false;
+			const nativeTool = params.tools?.find(tool => (tool.type as string) === "video_read");
+			if (nativeTool || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))) {
+				videoReadOffered =
+					!!nativeTool &&
+					"execution" in nativeTool &&
+					nativeTool.execution === "client" &&
+					params.model === model.id &&
+					canSendVideo(model, context, baseUrl);
+				if (Array.isArray(params.input)) params.input = finalizeVideoInput(params.input, videoReadOffered);
+				videoReadOffered = videoReadOffered && Array.isArray(params.input) && hasResponsesVideoItems(params.input);
+				if (!videoReadOffered && nativeTool)
+					params.tools = params.tools?.filter(tool => (tool.type as string) !== "video_read");
+			}
 			options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
 			rawRequestDump = {
 				provider: model.provider,
@@ -392,7 +416,10 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 				model: model.id,
 				method: "POST",
 				url: buildRequestUrl(requestBaseUrl, "responses", requestQuery),
-				body: params,
+				body:
+					Array.isArray(params.input) && hasResponsesVideoItems(params.input)
+						? { ...params, input: "[Video input omitted]" }
+						: params,
 			};
 			const openaiStream = await callWithCopilotModelRetry(
 				async () => {
@@ -432,7 +459,8 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 					registryKey: resolvedToolChoice.registryKey,
 				});
 				delete params.tool_choice;
-				if (rawRequestDump) rawRequestDump.body = params;
+				if (rawRequestDump && rawRequestDump.body !== params)
+					rawRequestDump.body = { ...params, input: "[Video input omitted]" };
 				options?.onStreamCreated?.();
 				const { data, response, request_id } = await client.responses
 					.create(params, { signal: requestSignal })
@@ -463,6 +491,8 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 				stream,
 				model,
 				{
+					videoReadOffered,
+					videoIds: videoReadOffered && Array.isArray(params.input) ? submittedVideoIds(params.input) : undefined,
 					onFirstToken: () => {
 						if (!firstTokenTime) firstTokenTime = Date.now();
 					},
@@ -702,6 +732,13 @@ function getOpenAIResponsesCacheSessionId(
 	return normalizeOpenAIResponsesPromptCacheKey(options?.sessionId);
 }
 
+function canSendVideo(model: Model<"openai-responses">, context: Context, baseUrl?: string): boolean {
+	return (
+		modelSupportsVideoRead(model, baseUrl) &&
+		(context.tools === undefined || context.tools.some(tool => tool.name === "video_read"))
+	);
+}
+
 /** @internal Exported for tests. */
 export function buildParams(
 	model: Model<"openai-responses">,
@@ -714,11 +751,12 @@ export function buildParams(
 	const strictResponsesPairing =
 		options?.strictResponsesPairing ??
 		(isAzureOpenAIBaseUrl(model.baseUrl ?? "") || model.provider === "github-copilot");
-	const conversationMessages = convertConversationMessages(
-		model,
-		context,
-		strictResponsesPairing,
-		providerSessionState,
+	const videoEnabled = canSendVideo(model, context, resolvedBaseUrl);
+	const conversationMessages = repairOrphanResponsesToolOutputs(
+		finalizeVideoInput(
+			convertConversationMessages(model, context, strictResponsesPairing, providerSessionState),
+			videoEnabled,
+		),
 	);
 	const messages: ResponseInput = neutralizeResponsesInputControlTokens(conversationMessages);
 
@@ -775,6 +813,7 @@ export function buildParams(
 	// TODO: openai responses has no top-level `frequency_penalty` field as of the current SDK;
 	// `StreamOptions.frequencyPenalty` is intentionally dropped for this provider.
 
+	rejectVideoReadToolChoice(mapToOpenAIResponsesToolChoice(options?.toolChoice));
 	if (context.tools) {
 		params.tools = convertTools(context.tools, supportsStrictMode(model), model);
 		if (options?.toolChoice) {
@@ -798,6 +837,10 @@ export function buildParams(
 		if (params.tools.some(t => (t as { type?: string }).type === "custom")) {
 			params.parallel_tool_calls = false;
 		}
+	}
+
+	if (videoEnabled && hasResponsesVideoItems(messages)) {
+		params.tools = [...(params.tools ?? []), { type: "video_read", execution: "client" }] as typeof params.tools;
 	}
 
 	if (options?.reasoning === "persistent") {
@@ -870,7 +913,9 @@ function convertConversationMessages(
 	let knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const shouldReplayNativeHistory = canReplayOpenAIResponsesNativeHistory(providerSessionState);
-	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform);
+	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform, {
+		preserveVideoForResponsesReplay: true,
+	});
 
 	let msgIndex = 0;
 	// Consecutive tool results are batched into one append call so every output
@@ -915,9 +960,11 @@ function convertConversationMessages(
 				msgIndex++;
 				continue;
 			}
-			const content = convertResponsesInputContent(msg.content, model.input.includes("image"));
-			if (!content) continue;
-			messages.push({ role: "user", content });
+			const content = convertResponsesInputContent(msg.content, model.input.includes("image")) ?? [];
+			if (msg.role === "user" && msg.videoReferences) {
+				content.push(...(videoInputParts(msg.videoReferences) as unknown as typeof content));
+			}
+			if (content.length) messages.push({ role: "user", content });
 		} else if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
 			const providerPayload = shouldReplayNativeHistory
@@ -952,7 +999,7 @@ function convertConversationMessages(
 	}
 	flushPendingToolResults();
 
-	return repairOrphanResponsesToolOutputs(messages);
+	return messages;
 }
 
 /**
@@ -966,6 +1013,14 @@ export function supportsFreeformApplyPatch(model: Model<"openai-responses">): bo
 	return model.applyPatchToolType === "freeform";
 }
 
+function rejectVideoReadToolChoice(choice: unknown): void {
+	if (choice && typeof choice === "object" && "name" in choice && choice.name === "video_read") {
+		throw new Error(
+			'OpenAI Responses does not support forcing "video_read" via tool_choice; it is a native client tool, not a named function choice',
+		);
+	}
+}
+
 /** @internal Exported for tests. */
 export function mapOpenAIResponsesToolChoiceForTools(
 	choice: ToolChoice | undefined,
@@ -973,6 +1028,7 @@ export function mapOpenAIResponsesToolChoiceForTools(
 	model: Model<"openai-responses">,
 ): OpenAIResponsesToolChoice {
 	const mapped = mapToOpenAIResponsesToolChoice(choice);
+	rejectVideoReadToolChoice(mapped);
 	if (!mapped || typeof mapped === "string" || mapped.type !== "function" || !supportsFreeformApplyPatch(model)) {
 		return mapped;
 	}
@@ -1016,7 +1072,7 @@ export function resolveReservedToolNames(model: Model<"openai-responses">): read
 export function convertTools(tools: Tool[], strictMode: boolean, model: Model<"openai-responses">): OpenAITool[] {
 	const allowFreeform = supportsFreeformApplyPatch(model);
 	const reserved = resolveReservedToolNames(model);
-	const declarable = reserved.length === 0 ? tools : tools.filter(tool => !reserved.includes(tool.name));
+	const declarable = tools.filter(tool => tool.name !== "video_read" && !reserved.includes(tool.name));
 	const payloads = declarable.map(tool => {
 		if (allowFreeform && tool.customFormat) {
 			return {

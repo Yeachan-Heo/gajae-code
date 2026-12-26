@@ -25,6 +25,7 @@ import {
 	hasAdjacentPrivateThinkingBlocks,
 	markThinkingPrefixInvalidated,
 } from "@gajae-code/ai/core";
+import { MAX_VIDEO_MEDIA_BYTES } from "@gajae-code/ai/video-limits";
 import type * as native from "@gajae-code/natives";
 
 function nativeSessionManager(): typeof import("@gajae-code/natives") {
@@ -2412,22 +2413,30 @@ const MEMORY_GUARD_CHECKPOINT_FILE_MAX_BYTES = 128 * 1024 * 1024;
 const MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES = 4096;
 const MEMORY_GUARD_CHECKPOINT_BLOB_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
 
-function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set(), key?: string): Set<string> {
-	const addRef = (candidate: unknown): void => {
-		if (typeof candidate === "string" && parseBlobRef(candidate)) refs.add(candidate);
+const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
+// The frame limit is decoded JPEG bytes; persistence stores the complete data URL.
+const FORK_VIDEO_FRAME_MAX_BYTES = "data:image/jpeg;base64,".length + 4 * Math.ceil(MAX_VIDEO_MEDIA_BYTES / 3);
+
+function collectCheckpointBlobRefs(
+	value: unknown,
+	refs = new Map<string, number>(),
+	key?: string,
+): Map<string, number> {
+	const addRef = (candidate: unknown, limit = FORK_BLOB_VERIFY_MAX_BYTES): void => {
+		if (typeof candidate !== "string" || !parseBlobRef(candidate)) return;
+		// A shared reference must satisfy every use, including non-audio fields.
+		refs.set(candidate, Math.min(refs.get(candidate) ?? limit, limit));
 	};
 	if (Array.isArray(value)) {
 		for (const item of value) collectCheckpointBlobRefs(item, refs, key);
 		return refs;
 	}
 	if (!value || typeof value !== "object") return refs;
-	if (isRecord(value) && value.kind === "cold_spill" && typeof value.ref === "string" && parseBlobRef(value.ref))
-		refs.add(value.ref);
+	if (isRecord(value) && value.kind === "cold_spill") addRef(value.ref);
 	if (isImageBlock(value) && key === TEXT_CONTENT_KEY) addRef(value.data);
-	if (hasImageUrl(value)) {
-		if (typeof value.image_url === "string") addRef(value.image_url);
-		else addRef(value.image_url.url);
-	}
+	const videoFrame = key === "frames" && isRecord(value) && Number.isFinite(value.timestamp_seconds);
+	addRef(mediaUrlFieldValue(value, "image_url"), videoFrame ? FORK_VIDEO_FRAME_MAX_BYTES : FORK_BLOB_VERIFY_MAX_BYTES);
+	addRef(mediaUrlFieldValue(value, "audio_url"), MAX_VIDEO_MEDIA_BYTES);
 	for (const [childKey, item] of Object.entries(value as Record<string, unknown>)) {
 		if (childKey === "data" && key !== TEXT_CONTENT_KEY) addRef(item);
 		collectCheckpointBlobRefs(item, refs, childKey);
@@ -2435,10 +2444,8 @@ function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set()
 	return refs;
 }
 
-const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
-
 function verifyForkBlobRefsBounded(value: unknown): boolean {
-	for (const ref of collectCheckpointBlobRefs(value)) {
+	for (const [ref, limit] of collectCheckpointBlobRefs(value)) {
 		const hash = parseBlobRef(ref);
 		if (!hash) return false;
 		const blobPath = path.join(getBlobsDir(), hash);
@@ -2446,7 +2453,7 @@ function verifyForkBlobRefsBounded(value: unknown): boolean {
 		try {
 			fd = fs.openSync(blobPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
 			const stat = fs.fstatSync(fd);
-			if (!stat.isFile() || stat.size > FORK_BLOB_VERIFY_MAX_BYTES) return false;
+			if (!stat.isFile() || stat.size > limit) return false;
 			const digest = crypto.createHash("sha256");
 			const chunk = Buffer.allocUnsafe(64 * 1024);
 			let offset = 0;
@@ -5628,15 +5635,35 @@ function revalidateResumeSessionIdentity(
 	return sameResumeIdentity(expected, observed) ? { kind: "valid" } : { kind: "error", reason: "identity-mismatch" };
 }
 
+const MEDIA_URL_FIELDS = ["image_url", "audio_url"] as const;
+type MediaUrlField = (typeof MEDIA_URL_FIELDS)[number];
+
+/** Identify provider transport audio data URLs so persistence can externalize and restore them losslessly. */
+function isAudioDataUrl(data: string): boolean {
+	return data.startsWith("data:audio/") && data.includes(";base64,");
+}
+
+function isExternalizableMediaDataUrl(key: string | undefined, value: string): boolean {
+	if (key === "image_url" || key === "image_url.url") return isImageDataUrl(value);
+	if (key === "audio_url" || key === "audio_url.url") return isAudioDataUrl(value);
+	return false;
+}
+
+function mediaUrlFieldValue(value: unknown, field: MediaUrlField): string | undefined {
+	if (typeof value !== "object" || value === null || !(field in value)) return undefined;
+	const raw = (value as Record<string, unknown>)[field];
+	if (typeof raw === "string") return raw;
+	if (typeof raw === "object" && raw !== null && typeof (raw as { url?: unknown }).url === "string") {
+		return (raw as { url: string }).url;
+	}
+	return undefined;
+}
+
 /**
  * Convert legacy persisted blob references in loaded entries into resident sentinels.
  * Images then materialize lazily at provider/display/export chokepoints instead of
  * pinning every historical base64 string for the lifetime of a resumed session.
  */
-function hasImageUrl(value: unknown): value is { image_url: string | { url?: string } } {
-	return typeof value === "object" && value !== null && "image_url" in value;
-}
-
 function residentizePersistedBlobRefs(value: unknown, key?: string): void {
 	if (Array.isArray(value)) {
 		for (const item of value) residentizePersistedBlobRefs(item, key);
@@ -5649,16 +5676,22 @@ function residentizePersistedBlobRefs(value: unknown, key?: string): void {
 		value.data = residentBlobSentinel("imageData", value.data) as unknown as string;
 	}
 
-	if (hasImageUrl(value)) {
-		if (typeof value.image_url === "string" && isBlobRef(value.image_url)) {
-			value.image_url = residentBlobSentinel("imageUrl", value.image_url) as unknown as string;
+	const record = value as Record<string, unknown>;
+	for (const field of MEDIA_URL_FIELDS) {
+		if (!(field in record)) continue;
+		const raw = record[field];
+		if (typeof raw === "string" && isBlobRef(raw)) {
+			record[field] = residentBlobSentinel("imageUrl", raw) as unknown as string;
 		} else if (
-			typeof value.image_url === "object" &&
-			value.image_url !== null &&
-			typeof value.image_url.url === "string" &&
-			isBlobRef(value.image_url.url)
+			typeof raw === "object" &&
+			raw !== null &&
+			typeof (raw as { url?: unknown }).url === "string" &&
+			isBlobRef((raw as { url: string }).url)
 		) {
-			value.image_url.url = residentBlobSentinel("imageUrl", value.image_url.url) as unknown as string;
+			(raw as { url: string }).url = residentBlobSentinel(
+				"imageUrl",
+				(raw as { url: string }).url,
+			) as unknown as string;
 		}
 	}
 
@@ -6524,10 +6557,10 @@ function residentBlobMissingPlaceholder(error: ResidentBlobMissingError): string
 
 function externalizeResidentValueSync(obj: unknown, stores: ResidentBlobStores, key?: string): unknown {
 	if (typeof obj !== "object" || obj === null) {
-		if (typeof obj === "string" && obj.length >= BLOB_EXTERNALIZE_THRESHOLD) {
-			if (key === "image_url" && isImageDataUrl(obj))
+		if (typeof obj === "string") {
+			if (isExternalizableMediaDataUrl(key, obj))
 				return residentBlobSentinel("imageUrl", externalizeImageDataUrlSync(stores.imageStore, obj));
-			if (shouldExternalizeResidentString(key))
+			if (obj.length >= BLOB_EXTERNALIZE_THRESHOLD && shouldExternalizeResidentString(key))
 				return residentBlobSentinel("text", stores.textStore.putOwnedSync(Buffer.from(obj, "utf8")).ref);
 		}
 		return obj;
@@ -7443,7 +7476,7 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 	if (obj === null || obj === undefined) return obj;
 
 	if (typeof obj === "string") {
-		if ((key === "image_url" || key === "image_url.url") && isImageDataUrl(obj)) {
+		if (isExternalizableMediaDataUrl(key, obj)) {
 			return externalizeImageDataUrl(blobStore, obj);
 		}
 
@@ -7497,27 +7530,27 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 				return [
 					(async () => {
 						if (
-							childKey === "image_url" &&
+							MEDIA_URL_FIELDS.includes(childKey as MediaUrlField) &&
 							typeof value === "object" &&
 							value !== null &&
 							typeof (value as { url?: unknown }).url === "string"
 						) {
-							let imageUrlChanged = false;
-							const imageUrlEntries = await Promise.all(
-								Object.entries(value).map(async ([imageUrlKey, imageUrlValue]) => {
-									const persistenceKey = imageUrlKey === "url" ? "image_url.url" : imageUrlKey;
-									const newImageUrlValue = await truncateForPersistence(
-										imageUrlValue,
+							let mediaUrlChanged = false;
+							const mediaUrlEntries = await Promise.all(
+								Object.entries(value).map(async ([mediaUrlKey, mediaUrlValue]) => {
+									const persistenceKey = mediaUrlKey === "url" ? `${childKey}.url` : mediaUrlKey;
+									const newMediaUrlValue = await truncateForPersistence(
+										mediaUrlValue,
 										blobStore,
 										persistenceKey,
 									);
-									if (newImageUrlValue !== imageUrlValue) imageUrlChanged = true;
-									return [imageUrlKey, newImageUrlValue] as const;
+									if (newMediaUrlValue !== mediaUrlValue) mediaUrlChanged = true;
+									return [mediaUrlKey, newMediaUrlValue] as const;
 								}),
 							);
-							if (imageUrlChanged) {
+							if (mediaUrlChanged) {
 								changed = true;
-								return [childKey, Object.fromEntries(imageUrlEntries)] as const;
+								return [childKey, Object.fromEntries(mediaUrlEntries)] as const;
 							}
 						}
 						const newValue = await truncateForPersistence(value, blobStore, childKey);
@@ -7572,7 +7605,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 	if (obj === null || obj === undefined) return obj;
 
 	if (typeof obj === "string") {
-		if ((key === "image_url" || key === "image_url.url") && isImageDataUrl(obj)) {
+		if (isExternalizableMediaDataUrl(key, obj)) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
@@ -7614,21 +7647,21 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 				continue;
 			}
 			if (
-				childKey === "image_url" &&
+				MEDIA_URL_FIELDS.includes(childKey as MediaUrlField) &&
 				typeof value === "object" &&
 				value !== null &&
 				typeof (value as { url?: unknown }).url === "string"
 			) {
-				let imageUrlChanged = false;
-				const imageUrlEntries = Object.entries(value).map(([imageUrlKey, imageUrlValue]) => {
-					const persistenceKey = imageUrlKey === "url" ? "image_url.url" : imageUrlKey;
-					const newImageUrlValue = truncateForPersistenceSync(imageUrlValue, blobStore, persistenceKey);
-					if (newImageUrlValue !== imageUrlValue) imageUrlChanged = true;
-					return [imageUrlKey, newImageUrlValue] as const;
+				let mediaUrlChanged = false;
+				const mediaUrlEntries = Object.entries(value).map(([mediaUrlKey, mediaUrlValue]) => {
+					const persistenceKey = mediaUrlKey === "url" ? `${childKey}.url` : mediaUrlKey;
+					const newMediaUrlValue = truncateForPersistenceSync(mediaUrlValue, blobStore, persistenceKey);
+					if (newMediaUrlValue !== mediaUrlValue) mediaUrlChanged = true;
+					return [mediaUrlKey, newMediaUrlValue] as const;
 				});
-				if (imageUrlChanged) {
+				if (mediaUrlChanged) {
 					changed = true;
-					entries.push([childKey, Object.fromEntries(imageUrlEntries)]);
+					entries.push([childKey, Object.fromEntries(mediaUrlEntries)]);
 					continue;
 				}
 			}
@@ -20680,7 +20713,7 @@ export class SessionManager {
 		const transcriptRelativePath = memoryGuardParticipantRelativePath(sessionId, "transcript.jsonl");
 		const blobRootRelativePath = memoryGuardParticipantRelativePath(sessionId, "blobs");
 		const blobManifestRelativePath = memoryGuardParticipantRelativePath(sessionId, "blob-manifest.json");
-		const refs = [...collectCheckpointBlobRefs(entries)].sort();
+		const refs = [...collectCheckpointBlobRefs(entries).keys()].sort();
 		if (refs.length > MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES)
 			throw new Error("memory_guard_checkpoint_blob_count_exceeded");
 		const blobManifestEntries: MemoryGuardCheckpointBlobManifestEntryV1[] = [];
@@ -27966,7 +27999,7 @@ export class SessionManager {
 			if (memoryGuardSha256Hex(blobData) !== entry.sha256) return { kind: "blocked", reason: "blob-hash-mismatch" };
 			checkpointBlobs.set(entry.sha256, Buffer.from(blobData));
 		}
-		for (const ref of collectCheckpointBlobRefs(transcriptEntries)) {
+		for (const ref of collectCheckpointBlobRefs(transcriptEntries).keys()) {
 			const hash = parseBlobRef(ref);
 			if (!hash || !checkpointBlobs.has(hash)) return { kind: "blocked", reason: "blob-manifest-mismatch" };
 		}

@@ -726,6 +726,7 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 				const redactedText = takeRedactedTextRun(textRun);
 				if (redactedText !== undefined) lines.push(redactedText);
 			}
+			if (msg.role === "user" && msg.videoReferences?.length) lines.push("[Video attached]");
 			lines.push("\n");
 		} else if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
@@ -843,6 +844,7 @@ export function formatSessionDumpText(options: FormatSessionDumpTextOptions): st
 				if (file.image) {
 					lines.push("[Image attached]");
 				}
+				if (file.video) lines.push("[Video attached]");
 				lines.push("</file>\n");
 			}
 			lines.push("\n");

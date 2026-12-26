@@ -55,6 +55,7 @@ export function pruneStaleFileMentions(
 				file.pruned = true;
 				file.image = undefined;
 				file.lineCount = undefined;
+				// Keep file.video: the body was superseded, but the attachment reference remains valid.
 				mutated = true;
 			}
 		}

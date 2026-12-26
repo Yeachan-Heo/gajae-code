@@ -474,11 +474,13 @@ function convertMessages(
 }
 
 function convertTools(tools: Tool[]): OpenAITool[] {
-	return tools.map(tool => ({
-		type: "function",
-		name: tool.name,
-		description: tool.description || "",
-		parameters: sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool))),
-		strict: false,
-	}));
+	return tools
+		.filter(tool => tool.name !== "video_read")
+		.map(tool => ({
+			type: "function",
+			name: tool.name,
+			description: tool.description || "",
+			parameters: sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool))),
+			strict: false,
+		}));
 }

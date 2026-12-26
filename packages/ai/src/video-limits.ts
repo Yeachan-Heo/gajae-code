@@ -1,0 +1,96 @@
+import type { ImageContent, Message, VideoReadMediaWireOutput } from "./types";
+
+export const MAX_VIDEO_INLINE_BYTES = 512 * 1024 * 1024 - 1;
+export const MAX_VIDEO_FRAMES = 16_384;
+export const MAX_VIDEO_MEDIA_BYTES = 50 * 1024 * 1024;
+export const VIDEO_LIMIT_DIAGNOSTIC = "Inline media limit exceeded. Try a shorter interval or smaller frames.";
+
+// The aggregate limit includes URL prefixes and base64 padding, unlike the decoded image limit.
+export class VideoMediaBudget {
+	#remaining = MAX_VIDEO_INLINE_BYTES;
+	#remainingAudio = 64 * 1024 * 1024;
+
+	get remainingInlineBytes(): number {
+		return this.#remaining;
+	}
+
+	get remainingAudioBytes(): number {
+		return this.#remainingAudio;
+	}
+
+	consume(url: string, audio = false): boolean {
+		if (typeof url !== "string" || !url.startsWith(audio ? "data:audio/" : "data:image/")) return false;
+		const prefix = url.indexOf(",");
+		if (prefix < 0 || !url.slice(0, prefix).endsWith(";base64")) return false;
+		const length = url.length - prefix - 1;
+		const decoded = Math.floor((length * 3) / 4) - (url.endsWith("==") ? 2 : url.endsWith("=") ? 1 : 0);
+		if (decoded <= 0 || decoded > MAX_VIDEO_MEDIA_BYTES || url.length > this.#remaining) return false;
+		if (audio) {
+			// OpenAI additionally caps each encoded audio URL and the request's decoded soundtrack.
+			if (url.length > MAX_VIDEO_MEDIA_BYTES || decoded > this.#remainingAudio) return false;
+			this.#remainingAudio -= decoded;
+		}
+		this.#remaining -= url.length;
+		return true;
+	}
+
+	/** A read is atomic: its frames and soundtrack must fit together or become one diagnostic. */
+	consumeRead(output: VideoReadMediaWireOutput): boolean {
+		const frames = output.frames ?? [];
+		if (!Array.isArray(frames) || frames.length > MAX_VIDEO_FRAMES || (!frames.length && !output.audio)) return false;
+		const before = this.#remaining;
+		if (
+			frames.some(frame => !this.consume(frame?.image_url)) ||
+			(output.audio && !this.consume(output.audio.audio_url, true))
+		) {
+			this.#remaining = before;
+			return false;
+		}
+		return true;
+	}
+}
+
+/** Count the active branch only. Never charge a session for a prior session's reads. */
+export function getVideoMediaBudget(
+	messages: readonly (Message | { role: string; files?: { image?: ImageContent }[]; providerPayload?: unknown })[],
+): VideoMediaBudget {
+	let budget = new VideoMediaBudget();
+	for (const message of messages) {
+		const history =
+			"providerPayload" in message
+				? (message.providerPayload as
+						| { type?: string; dt?: boolean; items?: Record<string, unknown>[] }
+						| undefined)
+				: undefined;
+		if (history?.type === "openaiResponsesHistory" && Array.isArray(history.items)) {
+			if (message.role === "assistant" && !history.dt) budget = new VideoMediaBudget();
+			for (const item of history.items) {
+				if (item.type === "video_read_call_output" && item.output && typeof item.output === "object")
+					budget.consumeRead(item.output as VideoReadMediaWireOutput);
+				for (const parts of [item.content, item.output]) {
+					if (!Array.isArray(parts)) continue;
+					for (const part of parts) {
+						if (typeof part?.image_url === "string") budget.consume(part.image_url);
+						if (typeof part?.audio_url === "string") budget.consume(part.audio_url, true);
+					}
+				}
+			}
+			continue;
+		}
+		if ("providerMetadata" in message && message.providerMetadata?.type === "video_read") {
+			const { output } = message.providerMetadata;
+			if (typeof output !== "string") budget.consumeRead(output);
+		}
+		if ("content" in message && Array.isArray(message.content)) {
+			for (const part of message.content) {
+				if (part.type === "image") budget.consume(`data:${part.mimeType};base64,${part.data}`);
+			}
+		}
+		if (message.role === "fileMention" && "files" in message) {
+			for (const file of message.files ?? []) {
+				if (file.image) budget.consume(`data:${file.image.mimeType};base64,${file.image.data}`);
+			}
+		}
+	}
+	return budget;
+}

@@ -28,6 +28,7 @@ export const ModelCompatSchema = z.object({
 	supportsResponsesSessionAffinity: z.boolean().optional(),
 	supportsServiceTier: z.boolean().optional(),
 	supportsUltrafastTier: z.boolean().optional(),
+	supportsVideoRead: z.boolean().optional(),
 	supportsMultipleSystemMessages: z.boolean().optional(),
 	supportsReasoningEffort: z.boolean().optional(),
 	reasoningEffortMap: ReasoningEffortMapSchema.optional(),

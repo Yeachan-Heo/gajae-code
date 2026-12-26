@@ -135,6 +135,7 @@ import type {
 	Usage,
 	UsageReport,
 	UserMessage,
+	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
@@ -147,9 +148,11 @@ import {
 	isSqliteError,
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
+	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
+	modelSupportsVideoAttachments,
 	modelsAreEqual,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
@@ -621,6 +624,7 @@ import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { prepareCodexVideo } from "../utils/video-read";
 import {
 	buildWorkflowIntentDiff,
 	WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
@@ -1516,6 +1520,8 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Explicit local video attachments, separate from provider-independent content. */
+	videoReferences?: VideoReferenceContent[];
 	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
 	inputRewritten?: true;
 	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
@@ -2868,6 +2874,7 @@ interface BackgroundIrcExchange {
 }
 type QueuedFollowUpOwner = { cancel(): boolean };
 type QueueFollowUpOptions = {
+	videoReferences?: VideoReferenceContent[];
 	forceOneAtATime?: boolean;
 	claimsGenuineUserIntent?: boolean;
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
@@ -5511,6 +5518,7 @@ export class AgentSession {
 	#getMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
 	#reloadSshTool: (() => Promise<AgentTool | null>) | undefined;
 	#requestedToolNames: ReadonlySet<string> | undefined;
+	#videoReadExplicitlyDisabled = false;
 	#baseSystemPrompt: string[];
 	#initialWorkspaceTree: WorkspaceTree | undefined;
 	#skipIgnoreFiles: boolean;
@@ -16476,7 +16484,7 @@ export class AgentSession {
 	getToolForExecution(name: string, options?: { nestedToolScope?: NestedToolScope }): AgentTool | undefined {
 		if (!this.#isStrictToolInvocationAllowed(name)) return undefined;
 		const tool = this.getToolByName(name);
-		if (!tool) return undefined;
+		if (!tool || (name === "video_read" && !this.#canAttachVideo())) return undefined;
 		const prepared = this.#prepareToolForExecution(tool);
 		const scope = options?.nestedToolScope;
 		return scope ? this.#wrapNestedToolForTtsr(prepared, scope, name) : prepared;
@@ -17382,10 +17390,59 @@ export class AgentSession {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
+	#allowsVideoRead(model: Model | undefined): boolean {
+		const tool = this.#toolRegistry.get("video_read");
+		return (
+			!!tool &&
+			this.#builtinToolIdentities.has(tool) &&
+			(this.#requestedToolNames?.has(tool.name) ?? true) &&
+			modelSupportsVideoAttachments(model) &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined()
+		);
+	}
+
+	#canAttachVideo(): boolean {
+		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
+	}
+
+	// Select the transport only after the model-selection fence and admission. In
+	// particular a slow first decode must not let a later follow-up start the run.
+	async #prepareVideoAttachments(
+		refs: VideoReferenceContent[],
+		signal?: AbortSignal,
+	): Promise<VideoReferenceContent[] | undefined> {
+		if (!this.#canAttachVideo()) return undefined;
+		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		const prepared: VideoReferenceContent[] = [];
+		for (const ref of refs) {
+			this.#assertPromptAdmissionFence(fence);
+			prepared.push(
+				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareCodexVideo(ref, fence.signal)),
+			);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
+	#toolNamesForModel(model: Model | undefined): string[] {
+		const names = this.getActiveToolNames().filter(name => name !== "video_read");
+		if (!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model)) names.push("video_read");
+		return names;
+	}
+
 	async #prepareDefaultModelSelectionPrompt(model: Model): Promise<string[] | undefined> {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		if (!this.getActiveToolNames().includes("edit")) return undefined;
-		const built = await this.#rebuildSystemPrompt(this.getActiveToolNames(), this.#toolRegistry, model);
+		const names = this.#toolNamesForModel(model);
+		if (!names.includes("edit") && !names.includes("video_read") && !this.#canAttachVideo()) return undefined;
+		const built = await this.#rebuildSystemPrompt(names, this.#toolRegistry, model);
 		return built.systemPrompt;
 	}
 
@@ -17431,7 +17488,8 @@ export class AgentSession {
 				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
 				tools: omittedHostTools,
 			});
-		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
+		if (this.getActiveToolNames().includes("edit") || this.#toolRegistry.has("video_read"))
+			await this.refreshBaseSystemPrompt();
 	}
 
 	/** Whether the current context has committed persisted, constructor, or caller MCP selection authority. */
@@ -18046,6 +18104,7 @@ export class AgentSession {
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const name of toolNames) {
+			if (name === "video_read" && !this.#allowsVideoRead(this.model)) continue;
 			const tool = this.#toolRegistry.get(name);
 			if (tool) {
 				tools.push(tool);
@@ -18306,8 +18365,10 @@ export class AgentSession {
 				}
 			}
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
-				if (appliedRevision !== undefined) this.#commitExplicitMCPToolSelectionAuthority();
-				else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
+				if (appliedRevision !== undefined) {
+					this.#videoReadExplicitlyDisabled = !toolNames.some(name => name.toLowerCase() === "video_read");
+					this.#commitExplicitMCPToolSelectionAuthority();
+				} else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
 			}
 		} catch (error) {
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
@@ -21255,6 +21316,11 @@ export class AgentSession {
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
+		const videoReferences =
+			!options?.synthetic && options?.attribution !== "agent" && options?.videoReferences?.length
+				? options.videoReferences
+				: undefined;
+		if (videoReferences && !text.trim()) text = "[Video]";
 		const hasUsableImage =
 			options?.images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
 		if (typeof text !== "string" || (text.trim().length === 0 && !hasUsableImage))
@@ -21272,9 +21338,10 @@ export class AgentSession {
 		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
-			const invocation = claimsGenuineUserIntent
-				? this.resolvePromptSkillInvocation(text, options?.images)
-				: undefined;
+			const invocation =
+				claimsGenuineUserIntent && !videoReferences
+					? this.resolvePromptSkillInvocation(text, options?.images)
+					: undefined;
 			if (invocation) {
 				const sessionId = this.sessionManager.getSessionId();
 				let promptAdmissionFence: PromptAdmissionFence = {
@@ -21419,6 +21486,7 @@ export class AgentSession {
 				let queued: QueuedFollowUpOwner;
 				try {
 					queued = await this.#queueSteer(expandedText, options?.images, {
+						videoReferences,
 						claimsGenuineUserIntent,
 						forceOneAtATime: true,
 						expectedPromptHandle: pending.forcedRun,
@@ -21456,6 +21524,7 @@ export class AgentSession {
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			const queued = await this.#queueSteer(expandedText, options?.images, {
+				videoReferences,
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
 				reservationSignal: pending ? admissionSignal : options.preflightSignal,
@@ -21486,12 +21555,14 @@ export class AgentSession {
 			const queued =
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+							videoReferences,
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
 							reservationSignal,
 							onQueuedAfterAdmission,
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
+							videoReferences,
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
 							reservationSignal,
@@ -21525,12 +21596,14 @@ export class AgentSession {
 					const queued =
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+									videoReferences,
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
 									reservationSignal,
 									onQueuedAfterAdmission,
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
+									videoReferences,
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
 									reservationSignal,
@@ -21552,6 +21625,9 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+				const attached = videoReferences
+					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
+					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -21561,6 +21637,7 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
+							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -22229,11 +22306,29 @@ export class AgentSession {
 									recentlyShownPaths.add(resolveReadPath(resolved, cwd));
 							}
 						}
-						fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
-							autoResizeImages: this.settings.get("images.autoResize"),
-							maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
-							recentlyShownPaths,
-						});
+						fileMentionMessages = await generateFileMentionMessages(
+							fileMentions,
+							cwd,
+							{
+								autoResizeImages: this.settings.get("images.autoResize"),
+								maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
+								recentlyShownPaths,
+							},
+							promptMessage.role === "user" && promptMessage.attribution !== "agent" && this.#canAttachVideo(),
+						);
+						if (modelSupportsCodexVideoFrames(this.model)) {
+							for (const mention of fileMentionMessages) {
+								if (mention.role !== "fileMention") continue;
+								for (const file of mention.files) {
+									if (file.video)
+										file.video = await this.#awaitPromptPreflight(
+											generation,
+											preflightSignal,
+											prepareCodexVideo(file.video, preflightSignal),
+										);
+								}
+							}
+						}
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and
@@ -22811,10 +22906,13 @@ export class AgentSession {
 		}
 	}
 
+	#videoSteerTail?: Promise<void>;
+
 	async #queueSteer(
 		text: string,
 		images?: ImageContent[],
 		options?: {
+			videoReferences?: VideoReferenceContent[];
 			claimsGenuineUserIntent?: boolean;
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -22842,9 +22940,46 @@ export class AgentSession {
 		});
 		assertImagePlaceholdersHavePayload(text, images);
 		const displayText = text || (images && images.length > 0 ? "[Image]" : "");
+		// Keep steer order while an earlier video is decoding. Steers must still be
+		// able to interrupt the current run independently of the follow-up queue.
+		let videoReferences: VideoReferenceContent[] | undefined;
+		const prior = this.#videoSteerTail;
+		if (prior || options?.videoReferences) {
+			const ready = Promise.withResolvers<void>();
+			this.#videoSteerTail = ready.promise;
+			const sessionId = this.sessionId;
+			const cancellation = this.#promptPreflightCancellationGeneration;
+			try {
+				if (prior) await prior;
+				if (
+					options?.reservationSignal?.aborted ||
+					sessionId !== this.sessionId ||
+					cancellation !== this.#promptPreflightCancellationGeneration
+				)
+					throw promptPreflightCancelledError();
+				if (options?.videoReferences)
+					videoReferences = await this.#prepareVideoAttachments(
+						options.videoReferences,
+						options.reservationSignal,
+					);
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: options?.allowDuringSessionTransition,
+					allowCancelAndSubmit: options?.allowCancelAndSubmit,
+				});
+			} finally {
+				if (this.#videoSteerTail === ready.promise) this.#videoSteerTail = undefined;
+				ready.resolve();
+			}
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			...(videoReferences ? { videoReferences } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -22996,7 +23131,12 @@ export class AgentSession {
 		assertImagePlaceholdersHavePayload(text, images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), options);
 	}
 
@@ -23012,7 +23152,12 @@ export class AgentSession {
 		assertImagePlaceholdersHavePayload(text, images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		return this.#queueFollowUpAfterReservation(
 			message,
 			text || (images && images.length > 0 ? "[Image]" : ""),
@@ -23151,6 +23296,11 @@ export class AgentSession {
 					undefined,
 					transitionGeneration,
 				);
+			}
+			if (options?.videoReferences && message.role === "user") {
+				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
+				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				if (refs) message.videoReferences = refs;
 			}
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
@@ -33143,6 +33293,17 @@ export class AgentSession {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
+		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
+		if (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		) {
+			const tools = this.#toolNamesForModel(model)
+				.map(name => this.#toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => !!tool);
+			this.#setGuardedAgentTools(tools);
+			this.#invalidateDiscoveryCaches();
+		}
 	}
 
 	#setModelWithProviderSessionReset(model: Model | undefined): void {

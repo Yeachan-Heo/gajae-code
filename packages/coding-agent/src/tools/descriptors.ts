@@ -520,6 +520,8 @@ const loaders: Record<string, Loader> = {
 	report_metric: _session =>
 		cached("report_metric", () => import("./report-metric")).then(module => module.reportMetricTool),
 	resolve: session => cached("resolve", () => import("./resolve")).then(module => new module.ResolveTool(session)),
+	video_read: session =>
+		cached("video_read", () => import("./video-read")).then(module => new module.VideoReadTool(session)),
 };
 
 function descriptor(spec: DescriptorSpec): ToolDescriptor {
@@ -610,6 +612,7 @@ const names: Array<[name: string, label: string, summary: string | undefined, lo
 		["goal", "Goal", undefined, "essential"],
 		["move_session", "Move Session", undefined, "essential"],
 		["report_issue", "Report Issue", "Record a tool that behaved inconsistently with its description", "essential"],
+		["video_read", "Video Read", "Inspect metadata, frames, and audio segments from attached videos", "essential"],
 	];
 
 const sessionDescriptions: Readonly<Record<string, ToolDescriptorMetadata["descriptionForSession"]>> = {
