@@ -1516,6 +1516,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			sessionCwd: this.session.cwd,
 			sessionAgentDir,
+			settings: this.session.settings,
 		};
 		command = await expandInternalUrls(command, {
 			...internalUrlOptions,

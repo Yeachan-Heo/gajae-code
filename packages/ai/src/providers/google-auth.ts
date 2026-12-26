@@ -18,6 +18,7 @@ import { Buffer } from "node:buffer";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { $credentialEnv, $envpos, getTrustedHomeDir, isEnoent, logger } from "@gajae-code/utils";
+import { credentialHelperCwd } from "../agent-cli-cwd";
 import type { FetchImpl } from "../types";
 
 const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -471,7 +472,7 @@ async function readSubjectTokenFromExecutable(
 	if (impersonated) env.GOOGLE_EXTERNAL_ACCOUNT_IMPERSONATED_EMAIL = impersonated;
 	if (output_file) env.GOOGLE_EXTERNAL_ACCOUNT_OUTPUT_FILE = output_file;
 
-	const proc = Bun.spawn(argv, { env, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+	const proc = Bun.spawn(argv, { cwd: credentialHelperCwd(), env, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
 	const timeout = setTimeout(() => proc.kill(), timeout_millis ?? DEFAULT_EXECUTABLE_TIMEOUT_MS);
 	let stdout: string;
 	try {
