@@ -5536,10 +5536,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(preferredCredentialProvider && reconciled.model.provider !== preferredCredentialProvider)
 			) {
 				const enabledPatterns = settings.get("enabledModels");
+				const previous = model;
+				const isPreviousModel = (candidate: Model<Api>) =>
+					candidate.provider === previous.provider && candidate.id === previous.id;
 				if (
-					enabledPatterns &&
-					enabledPatterns.length > 0 &&
-					modelRegistry.find(model.provider, model.id, credentialSessionId)
+					enabledPatterns?.length &&
+					modelRegistry.getAvailable(credentialSessionId).some(isPreviousModel) &&
+					!reconciledAllowedModels.some(isPreviousModel)
 				) {
 					throw new Error(
 						"Recovered session model is no longer allowed by the durable enabledModels policy before session publication.",
@@ -5564,8 +5567,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			} else {
 				thinkingLevel = resolveThinkingLevelForModel(
 					model,
-					defaultRoleSpec.explicitThinkingLevel
-						? defaultRoleSpec.thinkingLevel
+					reconciled.explicitThinkingLevel
+						? reconciled.thinkingLevel
 						: hasExplicitDefaultThinkingLevel
 							? settings.get("defaultThinkingLevel")
 							: (model.thinking?.defaultLevel ?? settings.get("defaultThinkingLevel")),

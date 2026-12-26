@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { Agent } from "@gajae-code/agent-core";
-import type { Api, AssistantMessage, Model } from "@gajae-code/ai";
+import { type Api, type AssistantMessage, Effort, type Model } from "@gajae-code/ai";
 import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
 import type { AuthCredentialSelector } from "@gajae-code/ai/core";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
@@ -382,6 +382,41 @@ describe("SDK model-profile materialization recovery", () => {
 	});
 
 	for (const resumeModelBehavior of [undefined, "useCurrentDefault"] as const) {
+		it(`uses the selected successor's effort after provider reconciliation (${resumeModelBehavior ?? "keepSessionModel"})`, async () => {
+			const oldHead = model("old-head");
+			const oldChain = [selector(oldHead)];
+			const newChain = [`${selector(model("new-head"))}:low`, `${selector(model("new-fallback"))}:high`];
+			const settings = recoverySettings(
+				resumeModelBehavior ? { "session.resumeModelBehavior": resumeModelBehavior } : {},
+			);
+			const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+			const config = testProviderConfig();
+			const opened = await createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
+				extensions: [
+					api => {
+						api.registerProvider(PROVIDER, {
+							...config,
+							models: config.models
+								?.filter(entry => entry.id !== "new-head")
+								.map(entry => ({
+									...entry,
+									reasoning: true,
+									thinking: {
+										minLevel: Effort.Minimal,
+										maxLevel: Effort.High,
+										mode: "effort",
+										defaultLevel: Effort.Low,
+									},
+								})),
+						});
+					},
+				],
+			});
+			sessions.push(opened);
+			expect(opened.model?.id).toBe("new-fallback");
+			expect(opened.thinkingLevel).toBe(Effort.High);
+		});
+
 		it(`rebinds receipt recovery to a reconciled extension model registration (${resumeModelBehavior ?? "keepSessionModel"})`, async () => {
 			const oldHead = model("old-head");
 			const newHead = model("new-head");
