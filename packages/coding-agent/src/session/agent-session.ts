@@ -30231,6 +30231,7 @@ export class AgentSession {
 		const observedAtRequest = clearsProfile ? readDurableModelProfileOwnership(this.settings) : undefined;
 		const expectedMutationRevision = this.#defaultModelSelectionMutationRevision;
 		let committedOwnership: DurableModelProfileOwnership | undefined;
+		let sessionDefaultCommitted = false;
 		const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 		this.#assertRecoveryPublicationSafe();
 		if (options?.signal?.aborted) return;
@@ -30388,6 +30389,8 @@ export class AgentSession {
 					}
 					throw promotion.error ?? new Error("Preserved model selection was superseded before session promotion");
 				}
+				// The staged resume default is now in the transcript; later failures are committed.
+				sessionDefaultCommitted = true;
 				this.#defaultFallbackController = undefined;
 				this.#defaultFallbackExhaustedLastTurn = false;
 			}
@@ -30448,13 +30451,13 @@ export class AgentSession {
 			}
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 		} catch (error) {
-			if (committedOwnership) {
+			if (committedOwnership || sessionDefaultCommitted) {
 				void this.dispose().catch(disposalError =>
 					logger.warn("Committed model teardown failed", { error: String(disposalError) }),
 				);
 				throw new ModelProfileApplyCommittedError(
 					`${model.provider}/${model.id}`,
-					committedOwnership.version,
+					committedOwnership?.version,
 					error,
 				);
 			}

@@ -669,10 +669,13 @@ export class SdkPreferenceControls {
 		if (error instanceof ModelProfileApplyCommittedError)
 			return {
 				scope,
-				durability: this.#settings.canPersistDurableConfig() ? "persisted" : "session",
+				durability:
+					error.committedVersion !== undefined && this.#settings.canPersistDurableConfig()
+						? "persisted"
+						: "session",
 				applied: false,
 				application: "committed-unapplied",
-				committedVersion: error.committedVersion,
+				...(error.committedVersion !== undefined ? { committedVersion: error.committedVersion } : {}),
 			};
 		if (error instanceof DefaultModelSelectionRecoveryError)
 			return {

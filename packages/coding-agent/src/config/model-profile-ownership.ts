@@ -689,11 +689,13 @@ export class ModelProfileApplyCommittedError extends Error {
 
 	constructor(
 		readonly profileName: string,
-		readonly committedVersion: number,
+		readonly committedVersion: number | undefined,
 		cause: unknown,
 	) {
 		super(
-			`Model-profile ownership for "${profileName}" was durably committed at version ${committedVersion}, but could not be applied. The requesting session is fail-closed; the durable version was not compensated.`,
+			committedVersion === undefined
+				? `The session default for "${profileName}" was committed but could not be fully applied. The requesting session is fail-closed.`
+				: `Model-profile ownership for "${profileName}" was durably committed at version ${committedVersion}, but could not be applied. The requesting session is fail-closed; the durable version was not compensated.`,
 			{ cause },
 		);
 		this.name = "ModelProfileApplyCommittedError";

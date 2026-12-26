@@ -19430,7 +19430,7 @@ export class SessionManager {
 				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
 				explicitHead: true,
 				cleared: options.configuredDefaultChain.length === 0,
-				selectionThinkingLevel: thinkingLevel ?? null,
+				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
 			};
 			entryIds.set(chainEntry.id, chainEntry);
 			entries.push(chainEntry);

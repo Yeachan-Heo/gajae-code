@@ -3956,6 +3956,46 @@ describe("SDK preference controls", () => {
 		expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(plannerRevision);
 	});
 
+	it("preserves profile role entry tokens across a configured binding reapplication", async () => {
+		const f = await fixture(true, true, undefined, { modelRoles: { default: "fixture/first:high" } });
+		await expect(f.controls.selectProfile({ name: profile.name, scope: "session" })).resolves.toMatchObject({
+			profileId: profile.name,
+			scope: "session",
+			applied: true,
+		});
+		const plannerRevision = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+		expect(plannerRevision).toBeDefined();
+		expect(f.settings.getOverride("task.agentModelOverrides")?.planner).toBe("fixture/nested/second:high");
+		f.registry.applyConfiguredModelBindings(f.settings);
+		expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(plannerRevision);
+		expect(f.settings.getOverride("task.agentModelOverrides")?.planner).toBe("fixture/nested/second:high");
+		await f.session.newSession();
+		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.settings.getOverride("task.agentModelOverrides")?.planner).toBeUndefined();
+		expect(f.session.getAgentModelOverrides().planner).toBeUndefined();
+		expect(f.settings.getOverride("modelRoles")).toMatchObject({ default: "fixture/first:high" });
+	});
+
+	it("reports a preserved session selection as committed-unapplied when post-promotion refresh fails", async () => {
+		const f = await fixture();
+		vi.spyOn(f.session, "recordModelSelectionUsage").mockImplementationOnce(() => {
+			throw new Error("post-promotion failure");
+		});
+		const result = await f.controls.selectModel({
+			provider: "fixture",
+			modelId: second.id,
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(result).toMatchObject({
+			scope: "session",
+			durability: "session",
+			applied: false,
+			application: "committed-unapplied",
+		});
+		expect(f.session.sessionLifecycle.disposed).toBe(true);
+	});
+
 	it("completes a fresh-audit restart after a preserved pick and restores the global profile, seed and admission", async () => {
 		const f = await fixture(true);
 		await preparePreservedProfileRestoreFixture(f);
@@ -5287,6 +5327,59 @@ describe("SDK preference controls", () => {
 			await session.dispose();
 			await manager.close();
 			await settings.close();
+		}
+	});
+
+	it("keeps an unset preserved thinking level distinct from an explicit off on resume", async () => {
+		const f = await fixture(true);
+		const alwaysOn: Model = {
+			...first,
+			id: "claude-opus-5-5",
+			name: "Always On Opus",
+			thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+		};
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, alwaysOn]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, alwaysOn]);
+		f.settings.set("defaultThinkingLevel", Effort.High);
+		await f.settings.flush();
+		const manager = SessionManager.create(f.cwd, path.join(f.root, "thinking-sessions"));
+		manager.appendMessage({ role: "user", content: "fixture transcript", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "fixture-key",
+				initialState: { model: first, systemPrompt: ["Test"], tools: [] },
+			}),
+			sessionManager: manager,
+			settings: f.settings,
+			modelRegistry: f.registry,
+			providerSessionId: "stable-sdk-fixture-id",
+		});
+		f.sessions.push(session);
+		expect(session.thinkingLevel).toBeUndefined();
+		await session.setModelTemporary(alwaysOn, undefined, {
+			persistAsSessionDefault: true,
+			cause: "user-selection",
+			preserveGlobalProfile: true,
+		});
+		expect(session.thinkingLevel).toBeUndefined();
+		const chainEntry = manager.getBranch().findLast(entry => entry.type === "configured_model_chain");
+		expect(chainEntry).toMatchObject({
+			identity: "session-local-preserved-global-profile",
+			entries: ["fixture/claude-opus-5-5"],
+		});
+		expect(chainEntry !== undefined && "selectionThinkingLevel" in chainEntry).toBe(false);
+		const sessionFile = session.sessionFile;
+		if (!sessionFile) throw new Error("Expected durable session file");
+		await manager.flush();
+		const reopened = await reopenSession(f, sessionFile);
+		try {
+			expect(reopened.session.model).toMatchObject({ provider: "fixture", id: "claude-opus-5-5" });
+			expect(reopened.session.thinkingLevel).toBe(Effort.High);
+		} finally {
+			await reopened.session.dispose();
+			await reopened.manager.close();
+			await reopened.settings.close();
 		}
 	});
 

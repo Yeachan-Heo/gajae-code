@@ -223,8 +223,13 @@ export class ModelBindingsApplier {
 			lastApplied.set(key, this.#clone(appliedValue)!);
 		}
 
+		// Only keys whose values changed receive fresh entry ownership; untouched keys keep their tokens.
+		const claimedKeys: string[] = [];
+		for (const key of Object.keys(nextOverrides)) {
+			if (!Object.hasOwn(runtime, key) || !this.#equal(runtime[key], nextOverrides[key])) claimedKeys.push(key);
+		}
 		if (Object.keys(nextOverrides).length === 0) targetSettings.clearOverride(settingPath);
-		else targetSettings.override(settingPath, nextOverrides);
+		else targetSettings.override(settingPath, nextOverrides, undefined, { claimedKeys });
 	}
 
 	#cloneBindings(

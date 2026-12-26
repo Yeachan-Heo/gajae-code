@@ -585,6 +585,52 @@ describe("model profile activation", () => {
 		}
 	});
 
+	test("a preserved session selection reports post-promotion refresh failure as committed", async () => {
+		const failure = new Error("prompt refresh failed");
+		const editTool: AgentTool = {
+			name: "edit",
+			label: "Edit",
+			description: "Edit files",
+			parameters: z.object({}),
+			execute: async () => ({ content: [] }),
+		};
+		let failOnce = true;
+		const fixture = controlProfileFixture(undefined, {
+			tools: [editTool],
+			rebuildSystemPrompt: async () => {
+				if (failOnce) {
+					failOnce = false;
+					throw failure;
+				}
+				return { systemPrompt: ["Restored prompt"] };
+			},
+		});
+		try {
+			await expect(
+				fixture.session.setModelTemporary(model("provider-c", "default"), ThinkingLevel.Low, {
+					persistAsSessionDefault: true,
+					cause: "user-selection",
+					preserveGlobalProfile: true,
+				}),
+			).rejects.toMatchObject({
+				code: "model_profile_apply_committed",
+				cause: failure,
+			});
+			expect(fixture.session.sessionLifecycle.disposed).toBe(true);
+			expect(fixture.manager.buildSessionContext().models.default).toBe("provider-c/default");
+			const branch = fixture.manager.getBranch();
+			expect(branch.findLastIndex(entry => entry.type === "configured_model_chain")).toBeLessThan(
+				branch.findLastIndex(entry => entry.type === "model_change" && (entry.role ?? "default") === "default"),
+			);
+			expect(readDurableModelProfileOwnership(fixture.settings)).toMatchObject({
+				version: 0,
+				marker: { kind: "inherit" },
+			});
+		} finally {
+			await fixture.dispose();
+		}
+	});
+
 	for (const selection of ["default", "temporary"] as const) {
 		test(`${selection} publication cannot compensate a newer owner committed after its durable clear`, async () => {
 			const fixture = controlProfileFixture();
