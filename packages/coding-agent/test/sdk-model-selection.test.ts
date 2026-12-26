@@ -3595,9 +3595,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 		test("API drift errors sanitize provider-supplied model ids with terminal controls", async () => {
 			const profileName = "fixture-late-recovery-api-control-profile";
-			const controlModel = `commit-\x07${commitModel}`;
-			await seedProviders({ "fixture-commit": OLD });
+			const control = String.fromCodePoint(0x202e); // Right-to-left override in an advertised identifier.
+			const controlModel = `commit-${control}${commitModel}`;
 			using hosts = recordHosts(() => [controlModel]);
+			await seedProviders({ "fixture-commit": OLD });
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			expect(modelRegistry.getAvailable(commitScope).filter(m => m.provider === "fixture-commit").map(m => m.id)).toContain(controlModel);
 			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
 			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
 				const next = new Map(profiles());
@@ -3626,7 +3629,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			});
 			expect(commit).toBeDefined();
 			await commit;
-			expect(error.message).not.toContain("\x07");
+			expect(error.message).not.toContain(control);
 			expect(error.message).toContain(`Model fixture-commit/commit-${commitModel} is no longer available`);
 		});
 
