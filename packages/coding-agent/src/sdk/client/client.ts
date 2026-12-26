@@ -333,6 +333,8 @@ export class SdkClient {
 	#reconnectHandlers = new Set<SdkReconnectHandler>();
 	#reconnectFailedHandlers = new Set<SdkReconnectFailedHandler>();
 	#closePromise: Promise<void> | undefined;
+	#deferredSettlements: Array<() => void> = [];
+	#settlementFlushScheduled = false;
 
 	#closed = false;
 	connectionId?: string;
@@ -1092,6 +1094,8 @@ export class SdkClient {
 				error instanceof SdkClientError
 					? error
 					: new SdkClientError("protocol_error", "SDK server sent malformed frame.", error),
+				false,
+				true,
 			);
 			return;
 		}
@@ -1102,7 +1106,7 @@ export class SdkClient {
 				return;
 			}
 			if (incarnation.phase === "hello" && this.#isCandidate(incarnation.cycle, incarnation)) {
-				this.#acceptHello(incarnation, frame);
+				this.#acceptHello(incarnation, frame, true);
 				if (this.#isActive(incarnation)) this.#notifyFrameHandlers(frame);
 				return;
 			}
@@ -1134,11 +1138,28 @@ export class SdkClient {
 					frame.ok === false || frame.status === "error" ? errorFrom(frame) : frame,
 					false,
 					true,
+					true,
 				);
 			}
 		}
 		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
 		this.#notifyFrameHandlers(frame);
+	}
+
+	/**
+	 * Bun's WebSocket receiver only resets its frame buffer after message listeners
+	 * and their microtasks unwind. Settling request promises inside a listener lets
+	 * continuations run re-entrantly against the half-reset receiver, corrupting
+	 * framing for the next frame (protocol close 1002). Yield to a macrotask first.
+	 */
+	#deferMessageSettlement(settle: () => void): void {
+		this.#deferredSettlements.push(settle);
+		if (this.#settlementFlushScheduled) return;
+		this.#settlementFlushScheduled = true;
+		void Bun.sleep(0).then(() => {
+			this.#settlementFlushScheduled = false;
+			for (const run of this.#deferredSettlements.splice(0)) run();
+		});
 	}
 
 	#notifyFrameHandlers(frame: Frame): void {
@@ -1188,7 +1209,7 @@ export class SdkClient {
 		}
 	}
 
-	#acceptHello(incarnation: Incarnation, frame: Frame): void {
+	#acceptHello(incarnation: Incarnation, frame: Frame, deferSettlement = false): void {
 		if (!this.#isCandidate(incarnation.cycle, incarnation) || incarnation.phase !== "hello") return;
 		if (incarnation.helloTimer) clearTimeout(incarnation.helloTimer);
 		const connectionId =
@@ -1206,8 +1227,12 @@ export class SdkClient {
 		const resolveHello = incarnation.resolveHello;
 		incarnation.resolveHello = undefined;
 		incarnation.rejectHello = undefined;
-		resolveHello?.();
-		if (reconnecting) this.#notifyReconnectHandlers();
+		const settleHello = (): void => {
+			resolveHello?.();
+			if (reconnecting) this.#notifyReconnectHandlers();
+		};
+		if (deferSettlement) this.#deferMessageSettlement(settleHello);
+		else settleHello();
 	}
 
 	#settlePending(
@@ -1216,12 +1241,17 @@ export class SdkClient {
 		result: unknown,
 		transportFailure = false,
 		responseReceived = false,
+		deferSettlement = false,
 	): void {
 		if (this.#pending.get(id) !== pending) return;
 		this.#pending.delete(id);
 		this.#sensitivePending.delete(id);
 		clearTimeout(pending.timer);
 		if (responseReceived) pending.onResponse?.();
+		const settle = (run: () => void): void => {
+			if (deferSettlement) this.#deferMessageSettlement(run);
+			else run();
+		};
 		if (result instanceof Error) {
 			const errorResult =
 				!pending.sent &&
@@ -1230,26 +1260,31 @@ export class SdkClient {
 				!(result instanceof SdkPreparedDispatchError)
 					? new SdkPreparedDispatchError(result)
 					: result;
-			if (transportFailure && pending.sent && errorResult instanceof SdkClientError)
-				pending.reject(
-					new SdkClientError(
-						"uncertain_after_send",
-						"SDK request outcome is uncertain after the frame was sent.",
-						this.#sentRecords.get(id),
-					),
+			if (transportFailure && pending.sent && errorResult instanceof SdkClientError) {
+				const error = new SdkClientError(
+					"uncertain_after_send",
+					"SDK request outcome is uncertain after the frame was sent.",
+					this.#sentRecords.get(id),
 				);
-			else {
+				settle(() => pending.reject(error));
+			} else {
 				this.#sentRecords.delete(id);
-				pending.reject(errorResult);
+				settle(() => pending.reject(errorResult));
 			}
 			return;
 		}
 		this.#sentRecords.delete(id);
-		pending.resolve(result);
+		settle(() => pending.resolve(result));
 	}
-	#rejectPendingFor(incarnation: Incarnation, error: SdkClientError, transportFailure = false): void {
+	#rejectPendingFor(
+		incarnation: Incarnation,
+		error: SdkClientError,
+		transportFailure = false,
+		deferSettlement = false,
+	): void {
 		for (const [id, pending] of this.#pending)
-			if (pending.incarnation === incarnation) this.#settlePending(id, pending, error, transportFailure);
+			if (pending.incarnation === incarnation)
+				this.#settlePending(id, pending, error, transportFailure, false, deferSettlement);
 	}
 	#retire(incarnation: Incarnation, error: SdkClientError, closeSocket: boolean, transportFailure = false): void {
 		if (incarnation.tornDown) return;
