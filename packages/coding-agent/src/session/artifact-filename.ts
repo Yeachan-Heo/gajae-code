@@ -7,12 +7,13 @@ export function artifactFileId(file: string): string | undefined {
 
 /** A match in any earlier authorized root also makes the next match ambiguous. */
 export async function findArtifactFilename(
-	directory: Dir,
+	directory: Dir | readonly string[],
 	id: string,
 	authorizedRoots?: { alreadyFound: boolean },
 ): Promise<string | undefined> {
 	let filename: string | undefined;
-	for await (const { name } of directory) {
+	for await (const entry of directory) {
+		const name = typeof entry === "string" ? entry : entry.name;
 		if (artifactFileId(name) !== id) continue;
 		if (filename || authorizedRoots?.alreadyFound) {
 			throw new Error(`artifact://${id} ambiguous id${authorizedRoots ? " in authorized artifacts" : ""}`);
