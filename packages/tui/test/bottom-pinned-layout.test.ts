@@ -964,6 +964,75 @@ describe("TUI bottom-pinned layout", () => {
 			}
 		});
 
+		it(`admits transcript rows inserted during a mixed stranded contraction (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const seedRows = await seedShellHistory(term);
+			const tui = new TUI(term);
+			const nativeTranscriptRows = (): string[] =>
+				term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd())
+					.filter(line => line.startsWith("transcript-"));
+			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
+			const working = new MutableLinesComponent(["working-0"]);
+			const status = new LinesComponent(["status"]);
+
+			tui.addChild(transcript);
+			tui.addChild(working);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+
+				const initialRows = Array.from({ length: 14 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(initialRows);
+				working.setLines(Array.from({ length: 12 }, (_value, index) => `working-${index}`));
+				tui.requestRender();
+				await term.waitForRender();
+				expect(nativeTranscriptRows()).toEqual(initialRows);
+
+				const redrawsBefore = tui.fullRedraws;
+				term.clearWriteLog();
+				const insertedRows = Array.from({ length: 21 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(insertedRows);
+				working.setLines([]);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(tui.fullRedraws).toBe(redrawsBefore);
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-16",
+					"transcript-17",
+					"transcript-18",
+					"transcript-19",
+					"transcript-20",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual(initialRows);
+
+				transcript.setLines(Array.from({ length: 27 }, (_value, index) => `transcript-${index}`));
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-22",
+					"transcript-23",
+					"transcript-24",
+					"transcript-25",
+					"transcript-26",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual(
+					Array.from({ length: 22 }, (_value, index) => `transcript-${index}`),
+				);
+				expect(term.getScrollBuffer().filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+			} finally {
+				tui.stop();
+			}
+		});
+
 		it(`keeps frontier spacer rows when transcript rows stay visible after a contraction (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
 			const tui = new TUI(term);

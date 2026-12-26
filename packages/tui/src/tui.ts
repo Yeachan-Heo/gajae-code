@@ -6994,6 +6994,8 @@ export class TUI extends Container {
 			return;
 		}
 		if (newLines.length < this.#previousLines.length && nextLiveViewportTop !== prevViewportTop) {
+			// Capture the previous frame before viewportRepaint commits the new frame.
+			const contractionPreviousLines = this.#previousLines;
 			const repainted = viewportRepaint(
 				`content contraction changed viewport top (${prevViewportTop} -> ${nextLiveViewportTop})`,
 			);
@@ -7001,7 +7003,17 @@ export class TUI extends Container {
 				// The stranded contraction repaints an already-committed tail into the live
 				// viewport. Keep native admission at the pre-contraction committed prefix so
 				// later appends repaint this tail in place until new output scrolls past it.
-				const admissionTop = Math.min(sourceTranscriptLineCount, this.#nativeScrollbackViewportTop);
+				const committedTop = Math.min(sourceTranscriptLineCount, this.#nativeScrollbackViewportTop);
+				// A mixed mutation can replace already-committed rows above the viewport. Only
+				// rows that still match the previously emitted frame are safe to treat as
+				// admitted; otherwise later growth must re-admit from the earliest changed row.
+				let admissionTop = committedTop;
+				for (let index = 0; index < committedTop; index += 1) {
+					if (contractionPreviousLines[index] !== newLines[index]) {
+						admissionTop = index;
+						break;
+					}
+				}
 				this.#scrollbackResumeViewportTop = admissionTop;
 				this.#nativeScrollbackViewportTop = admissionTop;
 				this.#durableLineCount = newLines.length;
