@@ -2939,7 +2939,7 @@ function findCredentialContainerEnd(
 	// An unterminated container always consumes at least its opening character so the
 	// caller's scan position strictly advances.
 	const unclosedEnd = Math.max(Math.min(currentLineEnd(text, start, lineScan), limit), start + 1);
-	const delimiterScan = findEscapedQuoteDelimiter(text, start, limit);
+	const delimiterScan = findEscapedQuoteDelimiter(text, start, limit, mode === "folded");
 	const escapedQuoteDelimiter = delimiterScan.value;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
@@ -2968,16 +2968,7 @@ function findCredentialContainerEnd(
 			if (character === quote) quote = undefined;
 			continue;
 		}
-		// Allow only known short contractions so byte prefixes like b's and rb'd
-		// still open quoted literals, even when the closing quote is missing.
-		if (mode === "folded" && character === "'") {
-			const before = text.slice(Math.max(start, index - 3), index);
-			const after = text.slice(index + 1, index + 4);
-			if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) continue;
-			if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) continue;
-			if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) continue;
-			if (/\b(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after)) continue;
-		}
+		if (mode === "folded" && character === "'" && isFoldedContraction(text, start, index)) continue;
 		if (
 			(character === '"' || character === "'" || character === "`") &&
 			(mode !== "current" ||
@@ -2999,10 +2990,22 @@ function findCredentialContainerEnd(
 	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: delimiterScan.scanned + (limit - start) };
 }
 
+// Both scans must skip the same apostrophes, or a contraction can hide an escaped
+// delimiter from the pre-scan. Byte prefixes like b's and rb'd still open literals.
+function isFoldedContraction(text: string, start: number, index: number): boolean {
+	const before = text.slice(Math.max(start, index - 3), index);
+	const after = text.slice(index + 1, index + 4);
+	if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) return true;
+	if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
+	if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
+	return /\b(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after);
+}
+
 function findEscapedQuoteDelimiter(
 	text: string,
 	start: number,
 	limit: number,
+	folded: boolean,
 ): BoundedScan<EscapedQuoteDelimiter | undefined> {
 	const closing = [text[start] === "[" ? "]" : "}"];
 	for (let index = start + 1; index < limit; index++) {
@@ -3018,6 +3021,7 @@ function findEscapedQuoteDelimiter(
 			index = nextCharacter !== undefined && backslashCount % 2 === 1 ? backslashEnd + 1 : backslashEnd;
 			continue;
 		}
+		if (folded && character === "'" && isFoldedContraction(text, start, index)) continue;
 		if (character === '"' || character === "'" || character === "`") {
 			return { value: undefined, scanned: index + 1 - start };
 		}
