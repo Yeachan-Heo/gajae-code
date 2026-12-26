@@ -232,6 +232,13 @@ export declare class NotificationServer {
    */
   onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void
   /**
+   * Configure provider credentials accepted as server-side proof of provider
+   * provenance for human-blocked ask replies. May be called before or after
+   * [`Self::start`]; replacing credentials clears provenance on connections
+   * attested with a removed credential.
+   */
+  configureProviderHumanReplyCredentials(credentials: Array<string>): void
+  /**
    * Bind the loopback endpoint and start serving. Resolves with the bound
    * endpoint info once the socket is bound.
    *
@@ -1340,6 +1347,13 @@ export declare function encodeSixel(bytes: Uint8Array, targetWidthPx: number, ta
  * removal never vacates the caller's path before scrubbing completes.
  */
 export declare function exactRemoveDirectoryTree(path: string, snapshot: NativeDirectoryTreeSnapshot, parentIdentity?: NativeDirectoryParentIdentity | undefined | null, detachOnly?: boolean | undefined | null): NativeExactUnlinkResult
+
+/**
+ * Unix exact replacement requiring predecessor ctime and owner-only security
+ * on the destination parent and locked predecessor immediately before
+ * exchange.
+ */
+export declare function exactReplaceOwnerOnlyPath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
 
 /**
  * Atomically replace a staged regular file only after validating the exact
@@ -3278,6 +3292,11 @@ export interface ReplyEvent {
   idempotencyKey?: string
   /** One-shot receipt binding this callback to the atomically claimed reply. */
   replyReceiptId: string
+  /**
+   * True only when the claiming connection supplied server-verified provider
+   * provenance for human-blocked replies.
+   */
+  providerHumanReply: boolean
 }
 
 /**
