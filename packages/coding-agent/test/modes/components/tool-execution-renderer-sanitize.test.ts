@@ -81,6 +81,30 @@ describe("painted tool cards", () => {
 		expect(raw).toContain("notes/plan.ts");
 	});
 
+	it("sanitizes generic keys and values before wrapping an interleaved call or parsed result", () => {
+		const chat = new Container();
+		const args = { [`key${OSC_TITLE}`]: `left${OSC_TITLE}right`, nested: { [`item${ERASE}`]: `a${OSC_TITLE}b` } };
+		const card = new ToolExecutionComponent("remote_tool", args, {}, undefined, uiStub, process.cwd());
+		chat.addChild(card);
+		chat.addChild(new Text("later message", 0, 0));
+		try {
+			for (const expanded of [false, true]) {
+				card.setExpanded(expanded);
+				const raw = chat.render(100).join("\n");
+				expect(raw).not.toContain("\x1b]");
+				expect(raw).not.toContain(ERASE);
+				expect(Bun.stripANSI(raw)).toContain("leftright");
+				if (expanded) expect(Bun.stripANSI(raw)).toContain('item: "ab"');
+			}
+			card.updateResult({ content: [{ type: "text", text: JSON.stringify(args) }] });
+			const result = chat.render(100).join("\n");
+			expect(result).not.toContain("\x1b]");
+			expect(Bun.stripANSI(result).split("leftright")).toHaveLength(3);
+		} finally {
+			chat.dispose();
+		}
+	});
+
 	it("strips a custom renderer card without using the text fallback", () => {
 		const tool = {
 			label: "Custom",
