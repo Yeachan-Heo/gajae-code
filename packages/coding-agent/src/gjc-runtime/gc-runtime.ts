@@ -1938,6 +1938,24 @@ function countGcDiskArtifactFamily(families: Map<string, GcDiskFamilyUsage>, nam
 	usage.bytes += bytes;
 }
 
+/** A reopened ArtifactManager derives its next ID from claims and logs. Keep one
+ * claim as a floor without pinning any payload (including older claimless logs). */
+function highestArtifactClaim(entries: Dirent[]): Dirent | undefined {
+	let highest: Dirent | undefined;
+	let maxId = -1;
+	for (const entry of entries) {
+		if (!entry.isFile() || entry.isSymbolicLink()) continue;
+		const match = /^\.artifact-id-(\d+)$/.exec(entry.name);
+		if (!match) continue;
+		const id = Number(match[1]);
+		if (Number.isSafeInteger(id) && id > maxId) {
+			highest = entry;
+			maxId = id;
+		}
+	}
+	return highest;
+}
+
 /**
  * The per-session artifact directories GJC writes its own tool output into:
  * `<id>.<tool>.log`, `.artifact-id-<n>` ID claims, evicted-output generations.
@@ -2032,6 +2050,7 @@ async function runGcDiskArtifacts(input: {
 							? "most_recent_resumable_session"
 							: undefined;
 
+				const claimFloor = retained === undefined ? highestArtifactClaim(entries) : undefined;
 				for (const entry of entries) {
 					if (surface.records.length >= GC_DISK_MAX_WALK_ENTRIES) {
 						errors.push({ surface: "artifacts", scope: directory, message: "artifact_walk_capped" });
@@ -2089,6 +2108,10 @@ async function runGcDiskArtifacts(input: {
 							withheld++;
 							withheldBytes += record.bytes;
 						}
+						continue;
+					}
+					if (entry === claimFloor) {
+						record.reason = "artifact_id_high_water_mark";
 						continue;
 					}
 					if (now - stat.mtimeMs < GC_DISK_BLOB_GRACE_MS) {

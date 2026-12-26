@@ -428,7 +428,7 @@ async function defaultClaudeKeychainReader(signal?: AbortSignal): Promise<string
 	signal?.throwIfAborted();
 	// Bun.spawn rather than Bun Shell: the abort signal must kill `security`, which can sit
 	// behind a keychain access dialog indefinitely.
-	const proc = Bun.spawn(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], {
+	const proc = Bun.spawn(["/usr/bin/security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], {
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "ignore",

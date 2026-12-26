@@ -136,6 +136,14 @@ export interface ThinkingConfig {
 	levels?: readonly Effort[];
 	/** Optional default effort applied when this model is selected. Falls back to global default if absent. */
 	defaultLevel?: Effort;
+	/**
+	 * Whether the model supports an explicit off/no-reasoning level. `undefined` keeps
+	 * legacy provider/API defaults; `false` hides Off and never sends a no-reasoning
+	 * effort; `true` means Off is explicitly advertised (e.g. Copilot
+	 * `reasoning_effort` includes `none`). Its presence also marks catalog thinking
+	 * metadata as authoritative over id-based inference.
+	 */
+	supportsOff?: boolean;
 	/** Provider-specific transport used to encode the selected effort. */
 	mode: ThinkingControlMode;
 }
@@ -1573,6 +1581,12 @@ export interface Model<TApi extends Api = any> {
 	priority?: number;
 	/** Canonical thinking capability metadata for this model. */
 	thinking?: ThinkingConfig;
+	/**
+	 * Set by live discovery when transport or reasoning capabilities were explicitly
+	 * advertised by the provider. Dynamic merge keeps these authoritative fields over
+	 * the static seed.
+	 */
+	advertisedCapabilities?: boolean;
 	/** Compatibility overrides per API. If not set, auto-detected from baseUrl. */
 	compat?: TApi extends "openai-completions" | "openai-responses"
 		? OpenAICompat

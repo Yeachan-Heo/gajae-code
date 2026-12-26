@@ -6,7 +6,7 @@ import * as z from "zod/v4";
 import summarySystemPrompt from "../../commit/prompts/summary-system.md" with { type: "text" };
 import summaryUserPrompt from "../../commit/prompts/summary-user.md" with { type: "text" };
 import type { CommitSummary } from "../../commit/types";
-import { toReasoningEffort } from "../../thinking";
+import { toReasoningOptions } from "../../thinking";
 import { extractTextContent, extractToolCall } from "../utils";
 
 const SummaryTool = {
@@ -57,7 +57,7 @@ export async function generateSummary({
 			messages: [{ role: "user", content: userPrompt, timestamp: Date.now() }],
 			tools: [SummaryTool],
 		},
-		{ apiKey, maxTokens: 200, reasoning: toReasoningEffort(thinkingLevel) },
+		{ apiKey, maxTokens: 200, ...toReasoningOptions(thinkingLevel) },
 	);
 
 	return parseSummaryFromResponse(response, commitType, scope);
