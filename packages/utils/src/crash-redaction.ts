@@ -1635,7 +1635,11 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 					if (continuationMatch) {
 						awaitingValue = false;
 						const [, diffPrefix, indent, content] = continuationMatch;
-						if (/^authorization$/i.test(trimmedHeader) && (sourceLabel || isSourceStatement(content))) {
+						if (
+							indent.length > 0 &&
+							/^authorization$/i.test(trimmedHeader) &&
+							(sourceLabel || isSourceStatement(content))
+						) {
 							sourceLabel = true;
 							collectSourceCredentialRanges(content, current.start + diffPrefix.length + indent.length, out);
 							i += 1;

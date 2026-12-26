@@ -126,6 +126,16 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 	});
 
+	it("masks unindented Authorization containers after a source statement", () => {
+		for (const prefix of ["", "+", "-"]) {
+			for (const value of ["[secondCanary]", "{secondCanary}", `["secondCanary\n${prefix}"]`]) {
+				const output = sanitized(`${prefix}Authorization:\n${prefix}  return\n${prefix}${value}\nError: keep`);
+				expect(output).not.toContain("secondCanary");
+				expect(output).toContain("Error: keep");
+			}
+		}
+	});
+
 	it("preserves diagnostics after short contractions in folded credentials", () => {
 		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
 		for (const word of [

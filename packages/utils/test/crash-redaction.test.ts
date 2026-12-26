@@ -569,6 +569,20 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("does not extend an Authorization source label to an unindented container", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const prefix of ["", "+", "-"]) {
+				for (const value of ["[secondCanary]", "{secondCanary}", `["secondCanary\n${prefix}"]`]) {
+					const output = redact(
+						`${prefix}Authorization:\n${prefix}  return value;\n${prefix}${value}\nError: keep`,
+					);
+					expect(output).not.toContain("secondCanary");
+					expect(output).toEndWith("Error: keep");
+				}
+			}
+		}
+	});
+
 	it("keeps nested folded containers after ambiguous prose inside the outer credential", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const prefix of ["+", "-"]) {
