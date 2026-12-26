@@ -30,7 +30,6 @@ import {
 } from "./helpers";
 
 export const CODEX_PROVIDER_ID = "codex";
-export const CODEX_DISPLAY_NAME = "OpenAI Codex";
 export const CODEX_CONFIG_DIR = ".codex";
 
 /**
@@ -57,10 +56,6 @@ export async function scanCodexUserSkills(ctx: LoadContext): Promise<LoadResult<
 		level: "user",
 		requireDescription: true,
 	});
-}
-
-export function codexSkillSourceMeta(filePath: string, level: "user" | "project") {
-	return createSourceMeta(CODEX_PROVIDER_ID, filePath, level);
 }
 
 // =============================================================================

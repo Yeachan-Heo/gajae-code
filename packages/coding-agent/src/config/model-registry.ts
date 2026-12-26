@@ -206,6 +206,20 @@ function endpointOwnedCredentialProviderIds(
 		})
 		.map(([provider]) => provider);
 }
+
+type ConfiguredProviderConfig = NonNullable<ModelsConfig["providers"]>[string];
+
+/**
+ * Provider config without the presentation-only `displayName`: a name-only edit
+ * must not classify the provider as changed and drop its live discovery rows.
+ */
+function providerContinuityConfig(
+	provider: ConfiguredProviderConfig | undefined,
+): ConfiguredProviderConfig | undefined {
+	if (!provider) return provider;
+	const { displayName: _displayName, ...rest } = provider;
+	return rest;
+}
 function firstPositiveDiscoveryNumber(...values: readonly unknown[]): number | undefined {
 	for (const value of values) {
 		const number =
@@ -1671,6 +1685,11 @@ function usesStrictCatalogFormat(providerConfig: DiscoveryProviderConfig): boole
 	const format = providerConfig.discovery.catalogFormat;
 	return format === "kunavo" || format === "aigrow";
 }
+
+// Providers whose bundled catalog is only a fallback for a configured gateway:
+// once authoritative `/models` discovery reports a catalog, models the gateway did
+// not report are hidden. Explicit configured/runtime/registry models stay.
+const BUNDLED_FALLBACK_DISCOVERY_PROVIDERS: ReadonlySet<string> = new Set(["litellm"]);
 
 /**
  * Credential-safe fingerprint of the effective configured-discovery request
@@ -3450,7 +3469,10 @@ export class ModelRegistry {
 		const unchangedProviders = new Set(
 			[...this.#providerActivity.keys()].filter(
 				provider =>
-					isDeepStrictEqual(previousConfigValue?.providers?.[provider], nextConfigValue?.providers?.[provider]) &&
+					isDeepStrictEqual(
+						providerContinuityConfig(previousConfigValue?.providers?.[provider]),
+						providerContinuityConfig(nextConfigValue?.providers?.[provider]),
+					) &&
 					isDeepStrictEqual(this.#providerOverrides.get(provider), registry.#providerOverrides.get(provider)) &&
 					isDeepStrictEqual(this.#modelOverrides.get(provider), registry.#modelOverrides.get(provider)) &&
 					this.#customProviderApiKeys.get(provider) === registry.#customProviderApiKeys.get(provider) &&
@@ -3881,7 +3903,13 @@ export class ModelRegistry {
 		const previousProviders = previousConfig?.providers ?? {};
 		const nextProviders = this.#acceptedConfigValue?.providers ?? {};
 		for (const provider of new Set([...Object.keys(previousProviders), ...Object.keys(nextProviders)])) {
-			if (!isDeepStrictEqual(previousProviders[provider], nextProviders[provider])) changed.add(provider);
+			if (
+				!isDeepStrictEqual(
+					providerContinuityConfig(previousProviders[provider]),
+					providerContinuityConfig(nextProviders[provider]),
+				)
+			)
+				changed.add(provider);
 		}
 		return changed;
 	}
@@ -4633,7 +4661,10 @@ export class ModelRegistry {
 				.filter(key => acceptedRegistryModelKeys.has(key)),
 		);
 		this.#registryModelKeys = materializedRegistryModelKeys;
-		const withConfigModels = this.#mergeCustomModels(resolvedDefaults, this.#customModelOverlays);
+		const withConfigModels = this.#mergeCustomModels(
+			this.#pruneBundledFallbackCatalog(resolvedDefaults),
+			this.#customModelOverlays,
+		);
 		// Merge runtime extension models so they survive refresh() cycles
 		const combined = this.#mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
 		const withModelOverrides = this.#applyModelOverrides(combined, this.#modelOverrides);
@@ -4751,6 +4782,24 @@ export class ModelRegistry {
 					cacheRetention: m.cacheRetention ?? providerOverride.cacheRetention,
 				};
 			});
+		});
+	}
+
+	/**
+	 * Hide bundled catalog rows for a configured gateway once authoritative discovery
+	 * reported its catalog. Without authoritative discovery the bundled catalog stays
+	 * as the fallback; explicit configured, runtime and registry models are kept.
+	 */
+	#pruneBundledFallbackCatalog(models: readonly Model<Api>[]): Model<Api>[] {
+		const gated = new Set<string>();
+		for (const provider of BUNDLED_FALLBACK_DISCOVERY_PROVIDERS) {
+			if (this.#configuredDiscoveryEvidence.has(provider)) gated.add(provider);
+		}
+		if (gated.size === 0) return [...models];
+		return models.filter(model => {
+			if (!gated.has(model.provider)) return true;
+			if (this.#configuredDiscoveryEvidence.get(model.provider)?.modelIds.has(model.id)) return true;
+			return this.#registryModelKeys.has(`${model.provider}\u0000${model.id}`);
 		});
 	}
 
@@ -6259,7 +6308,10 @@ export class ModelRegistry {
 			),
 		);
 		const resolved = this.#mergeResolvedModels([...baseModels], discoveredModels);
-		const withConfigModels = this.#mergeCustomModels(resolved, this.#customModelOverlays);
+		const withConfigModels = this.#mergeCustomModels(
+			this.#pruneBundledFallbackCatalog(resolved),
+			this.#customModelOverlays,
+		);
 		// Merge runtime extension models so they survive online discovery completion
 		const combined = this.#mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
 		const withModelOverrides = this.#applyModelOverrides(combined, this.#modelOverrides);
@@ -8537,6 +8589,14 @@ export class ModelRegistry {
 	/** Provider ids declared in models.yml, including override-only providers. */
 	getConfiguredProviderIds(): readonly string[] {
 		return [...this.#configuredProviderIds];
+	}
+
+	/** Display name declared for a provider in models.yml, when present. */
+	getProviderDisplayName(provider: string): string | undefined {
+		const configured = this.#acceptedConfigValue?.providers?.[provider]?.displayName;
+		if (!configured) return undefined;
+		const label = configured.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
+		return label || undefined;
 	}
 
 	/** Configured API-key sources in models.yml precedence order, excluding absent environment values. */

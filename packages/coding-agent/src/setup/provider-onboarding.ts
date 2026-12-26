@@ -24,6 +24,7 @@ import { absoluteConfigPath, type LoadResult } from "../config/config-file";
 import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
 import {
+	isValidProviderDisplayName,
 	type ModelsConfig,
 	ModelsConfigSchema,
 	PROVIDER_CREDENTIAL_STORE,
@@ -111,6 +112,8 @@ export interface ProviderSetupInput {
 	api?: ProviderSetupApi;
 	preset?: string;
 	providerId?: string;
+	/** Optional display name stored on the provider entry and shown by SDK and TUI surfaces. */
+	displayName?: string;
 	baseUrl?: string;
 	apiKey?: string;
 	/** Write `credential: store` and leave the provider's stored key rows as they are (the caller checked one exists). */
@@ -766,6 +769,7 @@ export function validateModelApi(
 
 function validateSetupInput(input: ProviderSetupInput): {
 	providerId: string;
+	displayName?: string;
 	baseUrl: string;
 	apiKey: string;
 	credentialSource: ProviderSetupResult["credentialSource"];
@@ -785,6 +789,10 @@ function validateSetupInput(input: ProviderSetupInput): {
 	const providerId = normalizeProviderId(resolved.providerId);
 	if (!PROVIDER_ID_PATTERN.test(providerId)) {
 		throw new Error("Provider id must use lowercase letters, numbers, dots, underscores, or hyphens.");
+	}
+	const displayName = input.displayName?.trim();
+	if (input.displayName !== undefined && (!displayName || !isValidProviderDisplayName(displayName))) {
+		throw new Error("Provider display name must be 1 to 120 visible characters.");
 	}
 
 	const baseUrl = resolved.baseUrl.trim();
@@ -825,6 +833,7 @@ function validateSetupInput(input: ProviderSetupInput): {
 
 	return {
 		providerId,
+		displayName,
 		baseUrl,
 		apiKey,
 		credentialSource: apiKeyEnv ? "env" : "literal",
@@ -1083,7 +1092,10 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			);
 		}
 	}
+	const displayName =
+		validated.displayName ?? (input.force ? existing.providers?.[validated.providerId]?.displayName : undefined);
 	const provider: ProviderConfig = {
+		...(displayName ? { displayName } : {}),
 		baseUrl: validated.baseUrl,
 		api: validated.api,
 		auth: "apiKey",

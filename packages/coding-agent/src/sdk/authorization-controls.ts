@@ -451,8 +451,10 @@ export class AuthorizationControls {
 		const methods = this.#methods(provider);
 		return {
 			provider,
-			// Extension providers name themselves; keep that text a bounded single line.
-			displayName: boundedLabel(descriptor.displayName) || provider,
+			// Extension and configured providers name themselves; keep that text a bounded single line.
+			displayName:
+				boundedLabel(this.#session.modelRegistry.getProviderDisplayName?.(provider) ?? descriptor.displayName) ||
+				provider,
 			category: descriptor.category,
 			...(descriptor.docsUrl ? { docsUrl: descriptor.docsUrl } : {}),
 			methods,

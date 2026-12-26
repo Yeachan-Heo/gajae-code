@@ -222,14 +222,6 @@ export function isCredentialAutoImportStateResolvedForVersion(
 	);
 }
 
-export async function readCredentialImportMarker(agentDir?: string): Promise<string | undefined> {
-	return (await readCredentialAutoImportState(agentDir)).state.lastImportVersion;
-}
-
-export async function writeCredentialImportMarker(version: string, agentDir?: string): Promise<boolean> {
-	return createCredentialAutoImportStateStore(agentDir).write({ lastImportVersion: version });
-}
-
 export enum CredentialAutoImportFailureClass {
 	DiscoveryUnavailable = "discovery-unavailable",
 	SourceUnreadable = "source-unreadable",
