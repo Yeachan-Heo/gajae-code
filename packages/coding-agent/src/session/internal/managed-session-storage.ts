@@ -3365,6 +3365,29 @@ export class ManagedSessionDescendantStore {
 		return managedAppendReceiptFromIdentity(managedFileIdentityFromNative(stat.identity)).descriptor;
 	}
 
+	/** Bind one direct artifact leaf without granting authority over unrelated siblings. */
+	captureArtifactDescriptor(relativePath: string): SessionStorageStat | null {
+		if (!relativePath || relativePath === "." || /[\\/]/.test(relativePath)) throw new Error("unsafe_artifacts");
+		this.verifyRootSecurity();
+		const resolved = this.#resolve(relativePath);
+		const named = fs.lstatSync(resolved, { bigint: true, throwIfNoEntry: false });
+		if (!named) {
+			// Only initial leaf absence is a miss. Root loss and subsequent races are refusals.
+			this.#assertBound();
+			return null;
+		}
+		if (!named.isFile() || named.isSymbolicLink()) throw new Error("source_changed");
+		const expected = {
+			dev: canonicalFileId(named.dev),
+			ino: canonicalFileId(named.ino),
+			nlink: named.nlink,
+			size: Number(named.size),
+			mtimeNs: named.mtimeNs,
+			ctimeNs: named.ctimeNs,
+		};
+		return this.#readRangeExpectedSync(relativePath, 0, 0, expected, true).stat;
+	}
+
 	/**
 	 * Read one bounded range through a no-follow descriptor while binding the
 	 * opened file to retained authority (when available) and the managed root
@@ -3376,6 +3399,18 @@ export class ManagedSessionDescendantStore {
 		start: number,
 		length: number,
 		expectedDescriptor?: Pick<SessionStorageStat, "dev" | "ino" | "nlink" | "size" | "mtimeNs" | "ctimeNs">,
+	): SessionStorageRangeSnapshot {
+		return this.#readRangeExpectedSync(relativePath, start, length, expectedDescriptor, false);
+	}
+
+	#readRangeExpectedSync(
+		relativePath: string,
+		start: number,
+		length: number,
+		expectedDescriptor:
+			| Pick<SessionStorageStat, "dev" | "ino" | "nlink" | "size" | "mtimeNs" | "ctimeNs">
+			| undefined,
+		verifyArtifact: boolean,
 	): SessionStorageRangeSnapshot {
 		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(length) || length < 0)
 			throw new RangeError("Invalid managed range read");
@@ -3431,6 +3466,19 @@ export class ManagedSessionDescendantStore {
 					before.ctimeNs !== expectedDescriptor.ctimeNs)
 			)
 				throw new Error("managed_range_generation_mismatch");
+			if (verifyArtifact) {
+				if (before.nlink !== 1n || !sameFileIdentity(before, fs.lstatSync(resolved, { bigint: true })))
+					throw new Error("source_changed");
+				if (process.platform === "win32") verifyExistingManagedPathSecurity(resolved, "file", before);
+				else {
+					const verified = validateNativeSecurityResult(
+						nativeSessionStorage().verifyOwnerOnlyFdSecurity(resolved, "file", fd),
+						"verify",
+						"file",
+					);
+					if (!verified.ok) throw securityError(resolved, verified);
+				}
+			}
 			if (Number(before.size) < start + length) throw new Error("range_not_present");
 			const bytes = Buffer.alloc(length);
 			let offset = 0;

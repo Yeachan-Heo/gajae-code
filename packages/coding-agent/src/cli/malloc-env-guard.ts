@@ -74,16 +74,22 @@ export function shouldReexecForMacOSMallocEnv(
  *   (`/$bunfs/…` on POSIX, `B:\~BUN\…` on Windows), which must be dropped — the
  *   executable re-embeds its own entry. Re-run `[exe, ...userArgs]`.
  * - Source / dev-link run: argv[1] is the on-disk script that must be passed
- *   back to the interpreter. Re-run `[interpreter, script, ...userArgs]`.
+ *   back to the interpreter, with the interpreter's own flags: the shipped entrypoints
+ *   use them to keep Bun from loading the directory's `.env` and `bunfig.toml`. Re-run
+ *   `[interpreter, ...execArgv, script, ...userArgs]`.
  */
-export function buildMallocReexecArgv(argv: readonly string[], execPath: string): string[] {
+export function buildMallocReexecArgv(
+	argv: readonly string[],
+	execPath: string,
+	execArgv: readonly string[] = process.execArgv,
+): string[] {
 	const entry = argv[1];
 	const isCompiledEntry =
 		typeof entry === "string" && (entry.includes("/$bunfs/") || entry.includes("~BUN") || entry.includes("%7EBUN"));
 	if (isCompiledEntry) {
 		return [execPath, ...argv.slice(2)];
 	}
-	return [execPath, ...argv.slice(1)];
+	return [execPath, ...execArgv, ...argv.slice(1)];
 }
 
 /** One-time, human-actionable notice pointing at the permanent environment fix. */

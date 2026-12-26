@@ -1526,6 +1526,36 @@ describe("provider onboarding setup core", () => {
 		);
 	});
 
+	it("adds Flatkey with automatic chat discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "flatkey",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("flatkey");
+		expect(result.presetName).toBe("Flatkey");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(parsed.providers?.flatkey).toEqual({
+			baseUrl: "https://router.flatkey.ai/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "FLATKEY_API_KEY",
+			discovery: {
+				type: "openai-models-list",
+				apiByModelPrefix: { claude: "openai-completions" },
+			},
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(findProviderPreset("flatkey-ai")?.id).toBe("flatkey");
+	});
+
 	it.each([
 		"xindu",
 		"custom-xindu-gateway",
