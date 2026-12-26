@@ -360,7 +360,10 @@ describe("preload fail-closed behavior (real preload path)", () => {
 	}, 30_000);
 
 	test("an ambient default agent dir is replaced by a fresh isolated dir in the real preload", async () => {
-		const defaultAgentDir = path.join(os.homedir(), ".gjc", "agent");
+		// The default is relative to the HOME the child inherits. In-process
+		// os.homedir() keeps the startup home, which differs from process.env.HOME
+		// once the preload has isolated HOME for children (a plain `bun test`).
+		const defaultAgentDir = path.join(process.env.HOME ?? os.homedir(), ".gjc", "agent");
 		const probe = Bun.spawnSync({
 			cmd: [process.execPath, "--preload", preload, "-e", "console.log(process.env.GJC_CODING_AGENT_DIR)"],
 			env: { ...process.env, GJC_CODING_AGENT_DIR: defaultAgentDir, PI_CODING_AGENT_DIR: "" },
