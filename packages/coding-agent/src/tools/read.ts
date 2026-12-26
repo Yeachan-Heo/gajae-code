@@ -3476,10 +3476,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		// Do not expose the session's writable manager to protocol handlers.
 		let managedArtifactReader: ResolveContext["managedArtifactReader"];
+		let snapshotRoot: string | null = null;
 		if (scheme === "artifact" && this.session.getArtifactManager) {
 			const manager = this.session.getArtifactManager();
-			if (!manager) throw new ToolError("Session artifact read is not authorized");
-			if (manager.getManagedStore()) {
+			if (!manager) {
+				snapshotRoot = this.session.getSnapshotArtifactsDir?.() ?? null;
+				if (!snapshotRoot || this.session.getArtifactsDir?.() !== snapshotRoot)
+					throw new ToolError("Session artifact read is not authorized");
+			} else if (manager.getManagedStore()) {
 				managedArtifactReader = {
 					root: manager.dir,
 					capture: manager.captureManagedRead.bind(manager),
@@ -3495,8 +3499,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		const context: ResolveContext = {
 			cwd: this.session.cwd,
-			getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
-			getAuthorizedArtifactsDirs: () => this.session.getAuthorizedArtifactsDirs?.() ?? [],
+			getArtifactsDir: () => snapshotRoot ?? this.session.getArtifactsDir?.() ?? null,
+			getAuthorizedArtifactsDirs: () => (snapshotRoot ? [] : (this.session.getAuthorizedArtifactsDirs?.() ?? [])),
 			...(managedArtifactReader && { managedArtifactReader }),
 			settings: this.session.settings,
 			signal,
@@ -3504,6 +3508,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		};
 		const resource = await internalRouter.resolve(url, context);
 		// The session may have released its manager or root while the router was returning the bytes.
+		if (
+			snapshotRoot &&
+			(this.session.getArtifactManager?.() !== null ||
+				this.session.getSnapshotArtifactsDir?.() !== snapshotRoot ||
+				this.session.getArtifactsDir?.() !== snapshotRoot)
+		)
+			throw new ToolError("Session artifact read is not authorized");
 		if (managedArtifactReader) {
 			if (!authorizedArtifactsDirsFromContext(context).includes(path.resolve(managedArtifactReader.root)))
 				throw new ToolError("Session artifact read is not authorized");

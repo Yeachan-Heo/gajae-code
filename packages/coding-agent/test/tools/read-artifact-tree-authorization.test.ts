@@ -32,6 +32,7 @@ function toolSessionFor(sessionManager: SessionManager, cwd: string): ToolSessio
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => sessionManager.getArtifactsDir(),
 		getArtifactManager: () => sessionManager.getArtifactManager(),
+		getSnapshotArtifactsDir: () => sessionManager.getSnapshotArtifactsDir(),
 		isArtifactManagerAuthorized: (manager: ArtifactManager) => sessionManager.isArtifactManagerAuthorized(manager),
 		getAuthorizedArtifactsDirs: () => {
 			const manager = sessionManager.getArtifactManager();
@@ -136,6 +137,33 @@ describe("ReadTool managed artifact authority", () => {
 		expect(text).not.toContain("def");
 		expect(capture).toHaveBeenCalledTimes(1);
 		expect(read).toHaveBeenCalledWith(`${id}.ssh.log`, 3, 6, capture.mock.results[0].value);
+	});
+
+	it("reads only the snapshot root and rejects a root change before delivery", async () => {
+		const file = path.join(tempDir, "snapshot.jsonl");
+		const header = { type: "session", version: 5, id: "snapshot", timestamp: new Date().toISOString(), cwd: tempDir };
+		await Bun.write(file, `${JSON.stringify(header)}\n`);
+		await Bun.write(path.join(tempDir, "snapshot", "7.note.log"), "snapshot bytes");
+		await Bun.write(path.join(tempDir, "8.note.log"), "outside");
+		const snapshot = await SessionManager.openReadOnlySnapshot(file);
+		try {
+			const reader = toolSessionFor(snapshot, tempDir);
+			reader.getAuthorizedArtifactsDirs = () => [tempDir];
+			expect(textOf(await readInternalUrl(reader, "artifact://7"))).toContain("snapshot bytes");
+			expect(snapshot.getArtifactManager()).toBeNull();
+			await expect(readInternalUrl(reader, "artifact://8")).rejects.toThrow("artifact://8 not found");
+
+			const router = InternalUrlRouter.instance();
+			const resolve = router.resolve.bind(router);
+			spyOn(router, "resolve").mockImplementationOnce(async (...args) => {
+				const resource = await resolve(...args);
+				reader.getArtifactsDir = () => tempDir;
+				return resource;
+			});
+			await expect(readInternalUrl(reader, "artifact://7")).rejects.toThrow("not authorized");
+		} finally {
+			await snapshot.close();
+		}
 	});
 
 	it("requires both the live manager and its authorized root", async () => {
