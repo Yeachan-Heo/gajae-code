@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import {
+	type BashResult,
 	disposeAllShellSessions,
 	executeBash,
 	getShellSessionCount,
@@ -139,17 +140,24 @@ describe("bash resource lifecycle", () => {
 	it("keeps a cancelled persistent shell reachable until native run settles", async () => {
 		const baseline = getShellSessionCount();
 		const controller = new AbortController();
-		const run = executeBash("sleep 10", {
+		const ready = Promise.withResolvers<void>();
+		const run = executeBash("printf 'ready\\n'; sleep 10", {
 			cwd: tempDir,
 			timeout: 10_000,
 			signal: controller.signal,
 			sessionKey: "cancel-reachable",
+			onRawChunk: () => ready.resolve(),
 		});
 
-		await Bun.sleep(100);
-		expect(getShellSessionCount()).toBeGreaterThan(baseline);
-		controller.abort();
-		const result = await run;
+		let result: BashResult;
+		try {
+			// Native output proves the command started, even when shell setup is slow.
+			await Promise.race([ready.promise, run]);
+			expect(getShellSessionCount()).toBeGreaterThan(baseline);
+		} finally {
+			controller.abort();
+			result = await run;
+		}
 		expect(result.cancelled).toBe(true);
 		expect(getShellSessionCount()).toBe(baseline);
 		await disposeAllShellSessions();
