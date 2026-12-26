@@ -47,6 +47,18 @@ function sha256(bytes: Uint8Array): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
 
+// A displaced writer can still be between creating its private file and
+// checking the final publication fence. Such files are never attempt payloads.
+function assertNoPendingAttemptWrites(tree: NativeDirectoryTreeSnapshot): void {
+	for (const { relativePath } of tree.entries) {
+		if (
+			/^\..+\.[0-9a-f-]{36}\.(?:replacement|staging)$/.test(relativePath) ||
+			relativePath.startsWith(".gjc-publish-")
+		)
+			throw new Error("unsafe_staged_artifact");
+	}
+}
+
 function isSafeFilename(filename: string): boolean {
 	return /^[a-zA-Z0-9_.-]+$/.test(filename);
 }
@@ -736,6 +748,7 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		const files = await staging.listFiles();
 		const inventory = staging.#inventory();
+		assertNoPendingAttemptWrites(inventory);
 		const names = new Set(inventory.entries.map(entry => entry.relativePath));
 		names.delete("");
 		if (files.length !== names.size || files.some(name => !names.has(name)))
@@ -861,6 +874,7 @@ export class ArtifactManager {
 			const cleanupStore = this.#stagingParentStore;
 			try {
 				const snapshot = cleanupStore.captureTree(this.#stagingRelativePath);
+				assertNoPendingAttemptWrites(snapshot);
 				const issuedRoot = this.#store.subtreeRootAuthority;
 				if (
 					issuedRoot.canonicalPath !== path.resolve(this.#dir) ||
@@ -886,6 +900,7 @@ export class ArtifactManager {
 			}
 		} else {
 			const expected = this.#inventory();
+			assertNoPendingAttemptWrites(expected);
 			if (inventory && !isDeepStrictEqual(expected, inventory))
 				throw new Error("artifact_staging_inventory_changed");
 			const root = expected.entries.find(entry => entry.relativePath === "");

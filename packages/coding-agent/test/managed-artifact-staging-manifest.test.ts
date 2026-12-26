@@ -111,6 +111,27 @@ for (const managed of [true, false]) {
 			expect(await parent.save("next", "read")).toBe("1");
 		});
 
+		for (const suffix of ["replacement", "staging"]) {
+			it(`refuses a displaced writer's private ${suffix} before remapping`, async () => {
+				const { parent, attempt, attemptId, root } = await fixture(managed);
+				const staged = attempt();
+				await staged.save("current", "bash");
+				// A prior issuer opened its temporary file after this attempt acquired
+				// the directory. Model the interval after sync but before its final fence.
+				const name = `.worker.md.${crypto.randomUUID()}.${suffix}`;
+				const file = path.join(staged.dir, name);
+				await fs.writeFile(file, "displaced", { mode: 0o600, flag: "wx" });
+				const beforePublish = vi.fn(() => {});
+				await expect(parent.commitAttemptStaging(staged, attemptId, { beforePublish })).rejects.toThrow(
+					"unsafe_staged_artifact",
+				);
+				expect(beforePublish).not.toHaveBeenCalled();
+				await expect(staged.discardAttemptStaging()).rejects.toThrow("unsafe_staged_artifact");
+				expect(await Bun.file(file).text()).toBe("displaced");
+				expect(await fs.readdir(root)).toEqual([".staging"]);
+			});
+		}
+
 		it("refuses two tool files for the same allocated ID", async () => {
 			const { parent, attempt, attemptId, root } = await fixture(managed);
 			const staged = attempt();
