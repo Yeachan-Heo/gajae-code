@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { Effort } from "../src/model-thinking";
+import { getSupportedEfforts } from "../src/model-thinking";
 import { getBundledModel } from "../src/models";
 import { githubCopilotModelManagerOptions } from "../src/provider-models/openai-compat";
 
@@ -174,7 +174,7 @@ describe("github copilot model limits mapping", () => {
 			maxTokens: 64_000,
 		});
 	});
-	it("inherits bundled GPT-5.4 mini reasoning metadata during discovery", async () => {
+	it("keeps GPT-5.4 mini limits and route but fails closed on reasoning for limits-only discovery", async () => {
 		const { models } = await discoverCopilotModels({
 			data: [
 				{
@@ -195,18 +195,21 @@ describe("github copilot model limits mapping", () => {
 
 		const model = models.find(candidate => candidate.id === "gpt-5.4-mini");
 		expect(model).toBeDefined();
-		expect(model?.api).toBe("openai-responses");
-		expect(model?.reasoning).toBe(true);
+		if (!model) throw new Error("Missing discovered gpt-5.4-mini");
+		expect(model.api).toBe("openai-responses");
+		expect(model.baseUrl).toBe("https://api.githubcopilot.com");
+		// The live limits-only row omits capabilities.supports.reasoning_effort, so
+		// bundled GPT-5.4 mini reasoning metadata must not be inherited.
+		expect(model.advertisedCapabilities).toBe(true);
+		expect(model.reasoning).toBe(false);
+		expect(model.thinking).toBeUndefined();
+		expect(getSupportedEfforts(model)).toEqual([]);
+		expect(model.compat).toMatchObject({ supportsReasoningEffort: false });
 		// max_prompt_tokens is the true prompt budget; root-level context_length
 		// mirrors max_context_window_tokens (total window) and must not win.
-		expect(model?.contextWindow).toBe(272_000);
-		expect(model?.maxTokens).toBe(128_000);
-		expect(model?.premiumMultiplier).toBe(0.33);
-		expect(model?.thinking).toEqual({
-			mode: "effort",
-			minLevel: Effort.Low,
-			maxLevel: Effort.XHigh,
-		});
+		expect(model.contextWindow).toBe(272_000);
+		expect(model.maxTokens).toBe(128_000);
+		expect(model.premiumMultiplier).toBe(0.33);
 	});
 
 	it("does not use max_context_window_tokens for contextWindow", async () => {
