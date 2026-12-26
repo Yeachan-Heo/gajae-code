@@ -161,8 +161,8 @@ export type ChatDaemonAction = "stop" | "reload";
  * clients aligned with the current capability contract.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 99,
-	slack: 106,
+	discord: 100,
+	slack: 107,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
