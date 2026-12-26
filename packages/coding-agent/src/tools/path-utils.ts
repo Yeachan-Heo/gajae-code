@@ -369,7 +369,9 @@ function normalizeAtPrefix(filePath: string): string {
 }
 
 function stripFileUrl(filePath: string): string {
-	if (!filePath.toLowerCase().startsWith("file://")) return filePath;
+	if (filePath.length < 7 || filePath.charCodeAt(4) !== 0x3a) return filePath;
+	const c0 = filePath.charCodeAt(0);
+	if ((c0 !== 0x66 && c0 !== 0x46) || !filePath.slice(0, 7).toLowerCase().startsWith("file://")) return filePath;
 
 	try {
 		return url.fileURLToPath(filePath);
@@ -379,15 +381,13 @@ function stripFileUrl(filePath: string): string {
 }
 
 export function expandTilde(filePath: string, home?: string): string {
+	if (filePath.charCodeAt(0) !== 0x7e) return filePath;
 	const h = home ?? os.homedir();
 	if (filePath === "~") return h;
 	if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
 		return h + filePath.slice(1);
 	}
-	if (filePath.startsWith("~")) {
-		return path.join(h, filePath.slice(1));
-	}
-	return filePath;
+	return path.join(h, filePath.slice(1));
 }
 
 export function expandPath(filePath: string): string {
@@ -535,10 +535,13 @@ function assertNotInternalUrl(expanded: string, original: string): void {
 }
 
 export function normalizeLocalScheme(filePath: string): string {
-	return filePath.replace(/^(local:)\/(?!\/)/, "$1//");
+	return filePath.startsWith("local:/") && !filePath.startsWith("local://")
+		? `local://${filePath.slice(7)}`
+		: filePath;
 }
 
 export function isInternalUrlPath(filePath: string): boolean {
+	if (!filePath.includes(":")) return false;
 	const normalized = normalizeLocalScheme(filePath);
 	const expandedAndNormalized = normalizeLocalScheme(expandPath(normalized));
 	for (const prefix of TOP_LEVEL_INTERNAL_URL_PREFIXES) {
@@ -575,16 +578,31 @@ export function formatPathRelativeToCwd(
 	cwd: string,
 	options: { trailingSlash?: boolean } = {},
 ): string {
-	const resolvedCwd = path.resolve(cwd);
-	const normalized = normalizeLocalScheme(filePath);
-	if (isInternalUrlPath(normalized)) {
+	const hasColon = filePath.includes(":");
+	const normalized = hasColon ? normalizeLocalScheme(filePath) : filePath;
+	if (hasColon && isInternalUrlPath(normalized)) {
 		return normalized;
 	}
+	const resolvedCwd = path.resolve(cwd);
 	const expanded = expandPath(normalized);
 	const resolvedPath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
-	const relative = path.relative(resolvedCwd, resolvedPath);
-	const isWithinCwd = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-	let displayPath = normalizePosixPath(isWithinCwd ? relative || "." : resolvedPath);
+	let displayPath: string;
+	if (process.platform !== "win32" && resolvedPath.startsWith(resolvedCwd)) {
+		if (resolvedPath.length === resolvedCwd.length) {
+			displayPath = ".";
+		} else if (resolvedCwd === "/") {
+			displayPath = resolvedPath.slice(1);
+		} else if (resolvedPath.charCodeAt(resolvedCwd.length) === 0x2f) {
+			displayPath = resolvedPath.slice(resolvedCwd.length + 1);
+		} else {
+			displayPath = normalizePosixPath(resolvedPath);
+		}
+		if (displayPath.includes("\\")) displayPath = displayPath.replace(/\\/g, "/");
+	} else {
+		const relative = path.relative(resolvedCwd, resolvedPath);
+		const isWithinCwd = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+		displayPath = normalizePosixPath(isWithinCwd ? relative || "." : resolvedPath);
+	}
 	if (options.trailingSlash && displayPath !== "." && !displayPath.endsWith("/")) {
 		displayPath += "/";
 	}
@@ -718,7 +736,7 @@ export function combineSearchGlobs(prefixGlob?: string, suffixGlob?: string): st
 }
 
 function normalizePosixPath(filePath: string): string {
-	return filePath.replace(/\\/g, "/");
+	return filePath.includes("\\") ? filePath.replace(/\\/g, "/") : filePath;
 }
 
 function joinRelativeGlob(basePath: string | undefined, globPattern: string): string {

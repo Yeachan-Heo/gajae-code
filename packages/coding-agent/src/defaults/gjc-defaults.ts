@@ -183,10 +183,6 @@ export function getDefaultGjcDefinitions(): readonly DefaultGjcDefinition[] {
 	return DEFAULT_GJC_DEFINITIONS;
 }
 
-export function getDefaultGjcAgentDefinitions(): readonly DefaultGjcDefinition[] {
-	return [];
-}
-
 export function getEmbeddedDefaultGjcSkillFragments(
 	parentSkillName: DefaultGjcDefinitionName,
 ): DefaultGjcSkillFragmentDefinition[] {
