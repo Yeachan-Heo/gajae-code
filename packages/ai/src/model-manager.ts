@@ -413,25 +413,31 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			const latestCache = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
 			// A failed Copilot probe is not a successful empty subscription. Keep the
 			// verified snapshot's original expiry and never publish it as a live fetch.
-			if (
-				options.providerId === "github-copilot" &&
-				hasDynamicFetcher &&
-				latestCache?.fresh &&
-				latestCache.authoritative &&
-				cacheRowMatchesBoundDynamicProvenance(latestCache, options.cacheDynamicModelProvenance)
-			) {
+			const copilotFallback = (row: typeof latestCache): ModelResolutionResult<TApi> | undefined => {
+				if (
+					options.providerId !== "github-copilot" ||
+					!hasDynamicFetcher ||
+					!row?.fresh ||
+					!row.authoritative ||
+					!cacheRowMatchesBoundDynamicProvenance(row, options.cacheDynamicModelProvenance)
+				)
+					return undefined;
 				return {
 					models: mergeDynamicModels(
 						mergeModelSources(staticModels, modelsDevModels),
-						normalizeModelList<TApi>(latestCache.models),
+						normalizeModelList<TApi>(row.models),
 					),
-					dynamicModelIds: latestCache.dynamicModelIds,
+					dynamicModelIds: row.dynamicModelIds,
+					withheldModelIds: row.withheldModelIds,
+					fallbackSnapshotRejected: false,
 					fetched: false,
 					stale: true,
 					cacheFresh: true,
 					cacheAuthoritative: true,
 				};
-			}
+			};
+			const subscription = copilotFallback(latestCache);
+			if (subscription) return subscription;
 			const latestCacheMatchesCurrentContext =
 				options.cacheDynamicModelProvenance === undefined
 					? latestCache !== null && latestCache.dynamicModelIds === undefined
@@ -479,8 +485,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			// A concurrent writer can win the conditional cache update after our
 			// reread. Re-read the winner and apply its model list and withdrawal
 			// evidence together; if the winner cannot be verified, fail closed.
-			const applyVerifiedWinnerOrFailClosed = (): void => {
-				const winner = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
+			let lostCacheWrite = false;
+			const applyVerifiedWinnerOrFailClosed = (winner: typeof latestCache): void => {
 				const winnerMatchesCurrentContext =
 					options.cacheDynamicModelProvenance === undefined
 						? winner !== null && winner.dynamicModelIds === undefined
@@ -533,7 +539,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						// Do not refresh the TTL of expired or unverified withdrawal evidence.
 						fallbackWithheldModelIds,
 					);
-					if (!updated) applyVerifiedWinnerOrFailClosed();
+					lostCacheWrite = !updated;
 				} else if (latestCache == null) {
 					const inserted = insertModelCacheIfAbsent(
 						options.providerId,
@@ -546,7 +552,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
 					);
-					if (!inserted) applyVerifiedWinnerOrFailClosed();
+					lostCacheWrite = !inserted;
 				} else if (
 					fetchedModelsDevSuccessfully &&
 					latestCache !== null &&
@@ -573,8 +579,14 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.discoveryUserAgent,
 						latestCache.withheldModelIds,
 					);
-					if (!updated) applyVerifiedWinnerOrFailClosed();
+					lostCacheWrite = !updated;
 				}
+			}
+			if (lostCacheWrite) {
+				const winner = readModelCache<TApi>(options.providerId, ttlMs, now, dbPath, options.discoveryUserAgent);
+				const winningSubscription = copilotFallback(winner);
+				if (winningSubscription) return winningSubscription;
+				applyVerifiedWinnerOrFailClosed(winner);
 			}
 		}
 	}

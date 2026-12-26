@@ -1262,6 +1262,60 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.dynamicModelIds).toBeUndefined();
 	});
 
+	test.each([
+		"refresh",
+		"insert",
+		"update",
+	] as const)("retains Copilot subscription and withdrawal evidence from the %s winner", async race => {
+		const providerId = "github-copilot";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const provenance = "account-a";
+		const publish = (id: string, authoritative: boolean) =>
+			writeModelCache(
+				providerId,
+				now - 1000,
+				[...staticModels, model(providerId, id)],
+				authoritative,
+				fingerprint(staticModels),
+				cacheDbPath,
+				[id],
+				provenance,
+				undefined,
+				[`withdrawn-${id}`],
+			);
+		if (race !== "insert") publish("old", race === "refresh");
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				cacheDynamicModelProvenance: provenance,
+				now: () => now,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					if (race === "refresh") publish("winner", true);
+					return null;
+				},
+				canPublishCache: () => {
+					if (race !== "refresh") publish("winner", true);
+					return true;
+				},
+			},
+			"online",
+		);
+		expect(result.models.map(row => row.id)).toEqual(["static", "winner"]);
+		expect(result).toMatchObject({
+			dynamicModelIds: ["winner"],
+			withheldModelIds: ["withdrawn-winner"],
+			fallbackSnapshotRejected: false,
+			fetched: false,
+			stale: true,
+			cacheAuthoritative: true,
+			cacheFresh: true,
+		});
+		expect(readModelCache(providerId, CACHE_TTL_MS, () => now, cacheDbPath)?.updatedAt).toBe(now - 1000);
+	});
+
 	test("propagates withdrawals from a fresh authoritative fallback snapshot after an explicit online failure", async () => {
 		const providerId = "cache-failed-fetch-withdrawal-fallback";
 		const staticModels = [model(providerId, "static")];
