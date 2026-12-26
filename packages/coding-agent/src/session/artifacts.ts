@@ -9,12 +9,13 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
+import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import { artifactFileId, findArtifactFilename } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
-	type ManagedSessionDescendantStore,
+	ManagedSessionDescendantStore,
+	managedDirectoryRoot,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
 } from "./internal/managed-session-storage";
@@ -144,8 +145,7 @@ export class ArtifactManager {
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
-	readonly #retiredIds = new Set<string>();
-	#reservations = new Map<string, { start: number; count: number; names: string[] }>();
+	readonly #reservations = new Map<string, string[]>();
 	readonly #stagingParentStore: ManagedSessionDescendantStore | undefined;
 	readonly #stagingRelativePath: string | undefined;
 
@@ -218,18 +218,24 @@ export class ArtifactManager {
 		return `.artifact-id-${id}`;
 	}
 
-	#nextCandidateId(): number {
-		const id = this.#nextId++;
-		if (!Number.isSafeInteger(id) || id < 0) throw new Error("artifact_id_out_of_range");
-		return id;
+	#takeCandidateBlock(count: number): number {
+		const start = this.#nextId;
+		const last = start + (count - 1);
+		if (start < 0 || !Number.isSafeInteger(last)) throw new Error("artifact_id_out_of_range");
+		// Advance before any claim can yield to another allocator on this manager.
+		this.#nextId = last + 1;
+		return start;
 	}
 
-	async #claimNextId(): Promise<number> {
+	async #claimIdBlock(count: number): Promise<number> {
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
-			const id = this.#nextCandidateId();
+			const start = this.#takeCandidateBlock(count);
 			try {
-				await this.#publish("", this.#claimFilename(id));
-				return id;
+				// Claims are permanent, including a partial prefix on conflict or failure.
+				for (let offset = 0; offset < count; offset++) {
+					await this.#publish("", this.#claimFilename(start + offset));
+				}
+				return start;
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
 				// A peer may have published many IDs since we last allocated.
@@ -243,7 +249,7 @@ export class ArtifactManager {
 		if (!this.#initializedComplete)
 			throw new Error("ArtifactManager must be initialized before synchronous allocation");
 		for (let attempt = 0; attempt < MAX_ID_CLAIM_ATTEMPTS; attempt++) {
-			const id = this.#nextCandidateId();
+			const id = this.#takeCandidateBlock(1);
 			try {
 				const filename = this.#claimFilename(id);
 				if (this.#store) this.#store.publishNoReplaceSync(filename, new Uint8Array());
@@ -414,7 +420,6 @@ export class ArtifactManager {
 	 * Prefer `allocatePath` or `save`; this synchronous seam exists for pruning callbacks.
 	 */
 	allocateId(): number {
-		while (this.#retiredIds.has(String(this.#nextId))) this.#nextId++;
 		const id = this.#claimNextIdSync();
 		this.#allocatedIds.add(String(id));
 		return id;
@@ -429,7 +434,7 @@ export class ArtifactManager {
 	 */
 	async allocatePath(toolType: string): Promise<{ id: string; path?: string }> {
 		await this.#ensureDir();
-		const id = String(await this.#claimNextId());
+		const id = String(await this.#claimIdBlock(1));
 		this.#allocatedIds.add(id);
 		if (this.#store) return { id };
 		return { id, path: path.join(this.#dir, this.#filename(id, toolType)) };
@@ -442,7 +447,7 @@ export class ArtifactManager {
 	 */
 	async save(content: string, toolType: string, options: ArtifactSaveOptions = {}): Promise<string> {
 		await this.#ensureDir();
-		const id = String(await this.#claimNextId());
+		const id = String(await this.#claimIdBlock(1));
 		this.#allocatedIds.add(id);
 		const maxBytes = Math.max(0, options.maxBytes ?? DEFAULT_ARTIFACT_MAX_BYTES);
 		const contentBytes = Buffer.byteLength(content, "utf-8");
@@ -569,8 +574,7 @@ export class ArtifactManager {
 		}
 		const hasArtifacts = manifest.length > 0 || ids.length > 0;
 		if (hasArtifacts) await this.#ensureDir();
-		const start = this.#nextId;
-		this.#nextId += ids.length;
+		const start = ids.length > 0 ? await this.#claimIdBlock(ids.length) : 0;
 		const mapping = new Map<string, string>();
 		for (let index = 0; index < ids.length; index++) mapping.set(ids[index]!, String(start + index));
 		const frozenMap = new Map(mapping) as Map<string, string> & ReadonlyMap<string, string>;
@@ -605,14 +609,13 @@ export class ArtifactManager {
 				await this.#publishBytes(await staging.#readAttemptFile(source), name);
 				publishedNames.push(name);
 			}
-			if (hasArtifacts) this.#reservations.set(attemptId, { start, count: ids.length, names: [...publishedNames] });
 			try {
 				await staging.discardAttemptStaging();
 			} catch (error) {
 				const cleanup = classifyAttemptStagingCleanupFailure(error);
-				if (cleanup.kind === "authorized_quarantine") return frozenMap;
-				throw cleanup.error;
+				if (cleanup.kind === "failure") throw cleanup.error;
 			}
+			if (hasArtifacts) this.#reservations.set(attemptId, publishedNames);
 			return frozenMap;
 		} catch (error) {
 			// Cleanup is best-effort, but a durable removal failure must never be silent: it leaves a
@@ -621,11 +624,6 @@ export class ArtifactManager {
 			const unremoved: string[] = [];
 			for (const filename of publishedNames.reverse())
 				if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
-			// Only rewind the tail when every published artifact was actually removed. If any removal
-			// failed, the file still occupies its id, so retire the whole block instead of handing the
-			// ids out again.
-			if (unremoved.length === 0 && this.#nextId === start + ids.length) this.#nextId = start;
-			else for (const id of mapping.values()) this.#retiredIds.add(id);
 			if (unremoved.length > 0)
 				throw new AggregateError(
 					[error, new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`)],
@@ -639,18 +637,10 @@ export class ArtifactManager {
 		const reservation = this.#reservations.get(attemptId);
 		if (!reservation) return;
 		const unremoved: string[] = [];
-		for (const filename of [...reservation.names].reverse())
+		for (const filename of [...reservation].reverse())
 			if (!(await this.removeNamedBestEffort(filename))) unremoved.push(filename);
-		// Only rewind the tail when every published artifact was actually removed; otherwise retire the
-		// whole block so a leaked file's id can never be reallocated.
-		if (unremoved.length === 0 && this.#nextId === reservation.start + reservation.count)
-			this.#nextId = reservation.start;
-		else
-			for (let index = 0; index < reservation.count; index++)
-				this.#retiredIds.add(String(reservation.start + index));
+		// Rollback releases only the body cleanup list, never the numeric claims.
 		this.#reservations.delete(attemptId);
-		// The reservation is always released so ids can never be reused, but a failed durable removal
-		// is reported rather than swallowed.
 		if (unremoved.length > 0) throw new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`);
 	}
 
@@ -731,33 +721,57 @@ export class ArtifactManager {
 	}
 
 	async #captureManagedArtifact(id: string): Promise<{
+		store: ManagedSessionDescendantStore;
 		filename: string;
 		size: number;
 		expectedDescriptor: SessionStorageStat;
 	} | null> {
-		if (!this.#store || !/^\d+$/.test(id)) return null;
-		this.#store.assertBound();
-		const filename = await findArtifactFilename(await fs.opendir(this.#dir), id);
-		this.#store.assertBound();
+		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
+		let store = this.#store;
+		let filename: string | undefined;
+		if (store) {
+			store.assertBound();
+			filename = await findArtifactFilename(await fs.opendir(this.#dir), id);
+		} else {
+			// Path-backed attempts still require a strict private inventory. Never
+			// reopen a selected name via Bun.file: it would follow a later symlink.
+			const root = fsSync.lstatSync(this.#dir, { bigint: true, throwIfNoEntry: false });
+			if (!root && !this.#dirCreated) return null;
+			if (!root?.isDirectory()) throw new Error("unsafe_staged_artifact");
+			const bound = managedDirectoryRoot(this.#dir);
+			if (bound.dev !== canonicalFileId(root.dev) || bound.ino !== canonicalFileId(root.ino))
+				throw new Error("unsafe_staged_artifact");
+			store = new ManagedSessionDescendantStore(
+				bound,
+				this.#dir,
+				undefined,
+				"default",
+				this.#dir,
+				bound,
+				"read-only",
+			);
+			filename = await findArtifactFilename(await this.#listAttemptFiles(), id);
+		}
+		store.assertBound();
 		if (!filename) return null;
 		// The name is not authority. Bind this leaf through the store before
 		// reading any bytes, without snapshotting unrelated session outputs.
-		const stat = this.#store.captureArtifactDescriptor(filename);
+		const stat = store.captureArtifactDescriptor(filename);
 		if (!stat) return null;
 		if (!Number.isSafeInteger(stat.size) || stat.size < 0) throw new Error("source_changed");
 		if (stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("artifact_capacity_exceeded");
-		return { filename, size: stat.size, expectedDescriptor: stat };
+		return { store, filename, size: stat.size, expectedDescriptor: stat };
 	}
 
 	async readRange(id: string, range: ArtifactByteRange = {}): Promise<string> {
-		if (this.#store) {
+		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureManagedArtifact(id);
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
 			const length = Math.max(0, endExclusive - start);
 			let bytes: Uint8Array;
 			if (length <= ARTIFACT_RANGE_READ_CHUNK_BYTES) {
-				bytes = this.#store.readRangeExpectedSync(
+				bytes = artifact.store.readRangeExpectedSync(
 					artifact.filename,
 					start,
 					length,
@@ -768,7 +782,7 @@ export class ArtifactManager {
 				let offset = 0;
 				while (offset < length) {
 					const chunkLength = Math.min(ARTIFACT_RANGE_READ_CHUNK_BYTES, length - offset);
-					const chunk = this.#store.readRangeExpectedSync(
+					const chunk = artifact.store.readRangeExpectedSync(
 						artifact.filename,
 						start + offset,
 						chunkLength,
@@ -791,11 +805,11 @@ export class ArtifactManager {
 	}
 
 	async openReadStream(id: string, range: ArtifactByteRange = {}): Promise<ReadableStream<Uint8Array>> {
-		if (this.#store) {
+		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureManagedArtifact(id);
 			if (!artifact) throw new Error(`artifact://${id} not found`);
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
-			const lease = this.#store.openReadLease(artifact.filename, artifact.expectedDescriptor);
+			const lease = artifact.store.openReadLease(artifact.filename, artifact.expectedDescriptor);
 			let offset = start;
 			let closed = false;
 			const closeLease = (): void => {
@@ -861,7 +875,7 @@ export class ArtifactManager {
 	 */
 	async getPath(id: string): Promise<string | null> {
 		if (typeof id !== "string" || !/^\d+$/.test(id)) return null;
-		if (this.#store) {
+		if (this.#store || this.#attemptId !== undefined) {
 			const artifact = await this.#captureManagedArtifact(id);
 			return artifact ? path.join(this.#dir, artifact.filename) : null;
 		}
