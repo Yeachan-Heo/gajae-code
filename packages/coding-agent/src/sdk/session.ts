@@ -242,7 +242,7 @@ import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/sessio
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
 	brokerCredentialStoreIdentity,
-	parseBrokerCredentialStoreIncarnation,
+	parseBrokerCredentialStoreIdentity,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
@@ -2452,17 +2452,26 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		credentialScopeLeased = true;
 		const activeCredentialStoreIdentity =
 			authStorage.credentialStoreIdentity ?? startupAuthConfig?.credentialStoreIdentity;
-		const activeBrokerIncarnation = parseBrokerCredentialStoreIncarnation(activeCredentialStoreIdentity);
+		const activeBrokerIdentity = parseBrokerCredentialStoreIdentity(activeCredentialStoreIdentity);
+		const activeBrokerIncarnation = activeBrokerIdentity?.incarnation;
 		const activeCredentialStoreProvesNumericRows =
 			activeCredentialStoreIdentity?.startsWith("broker:") !== true || activeBrokerIncarnation !== undefined;
 		const persistedPinStoreIdentity = startupAuthConfig?.credentialPinStoreIdentity;
 		const persistedPinStoreMatches = persistedPinStoreIdentity === activeCredentialStoreIdentity;
-		const legacyBrokerPinSameAuthority =
+		const persistedBrokerPinIdentity = parseBrokerCredentialStoreIdentity(persistedPinStoreIdentity);
+		// A legacy URL-only broker pin meeting an incarnated store, or an incarnated
+		// persisted pin meeting a URL-only active store, still names the same broker
+		// authority: fail closed rather than silently falling back to AUTO. A different
+		// URL or a different known incarnation remains a different credential store.
+		const persistedBrokerPinSameAuthority =
 			persistedPinStoreIdentity?.startsWith("broker:") === true &&
-			!persistedPinStoreIdentity.includes("#") &&
 			activeCredentialStoreIdentity !== undefined &&
 			(activeCredentialStoreIdentity === persistedPinStoreIdentity ||
-				activeCredentialStoreIdentity.startsWith(`${persistedPinStoreIdentity}#`));
+				(persistedBrokerPinIdentity !== undefined &&
+					activeBrokerIdentity !== undefined &&
+					persistedBrokerPinIdentity.url === activeBrokerIdentity.url &&
+					(persistedBrokerPinIdentity.incarnation === undefined ||
+						activeBrokerIdentity.incarnation === undefined)));
 		const persistedNumericPinIsProven = persistedPinStoreMatches && activeCredentialStoreProvesNumericRows;
 		let configuredPins = startupAuthConfig?.credentialPins ?? {};
 		if (persistedPinStoreMatches && Object.keys(configuredPins).length > 0) {
@@ -2673,7 +2682,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const selector = parsePersistedCredentialSelector(rawSelector);
 				if (!selector) continue;
 				if (selector.kind === "id") {
-					if (!persistedPinStoreMatches && !legacyBrokerPinSameAuthority) {
+					if (!persistedPinStoreMatches && !persistedBrokerPinSameAuthority) {
 						logger.warn("Numeric persistent credential pin discarded after credential-store authority changed", {
 							provider: sanitizeProviderForLog(provider),
 						});
