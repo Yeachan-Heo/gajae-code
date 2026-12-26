@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -77,6 +78,94 @@ for (const managed of [true, false]) {
 		expect(await Bun.file(path.join(root.dir, "worker.md")).exists()).toBe(false);
 	});
 }
+
+for (const replace of [false, true]) {
+	it.skipIf(process.platform === "win32")(
+		`accounts for both publications when the second directory sync fails (replace=${replace})`,
+		async () => {
+			const { parent } = await fixture();
+			const publisher = new ArtifactManager(path.join(parent.dir, "explicit"));
+			const attempt = publisher.createAttemptStaging("candidate");
+			await attempt.replaceNamed("one.md", "one");
+			await attempt.replaceNamed("two.md", "two");
+			const open = fs.open;
+			const failure = Object.assign(new Error("directory sync failed"), { code: "EIO" });
+			const published: string[] = [];
+			const remove = vi.spyOn(publisher, "removeNamedBestEffort");
+			const injection = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+				const handle = await open(...args);
+				if (args[0] === publisher.dir && args[1] === (fsSync.constants.O_RDONLY | fsSync.constants.O_DIRECTORY)) {
+					const name = ["one.md", "two.md"].find(
+						file => !published.includes(file) && fsSync.existsSync(path.join(publisher.dir, file)),
+					);
+					if (name) published.push(name);
+					if (name && published.length === 2) {
+						handle.sync = async () => {
+							const target = path.join(publisher.dir, name);
+							if (replace) {
+								await fs.rename(target, `${target}.old`);
+								await fs.writeFile(target, "foreign", { mode: 0o600 });
+							}
+							throw failure;
+						};
+					}
+				}
+				return handle;
+			});
+			try {
+				const error = await publisher.commitAttemptStaging(attempt, "candidate").catch((cause: unknown) => cause);
+				expect(published).toHaveLength(2);
+				expect(remove.mock.calls.map(([name]) => name)).toEqual([published[1], published[0]]);
+				expect(await Bun.file(path.join(publisher.dir, published[0]!)).exists()).toBe(false);
+				const second = Bun.file(path.join(publisher.dir, published[1]!));
+				if (replace) {
+					expect(error).toBeInstanceOf(AggregateError);
+					const { errors } = error as AggregateError;
+					expect(errors[0]).toBe(failure);
+					expect(errors[1].message).toBe(`Failed to roll back published artifacts: ${published[1]}`);
+					expect(await second.text()).toBe("foreign");
+				} else {
+					expect(error).toBe(failure);
+					expect(await second.exists()).toBe(false);
+				}
+			} finally {
+				injection.mockRestore();
+				remove.mockRestore();
+			}
+		},
+	);
+}
+
+it.skipIf(process.platform !== "linux")(
+	"reports a retained publication when the root binding changes after rename",
+	async () => {
+		const { parent, staged } = await fixture();
+		const detached = `${parent.dir}.old`;
+		const rename = native.RecoveryFsRoot.prototype.renameManagedFileNoReplace;
+		const injection = vi
+			.spyOn(native.RecoveryFsRoot.prototype, "renameManagedFileNoReplace")
+			.mockImplementation(function (this: native.RecoveryFsRoot, ...args: Parameters<typeof rename>) {
+				const result = rename.apply(this, args);
+				if (result.ok && args[1] === "0.bash.log") {
+					fsSync.renameSync(parent.dir, detached);
+					fsSync.mkdirSync(parent.dir, { mode: 0o700 });
+					fsSync.writeFileSync(path.join(parent.dir, args[1]), "foreign", { mode: 0o600 });
+				}
+				return result;
+			});
+		try {
+			const error = await parent.commitAttemptStaging(staged, "candidate").catch((cause: unknown) => cause);
+			expect(error).toBeInstanceOf(AggregateError);
+			const { errors } = error as AggregateError;
+			expect(errors[0].message).toBe("Managed descendant root binding changed");
+			expect(errors[1].message).toBe("Failed to roll back published artifacts: 0.bash.log");
+			expect(await Bun.file(path.join(parent.dir, "0.bash.log")).text()).toBe("foreign");
+			expect(await Bun.file(path.join(detached, "0.bash.log")).text()).toBe("candidate");
+		} finally {
+			injection.mockRestore();
+		}
+	},
+);
 
 it("does not adopt a replacement while compensating a partial publication", async () => {
 	const { parent, staged, store } = await fixture();

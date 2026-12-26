@@ -2811,8 +2811,8 @@ export class ManagedSessionDescendantStore {
 		if (this.#authority) {
 			this.#assertBound();
 			const published = this.#publishRetainedNoReplace(this.#relative(resolved), bytes, !!onPublished);
-			this.#assertBound();
 			if (published) onPublished?.(published);
+			this.#assertBound();
 			return;
 		}
 		await publishManagedFileNoReplace(resolved, bytes, undefined, this.#root, this.#policy, onPublished);
@@ -4520,7 +4520,6 @@ export async function publishManagedFileNoReplace(
 	const expectedDigest = onPublished ? createHash("sha256").update(bytes).digest("hex") : undefined;
 	let handle: fsp.FileHandle | undefined;
 	let stagingIdentity: fs.BigIntStats | undefined;
-	let receipt: ManagedFileSnapshot["identity"] | undefined;
 	let failure: unknown;
 	let outcome: NativePublishOutcome | undefined;
 	let renameAttempted = false;
@@ -4569,6 +4568,11 @@ export async function publishManagedFileNoReplace(
 
 		if (!outcome.ok) throw publishFailure(outcome);
 
+		// Record only the native terminal generation, before even the name recheck can fail.
+		const receipt = expectedDigest
+			? publicationIdentity(outcome, identity(stagingIdentity), expectedDigest)
+			: undefined;
+		if (receipt) onPublished?.(receipt);
 		const named = await fsp.lstat(destination, { bigint: true });
 		if (
 			!named.isFile() ||
@@ -4578,10 +4582,7 @@ export async function publishManagedFileNoReplace(
 		) {
 			throw new Error("destination_identity_changed");
 		}
-		if (expectedDigest) {
-			receipt = publicationIdentity(outcome, identity(stagingIdentity), expectedDigest);
-			if (!sameIdentity(receipt, identity(named))) throw new Error("managed_publish_identity_mismatch");
-		}
+		if (receipt && !sameIdentity(receipt, identity(named))) throw new Error("managed_publish_identity_mismatch");
 		secureFileDescriptor(destination, handle.fd, "verify");
 		await handle.close();
 		handle = undefined;
@@ -4615,7 +4616,6 @@ export async function publishManagedFileNoReplace(
 		}
 	}
 	if (failure !== undefined) throw failure;
-	if (receipt) onPublished?.(receipt);
 }
 
 export function publishManagedFileNoReplaceSync(
