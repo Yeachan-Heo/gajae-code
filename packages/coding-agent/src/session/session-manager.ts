@@ -120,6 +120,7 @@ import {
 import {
 	captureManagedFileNoFollow,
 	captureManagedFilePrefixNoFollow,
+	inspectManagedFileNoFollow,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	type ManagedFileIdentity,
 	type ManagedFileSnapshot,
@@ -179,9 +180,21 @@ import {
 	sweepResidentCacheRoot,
 } from "./blob-store";
 import {
+	assertNoManagedSessionDeletionInProgress,
+	hasLiveManagedTranscriptOwner,
+	ManagedSessionDeletionInProgressError,
+	type ManagedSessionLiveOwner,
+	managedSessionDeleteBarrierKey,
+	registerManagedSessionLiveOwner,
+	unregisterManagedSessionLiveOwner,
+	withManagedSessionDeleteBarrier,
+	withManagedSessionOpenBarrier,
+} from "./internal/managed-session-delete-barrier";
+import {
 	deleteManagedSessionCandidate,
 	isRecoverableOwnerOnlyModeDrift,
 	type ManagedCandidateWriteAuthority,
+	type ManagedDeleteCandidateResult,
 	type ManagedMigrationPolicy,
 	type ManagedOpenCandidateResult,
 	managedDirectoryAuthorityForScope,
@@ -190,6 +203,7 @@ import {
 	openManagedCandidateForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	resecureOwnerOnlyManagedTree,
+	resolveManagedGcScopeForRead,
 	resolveManagedScopeForWrite,
 } from "./internal/managed-session-scope";
 import {
@@ -356,6 +370,7 @@ import type {
 	SessionStorageBufferedWriter,
 	SessionStorageExactReplacementExpectation,
 	SessionStorageExclusiveLock,
+	SessionStorageFileIdentity,
 	SessionStorageSecurityContext,
 	SessionStorageWriter,
 	SessionStorageWriterCloseState,
@@ -371,9 +386,11 @@ import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	replaceSessionCommitMarkerCheckedSync,
+	SessionDeleteVerificationError,
 	SessionStorageExactReplacementBusyError,
 	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
+import { parseFirstJsonlLine } from "./session-transcript-header";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 
 function isUnderProjectGjc(cwd: string, targetPath: string): boolean {
@@ -2306,15 +2323,15 @@ export function reconcileUncertainAppend(input: AppendReconciliationInput): Appe
  * Map an append failure to a durability outcome.
  *
  * The persistence layer already distinguishes a pre-write rejection from a write that
- * may have landed, so classification is by error shape, not by "the call threw". Only a
- * foreign-writer identity rejection and a prior-failure phase are provably clean; a
+ * may have landed, so classification is by error shape, not by "the call threw". Only
+ * identity or write gate refusals and a prior-failure phase are provably clean; a
  * retained near-limit entry or a committed-uncertain managed mutation stays resident in
  * the graph and must be reconciled instead of retried.
  */
 function classifyAppendFailure(error: unknown): DurableAppendOutcome {
 	if (error instanceof ManagedAppendIdentityMismatchError) return { kind: "not_committed", error };
-	// Enforce's write gate refuses before writing, and the entry is rolled back.
-	if (isOwnershipWriteRefusal(error)) return { kind: "not_committed", error };
+	// Ownership and deletion gates refuse before writing, and the entry is rolled back.
+	if (isWriteGateRefusal(error)) return { kind: "not_committed", error };
 	if (error instanceof SessionAppendPersistenceError) {
 		if (error.phase === "prior_failure") return { kind: "not_committed", error };
 		return { kind: "unknown", id: error.entryId, error };
@@ -2800,8 +2817,25 @@ function isManagedAppendRepairUnavailable(error: unknown): boolean {
 	return false;
 }
 
-function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
-	return error instanceof SessionHeldError || error instanceof SessionOwnershipError;
+// Only the two transcript write gates prove deletion refused publication. A deletion
+// error from downstream work must still latch like any other uncertain failure.
+class DeletionWriteRefusal extends ManagedSessionDeletionInProgressError {}
+
+function checkManagedWriteBarrier(sessionFile: string): void {
+	try {
+		assertNoManagedSessionDeletionInProgress(managedSessionDeleteBarrierKey(sessionFile));
+	} catch (error) {
+		if (error instanceof ManagedSessionDeletionInProgressError) throw new DeletionWriteRefusal();
+		throw error;
+	}
+}
+
+function isWriteGateRefusal(error: unknown): boolean {
+	return (
+		error instanceof SessionHeldError ||
+		error instanceof SessionOwnershipError ||
+		error instanceof DeletionWriteRefusal
+	);
 }
 
 type HeaderPatchField = keyof HeaderPatchRecord["patch"];
@@ -7965,6 +7999,236 @@ export function isProjectSessionTranscriptPath(projectGjcDir: string, filePath: 
 	return parent === "agent-session" || segments.includes("sessions");
 }
 
+export type DeleteSessionTranscriptCleanupPhase =
+	| "artifacts"
+	| "transcript"
+	| "task_artifact_owner"
+	| "managed"
+	| "derived";
+
+export type DeleteSessionTranscriptResult =
+	| { readonly kind: "deleted"; readonly transcriptCommitted: true }
+	| { readonly kind: "absent"; readonly transcriptCommitted: false }
+	| {
+			readonly kind: "cleanup_pending";
+			readonly transcriptCommitted: boolean;
+			readonly phase: DeleteSessionTranscriptCleanupPhase;
+			readonly error: Error;
+			readonly managedDelete?: ManagedDeleteCandidateResult;
+	  };
+
+function validateTranscriptDeleteIdentity(identity: SessionStorageFileIdentity): void {
+	if (
+		typeof identity.dev !== "bigint" ||
+		typeof identity.ino !== "bigint" ||
+		typeof identity.mtimeNs !== "bigint" ||
+		!Number.isSafeInteger(identity.size) ||
+		identity.size < 0 ||
+		typeof identity.sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/.test(identity.sha256) ||
+		(identity.nlink !== undefined && (typeof identity.nlink !== "bigint" || identity.nlink !== 1n))
+	)
+		throw new SessionDeleteVerificationError("identity", "Expected transcript identity is invalid");
+}
+
+/** Resolve directory aliases but never follow a symlinked transcript leaf. */
+function canonicalTranscriptPathForDelete(sessionPath: string): string {
+	const resolved = path.resolve(sessionPath);
+	return path.join(canonicalizeThroughExistingAncestor(path.dirname(resolved)), path.basename(resolved));
+}
+
+/** Compare resolved transcript spellings, folding only where Windows aliases case. */
+function sameResolvedTranscriptPath(left: string, right: string): boolean {
+	const resolvedLeft = path.resolve(left);
+	const resolvedRight = path.resolve(right);
+	if (resolvedLeft === resolvedRight) return true;
+	return process.platform === "win32" && resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();
+}
+
+/**
+ * Map the verified existing transcript leaf to its on-disk directory-entry spelling.
+ * A case-insensitive alias resolves through the filesystem lookup, but a managed listing
+ * keeps the `readdir` spelling; comparing the requested alias to that listing requires the
+ * actual entry name. Never follow a symlinked leaf or a multi-link file.
+ */
+function resolveVerifiedTranscriptLeafSpelling(transcriptPath: string): string {
+	const parent = path.dirname(transcriptPath);
+	const base = path.basename(transcriptPath);
+	let leaf: fs.BigIntStats;
+	try {
+		leaf = fs.lstatSync(transcriptPath, { bigint: true });
+	} catch {
+		return transcriptPath;
+	}
+	if (!leaf.isFile() || leaf.isSymbolicLink() || leaf.nlink !== 1n) return transcriptPath;
+	let names: string[];
+	try {
+		names = fs.readdirSync(parent);
+	} catch {
+		return transcriptPath;
+	}
+	if (names.includes(base)) return transcriptPath;
+	const folded = base.toLowerCase();
+	const caseMatches = names.filter(name => name.toLowerCase() === folded);
+	const matches = (candidate: string): boolean => {
+		try {
+			const stat = fs.lstatSync(candidate, { bigint: true });
+			return (
+				stat.isFile() &&
+				!stat.isSymbolicLink() &&
+				stat.dev === leaf.dev &&
+				stat.ino === leaf.ino &&
+				stat.size === leaf.size &&
+				stat.mtimeNs === leaf.mtimeNs
+			);
+		} catch {
+			return false;
+		}
+	};
+	for (const name of caseMatches) {
+		const candidate = path.join(parent, name);
+		if (matches(candidate)) return candidate;
+	}
+	for (const name of names) {
+		const candidate = path.join(parent, name);
+		if (matches(candidate)) return candidate;
+	}
+	return transcriptPath;
+}
+
+/**
+ * The default global sessions root is `HOME/.gjc/agent/sessions`; when cwd is HOME the project
+ * classifier sees its `sessions` segment. Exemption only skips the path-only rejection: scope
+ * resolution, listing, id, and identity checks still have to validate the candidate.
+ */
+function isConfiguredOrDefaultManagedSessionsRoot(
+	canonicalSessionPath: string,
+	canonicalProjectGjcDir: string,
+): boolean {
+	const roots = [
+		path.join(canonicalProjectGjcDir, "agent", "sessions"),
+		canonicalizeThroughExistingAncestor(path.resolve(getSessionsDir())),
+	];
+	return roots.some(root => pathIsWithin(root, canonicalSessionPath));
+}
+
+function projectSessionRootForTranscript(sessionPath: string, headerCwd: string): string | undefined {
+	const canonicalSessionPath = canonicalTranscriptPathForDelete(sessionPath);
+	const projectGjcDir = canonicalizeThroughExistingAncestor(
+		path.join(canonicalizeThroughExistingAncestor(path.resolve(headerCwd)), ".gjc"),
+	);
+	if (!isProjectSessionTranscriptPath(projectGjcDir, canonicalSessionPath)) return undefined;
+	if (isConfiguredOrDefaultManagedSessionsRoot(canonicalSessionPath, projectGjcDir)) return undefined;
+	return projectGjcDir;
+}
+
+function sameTranscriptIdentity(
+	observed: { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; nlink?: bigint },
+	expected: SessionStorageFileIdentity,
+): boolean {
+	return (
+		observed.dev === expected.dev &&
+		observed.ino === expected.ino &&
+		observed.size === expected.size &&
+		observed.mtimeNs === expected.mtimeNs &&
+		(observed.nlink === undefined || observed.nlink === 1n) &&
+		(expected.nlink === undefined || observed.nlink === expected.nlink)
+	);
+}
+
+type VerifiedTranscriptInspection =
+	| { readonly absent: true }
+	| {
+			readonly absent: false;
+			readonly sessionId: string;
+			readonly headerCwd: string;
+			readonly identity: SessionStorageFileIdentity;
+	  };
+
+function inspectTranscriptForDelete(
+	transcriptPath: string,
+	expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+): VerifiedTranscriptInspection {
+	let stat: fs.BigIntStats;
+	try {
+		stat = fs.lstatSync(transcriptPath, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return { absent: true };
+		throw new SessionDeleteVerificationError("stat", "Transcript could not be inspected", { cause: toError(error) });
+	}
+	if (stat.isSymbolicLink() || !stat.isFile())
+		throw new SessionDeleteVerificationError("symlink", "Transcript path is not a regular file");
+	if (stat.nlink !== 1n)
+		throw new SessionDeleteVerificationError(
+			"identity",
+			"Single-link transcript authority is required for exact deletion",
+		);
+	let snapshot: ManagedFileSnapshot;
+	try {
+		snapshot = inspectManagedFileNoFollow(transcriptPath, BOUNDED_FIRST_OPEN_MAX_LINE_BYTES);
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ELOOP" || code === "SYMLINK")
+			throw new SessionDeleteVerificationError("symlink", "Transcript path is a symlink", { cause: toError(error) });
+		if (isEnoent(error))
+			throw new SessionDeleteVerificationError("stat", "Transcript disappeared during verification", {
+				cause: toError(error),
+			});
+		throw new SessionDeleteVerificationError(
+			code === undefined ? "identity" : "stat",
+			code === undefined
+				? "Transcript identity changed during verification"
+				: "Transcript could not be opened or read",
+			{ cause: toError(error) },
+		);
+	}
+	const current = snapshot.identity;
+	if (
+		current.nlink !== 1n ||
+		!sameTranscriptIdentity(current, expected.identity) ||
+		current.sha256 !== expected.identity.sha256
+	)
+		throw new SessionDeleteVerificationError("identity", "Transcript identity does not match expected authorization");
+	const header = parseFirstJsonlLine(snapshot.bytes);
+	if (header?.type !== "session" || typeof header.id !== "string")
+		throw new SessionDeleteVerificationError("header", "Transcript header is not a valid session header");
+	if (header.id !== expected.sessionId)
+		throw new SessionDeleteVerificationError(
+			"identity",
+			"Transcript header id does not match expected authorization",
+		);
+	if (typeof header.cwd !== "string" || !path.isAbsolute(header.cwd))
+		throw new SessionDeleteVerificationError("cwd", "Transcript header is missing an absolute cwd");
+	return {
+		absent: false,
+		sessionId: header.id,
+		headerCwd: header.cwd,
+		identity: { ...expected.identity, nlink: current.nlink },
+	};
+}
+
+function mapVerifiedManagedDeleteOutcome(result: ManagedDeleteCandidateResult): DeleteSessionTranscriptResult {
+	if (result.kind === "deleted" || result.kind === "already_deleted")
+		return { kind: "deleted", transcriptCommitted: true };
+	if (result.kind === "cleanup_pending")
+		return {
+			kind: "cleanup_pending",
+			transcriptCommitted: result.transcriptUnlinked,
+			phase: result.phase,
+			error: new SessionDeleteVerificationError(
+				result.phase === "artifacts" ? "artifacts" : "identity",
+				`Managed session cleanup pending: ${result.message}`,
+			),
+			managedDelete: result,
+		};
+	if (result.code === "migration_busy") throw new SessionMigrationBusyError();
+	if (result.code === "source_changed")
+		throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
+	if (result.code === "session_live")
+		throw new SessionDeleteVerificationError("identity", "A live session manager in this process holds this session");
+	throw new Error(`Could not delete managed session: ${result.message}`);
+}
+
 export function readAuthorizedProjectSessionTranscript(
 	projectGjcDir: string,
 	filePath: string,
@@ -9454,6 +9718,33 @@ export class SessionManager {
 			}
 		}
 		// Note: call _initSession() or _initSessionFile() after construction
+		if (persist) SessionManager.#registerLiveManager(this);
+	}
+
+	#liveManagerReleased = false;
+	#liveOwner: ManagedSessionLiveOwner | undefined;
+
+	static #registerLiveManager(manager: SessionManager): void {
+		const owner: ManagedSessionLiveOwner = {
+			isActive: () => !manager.#liveManagerReleased && !manager.#readOnlySnapshot && manager.persist,
+			owns: (sessionId, transcriptPath) =>
+				manager.#sessionId === sessionId ||
+				manager.#ownershipClaims.has(sessionId) ||
+				(manager.#sessionFile !== undefined && sameResolvedTranscriptPath(manager.#sessionFile, transcriptPath)),
+		};
+		manager.#liveOwner = owner;
+		registerManagedSessionLiveOwner(owner);
+	}
+
+	static #unregisterLiveManager(manager: SessionManager): void {
+		if (!manager.#liveOwner) return;
+		unregisterManagedSessionLiveOwner(manager.#liveOwner);
+		manager.#liveOwner = undefined;
+	}
+
+	/** Same-process write owners share the claim; a delete must refuse them rather than race their rewrite. */
+	static #hasLiveTranscriptOwner(sessionId: string, transcriptPath: string): boolean {
+		return hasLiveManagedTranscriptOwner(sessionId, transcriptPath);
 	}
 
 	#residentBlobStores(): ResidentBlobStores {
@@ -14685,9 +14976,8 @@ export class SessionManager {
 	}
 	#recordPersistError(err: unknown): Error {
 		const normalized = toError(err);
-		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
-		// so nothing latches and the next write is judged on its own.
-		if (isOwnershipWriteRefusal(normalized)) return normalized;
+		// Neither ownership nor deletion gate refusals wrote anything. The next write checks again.
+		if (isWriteGateRefusal(normalized)) return normalized;
 		// So is a bounded wait for another writer that ran out: nothing was written.
 		if (isTranscriptBusy(normalized)) return normalized;
 		// A managed full-disk append that left no validated predecessor identity cannot be
@@ -18888,6 +19178,7 @@ export class SessionManager {
 		this.#ensureFullHotView();
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return;
+		if (this.destination.kind === "managed") checkManagedWriteBarrier(sessionFile);
 		this.#ownershipClaims.checkWrite("rewrite");
 		this.#withSessionPersistenceFenceSync(() => {
 			if (this.destination.kind === "managed") {
@@ -19807,6 +20098,8 @@ export class SessionManager {
 	#releaseClosedSessionState(): void {
 		// The terminal step of every close (close, a terminal closeStrict, a rejected open), so the
 		// claims go with the state they protect.
+		this.#liveManagerReleased = true;
+		SessionManager.#unregisterLiveManager(this);
 		this.#ownershipClaims.recordTranscript();
 		this.#ownershipClaims.releaseAll();
 		this.#clearManagedTranscriptRelocationResolver();
@@ -21789,20 +22082,22 @@ export class SessionManager {
 					},
 				);
 			} catch (error) {
-				// A definite not-committed rejection is safe to roll back even though the
-				// persistence lane had started: the identity fence refused before writing, so
-				// the transcript never received this title. Leaving it applied would make the
-				// opener show a title the transcript does not carry.
-				const definitelyNotCommitted =
-					!persistenceStarted ||
-					error instanceof ManagedAppendIdentityMismatchError ||
-					isOwnershipWriteRefusal(error);
+				const patchRefused =
+					!persistenceStarted || error instanceof ManagedAppendIdentityMismatchError || isWriteGateRefusal(error);
 				if (
-					definitelyNotCommitted &&
+					patchRefused &&
 					this.#titleMutationRevision === revision &&
 					this.#committedIdentityGeneration === identityGeneration &&
 					this.#sessionId === sessionId
 				) {
+					// A queued rewrite may already have published this title. On a write gate
+					// refusal #appendHeaderPatch restored the last committed pair, not necessarily
+					// the values from before this mutation.
+					if (isWriteGateRefusal(error) && header && this.#fileEntries.includes(header)) {
+						this.#sessionName = header.title;
+						this.#titleSource = header.titleSource;
+						throw error;
+					}
 					this.#sessionName = previousName;
 					this.#titleSource = previousSource;
 					if (header && this.#fileEntries.includes(header)) {
@@ -21868,11 +22163,11 @@ export class SessionManager {
 				() => this.#markHeaderCommitted(header, patch, fields),
 			);
 		} catch (error) {
-			// An ownership refusal (nothing written), or any failure where the caller asks: put back what
+			// A write gate refusal (nothing written), or any failure where the caller asks: put back what
 			// the transcript holds, so no later full rewrite writes a header the transcript never received.
 			// Only fields no later patch has set since: a later patch's own write or failure settles those.
 			// A failure after the append landed finds this patch's value already committed.
-			if ((isOwnershipWriteRefusal(error) || options?.restoreOnFailure) && this.#fileEntries.includes(header)) {
+			if ((isWriteGateRefusal(error) || options?.restoreOnFailure) && this.#fileEntries.includes(header)) {
 				const owned = fields.filter(field => state.lastApplied.get(group(field)) === token);
 				this.#restoreHeaderFields(
 					header,
@@ -21886,6 +22181,7 @@ export class SessionManager {
 	#appendManagedRecordsSync(records: readonly (FileEntry | SessionPatchRecord)[]): void {
 		this.#refreshManagedTranscriptRelocation();
 		if (!this.#sessionFile) throw new Error("Managed transcript path is unavailable");
+		checkManagedWriteBarrier(this.#sessionFile);
 		this.#ownershipClaims.checkWrite("managed append");
 		this.#withSessionPersistenceFenceSync(() => {
 			const sessionFile = this.#sessionFile!;
@@ -22356,7 +22652,7 @@ export class SessionManager {
 			// can rebuild the resident store before it is refused). Any other failure is
 			// reported as a change. Caches built while the entry was resident go either way.
 			const refusedBeforeWrite =
-				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isTranscriptBusy(error);
+				isPreWriteIdentityRefusal(error) || isWriteGateRefusal(error) || isTranscriptBusy(error);
 			const onlyThisAppendMoved =
 				this.#entryRevision === previousRevisions.entry + 1 &&
 				this.#leafRevision === previousRevisions.leaf + 1 &&
@@ -22379,9 +22675,8 @@ export class SessionManager {
 				this.#notifyPersistErrorObserver(error);
 				throw error;
 			}
-			// So is enforce's write gate: another process holds the session, or its claim failed
-			// (nothing was written).
-			if (isOwnershipWriteRefusal(error)) throw error;
+			// Preserve typed ownership and deletion refusals after rollback.
+			if (isWriteGateRefusal(error)) throw error;
 			// A busy transcript wrote nothing either; the next write tries again.
 			if (isTranscriptBusy(error)) throw error;
 			throw new SessionAppendPersistenceError(
@@ -25249,6 +25544,24 @@ export class SessionManager {
 		expectedIdentity?: ResumeSessionIdentity,
 		options?: { readonly ownership?: SessionOwnershipDecision; readonly readInPlaceWhenHeld?: boolean },
 	): Promise<string> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#prepareManagedCandidateForWriteUnbarriered(
+				filePath,
+				migrationPolicy,
+				destination,
+				expectedIdentity,
+				options,
+			),
+		);
+	}
+
+	static async #prepareManagedCandidateForWriteUnbarriered(
+		filePath: string,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		destination: SessionDestination,
+		expectedIdentity?: ResumeSessionIdentity,
+		options?: { readonly ownership?: SessionOwnershipDecision; readonly readInPlaceWhenHeld?: boolean },
+	): Promise<string> {
 		if (!trustedSessionDestinations.has(destination) || destination.kind !== "managed")
 			throw new Error("Managed candidate preparation requires a trusted managed destination authority");
 		const storage = new FileSessionStorage();
@@ -26350,6 +26663,32 @@ export class SessionManager {
 		missingCwd?: string,
 		expectedConfinedRoot?: string,
 	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#openUnbarriered(
+				filePath,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				ownership,
+				confinement,
+				missingCwd,
+				expectedConfinedRoot,
+			),
+		);
+	}
+
+	static async #openUnbarriered(
+		filePath: string,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		ownership: SessionOwnershipDecision | undefined,
+		confinement: SessionOpenConfinement,
+		missingCwd: string | undefined,
+		expectedConfinedRoot: string | undefined,
+	): Promise<SessionManager> {
 		const owner = resolveSessionOwnership(ownership);
 		// A confined open of an existing unconfined transcript is refused from its header
 		// line alone, before admission, migration, hydration, or a breadcrumb write can
@@ -26463,8 +26802,13 @@ export class SessionManager {
 	 * settles. Outside enforce `run` is called at once, with nothing awaited before it.
 	 */
 	withSwitchTargetAdmission<T>(sessionFile: string, run: () => Promise<T>, expectedSessionId?: string): Promise<T> {
-		const admission = this.switchTargetAdmission(sessionFile, expectedSessionId);
-		return admission ? SessionManager.#runAdmitted(admission, run) : run();
+		// Target admission reads the header and claims its id before the switch reads or adopts
+		// the transcript; hold the per-transcript open barrier across all of it so a verified
+		// deletion either waits for this switch or refuses it before any state changes.
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(sessionFile), () => {
+			const admission = this.switchTargetAdmission(sessionFile, expectedSessionId);
+			return admission ? SessionManager.#runAdmitted(admission, run) : run();
+		});
 	}
 
 	static async #runAdmitted<T>(admission: Promise<SessionOwnerClaim | undefined>, run: () => Promise<T>): Promise<T> {
@@ -26499,6 +26843,32 @@ export class SessionManager {
 	}
 
 	static async #openAdmitted(
+		filePath: string,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		owner: ResolvedSessionOwnership,
+		confinement: SessionOpenConfinement,
+		missingCwd?: string,
+		expectedConfinedRoot?: string,
+	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#openAdmittedUnbarriered(
+				filePath,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				owner,
+				confinement,
+				missingCwd,
+				expectedConfinedRoot,
+			),
+		);
+	}
+
+	static async #openAdmittedUnbarriered(
 		filePath: string,
 		destinationInput: SessionDestinationInput | undefined,
 		storage: SessionStorage,
@@ -27115,6 +27485,28 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		filesystemScope?: FilesystemScope,
 	): Promise<SessionManager> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(filePath), () =>
+			SessionManager.#openNestedManagedUnbarriered(
+				filePath,
+				destination,
+				store,
+				storage,
+				cwdOverride,
+				sessionMemoryMode,
+				filesystemScope,
+			),
+		);
+	}
+
+	static async #openNestedManagedUnbarriered(
+		filePath: string,
+		destination: SessionDestination,
+		store: ManagedSessionDescendantStore,
+		storage: SessionStorage = new FileSessionStorage(),
+		cwdOverride?: string,
+		sessionMemoryMode: SessionMemoryMode = "shadow",
+		filesystemScope?: FilesystemScope,
+	): Promise<SessionManager> {
 		// A subagent child claims nothing yet (single-owner design §13 L2: per-child claims deferred).
 		const owner: ResolvedSessionOwnership = "exempt";
 		if (destination.kind !== "managed" || !trustedSessionDestinations.has(destination))
@@ -27386,6 +27778,132 @@ export class SessionManager {
 		await SessionManager.#deleteUnderHeaderClaim(sessionPath, storage, resolveSessionOwnership(ownership), () =>
 			storage.deleteSessionWithArtifacts(sessionPath),
 		);
+	}
+
+	/** Delete a managed transcript bound to an independently supplied id and exact file identity. */
+	static async deleteTranscriptVerified(
+		sessionPath: string,
+		expected: {
+			readonly sessionId: string;
+			readonly identity: SessionStorageFileIdentity;
+			readonly managed: true;
+		},
+		ownership?: SessionOwnershipDecision,
+	): Promise<DeleteSessionTranscriptResult> {
+		if (expected.managed !== true)
+			throw new SessionDeleteVerificationError("containment", "Identity-bound deletion is managed-only");
+		const approval = { sessionId: expected.sessionId, identity: { ...expected.identity } };
+		if (typeof approval.sessionId !== "string" || approval.sessionId.length === 0)
+			throw new SessionDeleteVerificationError("identity", "Expected session id is required");
+		validateTranscriptDeleteIdentity(approval.identity);
+		const transcriptPath = canonicalTranscriptPathForDelete(sessionPath);
+		return withScopedSessionClaim(resolveSessionOwnership(ownership), approval.sessionId, "delete", () =>
+			SessionManager.#deleteManagedTranscriptVerified(transcriptPath, approval),
+		);
+	}
+
+	static async #deleteManagedTranscriptVerified(
+		transcriptPath: string,
+		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+	): Promise<DeleteSessionTranscriptResult> {
+		// A case-insensitive alias such as .JSONL resolves to the listed .jsonl entry.
+		// Verify the actual leaf spelling before deciding that this path is out of scope.
+		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
+		if (!verifiedTranscriptPath.endsWith(".jsonl"))
+			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+		return withManagedSessionDeleteBarrier(managedSessionDeleteBarrierKey(verifiedTranscriptPath), () =>
+			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(verifiedTranscriptPath, expected),
+		);
+	}
+
+	static async #deleteManagedTranscriptVerifiedUnbarriered(
+		transcriptPath: string,
+		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+	): Promise<DeleteSessionTranscriptResult> {
+		const inspected = inspectTranscriptForDelete(transcriptPath, expected);
+		if (inspected.absent) return { kind: "absent", transcriptCommitted: false };
+		// The filesystem resolved a case alias to this file; match the managed listing by the
+		// actual directory-entry spelling so every downstream path comparison sees one spelling.
+		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
+		const projectSessionRoot = projectSessionRootForTranscript(verifiedTranscriptPath, inspected.headerCwd);
+		const refuseUnverifiedProjectPath = (): never => {
+			throw new SessionDeleteVerificationError(
+				"containment",
+				"Project session deletion is not supported by identity-bound transcript delete",
+			);
+		};
+		const sessionsRoot = path.resolve(verifiedTranscriptPath, "../..");
+		const scopeInput = {
+			cwd: inspected.headerCwd,
+			agentDir: path.resolve(sessionsRoot, ".."),
+			sessionsRoot,
+		};
+		// A project-local path may proceed only through an already prepared managed scope,
+		// never through scope preparation on an unowned project directory.
+		const resolved = projectSessionRoot ? resolveManagedGcScopeForRead(scopeInput) : resolveManagedScope(scopeInput);
+		if (resolved.kind === "error") {
+			if (projectSessionRoot) return refuseUnverifiedProjectPath();
+			throw new SessionDeleteVerificationError(
+				"containment",
+				`Could not resolve managed session scope: ${resolved.message}`,
+			);
+		}
+		const listing = listManagedCandidates(resolved.scope);
+		if (listing.kind !== "complete") {
+			if (projectSessionRoot) return refuseUnverifiedProjectPath();
+			throw new SessionDeleteVerificationError("identity", "Managed session scan did not grant deletion authority");
+		}
+		const exactCandidate = listing.owned.find(
+			item => path.resolve(item.path) === path.resolve(verifiedTranscriptPath),
+		);
+		let candidate =
+			exactCandidate ??
+			(projectSessionRoot
+				? undefined
+				: listing.owned.find(
+						item =>
+							sameResolvedTranscriptPath(item.path, verifiedTranscriptPath) &&
+							item.sessionId === expected.sessionId &&
+							sameTranscriptIdentity(item.identity, expected.identity),
+					));
+		if (projectSessionRoot) {
+			if (!candidate) return refuseUnverifiedProjectPath();
+			const bound = bindManagedCandidateDigest(candidate, resolved.scope);
+			if (
+				!bound ||
+				bound.sessionId !== expected.sessionId ||
+				bound.identity.sha256 !== expected.identity.sha256 ||
+				!sameTranscriptIdentity(bound.identity, expected.identity) ||
+				path.resolve(bound.identity.canonicalPath) !== path.resolve(verifiedTranscriptPath)
+			)
+				return refuseUnverifiedProjectPath();
+			candidate = bound;
+		}
+		if (!candidate) throw new SessionDeleteVerificationError("identity", "Managed candidate changed before deletion");
+		if (candidate.sessionId !== expected.sessionId)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Managed candidate session id does not match expected authorization",
+			);
+		if (
+			!sameTranscriptIdentity(candidate.identity, expected.identity) ||
+			!sameResolvedTranscriptPath(candidate.identity.canonicalPath, verifiedTranscriptPath)
+		)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Managed candidate identity does not match expected authorization",
+			);
+		// Use the listed directory-entry spelling for the verified delete and live-owner check.
+		const targetPath = candidate.path;
+		const deleted = await deleteManagedSessionCandidate(resolved.scope, candidate, {
+			path: targetPath,
+			sessionId: expected.sessionId,
+			identity: expected.identity,
+			assertNoLiveOwner: () => {
+				if (SessionManager.#hasLiveTranscriptOwner(expected.sessionId, targetPath)) throw new Error("session_live");
+			},
+		});
+		return mapVerifiedManagedDeleteOutcome(deleted);
 	}
 
 	/**
@@ -28243,6 +28761,22 @@ export class SessionManager {
 		storage: SessionStorage = new FileSessionStorage(),
 		ownership?: SessionOwnershipDecision,
 	): Promise<RecoveryHydrationOpenResult> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(identity.canonicalPath), () =>
+			SessionManager.#openExistingForRecoveryHydrationStrictUnbarriered(
+				identity,
+				destinationInput,
+				storage,
+				ownership,
+			),
+		);
+	}
+
+	static async #openExistingForRecoveryHydrationStrictUnbarriered(
+		identity: ResumeSessionIdentity,
+		destinationInput?: SessionDestinationInput,
+		storage: SessionStorage = new FileSessionStorage(),
+		ownership?: SessionOwnershipDecision,
+	): Promise<RecoveryHydrationOpenResult> {
 		const owner = resolveSessionOwnership(ownership);
 		const destination =
 			destinationInput === undefined
@@ -28431,6 +28965,30 @@ export class SessionManager {
 	}
 
 	static async #openExistingStrictClaimed(
+		identity: ResumeSessionIdentity,
+		destinationInput: SessionDestinationInput | undefined,
+		storage: SessionStorage,
+		migrationPolicy: SessionDirectoryMigrationPolicy,
+		sessionMemoryMode: SessionMemoryMode,
+		owner: ResolvedSessionOwnership,
+		pending: { claim: SessionOwnerClaim | undefined; readonly outcome: SessionClaimOutcome },
+		expectedConfinedRoot?: string,
+	): Promise<StrictSessionOpenResult> {
+		return withManagedSessionOpenBarrier(managedSessionDeleteBarrierKey(identity.canonicalPath), () =>
+			SessionManager.#openExistingStrictClaimedUnbarriered(
+				identity,
+				destinationInput,
+				storage,
+				migrationPolicy,
+				sessionMemoryMode,
+				owner,
+				pending,
+				expectedConfinedRoot,
+			),
+		);
+	}
+
+	static async #openExistingStrictClaimedUnbarriered(
 		identity: ResumeSessionIdentity,
 		destinationInput: SessionDestinationInput | undefined,
 		storage: SessionStorage,

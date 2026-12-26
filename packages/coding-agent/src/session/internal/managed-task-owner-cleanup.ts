@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import * as util from "node:util";
 import type { ResumeSessionIdentity, SessionStorageSnapshot } from "../../sdk/session-readonly/storage";
@@ -118,14 +119,17 @@ export function hasUnsupportedLegacyOwnerTarget(scopeDirectory: string, target: 
 export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanupTarget>(
 	authority: ManagedGcOwnerCleanupAuthority,
 	target: T,
+	freshApproval = false,
 ): Promise<T & ManagedGcOwnerCleanupTarget> {
-	if (path.dirname(target.path) !== authority.directoryPath) {
+	const local = path.dirname(target.path) === authority.directoryPath;
+	if (!local && !freshApproval) {
 		if (hasUnsupportedLegacyOwnerTarget(authority.directoryPath, target))
 			throw new Error("task_artifact_owner_legacy_scope_unsupported");
 		return target;
 	}
-	const receipt = await authority.readReceipt(target.path);
+	const receipt = local ? await authority.readReceipt(target.path) : undefined;
 	if (receipt) {
+		if (freshApproval) throw new Error("source_changed");
 		if (
 			!managedGcTargetMatchesCandidate(receipt, target) ||
 			(target.taskArtifactOwnerDeletionEvidence &&
@@ -139,11 +143,28 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 	try {
 		snapshot = new FileSessionStorage().readSnapshotSync(target.path);
 	} catch (error) {
+		if (freshApproval) throw new Error("source_changed");
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return target;
 		throw error;
 	}
+	// Prove owner absence on the approved bytes, not a temporary replacement.
+	if (freshApproval) {
+		const { stat, bytes } = snapshot;
+		if (
+			stat.nlink !== 1n ||
+			stat.dev !== target.identity.dev ||
+			stat.ino !== target.identity.ino ||
+			stat.size !== target.identity.size ||
+			stat.mtimeNs !== target.identity.mtimeNs ||
+			createHash("sha256").update(bytes).digest("hex") !== target.identity.sha256
+		)
+			throw new Error("source_changed");
+	}
 	const locator = taskArtifactOwnerLocatorFromTranscriptBytes(snapshot.bytes, target.sessionId);
 	if (!locator) return target;
+	// A transcript fingerprint grants no authority over a separately journaled
+	// task owner. The CLI/GC path below has its own owner retirement contract.
+	if (freshApproval) throw new Error("source_changed");
 	const bound = authority.bindTarget(target.path);
 	if (!managedGcTargetMatchesCandidate(bound, target) || !deepSame(locator, bound.taskArtifactOwnerLocator))
 		throw new Error("task_artifact_owner_continuation_transcript_replaced");
@@ -165,9 +186,10 @@ export async function prepareManagedGcOwnerTarget<T extends ManagedGcOwnerCleanu
 export async function prepareManagedGcOwnerTargets<T extends ManagedGcOwnerCleanupTarget>(
 	authority: ManagedGcOwnerCleanupAuthority,
 	targets: readonly T[],
+	freshApproval = false,
 ): Promise<(T & ManagedGcOwnerCleanupTarget)[]> {
 	const prepared: (T & ManagedGcOwnerCleanupTarget)[] = [];
-	for (const target of targets) prepared.push(await prepareManagedGcOwnerTarget(authority, target));
+	for (const target of targets) prepared.push(await prepareManagedGcOwnerTarget(authority, target, freshApproval));
 	return prepared;
 }
 
