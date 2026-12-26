@@ -450,6 +450,20 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("does not swallow a second credential header while masking a folded cookie", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const next of [
+				"password=\ncorrect horse",
+				"Set-Cookie=\nid = secondCanary",
+				"\tpassword=\ncorrect horse",
+			]) {
+				const result = redact(`Cookie=\nsid=one\n${next}`);
+				expect(result).not.toMatch(/sid=one|correct horse|secondCanary/);
+				expect(result.split("\n")).toHaveLength(4);
+			}
+		}
+	});
+
 	it("masks folded values after blank lines for both LF and CRLF", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const newline of ["\n", "\r\n"]) {

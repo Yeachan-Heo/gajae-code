@@ -1657,6 +1657,14 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 						continue;
 					}
 
+					// Leave an empty credential assignment for its own continuation scan. Masking
+					// the key as part of this value would orphan the next line of secret text.
+					const nextHeader = continuationLine.trimEnd();
+					if (nextHeader.endsWith("=") || nextHeader.endsWith(":")) {
+						const key = nextHeader.slice(/^[+-]/.test(nextHeader) ? 1 : 0, -1).trim();
+						if (/^(?:set-)?cookies?$/i.test(key) || isCredentialKeyWithRules(key, rules)) break;
+					}
+
 					// Check if this line is indented or is an opening bracket (which starts a container)
 					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+)(.*)\r?$/);
 					if (continuationMatch) {
