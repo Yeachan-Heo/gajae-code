@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { IMAGE_TOKEN_ESTIMATE } from "@gajae-code/agent-core/compaction";
 import {
 	buildOpenAiNativeHistory,
 	type OpenAiRemoteCompactionResponse,
@@ -626,8 +627,205 @@ describe("Codex inline remote compaction", () => {
 		const large = "x".repeat(200_000);
 		const { result } = await compactOnCodex([userMessage(`old ${large}`), userMessage(`new ${large}`)]);
 		const kept = result.replacementHistory.filter(item => item.type === "message");
-		expect(kept).toHaveLength(1);
-		expect(JSON.stringify(kept[0])).toContain("new ");
+		expect(kept).toHaveLength(2);
+		expect(JSON.stringify(kept[0])).toContain("old ");
+		expect(JSON.stringify(kept[0])).toContain("[truncated");
+		expect(JSON.stringify(kept[1])).toContain("new ");
+	});
+
+	const userMessageWithImages = (text: string, base64Lengths: number[]) => ({
+		type: "message",
+		role: "user",
+		content: [
+			{ type: "input_text", text },
+			...base64Lengths.map(length => ({
+				type: "input_image",
+				detail: "auto",
+				image_url: `data:image/png;base64,${"A".repeat(length)}`,
+			})),
+		],
+	});
+
+	const userItemText = (item: Record<string, unknown>): string =>
+		Array.isArray(item.content)
+			? (item.content as Array<{ type?: unknown; text?: unknown }>)
+					.filter(part => part.type === "input_text" && typeof part.text === "string")
+					.map(part => part.text as string)
+					.join("")
+			: "";
+
+	const userItems = (result: OpenAiRemoteCompactionResponse): Array<Record<string, unknown>> =>
+		result.replacementHistory.filter(item => item.type === "message" && item.role === "user");
+
+	const retainedCost = (result: OpenAiRemoteCompactionResponse): number => {
+		let tokens = 0;
+		for (const item of userItems(result)) {
+			const content = Array.isArray(item.content) ? (item.content as Array<Record<string, unknown>>) : [];
+			const images = content.filter(part => part.type === "input_image").length;
+			const withoutBase64 = {
+				...item,
+				content: content.map(part => (part.type === "input_image" ? { ...part, image_url: "" } : part)),
+			};
+			tokens += Math.ceil(JSON.stringify(withoutBase64).length / 4) + images * IMAGE_TOKEN_ESTIMATE;
+		}
+		return tokens;
+	};
+
+	const hasLoneSurrogate = (text: string): boolean => {
+		for (let index = 0; index < text.length; index++) {
+			const code = text.charCodeAt(index);
+			if (code >= 0xd800 && code <= 0xdbff) {
+				const next = text.charCodeAt(index + 1);
+				if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+				index++;
+			} else if (code >= 0xdc00 && code <= 0xdfff) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	test("retains user turns for every issue #8842 table row", async () => {
+		const rule = userMessage("RULE: never push to main");
+		const continuation = userMessage("continue");
+		const cases = [
+			{ name: "short text", middle: userMessage("middle turn"), kept: 3, truncated: false },
+			{
+				name: "text plus 100,000-char image",
+				middle: userMessageWithImages("look", [100_000]),
+				kept: 3,
+				truncated: false,
+			},
+			{
+				name: "text plus 400,000-char image",
+				middle: userMessageWithImages("look", [400_000]),
+				kept: 3,
+				truncated: false,
+			},
+			{
+				name: "300,000-char text",
+				middle: userMessage("word ".repeat(60_000)),
+				kept: 2,
+				truncated: true,
+			},
+		] as const;
+
+		for (const row of cases) {
+			const { result } = await compactOnCodex([rule, row.middle, continuation]);
+			const kept = userItems(result);
+			expect(kept, row.name).toHaveLength(row.kept);
+			expect(userItemText(kept.at(-1)!), row.name).toBe("continue");
+			if (row.truncated) {
+				expect(userItemText(kept[0]!), row.name).toContain("[truncated");
+				expect(userItemText(kept[0]!), row.name).not.toBe("RULE: never push to main");
+			} else {
+				expect(kept[0], row.name).toEqual(rule);
+			}
+			expect(retainedCost(result), row.name).toBeLessThanOrEqual(64_000);
+		}
+	});
+
+	test("charges a fixed estimate for several images and keeps base64 intact", async () => {
+		const rule = userMessage("RULE: never push to main");
+		const continuation = userMessage("continue");
+		const middle = userMessageWithImages("several", [50_000, 60_000, 70_000, 80_000, 90_000]);
+		const { result } = await compactOnCodex([rule, middle, continuation]);
+		expect(userItems(result)).toEqual([rule, middle, continuation]);
+		expect(retainedCost(result)).toBeLessThanOrEqual(64_000);
+
+		const tooManyImages = userMessageWithImages(
+			"too many",
+			Array.from({ length: 60 }, () => 1_000),
+		);
+		const overflow = await compactOnCodex([tooManyImages]);
+		expect(userItems(overflow.result)).toHaveLength(0);
+		expect(retainedCost(overflow.result)).toBeLessThanOrEqual(64_000);
+	});
+
+	test("shortens oversized text beside images without modifying image data", async () => {
+		const rule = userMessage("RULE: never push to main");
+		const continuation = userMessage("continue");
+		const longText = "a".repeat(300_000);
+		const middle = userMessageWithImages(longText, [200_000, 50_000]);
+		const { result } = await compactOnCodex([rule, middle, continuation]);
+		const kept = userItems(result);
+		expect(kept).toHaveLength(2);
+		const shortened = kept[0]!;
+		expect(userItemText(shortened)).toContain("[truncated");
+		expect(userItemText(shortened).length).toBeLessThan(longText.length);
+		const content = shortened.content as Array<Record<string, unknown>>;
+		expect(content.filter(part => part.type === "input_image")).toEqual(
+			(middle.content as Array<Record<string, unknown>>).filter(part => part.type === "input_image"),
+		);
+		expect(retainedCost(result)).toBeLessThanOrEqual(64_000);
+	});
+
+	test("preserves entry ids and records shortened retained turns", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const longText = "word ".repeat(60_000);
+		const messages = [
+			{ role: "user" as const, content: "RULE: never push to main", timestamp: 1 },
+			{ role: "user" as const, content: longText, timestamp: 2 },
+			{ role: "user" as const, content: "continue", timestamp: 3 },
+		];
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: { systemPrompt: ["Live system prompt"], messages },
+			retainedUserMessages: messages,
+			retainedUserTurnIds: ["turn-rule", "turn-long", "turn-continue"],
+		});
+		expect(result.retainedUserEntryIds).toEqual(["turn-long", "turn-continue", null]);
+		expect(result.truncatedRetainedUserEntryIds).toEqual(["turn-long"]);
+		const kept = userItems(result);
+		expect(kept).toHaveLength(2);
+		expect(userItemText(kept[0]!)).toContain("[truncated");
+	});
+
+	test("repeated compaction starts from previous replacement history under the fixed budget", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const previousImage = userMessageWithImages("previous image", [400_000]);
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "continue", timestamp: 2 }],
+			},
+			retainedUserMessages: [{ role: "user", content: "continue", timestamp: 2 }],
+			retainedUserTurnIds: ["turn-new"],
+			previousReplacementHistory: [previousImage, { type: "compaction", encrypted_content: "prior" }],
+			previousReplacementHistoryEntryIds: ["turn-old", null],
+		});
+		expect(result.replacementHistory.slice(0, 2)).toEqual([previousImage, userMessage("continue")]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-old", "turn-new", null]);
+		expect(retainedCost(result)).toBeLessThanOrEqual(64_000);
+	});
+
+	test("repeated compaction preserves prior truncation provenance for kept entries", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const previousShortened = userMessage("shortened [truncated to fit the Codex retained-message budget]");
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "continue", timestamp: 2 }],
+			},
+			retainedUserMessages: [{ role: "user", content: "continue", timestamp: 2 }],
+			retainedUserTurnIds: ["turn-new"],
+			previousReplacementHistory: [previousShortened, { type: "compaction", encrypted_content: "prior" }],
+			previousReplacementHistoryEntryIds: ["turn-old", null],
+			previousReplacementHistoryTruncatedEntryIds: ["turn-old"],
+		});
+		expect(result.retainedUserEntryIds).toEqual(["turn-old", "turn-new", null]);
+		expect(result.truncatedRetainedUserEntryIds).toEqual(["turn-old"]);
+	});
+
+	test("does not split surrogate pairs when shortening oversized text", async () => {
+		const rule = userMessage("RULE: never push to main");
+		const continuation = userMessage("continue");
+		const middle = userMessage("😀".repeat(150_000));
+		const { result } = await compactOnCodex([rule, middle, continuation]);
+		const kept = userItems(result);
+		expect(kept).toHaveLength(2);
+		const shortened = userItemText(kept[0]!);
+		expect(shortened).toContain("[truncated");
+		expect(hasLoneSurrogate(shortened)).toBe(false);
 	});
 
 	test("deduplicates retained user messages by turn identity across previous replacement history", async () => {

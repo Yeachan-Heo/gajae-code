@@ -3943,8 +3943,16 @@ function projectSessionContext(
 				candidate && typeof candidate === "object"
 					? (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds
 					: undefined;
+			const rawTruncated =
+				candidate && typeof candidate === "object"
+					? (candidate as { truncatedRetainedUserEntryIds?: unknown }).truncatedRetainedUserEntryIds
+					: undefined;
 			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
+			const truncatedEntryIds = new Set(
+				Array.isArray(rawTruncated) ? rawTruncated.filter((id): id is string => typeof id === "string") : [],
+			);
 			const entryIds = new Set<string>();
+			const truncatedReplacementIndicesByEntryId = new Map<string, number[]>();
 			const unmatchedContentCounts = new Map<string, number>();
 			const legacyToolImageIndicesByKey = new Map<string, number[]>();
 			for (let index = 0; index < remoteReplacementHistory.length; index++) {
@@ -3954,7 +3962,13 @@ function projectSessionContext(
 				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
 				const entryId = rawEntryIds?.[index];
 				if (typeof entryId === "string") {
-					entryIds.add(entryId);
+					if (truncatedEntryIds.has(entryId)) {
+						const indices = truncatedReplacementIndicesByEntryId.get(entryId);
+						if (indices) indices.push(index);
+						else truncatedReplacementIndicesByEntryId.set(entryId, [index]);
+					} else {
+						entryIds.add(entryId);
+					}
 					continue;
 				}
 				// Legacy ID-less items have no turn identity; only an exact content correspondence
@@ -3969,9 +3983,15 @@ function projectSessionContext(
 				const signature = userContentSignature(record.content);
 				if (signature) unmatchedContentCounts.set(signature, (unmatchedContentCounts.get(signature) ?? 0) + 1);
 			}
-			return { entryIds, unmatchedContentCounts, legacyToolImageIndicesByKey };
+			return {
+				entryIds,
+				truncatedReplacementIndicesByEntryId,
+				unmatchedContentCounts,
+				legacyToolImageIndicesByKey,
+			};
 		})();
 		const suppressedKeptEntryIds = new Set<string>();
+		const droppedRemoteReplacementIndices = new Set<number>();
 		if (codexRetained) {
 			const keptWireUserEntries: SessionEntry[] = [];
 			let collectingKept = false;
@@ -3983,6 +4003,14 @@ function projectSessionContext(
 			for (let index = keptWireUserEntries.length - 1; index >= 0; index--) {
 				const entry = keptWireUserEntries[index];
 				if (!entry) continue;
+				const truncatedIndices = codexRetained.truncatedReplacementIndicesByEntryId.get(entry.id);
+				if (truncatedIndices) {
+					// The kept entry replays the full turn, so drop the shortened replacement copy
+					// instead of suppressing the full kept message.
+					for (const truncatedIndex of truncatedIndices) {
+						droppedRemoteReplacementIndices.add(truncatedIndex);
+					}
+				}
 				if (codexRetained.entryIds.has(entry.id)) {
 					suppressedKeptEntryIds.add(entry.id);
 					continue;
@@ -4006,7 +4034,6 @@ function projectSessionContext(
 		// tool-result entry; drop that old copy from provider history so replaying the kept
 		// tool result does not serialize the same image twice.
 		if (codexRetained && codexRetained.legacyToolImageIndicesByKey.size > 0) {
-			const legacyImageIndicesToDrop = new Set<number>();
 			let firstKeptIndex = -1;
 			for (let i = 0; i < compactionIdx; i++) {
 				if (path[i]?.id === compaction.firstKeptEntryId) {
@@ -4022,15 +4049,15 @@ function projectSessionContext(
 					if (!key) continue;
 					const indices = codexRetained.legacyToolImageIndicesByKey.get(key);
 					const matched = indices?.pop();
-					if (matched !== undefined) legacyImageIndicesToDrop.add(matched);
+					if (matched !== undefined) droppedRemoteReplacementIndices.add(matched);
 				}
 			}
-			if (legacyImageIndicesToDrop.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
-				providerPayload = {
-					...providerPayload,
-					items: providerPayload.items.filter((_, index) => !legacyImageIndicesToDrop.has(index)),
-				};
-			}
+		}
+		if (droppedRemoteReplacementIndices.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
+			providerPayload = {
+				...providerPayload,
+				items: providerPayload.items.filter((_, index) => !droppedRemoteReplacementIndices.has(index)),
+			};
 		}
 
 		// Emit summary first

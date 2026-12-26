@@ -46,6 +46,7 @@ import {
 	readEndpointConfiguration,
 	readSseJson,
 } from "@gajae-code/utils";
+import { IMAGE_TOKEN_ESTIMATE } from "./utils";
 
 const OPENAI_DEFAULT_BASE_URL = "https://api.openai.com/v1";
 
@@ -67,6 +68,8 @@ export interface OpenAiRemoteCompactionPreserveData {
 	compactionItem: OpenAiRemoteCompactionItem;
 	/** Session turn id parallel to replacementHistory; null for non-user or unknown items. */
 	retainedUserEntryIds?: Array<string | null>;
+	/** Retained user entry ids whose replacementHistory item was shortened to fit the budget. */
+	truncatedRetainedUserEntryIds?: string[];
 }
 
 export interface OpenAiRemoteCompactionRequest {
@@ -168,6 +171,7 @@ export function getPreservedOpenAiRemoteCompactionData(
 		replacementHistory?: unknown;
 		compactionItem?: unknown;
 		retainedUserEntryIds?: unknown;
+		truncatedRetainedUserEntryIds?: unknown;
 	};
 	if (!Array.isArray(maybeData.replacementHistory)) return undefined;
 	const maybeItem = maybeData.compactionItem;
@@ -184,11 +188,17 @@ export function getPreservedOpenAiRemoteCompactionData(
 		maybeData.retainedUserEntryIds.length === maybeData.replacementHistory.length
 			? maybeData.retainedUserEntryIds.map(entryId => (typeof entryId === "string" ? entryId : null))
 			: undefined;
+	const truncatedRetainedUserEntryIds = Array.isArray(maybeData.truncatedRetainedUserEntryIds)
+		? maybeData.truncatedRetainedUserEntryIds.filter((entryId): entryId is string => typeof entryId === "string")
+		: undefined;
 	return {
 		provider: typeof maybeData.provider === "string" ? maybeData.provider : undefined,
 		replacementHistory: maybeData.replacementHistory as Array<Record<string, unknown>>,
 		compactionItem: compactionItem as unknown as OpenAiRemoteCompactionItem,
 		...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
+		...(truncatedRetainedUserEntryIds && truncatedRetainedUserEntryIds.length > 0
+			? { truncatedRetainedUserEntryIds }
+			: {}),
 	};
 }
 
@@ -542,6 +552,8 @@ export interface OpenAiRemoteCompactionOptions {
 	previousReplacementHistory?: Array<Record<string, unknown>>;
 	/** Session turn id parallel to previousReplacementHistory. */
 	previousReplacementHistoryEntryIds?: Array<string | null>;
+	/** Session turn ids from previousReplacementHistory whose retained item was shortened. */
+	previousReplacementHistoryTruncatedEntryIds?: string[];
 	/** Session outbound payload policy applied to the serialized compaction request. */
 	onPayload?: SimpleStreamOptions["onPayload"];
 }
@@ -641,6 +653,128 @@ export async function requestOpenAiRemoteCompaction(
 
 /** Kept user messages share this budget, newest first, as codex-rs `RETAINED_MESSAGE_TOKEN_BUDGET`. */
 const CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000;
+const CODEX_RETAINED_TRUNCATION_MARKER = "[truncated to fit the Codex retained-message budget]";
+
+/**
+ * Estimate a retained user item without counting base64 image data as text. Images
+ * carry their fixed provider estimate instead of their encoded payload size.
+ */
+function codexRetainedItemCost(item: Record<string, unknown>): number {
+	const content = item.content;
+	let images = 0;
+	const stripped = Array.isArray(content)
+		? content.map(part => {
+				if (!part || typeof part !== "object") return part;
+				const record = part as Record<string, unknown>;
+				if (record.type !== "input_image") return record;
+				images++;
+				return typeof record.image_url === "string" ? { ...record, image_url: "" } : record;
+			})
+		: content;
+	return Math.ceil(JSON.stringify({ ...item, content: stripped }).length / 4) + images * IMAGE_TOKEN_ESTIMATE;
+}
+
+function codexRetainedSafePrefix(text: string, maxCodeUnits: number): string {
+	if (maxCodeUnits <= 0) return "";
+	if (text.length <= maxCodeUnits) return text;
+	let end = maxCodeUnits;
+	const last = text.charCodeAt(end - 1);
+	const next = text.charCodeAt(end);
+	if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+	return text.slice(0, end);
+}
+
+function codexRetainedTruncatedItem(
+	item: Record<string, unknown>,
+	keepTextCodeUnits: number,
+): Record<string, unknown> | undefined {
+	const content = item.content;
+	if (!Array.isArray(content)) return undefined;
+	const textIndices: number[] = [];
+	let totalTextLength = 0;
+	for (let index = 0; index < content.length; index++) {
+		const part = content[index];
+		if (!part || typeof part !== "object") continue;
+		const record = part as Record<string, unknown>;
+		if (record.type === "input_text" && typeof record.text === "string") {
+			textIndices.push(index);
+			totalTextLength += record.text.length;
+		}
+	}
+	if (textIndices.length === 0 || totalTextLength === 0) return undefined;
+
+	const clampedKeep = Math.max(0, Math.min(keepTextCodeUnits, totalTextLength));
+	const slices = new Map<number, string>();
+	let remaining = clampedKeep;
+	for (const index of textIndices) {
+		const text = (content[index] as Record<string, unknown>).text as string;
+		if (remaining <= 0) {
+			slices.set(index, "");
+			continue;
+		}
+		const take = Math.min(text.length, remaining);
+		slices.set(index, codexRetainedSafePrefix(text, take));
+		remaining -= take;
+	}
+	let markerTarget = -1;
+	for (let index = textIndices.length - 1; index >= 0; index--) {
+		const partIndex = textIndices[index]!;
+		if ((slices.get(partIndex) ?? "").length > 0) {
+			markerTarget = partIndex;
+			break;
+		}
+	}
+	if (markerTarget < 0) markerTarget = textIndices[0]!;
+
+	const nextContent: unknown[] = [];
+	for (let index = 0; index < content.length; index++) {
+		const part = content[index];
+		if (!part || typeof part !== "object") {
+			nextContent.push(part);
+			continue;
+		}
+		const record = part as Record<string, unknown>;
+		if (record.type !== "input_text" || typeof record.text !== "string") {
+			nextContent.push(record);
+			continue;
+		}
+		let text = slices.get(index) ?? "";
+		if (index === markerTarget) {
+			text = text.length > 0 ? `${text}\n${CODEX_RETAINED_TRUNCATION_MARKER}` : CODEX_RETAINED_TRUNCATION_MARKER;
+		}
+		if (text.length === 0) continue;
+		nextContent.push({ ...record, text });
+	}
+	return { ...item, content: nextContent };
+}
+
+function shortenCodexRetainedItem(
+	item: Record<string, unknown>,
+	maxTokens: number,
+): Record<string, unknown> | undefined {
+	const content = item.content;
+	if (!Array.isArray(content)) return undefined;
+	let totalTextLength = 0;
+	for (const part of content) {
+		if (!part || typeof part !== "object") continue;
+		const record = part as Record<string, unknown>;
+		if (record.type === "input_text" && typeof record.text === "string") {
+			totalTextLength += record.text.length;
+		}
+	}
+	if (totalTextLength === 0) return undefined;
+	const minimal = codexRetainedTruncatedItem(item, 0);
+	if (!minimal || codexRetainedItemCost(minimal) > maxTokens) return undefined;
+	let low = 0;
+	let high = totalTextLength;
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2);
+		const candidate = codexRetainedTruncatedItem(item, mid);
+		if (candidate && codexRetainedItemCost(candidate) <= maxTokens) low = mid;
+		else high = mid - 1;
+	}
+	return codexRetainedTruncatedItem(item, low);
+}
 
 /**
  * The user messages a Codex inline compaction keeps beside its checkpoint. The backend returns the
@@ -650,22 +784,39 @@ const CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET = 64_000;
 function retainCodexCompactionUserMessages(candidates: CodexRetainedCandidate[]): {
 	history: Array<Record<string, unknown>>;
 	entryIds: Array<string | null>;
+	truncatedEntryIds: string[];
 } {
 	const retained: CodexRetainedCandidate[] = [];
 	let tokens = 0;
 	for (let index = candidates.length - 1; index >= 0; index--) {
+		if (tokens >= CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET) break;
 		const candidate = candidates[index];
+		if (!candidate) continue;
 		const item = candidate.item;
 		if (item?.type !== "message" || !shouldKeepOpenAiCompactOutputUserMessage(item)) continue;
-		const itemTokens = Math.ceil(JSON.stringify(item).length / 4);
-		if (tokens + itemTokens > CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET) break;
-		tokens += itemTokens;
-		retained.push(candidate);
+		const remaining = CODEX_RETAINED_USER_MESSAGE_TOKEN_BUDGET - tokens;
+		const itemTokens = codexRetainedItemCost(item);
+		if (itemTokens <= remaining) {
+			tokens += itemTokens;
+			retained.push(candidate);
+			continue;
+		}
+		const shortened = shortenCodexRetainedItem(item, remaining);
+		if (!shortened) continue;
+		tokens += codexRetainedItemCost(shortened);
+		retained.push({ ...candidate, item: shortened, truncated: true });
 	}
 	retained.reverse();
 	return {
 		history: retained.map(candidate => candidate.item),
 		entryIds: retained.map(candidate => candidate.entryId ?? null),
+		truncatedEntryIds: [
+			...new Set(
+				retained
+					.filter(candidate => candidate.truncated === true && candidate.entryId !== undefined)
+					.map(candidate => candidate.entryId as string),
+			),
+		],
 	};
 }
 
@@ -681,10 +832,25 @@ type CodexRetainedCandidate = {
 	item: Record<string, unknown>;
 	entryId?: string;
 	fromPrevious?: true;
+	truncated?: true;
 };
 
 function normalizeCodexPayloadItem(item: Record<string, unknown>): Record<string, unknown> {
 	return item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
+}
+
+function isCodexRetainedTruncatedItem(item: Record<string, unknown>): boolean {
+	const content = item.content;
+	if (!Array.isArray(content)) return false;
+	return content.some(part => {
+		if (!part || typeof part !== "object") return false;
+		const record = part as Record<string, unknown>;
+		return (
+			record.type === "input_text" &&
+			typeof record.text === "string" &&
+			record.text.endsWith(CODEX_RETAINED_TRUNCATION_MARKER)
+		);
+	});
 }
 
 function codexPayloadItemKey(item: Record<string, unknown>): string {
@@ -852,6 +1018,7 @@ function resolveFinalCodexRetainedCandidates(
 		finalCandidates.push({
 			item: normalizeCodexPayloadItem(item),
 			...(provenance.entryId ? { entryId: provenance.entryId } : {}),
+			...(provenance.truncated ? { truncated: true } : {}),
 		});
 	}
 	for (let preIndex = 0; preIndex < preInput.length; preIndex++) {
@@ -910,9 +1077,14 @@ async function resolveCodexRetainedCandidates(
 	);
 	const previous = options.previousReplacementHistory ?? [];
 	const previousEntryIds = options.previousReplacementHistoryEntryIds ?? [];
+	const previousTruncatedEntryIds = new Set(options.previousReplacementHistoryTruncatedEntryIds ?? []);
 	const previousCandidates = previous.map((item, index): CodexRetainedCandidate => {
 		const entryId = previousEntryIds[index];
-		return typeof entryId === "string" ? { item, entryId, fromPrevious: true } : { item, fromPrevious: true };
+		const truncated =
+			isCodexRetainedTruncatedItem(item) || (typeof entryId === "string" && previousTruncatedEntryIds.has(entryId));
+		return typeof entryId === "string"
+			? { item, entryId, fromPrevious: true, ...(truncated ? { truncated: true } : {}) }
+			: { item, fromPrevious: true, ...(truncated ? { truncated: true } : {}) };
 	});
 	const seenEntryIds = new Set(previousEntryIds.filter((entryId): entryId is string => typeof entryId === "string"));
 	const deduped = serialized.filter(candidate => {
@@ -1093,6 +1265,7 @@ async function streamCodexInlineCompaction(
 		replacementHistory: [...retained.history, compactionItem],
 		compactionItem,
 		...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
+		...(retained.truncatedEntryIds.length > 0 ? { truncatedRetainedUserEntryIds: retained.truncatedEntryIds } : {}),
 	};
 }
 

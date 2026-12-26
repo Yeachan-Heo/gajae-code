@@ -61,6 +61,7 @@ import {
 	createFileOps,
 	extractFileOpsFromMessage,
 	type FileOperations,
+	IMAGE_TOKEN_ESTIMATE,
 	SUMMARIZATION_SYSTEM_PROMPT,
 	serializeConversation,
 	stripLegacyThinkingParts,
@@ -498,11 +499,6 @@ function adaptiveContextTokens(contextTokens: number | undefined, lastContextTok
 // Cut point detection
 // ============================================================================
 
-/**
- * Image content has no tokenizer representation; charge a fixed estimate
- * matching what providers typically bill for inline images.
- */
-export const IMAGE_TOKEN_ESTIMATE = 1200;
 /**
  * Estimate tokens for collected message fragments using the native-free
  * heuristic. Provider usage is the authoritative anchor for context-changing
@@ -2252,6 +2248,10 @@ export async function compact(
 			previousRemoteCompaction?.provider === model.provider
 				? previousRemoteCompaction.retainedUserEntryIds
 				: undefined;
+		const previousReplacementHistoryTruncatedEntryIds =
+			previousRemoteCompaction?.provider === model.provider
+				? previousRemoteCompaction.truncatedRetainedUserEntryIds
+				: undefined;
 		const remoteInstructions = summaryOptions.remoteInstructions ?? SUMMARIZATION_SYSTEM_PROMPT;
 		const requestOptions = {
 			authCredentialType: options?.authCredentialType,
@@ -2263,6 +2263,7 @@ export async function compact(
 			...(previousReplacementHistoryEntryIds
 				? { previousReplacementHistoryEntryIds: previousReplacementHistoryEntryIds }
 				: {}),
+			...(previousReplacementHistoryTruncatedEntryIds ? { previousReplacementHistoryTruncatedEntryIds } : {}),
 			...(summaryOptions.onPayload ? { onPayload: summaryOptions.onPayload } : {}),
 		};
 		try {
