@@ -67,19 +67,13 @@ export async function readSessionListPrefix(
 	buffer: Buffer,
 ): Promise<string> {
 	if (!(storage instanceof FileSessionReader)) {
-		const prefix = await storage.readTextPrefix(file, buffer.byteLength);
-		if (prefix.includes("\n")) return prefix;
-		return await storage.readTextPrefix(file, SESSION_LIST_HEADER_MAX_BYTES);
+		return storage.readTextPrefix(file, buffer.byteLength);
 	}
 
 	const handle = await fs.open(file, "r");
 	try {
 		const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, 0);
-		const prefix = buffer.subarray(0, bytesRead);
-		if (prefix.includes(0x0a) || bytesRead < buffer.byteLength) return sessionListPrefixDecoder.decode(prefix);
-		const headerBuffer = Buffer.allocUnsafe(SESSION_LIST_HEADER_MAX_BYTES);
-		const headerRead = await handle.read(headerBuffer, 0, SESSION_LIST_HEADER_MAX_BYTES, 0);
-		return sessionListPrefixDecoder.decode(headerBuffer.subarray(0, headerRead.bytesRead));
+		return sessionListPrefixDecoder.decode(buffer.subarray(0, bytesRead));
 	} finally {
 		await handle.close();
 	}

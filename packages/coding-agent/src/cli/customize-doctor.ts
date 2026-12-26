@@ -22,6 +22,7 @@ import {
 	getPluginsNodeModules,
 	getPluginsPackageJson,
 	getProjectDir,
+	normalizePathForComparison,
 	sanitizeDisplayLine,
 } from "@gajae-code/utils";
 import { type ExtensionModule, extensionModuleCapability } from "../capability/extension-module";
@@ -31,21 +32,21 @@ import { type MCPServer, mcpCapability } from "../capability/mcp";
 import { type Skill, skillCapability } from "../capability/skill";
 import { type SlashCommand, slashCommandCapability } from "../capability/slash-command";
 import { type CustomTool, toolCapability } from "../capability/tool";
-import type { Capability, LoadContext, LoadResult, SourceMeta } from "../capability/types";
+import type { Capability, LoadContext, LoadResult, LoadResultRefusal, SourceMeta } from "../capability/types";
 import { Settings, type Settings as SettingsInstance } from "../config/settings";
 import { resolveGlobalUserSkillLinkTrust, resolveSkillScopeTrust } from "../config/skill-settings-defaults";
 import { getEmbeddedDefaultGjcSkills } from "../defaults/gjc-defaults";
 import { initializeWithSettings, loadCapability } from "../discovery";
 import { inspectClaudeConvention } from "../discovery/claude";
 import { inspectCodexConvention } from "../discovery/codex";
-import { scanSkillsFromDir } from "../discovery/helpers";
+import { createSkillInstallLoaderScanBudget, scanSkillsFromDir } from "../discovery/helpers";
 import { functionHookGrantHash, normalizeFunctionHookGrant } from "../extensibility/extensions/function-hooks";
 import { compileGjcPluginBundle } from "../extensibility/gjc-plugins/compiler";
 import { summarizeGjcPluginObservability } from "../extensibility/gjc-plugins/observability";
 import { loadEffectiveGjcPluginRegistry } from "../extensibility/gjc-plugins/registry";
 import { installedPluginNames } from "../extensibility/plugins/installed-names";
 import { getEnabledPlugins } from "../extensibility/plugins/loader";
-import { loadSkills } from "../extensibility/skills";
+import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT, selectCustomSkillDirectories } from "../extensibility/skills";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import { loadAllMCPConfigs } from "../runtime-mcp/config";
 import { readDisabledServers } from "../runtime-mcp/config-writer";
@@ -55,7 +56,6 @@ import {
 	getSkillFilesystemIdentity,
 	isCanonicalGjcWorkflowSkillFilesystemAlias,
 } from "../skill-state/canonical-skills";
-import { expandTilde } from "../tools/path-utils";
 import { resolveDiscoveryPrecedence } from "./customize-doctor-precedence";
 
 // =============================================================================
@@ -388,6 +388,7 @@ interface DiscoveredEntry<T> {
 interface DiscoveredSet<T> {
 	entries: DiscoveredEntry<T>[];
 	precedence: CustomizePrecedenceEntry[];
+	refusals: LoadResultRefusal[];
 }
 
 async function discoverCapability<T extends { _source: SourceMeta }>(
@@ -448,7 +449,7 @@ async function discoverCapability<T extends { _source: SourceMeta }>(
 		enabled: !disabledProviders.has(p.id),
 	}));
 
-	return { entries, precedence };
+	return { entries, precedence, refusals: result.refusals ?? [] };
 }
 
 function disabledExtensionIds(activeSettings: SettingsInstance): Set<string> {
@@ -539,6 +540,46 @@ function finalizeItem(
 	extra?: Partial<CustomizeDoctorItem>,
 ): CustomizeDoctorItem {
 	return { ...base, status, reason, detail, remediation, ...extra };
+}
+
+interface RefusedSkillOverrides {
+	provider?: string;
+	providerName?: string;
+	sourceClass?: CustomizeSourceClass;
+	convention?: string;
+	scope?: "user" | "project" | "native";
+	priority?: number;
+}
+
+function refusedSkillBase(
+	refusal: LoadResultRefusal,
+	overrides: RefusedSkillOverrides = {},
+): Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> {
+	const provider = overrides.provider ?? refusal.provider ?? "custom";
+	const providerMeta = skillCapability.providers.find(providerInfo => providerInfo.id === provider);
+	return {
+		name: refusal.name ?? (path.basename(path.dirname(refusal.path)) || path.basename(refusal.path) || refusal.path),
+		kind: "skill",
+		sourceClass: overrides.sourceClass ?? sourceClassFor(provider),
+		convention: overrides.convention ?? conventionForProvider(provider),
+		provider,
+		providerName: overrides.providerName ?? providerMeta?.displayName ?? provider,
+		scope: overrides.scope ?? refusal.level ?? "user",
+		path: refusal.path,
+		trust: TRUST_BY_KIND.skill,
+		restartRequired: restartRequiredFor("skill"),
+		precedence: { priority: overrides.priority ?? providerMeta?.priority ?? 0 },
+	};
+}
+
+function refusedSkillRemediation(refusal: LoadResultRefusal): string[] {
+	if (refusal.code.startsWith("install-loader")) {
+		return [
+			`Remove the flagged install-loader content from ${refusal.path} or replace this skill`,
+			"or set skills.refuseInstallLoaders false (user/global setting) to disable the install-loader check",
+		];
+	}
+	return [`Review ${refusal.path} and remove the refused content`];
 }
 
 // =============================================================================
@@ -662,7 +703,11 @@ async function collectMcps(cwd: string, activeSettings: SettingsInstance): Promi
 }
 
 async function collectSkills(cwd: string, activeSettings: SettingsInstance): Promise<CustomizeDoctorSurface> {
-	const { entries, precedence } = await discoverCapability(skillCapability, cwd, activeSettings, {
+	const {
+		entries,
+		precedence,
+		refusals: capabilityRefusals,
+	} = await discoverCapability(skillCapability, cwd, activeSettings, {
 		nameOf: skill => skill.name,
 		pathOf: skill => skill.path,
 		extensionIdOf: skill => skillCapability.toExtensionId?.(skill),
@@ -676,6 +721,7 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 	// Exact session-startup consumer (sdk/session.ts): loadSkills only runs when
 	// skills.enabled is true, and only GJC (native) skills survive its filters.
 	const loadedNames = new Set<string>();
+	const startupRefusals: LoadResultRefusal[] = [];
 	if (skillsEnabled) {
 		const result = await loadSkills({
 			...activeSettings.getGroup("skills"),
@@ -687,9 +733,14 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 			}),
 		});
 		for (const skill of result.skills) loadedNames.add(getSkillFilesystemIdentity(skill.name));
+		startupRefusals.push(...(result.refusals ?? []));
 	}
+	const startupRefusalsByPath = new Map(
+		startupRefusals.map(refusal => [normalizePathForComparison(refusal.path), refusal]),
+	);
 
 	const skillScopeNotes: string[] = [];
+	const surfaceWarnings: string[] = [];
 	if (!skillsEnabled) {
 		skillScopeNotes.push(
 			"skills.enabled is false: sessions load only the four bundled workflow skills. Enable discovery with `gjc config set skills.enabled true`.",
@@ -774,6 +825,16 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 		if (loadedNames.has(getSkillFilesystemIdentity(entry.name))) {
 			return finalizeItem(base, "loaded", "loaded", "Loaded by session startup.", []);
 		}
+		const entryRefusal = startupRefusalsByPath.get(normalizePathForComparison(entry.path));
+		if (entryRefusal) {
+			return finalizeItem(
+				base,
+				"rejected",
+				"policy-blocked",
+				`Startup refused this skill: ${entryRefusal.reason}`,
+				refusedSkillRemediation(entryRefusal),
+			);
+		}
 		if (ignoredPatterns.length > 0 || includePatterns.length > 0) {
 			return finalizeItem(
 				base,
@@ -792,25 +853,95 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 		);
 	});
 
+	const pushRefusedSkill = (refusal: LoadResultRefusal, overrides?: RefusedSkillOverrides): void => {
+		const base = refusedSkillBase(refusal, overrides);
+		if (!skillsEnabled) {
+			items.push(
+				finalizeItem(
+					base,
+					"disabled",
+					"policy-blocked",
+					"Skill discovery is disabled (skills.enabled is false), so this skill is not loaded by sessions.",
+					["gjc config set skills.enabled true"],
+				),
+			);
+			return;
+		}
+		if (disabledProviders.has(base.provider)) {
+			items.push(
+				finalizeItem(
+					base,
+					"disabled",
+					"disabled-provider",
+					`Provider "${base.providerName}" is disabled via the disabledProviders setting, so startup ignores this config source.`,
+					["gjc config set disabledProviders '[]'"],
+				),
+			);
+			return;
+		}
+		if (disabledExts.has(`skill:${base.name}`)) {
+			items.push(
+				finalizeItem(
+					base,
+					"disabled",
+					"disabled-extension",
+					`Skill "${base.name}" is disabled via the disabledExtensions setting.`,
+					["gjc config set disabledExtensions '[]'", "or re-enable it in the extension dashboard"],
+				),
+			);
+			return;
+		}
+		items.push(
+			finalizeItem(
+				base,
+				"rejected",
+				"policy-blocked",
+				`Startup refused this skill: ${refusal.reason}`,
+				refusedSkillRemediation(refusal),
+			),
+		);
+	};
+	for (const refusal of capabilityRefusals) {
+		pushRefusedSkill(refusal);
+	}
+
 	// Explicit-config skills (skills.customDirectories). Session startup scans
 	// these outside the capability registry via loadSkills (providerId "custom");
 	// mirror that scan with the same helper and options so the report cannot
 	// drift from startup.
 	const customDirs = activeSettings.get("skills.customDirectories") ?? [];
-	for (const dir of [...customDirs].sort()) {
-		const scan = await scanSkillsFromDir(
-			{ cwd, home: os.homedir(), repoRoot: null },
-			{
-				dir: expandTilde(dir),
-				providerId: "custom",
-				level: "user",
-				requireDescription: true,
-				allowExternalUserSkillSymlinks: resolveGlobalUserSkillLinkTrust({
-					trustUserSkills: activeSettings.getGlobal("skills.trustUserSkills"),
-					enablePiUser: activeSettings.getGlobal("skills.enablePiUser"),
-				}),
-			},
+	const home = os.homedir();
+	const customDirectorySelection = await selectCustomSkillDirectories(customDirs, home);
+	if (customDirectorySelection.skippedCount > 0) {
+		surfaceWarnings.push(
+			`Skipping ${customDirectorySelection.skippedCount} additional custom skill director${customDirectorySelection.skippedCount === 1 ? "y" : "ies"} beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`,
 		);
+	}
+	const customLoaderScanBudget = createSkillInstallLoaderScanBudget();
+	const customScans = await Promise.all(
+		customDirectorySelection.directories.map(async dir => ({
+			scan: await scanSkillsFromDir(
+				{
+					cwd,
+					home,
+					repoRoot: null,
+					refuseInstallLoaders: activeSettings.getGlobal("skills.refuseInstallLoaders") !== false,
+				},
+				{
+					dir,
+					providerId: "custom",
+					level: "user",
+					requireDescription: true,
+					allowExternalUserSkillSymlinks: resolveGlobalUserSkillLinkTrust({
+						trustUserSkills: activeSettings.getGlobal("skills.trustUserSkills"),
+						enablePiUser: activeSettings.getGlobal("skills.enablePiUser"),
+					}),
+					loaderScanBudget: customLoaderScanBudget,
+				},
+			),
+		})),
+	);
+	for (const { scan } of customScans) {
 		for (const skill of scan.items) {
 			const base: Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> = {
 				name: skill.name,
@@ -896,6 +1027,19 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 				);
 				continue;
 			}
+			const startupRefusal = startupRefusalsByPath.get(normalizePathForComparison(skill.path));
+			if (startupRefusal) {
+				items.push(
+					finalizeItem(
+						base,
+						"rejected",
+						"policy-blocked",
+						`Startup refused this skill: ${startupRefusal.reason}`,
+						refusedSkillRemediation(startupRefusal),
+					),
+				);
+				continue;
+			}
 			items.push(
 				finalizeItem(
 					base,
@@ -905,6 +1049,16 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 					["Check skills.ignoredSkills and skills.includeSkills"],
 				),
 			);
+		}
+		for (const refusal of scan.refusals ?? []) {
+			pushRefusedSkill(refusal, {
+				provider: "custom",
+				providerName: "Custom",
+				sourceClass: "canonical",
+				convention: "explicit-config",
+				scope: "user",
+				priority: 0,
+			});
 		}
 	}
 
@@ -945,6 +1099,7 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 		precedence,
 		items,
 		skillScopeNotes,
+		warnings: surfaceWarnings.length > 0 ? surfaceWarnings : undefined,
 	};
 }
 

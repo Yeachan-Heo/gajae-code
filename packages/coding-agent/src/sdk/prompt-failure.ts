@@ -293,6 +293,15 @@ export function assistantFailureCode(assistant: unknown): string | undefined {
 	}
 }
 
+/** True only when a refusal explicitly carries the session's `admitted: false` marker. */
+export function refusalNotAdmitted(error: unknown): boolean {
+	try {
+		return error !== null && typeof error === "object" && (error as { admitted?: unknown }).admitted === false;
+	} catch {
+		return false;
+	}
+}
+
 /** Safe-token code capped at 64; arbitrary failure text is never retained. */
 export function sanitizePromptFailure(error: unknown): { code: string; message: string } {
 	let rawCode = "";

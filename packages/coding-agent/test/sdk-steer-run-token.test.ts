@@ -210,6 +210,139 @@ test("a remote steer admitted into a running remote run joins it, as before", as
 	);
 }, 60_000);
 
+for (const scenario of ["below", "no input", "SDK continue", "SDK steer", "Stop"] as const) {
+	test(`post-tool threshold checkpoint: ${scenario}`, async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const marker = `checkpoint-input-${scenario}`;
+		const tool = "threshold_probe";
+		const trace: string[] = [];
+		// The provider response alone is below the configured threshold. Only the trailing results cross it.
+		const usage = scenario === "below" ? 40_000 : 99_999;
+		await withHost(
+			[
+				{ content: ["Earlier answer"] },
+				{
+					content: Array.from({ length: 5 }, (_, i) => ({
+						type: "toolCall" as const,
+						name: tool,
+						arguments: { i },
+					})),
+					usage: { input: usage, totalTokens: usage },
+				},
+				() => {
+					trace.push("next-model");
+					return {
+						content: [{ type: "toolCall" as const, name: tool, arguments: { i: 5 } }],
+						usage: { input: 1000, totalTokens: 1000 },
+					};
+				},
+				{ content: ["Done"], usage: { input: 1200, totalTokens: 1200 } },
+			],
+			async ({ client, session, mock, terminal, atRunStart }) => {
+				const seed = (await client.control("turn.prompt", { text: "Earlier question" })) as Accepted;
+				await waitFor(() => !!terminal(seed.result.commandId), "seed");
+				await session.waitForIdle();
+				session.settings.override("compaction.enabled", true);
+				session.settings.override("compaction.strategy", "context-full");
+				session.settings.override("compaction.thresholdTokens", 100_000);
+				session.settings.override("compaction.keepRecentTokens", 10);
+				session.settings.override("contextPromotion.enabled", false);
+				using _models = vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([mock.model]);
+				const branch = () => session.sessionManager.getBranch();
+				const unsubscribe = session.subscribe(event => {
+					if (event.type === "auto_compaction_start") trace.push(event.reason);
+					if (event.type === "auto_compaction_end") trace.push(event.aborted ? "aborted" : "end");
+				});
+				try {
+					const { commandId, turnId } = (
+						(await client.control("turn.prompt", { text: "Execute the batch" })) as Accepted
+					).result;
+					if (scenario !== "below") {
+						await withTimeout(entered.promise, 5000, "No threshold start without user input");
+						expect(trace).toEqual(["tool-0", "tool-1", "tool-2", "tool-3", "tool-4", "threshold"]);
+						expect(branch().filter(e => e.type === "message" && e.message.role === "toolResult")).toHaveLength(5);
+						expect(branch().some(e => e.type === "compaction")).toBe(false);
+						expect(session.isCompacting).toBe(true);
+						expect(terminal(commandId)).toBeUndefined();
+						expect(mock.calls).toHaveLength(2);
+						if (scenario === "SDK continue" || scenario === "SDK steer") {
+							const response =
+								scenario === "SDK continue"
+									? client.control("turn.prompt", { text: marker })
+									: client.control("turn.steer", {
+											text: marker,
+											expectedSdkRunToken: `${commandId}:${turnId}`,
+										});
+							await expect(response).rejects.toMatchObject({ code: "busy", admitted: false, transport: false });
+							expect(mock.calls).toHaveLength(2);
+						}
+						if (scenario === "Stop") {
+							const stopping = session.abort({ cause: "user_interrupt" });
+							release.resolve();
+							await stopping;
+							await session.waitForIdle();
+							expect(mock.calls).toHaveLength(2);
+							expect(trace).not.toContain("tool-5");
+							expect(trace).toContain("aborted");
+							return;
+						}
+					}
+					release.resolve();
+					await waitFor(() => !!terminal(commandId), "original run terminal");
+					await session.waitForIdle();
+					expect(trace).toEqual([
+						"tool-0",
+						"tool-1",
+						"tool-2",
+						"tool-3",
+						"tool-4",
+						...(scenario === "below" ? [] : ["threshold", "end"]),
+						"next-model",
+						"tool-5",
+					]);
+					expect(branch().filter(e => e.type === "compaction")).toHaveLength(scenario === "below" ? 0 : 1);
+					expect(mock.calls).toHaveLength(4);
+					expect(atRunStart).toEqual([true, true]);
+					expect(terminal(commandId)).toMatchObject({ turnId, outcome: { kind: "stopped", reason: "end_turn" } });
+					expect(JSON.stringify(branch())).not.toContain(marker);
+					expect(JSON.stringify(mock.calls.map(c => c.context.messages))).not.toContain(marker);
+				} finally {
+					release.resolve();
+					unsubscribe();
+				}
+			},
+			[
+				pi => {
+					pi.registerTool({
+						name: tool,
+						label: "Probe",
+						description: "Record tool execution",
+						parameters: z.object({ i: z.number() }),
+						async execute(_, args) {
+							trace.push(`tool-${args.i}`);
+							return { content: [{ type: "text", text: `result-${args.i}` }] };
+						},
+					});
+					pi.on("session_before_compact", async ({ preparation }) => {
+						entered.resolve();
+						await release.promise;
+						return {
+							compaction: {
+								summary: "Earlier summary",
+								shortSummary: undefined,
+								firstKeptEntryId: preparation.firstKeptEntryId,
+								tokensBefore: preparation.tokensBefore,
+								details: {},
+							},
+						};
+					});
+				},
+			],
+		);
+	}, 20_000);
+}
+
 test("consumes SDK then TUI input in order after the tool-result maintenance barrier", async () => {
 	const toolName = "maintenance_probe";
 	const toolOutput = "probe complete";

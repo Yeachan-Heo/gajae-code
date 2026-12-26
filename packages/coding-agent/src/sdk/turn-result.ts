@@ -21,6 +21,8 @@ export interface TurnResultContent {
 export interface TurnResultError {
 	code: string;
 	message: string;
+	/** Present as false when the submission was refused before admission. */
+	admitted?: false;
 }
 export type TurnResultReceiptState = "absent" | "present" | "missing" | "unknown";
 export interface TurnResultPage {

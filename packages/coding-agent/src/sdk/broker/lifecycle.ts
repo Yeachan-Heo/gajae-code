@@ -2201,11 +2201,21 @@ export async function reapDeadLifecycleMarkers(
 		const markerPath = path.join(directory, name);
 		const marker = await readEffectMarker(markerPath);
 		if (!marker || observeProcess(marker.pid, marker.incarnation) !== "exited") continue;
-		const primary = captureLifecycleFile(markerPath, true, true);
+		let primary: LifecycleFileCapture | undefined;
+		try {
+			primary = captureLifecycleFile(markerPath, true, true);
+		} catch {
+			continue;
+		}
 		if (!primary || Date.now() - Number(primary.identity.mtimeNs / 1_000_000n) < DEAD_LIFECYCLE_MARKER_EXPIRY_MS)
 			continue;
 		const readyPath = lifecycleReadyPath(path.dirname(directory), id);
-		const ready = captureLifecycleFile(readyPath, true, true);
+		let ready: LifecycleFileCapture | undefined;
+		try {
+			ready = captureLifecycleFile(readyPath, true, true);
+		} catch {
+			continue;
+		}
 		if (ready) {
 			try {
 				const readyMarker = parseLifecycleJson(ready.bytes);
@@ -2295,7 +2305,12 @@ async function retireExitedLifecycleMarkerPairImpl(
 		return false;
 	}
 	const markerPath = lifecycleMarkerPath(path.dirname(directory), id);
-	const primary = captureLifecycleFile(markerPath, true, true);
+	let primary: LifecycleFileCapture | undefined;
+	try {
+		primary = captureLifecycleFile(markerPath, true, true);
+	} catch {
+		return false;
+	}
 	if (!primary) return false;
 	let marker: EffectMarker;
 	try {
@@ -2308,7 +2323,12 @@ async function retireExitedLifecycleMarkerPairImpl(
 	if (observeProcess(marker.pid, marker.incarnation) !== "exited") return false;
 	await afterObservation?.();
 	const readyPath = lifecycleReadyPath(path.dirname(directory), id);
-	const ready = captureLifecycleFile(readyPath, true, true);
+	let ready: LifecycleFileCapture | undefined;
+	try {
+		ready = captureLifecycleFile(readyPath, true, true);
+	} catch {
+		return false;
+	}
 	try {
 		const currentParent = lifecycleParentIdentity(directory);
 		if (

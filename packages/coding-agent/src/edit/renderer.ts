@@ -373,6 +373,7 @@ function wrapEditRendererLine(line: string, width: number): string[] {
 
 export const editToolRenderer = {
 	mergeCallAndResult: true,
+	supportsSettledCall: true,
 
 	renderCall(
 		args: EditRenderArgs | VimRenderArgs,
