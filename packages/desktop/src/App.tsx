@@ -1300,7 +1300,9 @@ export default function App() {
 				const { sessionId, disposition } = event.receipt;
 				// Retire transient command output on live admission, not on send, refusal or snapshot replay.
 				if (disposition === "accepted") {
-					setNotice(previous => typeof previous !== "string" && previous.sessionId === sessionId ? "" : previous);
+					setNotice(previous =>
+						typeof previous !== "string" && previous.sessionId === sessionId ? "" : previous,
+					);
 				}
 				enqueueRecovery(() => reconcileReceipt(event.receipt));
 			}
