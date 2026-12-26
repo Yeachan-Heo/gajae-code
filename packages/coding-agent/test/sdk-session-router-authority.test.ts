@@ -1005,7 +1005,7 @@ describe("SessionRouter dispatch authority", () => {
 		const fixture = await routerFixture({
 			notificationWorkTimeoutMs: 20,
 			onNotificationFrame: async (_subscription, frame) => {
-				if (frame.name === "slow") await new Promise<never>(() => undefined);
+				if (frame.name === "slow") await Promise.withResolvers<never>().promise;
 			},
 		});
 		try {
