@@ -298,7 +298,7 @@ export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["
 	return session.sessionManager.getAppendIdentityMismatch() !== undefined;
 }
 
-/** A committed mutation with uncertain durability must not be retried as an uncommitted write. */
+/** A latched write failure may have taken effect. Reopen and reconcile before retrying. */
 export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
