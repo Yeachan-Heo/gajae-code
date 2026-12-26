@@ -299,6 +299,16 @@ console.log(session.sessionFile); // absolute .jsonl path
 - Supports resume/open/list/fork workflows.
 - `session.sessionFile` is defined.
 
+For a read-only preview, `readEmbeddedTranscriptHistory(file, { entryId, whenTail })` returns the messages, displayed leaf, transcript ID and newest entry without opening a writer or updating the file. Save `whenTail` alongside the selection: if another surface appends, the preview follows the new tail. An unknown selection also falls back to the tail. Without `whenTail`, a strict ancestor of the tail follows newer entries; `isEmbeddedAncestor` exposes this check.
+
+Both previews require stable entry IDs: legacy version 1 and unversioned transcripts return `undefined`. A transcript with any non-empty JSONL line that is not valid JSON also yields `undefined` rather than a partial conversation. Stored image references are not expanded into image bytes. Both read one nonblocking descriptor, reject non-regular or oversized files before reading, and enforce the eager-read size cap on the bytes read.
+
+`readEmbeddedTranscriptHistory` also returns `undefined` when a built-in message role lacks its required fields or has malformed content blocks. User and developer content is a string or text/image blocks; assistant content is text, thinking, redacted-thinking or tool-call blocks; tool results also require `toolCallId`, `toolName` and boolean `isError`. Apps can extend `AgentMessage` roles through declaration merging; the preview passes those extension roles through after only checking that the message is an object with a string `role` and numeric `timestamp`, without interpreting its fields.
+
+`readEmbeddedTranscriptTail(session)` checks the committed tail without moving the open session's cursor. It reads one nonblocking descriptor under the eager-read size cap and returns `undefined` for an oversized, changing, or non-regular transcript, or when its persisted entry IDs are unavailable. This is a display hint, not authorization to write: a filesystem that cannot distinguish same-size rewrites by its timestamps can serve a stale result. An unavailable transcript or mismatched session identity yields `undefined`, not an empty conversation.
+
+`isEmbeddedAppendRefused(session)` reports that another writer changed the transcript and this session must reopen it. `isEmbeddedWriteUncertain(session)` instead reports a latched failure where the write may already have taken effect, including a managed append whose repair identity is unavailable. Do not automatically replay the write. Reopen and reconcile the transcript first. Neither predicate grants permission to write.
+
 ### In-memory
 
 ```ts

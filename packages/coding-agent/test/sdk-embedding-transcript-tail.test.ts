@@ -1,0 +1,625 @@
+import { afterEach, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
+import { STRICT_SESSION_MAX_EMPTY_LINES, STRICT_SESSION_MAX_RECORDS } from "../src/sdk/session-readonly/format";
+import {
+	ManagedAppendRepairUnavailableError,
+	ManagedCommittedMutationError,
+	ManagedSessionDescendantStore,
+} from "../src/session/internal/managed-session-storage";
+import {
+	RESUME_TRANSCRIPT_MAX_BYTES,
+	SessionManager,
+	SessionManagerTestHooks,
+	SessionTranscriptRepairUnavailableError,
+} from "../src/session/session-manager";
+
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+	while (cleanups.length) await cleanups.pop()?.();
+});
+
+const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }], timestamp: 1 });
+
+async function store() {
+	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-tail-")));
+	const cwd = path.join(directory, "project");
+	const agentDir = path.join(directory, "agent");
+	await fs.mkdir(cwd);
+	await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+	cleanups.push(() => fs.rm(directory, { recursive: true, force: true }));
+	return { directory, cwd, destination: SessionManager.managedDestination(cwd, agentDir) };
+}
+
+test("reports the committed tail and the tail this session holds once another process appends", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	// Its last write is refused below, so closing cannot flush that stale entry.
+	cleanups.push(async () => {
+		await expect(app.close()).rejects.toThrow("managed_append_identity_mismatch");
+	});
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+
+	// Another surface resumes the same transcript and continues it.
+	const terminal = await SessionManager.open(app.getSessionFile()!, destination);
+	const foreign = terminal.appendMessage(user("terminal turn"));
+	await terminal.flush();
+	expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: foreign, held: own });
+	// Reading never changes this session's cursor or entries.
+	expect(app.getLeafId()).toBe(own);
+	expect(app.getEntry(foreign)).toBeUndefined();
+	expect(isEmbeddedAppendRefused({ sessionManager: app })).toBe(false);
+
+	expect(() => app.appendMessage(user("stale app write"))).toThrow("managed_append_identity_mismatch");
+	expect(isEmbeddedAppendRefused({ sessionManager: app })).toBe(true);
+	expect(isEmbeddedWriteUncertain({ sessionManager: app })).toBe(false);
+});
+
+test("distinguishes a committed write with failed confirmation from a refused append", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	const failure = new ManagedCommittedMutationError("append", new Error("confirmation failed"));
+	const storePrototype = ManagedSessionDescendantStore.prototype;
+	const append = storePrototype.appendExpectedIdentitySync;
+	const spy = vi.spyOn(storePrototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw failure;
+	});
+	try {
+		expect(() => sessionManager.appendMessage(user("committed once"))).toThrow();
+		expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain("committed once");
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(failure);
+	}
+});
+
+test("treats a repair-unavailable committed append as an uncertain write", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	const failure = new ManagedCommittedMutationError("append", new ManagedAppendRepairUnavailableError());
+	const storePrototype = ManagedSessionDescendantStore.prototype;
+	const append = storePrototype.appendExpectedIdentitySync;
+	const spy = vi.spyOn(storePrototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw failure;
+	});
+	let latched: unknown;
+	try {
+		expect(() => sessionManager.appendMessage(user("committed once"))).toThrow();
+		latched = sessionManager.getLatchedPersistenceFailure();
+		expect(latched).toBeInstanceOf(SessionTranscriptRepairUnavailableError);
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain("committed once");
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(latched);
+	}
+});
+
+test("does not return the old transcript after the session swaps managers during a read", async () => {
+	const { cwd, destination } = await store();
+	const first = SessionManager.create(cwd, destination);
+	const second = SessionManager.create(cwd, destination);
+	cleanups.push(
+		() => first.close(),
+		() => second.close(),
+	);
+	first.appendMessage(user("first"));
+	await first.ensureOnDisk();
+	await first.flush();
+	const session = { sessionManager: first };
+	const pending = readEmbeddedTranscriptTail(session);
+	session.sessionManager = second;
+	expect(await pending).toBeUndefined();
+});
+
+// Managed sessions on Windows cannot activate cold sidecars.
+test.skipIf(process.platform === "win32")(
+	"a cold session keeps its held tail after another process appends",
+	async () => {
+		const { cwd, destination } = await store();
+		const app = SessionManager.create(cwd, destination);
+		cleanups.push(() => app.close().catch(() => {}));
+		const older = app.appendMessage(user("older app turn"));
+		const kept = app.appendMessage(user("kept app turn"));
+		app.appendCompaction("summary", undefined, kept, 1);
+		const own = app.appendMessage(user("app turn"));
+		await app.ensureOnDisk();
+		await app.flush();
+		const file = app.getSessionFile()!;
+		await app.close();
+
+		const previousEagerMax = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		cleanups.push(async () => {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousEagerMax;
+		});
+		const cold = await SessionManager.open(file, destination, undefined, "copy-retain", "enabled");
+		cleanups.push(() => cold.close().catch(() => {}));
+		expect(cold.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		expect(cold.getLeafId()).toBe(own);
+
+		// Another surface resumes the same transcript and continues it while this session stays cold.
+		const terminal = await SessionManager.open(file, destination);
+		const foreign = terminal.appendMessage(user("terminal turn"));
+		await terminal.flush();
+		expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
+
+		const before = cold.getSessionMemoryStats();
+		expect(cold.lastHeldEntryId([kept, older, foreign])).toBe(older);
+		expect(cold.lastHeldEntryId([foreign])).toBeNull();
+		expect(await readEmbeddedTranscriptTail({ sessionManager: cold })).toEqual({ committed: foreign, held: own });
+		// The cold session still holds its own tail and was not hydrated or advanced by the read.
+		expect(cold.getLeafId()).toBe(own);
+		expect(cold.getSessionMemoryStats()).toMatchObject({
+			coldRetirementActive: true,
+			coldEntriesReloaded: before.coldEntriesReloaded,
+		});
+	},
+);
+
+/** The transcript's message entries as `[id, parentId]`, in file order. */
+async function messageGraph(file: string) {
+	return (await Bun.file(file).text())
+		.trimEnd()
+		.split("\n")
+		.map(line => JSON.parse(line) as { type: string; id?: string; parentId?: string | null })
+		.filter(entry => entry.type === "message")
+		.map(entry => [entry.id, entry.parentId]);
+}
+
+test("a stale write on the plain append path, as a non-interactive run (`gjc -p`) makes, is refused", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	const first = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	// A terminal resumes the transcript, then the embedding writes before the terminal does.
+	const terminal = await SessionManager.open(app.getSessionFile()!, destination);
+	cleanups.push(() => terminal.close().catch(() => {}));
+	const second = app.appendMessage(user("second app turn"));
+	await app.flush();
+	expect(() => terminal.appendMessage(user("stale terminal write"))).toThrow("managed_append_identity_mismatch");
+	expect(await messageGraph(app.getSessionFile()!)).toEqual([
+		[first, null],
+		[second, first],
+	]);
+});
+
+test("has no tail to report before the transcript is published", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+});
+
+test("has no tail for a v1 transcript whose persisted entries have no stable ids", async () => {
+	const { directory } = await store();
+	const file = path.join(directory, "legacy-v1.jsonl");
+	await Bun.write(
+		file,
+		`${JSON.stringify({ type: "session", id: "legacy-v1", timestamp: "0", cwd: directory })}\n${JSON.stringify({ type: "message", timestamp: "0", message: user("old") })}\n`,
+	);
+	const manager = await SessionManager.open(file, SessionManager.explicitDestination(directory));
+	cleanups.push(() => manager.close().catch(() => {}));
+	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
+});
+
+test("has no tail when a later entry has a missing, blank, or duplicate id", async () => {
+	const { directory } = await store();
+	const sessionId = "malformed-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const entries = [
+		{ type: "custom", parentId: "first", timestamp: "0", customType: "missing-id" },
+		{ type: "message", id: "   ", parentId: "first", timestamp: "0", message: user("blank-id") },
+		{ type: "message", id: "first", parentId: "first", timestamp: "0", message: user("duplicate-id") },
+	];
+	const session = (file: string) => ({
+		sessionManager: {
+			getSessionFile: () => file,
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => 0,
+			lastHeldEntryId: () => null,
+		} as unknown as SessionManager,
+	});
+	for (const [index, entry] of entries.entries()) {
+		const file = path.join(directory, `malformed-tail-${index}.jsonl`);
+		await Bun.write(file, `${[header, first, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
+		expect(await readEmbeddedTranscriptTail(session(file))).toBeUndefined();
+	}
+});
+
+const tailForFile = (file: string, sessionId: string) => ({
+	sessionManager: {
+		getSessionFile: () => file,
+		getSessionId: () => sessionId,
+		getSessionIdentityGeneration: () => 0,
+		lastHeldEntryId: () => null,
+	} as unknown as SessionManager,
+});
+
+test("has no tail when a record type is not recognized by the strict resume schema", async () => {
+	const { directory } = await store();
+	const sessionId = "unknown-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const unknown = { type: "future_entry", id: "future", parentId: "first", timestamp: "0" };
+	const file = path.join(directory, "unknown-tail.jsonl");
+	await Bun.write(file, `${[header, first, unknown].map(record => JSON.stringify(record)).join("\n")}\n`);
+	expect(await readEmbeddedTranscriptTail(tailForFile(file, sessionId))).toBeUndefined();
+});
+
+test("has no tail for excessive blank lines or record counts", async () => {
+	const { directory } = await store();
+	const sessionId = "bounded-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const blanks = path.join(directory, "bounded-blanks.jsonl");
+	await Bun.write(blanks, `${JSON.stringify(header)}\n${"\n".repeat(STRICT_SESSION_MAX_EMPTY_LINES + 1)}`);
+	expect(await readEmbeddedTranscriptTail(tailForFile(blanks, sessionId))).toBeUndefined();
+	const records = path.join(directory, "bounded-records.jsonl");
+	const patch = `${JSON.stringify({ type: "header_patch", patch: { title: "bounded" } })}\n`;
+	const atLimit = `${JSON.stringify(header)}\n${patch.repeat(STRICT_SESSION_MAX_RECORDS - 1)}`;
+	await Bun.write(records, atLimit);
+	expect(await readEmbeddedTranscriptTail(tailForFile(records, sessionId))).toBeDefined();
+	await Bun.write(records, atLimit + patch);
+	expect(await readEmbeddedTranscriptTail(tailForFile(records, sessionId))).toBeUndefined();
+});
+
+test("has no tail when any non-empty line is not valid JSON", async () => {
+	const { directory } = await store();
+	const sessionId = "damaged-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const second = { type: "message", id: "second", parentId: "first", timestamp: "0", message: user("second") };
+	const lines = [header, first, second].map(record => JSON.stringify(record));
+	const cases: Array<{ name: string; content: string }> = [
+		{ name: "torn-last-line", content: [lines[0], lines[1], lines[2].slice(0, -1)].join("\n") },
+		{ name: "corrupt-middle-line", content: [lines[0], lines[1], "{bad json}", lines[2]].join("\n") },
+		{ name: "trailing-junk", content: [lines[0], lines[1], lines[2], "not json"].join("\n") },
+		{
+			name: "trailing-junk-after-record",
+			content: [lines[0], lines[1], `${lines[2]} trailing`].join("\n"),
+		},
+	];
+	for (const { name, content } of cases) {
+		const file = path.join(directory, `${name}.jsonl`);
+		await Bun.write(file, `${content}\n`);
+		const session = {
+			sessionManager: {
+				getSessionFile: () => file,
+				getSessionId: () => sessionId,
+				getSessionIdentityGeneration: () => 0,
+				lastHeldEntryId: () => null,
+			} as unknown as SessionManager,
+		};
+		expect(await readEmbeddedTranscriptTail(session)).toBeUndefined();
+	}
+});
+
+test("has no tail to report for a transcript beyond the eager-read cap", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	await fs.truncate(app.getSessionFile()!, RESUME_TRANSCRIPT_MAX_BYTES + 1);
+	const open = vi.spyOn(fs, "open");
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+	expect(open).not.toHaveBeenCalled();
+});
+
+test.skipIf(process.platform === "win32")("has no tail for a FIFO without blocking", async () => {
+	const { directory } = await store();
+	const fifo = path.join(directory, "pipe.jsonl");
+	expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+	const manager = {
+		getSessionFile: () => fifo,
+		getSessionId: () => "fifo",
+		getSessionIdentityGeneration: () => 0,
+		lastHeldEntryId: () => null,
+	} as unknown as SessionManager;
+	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
+});
+
+test("a transcript that grows past the cap after the pre-read stat is refused without reading", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	const counts = { reads: 0, bytes: 0 };
+	const realOpen = fs.open;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		await fs.truncate(file, RESUME_TRANSCRIPT_MAX_BYTES + 1);
+		return trackHandleReads(await realOpen(...args), counts);
+	});
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+	expect(counts).toEqual({ reads: 0, bytes: 0 });
+});
+
+test("a transcript replaced past the cap after the pre-read stat is refused without reading", async () => {
+	const { directory } = await store();
+	const file = path.join(directory, "target.jsonl");
+	await Bun.write(
+		file,
+		`${JSON.stringify({ type: "session", version: 5, id: "s", timestamp: "0", cwd: directory })}\n`,
+	);
+	const manager = {
+		getSessionFile: () => file,
+		getSessionId: () => "s",
+		getSessionIdentityGeneration: () => 0,
+		lastHeldEntryId: () => null,
+	} as unknown as SessionManager;
+	const oversized = path.join(directory, "oversized.jsonl");
+	await fs.writeFile(oversized, "");
+	await fs.truncate(oversized, RESUME_TRANSCRIPT_MAX_BYTES + 1);
+	const counts = { reads: 0, bytes: 0 };
+	const realOpen = fs.open;
+	let replaced = false;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		if (!replaced) {
+			replaced = true;
+			await fs.rename(oversized, file);
+		}
+		return trackHandleReads(await realOpen(...args), counts);
+	});
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
+	expect(replaced).toBe(true);
+	expect(counts).toEqual({ reads: 0, bytes: 0 });
+});
+
+test("a transcript that grows while being read is refused without reading past the checked size", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	const size = (await fs.stat(file)).size;
+	const counts = { reads: 0, bytes: 0 };
+	let grown = false;
+	const realOpen = fs.open;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		const handle = await realOpen(...args);
+		return trackHandleReads(handle, counts, async () => {
+			if (grown) return;
+			grown = true;
+			const append = await realOpen(file, "a");
+			try {
+				await append.writeFile("x");
+			} finally {
+				await append.close();
+			}
+		});
+	});
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toBeUndefined();
+	expect(grown).toBe(true);
+	expect(counts.bytes).toBe(size);
+});
+
+/**
+ * Read with this process's wall clock clearly ahead of the filesystem's timestamps, so the
+ * answer is cacheable on both fine and whole-millisecond file clocks.
+ */
+async function settledTail(session: Parameters<typeof readEmbeddedTranscriptTail>[0]) {
+	const realNow = Date.now.bind(Date);
+	const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 60_000);
+	try {
+		return await readEmbeddedTranscriptTail(session);
+	} finally {
+		clock.mockRestore();
+	}
+}
+
+function trackHandleReads(
+	handle: fs.FileHandle,
+	counts: { reads: number; bytes: number },
+	afterRead?: () => Promise<void>,
+): fs.FileHandle {
+	const realRead = handle.read.bind(handle);
+	handle.read = (async (...readArgs: unknown[]) => {
+		const result = await (realRead as (...a: unknown[]) => Promise<{ bytesRead: number }>)(...readArgs);
+		counts.reads++;
+		counts.bytes += result.bytesRead;
+		await afterRead?.();
+		return result;
+	}) as typeof handle.read;
+	return handle;
+}
+
+test("an unchanged transcript is read once; later checks only stat it", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close());
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const open = vi.spyOn(fs, "open");
+	cleanups.push(async () => open.mockRestore());
+	for (let index = 0; index < 3; index++)
+		expect(await settledTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+	expect(open).toHaveBeenCalledTimes(1);
+
+	// The session's own write changes the file, so the next check reads it again.
+	const next = app.appendMessage(user("second app turn"));
+	await app.flush();
+	open.mockClear();
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: next, held: next });
+	expect(open).toHaveBeenCalledTimes(1);
+});
+
+test("a cached tail still sees another process's append", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close());
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+	const terminal = await SessionManager.open(app.getSessionFile()!, destination);
+	const foreign = terminal.appendMessage(user("terminal turn"));
+	await terminal.flush();
+	expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: foreign, held: own });
+});
+
+test("a same-size rewrite is seen even when the rewriter restores the modification time", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	// A whole-second mtime can be restored exactly after the rewrite.
+	const mtime = 1_700_000_000;
+	await fs.utimes(file, mtime, mtime);
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+	// Rewrite in place: same inode, same size, a different newest entry id, original mtime.
+	const before = await fs.stat(file, { bigint: true });
+	const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
+	const text = await Bun.file(file).text();
+	const handle = await fs.open(file, "r+");
+	try {
+		await handle.write(text.replaceAll(own, replacement), 0, "utf8");
+	} finally {
+		await handle.close();
+	}
+	await fs.utimes(file, mtime, mtime);
+	let after = await fs.stat(file, { bigint: true });
+	// Some filesystems share a timestamp tick between the cached read and this rewrite;
+	// touch only metadata until the change time moves.
+	for (let attempts = 0; after.ctimeNs === before.ctimeNs && attempts < 250; attempts++) {
+		await Bun.sleep(10);
+		await fs.utimes(file, mtime, mtime);
+		after = await fs.stat(file, { bigint: true });
+	}
+	expect(after.ctimeNs).not.toBe(before.ctimeNs);
+	// Only the change time, which no writer can set, tells the two files apart.
+	expect([after.ino, after.size, after.mtimeNs]).toEqual([before.ino, before.size, before.mtimeNs]);
+	expect(await settledTail({ sessionManager: app })).toEqual({ committed: replacement, held: null });
+});
+
+test("a read that cannot be told apart from a write in the same tick is not reused", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close());
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	// The file's last change is not clearly before the read: here its modification time is ahead.
+	const ahead = new Date(Date.now() + 60_000);
+	await fs.utimes(app.getSessionFile()!, ahead, ahead);
+	const open = vi.spyOn(fs, "open");
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: own, held: own });
+	// A write in that tick could leave every stat field equal, so each check reads the file again.
+	expect(open).toHaveBeenCalledTimes(2);
+});
+
+test("a pre-read stat does not hide another process's append, even when file times look old", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close());
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	// A filesystem whose clock lags this process (a network share, say) makes every change look settled.
+	const now = Date.now();
+	const lagging = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+	cleanups.push(async () => lagging.mockRestore());
+	const realOpen = fs.open;
+	let foreign: string | undefined;
+	let mutating = false;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		if (!mutating && foreign === undefined) {
+			mutating = true;
+			try {
+				const terminal = await SessionManager.open(file, destination);
+				foreign = terminal.appendMessage(user("terminal turn"));
+				await terminal.flush();
+				await terminal.closeStrict();
+			} finally {
+				mutating = false;
+			}
+		}
+		return realOpen(...args);
+	});
+	cleanups.push(async () => open.mockRestore());
+	const first = await readEmbeddedTranscriptTail({ sessionManager: app });
+	if (foreign === undefined) throw new Error("The other process did not append before the read");
+	expect(first).toEqual({ committed: foreign, held: own });
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: foreign, held: own });
+});
+
+test("a same-size rewrite after the pre-read stat is seen even when file times look old", async () => {
+	const { cwd, destination } = await store();
+	const app = SessionManager.create(cwd, destination);
+	cleanups.push(() => app.close().catch(() => {}));
+	const own = app.appendMessage(user("app turn"));
+	await app.ensureOnDisk();
+	await app.flush();
+	const file = app.getSessionFile()!;
+	const replacement = own.replace(/./, character => (character === "0" ? "1" : "0"));
+	// A lagging filesystem clock makes the rewrite look settled, and its size is unchanged.
+	const now = Date.now();
+	const lagging = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+	cleanups.push(async () => lagging.mockRestore());
+	const realOpen = fs.open;
+	let rewritten = false;
+	const open = vi.spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+		if (!rewritten) {
+			rewritten = true;
+			const text = await Bun.file(file).text();
+			const handle = await realOpen(file, "r+");
+			try {
+				await handle.write(text.replaceAll(own, replacement), 0, "utf8");
+			} finally {
+				await handle.close();
+			}
+		}
+		return realOpen(...args);
+	});
+	cleanups.push(async () => open.mockRestore());
+	expect(await readEmbeddedTranscriptTail({ sessionManager: app })).toEqual({ committed: replacement, held: null });
+	expect(rewritten).toBe(true);
+});

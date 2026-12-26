@@ -4928,7 +4928,7 @@ function resumeReadFailure(error: unknown, storage: SessionStorage, path: string
 	return { kind: "error", reason: missing ? "missing" : "read-failed" };
 }
 
-function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
+export function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
 	for (const entry of entries) {
 		const value = entry as unknown as Record<string, unknown>;
 		if (typeof value.type !== "string") return false;
@@ -24099,6 +24099,33 @@ export class SessionManager {
 		return entry
 			? cloneSessionEntry(materializeResidentEntryForReadSync(entry, this.#residentBlobStores(), new Map()))
 			: undefined;
+	}
+
+	/** Last ID held by this session, without hydrating external appends into its state. */
+	lastHeldEntryId(ids: readonly string[]): string | null {
+		let held = ids.length - 1;
+		while (held >= 0 && !this.#byId.has(ids[held]!)) held--;
+		const runtime = this.#sidecarRuntime;
+		if (held === ids.length - 1 || !this.#coldSidecarActive() || !runtime?.indexPath) return ids[held] ?? null;
+		// A dictionary miss can scan the entire cold index. Match all nonresident candidates in one pass.
+		const positions = new Map<string, number>();
+		for (let i = held + 1; i < ids.length; i++) positions.set(ids[i]!, i);
+		if (!this.#coldIndexDigestValid() || !runtime.validatedIndexDescriptor) return ids[held] ?? null;
+		let latest = held;
+		const failure = scanTranscriptLinesBounded(
+			this.#storage,
+			runtime.indexPath,
+			runtime.validatedIndexDescriptor.size,
+			(_offset, bytes) => {
+				try {
+					const entry = JSON.parse(decodeBoundedJsonLine(bytes)) as { id?: unknown };
+					if (typeof entry.id === "string") latest = Math.max(latest, positions.get(entry.id) ?? -1);
+				} catch {
+					return false;
+				}
+			},
+		);
+		return ids[failure === undefined ? latest : held] ?? null;
 	}
 
 	#readColdChildren(parentId: string): SessionEntry[] | undefined {
