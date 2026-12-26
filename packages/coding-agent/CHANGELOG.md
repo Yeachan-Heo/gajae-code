@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Fixed
+
+- Show an operator-facing notice when another process changes the active transcript, and release the persistence observer when its owning session is disposed or replaces its manager.
+
+- Codex inline compaction now receives the live agent system prompt and tools, keeps the local summary and recent kept turns after compaction, and retains only user-authored messages from remote replacement history (#8669).
+
+- A persisted numeric credential pin now fails closed when the active broker identity omits its incarnation. Previously the pin was discarded and session startup could silently fall back to AUTO and select a different account; the surviving broker authority is now treated as the same pinned authority, while different broker URLs and known mismatched incarnations remain discarded.
+
+- Telegram setup again excludes a concurrent pre-upgrade client pairing the same bot: besides its per-user lease directory it also takes the legacy `gjc-telegram-setup` lease when that directory is owned by the current user, keeping it owner-writable but cross-user searchable (0711) so other users can inspect it without a persistent permission denial. A legacy directory owned by another user is probed for an active legacy lock without writing through it; an observed lock fails closed, and an absent or uninspectable lock fails closed by default because a pre-upgrade client can create the legacy lock between the probe and setup starting. An existing legacy path that cannot be safely validated also fails closed.
+- By default, a foreign-owned legacy directory with no visible lock, or one that cannot be inspected, still blocks setup with an explicit error. A second user who cannot remove that sticky-temp legacy directory can proceed only through an explicit operator acknowledgment (`GJC_TELEGRAM_SETUP_LEGACY_RECOVERY=1`). This recovery is a manual fail-open tradeoff, not mixed-version exclusion: after one best-effort legacy-lock probe it runs under the user's per-user lease without a fence, so a pre-upgrade client that creates the legacy lock after the probe can still poll concurrently. Removing the stale legacy directory as its owner or an administrator after confirming no pre-upgrade setup is active is the actual recovery; normalizing a foreign 0700 directory to 0711 only permits inspection and does not by itself unblock setup.
+- Telegram setup recovers an aged empty ownerless legacy lock left by an interrupted pre-upgrade publisher, using fenced publication so a paused legacy publisher cannot enter the successor's lock.
+- Telegram setup refuses a shared, non-sticky temp parent for its lease directories, where another user could swap a validated directory before the lock file is created.
+
+- Keep pending and streaming tool previews intact across argument completion, resize, and Vim navigation, clip preview output within the renderer's card chrome, and normalize Write paths and streaming preview caching.
+- Keep rejected loop failure envelopes to the generic error status and reason instead of duplicating tool call headers.
+
+### Bug Fixes
+
+- migrate: Rewrite agent frontmatter when renaming protected roles to prevent shadowing of bundled agents
+- migrate: Reject agents with unsupported-only tool restrictions instead of silently importing as unrestricted
+- migrate: Preserve customized prompts and metadata during non-force legacy identity repairs, publish repairs atomically, and report persisted protected-role overrides even when their source is rejected. Invalid partial destinations require restoring the document or explicitly replacing it with `--force`.
+- migrate: Reject empty legacy prompts and intervening destination edits during non-force repairs. Open the parent directory before publishing repairs and retry its durability barrier on already-repaired destinations.
+- migrate: Publish new agent files atomically with no-clobber semantics, reject empty protected-agent retries, parse legacy repair metadata with the shared tab-normalizing frontmatter contract, and preserve POSIX ACLs across atomic agent replacements.
+- migrate: Restrict legacy identity repair to the candidate's own protected role, treat strict-prefix legacy prompts as ambiguous and require `--force`, recover retained predecessors after interrupted replacement transactions, preserve native Windows DACLs and Darwin ACLs across atomic replacements, and re-sync directory durability on failed-create retries.
+- migrate: Reject ambiguous legacy protected-role repairs when the persisted content no longer matches the complete current source, reconcile posix hex-PID scrubbed replacement quarantines before marker removal, and preserve Windows named data streams across atomic agent replacement.
+- migrate: Publish staged agent files and transaction markers without hard links, durably flush marker publication and transaction cleanup barriers before retiring recovery state on Windows, and use a short destination-independent staging basename so long valid agent names migrate.
+- migrate: Bound agent transaction marker reads and decimal identity fields to the supported u64 width, reconcile provenance-bound native cleanup placeholders on retry, and preserve destination Windows owner, group, and SACL metadata across atomic agent replacements.
+- migrate: Derive Windows agent transaction marker identity and ownership from the directory's actual case semantics, reject non-regular marker files without blocking on POSIX FIFOs, and preflight Windows SACL access with an explicit SeSecurityPrivilege error before staging any replacement.
+
 ## [0.24.0] - 2026-12-25
 
 ### Added

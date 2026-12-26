@@ -320,6 +320,7 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 			if (hasInlineValue) throw new CliParseError("--allow-persisted-children does not accept a value");
 			result.allowPersistedChildren = true;
 		} else if (arg === "--confine") {
+			if (hasInlineValue) throw new CliParseError("--confine takes no value");
 			result.confine = true;
 		} else if (arg === "--confine-network") {
 			const mode = takeFlagValue(args, i++, "--confine-network");

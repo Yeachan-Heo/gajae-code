@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Changed
+
+- Google AI Ultra OAuth (`google-ai-ultra`) now defaults to the allowlisted `oh-my-pi` Desktop OAuth client (with optional `GOOGLE_AI_ULTRA_CLIENT_ID` / `GOOGLE_AI_ULTRA_SECRET` override) and is no longer marked `desktopHidden` in the provider auth catalog.
+
+### Fixed
+
+- Codex message conversion now keeps a local compaction summary message's text before replaying its native replacement history, so post-compaction turns do not lose the summary (#8669).
+
 ## [0.24.0] - 2026-12-25
 
 ### Added

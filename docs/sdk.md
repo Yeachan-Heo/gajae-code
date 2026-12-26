@@ -1169,7 +1169,7 @@ row when the live session has a thinking level. The exported DTO types are
 }
 ```
 
-- `thinking.validLevels` is always present and starts with `"off"`. It is the canonical, deduplicated menu that clients should render and send to `model.set`. For a non-reasoning model it is exactly `["off"]`.
+- `thinking.validLevels` is always present and is the canonical, deduplicated menu that clients should render and send to `model.set`. It starts with `"off"` only when the model supports an off setting; otherwise it contains only the supported effort levels. For a non-reasoning model it is exactly `["off"]`.
 - Successful reasoning rows always include `minLevel`, `maxLevel`, and `mode`; only `defaultLevel` and raw `levels` are optional. Raw `levels` deliberately keeps its descriptor order and duplicates.
 - `"inherit"` is a current-state readback value only. It never appears in `validLevels`, and `model.set` rejects it as input.
 

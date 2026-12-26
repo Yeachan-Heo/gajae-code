@@ -1,0 +1,5 @@
+Bind the existing base-era indexed review receipts to the current Planner receipt before any fresh lane spawn; do not start a fresh review. Verify the current session and active RALPLAN run state identify session {{sessionId}} and run {{runId}}. For each indexed receipt below, verify the artifact still has its recorded SHA-256 and one explicit {{heading}} section with the listed verdict token:
+{{#each receipts}}
+- {{lane}} stage_n {{stageN}}: verify {{artifactPath}} still has sha256 {{sha256}} and its {{heading}} section is {{verdict}}. Then invoke the Bash tool with only env GJC_RALPLAN_ARTIFACT set to the exact artifact bytes, and run `gjc ralplan --write --stage {{lane}} --stage_n {{stageN}} --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict {{verdict}} --json`.
+{{/each}}
+Do not regenerate, reformat, or increment stage_n; do not pass any other env override, and do not interpolate the artifact path, run ID, or session ID into shell syntax. Require each returned lane_verdict, reload durable state, and re-project recovery before routing. If any listed artifact, digest, or verdict cannot be verified, stop and report a recovery blocker.
