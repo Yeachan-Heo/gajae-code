@@ -3708,6 +3708,85 @@ export class ManagedSessionDescendantStore {
 		};
 	}
 
+	/**
+	 * An interrupted POSIX exchange can leave the published counter linked to
+	 * its staging name. A normal single-link read cannot reach reconciliation.
+	 * Only a bound receipt from a dead publisher authorizes removing that alias.
+	 */
+	recoverArtifactCounterAlias(recordBytes: number): void {
+		this.#assertWritable();
+		this.verifyRootSecurity();
+		if (this.#authority) throw new Error("artifact_id_control_atomic_replace_unavailable");
+		const destination = this.#resolve("next-id");
+		const named = fs.lstatSync(destination, { bigint: true, throwIfNoEntry: false });
+		if (!named?.isFile() || named.nlink !== 2n || named.size !== BigInt(recordBytes)) return;
+		const directory = fs.opendirSync(this.#baseDir);
+		try {
+			let examined = 0;
+			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+				if (++examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+					throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+				if (!entry.name.startsWith(".gjc-replace-cleanup-")) continue;
+				const binding = replacementCleanupReceiptBinding(entry.name);
+				if (!binding) continue;
+				const receipt = captureManagedFileNoFollowBounded(
+					path.join(this.#baseDir, entry.name),
+					REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
+				);
+				if (receipt.identity.dev !== binding.receipt.dev || receipt.identity.ino !== binding.receipt.ino) continue;
+				const parsed = parseReplacementCleanupReceipt(receipt.bytes);
+				if (
+					!parsed ||
+					parsed.destination !== destination ||
+					!replacementReceiptPublisherIsVerifiedDead(receipt.bytes)
+				)
+					continue;
+				const publisher = replacementReceiptPublisher(receipt.bytes);
+				if (
+					!publisher ||
+					parsed.staging !== path.join(this.#baseDir, `.next-id.${publisher.attemptId}.replacement`)
+				)
+					continue;
+				const predecessor = parseReplacementIdentity(parsed.predecessor);
+				const successor = parseReplacementIdentity(parsed.successor);
+				if (
+					!predecessor ||
+					predecessor.dev !== binding.predecessor.dev ||
+					predecessor.ino !== binding.predecessor.ino ||
+					!successor ||
+					successor.nlink !== 1n ||
+					successor.dev !== canonicalFileId(named.dev) ||
+					successor.ino !== canonicalFileId(named.ino) ||
+					successor.size !== recordBytes ||
+					successor.mtimeNs !== named.mtimeNs
+				)
+					continue;
+				const fd = fs.openSync(
+					destination,
+					fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+				);
+				try {
+					if (!sameIdentity(identity(fs.fstatSync(fd, { bigint: true })), identity(named)))
+						throw new Error("artifact_id_control_changed");
+					secureFileDescriptor(destination, fd, "verify");
+					const alias = stagingAliasesPublishedDestinationSync(this.#baseDir, path.basename(parsed.staging));
+					if (!alias || !sameIdentity(identity(alias.staging), identity(named)))
+						throw new Error("artifact_id_control_changed");
+					this.verifyRootSecurity();
+					const result = exactReaperUnlinkSync(parsed.staging, named, successor.sha256, true, this.#subtreeRoot);
+					if (!result.ok) throw new Error(result.code ?? "artifact_id_control_changed");
+					fsyncDirectory(this.#baseDir);
+					this.#assertBound();
+					return;
+				} finally {
+					fs.closeSync(fd);
+				}
+			}
+		} finally {
+			directory.closeSync();
+		}
+	}
+
 	/** Read one complete managed file through retained authority after descriptor-size admission. */
 	readExpectedBounded(
 		relativePath: string,
