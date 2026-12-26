@@ -517,6 +517,14 @@ export async function openLifecycleSessionManager(
 		});
 		return loading ? await loading : undefined;
 	};
+	// Pure request validation runs before the confinement preflight so an invalid request is
+	// reported as such rather than as a confined or unreadable transcript.
+	if (
+		(request.operation === "session.resume" || request.operation === "session.fork") &&
+		request.ephemeral !== undefined
+	) {
+		throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
+	}
 	// Refused here, before lifecycleArgs or Settings.loadForScope read anything the confined
 	// root's project files (`.env`, project settings) could shape: a bounded, read-only peek
 	// at the transcript header is the only cost of catching a confined resume/fork target
@@ -554,13 +562,6 @@ export async function openLifecycleSessionManager(
 	try {
 		const migrationPolicy =
 			lifecycleSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain";
-		// Reject ephemeral flag on non-create operations
-		if (
-			(request.operation === "session.resume" || request.operation === "session.fork") &&
-			request.ephemeral !== undefined
-		) {
-			throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
-		}
 		if (request.operation === "session.create") {
 			if (request.ephemeral === true) {
 				// Ephemeral sessions keep transcripts in memory only
