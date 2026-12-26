@@ -58,6 +58,7 @@ import {
 	isSessionDisposalIncompleteError,
 } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
+import { isManagedAppendIdentityMismatchNoticed } from "../session/internal/managed-session-storage";
 import { operatorErrorMessage } from "../session/operator-error-message";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
@@ -900,7 +901,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Get current model info for welcome screen
 		const modelName = this.session.model?.name ?? "Unknown";
-		const providerName = this.session.model?.provider ?? "Unknown";
+		const providerName = this.session.model ? this.#providerDisplayLabel(this.session.model.provider) : "Unknown";
 
 		// Session history is display-only. Never hold the editor and keyboard behind
 		// transcript I/O; populate the welcome trail after the interactive surface exists.
@@ -1556,6 +1557,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return container.render(width).length;
 	}
 
+	#providerDisplayLabel(provider: string): string {
+		return this.session.modelRegistry.getProviderDisplayName?.(provider) ?? provider;
+	}
+
 	updateEditorChrome(): void {
 		if (this.isBashMode) {
 			this.editor.borderColor = this.isBashNoContext
@@ -1583,9 +1588,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#setComposerTopBorder();
 		// Every live model switch (/model, profiles, cycling, fallback) refreshes the
 		// editor chrome; keep the welcome model/provider pills on the same signal.
+		const model = this.session.model;
 		this.#welcomeComponent?.setModel(
-			this.session.model?.name ?? "Unknown",
-			this.session.model?.provider ?? "Unknown",
+			model?.name ?? "Unknown",
+			model ? this.#providerDisplayLabel(model.provider) : "Unknown",
 		);
 		this.ui.requestRender();
 	}
@@ -2868,7 +2874,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			error.sessionId !== this.sessionManager.getSessionId() ||
 			!sessionFile
 		) {
-			this.showError(operatorErrorMessage(error));
+			if (!isManagedAppendIdentityMismatchNoticed(error)) this.showError(operatorErrorMessage(error));
 			return;
 		}
 		void this.handleResumeSession(sessionFile, {
