@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Subprocess } from "bun";
 import { clearCurrentPrCache, lookupCurrentPr, lookupCurrentPrCached } from "../src/modes/components/status-line/gh";
+import { hostCommandCwd } from "../src/tools/workspace-confine";
 import type { RunGh } from "../src/utils/gh";
 
 function textStream(text: string): ReadableStream<Uint8Array> {
@@ -36,6 +37,7 @@ describe("status-line GitHub PR lookup", () => {
 			url: "https://github.com/Yeachan-Heo/gajae-code/pull/3354",
 		});
 		expect(spawnSpy).toHaveBeenCalledWith([ghPath, "pr", "view", "--json", "number,url"], {
+			cwd: hostCommandCwd(),
 			env: expect.objectContaining({ GH_PAGER: "cat" }),
 			stdout: "pipe",
 			stderr: "pipe",

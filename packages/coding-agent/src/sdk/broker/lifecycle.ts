@@ -88,7 +88,7 @@ import {
 } from "../../session/task-artifact-owner-retirement";
 import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
-import { SdkClient, SdkClientError } from "../client/client";
+import { isTypedConnectionFailureCode, SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
 import { SESSION_PREPARED_EVENT } from "../host/host";
 import {
@@ -7306,7 +7306,8 @@ async function revalidateCloseGeneration(
 function isTransportFailure(error: unknown): error is SdkClientError {
 	return (
 		error instanceof SdkClientError &&
-		["unavailable", "timeout", "connection_closed", "reconnect_exhausted"].includes(error.code)
+		(["unavailable", "timeout", "connection_closed", "reconnect_exhausted"].includes(error.code) ||
+			isTypedConnectionFailureCode(error.code))
 	);
 }
 

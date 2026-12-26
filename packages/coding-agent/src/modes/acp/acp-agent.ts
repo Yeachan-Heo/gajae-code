@@ -54,7 +54,7 @@ import { ensureBroker } from "../../sdk/broker/ensure";
 import { brokerLockRefusalApiMessage, normalizeBrokerLockRefusalError } from "../../sdk/broker/lock-refusal";
 import { canonicalSessionCwd } from "../../sdk/broker/session-index";
 import { BrokerStartupError } from "../../sdk/broker/startup-failure";
-import { readSdkBrokerDiscovery, SdkClient, SdkClientError } from "../../sdk/client";
+import { isTypedConnectionFailureCode, readSdkBrokerDiscovery, SdkClient, SdkClientError } from "../../sdk/client";
 import type { AbortScope } from "../../sdk/host/control/operations";
 import { SYNTHETIC_PROVIDER_ID } from "../../sdk/model-profile-namespace";
 import {
@@ -4635,7 +4635,8 @@ export class AcpAgent implements AcpAgentHandlers {
 				!(error instanceof SdkClientError) ||
 				(error.code !== "reconnect_exhausted" &&
 					error.code !== "provider_rebind_failed" &&
-					error.code !== "uncertain_after_send")
+					error.code !== "uncertain_after_send" &&
+					!isTypedConnectionFailureCode(error.code))
 			)
 				return;
 			if (record.ephemeralRecoveryTask) return;
@@ -4670,7 +4671,8 @@ export class AcpAgent implements AcpAgentHandlers {
 		if (
 			error instanceof SdkClientError &&
 			error.code !== "reconnect_exhausted" &&
-			error.code !== "provider_rebind_failed"
+			error.code !== "provider_rebind_failed" &&
+			!isTypedConnectionFailureCode(error.code)
 		) {
 			logger.warn(
 				`ACP session ${id} transport failure is not recoverable (${error.code}); ignoring terminal recovery.`,
@@ -6114,7 +6116,18 @@ export class AcpAgent implements AcpAgentHandlers {
 				activePrompt.deferredFrames.push({ frame, publicationGeneration });
 				return;
 			}
-			if (!activePrompt || activePrompt.settled || !correlationsMatch(activePrompt.correlation, correlation)) return;
+			if (!activePrompt || activePrompt.settled || !correlationsMatch(activePrompt.correlation, correlation)) {
+				if (event.type === "agent_failed" && object(event.error)) {
+					const lateNotifications = wirePayload
+						? mapAgentWireEventPayloadToAcpSessionUpdates(wirePayload as never, id, { cwd: record.cwd })
+						: mapAgentSessionEventToAcpSessionUpdates(event as unknown as AgentSessionEvent, id, {
+								cwd: record.cwd,
+							});
+					for (const notification of lateNotifications)
+						this.#scheduleFailureDiagnostic(id, notification, adapter, publicationGeneration);
+				}
+				return;
+			}
 		}
 		const promptOwner =
 			terminalPromptOwner ??
@@ -6275,6 +6288,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		publicationBarrier?: Promise<void>,
 	): void {
 		const failedTerminal = event.type === "agent_failed";
+		const turnFailed = terminalOutcome(event)?.kind === "failed";
 		if (promptOwner) this.#flushFailureDiagnostics(id, promptOwner, adapter);
 		let decorationStart = publicationBarrier ?? Promise.resolve();
 		const finalText = typeof event.finalText === "string" ? event.finalText : "";
@@ -6340,11 +6354,19 @@ export class AcpAgent implements AcpAgentHandlers {
 			decorationStart = finalTextTail;
 		}
 		if (failedTerminal) {
-			void decorationStart.then(async () => await this.#publishPromptPhaseIdle(id, adapter));
+			void decorationStart.then(
+				async () =>
+					await this.#publishPromptPhaseIdle(
+						id,
+						adapter,
+						turnFailed ? { gjcTurnFailed: true } : undefined,
+						turnFailed ? publicationGeneration : undefined,
+					),
+			);
 			return;
 		}
 		void decorationStart
-			.then(async () => await this.#emitEndOfTurnUpdates(id, adapter, publicationGeneration))
+			.then(async () => await this.#emitEndOfTurnUpdates(id, adapter, publicationGeneration, turnFailed))
 			.catch(error => {
 				logger.warn("acp_terminal_update_failed", { sessionId: id, error: String(error) });
 			});
@@ -6411,25 +6433,43 @@ export class AcpAgent implements AcpAgentHandlers {
 	 * awaits the transport write, so awaiting it ahead of resolution lets a backpressured
 	 * client hold the settlement hostage.
 	 */
-	async #publishPromptPhaseIdle(id: string, adapter: AcpSdkAdapter): Promise<void> {
+	async #publishPromptPhaseIdle(
+		id: string,
+		adapter: AcpSdkAdapter,
+		idleMeta?: JsonObject,
+		idlePublicationGeneration?: number,
+	): Promise<void> {
 		const record = this.#sessions.get(id);
 		if (!record || record.adapter !== adapter) return;
-		await this.#publishPromptPhase(id, adapter, this.#promptPhaseOwner(record));
+		await this.#publishPromptPhase(id, adapter, this.#promptPhaseOwner(record), idleMeta, idlePublicationGeneration);
 	}
 
 	#promptPhaseOwner(record: SessionRecord): PromptPhaseOwner {
 		return record.activePrompt ?? (record.busy ? "background" : undefined);
 	}
 
-	async #publishPromptPhase(id: string, adapter: AcpSdkAdapter, observedPrompt: PromptPhaseOwner): Promise<void> {
+	async #publishPromptPhase(
+		id: string,
+		adapter: AcpSdkAdapter,
+		observedPrompt: PromptPhaseOwner,
+		idleMeta?: JsonObject,
+		idlePublicationGeneration?: number,
+	): Promise<void> {
 		const pending = this.#promptPhaseTails.get(id);
 		if (pending) {
 			await pending;
 			const current = this.#sessions.get(id);
-			if (current) await this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
+			if (current)
+				await this.#publishPromptPhase(
+					id,
+					current.adapter,
+					this.#promptPhaseOwner(current),
+					idleMeta,
+					idlePublicationGeneration,
+				);
 			return;
 		}
-		const task = this.#runPromptPhase(id, adapter, observedPrompt);
+		const task = this.#runPromptPhase(id, adapter, observedPrompt, idleMeta, idlePublicationGeneration);
 		let tail: Promise<void>;
 		tail = task.finally(() => {
 			if (this.#promptPhaseTails.get(id) === tail) this.#promptPhaseTails.delete(id);
@@ -6438,10 +6478,23 @@ export class AcpAgent implements AcpAgentHandlers {
 		await tail;
 	}
 
-	async #runPromptPhase(id: string, adapter: AcpSdkAdapter, observedPrompt: PromptPhaseOwner): Promise<void> {
+	async #runPromptPhase(
+		id: string,
+		adapter: AcpSdkAdapter,
+		observedPrompt: PromptPhaseOwner,
+		idleMeta?: JsonObject,
+		idlePublicationGeneration?: number,
+	): Promise<void> {
 		try {
 			await Bun.sleep(0);
 			for (;;) {
+				const current = this.#sessions.get(id);
+				const idleForUpdate =
+					idleMeta &&
+					(idlePublicationGeneration === undefined ||
+						(current?.adapter === adapter && current.publicationGeneration === idlePublicationGeneration))
+						? idleMeta
+						: undefined;
 				await this.#connection.sessionUpdate({
 					sessionId: id,
 					update: {
@@ -6449,20 +6502,22 @@ export class AcpAgent implements AcpAgentHandlers {
 						...(observedPrompt ? { updatedAt: new Date().toISOString() } : {}),
 						_meta: observedPrompt
 							? { gjcPhase: "working", running: true, gjcRunning: true }
-							: { gjcPhase: "idle", running: false, gjcRunning: false },
+							: { gjcPhase: "idle", running: false, gjcRunning: false, ...(idleForUpdate ?? {}) },
 					},
 				});
 				// A prompt may start or finish while any phase write is backpressured.
 				// Continue until the last published phase describes the current waiter.
-				const current = this.#sessions.get(id);
-				if (!current) return;
-				if (current.adapter !== adapter) {
-					void this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
+				const after = this.#sessions.get(id);
+				if (!after) return;
+				if (after.adapter !== adapter) {
+					void this.#publishPromptPhase(id, after.adapter, this.#promptPhaseOwner(after));
 					return;
 				}
-				const currentOwner = this.#promptPhaseOwner(current);
+				const currentOwner = this.#promptPhaseOwner(after);
 				if (currentOwner === observedPrompt) return;
 				observedPrompt = currentOwner;
+				idleMeta = undefined;
+				idlePublicationGeneration = undefined;
 			}
 		} catch {
 			// The client transport is gone; there is no phase left to restore.
@@ -6503,7 +6558,12 @@ export class AcpAgent implements AcpAgentHandlers {
 		waiter.reject(new AcpPromptFailureError(failure));
 	}
 
-	async #emitEndOfTurnUpdates(id: string, adapter: AcpSdkAdapter, publicationGeneration: number): Promise<void> {
+	async #emitEndOfTurnUpdates(
+		id: string,
+		adapter: AcpSdkAdapter,
+		publicationGeneration: number,
+		turnFailed = false,
+	): Promise<void> {
 		let usage: JsonObject | undefined;
 		let title: string | undefined;
 		try {
@@ -6565,7 +6625,12 @@ export class AcpAgent implements AcpAgentHandlers {
 						sessionUpdate: "session_info_update",
 						...(title ? { title } : {}),
 						updatedAt,
-						_meta: { gjcPhase: "idle", running: false, gjcRunning: false },
+						_meta: {
+							gjcPhase: "idle",
+							running: false,
+							gjcRunning: false,
+							...(turnFailed ? { gjcTurnFailed: true } : {}),
+						},
 					},
 				},
 				adapter,

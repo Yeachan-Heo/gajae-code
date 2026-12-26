@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { logger } from "@gajae-code/utils";
-import { SdkClientError, SdkPreparedDispatchError } from "../client/client";
+import { isTypedConnectionFailureCode, SdkClientError, SdkPreparedDispatchError } from "../client/client";
 import { SESSION_PREPARED_EVENT } from "../host/host";
 import { slackProviderHumanReplyCredential } from "../provider-human-reply";
 import type { SessionRouterDeps } from "../router";
@@ -71,7 +71,7 @@ function chatDeliveryPhase(error: unknown): ChatDeliveryPhase | undefined {
 		"reconnect_exhausted",
 		"protocol_error",
 		"uncertain_after_send",
-	].includes(error.code)
+	].includes(error.code) || isTypedConnectionFailureCode(error.code)
 		? "ambiguous"
 		: undefined;
 }

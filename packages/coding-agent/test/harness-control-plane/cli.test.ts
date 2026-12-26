@@ -719,7 +719,7 @@ describe("gjc harness CLI (foundation)", () => {
 		expect(monitored.json.evidence.ownerExit.lastRpcActivityAt).toBeNull();
 	});
 
-	it("submit is blocked (accepted:false, owner-not-live) and never echoed-as-accepted", () => {
+	it("submit is blocked (accepted:false, owner-not-started) and never echoed-as-accepted", () => {
 		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
 		const sessionId = started.json.evidence.handle.sessionId as string;
 		const res = runHarness(["submit", "--session", sessionId, "--input", JSON.stringify({ prompt: "hi" })]);
@@ -727,7 +727,7 @@ describe("gjc harness CLI (foundation)", () => {
 		assertContract(res.json);
 		expect(res.json.ok).toBe(false);
 		expect(res.json.evidence.accepted).toBe(false);
-		expect(res.json.evidence.reason).toBe("owner-not-live");
+		expect(res.json.evidence.reason).toBe("owner-not-started");
 	});
 
 	it("classify (pure, no session) maps a dirty vanish to restart-preserve-delta", () => {
@@ -800,7 +800,7 @@ describe("gjc harness CLI (foundation)", () => {
 		expect(res.json.evidence.accepted).toBe(false);
 		expect(res.json.evidence.submitted).toBe(false);
 		// Not the misleading bare gate: an explicit, distinct startup-death reason.
-		expect(res.json.evidence.reason).toBe("owner-died-before-first-prompt");
+		expect(res.json.evidence.reason).toBe("owner-startup-failed");
 		expect(res.json.evidence.guidance).toContain("recover");
 		expect(res.json.evidence.ownerExit).toMatchObject({
 			reason: "owner-died-before-first-prompt",

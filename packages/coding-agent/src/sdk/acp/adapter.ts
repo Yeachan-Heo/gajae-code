@@ -4,6 +4,7 @@ import { MAX_IMAGE_INPUT_BYTES, MAX_PROMPT_IMAGE_CHUNK_BYTES } from "../../utils
 import { lifecycleRequestTimeoutMs } from "../broker/startup-budget";
 import {
 	DEFAULT_SDK_REQUEST_TIMEOUT_MS,
+	isTypedConnectionFailureCode,
 	type SdkClient,
 	SdkClientError,
 	type SdkDispatchContext,
@@ -187,7 +188,7 @@ export function acpMcpLaunchFailure(error: unknown, mcpServers: SessionLifecycle
 		(error instanceof SdkClientError &&
 			error.transport === true &&
 			code !== undefined &&
-			ACP_MCP_PRESERVED_TRANSPORT_CODES.has(code))
+			(ACP_MCP_PRESERVED_TRANSPORT_CODES.has(code) || isTypedConnectionFailureCode(code)))
 	)
 		return error;
 	const names = mcpServers

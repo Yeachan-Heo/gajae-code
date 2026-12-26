@@ -29,6 +29,10 @@ describe("resolveStartupProvenance", () => {
 	it("maps known query failure codes to fixed safe categories", () => {
 		const failures = [
 			{ code: "connection_closed", label: "connection closed" },
+			{ code: "host_unreachable", label: "host unreachable" },
+			{ code: "dns_failure", label: "host name could not be resolved" },
+			{ code: "network_timeout", label: "network timed out" },
+			{ code: "connection_reset", label: "connection reset" },
 			{ code: "timeout", label: "query timed out" },
 			{ code: "uncertain_after_send", label: "query outcome uncertain" },
 		] as const;
