@@ -809,6 +809,12 @@ Provider defaults vs per-model overrides:
 
 ## Runtime discovery integration
 
+### GitHub Copilot subscriptions
+
+The Copilot picker uses the signed-in account's non-empty `/models` chat inventory rather than treating every bundled ID as available. Explicit model definitions remain selectable. Without an account inventory, the bundled catalog is a fallback, not proof of access. A fresh, authoritative cache for the same credentials and endpoint can restore the inventory during the offline refresh without contacting Copilot. A failed refresh keeps that snapshot until its original expiry. A successful empty response instead restores the static fallback.
+
+For each discovered model, `capabilities.supports.reasoning_effort` determines the available reasoning levels. A missing or unusable list does not inherit the bundled model's levels. `none` is displayed as `off`.
+
 ### Implicit Ollama discovery
 
 If `ollama` is not explicitly configured, registry adds an implicit discoverable provider:
