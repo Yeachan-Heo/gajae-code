@@ -71,13 +71,13 @@ import {
 	resolveMissingSessionModelRecovery,
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
+import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
 import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
-	withMaterializationEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry, modelCredentialBaseUrl } from "../config/model-registry";
@@ -6822,6 +6822,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					? { messages: options.forkContextSeed.agentMessages }
 					: {}),
 			},
+			disableReasoning: thinkingLevel === ThinkingLevel.Off,
 			convertToLlm: convertToLlmFinal,
 			onPayload,
 			onResponse,
