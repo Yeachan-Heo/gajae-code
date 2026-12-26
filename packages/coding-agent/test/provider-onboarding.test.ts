@@ -1595,6 +1595,125 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("flatkey-ai")?.id).toBe("flatkey");
 	});
 
+	it("adds GMI Cloud with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "gmicloud",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("gmicloud");
+		expect(result.presetName).toBe("GMI Cloud");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(parsed.providers?.gmicloud).toEqual({
+			baseUrl: "https://api.gmi-serving.com/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "GMI_API_KEY",
+			discovery: {
+				type: "openai-models-list",
+				apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+			},
+			compat: {
+				supportsStore: false,
+				supportsDeveloperRole: false,
+				supportsReasoningEffort: false,
+				maxTokensField: "max_tokens",
+			},
+		});
+		expect(findProviderPreset("gmi")?.id).toBe("gmicloud");
+		expect(findProviderPreset("gmi-cloud")?.id).toBe("gmicloud");
+	});
+
+	it("discovers GMI Cloud models and sends authenticated streaming tool calls and errors", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const requests: { url: string; authorization: string | null; body?: Record<string, unknown> }[] = [];
+		let rejectChat = false;
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			const authorization = request.headers.get("authorization");
+			if (request.url === "https://api.gmi-serving.com/v1/models") {
+				requests.push({ url: request.url, authorization });
+				return Response.json({
+					object: "list",
+					data: [
+						{ id: "deepseek-ai/DeepSeek-R1", object: "model" },
+						{ id: "meta-llama/Llama-3.3-70B-Instruct", object: "model" },
+						{ id: "anthropic/claude-sonnet-4.6", object: "model" },
+					],
+				});
+			}
+			if (request.url !== "https://api.gmi-serving.com/v1/chat/completions") {
+				throw new Error(`Unexpected URL: ${request.url}`);
+			}
+			requests.push({ url: request.url, authorization, body: (await request.json()) as Record<string, unknown> });
+			if (rejectChat) {
+				return Response.json({ error: { message: "Invalid API key" } }, { status: 401 });
+			}
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\\"path\\":"}}]},"finish_reason":null}]}\n\n' +
+					'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+					"data: [DONE]\n\n",
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			const context = {
+				systemPrompt: ["Be brief."],
+				messages: [{ role: "user" as const, content: "Read a.txt", timestamp: Date.now() }],
+				tools: [
+					{
+						name: "read",
+						description: "Read a file",
+						parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+					},
+				],
+			};
+			const options = { apiKey: "test-key", reasoning: Effort.High, maxTokens: 512 };
+
+			for (const id of [
+				"deepseek-ai/DeepSeek-R1",
+				"meta-llama/Llama-3.3-70B-Instruct",
+				"anthropic/claude-sonnet-4.6",
+			]) {
+				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
+				expect(model.api).toBe("openai-completions");
+				const response = await streamOpenAICompletions(model, context, options).result();
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([
+					{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.txt" } },
+				]);
+				const body = requests.at(-1)!.body!;
+				expect(body).toMatchObject({ model: id, stream: true, max_tokens: 512 });
+				expect(body.tools).toMatchObject([{ type: "function", function: { name: "read" } }]);
+				expect((body.messages as { role: string }[])[0].role).toBe("system");
+				expect(body).not.toHaveProperty("max_completion_tokens");
+				expect(body).not.toHaveProperty("store");
+				expect(body).not.toHaveProperty("reasoning_effort");
+			}
+
+			rejectChat = true;
+			const model = registry.find("gmicloud", "deepseek-ai/DeepSeek-R1") as Model<"openai-completions">;
+			const failed = await streamOpenAICompletions(model, context, options).result();
+			expect(failed.stopReason).toBe("error");
+			expect(failed.errorMessage).toContain("Invalid API key");
+			expect(requests.map(request => request.authorization)).toEqual(requests.map(() => "Bearer test-key"));
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
 	it.each([
 		"xindu",
 		"custom-xindu-gateway",
