@@ -63,6 +63,41 @@ describe("short live card coordinates", () => {
 		}
 	});
 
+	it("ignores drags starting in top padding and copies the message without leading newlines", async () => {
+		const copied: string[] = [];
+		const { term, tui } = createShortCardScene(12, {
+			enableMouse: true,
+			copySelection: text => {
+				copied.push(text);
+			},
+		});
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(visible(term)).toEqual([...Array(8).fill(""), "message", "running", "status", "editor"]);
+
+			// SGR coordinates are one-based: row 8 is padding, row 9 is the message.
+			term.sendInput("\x1b[<0;1;8M");
+			term.sendInput("\x1b[<32;7;9M");
+			term.sendInput("\x1b[<0;7;9m");
+			await term.waitForRender();
+			expect(tui.getViewportObservation()?.selection).toBeNull();
+			expect(copied).toEqual([]);
+
+			term.sendInput("\x1b[<0;1;9M");
+			term.sendInput("\x1b[<32;7;9M");
+			term.sendInput("\x1b[<0;7;9m");
+			await term.waitForRender();
+			expect(tui.getViewportObservation()?.selection).toEqual({
+				start: { line: 8, column: 0 },
+				end: { line: 8, column: 6 },
+			});
+			expect(copied).toEqual(["message"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("keeps the selected message on row 7 when the live card grows to two rows", async () => {
 		const { term, tui, card } = createShortCardScene(12, { copySelection: () => {} });
 		try {

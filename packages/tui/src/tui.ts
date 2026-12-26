@@ -900,7 +900,13 @@ export class Container implements ViewportAnchorProvider {
 					child.moveToTranscriptTail?.();
 				} catch (err) {
 					const lines = renderFailure(child, "transcript-tail", err);
-					prepared.set(child, { lines, anchors: lines.map(() => null) });
+					// The error belongs to a live child, not to retained history.
+					prepared.set(child, {
+						lines,
+						anchors: lines.map(() => null),
+						preview: { start: 0, compact: lines, backed: false },
+						alignTail: true,
+					});
 				}
 			}
 			break;
@@ -5378,13 +5384,14 @@ export class TUI extends Container {
 		}
 		if (!preserveRasterLeases) buffer += "\x1b[H";
 		const committedTranscriptRows: Array<number | null> = [];
+		const selectableStart = Math.max(this.#leadingToolRows, clipBefore);
 		for (let screenRow = 0; screenRow < height; screenRow++) {
 			if (preserveRasterLeases) buffer += `\x1b[${screenRow + 1};1H`;
 			else if (screenRow > 0) buffer += avoidScrollback ? "\r\x1b[1B" : "\r\n";
 			const lineIndex = nextViewportTop + screenRow;
 			const line = visibleLines[screenRow]!;
 			committedTranscriptRows.push(
-				screenRow < transcriptCapacity && lineIndex >= clipBefore && lineIndex < transcriptLineCount
+				screenRow < transcriptCapacity && lineIndex >= selectableStart && lineIndex < transcriptLineCount
 					? lineIndex
 					: null,
 			);
@@ -5511,9 +5518,10 @@ export class TUI extends Container {
 	}
 
 	#refreshPaintedLiveViewportObservation(height: number): void {
+		const selectableStart = Math.max(this.#leadingToolRows, this.#liveOverlapEnd);
 		this.#committedTranscriptRows = Array.from({ length: height }, (_, screenRow) => {
 			const transcriptRow = this.#viewportTopRow + screenRow;
-			return transcriptRow >= this.#liveOverlapEnd && transcriptRow < this.#manualTranscriptLineCount
+			return transcriptRow >= selectableStart && transcriptRow < this.#manualTranscriptLineCount
 				? transcriptRow
 				: null;
 		});

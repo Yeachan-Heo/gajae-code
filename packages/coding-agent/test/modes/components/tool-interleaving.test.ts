@@ -49,6 +49,54 @@ describe("pending tool cards interleaved with later transcript content", () => {
 		expect(chat.render(80)).toEqual(["message-x", "message-y", "result-a", "pending-b"]);
 	});
 
+	it("keeps a failed move out of history when a later preview fills the viewport", async () => {
+		const terminal = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+		const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		const footer = fixed(["editor", "footer"]);
+		let settled = false;
+		let moves = 0;
+		chat.addChild({
+			render: () => [settled ? "result-a" : "pending-a"],
+			invalidate() {},
+			isTranscriptSettled: () => settled,
+			moveToTranscriptTail() {
+				moves++;
+				throw new Error("broken card move");
+			},
+		});
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		const history = () => plain(terminal.getScrollBuffer()).slice(0, -terminal.rows);
+		const preview = Array.from({ length: 20 }, (_, index) => `preview-b-${index}`);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			expect(plain(terminal.getViewport())).toContain("pending-a");
+			chat.addChild(fixed(["message-x"]));
+			chat.addChild({
+				render: () => (settled ? ["result-b"] : preview),
+				invalidate() {},
+				isTranscriptSettled: () => settled,
+				renderTranscriptStatus: () => preview,
+			});
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(moves).toBe(1);
+			expect(plain(terminal.getViewport())).toEqual([...preview.slice(-10), "editor", "footer"]);
+			expect(history().join("\n")).not.toMatch(/render error|pending-a|preview-b/);
+
+			settled = true;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const lines = [...history(), ...plain(terminal.getViewport())];
+			expect(lines.filter(Boolean)).toEqual(["message-x", "result-a", "result-b", "editor", "footer"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	for (const tool of tools) {
 		for (const intermediate of ["message", "tool"] as const) {
 			for (const isError of [false, true]) {
