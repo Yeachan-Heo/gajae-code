@@ -6785,7 +6785,12 @@ export class TUI extends Container {
 				rawLines
 					.slice(0, this.#restartDurableLineCount)
 					.every((line, index) => line === this.#restartDurableRawLines[index]);
-			if (restartAppendProven && rawLines.length > this.#restartDurableLineCount) {
+			// A pending stranded-contraction resume frontier owns admission from its
+			// committed prefix. Writing an append directly would leapfrog that frontier
+			// and let the later staging path replay the same rows, so route the suffix
+			// through the frontier-aware admission path instead.
+			const restartDirectAppendAllowed = this.#scrollbackResumeViewportTop === undefined;
+			if (restartAppendProven && restartDirectAppendAllowed && rawLines.length > this.#restartDurableLineCount) {
 				const appendBuffer = this.#frameSynchronizedOutput(
 					newLines.slice(this.#restartDurableLineCount).join("\r\n"),
 				);
@@ -6802,7 +6807,7 @@ export class TUI extends Container {
 				this.#restartDurableWidth = width;
 			}
 			if (viewportRepaint("restart after temporary stop")) {
-				if (restartAppendProven) {
+				if (restartAppendProven && restartDirectAppendAllowed) {
 					this.#durableLineCount = newLines.length;
 					this.#durableRenderedLines = newLines.slice();
 					this.#durableRawLines = rawLines.slice();
@@ -7004,14 +7009,29 @@ export class TUI extends Container {
 				// viewport. Keep native admission at the pre-contraction committed prefix so
 				// later appends repaint this tail in place until new output scrolls past it.
 				const committedTop = Math.min(sourceTranscriptLineCount, this.#nativeScrollbackViewportTop);
-				// A mixed mutation can replace already-committed rows above the viewport. Only
-				// rows that still match the previously emitted frame are safe to treat as
-				// admitted; otherwise later growth must re-admit from the earliest changed row.
+				const previousTranscriptEnd = Math.min(previousTranscriptLineCount, contractionPreviousLines.length);
+				const nextTranscriptEnd = Math.min(sourceTranscriptLineCount, newLines.length);
+				let commonTranscriptSuffix = 0;
+				while (
+					commonTranscriptSuffix < previousTranscriptEnd &&
+					commonTranscriptSuffix < nextTranscriptEnd &&
+					contractionPreviousLines[previousTranscriptEnd - 1 - commonTranscriptSuffix] ===
+						newLines[nextTranscriptEnd - 1 - commonTranscriptSuffix]
+				) {
+					commonTranscriptSuffix += 1;
+				}
+				// A mixed insertion can replace already-committed rows above the viewport with
+				// genuinely new transcript rows, which later growth must re-admit from the
+				// earliest changed row. When the new transcript instead retains a shifted tail
+				// of already-committed rows (a historical output collapse), rewinding to the
+				// first changed row would re-emit that retained suffix into native scrollback.
 				let admissionTop = committedTop;
-				for (let index = 0; index < committedTop; index += 1) {
-					if (contractionPreviousLines[index] !== newLines[index]) {
-						admissionTop = index;
-						break;
+				if (commonTranscriptSuffix === 0) {
+					for (let index = 0; index < committedTop; index += 1) {
+						if (contractionPreviousLines[index] !== newLines[index]) {
+							admissionTop = index;
+							break;
+						}
 					}
 				}
 				this.#scrollbackResumeViewportTop = admissionTop;

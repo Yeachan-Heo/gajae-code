@@ -1033,6 +1033,112 @@ describe("TUI bottom-pinned layout", () => {
 			}
 		});
 
+		it(`routes a restart append suffix through the stranded resume frontier (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const tui = new TUI(term);
+			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
+			const working = new MutableLinesComponent(["working-0"]);
+			const status = new MutableLinesComponent(["status"]);
+
+			tui.addChild(transcript);
+			tui.addChild(working);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+
+				transcript.setLines(Array.from({ length: 14 }, (_value, index) => `transcript-${index}`));
+				working.setLines(Array.from({ length: 12 }, (_value, index) => `working-${index}`));
+				tui.requestRender();
+				await term.waitForRender();
+
+				transcript.setLines(Array.from({ length: 21 }, (_value, index) => `transcript-${index}`));
+				working.setLines([]);
+				tui.requestRender();
+				await term.waitForRender();
+
+				tui.suspend();
+				status.setLines(["status", "extra-0", "extra-1", "extra-2"]);
+				tui.start();
+				await term.waitForRender();
+
+				transcript.setLines(Array.from({ length: 22 }, (_value, index) => `transcript-${index}`));
+				tui.requestRender();
+				await term.waitForRender();
+
+				const nativeTranscriptRows = term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd())
+					.filter(line => line.startsWith("transcript-"));
+				for (const row of ["transcript-17", "transcript-18", "transcript-19"]) {
+					expect(nativeTranscriptRows.filter(line => line === row)).toHaveLength(1);
+				}
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it(`keeps a historical output collapse from re-emitting its committed suffix (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const tui = new TUI(term);
+			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
+			const status = new LinesComponent(["status"]);
+
+			tui.addChild(transcript);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+
+				const initialRows = Array.from({ length: 40 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(initialRows);
+				tui.requestRender();
+				await term.waitForRender();
+				const committedRows = initialRows.slice(0, 35);
+				expect(
+					term
+						.getScrollBuffer()
+						.slice(0, -term.rows)
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("transcript-")),
+				).toEqual(committedRows);
+
+				const redrawsBefore = tui.fullRedraws;
+				const collapsedRows = [...initialRows.slice(0, 5), ...initialRows.slice(15)];
+				transcript.setLines(collapsedRows);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(tui.fullRedraws).toBe(redrawsBefore);
+
+				for (let count = 1; count <= 10; count += 1) {
+					transcript.setLines([
+						...collapsedRows,
+						...Array.from({ length: count }, (_value, index) => `new-${index}`),
+					]);
+					tui.requestRender();
+					await term.waitForRender();
+				}
+
+				const nativeRows = term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd())
+					.filter(line => line.startsWith("transcript-") || line.startsWith("new-"));
+				expect(new Set(nativeRows).size).toBe(nativeRows.length);
+				expect(nativeRows).toEqual([
+					...committedRows,
+					...Array.from({ length: 5 }, (_value, index) => `new-${index}`),
+				]);
+			} finally {
+				tui.stop();
+			}
+		});
+
 		it(`keeps frontier spacer rows when transcript rows stay visible after a contraction (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
 			const tui = new TUI(term);
