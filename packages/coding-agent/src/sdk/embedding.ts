@@ -83,13 +83,14 @@ interface BoundedTranscriptRead {
 }
 
 function isValidTranscriptId(value: unknown): value is string {
-	return typeof value === "string" && value.length > 0 && !/\s/.test(value);
+	return typeof value === "string" && value.trim().length > 0;
 }
 
 function validatedSessionEntries(entries: FileEntry[]): SessionEntry[] | undefined {
 	const seenIds = new Set<string>();
 	const sessionEntries: SessionEntry[] = [];
-	for (const entry of entries.slice(1)) {
+	for (let index = 1; index < entries.length; index++) {
+		const entry = entries[index];
 		if (entry.type === "session" || !isValidTranscriptId(entry.id) || seenIds.has(entry.id)) return undefined;
 		seenIds.add(entry.id);
 		sessionEntries.push(entry);

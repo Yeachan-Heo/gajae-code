@@ -105,6 +105,15 @@ test.each(["message", "ttsr_injection"])("has nothing to show for a malformed %s
 	expect(await readEmbeddedTranscriptHistory(malformed)).toBeUndefined();
 });
 
+test("preserves a valid external entry ID containing spaces", async () => {
+	const { directory } = await transcript();
+	const file = path.join(directory, "external.jsonl");
+	const header = { type: "session", version: 5, id: "external", timestamp: "0", cwd: directory };
+	const entry = { type: "message", id: "turn 1", parentId: null, timestamp: "0", message: user("first") };
+	await Bun.write(file, `${JSON.stringify(header)}\n${JSON.stringify(entry)}\n`);
+	expect(await readEmbeddedTranscriptHistory(file)).toMatchObject({ tail: "turn 1", leafId: "turn 1" });
+});
+
 test("has nothing to show when a later entry has a missing, blank, or duplicate id", async () => {
 	const { directory } = await transcript();
 	const header = { type: "session", version: 5, id: "malformed-entry", timestamp: "0", cwd: directory };
