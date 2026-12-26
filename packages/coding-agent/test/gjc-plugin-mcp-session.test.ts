@@ -24,6 +24,21 @@ const tempDirs: string[] = [];
 const originalAgentDir = getAgentDir();
 let agentDir: string;
 
+function expectNonLinuxProjectStdioIsolation(result: Awaited<ReturnType<typeof buildPluginMcpConfigs>>): void {
+	expect(Object.keys(result.configs)).toEqual([]);
+	expect(result.configs.domain_docs).toBeUndefined();
+	expect(result.serverProvenance.has("domain_docs")).toBe(false);
+	expect(result.quarantine).toEqual([
+		expect.objectContaining({
+			identity: { kind: "gjc-bundle", scope: "project", name: "valid-mcp-bundle" },
+			plugin: "valid-mcp-bundle",
+			surfaceId: "mcp:domain_docs",
+			code: "security_policy",
+			message: "Authenticated plugin MCP stdio launch capsules are available only on Linux",
+		}),
+	]);
+}
+
 beforeEach(() => {
 	agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-agent-"));
 	setAgentDir(agentDir);
@@ -65,6 +80,13 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		});
 
 		try {
+			if (process.platform !== "linux") {
+				expectNonLinuxProjectStdioIsolation(await buildPluginMcpConfigs({ cwd }));
+				expect(mcpManager).toBeUndefined();
+				expect(session.getAllToolNames()).not.toContain("mcp__domain_docs_lookup");
+				expect(session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
+				return;
+			}
 			// The session must own a manager and have connected the bundled server.
 			expect(mcpManager).toBeDefined();
 			expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
@@ -131,6 +153,13 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			enableLsp: false,
 		});
 		try {
+			if (process.platform !== "linux") {
+				expectNonLinuxProjectStdioIsolation(await buildPluginMcpConfigs({ cwd }));
+				expect(mcpManager).toBeUndefined();
+				expect(session.getAllToolNames()).not.toContain("mcp__domain_docs_lookup");
+				expect(session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
+				return;
+			}
 			expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
 			expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
 			expect(gjcRuntimeSnapshot?.current().status).toBe("current");
@@ -168,6 +197,13 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 
 		const lookup = "mcp__domain_docs_lookup";
 		try {
+			if (process.platform !== "linux") {
+				expectNonLinuxProjectStdioIsolation(await buildPluginMcpConfigs({ cwd }));
+				expect(mcpManager).toBeUndefined();
+				expect(session.getAllToolNames()).not.toContain(lookup);
+				expect(session.getActiveToolNames()).not.toContain(lookup);
+				return;
+			}
 			expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
 			expect(session.getActiveToolNames()).toContain(lookup);
 			expect(session.getSelectedMCPToolNames()).not.toContain(lookup);
@@ -206,7 +242,7 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		const sessionManager = SessionManager.inMemory(cwd);
 		const sessionSettings = Settings.isolated();
 		sessionSettings.set("tools.discoveryMode", "all");
-		const { session } = await createAgentSession({
+		const { session, mcpManager } = await createAgentSession({
 			cwd,
 			agentDir: cwd,
 			sessionManager,
@@ -223,6 +259,13 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			enableLsp: false,
 		});
 		try {
+			if (process.platform !== "linux") {
+				expectNonLinuxProjectStdioIsolation(await buildPluginMcpConfigs({ cwd }));
+				expect(mcpManager).toBeUndefined();
+				expect(session.getAllToolNames()).not.toContain("mcp__domain_docs_lookup");
+				expect(session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
+				return;
+			}
 			expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
 			expect(session.getSelectedMCPToolNames()).not.toContain("mcp__domain_docs_lookup");
 			expect(sessionManager.buildSessionContext()).toMatchObject({
@@ -286,7 +329,14 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			enableLsp: false,
 		});
 		const parentManager = parent.mcpManager;
-		expect(parentManager?.getConnectedServers()).toContain("domain_docs");
+		if (process.platform !== "linux") {
+			expectNonLinuxProjectStdioIsolation(await buildPluginMcpConfigs({ cwd }));
+			expect(parentManager).toBeUndefined();
+			expect(parent.session.getAllToolNames()).not.toContain("mcp__domain_docs_lookup");
+			expect(parent.session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
+		} else {
+			expect(parentManager?.getConnectedServers()).toContain("domain_docs");
+		}
 
 		// Subagent (parentTaskPrefix set) must inherit the active MCP tools without
 		// owning the manager. W6b removed MCPManager.instance() from routing, so the
@@ -312,13 +362,23 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 
 		try {
 			const lookup = "mcp__domain_docs_lookup";
-			expect(child.session.getAllToolNames()).toContain(lookup);
-			expect(child.session.getActiveToolNames()).toContain(lookup);
-			// Subagent does not own a manager.
-			expect(child.mcpManager).toBeUndefined();
+			if (process.platform !== "linux") {
+				expect(child.mcpManager).toBeUndefined();
+				expect(child.session.getAllToolNames()).not.toContain(lookup);
+				expect(child.session.getActiveToolNames()).not.toContain(lookup);
+			} else {
+				expect(child.session.getAllToolNames()).toContain(lookup);
+				expect(child.session.getActiveToolNames()).toContain(lookup);
+				// Subagent does not own a manager.
+				expect(child.mcpManager).toBeUndefined();
+			}
 		} finally {
 			// Disposing the subagent must NOT disconnect the parent-owned manager.
 			await child.session.dispose();
+		}
+		if (process.platform !== "linux") {
+			await parent.session.dispose();
+			return;
 		}
 		expect(parentManager?.getConnectedServers()).toContain("domain_docs");
 
@@ -335,7 +395,14 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		tempDirs.push(cwd);
 		const r = await installGjcBundle({ cwd }, "project", mcpBundle);
 		expect(r.ok).toBe(true);
-		const { configs } = await buildPluginMcpConfigs({ cwd });
+		const runtime = await buildPluginMcpConfigs({ cwd });
+		const { configs } = runtime;
+		if (process.platform !== "linux") {
+			expectNonLinuxProjectStdioIsolation(runtime);
+		} else {
+			expect(runtime.quarantine).toEqual([]);
+			expect(configs.domain_docs).toBeDefined();
+		}
 		const callerManager = new MCPManager(cwd);
 		const callerSourcePath = path.join(cwd, "caller-owned-mcp-config.json");
 		fs.writeFileSync(callerSourcePath, "{}");
@@ -349,6 +416,14 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		};
 		const connected = await callerManager.connectServers(configs, sources as never);
 		expect(connected.errors.size).toBe(0);
+		if (process.platform !== "linux") {
+			// Native stdio capsules are Linux-only, so no server or tool can arrive.
+			expect(callerManager.getConnectedServers()).toEqual([]);
+			expect(callerManager.getTools()).toEqual([]);
+			await callerManager.disconnectAll();
+			expect(callerManager.getConnectedServers()).toEqual([]);
+			return;
+		}
 		// Ordinary startup may return while a caller-owned server is still loading tools.
 		const deadline = performance.now() + 10_000;
 		while (callerManager.getTools().length === 0 && performance.now() < deadline) await Bun.sleep(25);
@@ -456,11 +531,25 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			expect(discovery).toHaveBeenCalledWith(
 				expect.objectContaining({ cwd, excludeProjectScope: projectMcp !== "allow" }),
 			);
-			if (projectMcp === "allow" && process.platform === "linux") {
+			if (process.platform !== "linux") {
+				const result = await discovery.mock.results[0]?.value;
+				if (projectMcp === "allow") {
+					if (!result) throw new Error("missing plugin MCP discovery result");
+					// Consent reaches the project bundle; platform policy then quarantines stdio.
+					expectNonLinuxProjectStdioIsolation(result);
+				} else {
+					// Without consent the project scope is excluded before stdio policy applies.
+					expect(result).toMatchObject({ configs: {}, quarantine: [] });
+				}
+				expect(mcpManager).toBeUndefined();
+				expect(session.getAllToolNames()).not.toContain("mcp__domain_docs_lookup");
+				expect(session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
+			} else if (projectMcp === "allow") {
 				expect(mcpManager?.getConnectedServers()).toContain("domain_docs");
 				expect(session.getActiveToolNames()).toContain("mcp__domain_docs_lookup");
 			} else {
 				expect(mcpManager).toBeUndefined();
+				expect(session.getAllToolNames()).not.toContain("mcp__domain_docs_lookup");
 				expect(session.getActiveToolNames()).not.toContain("mcp__domain_docs_lookup");
 			}
 		} finally {
