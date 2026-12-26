@@ -226,8 +226,11 @@ async function issuedTranscriptId(file: string): Promise<string> {
 async function unretiredStaging(root: string, issued: ReadonlySet<string>): Promise<string[]> {
 	const staging = path.join(root, ".staging");
 	const remaining: string[] = [];
+	const quarantine = new RegExp(
+		`^\\.gjc-remove-${process.pid}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
+	);
 	for (const name of await tree(staging)) {
-		if (!name.startsWith(`.gjc-remove-${process.pid}-`)) {
+		if (!quarantine.test(name)) {
 			remaining.push(name);
 			continue;
 		}
@@ -238,6 +241,25 @@ async function unretiredStaging(root: string, issued: ReadonlySet<string>): Prom
 	}
 	return remaining;
 }
+
+it("does not exempt nested or malformed quarantine names even for the issued inode", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "autorouting-quarantine-"));
+	try {
+		const staging = path.join(root, ".staging");
+		const name = `.gjc-remove-${process.pid}-${crypto.randomUUID()}`;
+		await mkdir(path.join(staging, name), { recursive: true });
+		const nested = path.join(name, "nested.jsonl");
+		const file = path.join(staging, nested);
+		await writeFile(file, "");
+		const issued = new Set([await issuedTranscriptId(file)]);
+		expect(await unretiredStaging(root, issued)).toEqual([nested]);
+		const malformed = `.gjc-remove-${process.pid}-other`;
+		await fs.rename(file, path.join(staging, malformed));
+		expect(await unretiredStaging(root, issued)).toEqual([malformed]);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
 
 async function fileBytes(filePath: string): Promise<string | null> {
 	try {

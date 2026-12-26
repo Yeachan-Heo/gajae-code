@@ -162,7 +162,9 @@ async function snapshotTree(
 				directory === staging?.stagingRoot &&
 				staging.discardedTranscripts &&
 				child.isFile() &&
-				child.name.startsWith(`.gjc-remove-${process.pid}-`)
+				new RegExp(
+					`^\\.gjc-remove-${process.pid}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
+				).test(child.name)
 			) {
 				const file = await stat(childPath, { bigint: true });
 				if (staging.discardedTranscripts.has(`${file.dev}:${file.ino}`)) {
