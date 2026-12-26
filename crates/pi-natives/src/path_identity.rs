@@ -8094,8 +8094,8 @@ pub(crate) mod platform {
 			}
 			let locked_predecessor_matches = || {
 				fstat(destination_lock).is_ok_and(|stat| {
-					stat.st_dev as u64 == expected_destination.dev
-						&& stat.st_ino as u64 == expected_destination.ino
+					i128::from(stat.st_dev) == i128::from(expected_destination.dev)
+						&& i128::from(stat.st_ino) == i128::from(expected_destination.ino)
 						&& stat.st_size as u64 == expected_destination.size
 						&& stat.st_nlink == 1
 						&& Some(stat_ctime_ns(&stat)) == expected_destination.ctime_ns.map(i128::from)
