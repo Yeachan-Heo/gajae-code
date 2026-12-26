@@ -11,6 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES, type ManagedFileSnapshot } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
+import { artifactFileId, findArtifactFilename } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
 	type ManagedSessionDescendantStore,
@@ -41,10 +42,6 @@ function isSafeFilename(filename: string): boolean {
 const MAX_ATTEMPT_ID_LENGTH = 128;
 // Allow races with other writers, but never spin indefinitely on a busy ID namespace.
 const MAX_ID_CLAIM_ATTEMPTS = 64;
-
-function artifactFileId(file: string): string | undefined {
-	return file.endsWith(".meta.json") ? undefined : /^(\d+)\./.exec(file)?.[1];
-}
 
 function observedArtifactId(file: string): number {
 	const match = artifactFileId(file) ?? /^\.artifact-id-(\d+)$/.exec(file)?.[1];
@@ -829,12 +826,7 @@ export class ArtifactManager {
 	} | null> {
 		if (!this.#store || !/^\d+$/.test(id)) return null;
 		this.#store.assertBound();
-		let filename: string | undefined;
-		for await (const { name } of await fs.opendir(this.#dir)) {
-			if (artifactFileId(name) !== id) continue;
-			if (filename) throw new Error(`artifact://${id} ambiguous id`);
-			filename = name;
-		}
+		const filename = await findArtifactFilename(await fs.opendir(this.#dir), id);
 		this.#store.assertBound();
 		if (!filename) return null;
 		// The name is not authority. Bind this leaf through the store before
@@ -962,9 +954,12 @@ export class ArtifactManager {
 			const artifact = await this.#captureManagedArtifact(id);
 			return artifact ? path.join(this.#dir, artifact.filename) : null;
 		}
-		const files = await this.listFiles();
-		const matches = files.filter(file => artifactFileId(file) === id);
-		if (matches.length > 1) throw new Error(`artifact://${id} ambiguous id`);
-		return matches.length ? path.join(this.#dir, matches[0]) : null;
+		const directory = await fs.opendir(this.#dir).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return null;
+			throw error;
+		});
+		if (!directory) return null;
+		const filename = await findArtifactFilename(directory, id);
+		return filename ? path.join(this.#dir, filename) : null;
 	}
 }
