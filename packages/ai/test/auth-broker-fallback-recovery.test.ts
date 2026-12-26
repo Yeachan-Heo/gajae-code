@@ -579,7 +579,7 @@ describe("Auth broker fallback with recovery", () => {
 			refreshSnapshot: async () => {},
 			onSnapshotChanged: (_callback: () => void) => () => {},
 			close: () => {},
-		} as any as RemoteAuthCredentialStore;
+		} as unknown as RemoteAuthCredentialStore;
 		const hybrid = new HybridAuthCredentialStore({
 			broker: mockBroker,
 			local: localStore,
