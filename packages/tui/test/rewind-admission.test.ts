@@ -178,15 +178,17 @@ describe("rewind admission review cases", () => {
 		}
 	});
 
-	for (const { anchored, heights, append, sameFrame } of [
+	for (const { anchored, heights, append, sameFrame, shrink } of [
 		{ anchored: true, heights: [1, 2], append: 0 },
 		{ anchored: false, heights: [1, 2], append: 0 },
 		{ anchored: false, heights: [1, 2], append: 0, sameFrame: true },
 		{ anchored: false, heights: [1, 2], append: 1 },
 		{ anchored: true, heights: [2, 1, 2], append: 1 },
 		{ anchored: true, heights: [4, 1, 4], append: 3 },
+		{ anchored: true, heights: [1, 3], append: 2, shrink: true },
+		{ anchored: false, heights: [1, 2], append: 1, shrink: true },
 	]) {
-		it(`keeps body rows once across ${heights.join("→")} header rows (anchor=${anchored}, added=${append}, same frame=${!!sameFrame})`, async () => {
+		it(`keeps body rows once across ${heights.join("→")} header rows (anchor=${anchored}, added=${append}, same frame=${!!sameFrame}, editor shrank=${!!shrink})`, async () => {
 			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
 			const tui = new TUI(term);
 			tui.setClearOnShrink(false);
@@ -195,7 +197,8 @@ describe("rewind admission review cases", () => {
 			let output: string[] = [];
 			let settled = true;
 			let reply: string[] = [];
-			const pinned = { render: () => ["status", "editor"], invalidate() {} };
+			let footer = rows("editor", shrink ? 4 : 2);
+			const pinned = { render: () => footer, invalidate() {} };
 			tui.addChild({ render: () => header, invalidate() {} });
 			const body = new Container();
 			body.addChild({ render: () => bodyRows, invalidate() {} });
@@ -212,6 +215,10 @@ describe("rewind admission review cases", () => {
 			try {
 				tui.start();
 				await term.waitForRender();
+				if (shrink) {
+					footer = rows("editor", 2);
+					await paint();
+				}
 				for (const count of heights.slice(1)) {
 					tui.prepareViewportAnchorForTranscriptRebuild();
 					header = rows("header", count);

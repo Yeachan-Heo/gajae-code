@@ -5172,6 +5172,9 @@ export class TUI extends Container {
 	}
 
 	#resetAdmissionBoundary(shared: number): void {
+		// This mapping already accounts for the header offset. Do not infer it
+		// again from the last editor contraction on the same frame.
+		this.#suffixContractionFrontier = false;
 		this.#durableLineCount = shared;
 		this.#nativeScrollbackViewportTop = shared;
 		this.#scrollbackResumeViewportTop = shared;
