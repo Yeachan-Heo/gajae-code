@@ -462,8 +462,24 @@ function redactKeyedValue(key: string, value: unknown): unknown {
 	return typeof value === "string" ? redactCrashSecretsPreservingLines(value) : redactJsonValue(value);
 }
 
+/** Drop hidden video data before the JSON clone so even large extracts never enter the export string. */
+function omitPrivateVideoData(key: string, value: unknown): unknown {
+	if (!value || typeof value !== "object") return value;
+	if (Array.isArray(value) && (key === "items" || key === "replacementHistory")) {
+		return value.filter(item => item?.type !== "video_read_call_output");
+	}
+	const record = value as Record<string, unknown>;
+	if (record.type === "video" && typeof record.videoId === "string") {
+		return { type: record.type, videoId: record.videoId, mimeType: record.mimeType };
+	}
+	if (record.type === "video_read" && key === "providerMetadata" && "output" in record) {
+		return { type: record.type, execution: record.execution, output: {} };
+	}
+	return value;
+}
+
 function sessionEmbedJson(value: unknown): string {
-	return JSON.stringify(redactJsonValue(JSON.parse(JSON.stringify(value))));
+	return JSON.stringify(redactJsonValue(JSON.parse(JSON.stringify(value, omitPrivateVideoData))));
 }
 
 /** Export session to HTML using SessionManager and AgentState. */
