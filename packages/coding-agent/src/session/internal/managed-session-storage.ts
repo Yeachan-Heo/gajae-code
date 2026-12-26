@@ -3961,6 +3961,26 @@ export class ManagedSessionDescendantStore {
 		this.fsyncTree();
 	}
 
+	/** Keep potentially stalled path renames off the resident event loop during attempt issuance. */
+	async moveTreeNoReplaceAsync(
+		sourceRelativePath: string,
+		destinationRelativePath: string,
+		expected: NativeDirectoryTreeSnapshot,
+	): Promise<NativeDirectoryTreeSnapshot> {
+		if (this.#authority) return this.moveTreeNoReplace(sourceRelativePath, destinationRelativePath, expected);
+		this.#beforeMutation();
+		this.#assertBound();
+		const moved = await nativeSessionStorage().renameNoReplacePathAsync(
+			this.#resolve(sourceRelativePath),
+			this.#resolve(destinationRelativePath),
+		);
+		return this.#finishTreeMove(
+			destinationRelativePath,
+			expected,
+			classifyNativePublishOutcome(moved, "direct_rename"),
+		);
+	}
+
 	moveTreeNoReplace(
 		sourceRelativePath: string,
 		destinationRelativePath: string,
@@ -3979,6 +3999,14 @@ export class ManagedSessionDescendantStore {
 					this.#resolve(destinationRelativePath),
 				);
 		const outcome = classifyNativePublishOutcome(moved, this.#authority ? "retained_tree" : "direct_rename");
+		return this.#finishTreeMove(destinationRelativePath, expected, outcome);
+	}
+
+	#finishTreeMove(
+		destinationRelativePath: string,
+		expected: NativeDirectoryTreeSnapshot,
+		outcome: NativePublishOutcome,
+	): NativeDirectoryTreeSnapshot {
 		if (!outcome.ok)
 			throw new ManagedTreeMoveOutcomeError(publishFailure(outcome).message, mayCleanCurrentStaging(outcome));
 		const movedSnapshot = this.#authority

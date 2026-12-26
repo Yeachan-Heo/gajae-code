@@ -518,7 +518,7 @@ export class ManagedTaskPersistence {
 		session.registerManagedTranscriptRelocationResolver(this.#getArtifacts);
 		return session;
 	}
-	async openStagedSession(cwd: string, attemptId = this.#taskId, filesystemScope?: "cwd"): Promise<SessionManager> {
+	async openStagedSession(cwd: string, attemptId?: string, filesystemScope?: "cwd"): Promise<SessionManager> {
 		const store = this.#artifacts.getManagedStore();
 		if (!store) throw new Error("Managed task persistence authority is unavailable");
 		this.#artifacts.assertManagedBinding();
@@ -2126,7 +2126,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						? await awaitAbortable(
 								options.managedPersistence.openStagedSession(
 									childCwd,
-									options.autoroutingAttemptId ?? id,
+									options.autoroutingAttemptId,
 									options.parentFilesystemRoot ? "cwd" : undefined,
 								),
 							)
@@ -2135,7 +2135,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 									SessionManager.openStaged(
 										sessionFile,
 										undefined,
-										options.autoroutingAttemptId ?? id,
+										options.autoroutingAttemptId,
 										options.parentFilesystemRoot ? "cwd" : undefined,
 										childCwd,
 										options.parentArtifactManager,
@@ -2194,7 +2194,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				// Only an in-memory session did not go through a staged session factory.
 				const parent = options.parentArtifactManager;
 				sessionManager.adoptArtifactManager(
-					parent.createAttemptStaging(options.autoroutingAttemptId ?? id),
+					await parent.createAttemptStaging(options.autoroutingAttemptId ?? crypto.randomUUID()),
 					parent,
 				);
 			}
@@ -3335,6 +3335,8 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			continue;
 		}
 		attempts.push({ selector, phase: "probe", code: "probe_passed" });
+		// Let the staged factory issue a fresh ID unless explicitly supplied. A prior run of
+		// this job may still own its attempt directory even after transcript cleanup.
 		const durable = await runSubprocessOnce({
 			...options,
 			autoroutingPreflight: false,
@@ -3344,7 +3346,6 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			// execute the accepted candidate through the artifact-only path instead of
 			// asking an in-memory SessionManager to commit a nonexistent staged session.
 			preflightDurable: durablePublicationAvailable,
-			autoroutingAttemptId: `${options.id}-${consumed.size}`,
 			modelOverride: [selector],
 			parentActiveModelPattern: undefined,
 			autoroutingCandidates: undefined,

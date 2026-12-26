@@ -25991,7 +25991,7 @@ export class SessionManager {
 			await manager.#initSessionFile(stagedSessionFile, true);
 			const parentArtifacts =
 				artifactParent ?? new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
+			manager.adoptArtifactManager(await parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
 			return manager;
 		} catch (error) {
 			try {
@@ -26059,7 +26059,7 @@ export class SessionManager {
 		try {
 			await manager.#initSessionFile(stagedSessionFile, true);
 			const parentArtifacts = artifactParent ?? new ArtifactManager(store);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
+			manager.adoptArtifactManager(await parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
 			store.assertBound();
 			return manager;
 		} catch (error) {
