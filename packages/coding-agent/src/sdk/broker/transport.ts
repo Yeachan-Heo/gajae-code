@@ -35,6 +35,7 @@ const BROKER_OPERATIONS = new Set([
 	"session.spawn",
 	"subsession.enroll",
 	"subsession.spawn",
+	"subsession.relations",
 	"subsession.spawn.reconcile",
 	"subsession.close",
 	"subsession.seed.abort",

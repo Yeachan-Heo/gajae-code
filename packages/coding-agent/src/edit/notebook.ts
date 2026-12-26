@@ -68,10 +68,6 @@ export function createEmptyNotebook(): NotebookDocument {
 	};
 }
 
-export function serializeNotebookDocument(notebook: NotebookDocument): string {
-	return JSON.stringify(notebook, null, 1);
-}
-
 function validateNotebook(value: unknown, displayPath: string): NotebookDocument {
 	if (!isRecord(value)) {
 		throw new Error(`Invalid notebook structure (expected object): ${displayPath}`);

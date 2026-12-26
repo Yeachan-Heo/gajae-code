@@ -430,16 +430,6 @@ export async function relayCrashSignatures(options: CrashRelayOptions): Promise<
 	return { status: "ran", sent, refused, failed };
 }
 
-/** Paths of the handled-error store. Never XDG: a supplied directory is joined directly. */
-export function resolveHandledErrorStatePaths(agentDir?: string): CrashStatePaths {
-	if (!agentDir) return resolveTrustedHandledRelayStatePaths();
-	return {
-		index: path.join(agentDir, "gjc-error-index.json"),
-		events: path.join(agentDir, "gjc-error-events.jsonl"),
-		crashLog: path.join(agentDir, "gjc-error.log"),
-	};
-}
-
 /**
  * Relay both stores in one pass.
  *

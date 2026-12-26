@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import type { Message, TextContent } from "@gajae-code/ai/core";
 import { type FilesystemScope, parseFilesystemScope } from "../../session/session-confinement";
+import { isSpawnRelationV1, type SpawnRelationV1 } from "../subsession-relation";
 import {
 	CONFINED_SESSION_VERSION,
 	type HeaderPatchRecord,
@@ -20,6 +21,8 @@ export interface SessionMetadata {
 	starred: boolean;
 	/** Path to the parent session (if this session was forked). */
 	parentSessionPath?: string;
+	/** Durable hosted-child provenance carried by the child header. */
+	spawnProvenance?: SpawnRelationV1;
 	/** Present only for sessions launched with --confine. */
 	filesystemScope?: FilesystemScope;
 	created: Date;
@@ -45,11 +48,8 @@ function extractTextFromContent(content: Message["content"]): string {
 }
 
 export const SESSION_LIST_PREFIX_BYTES = 4096;
-/**
- * Longest header line the listing reads in full when the list prefix cuts it off (a long
- * cwd or title). A longer one keeps only what the prefix shows, and no cwd.
- */
-const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
+/** Explicit bound for completing a single oversized session header line. */
+export const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
 // Reverse-scan chunk for trailing header patches. Sized independently of the
 // 4 KiB prefix buffer: the scan walks back to BOF whenever a field stays
 // unresolved (#3633), which is the common case because most transcripts carry
@@ -357,6 +357,7 @@ export interface SessionListHeader {
 	starredPatchVersion?: 1;
 	starred?: boolean;
 	parentSession?: string;
+	spawnProvenance?: SpawnRelationV1;
 	timestamp?: string;
 	filesystemScope?: FilesystemScope;
 }
@@ -388,6 +389,7 @@ function parseSessionListHeader(
 			starred:
 				!fromBoundedPrefix && typeof parsedHeader.starred === "boolean" ? parsedHeader.starred : inlineStarred,
 			parentSession: typeof parsedHeader.parentSession === "string" ? parsedHeader.parentSession : undefined,
+			...(isSpawnRelationV1(parsedHeader.spawnProvenance) ? { spawnProvenance: parsedHeader.spawnProvenance } : {}),
 			timestamp: typeof parsedHeader.timestamp === "string" ? parsedHeader.timestamp : undefined,
 			filesystemScope: parseFilesystemScope(parsedHeader.filesystemScope),
 		};
@@ -485,6 +487,7 @@ async function collectSessionFromFile(
 			starred: header.starred === true,
 			parentSessionPath: header.parentSession,
 			...(header.filesystemScope ? { filesystemScope: header.filesystemScope } : {}),
+			...(header.spawnProvenance === undefined ? {} : { spawnProvenance: header.spawnProvenance }),
 			created: new Date(header.timestamp ?? ""),
 			modified: stats.mtime,
 			messageCount,

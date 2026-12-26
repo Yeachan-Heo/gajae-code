@@ -38,6 +38,7 @@ export function createSubsessionService(
 		{
 			connect: () => owner.connect(),
 			assertCurrent: () => owner.assertCurrent(),
+			relations: () => owner.relations(),
 			async close() {
 				admitted.clear();
 				try {
@@ -75,6 +76,9 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 		list: service.list.bind(service),
 		roster: service.roster.bind(service),
 		focusRoster: service.focusRoster.bind(service),
+		retainedRoster: service.retainedRoster.bind(service),
+		knownChildLinks: service.knownChildLinks.bind(service),
+		loadRetainedChildren: service.loadRetainedChildren.bind(service),
 		assertFocus: service.assertFocus.bind(service),
 		subscribeFocus: service.subscribeFocus.bind(service),
 		onRosterChange: service.onRosterChange.bind(service),

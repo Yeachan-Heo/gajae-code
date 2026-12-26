@@ -1,8 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
+import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
+import { isRecord, normalizePathForComparison } from "@gajae-code/utils";
 import type { AsyncJobAdmission, AsyncJobManager } from "../async/job-manager";
+import { type SessionInfo, SessionManager } from "../session/session-manager";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
 import type { CreateAgentSessionOptions } from "./session";
+import {
+	cloneSpawnRelation,
+	isSpawnRelationV1,
+	MAX_RETAINED_SPAWN_RELATIONS,
+	readSubsessionLinks,
+	type SpawnRelationV1,
+	SUBSESSION_LINK_CUSTOM_TYPE,
+} from "./subsession-relation";
 import { sanitizeTurnResultContent, type TurnResultPage } from "./turn-result";
 
 /** Public references never confer authority outside the service that issued them. */
@@ -19,6 +30,8 @@ export interface SubsessionSpawnInput {
 	readonly cwd?: string;
 	readonly model?: string;
 	readonly profile?: string;
+	readonly worktree?: boolean | { readonly name?: string };
+	readonly spawningToolCallId?: string;
 }
 
 export interface SubsessionReceipt {
@@ -31,8 +44,28 @@ export interface SubsessionReceipt {
 	readonly initialTurn: SubsessionTurn;
 }
 
-export type HostedSessionSummary = Pick<SubsessionReceipt, "sessionId" | "label" | "cwd" | "hostState">;
-export type HostedFocusTarget = HostedSessionSummary & { readonly handle: string; readonly turn: SubsessionTurn };
+export type HostedSessionHostState = SubsessionReceipt["hostState"] | "offline" | "unavailable";
+export type HostedSessionSummary = {
+	readonly sessionId: string;
+	readonly label: string;
+	readonly cwd: string;
+	readonly hostState: HostedSessionHostState;
+};
+export type HostedFocusTarget = Pick<SubsessionReceipt, "sessionId" | "label" | "cwd" | "hostState"> & {
+	readonly handle: string;
+	readonly turn: SubsessionTurn;
+};
+
+/** Durable child retained from the parent's relation graph, including offline history. */
+export interface RetainedSubsessionSummary extends HostedSessionSummary {
+	readonly relation: SpawnRelationV1;
+	readonly sessionFile?: string;
+}
+
+export interface SubsessionGraphChild extends HostedSessionSummary {
+	readonly relation?: SpawnRelationV1;
+	readonly sessionFile?: string;
+}
 
 export interface SubsessionTranscriptPage {
 	readonly entries: readonly { readonly id: string; readonly text: string }[];
@@ -55,6 +88,7 @@ export interface SubsessionChild {
 	readonly cwd: string;
 	readonly transcriptRef: string;
 	readonly initialTurn: SubsessionTurn;
+	readonly relation?: SpawnRelationV1;
 	prompt(text: string, clientRef: string): Promise<SubsessionTurn>;
 	steer(text: string, clientRef: string, expected: SubsessionTurn): Promise<"queued" | "acknowledged">;
 	result(turn: SubsessionTurn): Promise<TurnResultPage>;
@@ -141,6 +175,16 @@ function digest(value: unknown): string {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function normalizeWorktreeTarget(value: SubsessionSpawnInput["worktree"]): boolean | { name?: string } | undefined {
+	if (value === undefined || value === false) return undefined;
+	if (value === true) return true;
+	if (!isRecord(value) || Object.keys(value).some(key => key !== "name"))
+		throw new SubsessionError("invalid_input", "worktree must be a boolean or an object with an optional name.");
+	if (value.name === undefined) return {};
+	const name = text(value.name as string, 256, "worktree.name").trim();
+	return { name };
+}
+
 /**
  * Session-owned control and observation. Only this instance's opaque handles and
  * exact issued turns are accepted. Its public receipts are explicitly projected:
@@ -150,8 +194,12 @@ export class SubsessionService {
 	readonly #jobs?: { manager: AsyncJobManager; ownerId: string };
 	readonly #authority: SubsessionParentAuthority;
 	readonly #connection: SubsessionParentConnection;
+	readonly #sessionManager?: CreateAgentSessionOptions["sessionManager"];
+	readonly #agentDir?: string;
 	readonly #mayPersistChildren: boolean;
 	readonly #children = new Map<string, ChildRecord>();
+	readonly #retained = new Map<string, RetainedSubsessionSummary>();
+	readonly #linkIds = new Set<string>();
 	readonly #rosterListeners = new Set<() => void>();
 	readonly #spawns = new Map<
 		string,
@@ -165,11 +213,14 @@ export class SubsessionService {
 		connection: SubsessionParentConnection,
 		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren"> & {
 			jobs?: { manager: AsyncJobManager; ownerId: string };
+			agentDir?: string;
 		},
 	) {
 		this.#jobs = options.jobs;
 		this.#authority = authority;
 		this.#connection = connection;
+		this.#sessionManager = options.sessionManager;
+		this.#agentDir = options.agentDir;
 		// Bootstrap must supply the resolved parent manager, not a caller-selected
 		// session ID. Missing persistence evidence fails closed. Snapshot consent
 		// so later config/object mutations cannot silently change privacy policy.
@@ -190,6 +241,7 @@ export class SubsessionService {
 				new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched."),
 			);
 		}
+		const worktree = normalizeWorktreeTarget(input.worktree);
 		const request: SubsessionSpawnInput = {
 			requestKey: text(input.requestKey, 256, "requestKey"),
 			prompt: text(input.prompt, 1_000_000, "prompt"),
@@ -197,6 +249,10 @@ export class SubsessionService {
 			...(input.cwd === undefined ? {} : { cwd: text(input.cwd, 4096, "cwd") }),
 			...(input.model === undefined ? {} : { model: text(input.model, 256, "model") }),
 			...(input.profile === undefined ? {} : { profile: text(input.profile, 256, "profile") }),
+			...(worktree === undefined ? {} : { worktree }),
+			...(input.spawningToolCallId === undefined
+				? {}
+				: { spawningToolCallId: text(input.spawningToolCallId, 256, "spawningToolCallId") }),
 		};
 		const binding = digest(request);
 		const existing = this.#spawns.get(request.requestKey);
@@ -220,6 +276,8 @@ export class SubsessionService {
 				if (signal?.aborted)
 					throw new SubsessionError("aborted", "The spawn was aborted before admission; nothing was dispatched.");
 				const child = await this.#authority.spawn(request, signal);
+				if (child.relation !== undefined && isSpawnRelationV1(child.relation))
+					this.#recordParentLink(child.relation);
 				let record: ChildRecord;
 				try {
 					const initialTurn = copyTurn(child.initialTurn);
@@ -496,16 +554,187 @@ export class SubsessionService {
 		}));
 	}
 
+	/** Retained relation children that are not currently live in this process. */
+	retainedRoster(): readonly RetainedSubsessionSummary[] {
+		const live = new Set(
+			[...this.#children.values()]
+				.filter(record => record.hostState !== "closed")
+				.map(record => record.child.sessionId),
+		);
+		return [...this.#retained.values()]
+			.filter(record => !live.has(record.sessionId))
+			.map(record => ({
+				sessionId: record.sessionId,
+				label: record.label,
+				cwd: record.cwd,
+				hostState: record.hostState,
+				relation: cloneSpawnRelation(record.relation),
+				...(record.sessionFile === undefined ? {} : { sessionFile: record.sessionFile }),
+			}));
+	}
+
+	/** Synchronous parent→child graph from durable parent links, live children and cached retention. */
+	knownChildLinks(): readonly SubsessionGraphChild[] {
+		const bySession = new Map<string, SubsessionGraphChild>();
+		for (const relation of readSubsessionLinks(this.#sessionManager?.getEntries() ?? [])) {
+			bySession.set(relation.childSessionId, {
+				sessionId: relation.childSessionId,
+				label: relation.label ?? "Hosted session",
+				cwd: relation.workspace.cwd,
+				hostState: "offline",
+				relation,
+			});
+		}
+		for (const record of this.#retained.values())
+			bySession.set(record.sessionId, {
+				sessionId: record.sessionId,
+				label: record.label,
+				cwd: record.cwd,
+				hostState: record.hostState,
+				relation: cloneSpawnRelation(record.relation),
+				...(record.sessionFile === undefined ? {} : { sessionFile: record.sessionFile }),
+			});
+		for (const record of this.#children.values()) {
+			const relation = record.child.relation;
+			const existing = bySession.get(record.child.sessionId);
+			if (existing?.sessionFile !== undefined && record.hostState === "closed") {
+				bySession.set(record.child.sessionId, {
+					...existing,
+					label: record.label,
+					cwd: record.child.cwd,
+					hostState: record.hostState,
+					...(relation === undefined ? {} : { relation: cloneSpawnRelation(relation) }),
+				});
+				continue;
+			}
+			bySession.set(record.child.sessionId, {
+				sessionId: record.child.sessionId,
+				label: record.label,
+				cwd: record.child.cwd,
+				hostState: record.hostState,
+				...(relation === undefined ? {} : { relation: cloneSpawnRelation(relation) }),
+			});
+		}
+		return [...bySession.values()]
+			.sort(
+				(left, right) =>
+					(right.relation?.createdAt ?? 0) - (left.relation?.createdAt ?? 0) ||
+					left.sessionId.localeCompare(right.sessionId),
+			)
+			.slice(0, MAX_RETAINED_SPAWN_RELATIONS)
+			.sort((left, right) => (left.relation?.createdAt ?? 0) - (right.relation?.createdAt ?? 0));
+	}
+
+	/**
+	 * Reconcile the durable relation graph from the Broker, appending missing parent
+	 * transcript links without ever creating another child, and resolve saved
+	 * transcripts read-only (never claiming a writer lock).
+	 */
+	async loadRetainedChildren(): Promise<readonly RetainedSubsessionSummary[]> {
+		if (this.#disposed) return this.retainedRoster();
+		const brokerEntries = new Map<string, { relation: SpawnRelationV1; closeState?: unknown }>();
+		if (typeof this.#connection.relations === "function") {
+			try {
+				await this.#connection.connect();
+				this.#connection.assertCurrent();
+				const raw = await this.#connection.relations();
+				if (!isRecord(raw) || raw.ok !== true || !isRecord(raw.result) || !Array.isArray(raw.result.relations))
+					throw new SubsessionError("unavailable", "Retained child relations could not be read.");
+				for (const item of raw.result.relations.slice(0, MAX_RETAINED_SPAWN_RELATIONS)) {
+					if (!isRecord(item) || !isSpawnRelationV1(item.relation)) continue;
+					const relation = cloneSpawnRelation(item.relation);
+					brokerEntries.set(relation.relationId, { relation, closeState: item.closeState });
+				}
+			} catch {
+				// Broker reconciliation is best-effort; durable parent links still resolve read-only.
+			}
+			if (this.#disposed) return this.retainedRoster();
+		}
+		const linkedEntries = new Map<string, { relation: SpawnRelationV1; closeState?: unknown }>();
+		for (const relation of readSubsessionLinks(this.#sessionManager?.getEntries() ?? []))
+			linkedEntries.set(relation.relationId, { relation });
+		for (const [relationId, entry] of brokerEntries) linkedEntries.set(relationId, entry);
+		const selected = [...linkedEntries.values()]
+			.sort((left, right) => right.relation.createdAt - left.relation.createdAt)
+			.slice(0, MAX_RETAINED_SPAWN_RELATIONS)
+			.sort((left, right) => left.relation.createdAt - right.relation.createdAt);
+		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
+		const findRetainedSessionFile = async (relation: SpawnRelationV1): Promise<string | undefined> => {
+			const scoped = await this.#findRetainedSessionFile(relation);
+			if (scoped) return scoped;
+			// Worktree children keep their transcript in the agent-scoped managed root even
+			// after the worktree directory is moved or removed, so resolve by stable ID.
+			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir).catch(() => []);
+			return selectRetainedTranscriptPath(await agentInventory, relation);
+		};
+		const next = new Map<string, RetainedSubsessionSummary>();
+		const liveChildren = new Map(
+			[...this.#children.values()].map(record => [record.child.sessionId, record] as const),
+		);
+		for (const { relation, closeState } of selected) {
+			this.#recordParentLink(relation);
+			const live = liveChildren.get(relation.childSessionId);
+			if ((live !== undefined && live.hostState !== "closed") || next.has(relation.childSessionId)) continue;
+			const sessionFile = await findRetainedSessionFile(relation);
+			const hostState: HostedSessionHostState = sessionFile
+				? closeState === "closed"
+					? "closed"
+					: "offline"
+				: "unavailable";
+			next.set(relation.childSessionId, {
+				sessionId: relation.childSessionId,
+				label: relation.label ?? "Hosted session",
+				cwd: relation.workspace.cwd,
+				hostState,
+				relation,
+				...(sessionFile === undefined ? {} : { sessionFile }),
+			});
+		}
+		this.#retained.clear();
+		for (const [sessionId, record] of next) this.#retained.set(sessionId, record);
+		this.#emitRosterChange();
+		return this.retainedRoster();
+	}
+
+	#recordParentLink(relation: SpawnRelationV1): void {
+		const manager = this.#sessionManager;
+		if (!manager) return;
+		if (this.#linkIds.size === 0) {
+			for (const known of readSubsessionLinks(manager.getEntries())) this.#linkIds.add(known.relationId);
+		}
+		if (this.#linkIds.has(relation.relationId)) return;
+		try {
+			manager.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, cloneSpawnRelation(relation));
+			this.#linkIds.add(relation.relationId);
+		} catch {
+			// Reconciliation remains retryable when a transient append is unavailable.
+		}
+	}
+
+	async #findRetainedSessionFile(relation: SpawnRelationV1): Promise<string | undefined> {
+		try {
+			const sessions = await SessionManager.listManagedForResumePickerReadOnly(
+				relation.workspace.cwd,
+				this.#agentDir,
+			);
+			return selectRetainedTranscriptPath(sessions, relation);
+		} catch {
+			return undefined;
+		}
+	}
+
 	/** Internal observer view. Never resolve controls by a display label or a session id. */
 	focusRoster(): HostedFocusTarget[] {
-		return [...this.#children.values()].map(record => ({
-			sessionId: record.child.sessionId,
-			label: record.label,
-			cwd: record.child.cwd,
-			hostState: record.hostState,
-			handle: record.handle,
-			turn: copyTurn([...record.turns.values()].at(-1)!),
-		}));
+		return [...this.#children.values()]
+			.filter(record => record.hostState !== "closed" || !this.#retained.has(record.child.sessionId))
+			.map(record => ({
+				sessionId: record.child.sessionId,
+				label: record.label,
+				cwd: record.child.cwd,
+				hostState: record.hostState,
+				handle: record.handle,
+				turn: copyTurn([...record.turns.values()].at(-1)!),
+			}));
 	}
 
 	assertFocus(target: HostedFocusTarget): void {
@@ -625,4 +854,73 @@ export class SubsessionService {
 		})();
 		return deferred.promise;
 	}
+}
+
+function locatorPlatform(value: string): "win32" | "posix" | undefined {
+	if (path.win32.isAbsolute(value) && !path.posix.isAbsolute(value)) return "win32";
+	if (path.posix.isAbsolute(value) && !path.win32.isAbsolute(value)) return "posix";
+	return undefined;
+}
+
+function equivalentLocator(left: string, right: string): boolean {
+	const leftPlatform = locatorPlatform(left);
+	const rightPlatform = locatorPlatform(right);
+	if (leftPlatform !== undefined && rightPlatform !== undefined && leftPlatform !== rightPlatform) return false;
+	const platform = leftPlatform === "win32" || rightPlatform === "win32" ? "win32" : process.platform;
+	return normalizePathForComparison(left, platform) === normalizePathForComparison(right, platform);
+}
+
+function relationProvenanceMatches(candidate: SpawnRelationV1 | undefined, relation: SpawnRelationV1): boolean {
+	return (
+		candidate !== undefined &&
+		candidate.relationId === relation.relationId &&
+		candidate.parentSessionId === relation.parentSessionId &&
+		candidate.rootSessionId === relation.rootSessionId &&
+		candidate.childSessionId === relation.childSessionId &&
+		candidate.createdAt === relation.createdAt
+	);
+}
+
+function relationWorkspaceMatches(cwd: string, relation: SpawnRelationV1): boolean {
+	const locators = [relation.workspace.cwd, relation.workspace.worktree?.path].filter(
+		(value): value is string => typeof value === "string" && value.length > 0,
+	);
+	return locators.some(locator => equivalentLocator(cwd, locator));
+}
+
+function selectRetainedTranscriptPath(sessions: readonly SessionInfo[], relation: SpawnRelationV1): string | undefined {
+	const candidates = sessions.filter(session => session.id === relation.childSessionId);
+	if (candidates.length === 0) return undefined;
+	if (candidates.length === 1) {
+		const only = candidates[0]!;
+		if (only.spawnProvenance !== undefined && !relationProvenanceMatches(only.spawnProvenance, relation))
+			return undefined;
+		return only.path;
+	}
+	const proven = candidates.filter(session => relationProvenanceMatches(session.spawnProvenance, relation));
+	if (proven.length > 0) return proven.length === 1 ? proven[0]!.path : undefined;
+	const unproven = candidates.filter(session => session.spawnProvenance === undefined);
+	const workspaceMatches = unproven.filter(session => relationWorkspaceMatches(session.cwd, relation));
+	return workspaceMatches.length === 1 ? workspaceMatches[0]!.path : undefined;
+}
+
+/** Resolve durable parent transcript links against the read-only managed transcript inventory. */
+export async function resolveRetainedTranscriptLinks(
+	entries: readonly { readonly type?: unknown; readonly customType?: unknown; readonly data?: unknown }[],
+	agentDir: string | undefined,
+): Promise<readonly RetainedSubsessionSummary[]> {
+	const links = readSubsessionLinks(entries);
+	if (links.length === 0) return [];
+	const inventory = await SessionManager.listAll(undefined, agentDir).catch(() => []);
+	return links.map(relation => {
+		const sessionFile = selectRetainedTranscriptPath(inventory, relation);
+		return {
+			sessionId: relation.childSessionId,
+			label: relation.label ?? "Hosted session",
+			cwd: relation.workspace.cwd,
+			hostState: sessionFile ? "offline" : "unavailable",
+			relation,
+			...(sessionFile === undefined ? {} : { sessionFile }),
+		};
+	});
 }
