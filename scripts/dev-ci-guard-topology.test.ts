@@ -801,7 +801,7 @@ afterEach(async () => {
  * `upperWithBoth` contains both; `conflictHead` contains the target but conflicts
  * with dev on shared.txt; `unrelatedDev` is an unrelated root history.
  */
-async function stackedRepository(): Promise<{
+async function stackedRepository(options: { commitDate?: string } = {}): Promise<{
 	root: string;
 	served: string;
 	shas: Record<string, string>;
@@ -810,8 +810,14 @@ async function stackedRepository(): Promise<{
 	tempDirs.push(root);
 	const work = path.join(root, "work");
 	await fs.mkdir(work);
+	const dateEnv = options.commitDate
+		? { GIT_AUTHOR_DATE: options.commitDate, GIT_COMMITTER_DATE: options.commitDate }
+		: {};
 	const git = (...args: string[]) =>
-		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`
+			.cwd(work)
+			.env({ ...process.env, ...dateEnv })
+			.quiet();
 	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
 		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
 		await git("add", "-A");
@@ -1046,15 +1052,20 @@ describe("dev-ci resolve-effective-base", () => {
 	});
 
 	test("rejects a stacked head that conflicts with the pinned dev tip", async () => {
-		const { root, shas } = await stackedRepository();
+		const { root, shas } = await stackedRepository({ commitDate: "2026-12-23T20:38:45Z" });
+		const markerBlob = "1b392f6ec5363516f2bf816cf36e11885bf4fa66";
+		expect(shas.devTip).toBe("bb60f7c64d90065fad249621e2cf089587a0f853");
+		expect(shas.conflictHead).toBe("d28f2f2adc63f96280f1a48de38abc2040181fe7");
 		const result = await resolve(root, {
 			PR_BASE_REF: "lower",
 			PR_BASE_SHA: shas.lowerTip,
 			PR_HEAD_SHA: shas.conflictHead,
+			extraEnv: { GIT_TRACE_PACKET: "1" },
 		});
 		expect(result.exitCode).toBe(1);
 		expect(result.output).toBe("");
 		expect(result.log).toContain(`conflicts with current dev ${shas.devTip} at common ancestor ${shas.base}`);
+		expect(result.log).not.toContain(markerBlob);
 	});
 
 	test("rejects unrelated histories without a common ancestor", async () => {

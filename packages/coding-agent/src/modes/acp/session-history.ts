@@ -26,7 +26,7 @@ import { readSessionMetadata } from "../../sdk/session-readonly/metadata";
 import { identityFor } from "../../sdk/session-readonly/scope";
 import type { SessionStorageStat } from "../../sdk/session-readonly/storage";
 import { loadHostSessionStorage } from "../../session/host-session-storage";
-import { SessionManager } from "../../session/session-manager";
+import { isConfinedScope } from "../../session/session-confinement";
 import type { SessionStorage } from "../../session/session-storage";
 
 export const ACP_SESSION_PAGE_SIZE = 50;
@@ -85,7 +85,7 @@ function resolvableTranscripts(
 			continue;
 		// A confined transcript cannot be opened by a lifecycle host; hide both the
 		// transcript row and any matching broker index row before metadata projection.
-		if (SessionManager.inspectTranscriptScope(candidate.path)?.confined === true) {
+		if (isConfinedScope(candidate)) {
 			confinedSessionIds.add(candidate.sessionId);
 			continue;
 		}

@@ -665,6 +665,23 @@ type ManagedBashJobCompletion =
 			result?: BashResult | BashInteractiveResult;
 	  };
 
+// Claim the foreground synchronously, before the manager can enqueue delivery.
+// The terminal result stays separate because abort still needs it after cancellation.
+type BashForegroundOutcome = { kind: "running"; reason: FoldReason } | { kind: "aborted" } | { kind: "terminal" };
+
+class BashForeground {
+	readonly #outcome = Promise.withResolvers<BashForegroundOutcome>();
+	readonly promise = this.#outcome.promise;
+	#settled = false;
+
+	settle(outcome: BashForegroundOutcome): "resolved" | "already-settled" {
+		if (this.#settled) return "already-settled";
+		this.#settled = true;
+		this.#outcome.resolve(outcome);
+		return "resolved";
+	}
+}
+
 interface ManagedBashJobHandle {
 	jobId: string;
 	label: string;
@@ -1122,7 +1139,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		directMasterSpawn: boolean;
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>;
 		startBackgrounded: boolean;
-		onCompletion?: () => void;
+		onCompletion?: (jobId: string, backgrounded: boolean) => void;
 		/** Immutable attempt-scoped tool call id, when executed via a tool call. */
 		toolCallId?: string;
 		artifactPublication: SessionArtifactPublication | undefined;
@@ -1220,17 +1237,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
-					options.onCompletion?.();
+					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "completed", result: finalResult });
-					await reportProgress(finalText, completedDetails(jobId));
+					// The manager catches observer errors; never tie job lifetime to UI progress.
+					void reportProgress(finalText, completedDetails(jobId));
 					return finalText;
 				} catch (error) {
 					awaitingInput.dispose();
 					const message = error instanceof Error ? error.message : String(error);
 					latestText = message;
-					options.onCompletion?.();
+					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "failed", error, result: executionResult });
-					await reportProgress(message, failedDetails(jobId));
+					void reportProgress(message, failedDetails(jobId));
 					throw error;
 				}
 			},
@@ -1293,74 +1311,61 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * Race a managed job against the auto-background threshold, an explicit fold
 	 * (chord / SDK control / steer), and abort. A steer that arrives once the
 	 * command has run for {@link STEER_FOLD_GRACE_MS} requests a `steer` fold,
-	 * which settles this wait through the same `backgroundRequest` path as the
+	 * which settles this wait through the same foreground claim as the
 	 * chord; a steer inside the grace window is ignored here and consumed at the
 	 * ordinary tool boundary once the command finishes.
 	 */
 	async #waitForManagedBashJob(
 		job: ManagedBashJobHandle,
 		thresholdMs: number | undefined,
-		signal?: AbortSignal,
-		backgroundRequest?: Promise<FoldReason>,
-		foldAdapter?: FoldAdapter,
+		signal: AbortSignal | undefined,
+		foreground: BashForeground,
+		foldAdapter: FoldAdapter,
 	): Promise<ManagedBashJobCompletion | { kind: "running"; reason: FoldReason } | { kind: "aborted" }> {
-		if (signal?.aborted) {
-			return { kind: "aborted" };
-		}
-
+		const onAbort = () => foreground.settle({ kind: "aborted" });
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
+		const fallback = () => {
+			if (foreground.settle({ kind: "running", reason: "timer" }) === "resolved") job.setBackgrounded(true);
+		};
 		const startedAt = Date.now();
-		const threshold =
-			thresholdMs === undefined ? undefined : Promise.withResolvers<{ kind: "running"; reason: FoldReason }>();
 		const thresholdTimer =
-			threshold === undefined
+			thresholdMs === undefined
 				? undefined
 				: setTimeout(
 						() => {
 							const requestFold = this.session.requestForegroundBashBackground;
-							if (!foldAdapter || !requestFold) {
-								threshold.resolve({ kind: "running", reason: "timer" });
+							if (!requestFold) {
+								fallback();
 								return;
 							}
 							void requestFold("timer", foldAdapter)
 								.then(folded => {
-									if (!folded) threshold.resolve({ kind: "running", reason: "timer" });
+									if (!folded) fallback();
 								})
 								.catch(error => {
 									logger.warn("Timer-triggered fold failed", {
 										jobId: foldAdapter.jobId,
 										error: error instanceof Error ? error.message : String(error),
 									});
-									threshold.resolve({ kind: "running", reason: "timer" });
+									fallback();
 								});
 						},
-						Math.max(0, thresholdMs ?? 0),
+						Math.max(0, thresholdMs),
 					);
-		const waiters: Array<
-			Promise<ManagedBashJobCompletion | { kind: "running"; reason: FoldReason } | { kind: "aborted" }>
-		> = [job.completion];
-		if (threshold) waiters.push(threshold.promise);
-		if (backgroundRequest) {
-			waiters.push(backgroundRequest.then(reason => ({ kind: "running" as const, reason })));
-		}
-
-		let onAbort: (() => void) | undefined;
-		if (signal) {
-			const aborted = Promise.withResolvers<{ kind: "aborted" }>();
-			onAbort = () => aborted.resolve({ kind: "aborted" });
-			signal.addEventListener("abort", onAbort, { once: true });
-			waiters.push(aborted.promise);
-		}
-
-		const stopSteerWatch =
-			backgroundRequest && foldAdapter
-				? watchSteerForFold(this.session, startedAt, fold => fold("steer", foldAdapter), foldAdapter.jobId)
-				: () => {};
+		const stopSteerWatch = watchSteerForFold(
+			this.session,
+			startedAt,
+			fold => fold("steer", foldAdapter),
+			foldAdapter.jobId,
+		);
 		try {
-			return await Promise.race(waiters);
+			const outcome = await foreground.promise;
+			return outcome.kind === "terminal" ? await job.completion : outcome;
 		} finally {
 			stopSteerWatch();
 			if (thresholdTimer !== undefined) clearTimeout(thresholdTimer);
-			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+			signal?.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -1516,6 +1521,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			sessionCwd: this.session.cwd,
 			sessionAgentDir,
+			settings: this.session.settings,
 		};
 		command = await expandInternalUrls(command, {
 			...internalUrlOptions,
@@ -2095,7 +2101,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				? this.#resolveAutoBackgroundWaitMs(timeoutMs)
 				: undefined;
 			const startBackgrounded = autoBackgroundWaitMs === 0;
-			let managedForegroundSettled = false;
+			const foreground = new BashForeground();
 			const job = this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2109,8 +2115,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				directMasterSpawn,
 				onUpdate,
 				startBackgrounded,
-				onCompletion: () => {
-					managedForegroundSettled = true;
+				onCompletion: (jobId, backgrounded) => {
+					if (backgrounded) return;
+					foreground.settle({ kind: "terminal" });
+					ownedManager.acknowledgeDeliveries([jobId]);
 				},
 				toolCallId,
 				artifactPublication,
@@ -2126,16 +2134,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					activity,
 				});
 			}
-			const backgroundRequest = Promise.withResolvers<FoldReason>();
-			// Exactly one party may settle the foreground caller. detachObserver (the
-			// fold won) and resolveForegroundObserver (a completion was handed back
-			// after a failed fold) share this flag, so a race cannot double-settle.
-			let foregroundSettled = false;
-			const settleForeground = (): "resolved" | "already-settled" => {
-				if (foregroundSettled || managedForegroundSettled) return "already-settled";
-				foregroundSettled = true;
-				return "resolved";
-			};
 			const managedFoldAdapter: FoldAdapter = {
 				kind: "bash-managed",
 				jobId: job.jobId,
@@ -2156,15 +2154,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					return current?.generation === jobGeneration ? current : undefined;
 				},
 				detachObserver: receipt => {
-					const outcome = settleForeground();
+					const outcome = foreground.settle({ kind: "running", reason: receipt.reason });
 					if (outcome === "resolved") {
 						job.setBackgrounded(true);
 						ownedManager.markBackgrounded(job.jobId, jobGeneration, receipt.reason);
-						backgroundRequest.resolve(receipt.reason);
 					}
 					return outcome;
 				},
-				resolveForegroundObserver: () => settleForeground(),
+				resolveForegroundObserver: () => foreground.settle({ kind: "terminal" }),
 			};
 			const unregisterBackgroundRequest = this.session.registerForegroundFoldParticipant?.(managedFoldAdapter);
 			let waitResult: ManagedBashJobCompletion | { kind: "running"; reason: FoldReason } | { kind: "aborted" };
@@ -2173,14 +2170,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					job,
 					autoBackgroundWaitMs,
 					signal,
-					backgroundRequest.promise,
+					foreground,
 					managedFoldAdapter,
 				);
 			} finally {
 				unregisterBackgroundRequest?.();
 			}
 			if (waitResult.kind === "completed") {
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2189,7 +2185,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				return waitResult.result;
 			}
 			if (waitResult.kind === "failed") {
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2200,7 +2195,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (waitResult.kind === "aborted") {
 				ownedManager.cancel(job.jobId);
 				const terminal = await job.completion;
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2686,12 +2680,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const bridgeEndpointId = this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local";
 			const bridgeLabel = command.length > 120 ? `${command.slice(0, 117)}...` : command;
 			const bridgeCompletion = Promise.withResolvers<ManagedBashJobCompletion>();
-			let bridgeForegroundSettled = false;
-			const settleBridgeForeground = (): "resolved" | "already-settled" => {
-				if (bridgeForegroundSettled) return "already-settled";
-				bridgeForegroundSettled = true;
-				return "resolved";
-			};
+			const bridgeForeground = new BashForeground();
 
 			try {
 				bridgeJobId = bridgeManager.register(
@@ -2702,7 +2691,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							const result = await runToCompletion(runSignal);
 							const finalText = this.#extractTextResult(result);
 							latestText = finalText;
-							if (!bridgeBackgrounded) settleBridgeForeground();
+							bridgeForeground.settle({ kind: "terminal" });
 							bridgeCompletion.resolve({ kind: "completed", result });
 							await reportProgress(
 								finalText,
@@ -2717,7 +2706,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						} catch (error) {
 							const message = error instanceof Error ? error.message : String(error);
 							latestText = message;
-							if (!bridgeBackgrounded) settleBridgeForeground();
+							bridgeForeground.settle({ kind: "terminal" });
 							bridgeCompletion.resolve({ kind: "failed", error });
 							await reportProgress(
 								message,
@@ -2773,7 +2762,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			void bridgeHandle.completion.finally(unregisterOwnerCleanup);
 			registerOwnedIfLineaged(bridgeManager, toolCallId, bridgeJobId, bridgeEndpointId);
 
-			const bridgeFoldRequest = Promise.withResolvers<FoldReason>();
 			const bridgeOriginatingTurn = ctx?.attemptScope !== undefined;
 			const bridgeFoldAdapter: FoldAdapter = {
 				kind: "client-terminal",
@@ -2793,15 +2781,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					return current?.generation === bridgeGeneration ? current : undefined;
 				},
 				detachObserver: receipt => {
-					const outcome = settleBridgeForeground();
+					const outcome = bridgeForeground.settle({ kind: "running", reason: receipt.reason });
 					if (outcome === "resolved") {
 						bridgeHandle.setBackgrounded(true);
 						bridgeManager.markBackgrounded(bridgeJobId, bridgeGeneration, receipt.reason);
-						bridgeFoldRequest.resolve(receipt.reason);
 					}
 					return outcome;
 				},
-				resolveForegroundObserver: () => settleBridgeForeground(),
+				resolveForegroundObserver: () => bridgeForeground.settle({ kind: "terminal" }),
 			};
 			const unregisterBridgeFold = this.session.registerForegroundFoldParticipant?.(bridgeFoldAdapter);
 
@@ -2811,7 +2798,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					bridgeHandle,
 					this.#autoBackgroundEnabled ? this.#resolveAutoBackgroundWaitMs(timeoutMs) : undefined,
 					signal,
-					bridgeFoldRequest.promise,
+					bridgeForeground,
 					bridgeFoldAdapter,
 				);
 			} finally {
@@ -3428,7 +3415,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			};
 		},
 		mergeCallAndResult: true,
-		supportsSettledCall: true,
 		inline: true,
 	};
 }

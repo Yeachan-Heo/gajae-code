@@ -21,6 +21,7 @@ import {
 	startupBunEnv,
 	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "./withhold-dotenv-arg";
 
 // Re-exported so the public surface of this module is unchanged.
 export { isValidEnvName, parseEnvFile, parseShellEnvFile } from "./env-file";
@@ -559,7 +560,21 @@ const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEn
 /** What the loop below fills from the user's own files, by canonical name. */
 const userFileEnv = new Map<string, string>();
 
-for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
+/**
+ * Whether this process is a confined launch, whose project `.env` files a confined model may
+ * have written, or a helper started with {@link WITHHOLD_PROJECT_DOTENV_ARG}. Their values
+ * are never installed: removing them later would not undo what already read them, such as
+ * Bun's proxy settings or the natives directory. Read from argv because this module runs
+ * before arguments are parsed; a relaunch passes the flag on. What follows `--` is prompt
+ * text, except in the managed-owner supervisor: there it is the command line of the launch
+ * that inherits this environment, so all of it counts.
+ */
+const optionsEnd = process.argv[2] === "--internal-managed-owner-supervisor" ? -1 : process.argv.indexOf("--");
+export const projectDotenvWithheld = (optionsEnd === -1 ? process.argv : process.argv.slice(0, optionsEnd)).some(
+	arg => arg === "--confine" || arg.startsWith("--confine=") || arg === WITHHOLD_PROJECT_DOTENV_ARG,
+);
+
+for (const file of projectDotenvWithheld ? userEnvFiles : [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
@@ -829,6 +844,15 @@ export function isBunTestRuntime(): boolean {
  */
 export function isEmbeddedCompiledModule(moduleUrl: string = import.meta.url): boolean {
 	return moduleUrl.includes("$bunfs") || moduleUrl.includes("~BUN") || moduleUrl.includes("%7EBUN");
+}
+
+/**
+ * True when Bun's own dotenv autoload ran in this process: a source-run Bun program
+ * started without `--no-env-file`. The compiled binary is built without the autoload,
+ * and gjc's shipped entrypoints pass the flag.
+ */
+export function bunDotenvAutoloadRan(): boolean {
+	return !isEmbeddedCompiledModule() && !process.execArgv.includes("--no-env-file");
 }
 
 /**

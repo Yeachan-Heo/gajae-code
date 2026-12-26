@@ -7,7 +7,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { Process as NativeProcess } from "@gajae-code/natives";
-import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { parseLinuxProcParentPid, parseLinuxProcStartTime, parseLinuxProcState } from "../gjc-runtime/linux-proc";
 import { processIncarnation } from "../sdk/broker/process-incarnation";
@@ -23,6 +22,7 @@ import {
 	type BashShellWorkerRequest,
 	type BashShellWorkerResponse,
 } from "./bash-shell-worker-protocol";
+import { helperArgv } from "./helper-argv";
 
 type NativeProcessBindings = { Process: typeof NativeProcess };
 
@@ -46,16 +46,7 @@ function darwinUniqueProcessId(pid: number, incarnation: string): string | undef
 }
 
 function runtimeArgv(): string[] {
-	if (isCompiledBinary()) return [process.execPath, BASH_SHELL_RUNTIME_ARG];
-	// The supervisor already sanitized this environment. Do not let the source
-	// runtime reload a cwd `.env` that may have changed since the snapshot, or load a
-	// cwd `bunfig.toml` and the code it preloads.
-	return [
-		process.execPath,
-		"--no-env-file",
-		`--config=${os.devNull}`,
-		path.join(import.meta.dir, "bash-shell-runtime-entry.ts"),
-	];
+	return helperArgv(BASH_SHELL_RUNTIME_ARG, path.join(import.meta.dir, "bash-shell-runtime-entry.ts"));
 }
 
 function enableLinuxChildSubreaper(): void {
@@ -312,7 +303,7 @@ export async function runBashShellSupervisor(): Promise<void> {
 	const worker = childProcess.spawn(command!, args, {
 		cwd: process.cwd(),
 		detached: false,
-		// This process reloaded the project `.env` on startup; the runtime's native
+		// The parent may have installed the project `.env`; the runtime's native
 		// shell imports its environment wholesale, so drop project hook variables.
 		env: { ...projectSafeSpawnEnv(), GJC_ISOLATED_SHELL_RUNTIME: "1" },
 		stdio: ["pipe", "pipe", "pipe"],

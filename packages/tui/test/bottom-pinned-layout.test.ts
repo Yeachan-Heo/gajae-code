@@ -53,6 +53,240 @@ describe("TUI bottom-pinned layout", () => {
 		}
 	});
 
+	for (const isProcessTerminal of [false, true]) {
+		for (const live of [false, true]) {
+			it(`fills the gap when only the pinned suffix shrinks without recommitting rows (${isProcessTerminal ? "process" : "virtual"} terminal, live tail: ${live})`, async () => {
+				const term = new VirtualTerminal(40, 12, { isProcessTerminal });
+				const seedRows = await seedShellHistory(term);
+				const tui = new TUI(term);
+				tui.setClearOnShrink(false);
+				const rows = Array.from({ length: 30 }, (_, index) => `transcript-${index}`);
+				const transcript = new MutableLinesComponent(rows);
+				const tool = new MutableLinesComponent([]) as MutableLinesComponent & { isTranscriptSettled(): boolean };
+				let settled = true;
+				tool.isTranscriptSettled = () => settled;
+				const editor = new MutableLinesComponent(["status", "draft"]);
+				tui.addChild(transcript);
+				tui.addChild(tool);
+				tui.addChild(editor);
+				tui.setBottomPinnedComponent(editor);
+				const paint = async () => {
+					tui.requestRender();
+					await term.waitForRender();
+				};
+				// Rows above the viewport are native scrollback; each may be admitted only once.
+				const expectConsistent = (label: string) => {
+					const buffer = term.getScrollBuffer().map(line => line.trimEnd());
+					const viewport = term.getViewport().map(line => line.trimEnd());
+					const history = buffer.slice(0, buffer.length - viewport.length);
+					const committed = history.filter(line => /^(transcript|tool)-/.test(line));
+					expect({ label, blanks: viewport.filter(line => line === "").length }).toEqual({ label, blanks: 0 });
+					expect({ label, committed }).toEqual({ label, committed: [...new Set(committed)] });
+					expect(history.filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
+				};
+				try {
+					tui.start();
+					await term.waitForRender();
+					for (const height of [8, 5, 9]) {
+						editor.setLines(["status", ...Array.from({ length: height }, (_, index) => `draft-${index}`)]);
+						await paint();
+						expectConsistent(`grown ${height}`);
+						editor.setLines(["status", `typed-${height}`]);
+						await paint();
+						expectConsistent(`shrunk ${height}`);
+						expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+							...rows.slice(-10),
+							"status",
+							`typed-${height}`,
+						]);
+					}
+					if (live) {
+						settled = false;
+						for (const count of [2, 6, 9]) {
+							tool.setLines(Array.from({ length: count }, (_, index) => `tool-${index}`));
+							await paint();
+							expectConsistent(`live ${count}`);
+							if (count === 6) {
+								editor.setLines(["status", "draft-1", "draft-2", "draft-3", "draft-4"]);
+								await paint();
+								expectConsistent("draft grown during tool execution");
+								editor.setLines(["status", "draft"]);
+								await paint();
+								expectConsistent("draft cleared during tool execution");
+							}
+						}
+						settled = true;
+						await paint();
+						expectConsistent("settled");
+					}
+					for (let count = 1; count <= 20; count++) {
+						transcript.setLines(rows);
+						tool.setLines([
+							...(live ? Array.from({ length: 9 }, (_, index) => `tool-${index}`) : []),
+							...Array.from({ length: count }, (_, index) => `transcript-new-${index}`),
+						]);
+						await paint();
+						expectConsistent(`appended ${count}`);
+					}
+					const all = term.getScrollBuffer().map(line => line.trimEnd());
+					expect(all.filter(line => line.startsWith("transcript-") || line.startsWith("tool-"))).toEqual([
+						...rows,
+						...(live ? Array.from({ length: 9 }, (_, index) => `tool-${index}`) : []),
+						...Array.from({ length: 20 }, (_, index) => `transcript-new-${index}`),
+					]);
+				} finally {
+					tui.stop();
+				}
+			});
+		}
+	}
+
+	for (const concurrent of [0, 2]) {
+		it(`tracks a shrinking header across draft refill and append (${concurrent} concurrent rows)`, async () => {
+			const term = new VirtualTerminal(40, 12);
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			const header = new MutableLinesComponent(["header"]);
+			const rows = Array.from({ length: 30 }, (_, index) => `t-${index}`);
+			const editor = new MutableLinesComponent(["status", "draft"]);
+			const transcript = new MutableLinesComponent(rows);
+			tui.addChild(header);
+			tui.addChild(transcript);
+			tui.addChild(editor);
+			tui.setBottomPinnedComponent(editor);
+			try {
+				tui.start();
+				await term.waitForRender();
+				for (const [headers, drafts] of [
+					[5, 1],
+					[5, 8],
+					[5, 1],
+					[3, 1],
+					[3, 8],
+				] as const) {
+					if (headers === 3) transcript.setLines([...rows, ...["t-30", "t-31"].slice(0, concurrent)]);
+					header.setLines(Array.from({ length: headers }, (_, i) => `header-${i}`));
+					editor.setLines(["status", ...Array.from({ length: drafts }, (_, i) => `draft-${i}`)]);
+					tui.requestRender();
+					await term.waitForRender();
+				}
+				const expected = [...rows, ...["t-30", "t-31"].slice(0, concurrent), "t-next"];
+				transcript.setLines(expected);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("t-")),
+				).toEqual(expected);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	for (const [before, after] of [
+		[1, 9],
+		[5, 3],
+	] as const) {
+		it(`preserves scrollback across a ${before} to ${after} row header resize and tool settlement`, async () => {
+			const term = new VirtualTerminal(40, 12);
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			const headers = (n: number) => Array.from({ length: n }, (_, i) => `header-${i}`);
+			const header = new MutableLinesComponent(headers(before));
+			const rows = Array.from({ length: 30 }, (_, i) => `t-${i}`);
+			const editor = new MutableLinesComponent(["status", "draft"]);
+			let settled = true;
+			const tool = Object.assign(new MutableLinesComponent([]), { isTranscriptSettled: () => settled });
+			tui.addChild(header);
+			tui.addChild(new LinesComponent(rows));
+			tui.addChild(tool);
+			tui.addChild(editor);
+			tui.setBottomPinnedComponent(editor);
+			const paint = async () => {
+				tui.requestRender();
+				await term.waitForRender();
+			};
+			try {
+				tui.start();
+				await term.waitForRender();
+				editor.setLines(["status", ...headers(9)]);
+				await paint();
+				editor.setLines(["status", "draft"]);
+				await paint();
+				if (before < after) {
+					settled = false;
+					tool.setLines(["live1", "live2"]);
+					await paint();
+				}
+				header.setLines(headers(after));
+				await paint();
+				settled = false;
+				tool.setLines(headers(9));
+				await paint();
+				settled = true;
+				tool.setLines(headers(11));
+				await paint();
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("t-")),
+				).toEqual(rows);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
+	// Six refilled rows plus the pending row put the viewport exactly at the committed frontier.
+	for (const refilled of [0, 6]) {
+		it(`does not recommit rows displaced by an expanding header (${refilled} rows refilled after the pinned suffix shrank)`, async () => {
+			const term = new VirtualTerminal(40, 12);
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			const rows = Array.from({ length: 30 }, (_, index) => `transcript-${index}`);
+			const header = new MutableLinesComponent(["header"]);
+			const transcript = new MutableLinesComponent(rows);
+			const editor = new MutableLinesComponent(["status", "draft"]);
+			tui.addChild(header);
+			tui.addChild(transcript);
+			tui.addChild(editor);
+			tui.setBottomPinnedComponent(editor);
+			const paint = async () => {
+				tui.requestRender();
+				await term.waitForRender();
+			};
+			try {
+				tui.start();
+				await term.waitForRender();
+				editor.setLines(["status", ...Array.from({ length: 8 }, (_, index) => `draft-${index}`)]);
+				await paint();
+				editor.setLines(["status", "draft"]);
+				await paint();
+				const refilledRows = [
+					...rows,
+					...Array.from({ length: refilled }, (_, index) => `transcript-${30 + index}`),
+				];
+				transcript.setLines([...refilledRows, "pending"]);
+				await paint();
+				header.setLines(Array.from({ length: 15 }, (_, index) => `header-${index}`));
+				transcript.setLines([...rows, ...Array.from({ length: 12 }, (_, index) => `transcript-${30 + index}`)]);
+				await paint();
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("transcript-")),
+				).toEqual(Array.from({ length: 42 }, (_, index) => `transcript-${index}`));
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	it("pads short content so the pinned component reaches the bottom row", async () => {
 		const term = new VirtualTerminal(40, 8);
 		const tui = new TUI(term);
@@ -1152,6 +1386,70 @@ describe("TUI bottom-pinned layout", () => {
 		}
 	});
 
+	for (const isProcessTerminal of [false, true]) {
+		it(`keeps committed history unique when a live preview settles shorter and rows append (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const term = new VirtualTerminal(60, 8, { isProcessTerminal });
+			const tui = new TUI(term);
+			const history = Array.from({ length: 10 }, (_, index) => `history-${index}`);
+			let settled = false;
+			let runningRows = 8;
+			const appended: string[] = [];
+			const live: Component = {
+				render: () =>
+					settled
+						? ["result-0", ...appended]
+						: Array.from({ length: runningRows }, (_, index) => `running-${index}`),
+				renderTranscriptStatus: () =>
+					Array.from({ length: Math.min(6, runningRows) }, (_, index) => `compact-${index}`),
+				isTranscriptSettled: () => settled,
+				invalidate() {},
+			};
+			const footer = new LinesComponent(["editor", "footer"]);
+			tui.addChild(new LinesComponent(history));
+			tui.addChild(live);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const nativeAndScreenRows = () =>
+				[...term.getScrollBuffer().slice(0, -term.rows), ...term.getViewport()].map(line => line.trimEnd());
+			try {
+				tui.start();
+				await term.waitForRender();
+				expect(nativeAndScreenRows().filter(line => line.startsWith("history-"))).toEqual(history);
+
+				runningRows = 1;
+				tui.requestRender();
+				await term.waitForRender();
+				expect(nativeAndScreenRows().filter(line => line.startsWith("history-"))).toEqual(history);
+				expect(term.getViewport().map(line => line.trimEnd())).toContain("running-0");
+				runningRows = 8;
+				tui.requestRender();
+				await term.waitForRender();
+
+				settled = true;
+				tui.requestRender();
+				await term.waitForRender();
+				expect(nativeAndScreenRows().filter(line => line.startsWith("result-"))).toEqual(["result-0"]);
+
+				for (let index = 1; index <= 3; index++) {
+					appended.push(`result-${index}`);
+					tui.requestRender();
+					await term.waitForRender();
+				}
+				const rows = nativeAndScreenRows();
+				expect(rows.filter(line => line.startsWith("history-"))).toEqual(history);
+				expect(rows.filter(line => line.startsWith("result-"))).toEqual([
+					"result-0",
+					"result-1",
+					"result-2",
+					"result-3",
+				]);
+				expect(rows.slice(-2)).toEqual(["editor", "footer"]);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	it("leaves a blank handoff row after manual history on permanent stop", async () => {
 		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
 		const tui = new TUI(term);
@@ -1239,6 +1537,75 @@ describe("TUI bottom-pinned layout", () => {
 				expect(viewport).toContain("live-second-1");
 				expect(viewport).toContain("live-second-2");
 				expect(viewport.join("\n")).not.toContain("compact-first");
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it("caps combined live previews to the unpinned viewport before first render", async () => {
+			const term = new VirtualTerminal(80, 8, { isProcessTerminal: false });
+			const tui = new TUI(term);
+			const live = (label: string): Component => {
+				const rows = Array.from({ length: 5 }, (_, index) => `full-${label}-${index + 1}`);
+				const compact = Array.from({ length: 5 }, (_, index) => `preview-${label}-${index + 1}`);
+				return {
+					render: () => rows,
+					renderTranscriptStatus: () => compact,
+					isTranscriptSettled: () => false,
+					invalidate() {},
+				};
+			};
+			const footer = new LinesComponent(["editor", "footer"]);
+			tui.addChild(live("a"));
+			tui.addChild(live("b"));
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+				const committed = term.getScrollBuffer().slice(0, -8);
+				expect(committed).toEqual([]);
+				const viewport = term.getViewport().map(line => line.trimEnd());
+				expect(viewport).toHaveLength(8);
+				expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+				expect(viewport.join("\n")).toContain("preview-b-5");
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it("compacts a neighboring preview when an unsettled component has no status hook", async () => {
+			const term = new VirtualTerminal(60, 8, { isProcessTerminal: false });
+			const tui = new TUI(term);
+			const history = Array.from({ length: 10 }, (_, index) => `history-${index}`);
+			const live: Component = {
+				render: () => ["live-unbacked"],
+				isTranscriptSettled: () => false,
+				invalidate() {},
+			};
+			const compacted: Component = {
+				render: () => Array.from({ length: 8 }, (_, index) => `full-preview-${index}`),
+				renderTranscriptStatus: () => ["compact-preview"],
+				isTranscriptSettled: () => false,
+				invalidate() {},
+			};
+			const footer = new LinesComponent(["editor", "footer"]);
+			tui.addChild(new LinesComponent(history));
+			tui.addChild(live);
+			tui.addChild(compacted);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+				const scrollBuffer = term.getScrollBuffer().map(line => line.trimEnd());
+				expect(scrollBuffer.slice(0, -8)).toEqual(history.slice(0, 6));
+				const viewportText = term.getViewport().join("\n");
+				expect(viewportText).toContain("live-unbacked");
+				expect(viewportText).toContain("compact-preview");
+				expect(viewportText).not.toContain("full-preview");
 			} finally {
 				tui.stop();
 			}
