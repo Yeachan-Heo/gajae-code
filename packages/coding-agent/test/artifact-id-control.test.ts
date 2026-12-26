@@ -241,6 +241,8 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		}
 		const store = openStore();
 		initializeArtifactIdControl(store, 17n);
+		const previous = store.readExpected("next-id");
+		if (!previous) throw new Error("Missing initialized counter");
 		const child = Bun.spawnSync(
 			[process.execPath, "test", import.meta.path, "-t", "recovers only a dead publisher"],
 			{
@@ -252,6 +254,26 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 			throw new Error(`unexpected child exit: ${child.exitCode} ${child.stderr.toString()}`);
 		const file = path.join(store.dir, "next-id");
 		expect(fs.statSync(file).nlink).toBe(2);
+		// A stale writer entering ordinary receipt cleanup first must leave the proof intact.
+		expect(() => store.replaceExpected("next-id", previous.bytes, previous, "artifact-id-control")).toThrow();
+		const unlink = native.exactUnlinkDirect;
+		const interrupted: string[] = [];
+		const hook = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((name, expected) => {
+			if (!expected.quarantineName?.startsWith(".gjc-counter-recovery-")) return unlink(name, expected);
+			const target = path.join(store.dir, expected.quarantineName);
+			fs.renameSync(name, target);
+			interrupted.push(target);
+			throw new Error("interrupted alias cleanup");
+		});
+		try {
+			for (let i = 0; i < 2; i++) {
+				expect(() => reserveArtifactIds(openStore(store.dir), 2)).toThrow("interrupted alias cleanup");
+				expect(fs.statSync(file).nlink).toBe(2);
+			}
+		} finally {
+			hook.mockRestore();
+		}
+		expect(new Set(interrupted).size).toBe(2);
 		expect(reserveArtifactIds(openStore(store.dir), 2)).toBe(28);
 		expect(fs.statSync(file).nlink).toBe(1);
 		expect(reserveArtifactIds(store, 1)).toBe(30);
