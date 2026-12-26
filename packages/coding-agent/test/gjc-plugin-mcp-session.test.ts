@@ -24,19 +24,20 @@ const tempDirs: string[] = [];
 const originalAgentDir = getAgentDir();
 let agentDir: string;
 
-function expectNonLinuxProjectStdioIsolation(result: Awaited<ReturnType<typeof buildPluginMcpConfigs>>): void {
-	expect(Object.keys(result.configs)).toEqual([]);
-	expect(result.configs.domain_docs).toBeUndefined();
-	expect(result.serverProvenance.has("domain_docs")).toBe(false);
-	expect(result.quarantine).toEqual([
-		expect.objectContaining({
-			identity: { kind: "gjc-bundle", scope: "project", name: "valid-mcp-bundle" },
-			plugin: "valid-mcp-bundle",
-			surfaceId: "mcp:domain_docs",
-			code: "security_policy",
-			message: "Authenticated plugin MCP stdio launch capsules are available only on Linux",
-		}),
-	]);
+function expectNonLinuxProjectStdioIsolation(result: unknown): void {
+	expect(result).toEqual({
+		configs: {},
+		serverProvenance: new Map(),
+		quarantine: [
+			expect.objectContaining({
+				identity: { kind: "gjc-bundle", scope: "project", name: "valid-mcp-bundle" },
+				plugin: "valid-mcp-bundle",
+				surfaceId: "mcp:domain_docs",
+				code: "security_policy",
+				message: "Authenticated plugin MCP stdio launch capsules are available only on Linux",
+			}),
+		],
+	});
 }
 
 beforeEach(() => {
