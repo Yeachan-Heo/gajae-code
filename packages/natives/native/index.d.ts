@@ -2467,6 +2467,11 @@ export interface NativeExactFileIdentity {
   size: bigint
   mtimeNs: bigint
   /**
+   * Optional POSIX metadata-change timestamp (ctime) for atomic metadata
+   * generation validation. Ignored on platforms without ctime semantics.
+   */
+  ctimeNs?: bigint
+  /**
    * When true, atomically detach a directory rather than deleting a regular
    * file.
    */

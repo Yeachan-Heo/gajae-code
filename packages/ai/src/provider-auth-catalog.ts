@@ -206,14 +206,11 @@ const SPECS: Readonly<Record<string, ProviderAuthSpec>> = {
 	// API keys
 	openai: { name: "OpenAI API", category: "api-key", docsUrl: "https://platform.openai.com/api-keys" },
 	google: { name: "Google Gemini API", category: "api-key", docsUrl: "https://aistudio.google.com/apikey" },
-	// Google approves one OAuth client per app, and the desktop app has none of its own: its sign-in
-	// could only fail there. Drop the flag once the app carries an approved client.
 	"google-ai-ultra": {
 		name: "Google AI Ultra",
 		category: "subscription",
 		signIn: browser,
 		key: "none",
-		desktopHidden: true,
 	},
 	groq: { name: "Groq", category: "api-key", docsUrl: "https://console.groq.com/keys" },
 	mistral: { name: "Mistral", category: "api-key", docsUrl: "https://console.mistral.ai/api-keys" },
