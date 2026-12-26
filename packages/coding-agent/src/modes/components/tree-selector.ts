@@ -815,13 +815,15 @@ class TreeList implements Component {
 export interface TreeSelectorSessionGraph {
 	readonly children: readonly SubsessionGraphChild[];
 	readonly onSelect: (sessionId: string) => void;
-	readonly onAttach?: (sessionId: string) => void;
+	readonly onAttach?: (sessionId: string) => unknown;
 	readonly attachAgentDir?: string;
+	readonly requestRender?: () => void;
 }
 
 class SessionGraphList implements Component {
 	#selectedIndex = 0;
 	#notice = "";
+	#attachCopySerial = 0;
 
 	constructor(
 		private readonly graph: TreeSelectorSessionGraph,
@@ -831,6 +833,40 @@ class SessionGraphList implements Component {
 
 	#attachCommand(sessionId: string): string {
 		return formatAttachCommand(sessionId, this.graph.attachAgentDir ?? getAgentDir());
+	}
+
+	#setNotice(notice: string): void {
+		this.#notice = notice;
+		this.graph.requestRender?.();
+	}
+
+	#attachFailure(error: unknown, display: string): string {
+		const message = error instanceof Error ? error.message : String(error);
+		return `Failed to copy attach command: ${display} — ${sanitizeGraphText(message)}`;
+	}
+
+	async #copyAttachCommand(sessionId: string, onAttach: (sessionId: string) => unknown): Promise<void> {
+		const display = formatAttachCommandAffordance(this.#attachCommand(sessionId));
+		const serial = ++this.#attachCopySerial;
+		let result: unknown;
+		try {
+			result = onAttach(sessionId);
+		} catch (error) {
+			if (serial === this.#attachCopySerial) this.#setNotice(this.#attachFailure(error, display));
+			return;
+		}
+		if (!result || typeof (result as PromiseLike<unknown>).then !== "function") {
+			if (serial === this.#attachCopySerial) this.#setNotice(`Copied attach command: ${display}`);
+			return;
+		}
+		this.#setNotice(`Copying attach command: ${display}`);
+		try {
+			await result;
+		} catch (error) {
+			if (serial === this.#attachCopySerial) this.#setNotice(this.#attachFailure(error, display));
+			return;
+		}
+		if (serial === this.#attachCopySerial) this.#setNotice(`Copied attach command: ${display}`);
 	}
 
 	#move(delta: number, wrap: boolean): void {
@@ -907,8 +943,12 @@ class SessionGraphList implements Component {
 			if (selected && !isAttachAvailable(selected.hostState)) {
 				this.#notice = `Attach command unavailable for a ${selected.hostState} child session.`;
 			} else if (selected && isCanonicalSessionId(selected.sessionId)) {
-				this.graph.onAttach?.(selected.sessionId);
-				this.#notice = `Copied attach command: ${formatAttachCommandAffordance(this.#attachCommand(selected.sessionId))}`;
+				const onAttach = this.graph.onAttach;
+				if (!onAttach) {
+					this.#setNotice("Attach command unavailable.");
+				} else {
+					void this.#copyAttachCommand(selected.sessionId, onAttach);
+				}
 			} else if (selected) {
 				this.#notice = "Attach command unavailable for this session id.";
 			}

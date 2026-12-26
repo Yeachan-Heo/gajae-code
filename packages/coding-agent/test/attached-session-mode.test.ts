@@ -940,4 +940,34 @@ describe("attached session terminal mode", () => {
 		expect(narrowest).toContain("Esc/ctrl+s:roster");
 		await ctx.dispose();
 	});
+
+	test("compact terminal keeps attach connection, mode, and control guidance visible", async () => {
+		const previousRows = process.stdout.rows;
+		const ctx = await setup();
+		try {
+			const compact = ctx.view(80, 8);
+			expect(compact).toContain("[connected]");
+			expect(compact).toContain("READ-ONLY");
+			expect(compact).toContain("p:pending(0)");
+			expect(compact).toContain("x:cancel");
+			expect(compact).toContain("X:close");
+			expect(compact).toContain("working on the requested change");
+			const compactNoHint = ctx.view(80, 5);
+			expect(compactNoHint).toContain("[connected]");
+			expect(compactNoHint).toContain("READ-ONLY");
+			expect(compactNoHint).toContain("x:cancel");
+			expect(compactNoHint).toContain("X:close");
+			const narrow = ctx.view(48, 5);
+			expect(narrow).toContain("[connected]");
+			expect(narrow).toContain("READ-ONLY");
+			expect(narrow).toContain("p:0");
+			expect(narrow).toContain("x:cancel");
+			expect(narrow).toContain("X:close");
+			ctx.keys("c");
+			expect(ctx.view(80, 8)).toContain("CONTROL");
+		} finally {
+			await ctx.dispose();
+			Object.defineProperty(process.stdout, "rows", { value: previousRows, configurable: true });
+		}
+	});
 });

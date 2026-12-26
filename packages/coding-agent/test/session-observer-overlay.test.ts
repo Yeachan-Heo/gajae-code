@@ -1112,7 +1112,9 @@ test("hosted attach copy refuses non-canonical child session ids", () => {
 			},
 		],
 		requestRender: () => {},
-		copyToClipboard: text => copied.push(text),
+		copyToClipboard: text => {
+			copied.push(text);
+		},
 	});
 	try {
 		expect(overlay.focusChild("crafted-handle")).toBe(true);
@@ -1144,7 +1146,9 @@ test("hosted attach copy hides the command for closed children", () => {
 			},
 		],
 		requestRender: () => {},
-		copyToClipboard: text => copied.push(text),
+		copyToClipboard: text => {
+			copied.push(text);
+		},
 	});
 	try {
 		expect(overlay.focusChild("closed-handle")).toBe(true);

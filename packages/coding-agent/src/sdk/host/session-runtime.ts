@@ -3997,6 +3997,7 @@ function createControlSurface(
 					mode: "terminal",
 					scope,
 					...(input.operator === true ? { operator: true } : {}),
+					...(input.expectedSdkRunToken !== undefined ? { expectedSdkRunToken: input.expectedSdkRunToken } : {}),
 					...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId } : {}),
 					...(input.expectedHoldGeneration !== undefined
 						? { expectedHoldGeneration: input.expectedHoldGeneration }

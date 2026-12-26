@@ -76,6 +76,7 @@ export class AttachTerminalComponent implements Component {
 				tabs: ATTACH_HUB_TABS,
 				title: `Attach · ${clean(attached.label)}`,
 				banner: () => this.#bannerLines(),
+				compactBanner: width => this.#compactStatus(width),
 			},
 		);
 		this.#unsubscribe = attached.onChange(() => {
@@ -117,6 +118,26 @@ export class AttachTerminalComponent implements Component {
 		if (this.#pending) this.#pending.setNotice(text);
 		else this.#hub.sessions.showNotice(text);
 		this.#requestRender();
+	}
+
+	#compactStatus(width: number): string {
+		const state = this.#attached.connectionState;
+		const mode = this.#attached.controlMode ? "CONTROL" : "READ-ONLY";
+		const pending = this.#attached.pendingCount;
+		const stateText = `[${connectionLabel(state)}]`;
+		const stateColor =
+			state === "attached" ? "success" : state === "reconnecting" || state === "connecting" ? "warning" : "error";
+		const modeColor = this.#attached.controlMode ? "success" : "warning";
+		const available = Math.max(1, width);
+		const full = `${stateText} ${mode} · p:pending(${pending}) x:cancel X:close c:toggle`;
+		const standard = `${stateText} ${mode} · p:pending(${pending}) x:cancel X:close`;
+		if (full.length <= available) {
+			return `${theme.fg(stateColor, stateText)} ${theme.fg(modeColor, mode)} · p:pending(${pending}) x:cancel X:close c:toggle`;
+		}
+		if (standard.length <= available) {
+			return `${theme.fg(stateColor, stateText)} ${theme.fg(modeColor, mode)} · p:pending(${pending}) x:cancel X:close`;
+		}
+		return `${theme.fg(stateColor, stateText)} ${theme.fg(modeColor, mode)} p:${pending} x:cancel X:close`;
 	}
 
 	#bannerLines(): string[] {

@@ -47,6 +47,7 @@ export class SessionHub extends Container {
 	readonly #tabs: readonly HubTab[];
 	readonly #title: string;
 	readonly #banner?: () => readonly string[];
+	readonly #compactBanner?: (width: number) => string;
 	constructor(
 		readonly sessions: SessionObserverOverlayComponent,
 		readonly ledger: IrcObservationLedger,
@@ -61,6 +62,7 @@ export class SessionHub extends Container {
 			tabs?: readonly HubTab[];
 			title?: string;
 			banner?: () => readonly string[];
+			compactBanner?: (width: number) => string;
 		} = {},
 	) {
 		super();
@@ -71,6 +73,7 @@ export class SessionHub extends Container {
 			options.title ??
 			`Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
 		this.#banner = options.banner;
+		this.#compactBanner = options.compactBanner;
 		this.#activate(this.#tabs.includes(initial) ? initial : this.#tabs[0]!);
 		if (id) this.#missing = !(initial === "Sessions" ? sessions.focusChild(id) : this.#jobs?.focusJob(id));
 		this.#unsubscribeJobs = observer?.onChange?.(() => {
@@ -331,8 +334,10 @@ export class SessionHub extends Container {
 			header = this.#headerLines(width);
 			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width);
 		} else {
+			const compactBanner = height >= 4 ? this.#compactBanner?.(Math.max(1, width - 1)) : undefined;
 			const tabsLine = this.#headerLines(width)[1] ?? "";
-			header = height >= 4 ? [tabsLine] : [];
+			const headerLine = compactBanner ? truncateToWidth(` ${clean(compactBanner)}`, width) : tabsLine;
+			header = height >= 4 ? [headerLine] : [];
 			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint(width)}`), width) : undefined;
 		}
 		const lines = [

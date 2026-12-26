@@ -31,7 +31,7 @@ interface FixtureOptions {
 	jobs?: JobsSnapshot;
 	withTasks?: boolean;
 	attachAgentDir?: string;
-	copyToClipboard?: (text: string) => void;
+	copyToClipboard?: (text: string) => unknown;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -467,7 +467,11 @@ test("manual transcript anchor survives new output and resize until G resumes fo
 
 test("hosted detail shows the attach command hint and copies it with a", async () => {
 	const copied: string[] = [];
-	const f = await fixture({ copyToClipboard: text => copied.push(text) });
+	const f = await fixture({
+		copyToClipboard: text => {
+			copied.push(text);
+		},
+	});
 	try {
 		f.focus("alpha");
 		await flush(6);
@@ -488,7 +492,9 @@ test("attach command quoting preserves an agent directory with spaces and quotes
 	const copied: string[] = [];
 	const f = await fixture({
 		attachAgentDir: "/tmp/gjc agent/it's",
-		copyToClipboard: text => copied.push(text),
+		copyToClipboard: text => {
+			copied.push(text);
+		},
 	});
 	try {
 		f.focus("alpha");
@@ -498,6 +504,44 @@ test("attach command quoting preserves an agent directory with spaces and quotes
 		);
 		f.hub.handleInput("a");
 		expect(copied).toEqual(["gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'"]);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("attach copy waits for clipboard delivery and reports SSH failures", async () => {
+	const pending: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
+	const f = await fixture({
+		copyToClipboard: () => {
+			const deferred = Promise.withResolvers<void>();
+			pending.push(deferred);
+			return deferred.promise;
+		},
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		f.hub.handleInput("a");
+		await flush();
+		expect(pending).toHaveLength(1);
+		const waiting = f.view(120, 36);
+		expect(waiting).toContain("Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent");
+		expect(waiting).not.toContain("(copied)");
+		pending[0]!.resolve();
+		await flush();
+		expect(f.view(120, 36)).toContain(
+			"Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent (copied)",
+		);
+
+		f.hub.handleInput("a");
+		await flush();
+		expect(pending).toHaveLength(2);
+		expect(f.view(120, 36)).not.toContain("(copied)");
+		pending[1]!.reject(new Error("ssh clipboard delivery failed"));
+		await flush();
+		const failed = f.view(120, 36);
+		expect(failed).toContain("Failed to copy attach command: ssh clipboard delivery failed");
+		expect(failed).not.toContain("(copied)");
 	} finally {
 		await f.dispose();
 	}

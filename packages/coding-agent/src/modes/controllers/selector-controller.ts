@@ -302,7 +302,7 @@ export class SelectorController {
 	constructor(
 		private ctx: InteractiveModeContext,
 		credentialAutoImportStateStore?: CredentialAutoImportStateStore,
-		private readonly clipboard: (text: string) => void = copyToClipboard,
+		private readonly clipboard: (text: string) => unknown = copyToClipboard,
 	) {
 		this.#credentialAutoImportStateStore = credentialAutoImportStateStore;
 		this.#smartRouting = createRoutingSettingsService({
@@ -2726,10 +2726,10 @@ export class SelectorController {
 					},
 					onAttach: sessionId => {
 						if (!isCanonicalSessionId(sessionId)) return;
-						this.clipboard(formatAttachCommand(sessionId, this.ctx.session.getSessionAgentDir()));
-						this.ctx.ui.requestRender();
+						return this.clipboard(formatAttachCommand(sessionId, this.ctx.session.getSessionAgentDir()));
 					},
 					attachAgentDir: this.ctx.session.getSessionAgentDir(),
+					requestRender: () => this.ctx.ui.requestRender(),
 				},
 			);
 			return { component: selector, focus: selector };

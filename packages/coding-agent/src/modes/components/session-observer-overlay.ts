@@ -201,6 +201,56 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			command: formatAttachCommand(child.sessionId, this.#attachAgentDir),
 		};
 	}
+	#attachNotice(hostState: string, display: string, suffix = ""): string {
+		return hostState === "open"
+			? `Attach from another terminal: ${display}${suffix}`
+			: `Child host is ${hostState}; once running, attach with: ${display}${suffix}`;
+	}
+	#attachFailure(error: unknown, display: string): string {
+		const message = error instanceof Error ? error.message : String(error);
+		return `Failed to copy attach command: ${message} — ${display}`;
+	}
+	#copyAttachCommand(hostState: string, command: string): void {
+		const display = formatAttachCommandAffordance(command);
+		const copy = this.#copyToClipboard;
+		if (!copy) {
+			this.#notice = this.#attachNotice(hostState, display);
+			this.#requestRender();
+			return;
+		}
+		const serial = ++this.#attachCopySerial;
+		let result: unknown;
+		try {
+			result = copy(command);
+		} catch (error) {
+			if (serial === this.#attachCopySerial) {
+				this.#notice = this.#attachFailure(error, display);
+				this.#requestRender();
+			}
+			return;
+		}
+		if (!result || typeof (result as PromiseLike<unknown>).then !== "function") {
+			if (serial === this.#attachCopySerial) {
+				this.#notice = this.#attachNotice(hostState, display, " (copied)");
+				this.#requestRender();
+			}
+			return;
+		}
+		this.#notice = this.#attachNotice(hostState, display, " (copying…)");
+		this.#requestRender();
+		void Promise.resolve(result).then(
+			() => {
+				if (serial !== this.#attachCopySerial) return;
+				this.#notice = this.#attachNotice(hostState, display, " (copied)");
+				this.#requestRender();
+			},
+			error => {
+				if (serial !== this.#attachCopySerial) return;
+				this.#notice = this.#attachFailure(error, display);
+				this.#requestRender();
+			},
+		);
+	}
 	attachActionHint(): string {
 		return this.#attachTarget() ? "a:attach  " : "";
 	}
@@ -251,7 +301,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#controlGate?: () => { allowed: boolean; reason?: string };
 	#attachHintEnabled = true;
 	#attachAgentDir = getAgentDir();
-	#copyToClipboard?: (text: string) => void;
+	#copyToClipboard?: (text: string) => unknown;
+	#attachCopySerial = 0;
 	readonly #backLabel: string;
 
 	constructor(
@@ -268,7 +319,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			backLabel?: string;
 			attachHint?: boolean;
 			attachAgentDir?: string;
-			copyToClipboard?: (text: string) => void;
+			copyToClipboard?: (text: string) => unknown;
 		} = {},
 	) {
 		// The option closures run during the base constructor's initial refresh,
@@ -1054,15 +1105,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (keyData === "a" && this.#attachHintEnabled) {
 			const target = this.#attachTarget();
 			if (target) {
-				const command = target.command;
-				const display = formatAttachCommandAffordance(command);
-				this.#copyToClipboard?.(command);
-				const suffix = this.#copyToClipboard ? " (copied)" : "";
-				this.#notice =
-					target.hostState === "open"
-						? `Attach from another terminal: ${display}${suffix}`
-						: `Child host is ${target.hostState}; once running, attach with: ${display}${suffix}`;
-				this.#requestRender();
+				this.#copyAttachCommand(target.hostState, target.command);
 				return;
 			}
 			const key = this.#selectedKey;

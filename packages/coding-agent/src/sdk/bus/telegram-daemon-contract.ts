@@ -335,8 +335,9 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * connection, replacing owners that only declare a client capability.
  * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
  * Generation 250 carries the attach operator-abort expectedSdkRunToken binding.
+ * Generation 251 merges current dev provider human-reply changes with the attach operator-abort token binding.
  */
-export const DAEMON_GENERATION = 250;
+export const DAEMON_GENERATION = 251;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
