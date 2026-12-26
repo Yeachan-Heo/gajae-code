@@ -3993,6 +3993,7 @@ describe("SDK preference controls", () => {
 			applied: false,
 			application: "committed-unapplied",
 		});
+		expect(result).not.toHaveProperty("committedVersion");
 		expect(f.session.sessionLifecycle.disposed).toBe(true);
 	});
 
@@ -5330,58 +5331,70 @@ describe("SDK preference controls", () => {
 		}
 	});
 
-	it("keeps an unset preserved thinking level distinct from an explicit off on resume", async () => {
-		const f = await fixture(true);
-		const alwaysOn: Model = {
-			...first,
-			id: "claude-opus-5-5",
-			name: "Always On Opus",
-			thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
-		};
-		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, alwaysOn]);
-		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, alwaysOn]);
-		f.settings.set("defaultThinkingLevel", Effort.High);
-		await f.settings.flush();
-		const manager = SessionManager.create(f.cwd, path.join(f.root, "thinking-sessions"));
-		manager.appendMessage({ role: "user", content: "fixture transcript", timestamp: 1 });
-		await manager.ensureOnDisk();
-		const session = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "fixture-key",
-				initialState: { model: first, systemPrompt: ["Test"], tools: [] },
-			}),
-			sessionManager: manager,
-			settings: f.settings,
-			modelRegistry: f.registry,
-			providerSessionId: "stable-sdk-fixture-id",
+	for (const reset of [false, true])
+		it(`restores inherited thinking instead of Off after ${reset ? "resetting Low" : "an unset selection"}`, async () => {
+			const f = await fixture(true);
+			const alwaysOn: Model = {
+				...first,
+				id: "claude-opus-5-5",
+				name: "Always On Opus",
+				thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
+			};
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, alwaysOn]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, alwaysOn]);
+			f.settings.set("defaultThinkingLevel", Effort.High);
+			await f.settings.flush();
+			const manager = SessionManager.create(f.cwd, path.join(f.root, "thinking-sessions"));
+			manager.appendMessage({ role: "user", content: "fixture transcript", timestamp: 1 });
+			await manager.ensureOnDisk();
+			const session = new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "fixture-key",
+					initialState: { model: first, systemPrompt: ["Test"], tools: [] },
+				}),
+				sessionManager: manager,
+				settings: f.settings,
+				modelRegistry: f.registry,
+				providerSessionId: "stable-sdk-fixture-id",
+			});
+			f.sessions.push(session);
+			expect(session.thinkingLevel).toBeUndefined();
+			if (reset) {
+				await session.setThinkingLevelForControl(ThinkingLevel.Low, false);
+				expect(session.thinkingLevel).toBe(Effort.Low);
+			}
+			await session.setModelTemporary(alwaysOn, reset ? ThinkingLevel.Inherit : undefined, {
+				persistAsSessionDefault: true,
+				cause: "user-selection",
+				preserveGlobalProfile: true,
+			});
+			expect(session.thinkingLevel).toBeUndefined();
+			const chainEntry = manager.getBranch().findLast(entry => entry.type === "configured_model_chain");
+			expect(chainEntry).toMatchObject({
+				identity: "session-local-preserved-global-profile",
+				entries: ["fixture/claude-opus-5-5"],
+			});
+			if (reset) {
+				expect(chainEntry?.selectionThinkingLevel).toBe(ThinkingLevel.Inherit);
+				expect(manager.getBranch().findLast(entry => entry.type === "thinking_level_change")?.thinkingLevel).toBe(
+					ThinkingLevel.Inherit,
+				);
+			} else {
+				expect(chainEntry !== undefined && "selectionThinkingLevel" in chainEntry).toBe(false);
+			}
+			const sessionFile = session.sessionFile;
+			if (!sessionFile) throw new Error("Expected durable session file");
+			await manager.flush();
+			const reopened = await reopenSession(f, sessionFile);
+			try {
+				expect(reopened.session.model).toMatchObject({ provider: "fixture", id: "claude-opus-5-5" });
+				expect(reopened.session.thinkingLevel).toBe(Effort.High);
+			} finally {
+				await reopened.session.dispose();
+				await reopened.manager.close();
+				await reopened.settings.close();
+			}
 		});
-		f.sessions.push(session);
-		expect(session.thinkingLevel).toBeUndefined();
-		await session.setModelTemporary(alwaysOn, undefined, {
-			persistAsSessionDefault: true,
-			cause: "user-selection",
-			preserveGlobalProfile: true,
-		});
-		expect(session.thinkingLevel).toBeUndefined();
-		const chainEntry = manager.getBranch().findLast(entry => entry.type === "configured_model_chain");
-		expect(chainEntry).toMatchObject({
-			identity: "session-local-preserved-global-profile",
-			entries: ["fixture/claude-opus-5-5"],
-		});
-		expect(chainEntry !== undefined && "selectionThinkingLevel" in chainEntry).toBe(false);
-		const sessionFile = session.sessionFile;
-		if (!sessionFile) throw new Error("Expected durable session file");
-		await manager.flush();
-		const reopened = await reopenSession(f, sessionFile);
-		try {
-			expect(reopened.session.model).toMatchObject({ provider: "fixture", id: "claude-opus-5-5" });
-			expect(reopened.session.thinkingLevel).toBe(Effort.High);
-		} finally {
-			await reopened.session.dispose();
-			await reopened.manager.close();
-			await reopened.settings.close();
-		}
-	});
 
 	it("does not treat a profile named like the preserved marker as a preserved pick", async () => {
 		const f = await fixture(true);

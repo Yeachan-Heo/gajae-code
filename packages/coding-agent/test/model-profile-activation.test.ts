@@ -606,6 +606,10 @@ describe("model profile activation", () => {
 			},
 		});
 		try {
+			fixture.manager.appendMessage({ role: "user", content: "fixture transcript", timestamp: 1 });
+			await fixture.manager.ensureOnDisk();
+			const file = fixture.manager.getSessionFile();
+			if (!file) throw new Error("Expected durable session file");
 			await expect(
 				fixture.session.setModelTemporary(model("provider-c", "default"), ThinkingLevel.Low, {
 					persistAsSessionDefault: true,
@@ -617,11 +621,19 @@ describe("model profile activation", () => {
 				cause: failure,
 			});
 			expect(fixture.session.sessionLifecycle.disposed).toBe(true);
-			expect(fixture.manager.buildSessionContext().models.default).toBe("provider-c/default");
-			const branch = fixture.manager.getBranch();
-			expect(branch.findLastIndex(entry => entry.type === "configured_model_chain")).toBeLessThan(
-				branch.findLastIndex(entry => entry.type === "model_change" && (entry.role ?? "default") === "default"),
-			);
+			await fixture.session.dispose();
+			const reopened = await SessionManager.open(file);
+			try {
+				expect(reopened.buildSessionContext().models.default).toBe("provider-c/default");
+				const branch = reopened.getBranch();
+				const chain = branch.findLastIndex(entry => entry.type === "configured_model_chain");
+				expect(chain).toBeGreaterThanOrEqual(0);
+				expect(chain).toBeLessThan(
+					branch.findLastIndex(entry => entry.type === "model_change" && (entry.role ?? "default") === "default"),
+				);
+			} finally {
+				await reopened.close();
+			}
 			expect(readDurableModelProfileOwnership(fixture.settings)).toMatchObject({
 				version: 0,
 				marker: { kind: "inherit" },

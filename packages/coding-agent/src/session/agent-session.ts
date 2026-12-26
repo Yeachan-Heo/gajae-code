@@ -30479,7 +30479,8 @@ export class AgentSession {
 				// on the previous selection.
 				const stage = await this.sessionManager.stageDefaultModelSelection(
 					`${model.provider}/${model.id}`,
-					preservedThinkingLevel,
+					// A reset needs an explicit inherit marker: null replays as Off.
+					preservedThinkingLevel ?? (this.thinkingLevel !== undefined ? ThinkingLevel.Inherit : undefined),
 					{
 						appendThinkingLevel: preservedThinkingLevel !== this.thinkingLevel,
 						appendTemporaryModelChange: false,
