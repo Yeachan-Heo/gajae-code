@@ -12,12 +12,13 @@ const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 
 describe("redactCrashSecrets precheck boundaries and parity", () => {
 	it("does not skip standalone option-shaped assignments or containers", () => {
-		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
-			for (const input of [
-				"--password=sample-value",
-				'-password="sample-value"',
-				'--password={"entry":"sample-value"}',
-			]) {
+		for (const input of [
+			"--password=sample-value",
+			'-password="sample-value"',
+			'--password={"entry":"sample-value"}',
+		]) {
+			expect(redactCrashSecretsV1(input)).toBe(redactCrashSecretsV1Frozen(input));
+			for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 				const output = redact(input);
 				expect(output).not.toContain("sample-value");
 				expect(output).toContain("«redacted»");
