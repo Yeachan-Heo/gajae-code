@@ -15562,6 +15562,7 @@ mod platform {
 		let snapshot = snapshot_acl(dacl, false).ok();
 		let mut inherited = 0u32;
 		if !dacl.is_null() {
+			// SAFETY: zero is a valid initialized representation for this output struct.
 			let mut information: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
 			let info_size =
 				u32::try_from(size_of::<ACL_SIZE_INFORMATION>()).expect("ACL info size fits u32");
