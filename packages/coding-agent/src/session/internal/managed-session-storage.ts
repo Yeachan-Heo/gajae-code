@@ -4746,6 +4746,7 @@ function publishManagedFileOrReceiptSync(
 			fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
 			0o600,
 		);
+		if (root) assertManagedDirectoryRoot(root);
 		secureFileDescriptor(staging, fd, "apply");
 		let offset = 0;
 		while (offset < bytes.byteLength) offset += fs.writeSync(fd, bytes, offset, bytes.byteLength - offset);
@@ -4761,8 +4762,10 @@ function publishManagedFileOrReceiptSync(
 			typeof target === "string"
 				? target
 				: replacementReceiptPath(parent, target.predecessor, publishedIdentity, "receipt-pending");
+		if (root) assertManagedDirectoryRoot(root);
 		outcome = classifyNativePublishOutcome(nativeSessionStorage().renameNoReplacePath(staging, destination));
 		if (renameFlagsUnsupported(outcome)) {
+			if (root) assertManagedDirectoryRoot(root);
 			// See publishManagedFileNoReplace: the staging link outlives this publication
 			// and is removed only after the secured descriptor is closed.
 			outcome = classifyNativePublishOutcome(nativeSessionStorage().linkNoReplacePath(staging, destination));

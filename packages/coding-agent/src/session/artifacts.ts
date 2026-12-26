@@ -11,6 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
+	exactRemoveDirectoryTree,
 	exactUnlink,
 	exactUnlinkDirect,
 	type NativeDirectoryTreeEntry,
@@ -28,6 +29,7 @@ import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import { artifactFileId, findArtifactFilename } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
+	type ManagedDirectoryRoot,
 	ManagedSessionDescendantStore,
 	ManagedTreeMoveOutcomeError,
 	managedDirectoryRoot,
@@ -181,7 +183,7 @@ export class ArtifactManager {
 	readonly #allocatedIds = new Set<string>();
 	readonly #savedFiles = new Set<string>();
 	#activeWrites = 0;
-	#issuedPathRoot?: fsSync.BigIntStats;
+	#issuedPathRoot?: ManagedDirectoryRoot;
 	readonly #publishingAttempts = new Map<string, ArtifactManager>();
 	readonly #reservations = new WeakMap<ArtifactManager, AttemptPublication[]>();
 	#stagingParent: ArtifactManager | undefined;
@@ -236,8 +238,8 @@ export class ArtifactManager {
 		const current = fsSync.lstatSync(directory, { bigint: true });
 		if (
 			!current.isDirectory() ||
-			current.dev !== this.#issuedPathRoot.dev ||
-			current.ino !== this.#issuedPathRoot.ino
+			canonicalFileId(current.dev) !== this.#issuedPathRoot.dev ||
+			canonicalFileId(current.ino) !== this.#issuedPathRoot.ino
 		)
 			throw new Error("artifact_staging_root_changed");
 	}
@@ -325,8 +327,7 @@ export class ArtifactManager {
 			const id = this.#takeCandidateBlock(1);
 			try {
 				const filename = this.#claimFilename(id);
-				if (this.#store) this.#store.publishNoReplaceSync(filename, new Uint8Array());
-				else publishManagedFileNoReplaceSync(path.join(this.#dir, filename), new Uint8Array());
+				this.#publishBytesSync(new Uint8Array(), filename);
 				return id;
 			} catch (error) {
 				if (!(error instanceof Error) || error.message !== "destination_conflict") throw error;
@@ -340,6 +341,14 @@ export class ArtifactManager {
 		await this.#publishBytes(Buffer.from(content, "utf8"), filename);
 	}
 
+	#publishBytesSync(bytes: Uint8Array, filename: string): void {
+		if (this.#store) this.#store.publishNoReplaceSync(filename, bytes);
+		else {
+			publishManagedFileNoReplaceSync(path.join(this.#dir, filename), bytes, this.#issuedPathRoot);
+			this.#assertPathRoot();
+		}
+	}
+
 	async #publishBytes(
 		bytes: Uint8Array,
 		filename: string,
@@ -351,16 +360,17 @@ export class ArtifactManager {
 			path.join(this.#dir, filename),
 			bytes,
 			this.#issuedPathRoot ? () => this.#assertPathRoot() : undefined,
-			this.#issuedPathRoot ? managedDirectoryRoot(this.#dir) : undefined,
+			this.#issuedPathRoot,
 			undefined,
 			onPublished,
 		);
 	}
 
 	#replaceAttemptBytes(filename: string, bytes: Uint8Array): void {
+		if (!this.#issuedPathRoot) throw new Error("artifact_staging_root_changed");
 		this.#assertPathRoot();
 		// Stage within the issued root; do not truncate an occupant of a reused name.
-		replaceManagedFileSync(path.join(this.#dir, filename), bytes, managedDirectoryRoot(this.#dir), "default", () =>
+		replaceManagedFileSync(path.join(this.#dir, filename), bytes, this.#issuedPathRoot, "default", () =>
 			this.#assertPathRoot(),
 		);
 	}
@@ -554,8 +564,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
-		if (this.#store) this.#store.publishNoReplaceSync(filename, bytes);
-		else publishManagedFileNoReplaceSync(path.join(this.#dir, filename), bytes);
+		this.#publishBytesSync(bytes, filename);
 		if (this.#stagingParent) this.#savedFiles.add(filename);
 	}
 
@@ -682,7 +691,7 @@ export class ArtifactManager {
 		// Every issuer must win the same directory name. deriveSubtree alone
 		// would adopt an empty directory created by a concurrent path writer.
 		let issued: NativeDirectoryTreeSnapshot | undefined;
-		let pathRoot: fsSync.BigIntStats | undefined;
+		let pathRoot: ManagedDirectoryRoot | undefined;
 		if (this.#store) {
 			if (fsSync.lstatSync(`${attemptDir}.removing`, { throwIfNoEntry: false }))
 				throw new Error("artifact_attempt_cleanup_pending");
@@ -718,10 +727,35 @@ export class ArtifactManager {
 			ensureManagedDirectory(parent);
 			// Capture authority before exposing the shared name. A failed rename
 			// does not authorize removing either path by name.
+			const parentRoot = managedDirectoryRoot(parent);
 			const temporary = fsSync.mkdtempSync(path.join(parent, ".issuing-"));
-			pathRoot = fsSync.lstatSync(temporary, { bigint: true });
-			if (!pathRoot.isDirectory()) throw new Error("unsafe_staged_artifact");
+			const initial = fsSync.lstatSync(temporary, { bigint: true });
+			if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
+			pathRoot = {
+				canonicalPath: path.join(parentRoot.canonicalPath, attemptId),
+				dev: canonicalFileId(initial.dev),
+				ino: canonicalFileId(initial.ino),
+			};
 			const outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, attemptDir));
+			if (mayCleanCurrentStaging(outcome)) {
+				// Never remove a reused or populated name. A filesystem without
+				// exact detach support must retain the private directory instead.
+				const { snapshot, ok } = snapshotDirectoryTree(temporary);
+				if (
+					ok &&
+					snapshot &&
+					snapshot.rootDev === String(pathRoot.dev) &&
+					snapshot.rootIno === String(pathRoot.ino) &&
+					snapshot.entries.every(entry => !entry.relativePath)
+				) {
+					const cleanup = exactRemoveDirectoryTree(temporary, snapshot, {
+						dev: parentRoot.dev,
+						ino: parentRoot.ino,
+					});
+					if (!cleanup.ok)
+						logger.warn("Private artifact issuance cleanup incomplete", { temporary, code: cleanup.code });
+				}
+			}
 			// mkdirat + renameat can overwrite an empty successor installed after
 			// mkdirat. Reject unsupported mounts before issuing any write authority.
 			if (
@@ -813,6 +847,11 @@ export class ArtifactManager {
 				seen.add(id);
 			}
 			manifest.push({ id, source: filename, name: filename });
+		}
+		// An ID reservation alone is not proof this attempt published its body.
+		for (const entry of manifest) {
+			if (entry.id !== undefined && !staging.#savedFiles.has(entry.source))
+				throw new Error("unmapped_staged_artifact");
 		}
 		const hasArtifacts = manifest.length > 0 || ids.length > 0;
 		if (hasArtifacts) await this.#ensureDir();
