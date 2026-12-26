@@ -2939,8 +2939,12 @@ function findCredentialContainerEnd(
 	// An unterminated container always consumes at least its opening character so the
 	// caller's scan position strictly advances.
 	const unclosedEnd = Math.max(Math.min(currentLineEnd(text, start, lineScan), limit), start + 1);
-	const delimiterScan = findEscapedQuoteDelimiter(text, start, limit, mode === "folded");
-	const escapedQuoteDelimiter = delimiterScan.value;
+	// Folded input may mix raw and serialized literals. Track each opening delimiter
+	// independently rather than inferring a serialization layer for the whole value.
+	const delimiterScan = mode === "folded" ? undefined : findEscapedQuoteDelimiter(text, start, limit);
+	const escapedQuoteDelimiter = delimiterScan?.value;
+	const preScanned = delimiterScan?.scanned ?? 0;
+	let quoteEscapeDepth = 0;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
 	for (let index = start + 1; index < limit; index++) {
@@ -2950,6 +2954,23 @@ function findCredentialContainerEnd(
 			while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
 			const backslashCount = backslashEnd - index + 1;
 			const nextCharacter = text[backslashEnd + 1];
+			if (
+				mode === "folded" &&
+				backslashCount % 2 === 1 &&
+				(nextCharacter === '"' || nextCharacter === "'" || nextCharacter === "`")
+			) {
+				if (quote === undefined) {
+					if (nextCharacter !== "'" || !isFoldedContraction(text, start, index, backslashEnd + 1)) {
+						quote = nextCharacter;
+						quoteEscapeDepth = backslashCount;
+					}
+				} else if (quote === nextCharacter && quoteEscapeDepth === backslashCount) {
+					quote = undefined;
+					quoteEscapeDepth = 0;
+				}
+				index = backslashEnd + 1;
+				continue;
+			}
 			// The opening escape run identifies this serialization layer; matching runs delimit strings.
 			if (
 				escapedQuoteDelimiter !== undefined &&
@@ -2965,7 +2986,7 @@ function findCredentialContainerEnd(
 			continue;
 		}
 		if (quote) {
-			if (character === quote) quote = undefined;
+			if (character === quote && quoteEscapeDepth === 0) quote = undefined;
 			continue;
 		}
 		if (mode === "folded" && character === "'" && isFoldedContraction(text, start, index)) continue;
@@ -2983,18 +3004,17 @@ function findCredentialContainerEnd(
 		else if (character === closing[closing.length - 1]) {
 			closing.pop();
 			if (closing.length === 0) {
-				return { value: index + 1, scanned: delimiterScan.scanned + (index + 1 - start) };
+				return { value: index + 1, scanned: preScanned + (index + 1 - start) };
 			}
 		}
 	}
-	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: delimiterScan.scanned + (limit - start) };
+	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: preScanned + (limit - start) };
 }
 
-// Both scans must skip the same apostrophes, or a contraction can hide an escaped
-// delimiter from the pre-scan. Byte prefixes like b's and rb'd still open literals.
-function isFoldedContraction(text: string, start: number, index: number): boolean {
+// Byte prefixes like b's and rb'd still open literals, even after a contraction.
+function isFoldedContraction(text: string, start: number, index: number, apostrophe = index): boolean {
 	const before = text.slice(Math.max(start, index - 3), index);
-	const after = text.slice(index + 1, index + 4);
+	const after = text.slice(apostrophe + 1, apostrophe + 4);
 	if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) return true;
 	if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
 	if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
@@ -3005,7 +3025,6 @@ function findEscapedQuoteDelimiter(
 	text: string,
 	start: number,
 	limit: number,
-	folded: boolean,
 ): BoundedScan<EscapedQuoteDelimiter | undefined> {
 	const closing = [text[start] === "[" ? "]" : "}"];
 	for (let index = start + 1; index < limit; index++) {
@@ -3021,7 +3040,6 @@ function findEscapedQuoteDelimiter(
 			index = nextCharacter !== undefined && backslashCount % 2 === 1 ? backslashEnd + 1 : backslashEnd;
 			continue;
 		}
-		if (folded && character === "'" && isFoldedContraction(text, start, index)) continue;
 		if (character === '"' || character === "'" || character === "`") {
 			return { value: undefined, scanned: index + 1 - start };
 		}

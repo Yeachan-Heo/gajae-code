@@ -533,6 +533,18 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 				expect(result).not.toContain("secondCanary");
 				expect(result).toEndWith(diagnostics);
 			}
+			for (const [open, close] of [
+				["don\\'t share, b's", "'"],
+				["b\\'one'two", "\\'"],
+				["b'one\\'two", "'"],
+				["'raw', b\\\"two", '\\"'],
+			] as const) {
+				const input = `password:\n  [\n    it's private, ${open}][\nError: secondCanary`;
+				expect(redact(input)).not.toContain("secondCanary");
+				const result = redact(`${input}${close}\n  ]\n${diagnostics}`);
+				expect(result).not.toContain("secondCanary");
+				expect(result).toEndWith(diagnostics);
+			}
 			for (const opener of ["b's", "rb'd", "br'll", "'m"]) {
 				const input = `password:\n  [\n    ${opener}]\nError: secondCanary`;
 				expect(redact(input)).not.toContain("secondCanary");
