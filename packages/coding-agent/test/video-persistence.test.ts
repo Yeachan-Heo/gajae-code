@@ -4,7 +4,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ToolResultMessage, UserMessage, VideoReadMediaWireOutput } from "@gajae-code/ai";
 import { formatSessionDumpText } from "@gajae-code/coding-agent/session/session-dump-format";
-import { SessionManager, type SessionMessageEntry } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	SessionManager,
+	SessionManagerTestHooks,
+	type SessionMessageEntry,
+	SessionTranscriptOversizedError,
+} from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, getBlobsDir, setAgentDir } from "@gajae-code/utils";
 
 const ORIGINAL_AGENT_DIR = getAgentDir();
@@ -523,6 +528,70 @@ describe("video_read session persistence", () => {
 			await reopened.close();
 		}
 	});
+
+	it("forks compacted sessions with >16 MiB persisted video_read audio and rejects same-size corruption", async () => {
+		isolateAgentDir();
+		const root = makeTempDir();
+		const sm = SessionManager.create(root, path.join(root, "sessions"));
+		const audio = `data:audio/wav;base64,${"A".repeat(16 * 1024 * 1024 + 1024)}`;
+		const resultId = sm.appendMessage(videoResultMessage([], audio));
+		const anchor = sm.appendMessage({ role: "user", content: "continue", timestamp: 2 });
+		sm.appendCompaction("summary", "short", anchor, 42);
+		await sm.ensureOnDisk();
+		await sm.flush();
+		const sessionFile = sm.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persisted session file");
+		await sm.close();
+
+		const persisted = await Bun.file(sessionFile).text();
+		expect(persisted).not.toContain("data:audio/");
+		expect(persisted.length).toBeLessThan(64 * 1024);
+		const blobHash = persisted.match(/blob:sha256:([0-9a-f]{64})/)?.[1];
+		if (!blobHash) throw new Error("Expected persisted audio blob reference");
+		const blobPath = path.join(getBlobsDir(), blobHash);
+		expect((await fs.promises.stat(blobPath)).size).toBeGreaterThan(16 * 1024 * 1024);
+
+		const expectForkedAudio = (manager: SessionManager): void => {
+			const entry = manager.getEntry(resultId);
+			if (entry?.type !== "message" || entry.message.role !== "toolResult")
+				throw new Error("Expected forked video result entry");
+			expectVideoOutput(entry.message.providerMetadata, [], audio);
+		};
+
+		const destination = SessionManager.explicitDestination(makeTempDir());
+		const captured = SessionManager.captureTranscriptStrict(sessionFile);
+		if (captured.kind !== "captured") throw new Error(captured.reason);
+		const fork = () => SessionManager.forkFrom(sessionFile, root, destination, undefined, undefined, "enabled");
+		const forkCaptured = () =>
+			SessionManager.forkFromCaptured(captured.snapshot, root, destination, undefined, "enabled");
+		const previousOverride = SessionManagerTestHooks.eagerHydrationMaxBytesOverride;
+		SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+		try {
+			const direct = await fork();
+			try {
+				expectForkedAudio(direct);
+			} finally {
+				await direct.close();
+			}
+			const fromCapture = await forkCaptured();
+			if (fromCapture.kind !== "forked") throw new Error(fromCapture.reason);
+			try {
+				expectForkedAudio(fromCapture.manager);
+			} finally {
+				await fromCapture.manager.close();
+			}
+
+			// Alter the final base64 byte, beyond the first hash chunk, without changing the size.
+			await using file = await fs.promises.open(blobPath, "r+");
+			await file.write("B", audio.length - 1);
+			expect((await file.stat()).size).toBe(audio.length);
+			await expect(fork()).rejects.toThrow(SessionTranscriptOversizedError);
+			await expect(forkCaptured()).resolves.toMatchObject({ kind: "error", reason: "oversized" });
+		} finally {
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = previousOverride;
+			captured.snapshot.close();
+		}
+	}, 30_000);
 
 	it("uses safe resident placeholders when video media blobs are missing", async () => {
 		isolateAgentDir();

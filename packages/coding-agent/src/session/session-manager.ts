@@ -25,6 +25,7 @@ import {
 	hasAdjacentPrivateThinkingBlocks,
 	markThinkingPrefixInvalidated,
 } from "@gajae-code/ai/core";
+import { MAX_VIDEO_MEDIA_BYTES } from "@gajae-code/ai/video-limits";
 import type * as native from "@gajae-code/natives";
 
 function nativeSessionManager(): typeof import("@gajae-code/natives") {
@@ -2412,21 +2413,28 @@ const MEMORY_GUARD_CHECKPOINT_FILE_MAX_BYTES = 128 * 1024 * 1024;
 const MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES = 4096;
 const MEMORY_GUARD_CHECKPOINT_BLOB_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
 
-function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set(), key?: string): Set<string> {
-	const addRef = (candidate: unknown): void => {
-		if (typeof candidate === "string" && parseBlobRef(candidate)) refs.add(candidate);
+const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
+
+function collectCheckpointBlobRefs(
+	value: unknown,
+	refs = new Map<string, number>(),
+	key?: string,
+): Map<string, number> {
+	const addRef = (candidate: unknown, limit = FORK_BLOB_VERIFY_MAX_BYTES): void => {
+		if (typeof candidate !== "string" || !parseBlobRef(candidate)) return;
+		// A shared reference must satisfy every use, including non-audio fields.
+		refs.set(candidate, Math.min(refs.get(candidate) ?? limit, limit));
 	};
 	if (Array.isArray(value)) {
 		for (const item of value) collectCheckpointBlobRefs(item, refs, key);
 		return refs;
 	}
 	if (!value || typeof value !== "object") return refs;
-	if (isRecord(value) && value.kind === "cold_spill" && typeof value.ref === "string" && parseBlobRef(value.ref))
-		refs.add(value.ref);
+	if (isRecord(value) && value.kind === "cold_spill") addRef(value.ref);
 	if (isImageBlock(value) && key === TEXT_CONTENT_KEY) addRef(value.data);
 	for (const field of MEDIA_URL_FIELDS) {
 		const ref = mediaUrlFieldValue(value, field);
-		if (ref !== undefined) addRef(ref);
+		if (ref !== undefined) addRef(ref, field === "audio_url" ? MAX_VIDEO_MEDIA_BYTES : FORK_BLOB_VERIFY_MAX_BYTES);
 	}
 	for (const [childKey, item] of Object.entries(value as Record<string, unknown>)) {
 		if (childKey === "data" && key !== TEXT_CONTENT_KEY) addRef(item);
@@ -2435,10 +2443,8 @@ function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set()
 	return refs;
 }
 
-const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
-
 function verifyForkBlobRefsBounded(value: unknown): boolean {
-	for (const ref of collectCheckpointBlobRefs(value)) {
+	for (const [ref, limit] of collectCheckpointBlobRefs(value)) {
 		const hash = parseBlobRef(ref);
 		if (!hash) return false;
 		const blobPath = path.join(getBlobsDir(), hash);
@@ -2446,7 +2452,7 @@ function verifyForkBlobRefsBounded(value: unknown): boolean {
 		try {
 			fd = fs.openSync(blobPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
 			const stat = fs.fstatSync(fd);
-			if (!stat.isFile() || stat.size > FORK_BLOB_VERIFY_MAX_BYTES) return false;
+			if (!stat.isFile() || stat.size > limit) return false;
 			const digest = crypto.createHash("sha256");
 			const chunk = Buffer.allocUnsafe(64 * 1024);
 			let offset = 0;
@@ -20706,7 +20712,7 @@ export class SessionManager {
 		const transcriptRelativePath = memoryGuardParticipantRelativePath(sessionId, "transcript.jsonl");
 		const blobRootRelativePath = memoryGuardParticipantRelativePath(sessionId, "blobs");
 		const blobManifestRelativePath = memoryGuardParticipantRelativePath(sessionId, "blob-manifest.json");
-		const refs = [...collectCheckpointBlobRefs(entries)].sort();
+		const refs = [...collectCheckpointBlobRefs(entries).keys()].sort();
 		if (refs.length > MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES)
 			throw new Error("memory_guard_checkpoint_blob_count_exceeded");
 		const blobManifestEntries: MemoryGuardCheckpointBlobManifestEntryV1[] = [];
@@ -27986,7 +27992,7 @@ export class SessionManager {
 			if (memoryGuardSha256Hex(blobData) !== entry.sha256) return { kind: "blocked", reason: "blob-hash-mismatch" };
 			checkpointBlobs.set(entry.sha256, Buffer.from(blobData));
 		}
-		for (const ref of collectCheckpointBlobRefs(transcriptEntries)) {
+		for (const ref of collectCheckpointBlobRefs(transcriptEntries).keys()) {
 			const hash = parseBlobRef(ref);
 			if (!hash || !checkpointBlobs.has(hash)) return { kind: "blocked", reason: "blob-manifest-mismatch" };
 		}
