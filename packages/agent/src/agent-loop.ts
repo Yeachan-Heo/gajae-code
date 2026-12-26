@@ -4830,9 +4830,29 @@ async function runLoopBody(
 			let attemptAdmission: AttemptToolAdmission | undefined;
 			let submittedPayloadTools: SubmittedPayloadTools | undefined;
 			let submittedPayloadToolChoice: unknown;
-			const captureSubmittedPayload = (payload: unknown): void => {
-				submittedPayloadTools = extractSubmittedPayloadTools(payload);
-				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
+			const captureSubmittedPayload: NonNullable<AgentLoopConfig["onPayloadObserved"]> = (
+				wirePayload,
+				_model,
+				_scope,
+				_signal,
+				admission,
+			) => {
+				if (admission) {
+					// The provider has already decoded canonical names. An unrelated custom
+					// wire alias must not claim a declaration or make it ambiguous.
+					submittedPayloadTools = {
+						names: new Set(admission.canonicalNames),
+						declarations: admission.canonicalNames.map(name => ({
+							kind: "exact",
+							canonicalName: name,
+							names: [name],
+						})),
+					};
+					submittedPayloadToolChoice = admission.toolChoice;
+					return;
+				}
+				submittedPayloadTools = extractSubmittedPayloadTools(wirePayload);
+				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(wirePayload);
 			};
 			const attemptTransaction = managedTransaction;
 			const recoveryAttempt = pendingRecovery;
@@ -6041,7 +6061,7 @@ async function streamAssistantResponse(
 	toolChoiceOverride?: { value: ToolChoice | undefined },
 	managedAttemptTransaction?: ManagedAttemptTransaction,
 	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
-	observeSubmittedPayload?: (payload: unknown) => void,
+	observeSubmittedPayload?: AgentLoopConfig["onPayloadObserved"],
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
