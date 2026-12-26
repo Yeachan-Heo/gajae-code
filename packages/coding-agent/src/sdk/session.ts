@@ -6503,7 +6503,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 			}).model;
 			if (!resolved) return undefined;
-			if (interruptedMaterialization && isImageOnlyModel(resolved)) return undefined;
+			if (isImageOnlyModel(resolved) || isCredentialPinBlocking(resolved.provider)) return undefined;
+			if (preferredCredentialProvider && resolved.provider !== preferredCredentialProvider) return undefined;
 			return resolved;
 		};
 		const savedChainSuccessors = (): readonly string[] => {
@@ -6516,9 +6517,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			selector: string,
 			api: Api,
 		): Promise<Model | undefined> => {
-			if (!candidate || isCredentialPinBlocking(candidate.provider)) return undefined;
-			if (preferredCredentialProvider && candidate.provider !== preferredCredentialProvider) return undefined;
-			let current = candidate;
+			if (!candidate) return undefined;
+			let current: Model | undefined = candidate;
 			if (!(await modelRegistry.hasCurrentModelEvidence(current, credentialSessionId))) {
 				if (!savedModelProviderMutationAllowed || savedModelCommitPending()) return undefined;
 				await modelRegistry.refreshProvider(current.provider, "online", credentialSessionId);
