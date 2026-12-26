@@ -12,6 +12,7 @@ import type {
 import {
 	bindManagedGcSessionRetirementTarget,
 	managedGcProtocolScopeInspectorForScope,
+	managedGcReceiptTargetMatches,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceiptReadOnly,
 	taskArtifactOwnerStorageContextForScope,
@@ -118,16 +119,6 @@ function sameTranscriptIdentity(left: SessionStorageFileIdentity, right: Session
 		left.size === right.size &&
 		left.mtimeNs === right.mtimeNs &&
 		left.sha256 === right.sha256
-	);
-}
-
-function sameManagedGcTarget(left: ManagedGcSessionRetirementTarget, right: ManagedGcSessionRetirementTarget): boolean {
-	return (
-		left.transcriptPath === right.transcriptPath &&
-		left.sessionId === right.sessionId &&
-		left.cwd === right.cwd &&
-		sameTranscriptIdentity(left.transcriptIdentity, right.transcriptIdentity) &&
-		util.isDeepStrictEqual(left.taskArtifactOwnerLocator, right.taskArtifactOwnerLocator)
 	);
 }
 
@@ -256,8 +247,9 @@ async function planSessionRetirement(
 				transcriptPath,
 			);
 			if (gcContinuationReceipt) {
-				if (!sameManagedGcTarget(gcContinuationReceipt, managedTarget))
+				if (!managedGcReceiptTargetMatches(continuation.managedScope, gcContinuationReceipt, managedTarget))
 					return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
+				ownerLocator = gcContinuationReceipt.taskArtifactOwnerLocator;
 				if (gcContinuationReceipt.artifactsRemoved) partialReceipt = gcContinuationReceipt;
 				ownerEvidence = gcContinuationReceipt.taskArtifactOwnerDeletionEvidence;
 				if (!ownerEvidence) return continuationRefusal("task_artifact_owner_continuation_evidence_missing");

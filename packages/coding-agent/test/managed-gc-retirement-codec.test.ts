@@ -183,6 +183,52 @@ describe("managed GC retirement codec", () => {
 		expect(() => managedGcRetirementIdentityValue({ ...encoded, size: Number.MAX_SAFE_INTEGER + 1 })).toThrow();
 	});
 
+	it("matches a rebound owner locator against a serial-renumbered target", () => {
+		const test = fixture();
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const oldLocator = parseTaskArtifactOwnerLocator({
+			...test.target.taskArtifactOwnerLocator,
+			directoryDev: "11",
+		});
+		if (!oldLocator) throw new Error("Missing fixture locator");
+		const newLocator = parseTaskArtifactOwnerLocator({ ...oldLocator, directoryDev: "12" });
+		if (!newLocator) throw new Error("Missing rebound locator");
+		const oldEvidence = immutableDeletionEvidence(
+			test.target.sessionId,
+			oldLocator,
+			{ dev: "11", ino: "5" },
+			{
+				...test.evidence.treeSnapshot,
+				rootDev: "11",
+				entries: test.evidence.treeSnapshot.entries.map(entry => ({ ...entry, dev: "11" })),
+			},
+			volume,
+		);
+		const target: ManagedGcSessionRetirementTarget = {
+			...test.target,
+			transcriptIdentity: { ...test.target.transcriptIdentity, dev: 12n },
+			taskArtifactOwnerLocator: newLocator,
+		};
+		const record = {
+			schemaVersion: 1,
+			state: "artifacts_removed",
+			scope: test.scopeDigest,
+			transcriptPath: target.transcriptPath,
+			sessionId: target.sessionId,
+			cwd: target.cwd,
+			transcriptIdentity: managedGcRetirementIdentityRecord({ ...test.target.transcriptIdentity, dev: 11n }),
+			taskArtifactOwnerDeletionEvidence: oldEvidence,
+			artifactsRemoved: true,
+		};
+		const receipt = parseManagedGcRetirementReceipt(record, test.scopeDigest, test.ownerContext, target, "win32", {
+			scopeVolumeGuid: volume,
+			transcriptVolumeGuid: volume,
+		});
+		expect(receipt.taskArtifactOwnerLocator.directoryDev).toBe("12");
+		expect(receipt.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe("12");
+		expect(receipt.taskArtifactOwnerDeletionEvidence.parentIdentity.dev).toBe("12");
+	});
+
 	it("rejects a Windows device-id substitution without a matching stable volume identity", () => {
 		const test = fixture();
 		const changedDev = wire(test, "prepared");

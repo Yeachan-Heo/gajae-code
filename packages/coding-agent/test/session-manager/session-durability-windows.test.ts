@@ -3,7 +3,7 @@ import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
+import type { NativeDirectoryTreeSnapshot, NativeExactUnlinkResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
 import {
 	bindManagedCandidateDigest,
@@ -956,7 +956,7 @@ describe("managed session Windows durability", () => {
 			});
 			const restore = vi.spyOn(native, "exactRestore").mockImplementation((source, destination) => {
 				syncFs.renameSync(source, destination);
-				return { ok: true } as ReturnType<typeof native.exactRestore>;
+				return { ok: true } as NativeExactUnlinkResult;
 			});
 			try {
 				expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
@@ -967,7 +967,7 @@ describe("managed session Windows durability", () => {
 				if (!current) throw new Error("Missing bound legacy candidate");
 				restorePreparedArtifactRoot(scope, current);
 				expect(syncFs.existsSync(interrupted.artifacts)).toBe(true);
-				expect(syncFs.readFileSync(path.join(interrupted.artifacts, "payload.txt"), "utf8")).toBe("authoritative");
+				expect(await Bun.file(path.join(interrupted.artifacts, "payload.txt")).text()).toBe("authoritative");
 			} finally {
 				open.mockRestore();
 				lstat.mockRestore();

@@ -243,14 +243,12 @@ export function parseManagedGcRetirementReceipt(
 	} catch {
 		throw new Error("task_artifact_owner_continuation_evidence_corrupt");
 	}
-	if (evidence.sessionId !== target.sessionId || JSON.stringify(evidence.locator) !== JSON.stringify(targetLocator))
-		throw new Error("task_artifact_owner_continuation_locator_mismatch");
 	const persistedEvidence = evidence;
 	const evidenceRebound = reboundWindowsDev && persistedEvidence.volumeGuid !== undefined;
 	if (evidenceRebound) {
 		try {
 			evidence = rebindTaskArtifactOwnerDeletionEvidence(
-				evidence,
+				persistedEvidence,
 				identity.dev,
 				normalizedTargetIdentity.dev,
 				platform,
@@ -260,6 +258,8 @@ export function parseManagedGcRetirementReceipt(
 			throw new Error("task_artifact_owner_continuation_evidence_corrupt");
 		}
 	}
+	if (evidence.sessionId !== target.sessionId || JSON.stringify(evidence.locator) !== JSON.stringify(targetLocator))
+		throw new Error("task_artifact_owner_continuation_locator_mismatch");
 	const rebindContinuation = (
 		continuation: TaskArtifactOwnerRetirementContinuation,
 	): TaskArtifactOwnerRetirementContinuation => {

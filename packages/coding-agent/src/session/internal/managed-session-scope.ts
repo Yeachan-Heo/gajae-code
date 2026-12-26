@@ -2320,7 +2320,10 @@ function sameManagedGcTarget(left: ManagedGcSessionRetirementTarget, right: Mana
 		util.isDeepStrictEqual(left.taskArtifactOwnerLocator, right.taskArtifactOwnerLocator)
 	);
 }
-function rebindWindowsRetirementTarget<T extends ManagedGcSessionRetirementTarget>(scope: ManagedScope, target: T): T {
+function rebindWindowsRetirementTarget(
+	scope: ManagedScope,
+	target: ManagedGcSessionRetirementReceipt,
+): ManagedGcSessionRetirementReceipt {
 	if (managedScopePlatform(scope) !== "win32") return target;
 	let live: ManagedGcSessionRetirementTarget;
 	try {
@@ -2330,12 +2333,7 @@ function rebindWindowsRetirementTarget<T extends ManagedGcSessionRetirementTarge
 		throw error;
 	}
 	if (sameManagedGcTarget(live, target)) return target;
-	if (
-		live.transcriptPath !== target.transcriptPath ||
-		live.sessionId !== target.sessionId ||
-		live.cwd !== target.cwd ||
-		!util.isDeepStrictEqual(live.taskArtifactOwnerLocator, target.taskArtifactOwnerLocator)
-	)
+	if (live.transcriptPath !== target.transcriptPath || live.sessionId !== target.sessionId || live.cwd !== target.cwd)
 		throw new Error("task_artifact_owner_continuation_transcript_replaced");
 	const scopeIdentity = managedDirectoryIdentityForScope(scope);
 	const transcriptVolumeGuid = windowsVolumeGuidForDirectory(
@@ -2353,17 +2351,92 @@ function rebindWindowsRetirementTarget<T extends ManagedGcSessionRetirementTarge
 		live.transcriptIdentity.sha256 !== target.transcriptIdentity.sha256
 	)
 		throw new Error("task_artifact_owner_continuation_transcript_replaced");
-	return { ...target, transcriptIdentity: live.transcriptIdentity };
+	const persistedEvidence = target.taskArtifactOwnerDeletionEvidence;
+	const persistedDevice = canonicalPersistedDeviceId(
+		BigInt(persistedEvidence.locator.directoryDev),
+		managedScopePlatform(scope),
+	);
+	const liveDevice = canonicalPersistedDeviceId(live.transcriptIdentity.dev, managedScopePlatform(scope));
+	let evidence = persistedEvidence;
+	if (persistedDevice !== liveDevice) {
+		try {
+			evidence = rebindTaskArtifactOwnerDeletionEvidence(
+				persistedEvidence,
+				persistedDevice,
+				liveDevice,
+				managedScopePlatform(scope),
+				scopeIdentity.volumeGuid,
+			);
+		} catch {
+			throw new Error("task_artifact_owner_continuation_evidence_mismatch");
+		}
+	}
+	if (
+		!util.isDeepStrictEqual(live.taskArtifactOwnerLocator, persistedEvidence.locator) &&
+		!util.isDeepStrictEqual(live.taskArtifactOwnerLocator, evidence.locator)
+	)
+		throw new Error("task_artifact_owner_continuation_transcript_replaced");
+	return {
+		...target,
+		transcriptIdentity: live.transcriptIdentity,
+		taskArtifactOwnerLocator: evidence.locator,
+		taskArtifactOwnerDeletionEvidence: evidence,
+	};
+}
+
+function sameManagedGcTargetWithWindowsLocatorRebind(
+	scope: ManagedScope,
+	live: ManagedGcSessionRetirementTarget,
+	receipt: ManagedGcSessionRetirementReceipt,
+): boolean {
+	if (managedScopePlatform(scope) !== "win32") return false;
+	if (
+		live.transcriptPath !== receipt.transcriptPath ||
+		live.sessionId !== receipt.sessionId ||
+		live.cwd !== receipt.cwd ||
+		!sameIdentity(live.transcriptIdentity, receipt.transcriptIdentity)
+	)
+		return false;
+	const scopeIdentity = managedDirectoryIdentityForScope(scope);
+	if (scopeIdentity.volumeGuid === undefined) return false;
+	const transcriptVolumeGuid = windowsVolumeGuidForDirectory(
+		path.dirname(receipt.transcriptPath),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	if (transcriptVolumeGuid !== scopeIdentity.volumeGuid) return false;
+	const evidenceVolumeGuid = receipt.taskArtifactOwnerDeletionEvidence.volumeGuid;
+	if (
+		evidenceVolumeGuid === undefined ||
+		windowsVolumeGuidFromCanonicalPath(evidenceVolumeGuid) !== scopeIdentity.volumeGuid
+	)
+		return false;
+	const liveLocator = live.taskArtifactOwnerLocator;
+	const receiptLocator = receipt.taskArtifactOwnerLocator;
+	return (
+		liveLocator.schemaVersion === receiptLocator.schemaVersion &&
+		liveLocator.ownerId === receiptLocator.ownerId &&
+		liveLocator.directoryIno === receiptLocator.directoryIno &&
+		liveLocator.directoryDev !== receiptLocator.directoryDev
+	);
+}
+
+/** Match one live transcript target against a verified GC continuation receipt. */
+export function managedGcReceiptTargetMatches(
+	scope: ManagedScope,
+	receipt: ManagedGcSessionRetirementReceipt,
+	live: ManagedGcSessionRetirementTarget,
+): boolean {
+	return sameManagedGcTarget(live, receipt) || sameManagedGcTargetWithWindowsLocatorRebind(scope, live, receipt);
 }
 
 function assertManagedGcTranscriptUnchangedOrAbsent(
 	scope: ManagedScope,
-	target: ManagedGcSessionRetirementTarget,
+	target: ManagedGcSessionRetirementReceipt,
 	allowAbsent: boolean,
 ): void {
 	try {
 		const current = bindManagedGcSessionRetirementTarget(scope, target.transcriptPath);
-		if (!sameManagedGcTarget(current, target))
+		if (!sameManagedGcTarget(current, target) && !sameManagedGcTargetWithWindowsLocatorRebind(scope, current, target))
 			throw new Error("task_artifact_owner_continuation_transcript_replaced");
 	} catch (error) {
 		if (allowAbsent && hasFsCode(error, "ENOENT")) return;
@@ -4592,27 +4665,38 @@ function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: Retired
 	if (target.volumeGuid === undefined) return target;
 	const scopeIdentity = managedDirectoryIdentityForScope(scope);
 	if (scopeIdentity.volumeGuid === undefined || scopeIdentity.volumeGuid !== target.volumeGuid) return target;
-	let observed: ManagedFileSnapshot;
+	const transcriptDirectory = path.dirname(target.path);
+	let directoryStat: fs.BigIntStats;
 	try {
-		observed = captureManagedFileNoFollow(target.path);
-	} catch (error) {
-		if (hasFsCode(error, "ENOENT")) return target;
+		directoryStat = fs.lstatSync(transcriptDirectory, { bigint: true });
+	} catch {
 		return target;
 	}
-	const volumeGuid = windowsVolumeGuidForDirectory(
-		path.dirname(target.path),
+	if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) return target;
+	const directoryIdentity = captureManagedDirectoryIdentity(
+		transcriptDirectory,
+		directoryStat,
+		managedScopePlatform(scope),
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
-	if (
-		volumeGuid !== target.volumeGuid ||
-		observed.identity.ino !== target.identity.ino ||
-		observed.identity.size !== target.identity.size ||
-		observed.identity.mtimeNs !== target.identity.mtimeNs ||
-		observed.identity.sha256 !== target.identity.sha256
-	)
-		return target;
-	if (observed.identity.dev === target.identity.dev) return target;
-	return { ...target, identity: { ...target.identity, dev: observed.identity.dev } };
+	if (directoryIdentity.volumeGuid !== target.volumeGuid) return target;
+	let observedDev: bigint;
+	try {
+		const observed = captureManagedFileNoFollow(target.path);
+		if (
+			observed.identity.ino !== target.identity.ino ||
+			observed.identity.size !== target.identity.size ||
+			observed.identity.mtimeNs !== target.identity.mtimeNs ||
+			observed.identity.sha256 !== target.identity.sha256
+		)
+			return target;
+		observedDev = observed.identity.dev;
+	} catch (error) {
+		if (!hasFsCode(error, "ENOENT")) return target;
+		observedDev = directoryIdentity.dev;
+	}
+	if (observedDev === target.identity.dev) return target;
+	return { ...target, identity: { ...target.identity, dev: observedDev } };
 }
 
 type CleanupArtifactsRemovedEvidence = { retainedArtifactsRootPath?: string };
@@ -6961,7 +7045,7 @@ export async function prepareManagedSessionScopeForWrite(
 async function acquireManagedOperationLocks(
 	locksDirectory: string,
 	names: readonly (string | undefined)[],
-	root: ReturnType<typeof scopeRoot>,
+	root: ManagedDirectoryRoot,
 ): Promise<ManagedStorageLock> {
 	const unique = [...new Set(names.filter((name): name is string => name !== undefined))].sort();
 	if (unique.length === 0) throw new Error("invalid_request");
