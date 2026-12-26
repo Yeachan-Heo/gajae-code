@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import { ArtifactManager } from "../src/session/artifacts";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -63,7 +64,9 @@ it("preserves the first failed discard instead of reporting success with staging
 	const attempt = new ArtifactManager(path.join(parent.dir, "explicit")).createAttemptStaging("candidate");
 	await attempt.replaceNamed("worker.md", "preserved");
 	const error = Object.assign(new Error("removal denied"), { code: "EACCES" });
-	const remove = vi.spyOn(fs, "rename").mockRejectedValueOnce(error);
+	const remove = vi.spyOn(native, "exactUnlink").mockImplementationOnce(() => {
+		throw error;
+	});
 	try {
 		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);
 		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);

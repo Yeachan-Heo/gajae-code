@@ -10,7 +10,13 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
+import {
+	exactUnlink,
+	exactUnlinkDirect,
+	type NativeDirectoryTreeSnapshot,
+	snapshotDirectoryTree,
+} from "@gajae-code/natives";
+import { logger } from "@gajae-code/utils";
 import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import { artifactFileId, findArtifactFilename } from "./artifact-filename";
@@ -24,10 +30,6 @@ import {
 } from "./internal/managed-session-storage";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
-
-type AttemptInventory =
-	| NativeDirectoryTreeSnapshot
-	| { name: string; dev: bigint; ino: bigint; size: bigint; ctimeNs: bigint; mtimeNs: bigint }[];
 
 export interface ManagedOutputGeneration {
 	outputFilename: string;
@@ -481,7 +483,7 @@ export class ArtifactManager {
 	/**
 	 * Reserve an artifact ID without exposing a writable managed pathname.
 	 *
-	 * A managed store returns only the ID, for callers that publish by ID through
+	 * Managed stores and attempts return only the ID, for callers that publish by ID through
 	 * the store; `SessionManager.allocateArtifactPath` does not hand such an ID to
 	 * path-writing tools. Use `save` for terminally published artifact content.
 	 */
@@ -490,8 +492,18 @@ export class ArtifactManager {
 		await this.#ensureDir();
 		const id = String(await this.#claimIdBlock(1));
 		this.#allocatedIds.add(id);
-		if (this.#store) return { id };
+		if (this.#store || this.#stagingParent) return { id };
 		return { id, path: path.join(this.#dir, this.#filename(id, toolType)) };
+	}
+
+	/** Publish without yielding after the session's final lifecycle check. */
+	publishAllocatedSync(id: string, toolType: string, bytes: Uint8Array): void {
+		using _write = this.#beginWrite();
+		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
+		const filename = this.#filename(id, toolType);
+		if (this.#store) this.#store.publishNoReplaceSync(filename, bytes);
+		else publishManagedFileNoReplaceSync(path.join(this.#dir, filename), bytes);
+		if (this.#stagingParent) this.#savedFiles.add(filename);
 	}
 
 	/**
@@ -566,21 +578,21 @@ export class ArtifactManager {
 		});
 	}
 
-	#pathInventory(directory = this.#dir) {
-		this.#assertPathRoot(directory);
-		return fsSync
-			.readdirSync(directory)
-			.sort()
-			.map(name => {
-				const stat = fsSync.lstatSync(path.join(directory, name), { bigint: true });
-				if (!stat.isFile() || !isSafeFilename(name)) throw new Error("unsafe_staged_artifact");
-				const { dev, ino, size, ctimeNs, mtimeNs } = stat;
-				return { name, dev, ino, size, ctimeNs, mtimeNs };
-			});
-	}
-
-	#inventory() {
-		return this.#store ? this.#store.captureTree("") : this.#pathInventory();
+	#inventory(directory = this.#dir): NativeDirectoryTreeSnapshot {
+		if (this.#store) return this.#store.captureTree("");
+		const result = snapshotDirectoryTree(directory);
+		if (!result.ok || !result.snapshot) throw new Error(result.code ?? "unsafe_staged_artifact");
+		const tree = result.snapshot;
+		if (tree.rootDev !== String(this.#issuedPathRoot?.dev) || tree.rootIno !== String(this.#issuedPathRoot?.ino))
+			throw new Error("artifact_staging_root_changed");
+		if (
+			tree.entries.some(
+				entry =>
+					entry.relativePath && (entry.kind !== "file" || !isSafeFilename(entry.relativePath) || !entry.sha256),
+			)
+		)
+			throw new Error("unsafe_staged_artifact");
+		return tree;
 	}
 
 	async #readAttemptFile(source: string): Promise<Uint8Array> {
@@ -622,7 +634,12 @@ export class ArtifactManager {
 				throw new Error("artifact_attempt_cleanup_pending");
 			const temporary = `.staging/.issuing-${randomUUID()}`;
 			const root = this.#store.ensureDirectory(temporary);
-			const empty = this.#store.captureTree(temporary);
+			let empty: NativeDirectoryTreeSnapshot;
+			try {
+				empty = this.#store.captureTree(temporary);
+			} catch (cause) {
+				throw new Error(`Unverified staging directory retained at ${temporary}`, { cause });
+			}
 			if (
 				empty.rootDev !== String(root.dev) ||
 				empty.rootIno !== String(root.ino) ||
@@ -700,11 +717,7 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		const files = await staging.listFiles();
 		const inventory = staging.#inventory();
-		const names = new Set(
-			Array.isArray(inventory)
-				? inventory.map(file => file.name)
-				: inventory.entries.map(entry => entry.relativePath),
-		);
+		const names = new Set(inventory.entries.map(entry => entry.relativePath));
 		names.delete("");
 		if (files.length !== names.size || files.some(name => !names.has(name)))
 			throw new Error("artifact_staging_inventory_changed");
@@ -813,14 +826,14 @@ export class ArtifactManager {
 		await this.#retireAttempt();
 	}
 
-	#retireAttempt(inventory?: AttemptInventory): Promise<void> {
+	#retireAttempt(inventory?: NativeDirectoryTreeSnapshot): Promise<void> {
 		// The path may be reused after detachment. Never reopen it on a second
 		// discard, and never turn a failed retirement into a successful one.
 		this.#retirement ??= Promise.resolve().then(() => this.#removeAttempt(inventory));
 		return this.#retirement;
 	}
 
-	async #removeAttempt(inventory?: AttemptInventory): Promise<void> {
+	async #removeAttempt(inventory?: NativeDirectoryTreeSnapshot): Promise<void> {
 		if (this.#store) {
 			// Only an attempt manager owns a managed subtree that it may retire. A
 			// normal manager's store is borrowed by this cleanup method and its root
@@ -853,28 +866,59 @@ export class ArtifactManager {
 				this.#store.close();
 			}
 		} else {
-			const expected = this.#pathInventory();
+			const expected = this.#inventory();
 			if (inventory && !isDeepStrictEqual(expected, inventory))
 				throw new Error("artifact_staging_inventory_changed");
-			// A previously returned allocatePath may still be writable. Detach first,
-			// then validate the actual detached contents before removing any files.
-			const custody = await fs.mkdtemp(path.join(path.dirname(this.#dir), ".retiring-"));
-			const detached = path.join(custody, "attempt");
-			try {
-				await fs.rename(this.#dir, detached);
-			} catch (error) {
-				try {
-					await fs.rmdir(custody);
-				} catch (cleanup) {
-					throw new AggregateError([error, cleanup], "Artifact detachment and cleanup failed");
-				}
-				throw error;
-			}
-			if (!isDeepStrictEqual(this.#pathInventory(detached), expected))
+			const root = expected.entries.find(entry => entry.relativePath === "");
+			if (!root) throw new Error("unsafe_staged_artifact");
+			const parent = fsSync.lstatSync(path.dirname(this.#dir), { bigint: true });
+			const result = exactUnlink(this.#dir, {
+				directory: true,
+				dev: BigInt(root.dev),
+				ino: BigInt(root.ino),
+				size: BigInt(root.size),
+				mtimeNs: BigInt(root.mtimeNs),
+				parentDev: parent.dev,
+				parentIno: parent.ino,
+				quarantineName: `.retiring-${randomUUID()}`,
+			});
+			if (!result.ok || !result.detachedPath) throw new Error(result.code ?? "artifact_staging_root_changed");
+			const detached = result.detachedPath;
+			const files = expected.entries.filter(entry => entry.relativePath);
+			// Directory rename changes its ctime; every child must still be the exact generation captured above.
+			if (
+				!isDeepStrictEqual(
+					this.#inventory(detached).entries.filter(entry => entry.relativePath),
+					files,
+				)
+			)
 				throw new Error("artifact_staging_inventory_changed");
-			for (const file of expected) await fs.unlink(path.join(detached, file.name));
-			await fs.rmdir(detached);
-			await fs.rmdir(custody);
+			// Once detached and validated, debris cleanup cannot revoke publication.
+			// Never delete a changed child by name or recursively consume a late file.
+			try {
+				for (const file of files) {
+					const pathname = path.join(detached, file.relativePath);
+					// The direct primitive checks its input both before and after its own
+					// quarantine rename. That rename changes ctime, so check it here only.
+					if (fsSync.lstatSync(pathname, { bigint: true }).ctimeNs !== BigInt(file.ctimeNs))
+						throw new Error("artifact_staging_inventory_changed");
+					const removed = exactUnlinkDirect(pathname, {
+						dev: BigInt(file.dev),
+						ino: BigInt(file.ino),
+						nlink: 1n,
+						size: BigInt(file.size),
+						parentDev: BigInt(root.dev),
+						parentIno: BigInt(root.ino),
+						mtimeNs: BigInt(file.mtimeNs),
+						sha256: file.sha256,
+						quarantineName: `.removing-${randomUUID()}`,
+					});
+					if (!removed.ok) throw new Error(removed.code ?? "artifact_staging_cleanup_failed");
+				}
+				await fs.rmdir(detached);
+			} catch (error) {
+				logger.warn("Detached artifact attempt retained for cleanup", { detached, error: String(error) });
+			}
 		}
 		this.#dirCreated = false;
 	}
