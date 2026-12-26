@@ -4881,10 +4881,14 @@ describe("ModelRegistry", () => {
 
 		test("unpinned Copilot discovery uses the session's prospective dispatch row", async () => {
 			const provider = "github-copilot";
-			await authStorage.set(provider, [account("first"), account("second")]);
+			const baseUrl = "https://api.githubcopilot.com";
+			await authStorage.set(provider, [
+				account("first"),
+				{ ...account("second"), origin: baseUrl, enterpriseUrl: "two.example.test" },
+			]);
 			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
 			const scopes = ["scope-a", "scope-b"];
-			const rows = scopes.map(scope => authStorage.getProspectiveCredentialRowId(provider, scope));
+			const rows = scopes.map(scope => authStorage.getProspectiveCredentialRowId(provider, scope, { baseUrl }));
 			expect(rows[0]).not.toBe(rows[1]);
 			const probes: string[] = [];
 			using _hook = hookFetch((input, init) => {
@@ -4899,9 +4903,11 @@ describe("ModelRegistry", () => {
 			expect(availableCopilotModels(registry, "scope-b").some(row => row.id === "only-first")).toBe(false);
 			await registry.refreshProvider(provider, "online-if-uncached", "scope-b");
 			expect(probes).toEqual(["only-first", "only-second"]);
-			expect(availableCopilotModels(registry, "scope-b").map(row => row.id)).toEqual(["only-second"]);
-			await registry.getApiKeyForProvider(provider, "scope-b");
-			expect(authStorage.getSessionCredentialRowId(provider, "scope-b")).toBe(rows[1]);
+			const models = availableCopilotModels(registry, "scope-b");
+			expect(models.map(row => row.id)).toEqual(["only-second"]);
+			const dispatch = await registry.getApiKeyWithCredentialRowId(models[0]!, "scope-b");
+			expect(dispatch.credentialRowId).toBe(rows[1]);
+			expect(JSON.parse(dispatch.apiKey!).enterpriseUrl).toBe("two.example.test");
 		});
 
 		test("Copilot accounts sharing a token cannot reuse an enterprise host's catalog", async () => {

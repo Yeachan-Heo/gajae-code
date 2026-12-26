@@ -7082,7 +7082,12 @@ export class ModelRegistry {
 			const result = await manager.refresh(refreshStrategy);
 			const liveBaseUrl = this.#getProviderBaseUrlForDiscovery(options.providerId);
 			const models = result.models.map(model => {
-				const baseUrl = this.#restoreLiveDiscoveryBaseUrl(model.baseUrl, liveBaseUrl);
+				// Copilot login binds the credential to the configured API origin. The
+				// transport derives its enterprise host from that credential after lookup.
+				const baseUrl =
+					options.providerId === "github-copilot" && credentialRowId !== undefined
+						? this.#stripUrlUserinfo(liveBaseUrl)
+						: this.#restoreLiveDiscoveryBaseUrl(model.baseUrl, liveBaseUrl);
 				return {
 					...(model.provider === options.providerId ? model : { ...model, provider: options.providerId }),
 					...(baseUrl !== model.baseUrl ? { baseUrl } : {}),
