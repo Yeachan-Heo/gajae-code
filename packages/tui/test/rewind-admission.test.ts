@@ -178,6 +178,46 @@ describe("rewind admission review cases", () => {
 		}
 	});
 
+	for (const size of [1, 2, 3, 14]) {
+		it(`keeps displaced body rows when resizing with ${size} unsummarized preview rows`, async () => {
+			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			const body = rows("body", 60);
+			const footer = { render: () => ["status", "editor"], invalidate() {} };
+			let live = false;
+			let output: string[] = [];
+			let reply: string[] = [];
+			tui.addChild({ render: () => body, invalidate() {} });
+			tui.addChild({ render: () => output, isTranscriptSettled: () => !live, invalidate() {} });
+			tui.addChild({ render: () => reply, invalidate() {} });
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+			const paint = async () => {
+				tui.requestRender();
+				await term.waitForRender();
+			};
+			try {
+				tui.start();
+				await term.waitForRender();
+				live = true;
+				output = rows("pending", size);
+				await paint();
+				tui.prepareViewportAnchorForTranscriptRebuild();
+				term.resize(40, 8);
+				await paint();
+				live = false;
+				output = rows("done", 2);
+				await paint();
+				reply = rows("reply", 24);
+				await paint();
+				const all = term.getScrollBuffer().map(line => line.trimEnd());
+				expect(all.filter(line => /^(body|done|reply)-/.test(line))).toEqual([...body, ...output, ...reply]);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const { anchored, heights, append, sameFrame, shrink, resize } of [
 		{ anchored: true, heights: [1, 2], append: 0 },
 		{ anchored: false, heights: [1, 2], append: 0 },

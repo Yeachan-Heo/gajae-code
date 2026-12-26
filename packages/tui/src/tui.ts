@@ -5994,7 +5994,9 @@ export class TUI extends Container {
 					this.#livePreviewStart ?? this.#manualTranscriptLineCount - previousLeading,
 					hardwareCursorRow + 1 - height - previousLeading,
 				);
-				if (displacedTop > this.#nativeScrollbackViewportTop) {
+				// A preview filling the screen displaces no settled rows. Its
+				// start is not evidence that the hidden body entered history.
+				if (displacedTop > prevViewportTop - previousLeading && displacedTop > this.#nativeScrollbackViewportTop) {
 					this.#nativeScrollbackViewportTop = displacedTop;
 					if (wasLiveTailActive) this.#liveTailBaselineViewportTop = displacedTop;
 					this.#partialLaneRow = undefined;
@@ -6854,7 +6856,10 @@ export class TUI extends Container {
 			const top = Math.max(0, newLines.length - height);
 			if (
 				preview &&
-				preview.backed !== false &&
+				// If settled rows are still visible above an unsummarized preview,
+				// admit the preceding body before a resize can scroll that visible
+				// range into history out of order. Never admit the preview itself.
+				(preview.backed !== false || top < preview.start) &&
 				!widthChanged &&
 				!heightChanged &&
 				!this.overlayStack.length &&
