@@ -193,7 +193,8 @@ export class ArtifactManager {
 		},
 	) {
 		this.#store = typeof target === "string" ? undefined : target;
-		this.#dir = typeof target === "string" ? target : target.dir;
+		// Bind the parent to the same working directory as its attempts, including rollback.
+		this.#dir = typeof target === "string" ? path.resolve(target) : target.dir;
 		this.#attemptId = options?.attemptId;
 		this.#stagingParentStore = options?.stagingParentStore;
 		this.#stagingRelativePath = options?.stagingRelativePath;
@@ -458,8 +459,12 @@ export class ArtifactManager {
 			id && this.#stagingParent && this.#allocatedIds.has(id)
 				? { size: bytes.byteLength, digest: sha256(bytes) }
 				: undefined;
+		const previous = this.#savedFiles.get(filename);
+		if (proof && previous && (proof.size !== previous.size || proof.digest !== previous.digest))
+			throw new Error("artifact_staging_inventory_changed");
 		await this.#publishBytes(bytes, filename);
-		if (proof && !this.#savedFiles.has(filename)) this.#savedFiles.set(filename, proof);
+		// A late unlink of the prior generation must not retire this publication.
+		if (proof) this.#savedFiles.set(filename, proof);
 	}
 
 	/**
