@@ -30641,7 +30641,9 @@ export class AgentSession {
 			// A run-scoped CLI override and a rollback to a captured model are not usage
 			// choices. A profile activation records its DEFAULT only once the whole
 			// activation succeeds, so a failed or superseded switch leaves no trace.
+			// A preserved session choice must not reorder ambiguous profile roles in other sessions.
 			if (
+				!preserveGlobalProfile &&
 				options?.cause !== "startup-override" &&
 				options?.cause !== "rollback" &&
 				options?.cause !== "profile-activation"
@@ -41244,6 +41246,18 @@ export class AgentSession {
 					configuredProfileIdentity !== undefined &&
 					profileDefinitions.has(configuredProfileIdentity) &&
 					liveProfileIdentity === configuredProfileIdentity;
+				// A role-only profile leaves no activation chain when a successor restores
+				// the Settings default. Retain its live bindings, not a history-only identity.
+				const liveProfileDefinition =
+					switchingToDifferentSession &&
+					resumeModelBehavior === "keepSessionModel" &&
+					configuredDurableProfileLive &&
+					this.getActivatedModelProfile() === configuredProfileIdentity
+						? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+						: undefined;
+				const liveRoleOnlyProfile =
+					liveProfileDefinition !== undefined &&
+					normalizeModelSelectorValue(resolveProfileBindings(liveProfileDefinition).defaultSelector).length === 0;
 				let targetActiveModelProfile =
 					resumeModelBehavior === "useCurrentDefault"
 						? switchingToDifferentSession
@@ -41259,7 +41273,7 @@ export class AgentSession {
 								persistedProfileIdentity &&
 								profileDefinitions.has(persistedProfileIdentity)
 							? persistedProfileIdentity
-							: preservedSessionLocalDefaultChain && configuredDurableProfileLive
+							: (preservedSessionLocalDefaultChain && configuredDurableProfileLive) || liveRoleOnlyProfile
 								? configuredProfileIdentity
 								: undefined;
 				// Keep a durable profile's existing runtime layer when the successor

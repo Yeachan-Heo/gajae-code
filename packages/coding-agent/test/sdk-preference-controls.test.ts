@@ -1491,6 +1491,10 @@ describe("SDK preference controls", () => {
 		});
 		expect(runtimeBefore.globalThinking).toBe(Effort.High);
 		const temporary = vi.spyOn(f.session, "setModelTemporary");
+		const usage = f.settings.getStorage();
+		if (!usage) throw new Error("Expected shared model usage storage");
+		const usageBefore = usage.getModelUsageOrder();
+		using recordUsage = vi.spyOn(usage, "recordModelUsage");
 		const canonicalRevision = f.session.getUserCanonicalVariantSelection().revision;
 		const result = await f.controls.selectModel({
 			provider: "fixture",
@@ -1521,6 +1525,8 @@ describe("SDK preference controls", () => {
 			branch.findLastIndex(entry => entry.type === "model_change" && (entry.role ?? "default") === "default"),
 		);
 		expect(f.session.getUserCanonicalVariantSelection().revision).toBeGreaterThan(canonicalRevision);
+		expect(recordUsage).not.toHaveBeenCalled();
+		expect(usage.getModelUsageOrder()).toEqual(usageBefore);
 		await f.session.sessionManager.flush();
 		expect(await Bun.file(configPath).text()).toBe(configText);
 		expect(await globalConfig(f)).toEqual(globalBefore);
@@ -3300,6 +3306,54 @@ describe("SDK preference controls", () => {
 		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["fixture/first"]);
 	});
 
+	it("keeps role-only global bindings across consecutive switches after restoring a preserved pick", async () => {
+		const f = await fixture(true);
+		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		const roleOnly: ModelProfileDefinition = {
+			name: "fixture/role-only",
+			source: "user",
+			requiredProviders: ["fixture"],
+			modelMapping: { planner: "fixture/nested/second:high" },
+		};
+		installProfiles(f, roleOnly);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+		});
+		await f.controls.selectProfile({ name: roleOnly.name, scope: "global" });
+		const ownership = readDurableModelProfileOwnership(f.settings);
+		await f.controls.selectModel({
+			provider: "fixture",
+			modelId: "nested/second",
+			scope: "session",
+			preserveGlobalProfile: true,
+		});
+		expect(f.session.model).toBe(second);
+		const successors: string[] = [];
+		for (let i = 0; i < 2; i++) {
+			await expect(f.session.newSession()).resolves.toBe(true);
+			expect(f.session.model).toBe(first);
+			expect(f.session.getConfiguredModelChainState("default")?.identity).toBeUndefined();
+			f.session.sessionManager.appendMessage({ role: "user", content: `successor ${i}`, timestamp: i + 2 });
+			await f.session.sessionManager.ensureOnDisk();
+			await f.session.sessionManager.flush();
+			const file = f.session.sessionFile;
+			if (!file) throw new Error("Expected durable successor session file");
+			successors.push(file);
+		}
+		for (const file of successors) {
+			expect(f.session.sessionFile).not.toBe(file);
+			await expect(f.session.switchSession(file)).resolves.toBe(true);
+			expect(f.session.model).toBe(first);
+			expect(f.session.getActivatedModelProfile()).toBe(roleOnly.name);
+			expect(f.session.resolveRoleModelWithThinking("planner")).toMatchObject({
+				model: second,
+				thinkingLevel: Effort.High,
+			});
+			expect(f.session.getAgentModelOverrides().planner).toBe("fixture/nested/second:high");
+			expect(readDurableModelProfileOwnership(f.settings)).toEqual(ownership);
+		}
+	});
+
 	it("retries preserved profile restoration after a successful fallback and a failed cross-file switch", async () => {
 		const f = await fixture(true);
 		await f.auth.set("fixture", { type: "api_key", key: "fixture-key" });
@@ -4090,7 +4144,7 @@ describe("SDK preference controls", () => {
 
 	it("reports a preserved session selection as committed-unapplied when post-promotion refresh fails", async () => {
 		const f = await fixture();
-		vi.spyOn(f.session, "recordModelSelectionUsage").mockImplementationOnce(() => {
+		vi.spyOn(f.session.agent, "setModel").mockImplementationOnce(() => {
 			throw new Error("post-promotion failure");
 		});
 		const result = await f.controls.selectModel({

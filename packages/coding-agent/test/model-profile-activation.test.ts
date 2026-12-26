@@ -2513,6 +2513,31 @@ describe("model profile activation", () => {
 		}
 	});
 
+	test("committing and clearing one role leaves sibling profile overrides removable on reset", async () => {
+		const { settings, session, dispose } = controlProfileFixture();
+		try {
+			const path = "task.agentModelOverrides";
+			const roles = { executor: "provider-a/executor", architect: "provider-a/architect" };
+			const installed = settings.override(path, roles).entryRevisions;
+			session.noteProfileInstalledOverrides([], Object.keys(roles), undefined);
+
+			await commitModelAssignments(settings, new Map([["executor", "provider-c/executor"]]));
+			expect(settings.getOverride(path)?.executor).toBe("provider-c/executor");
+			expect(settings.getOverrideEntryRevision(path, "executor")).not.toBe(installed.get("executor"));
+			expect(settings.getOverrideEntryRevision(path, "architect")).toBe(installed.get("architect"));
+
+			await commitModelAssignments(settings, new Map(), undefined, undefined, ["executor"]);
+			expect(settings.getOverride(path)).toEqual({ architect: roles.architect });
+			expect(settings.getOverrideEntryRevision(path, "executor")).toBeUndefined();
+			expect(settings.getOverrideEntryRevision(path, "architect")).toBe(installed.get("architect"));
+
+			session.clearSessionOnlyModelProfileState();
+			expect(settings.getOverride(path)?.architect).toBeUndefined();
+		} finally {
+			await dispose();
+		}
+	});
+
 	test("setAgentModelOverride preserves sibling runtime override ownership tokens", () => {
 		const settings = Settings.isolated();
 		const plannerToken = Symbol("planner");

@@ -1148,7 +1148,7 @@ export async function commitModelAssignments(
 		const { settingsPath } = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 		const overrides = settings.getOverride(settingsPath);
 		if (overrides && (settingsPath !== "modelRoles" || Object.hasOwn(overrides, role))) {
-			settings.override(settingsPath, { ...overrides, [role]: selector });
+			settings.override(settingsPath, { ...overrides, [role]: selector }, Symbol(), { claimedKeys: [role] });
 		}
 	}
 	for (const role of clearRoles) {
@@ -1157,7 +1157,7 @@ export async function commitModelAssignments(
 		if (!overrides || (settingsPath === "modelRoles" && !Object.hasOwn(overrides, role))) continue;
 		const next = { ...overrides };
 		delete next[role];
-		settings.override(settingsPath, next);
+		settings.override(settingsPath, next, Symbol(), { claimedKeys: [role] });
 	}
 }
 
