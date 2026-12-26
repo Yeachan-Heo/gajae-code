@@ -1,4 +1,5 @@
 import type { AgentEvent } from "@gajae-code/agent-core";
+import { SdkClientError } from "../sdk/client/client";
 import { type HostedFocusTarget, SubsessionError, type SubsessionService } from "../sdk/subsession-service";
 import type { SessionMessageEntry } from "../session/session-manager";
 import { type ObservableSession, projectLiveEvent } from "./session-observer-registry";
@@ -15,6 +16,7 @@ function pendingKey(target: HostedFocusTarget): string {
 function deliveryUnconfirmed(error: unknown): boolean {
 	return (
 		(error instanceof Error && "phase" in error && error.phase === "ambiguous") ||
+		(error instanceof SdkClientError && error.code === "uncertain_after_send") ||
 		(error instanceof SubsessionError && error.code === "uncertain") ||
 		(error instanceof Error && error.message.startsWith("Delivery unconfirmed"))
 	);
@@ -31,6 +33,9 @@ export class HostedFocus {
 	#reading = false;
 	#dirty = false;
 	#continuation?: { cursor: string; partial: boolean };
+	get active(): boolean {
+		return !this.#disposed;
+	}
 	pendingSteerDraft(): string | undefined {
 		return unconfirmed.get(this.service)?.get(pendingKey(this.target))?.text;
 	}

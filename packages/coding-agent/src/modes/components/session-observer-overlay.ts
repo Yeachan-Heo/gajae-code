@@ -364,29 +364,35 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#sending) return;
 		const child = this.#child();
 		if (this.#detail) {
-			if (
+			const sameTarget = Boolean(
 				child &&
-				"handle" in child &&
-				child.hostState === "open" &&
-				child.turn.clientRef === this.#detail.target.turn.clientRef
-			)
-				return;
-			this.#detail.dispose();
-			this.#detail.running = false;
-			this.#detail.status = "Child or run unavailable";
-			if (this.#composing || this.#composer.getValue().length > 0)
-				this.#notice = "Child or run unavailable; draft retained.";
-			if (!this.#sending) {
-				this.#composing = false;
-				this.#recipient = undefined;
+					"handle" in child &&
+					child.hostState === "open" &&
+					child.turn.clientRef === this.#detail.target.turn.clientRef,
+			);
+			if (sameTarget && this.#detail.active) return;
+			if (sameTarget) {
+				this.#detail.dispose();
+				this.#detail = undefined;
+			} else {
+				this.#detail.dispose();
+				this.#detail.running = false;
+				this.#detail.status = "Child or run unavailable";
+				if (this.#composing || this.#composer.getValue().length > 0)
+					this.#notice = "Child or run unavailable; draft retained.";
+				if (!this.#sending) {
+					this.#composing = false;
+					this.#recipient = undefined;
+				}
+				if (child?.hostState !== "open" || this.#sending) return;
 			}
-			if (child?.hostState !== "open" || this.#sending) return;
 		}
 		if (child && "handle" in child && child.hostState === "open" && this.#service) {
 			const view = this.#views.get(hostedKey(child));
+			const previousRecipient = this.#recipient;
 			let restored = false;
 			this.refresh();
-			this.#detail = new HostedFocus(this.#service, child, output => {
+			const detail = new HostedFocus(this.#service, child, output => {
 				if (output && !this.followingTail) this.#newOutput = true;
 				this.refresh();
 				if (view && !restored && this.#detail?.messages.length) {
@@ -395,9 +401,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				}
 				this.#requestRender();
 			});
-			const pending = this.#detail.pendingSteerDraft();
+			this.#detail = detail;
+			if (previousRecipient && !previousRecipient.active) this.#recipient = detail;
+			const pending = detail.pendingSteerDraft();
 			if (pending !== undefined && this.#composer.getValue() === "") this.#composer.setValue(pending);
-			this.#detail.start();
+			detail.start();
 			return;
 		}
 

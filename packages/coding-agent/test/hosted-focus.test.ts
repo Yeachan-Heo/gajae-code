@@ -3,6 +3,7 @@ import type { AgentEvent } from "@gajae-code/agent-core";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
+import { SdkClientError } from "../src/sdk/client/client";
 import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import {
@@ -157,6 +158,24 @@ test("ambiguous delivery retries with the same request identity", async () => {
 	f.children.get("alpha")!.steer = async (_, ref) => {
 		refs.push(ref);
 		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return "acknowledged";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[0]).toBe(refs[1]);
+	expect(f.view()).toContain("Steer acknowledged");
+});
+test("uncertain_after_send retries with the same request identity", async () => {
+	const f = await fixture();
+	const refs: string[] = [];
+	f.children.get("alpha")!.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1)
+			throw new SdkClientError("uncertain_after_send", "SDK request outcome is uncertain after the frame was sent.");
 		return "acknowledged";
 	};
 	f.keys("i", "retain", "\r");
@@ -429,6 +448,29 @@ test("bounded transcript previews remain readable without losing the subscriptio
 	expect(f.view()).toContain("Readable preview");
 	expect(f.view()).toContain("partial transcript");
 	expect(f.view()).not.toContain("attachment or run unavailable");
+	expect(f.listeners.has("alpha")).toBe(true);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("recoverable transcript read failure reattaches on same-target refresh", async () => {
+	const f = await fixture();
+	const alpha = f.children.get("alpha")!;
+	const read = alpha.read.bind(alpha);
+	let fail = true;
+	alpha.read = async input => {
+		if (fail) {
+			fail = false;
+			throw new Error("transient transcript read failure");
+		}
+		return read(input);
+	};
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.listeners.has("alpha")).toBe(false);
+	f.overlay.refreshFromRegistry();
+	await flush();
+	expect(f.view()).toContain("alpha line 23");
 	expect(f.listeners.has("alpha")).toBe(true);
 	f.overlay.dispose();
 	await f.service.dispose();
