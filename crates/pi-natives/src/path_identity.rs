@@ -2258,6 +2258,41 @@ pub fn exact_replace_path(
 	expected_source: NativeExactFileIdentity,
 	expected_destination: NativeExactFileIdentity,
 ) -> NativeExactUnlinkResult {
+	exact_replace_request(
+		source_path,
+		destination_path,
+		expected_source,
+		expected_destination,
+		false,
+	)
+}
+
+/// Unix exact replacement requiring predecessor ctime and owner-only security
+/// on the destination parent and locked predecessor immediately before
+/// exchange.
+#[napi]
+pub fn exact_replace_owner_only_path(
+	source_path: String,
+	destination_path: String,
+	expected_source: NativeExactFileIdentity,
+	expected_destination: NativeExactFileIdentity,
+) -> NativeExactUnlinkResult {
+	exact_replace_request(source_path, destination_path, expected_source, expected_destination, true)
+}
+
+fn exact_replace_request(
+	source_path: String,
+	destination_path: String,
+	expected_source: NativeExactFileIdentity,
+	expected_destination: NativeExactFileIdentity,
+	owner_only: bool,
+) -> NativeExactUnlinkResult {
+	if owner_only && !cfg!(any(target_os = "linux", target_os = "macos")) {
+		return NativeExactUnlinkResult::failure("unsupported_platform");
+	}
+	if owner_only && expected_destination.ctime_ns.is_none() {
+		return NativeExactUnlinkResult::failure("invalid_request");
+	}
 	if source_path.contains('\0') || destination_path.contains('\0') {
 		return NativeExactUnlinkResult::failure("invalid_request");
 	}
@@ -2269,6 +2304,16 @@ pub fn exact_replace_path(
 	};
 	#[cfg(any(unix, windows))]
 	{
+		#[cfg(unix)]
+		if owner_only {
+			return platform::exact_replace_path_with_security(
+				Path::new(&source_path),
+				Path::new(&destination_path),
+				&expected_source,
+				&expected_destination,
+				true,
+			);
+		}
 		platform::exact_replace_path(
 			Path::new(&source_path),
 			Path::new(&destination_path),
@@ -6195,7 +6240,24 @@ pub(crate) mod platform {
 		}
 	}
 
-	fn digest_openat(parent_fd: libc::c_int, name: &CString) -> Result<[u8; 32], &'static str> {
+	fn digest_exact_file(file: &File, size: u64) -> Result<[u8; 32], &'static str> {
+		let metadata = file.metadata().map_err(|_| "io_error")?;
+		if !metadata.is_file() || metadata.len() != size {
+			return Err("identity_mismatch");
+		}
+		let mut bounded = std::io::Read::take(file, size.checked_add(1).ok_or("identity_mismatch")?);
+		let digest = digest_reader(&mut bounded).map_err(|_| "io_error")?;
+		if bounded.limit() != 1 {
+			return Err("identity_mismatch");
+		}
+		Ok(digest)
+	}
+
+	fn digest_openat(
+		parent_fd: libc::c_int,
+		name: &CString,
+		size: u64,
+	) -> Result<[u8; 32], &'static str> {
 		// SAFETY: the live descriptor, where used, and NUL-terminated path remain
 		// valid.
 		let fd = unsafe {
@@ -6205,8 +6267,8 @@ pub(crate) mod platform {
 			return Err(security_code(&std::io::Error::last_os_error()));
 		}
 		// SAFETY: this uniquely transfers the live descriptor to `File` ownership.
-		let mut file = unsafe { File::from_raw_fd(fd) };
-		digest_reader(&mut file).map_err(|_| "io_error")
+		let file = unsafe { File::from_raw_fd(fd) };
+		digest_exact_file(&file, size)
 	}
 
 	enum ScrubDisposition {
@@ -6261,8 +6323,8 @@ pub(crate) mod platform {
 				}
 				// SAFETY: `duplicated` is a unique checked descriptor transferred to `File`
 				// exactly once.
-				let mut file = unsafe { File::from_raw_fd(duplicated) };
-				if digest_reader(&mut file).ok().as_ref() != identity.sha256.as_ref() {
+				let file = unsafe { File::from_raw_fd(duplicated) };
+				if digest_exact_file(&file, identity.size).ok().as_ref() != identity.sha256.as_ref() {
 					return Err("identity_mismatch");
 				}
 				Ok(())
@@ -6646,7 +6708,7 @@ pub(crate) mod platform {
 			return NativeExactUnlinkResult::failure("hard_link_unsupported");
 		}
 		if !identity.directory
-			&& digest_openat(parent_fd, &name).ok().as_ref() != identity.sha256.as_ref()
+			&& digest_openat(parent_fd, &name, identity.size).ok().as_ref() != identity.sha256.as_ref()
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
@@ -6735,7 +6797,10 @@ pub(crate) mod platform {
 			&& detached.st_size as u64 == identity.size
 			&& stat_mtime_ns(&detached) == i128::from(identity.mtime_ns);
 		let digest_matches = identity.directory
-			|| digest_openat(parent_fd, &quarantine).ok().as_ref() == identity.sha256.as_ref();
+			|| digest_openat(parent_fd, &quarantine, identity.size)
+				.ok()
+				.as_ref()
+				== identity.sha256.as_ref();
 		let detached_path = path
 			.parent()
 			.unwrap_or_else(|| Path::new("."))
@@ -7072,7 +7137,7 @@ pub(crate) mod platform {
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
-		let Ok(digest) = digest_openat(parent_fd, name) else {
+		let Ok(digest) = digest_openat(parent_fd, name, current.st_size as u64) else {
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		};
 		let mut parent: libc::stat = unsafe { std::mem::zeroed() };
@@ -7748,7 +7813,7 @@ pub(crate) mod platform {
 		// SAFETY: this function exclusively owns the freshly opened descriptor.
 		// Hash it directly; duplicating it shares the same file offset and adds no
 		// authority.
-		let mut file = unsafe { File::from_raw_fd(fd) };
+		let file = unsafe { File::from_raw_fd(fd) };
 		(|| {
 			// SAFETY: zero is a valid initialized representation for fstat output.
 			let mut opened: libc::stat = unsafe { std::mem::zeroed() };
@@ -7759,7 +7824,7 @@ pub(crate) mod platform {
 			if opened.st_mode & libc::S_IFMT != libc::S_IFREG {
 				return Ok(false);
 			}
-			let digest = digest_reader(&mut file).map_err(|_| "io_error")?;
+			let digest = digest_exact_file(&file, identity.size)?;
 			// Linearize the pathname observation after descriptor hashing: the live name
 			// must still resolve no-follow to the descriptor whose metadata and bytes were
 			// checked above.
@@ -7944,16 +8009,32 @@ pub(crate) mod platform {
 		}
 	}
 
-	#[expect(
-		clippy::undocumented_unsafe_blocks,
-		reason = "the exact transaction retains all parent and file descriptors until terminal \
-		          verification"
-	)]
 	pub(super) fn exact_replace_path(
 		source_path: &Path,
 		destination_path: &Path,
 		expected_source: &ExactFileIdentity,
 		expected_destination: &ExactFileIdentity,
+	) -> NativeExactUnlinkResult {
+		exact_replace_path_with_security(
+			source_path,
+			destination_path,
+			expected_source,
+			expected_destination,
+			false,
+		)
+	}
+
+	#[expect(
+		clippy::undocumented_unsafe_blocks,
+		reason = "the exact transaction retains all parent and file descriptors until terminal \
+		          verification"
+	)]
+	pub(super) fn exact_replace_path_with_security(
+		source_path: &Path,
+		destination_path: &Path,
+		expected_source: &ExactFileIdentity,
+		expected_destination: &ExactFileIdentity,
+		owner_only: bool,
 	) -> NativeExactUnlinkResult {
 		if source_path == destination_path {
 			return NativeExactUnlinkResult::failure("invalid_request");
@@ -8011,6 +8092,18 @@ pub(crate) mod platform {
 					return NativeExactUnlinkResult::failure("parent_mismatch");
 				}
 			}
+			let locked_predecessor_matches = || {
+				fstat(destination_lock).is_ok_and(|stat| {
+					stat.st_dev as u64 == expected_destination.dev
+						&& stat.st_ino as u64 == expected_destination.ino
+						&& stat.st_size as u64 == expected_destination.size
+						&& stat.st_nlink == 1
+						&& Some(stat_ctime_ns(&stat)) == expected_destination.ctime_ns.map(i128::from)
+				})
+			};
+			if owner_only && !locked_predecessor_matches() {
+				return NativeExactUnlinkResult::failure("identity_mismatch");
+			}
 			let destination_metadata_before =
 				match open_publication_source(destination_parent, &destination_name) {
 					Ok((fd, _stat)) => {
@@ -8066,6 +8159,15 @@ pub(crate) mod platform {
 			}
 			#[cfg(test)]
 			pause_before_exchange_for_test();
+			if owner_only
+				&& (!destination_path.parent().is_some_and(|parent| {
+					verify_owner_only_fd_security(parent, "directory", destination_parent).ok
+				}) || !verify_owner_only_fd_security(destination_path, "file", destination_lock).ok
+					|| !locked_predecessor_matches())
+			{
+				let _ = cleanup_substituted_publication(source_parent, &private_name, &private_path);
+				return NativeExactUnlinkResult::failure("identity_mismatch");
+			}
 			if let Err(code) =
 				rename_exchange(source_parent, destination_parent, &private_name, &destination_name)
 			{
@@ -8536,7 +8638,9 @@ pub(crate) mod platform {
 			&& detached.st_size as u64 == identity.size
 			&& stat_mtime_ns(&detached) == i128::from(identity.mtime_ns)
 			&& (identity.directory
-				|| digest_openat(parent_fd, &detached_name).ok().as_ref() == identity.sha256.as_ref());
+				|| digest_openat(parent_fd, &detached_name, identity.size)
+					.ok()
+					.as_ref() == identity.sha256.as_ref());
 		if !matches {
 			// SAFETY: this branch owns the live descriptor and closes it exactly once.
 			unsafe { libc::close(parent_fd) };
@@ -8560,7 +8664,9 @@ pub(crate) mod platform {
 			&& current.st_size as u64 == identity.size
 			&& stat_mtime_ns(&current) == i128::from(identity.mtime_ns)
 			&& (identity.directory
-				|| digest_openat(parent_fd, &detached_name).ok().as_ref() == identity.sha256.as_ref());
+				|| digest_openat(parent_fd, &detached_name, identity.size)
+					.ok()
+					.as_ref() == identity.sha256.as_ref());
 		if !current_matches {
 			// SAFETY: this branch owns the live parent descriptor exactly once.
 			unsafe { libc::close(parent_fd) };
@@ -8597,7 +8703,9 @@ pub(crate) mod platform {
 			&& restored.st_size as u64 == identity.size
 			&& stat_mtime_ns(&restored) == i128::from(identity.mtime_ns)
 			&& (identity.directory
-				|| digest_openat(parent_fd, &original_name).ok().as_ref() == identity.sha256.as_ref());
+				|| digest_openat(parent_fd, &original_name, identity.size)
+					.ok()
+					.as_ref() == identity.sha256.as_ref());
 		if !restored_matches {
 			let restored =
 				rename_no_replace(parent_fd, parent_fd, &original_name, &detached_name).is_ok();
@@ -8956,7 +9064,9 @@ pub(crate) mod platform {
 						child_relative,
 						&stat,
 						"file",
-						Some(hex_digest(digest_openat(fd, &name).map_err(|_| "io_error")?)),
+						Some(hex_digest(
+							digest_openat(fd, &name, stat.st_size as u64).map_err(|_| "io_error")?,
+						)),
 					));
 				},
 				libc::S_IFDIR => {

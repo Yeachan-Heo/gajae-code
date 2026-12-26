@@ -1342,6 +1342,13 @@ export declare function encodeSixel(bytes: Uint8Array, targetWidthPx: number, ta
 export declare function exactRemoveDirectoryTree(path: string, snapshot: NativeDirectoryTreeSnapshot, parentIdentity?: NativeDirectoryParentIdentity | undefined | null, detachOnly?: boolean | undefined | null): NativeExactUnlinkResult
 
 /**
+ * Unix exact replacement requiring predecessor ctime and owner-only security
+ * on the destination parent and locked predecessor immediately before
+ * exchange.
+ */
+export declare function exactReplaceOwnerOnlyPath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
+
+/**
  * Atomically replace a staged regular file only after validating the exact
  * staged source and expected destination.
  *
