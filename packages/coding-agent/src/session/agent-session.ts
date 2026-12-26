@@ -34075,11 +34075,16 @@ export class AgentSession {
 		const sourceIdByMessage = new Map<AgentMessage, string>();
 		const sourceIdBySignature = new Map<string, string | null>();
 		const sourceIdByTimestamp = new Map<string, string | null>();
+		const sourceIdByContentSignature = new Map<string, string | null>();
 		const timestampKey = (message: AgentMessage): string | undefined => {
 			const timestamp = (message as { timestamp?: unknown }).timestamp;
 			return typeof timestamp === "number" && Number.isFinite(timestamp)
 				? `${message.role}:${timestamp}`
 				: undefined;
+		};
+		const contentKey = (message: AgentMessage): string | undefined => {
+			const content = (message as { content?: unknown }).content;
+			return content === undefined ? undefined : JSON.stringify({ role: message.role, content });
 		};
 		const messagesWithProvenance = messages.map(message => {
 			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
@@ -34087,6 +34092,11 @@ export class AgentSession {
 			if (key) {
 				const existing = sourceIdByTimestamp.get(key);
 				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			const contentSignature = contentKey(message);
+			if (contentSignature) {
+				const existing = sourceIdByContentSignature.get(contentSignature);
+				sourceIdByContentSignature.set(contentSignature, existing === undefined ? (entryId ?? null) : null);
 			}
 			if (!entryId) return message;
 			sourceIdByMessage.set(message, entryId);
@@ -34122,7 +34132,8 @@ export class AgentSession {
 		// Carry source entry identity with the transformed messages: object identity survives
 		// reordering (including the built-in no-op), carried symbols survive spread clones,
 		// unique content matches unchanged clones, and a unique source timestamp covers
-		// security-boundary deep clones (such as function hooks) that drop symbols.
+		// security-boundary deep clones (such as function hooks) that drop symbols. A unique
+		// role/content match also covers rewritten clones that change only their timestamp.
 		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
 		const retainedUserEntryIds = retainedSourceMessages.map(message => {
 			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
@@ -34131,7 +34142,11 @@ export class AgentSession {
 			const matched = sourceIdBySignature.get(signature);
 			if (matched !== undefined) return matched ?? undefined;
 			const key = timestampKey(message);
-			return key ? (sourceIdByTimestamp.get(key) ?? undefined) : undefined;
+			const matchedTimestamp = key ? sourceIdByTimestamp.get(key) : undefined;
+			if (matchedTimestamp !== undefined) return matchedTimestamp ?? undefined;
+			const contentSignature = contentKey(message);
+			const matchedContent = contentSignature ? sourceIdByContentSignature.get(contentSignature) : undefined;
+			return matchedContent ?? undefined;
 		});
 		return {
 			context: {
