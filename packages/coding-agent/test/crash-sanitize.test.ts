@@ -94,6 +94,22 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 	});
 
+	it("preserves diagnostics after paired trailing backslashes but masks continued secrets before egress", () => {
+		for (const newline of ["\n", "\r\n"]) {
+			for (const quote of ['"', '\\"']) {
+				const closed = `password=${quote}private-value${quote}`;
+				const diagnostics = ["TypeError: useful diagnostic", "    at run (file.ts:1:2)"].join(newline);
+				const even = sanitized(closed + "\\".repeat(2) + newline + diagnostics);
+				expect(even).not.toContain("private-value");
+				expect(even).toContain("TypeError: useful diagnostic");
+				expect(even).toContain("at run");
+				const odd = sanitized(closed + "\\".repeat(3) + newline + "opaque-secret-fragment");
+				expect(odd).not.toContain("private-value");
+				expect(odd).not.toContain("opaque-secret-fragment");
+			}
+		}
+	});
+
 	it("redacts escaped unterminated nested credentials before egress", () => {
 		const backslash = "\\";
 		for (const input of [
@@ -133,6 +149,17 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 				expect(output).not.toContain("secondCanary");
 				expect(output).toContain("Error: keep");
 			}
+		}
+	});
+
+	it("masks a nested credential after a plural possessive without swallowing the stack", () => {
+		for (const quote of ["'", "\\'"]) {
+			const input = `password:\n  [\n    users${quote} [${quote}alpha]\nError: secondCanary`;
+			expect(sanitized(input)).not.toContain("secondCanary");
+			const output = sanitized(`${input}${quote}]\n  ]\nError: keep\n    at main (app.ts:2:3)`);
+			expect(output).not.toMatch(/alpha|secondCanary/);
+			expect(output).toContain("Error: keep");
+			expect(output).toContain("at main");
 		}
 	});
 

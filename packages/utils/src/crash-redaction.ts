@@ -1593,6 +1593,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 		);
 	};
 	const lineScan = createLineEndScan();
+	const lastApostrophe = text.lastIndexOf("'");
 	const lines: FoldedHeaderLine[] = [];
 	let position = 0;
 	while (position <= text.length) {
@@ -1631,7 +1632,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						continue;
 					}
 					if (isEmptyAssignment(continuationLine.trimEnd())) break;
-					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=[\[{]))(.*)\r?$/);
+					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=[[{]))(.*)\r?$/);
 					if (continuationMatch) {
 						awaitingValue = false;
 						const [, diffPrefix, indent, content] = continuationMatch;
@@ -1649,7 +1650,14 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						if (openBracket === "[" || openBracket === "{") {
 							const closeBracket = openBracket === "[" ? "]" : "}";
 							const start = current.start + continuationLine.indexOf(openBracket);
-							const end = findCredentialContainerEnd(text, start, text.length - start, lineScan, "folded").value;
+							const end = findCredentialContainerEnd(
+								text,
+								start,
+								text.length - start,
+								lineScan,
+								"folded",
+								lastApostrophe,
+							).value;
 							if (content.trim() !== openBracket) {
 								out.push({ start, end: current.end, label: "«redacted»" });
 							}
@@ -1759,7 +1767,8 @@ interface MultilineQuotedValueEnd {
 function hasLineContinuation(text: string, start: number): boolean {
 	let end = start;
 	while (text[end] === "\\") end++;
-	return end > start && (end >= text.length || text[end] === "\n" || text[end] === "\r");
+	if (end === text.length) return end > start;
+	return (end - start) % 2 === 1 && (text[end] === "\n" || text[end] === "\r");
 }
 
 /** Mask each logical line of an ambiguous multiline value, preserving LF/CRLF endings. */
@@ -2941,6 +2950,7 @@ function findCredentialContainerEnd(
 	lookahead: number,
 	lineScan: LineEndScan,
 	mode: "current" | "folded" | "historical" = "current",
+	lastApostrophe = -1,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -2972,7 +2982,10 @@ function findCredentialContainerEnd(
 			) {
 				if (quote === undefined || (ambiguousDepth > 0 && startsFoldedLiteral(text, index))) {
 					const delimiter = backslashEnd + 1;
-					if (nextCharacter === "'" && isFoldedContraction(text, start, index, lastContraction, delimiter)) {
+					if (
+						nextCharacter === "'" &&
+						isFoldedContraction(text, start, index, lastContraction, lastApostrophe, delimiter)
+					) {
 						lastContraction = delimiter;
 					} else {
 						quote = nextCharacter;
@@ -3036,7 +3049,11 @@ function findCredentialContainerEnd(
 			}
 			continue;
 		}
-		if (mode === "folded" && character === "'" && isFoldedContraction(text, start, index, lastContraction)) {
+		if (
+			mode === "folded" &&
+			character === "'" &&
+			isFoldedContraction(text, start, index, lastContraction, lastApostrophe)
+		) {
 			lastContraction = index;
 			continue;
 		}
@@ -3049,7 +3066,6 @@ function findCredentialContainerEnd(
 			quote = character;
 			ambiguousDepth =
 				mode === "folded" && character === "'" && isWordApostrophe(text, index, index) ? closing.length : 0;
-			continue;
 		}
 	}
 	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: preScanned + (limit - start) };
@@ -3081,6 +3097,7 @@ function isFoldedContraction(
 	start: number,
 	index: number,
 	lastContraction: number,
+	lastApostrophe: number,
 	apostrophe = index,
 ): boolean {
 	const before = text.slice(Math.max(start, index - 3), index);
@@ -3090,6 +3107,17 @@ function isFoldedContraction(
 	// Preserve punctuation (including diff prefixes) as a word boundary, but
 	// never interpret a prefix attached to a closing quote as a short word.
 	if (/['"`][a-z]{1,2}$/i.test(before)) return false;
+	// A possessive before a nested value must not consume that value's opener.
+	if (/\p{L}s$/iu.test(before) && /^[\s[{]/.test(after)) return true;
+	// A name or elision on the final prose line may precede a standalone closer.
+	// Never infer this from a bracket attached to the word, or across a later quote.
+	if (
+		apostrophe === lastApostrophe &&
+		(isWordApostrophe(text, index, apostrophe) || (/\s$/.test(before) && /^tis\b/i.test(after)))
+	) {
+		const tail = text.slice(apostrophe + 1, apostrophe + 257);
+		if (/^[\p{L} \t]+\r?\n[+-]?[ \t]*[\]}][ \t]*\r?\n/u.test(tail)) return true;
+	}
 	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
 	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;
 	if (/\by$/i.test(before) && /^all\b/i.test(after)) return true;

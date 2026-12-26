@@ -193,6 +193,27 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("continues quoted credentials across physical lines only for odd trailing backslash runs", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const diagnostics = ["TypeError: useful diagnostic", "    at run (file.ts:1:2)"].join(newline);
+				for (const quote of ['"', '\\"']) {
+					const closed = `password=${quote}private-value${quote}`;
+					for (const count of [2, 4]) {
+						const output = redact(closed + "\\".repeat(count) + newline + diagnostics);
+						expect(output).not.toContain("private-value");
+						expect(output).toContain(newline + diagnostics);
+					}
+					for (const count of [1, 3]) {
+						const output = redact(closed + "\\".repeat(count) + newline + "opaque-secret-fragment");
+						expect(output).not.toContain("private-value");
+						expect(output.split(newline).slice(1)).toEqual(["«redacted»"]);
+					}
+				}
+			}
+		}
+	});
+
 	it("preserves diagnostics after even-backslash quoted credential openers", () => {
 		const redacted = "«redacted»";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
@@ -516,6 +537,28 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(result).not.toContain("don't");
 		expect(result).toContain("«redacted»");
 		expect(result.endsWith("  ]\nError: keep")).toBe(true);
+	});
+
+	it("distinguishes possessives and names from nested quoted credentials", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const prefix of ["", "+", "-"]) {
+				for (const quote of ["'", "\\'"]) {
+					const start = `${prefix}password:\n${prefix}  [\n${prefix}    `;
+					const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
+					const end = `\n${prefix}  ]\n${diagnostics}`;
+					const nested = `${start}users${quote} [${quote}alpha]\n${prefix}Error: secondCanary`;
+					expect(redact(nested)).not.toContain("secondCanary");
+					const output = redact(`${nested}${quote}]${end}`);
+					expect(output).not.toMatch(/alpha|secondCanary/);
+					expect(output).toEndWith(diagnostics);
+					for (const word of ["users'", "'tis", "O'Brien", "D'Angelo"]) {
+						const row = word.replace("'", quote);
+						expect(redact(`${start}${row} private${end}`)).toEndWith(diagnostics);
+						expect(redact(`${start}${row}${end}`)).toEndWith(diagnostics);
+					}
+				}
+			}
+		}
 	});
 
 	it("keeps diagnostics after chained contractions and fixed apostrophe words in folded credentials", () => {
