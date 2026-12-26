@@ -5752,7 +5752,7 @@ export class TUI extends Container {
 				: (preparedChild ?? safeRenderComponentWithViewportAnchors(child, width, "tui-child"));
 			// Without a registered anchor, a retained direct child can still move
 			// with its header. Only map that child when it straddles the old
-			// frontier and its own rows are unchanged. Read before sanitizing,
+			// frontier and its committed prefix is unchanged. Read before sanitizing,
 			// since sanitization replaces the previous child's snapshot.
 			if (transcriptRebuildPending && !this.#viewportAnchorComponent && childIndex < pinnedChildIndex) {
 				const previous = this.#childSafeLinesCache.get(child)?.raw;
@@ -5762,11 +5762,15 @@ export class TUI extends Container {
 					previousChildStart < boundary &&
 					previousChildStart + previous.length > boundary &&
 					previousChildStart !== renderedLines.length &&
-					previous.length === rendered.lines.length &&
-					previous.every((line, i) => line === rendered.lines[i])
+					rendered.lines.length >= boundary - previousChildStart
 				) {
-					oldBodyStart = previousChildStart;
-					bodyStart = renderedLines.length;
+					const count = boundary - previousChildStart;
+					let matched = 0;
+					while (matched < count && previous[matched] === rendered.lines[matched]) matched++;
+					if (matched === count) {
+						oldBodyStart = previousChildStart;
+						bodyStart = renderedLines.length;
+					}
 				}
 				previousChildStart += previous?.length ?? 0;
 			}
@@ -6795,6 +6799,17 @@ export class TUI extends Container {
 			}
 		}
 		const useViewportRepaintPath = this.#viewportRepaintHost();
+		// The header and body can change by opposite amounts, leaving the
+		// physical top unchanged even though new body rows have scrolled off.
+		// Use the remapped frontier, not a frame-length delta, for this rebuild.
+		const shiftedHeader =
+			transcriptRebuildPending &&
+			bodyStart !== oldBodyStart &&
+			!wasLiveTailActive &&
+			!initialRender &&
+			frontierPreviousWidth === width &&
+			frontierPreviousHeight === height &&
+			!this.overlayStack.length;
 		if (wasLiveTailActive) {
 			const baseline = this.#liveTailBaselineViewportTop;
 			const overlap =
@@ -6844,13 +6859,21 @@ export class TUI extends Container {
 		// retain the admission boundary independently of the displayed tail.
 		// This runs before width/height full-render branches so a resize coinciding
 		// with settlement never replays unsettled rows through a plain-terminal clear.
-		if (settlingLiveTail && !(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)) {
-			const baselineTop = this.#liveTailBaselineViewportTop;
+		if (
+			(settlingLiveTail || shiftedHeader) &&
+			!(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)
+		) {
+			const baselineTop = shiftedHeader ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = Math.max(0, newLines.length - height);
 			if (finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}
-			if (viewportRepaint("live transcript tail settled", finalTop)) {
+			if (
+				viewportRepaint(
+					shiftedHeader ? "rebuilt transcript with shifted header" : "live transcript tail settled",
+					finalTop,
+				)
+			) {
 				this.#liveTailActive = false;
 				this.#scrollbackResumeViewportTop = baselineTop > finalTop ? baselineTop : undefined;
 				this.#foldedHistory = undefined;
