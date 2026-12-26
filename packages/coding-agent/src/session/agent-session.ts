@@ -535,6 +535,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with {
 	type: "text",
 };
+import reviewRecoveryOverflowPrompt from "../prompts/system/ralplan-review-recovery-overflow.md" with { type: "text" };
 import responseLanguageReminderTemplate from "../prompts/system/response-language-reminder.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrToolBlockedReminderTemplate from "../prompts/system/ttsr-tool-blocked-reminder.md" with { type: "text" };
@@ -926,6 +927,20 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		? fenceClippedCompactionText(recovery.nextAction.goalId, RECOVERY_GOAL_ID_MAX)
 		: "";
 	lines.push(`Next action: ${recovery.nextAction.actionClass}${nextGoalId ? ` (${nextGoalId})` : ""}`);
+	if (recovery.nextAction.detail) {
+		const raw = recovery.nextAction.detail;
+		const limit = 2400;
+		// Reserve the full escaped size, but keep shell arguments literal in the prompt.
+		const escaped = sanitizeCompactionStateText(raw, limit + 1);
+		let detail = escaped;
+		if (recovery.skill === "ralplan" && raw !== escaped) {
+			detail = `<![CDATA[${raw}]]>`;
+		}
+		if (escaped.length > limit || detail.length > limit || (detail !== escaped && /]]>|\r|\n/.test(raw))) {
+			detail = prompt.render(reviewRecoveryOverflowPrompt).trim();
+		}
+		lines.push(`Recovery procedure: ${detail}`);
+	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);
 	return lines;
 }
@@ -1326,6 +1341,12 @@ export interface AgentSessionConfig {
 	/** Rebuild the SSH tool from current capability discovery results. */
 	reloadSshTool?: () => Promise<AgentTool | null>;
 	requestedToolNames?: ReadonlySet<string>;
+	/**
+	 * Exact tool-name allowlist. When set, every tool source (custom, plugin/extension,
+	 * inherited/owned MCP, discovery, built-in) is confined to these names at
+	 * registration, selection, and dispatch time, including later catalog updates.
+	 */
+	strictToolAllowlist?: readonly string[];
 	/** Optional per-session allowlist for tools exposed through search_tool_bm25. */
 	discoverableToolAllowedNames?: readonly string[];
 	/** Optional accessor for live MCP server instructions, injected as untrusted user-role request data. */
@@ -5507,6 +5528,7 @@ export class AgentSession {
 	#committedExplicitMCPToolSelectionPersistsForContext = true;
 	#mcpCatalogGeneration = 0;
 	#baselineDiscoveredBuiltinToolNames = new Set<string>();
+	#strictToolAllowlist: ReadonlySet<string> | undefined;
 	#discoverableToolAllowedNames: ReadonlySet<string> | undefined;
 	#gjcSubskillToolNames = new Set<string>();
 	#gjcSubskillToolSignature: string | undefined;
@@ -8321,6 +8343,14 @@ export class AgentSession {
 		this.#discoveryMode =
 			config.discoveryMode ??
 			(configuredDiscoveryMode !== "off" ? configuredDiscoveryMode : this.#mcpDiscoveryEnabled ? "mcp-only" : "off");
+		this.#strictToolAllowlist = config.strictToolAllowlist
+			? new Set(config.strictToolAllowlist.map(name => name.toLowerCase()))
+			: undefined;
+		if (this.#strictToolAllowlist) {
+			for (const name of Array.from(this.#toolRegistry.keys())) {
+				if (!this.#isStrictToolNameAllowed(name)) this.#toolRegistry.delete(name);
+			}
+		}
 		this.#discoverableToolAllowedNames = config.discoverableToolAllowedNames
 			? new Set(config.discoverableToolAllowedNames.map(name => name.toLowerCase()))
 			: undefined;
@@ -8342,7 +8372,7 @@ export class AgentSession {
 		this.#mandatoryMCPToolNames = new Set(
 			(config.mandatoryMCPToolNames ?? [])
 				.map(name => name.toLowerCase())
-				.filter(name => this.#isRegisteredMcpTool(name)),
+				.filter(name => this.#isStrictToolNameAllowed(name) && this.#isRegisteredMcpTool(name)),
 		);
 		this.#constructorMCPToolSelection =
 			config.initialMCPToolSelectionIsExplicit === true
@@ -8450,6 +8480,12 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
+			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
+				return {
+					block: true,
+					reason: `Tool "${ctx.toolCall.name}" is not permitted by this session's strict tool allowlist.`,
+				};
+			}
 			const lineageIdHash = this.#turnLineageIdHash;
 			if (lineageIdHash) {
 				bindToolLineage(ctx.toolCall.id, {
@@ -8822,6 +8858,29 @@ export class AgentSession {
 		await replacement;
 	}
 
+	/** Whether `name` is inside the session's strict tool allowlist (always true when unset). */
+	#isStrictToolNameAllowed(name: string): boolean {
+		const allowlist = this.#strictToolAllowlist;
+		return allowlist === undefined || allowlist.has(name.toLowerCase());
+	}
+
+	/**
+	 * Dispatch-time allowlist check. Accepts either the registry name or a model-facing
+	 * wire name, but only when it resolves to an allowlisted registered tool.
+	 */
+	#isStrictToolInvocationAllowed(name: string): boolean {
+		const allowlist = this.#strictToolAllowlist;
+		if (allowlist === undefined) return true;
+		const normalized = name.toLowerCase();
+		if (allowlist.has(normalized)) return true;
+		const direct = this.#toolRegistry.get(normalized);
+		if (direct && allowlist.has(direct.name.toLowerCase())) return true;
+		for (const tool of this.#toolRegistry.values()) {
+			if (tool.customWireName?.toLowerCase() === normalized) return allowlist.has(tool.name.toLowerCase());
+		}
+		return false;
+	}
+
 	/** A mandatory MCP name counts only while an MCP tool is the registered object for it. */
 	#isRegisteredMcpTool(name: string): boolean {
 		const tool = this.#toolRegistry.get(name);
@@ -8892,6 +8951,7 @@ export class AgentSession {
 		const getCustomToolContext = () => this.#getCustomToolContext();
 		const added: string[] = [];
 		for (const customTool of omitPluginMcpNameShadows(nextTools)) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
@@ -8901,9 +8961,9 @@ export class AgentSession {
 			added.push(finalTool.name);
 		}
 		const requestedMandatory = options?.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
-		const retainedMandatory = retainPluginMcpMandatoryNames(nextTools, requestedMandatory).map(name =>
-			name.toLowerCase(),
-		);
+		const retainedMandatory = retainPluginMcpMandatoryNames(nextTools, requestedMandatory)
+			.map(name => name.toLowerCase())
+			.filter(name => this.#isStrictToolNameAllowed(name));
 		this.#mandatoryMCPToolNames = new Set(
 			options?.mandatoryMCPToolNames !== undefined
 				? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
@@ -16175,7 +16235,9 @@ export class AgentSession {
 	}
 
 	#setDiscoverableMCPTools(discoverableMCPTools: Map<string, DiscoverableTool>): void {
-		this.#discoverableMCPTools = discoverableMCPTools;
+		this.#discoverableMCPTools = this.#strictToolAllowlist
+			? new Map(Array.from(discoverableMCPTools).filter(([name]) => this.#isStrictToolNameAllowed(name)))
+			: discoverableMCPTools;
 		this.#mcpCatalogGeneration += 1;
 		this.#invalidateDiscoveryCaches();
 	}
@@ -16188,7 +16250,10 @@ export class AgentSession {
 	}
 
 	#filterSelectableMCPToolNames(toolNames: Iterable<string>): string[] {
-		return Array.from(toolNames).filter(name => this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name));
+		return Array.from(toolNames).filter(
+			name =>
+				this.#isStrictToolNameAllowed(name) && this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name),
+		);
 	}
 
 	#getConfiguredDefaultSelectedMCPToolNames(): string[] {
@@ -16362,13 +16427,13 @@ export class AgentSession {
 	 */
 	getToolByName(name: string): AgentTool | undefined {
 		const direct = this.#toolRegistry.get(name);
-		if (direct) return direct;
+		if (direct) return this.#isStrictToolNameAllowed(direct.name) ? direct : undefined;
 		// Fall back to the model-facing wire name: some tools expose a customWireName
 		// that differs from their internal registry key (e.g. `edit` presents as
 		// `apply_patch` to GPT-5 in apply_patch mode), so a lookup by the wire name a
 		// tool call actually carried must still resolve to the registered tool.
 		for (const tool of this.#toolRegistry.values()) {
-			if (tool.customWireName === name) return tool;
+			if (tool.customWireName === name) return this.#isStrictToolNameAllowed(tool.name) ? tool : undefined;
 		}
 		return undefined;
 	}
@@ -16379,6 +16444,7 @@ export class AgentSession {
 	 * also applies tool-scoped TTSR rules before it runs.
 	 */
 	getToolForExecution(name: string, options?: { nestedToolScope?: NestedToolScope }): AgentTool | undefined {
+		if (!this.#isStrictToolInvocationAllowed(name)) return undefined;
 		const tool = this.getToolByName(name);
 		if (!tool) return undefined;
 		const prepared = this.#prepareToolForExecution(tool);
@@ -17134,15 +17200,20 @@ export class AgentSession {
 
 	#restoreExactMcpSessionState(snapshot: ExactMcpSessionStateSnapshot): void {
 		this.#toolRegistry.clear();
-		for (const [name, tool] of snapshot.toolRegistry) this.#toolRegistry.set(name, tool);
+		for (const [name, tool] of snapshot.toolRegistry) {
+			if (this.#isStrictToolNameAllowed(name)) this.#toolRegistry.set(name, tool);
+		}
 		this.#discoverableMCPTools = snapshot.discoverableMCPTools;
 		this.#mcpCatalogGeneration += 1;
 		this.#selectedMCPToolNames = snapshot.selectedMCPToolNames;
 		this.#selectedDiscoveredToolNames = snapshot.selectedDiscoveredToolNames;
 		// These are the already-prepared predecessor objects from agent.state;
 		// re-preparing them would stack execution guards and break identity.
-		this.agent.setTools(snapshot.tools);
-		this.#onToolNamesChanged?.(snapshot.tools.map(tool => tool.name));
+		const restoredTools = this.#strictToolAllowlist
+			? snapshot.tools.filter(tool => this.#isStrictToolNameAllowed(tool.name))
+			: snapshot.tools;
+		this.agent.setTools(restoredTools);
+		this.#onToolNamesChanged?.(restoredTools.map(tool => tool.name));
 		this.#baseSystemPrompt = snapshot.baseSystemPrompt;
 		this.agent.setSystemPrompt(snapshot.systemPrompt);
 		this.#lastAppliedToolSignature = snapshot.lastAppliedToolSignature;
@@ -17397,6 +17468,7 @@ export class AgentSession {
 		const activeNames = new Set(this.getActiveToolNames());
 		const result: DiscoverableTool[] = [];
 		for (const tool of this.#toolRegistry.values()) {
+			if (!this.#isStrictToolNameAllowed(tool.name)) continue;
 			if (tool.loadMode !== "discoverable") continue;
 			if (activeNames.has(tool.name)) continue;
 			if (this.#discoverableToolAllowedNames && !this.#discoverableToolAllowedNames.has(tool.name)) continue;
@@ -17472,6 +17544,7 @@ export class AgentSession {
 			const nextSelectedDiscoveredBuiltinToolNames = new Set(this.#selectedDiscoveredToolNames);
 			const activated: string[] = [];
 			for (const name of new Set(toolNames)) {
+				if (!this.#isStrictToolNameAllowed(name)) continue;
 				if (this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name)) {
 					if (!nextActiveNameSet.has(name)) {
 						nextActiveToolNames.push(name);
@@ -17844,11 +17917,14 @@ export class AgentSession {
 
 	#setGuardedAgentTools(tools: AgentTool[], onPublished?: () => void): void {
 		this.#activeToolSelectionRevision++;
-		this.agent.setTools(tools.map(tool => this.#prepareToolForExecution(tool)));
+		const allowedTools = this.#strictToolAllowlist
+			? tools.filter(tool => this.#isStrictToolNameAllowed(tool.name))
+			: tools;
+		this.agent.setTools(allowedTools.map(tool => this.#prepareToolForExecution(tool)));
 		// Anchor ownership before observers run: a throwing observer must not leave
 		// the published tool set unattributed to this operation.
 		onPublished?.();
-		this.#onToolNamesChanged?.(tools.map(tool => tool.name));
+		this.#onToolNamesChanged?.(allowedTools.map(tool => tool.name));
 	}
 
 	/** Returns the committed selection revision, or undefined when this candidate was superseded. */
@@ -17877,7 +17953,9 @@ export class AgentSession {
 			(options?.explicitActiveToolSelectionGeneration === undefined ||
 				options.explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration);
 		const mcpCatalogGeneration = this.#mcpCatalogGeneration;
-		toolNames = [...new Set([...toolNames.map(name => name.toLowerCase()), ...this.#mandatoryMCPToolNames])];
+		toolNames = [...new Set([...toolNames.map(name => name.toLowerCase()), ...this.#mandatoryMCPToolNames])].filter(
+			name => this.#isStrictToolNameAllowed(name),
+		);
 		const previousSelectedMCPToolNames = options?.previousSelectedMCPToolNames ?? this.getSelectedMCPToolNames();
 		const previousSelectedDiscoveredBuiltinToolNames =
 			options?.previousSelectedDiscoveredBuiltinToolNames ?? this.#getSelectedDiscoveredBuiltinToolNames();
@@ -18039,7 +18117,9 @@ export class AgentSession {
 			}
 		}
 		await invalidateHostMetadata(candidateHostNames);
-		const sshAllowed = this.#requestedToolNames === undefined || this.#requestedToolNames.has("ssh");
+		const sshAllowed =
+			(this.#requestedToolNames === undefined || this.#requestedToolNames.has("ssh")) &&
+			this.#isStrictToolNameAllowed("ssh");
 		const refreshedTool = await this.#reloadSshTool();
 		if (refreshedTool) {
 			this.#toolRegistry.set(refreshedTool.name, refreshedTool);
@@ -18340,6 +18420,7 @@ export class AgentSession {
 		});
 
 		for (const customTool of omitPluginMcpNameShadows(mcpTools)) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
@@ -18350,9 +18431,9 @@ export class AgentSession {
 
 		this.#setDiscoverableMCPTools(this.#collectDiscoverableMCPToolsFromRegistry());
 		const requestedMandatory = options.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
-		const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory).map(name =>
-			name.toLowerCase(),
-		);
+		const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory)
+			.map(name => name.toLowerCase())
+			.filter(name => this.#isStrictToolNameAllowed(name));
 		this.#mandatoryMCPToolNames = new Set(
 			options.mandatoryMCPToolNames !== undefined
 				? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
@@ -18733,6 +18814,7 @@ export class AgentSession {
 
 		const getCustomToolContext = () => this.#getCustomToolContext();
 		for (const customTool of customTools) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
 				this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
@@ -18750,7 +18832,10 @@ export class AgentSession {
 			name => previousGjcSubskillToolNames.has(name) && this.#gjcSubskillToolNames.has(name),
 		);
 		const autoActivatedGjcSubskillToolNames = customTools
-			.filter(tool => !tool.hidden && !previousGjcSubskillToolNames.has(tool.name))
+			.filter(
+				tool =>
+					this.#isStrictToolNameAllowed(tool.name) && !tool.hidden && !previousGjcSubskillToolNames.has(tool.name),
+			)
 			.map(tool => tool.name);
 		await this.#applyActiveToolsByName(
 			Array.from(
@@ -20059,6 +20144,7 @@ export class AgentSession {
 
 	#attachAskTool(): void {
 		if (this.#explicitEmptyToolSelection) return;
+		if (!this.#isStrictToolNameAllowed("ask")) return;
 		const askTool = this.#toolRegistry.get("ask");
 		if (!askTool || this.getActiveToolNames().includes(askTool.name)) return;
 		this.#setGuardedAgentTools([...this.agent.state.tools, askTool]);
