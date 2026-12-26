@@ -7,6 +7,15 @@ Use it when you want direct access to agent state, event streaming, tool wiring,
 
 For process-isolated control, use a managed SDK-core adapter backed by `SessionRouter`; raw endpoint discovery and direct WebSocket clients are not public integration surfaces.
 
+## Local host utilities
+
+Import these helpers from `@gajae-code/coding-agent/sdk`:
+
+- `getEmbeddedAvailableModels(session)` filters the current local catalog by the session's credential pins. It does not refresh providers or change the selection.
+- `validateEmbeddedConfigPatch(patch)` returns path-specific validation issues without writing settings. Validation does not authorize a write.
+- `operatorErrorMessage(error, fallback)` formats local operator guidance. It is not a credential redactor; mask sensitive values before displaying or logging the result.
+- `registerEmbeddedProcessCleanup(name, cleanup)` registers a synchronous or asynchronous callback with the process-wide shutdown handler. Ordinary process exit does not wait for returned promises. Use a unique name and call the returned function to unregister. This is not a replacement for session disposal.
+
 ## Installation
 
 ```bash
