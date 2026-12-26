@@ -3428,7 +3428,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			};
 		},
 		mergeCallAndResult: true,
-		supportsSettledCall: true,
 		inline: true,
 	};
 }

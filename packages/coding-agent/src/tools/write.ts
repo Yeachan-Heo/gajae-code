@@ -17,7 +17,7 @@ import {
 import { getLanguageFromPath, highlightCode, type Theme } from "../modes/theme/theme";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
-import { Ellipsis, Hasher, type RenderCache, renderStatusLine, truncateToWidth } from "../tui";
+import { Ellipsis, Hasher, type RenderCache, renderStatusLine, sanitizeStatusLineText, truncateToWidth } from "../tui";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 import { parseArchivePathCandidates } from "./archive-reader";
 import { formatFileWriteError, writeFileAtomically } from "./atomic-file-write";
@@ -922,11 +922,13 @@ function renderContentPreview(
 export const writeToolRenderer = {
 	renderCall(args: WriteRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
 		const rawPath = args.file_path || args.path || "";
-		const filePath = shortenPath(rawPath);
+		const filePath = sanitizeStatusLineText(shortenPath(rawPath));
 		const lang = getLanguageFromPath(rawPath) ?? "text";
 		const langIcon = uiTheme.fg("muted", uiTheme.getLangIcon(lang));
 		const pathDisplay = filePath ? uiTheme.fg("accent", filePath) : uiTheme.fg("toolOutput", "…");
 		const content = typeof args.content === "string" ? args.content : "";
+		let cachedPreviewKey: string | undefined;
+		let cachedPreview = "";
 
 		return {
 			render(width: number): string[] {
@@ -934,16 +936,24 @@ export const writeToolRenderer = {
 					options?.spinnerFrame !== undefined ? formatStatusIcon("running", uiTheme, options.spinnerFrame) : "";
 				let text = `${formatTitle("Write", uiTheme)} ${spinner ? `${spinner} ` : ""}${langIcon} ${pathDisplay}`;
 				if (content) {
-					// Live streaming shows the tail; a settled call (e.g. a loop-failure
-					// envelope) shows the normal collapsed preview instead of a
-					// pending-only "(streaming)" footer.
-					text += options.isPartial
-						? formatStreamingContent(content, lang, uiTheme)
-						: renderContentPreview(content, options.expanded, lang, uiTheme);
+					const previewKey = `${options.isPartial ? 1 : 0}|${options.expanded ? 1 : 0}|${content}`;
+					if (previewKey !== cachedPreviewKey) {
+						// Live streaming shows the tail; a settled call (e.g. a loop-failure
+						// envelope) shows the normal collapsed preview instead of a
+						// pending-only "(streaming)" footer.
+						cachedPreview = options.isPartial
+							? formatStreamingContent(content, lang, uiTheme)
+							: renderContentPreview(content, options.expanded, lang, uiTheme);
+						cachedPreviewKey = previewKey;
+					}
+					text += cachedPreview;
 				}
 				return text.split("\n").map(line => truncateToWidth(line, width, Ellipsis.Omit));
 			},
-			invalidate(): void {},
+			invalidate(): void {
+				cachedPreviewKey = undefined;
+				cachedPreview = "";
+			},
 		};
 	},
 
@@ -1007,5 +1017,4 @@ export const writeToolRenderer = {
 		};
 	},
 	mergeCallAndResult: true,
-	supportsSettledCall: true,
 };

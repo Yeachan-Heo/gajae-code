@@ -59,7 +59,7 @@ describe("/handoff command", () => {
 			showStatus: vi.fn(),
 			showWarning: vi.fn(),
 			showError: vi.fn(),
-			resetIrcSidebarSession: vi.fn(),
+			resetIrcSession: vi.fn(),
 			refreshSlashCommandState,
 		} as unknown as InteractiveModeContext;
 		const controller = new CommandController(ctx);
@@ -79,7 +79,7 @@ describe("/handoff command", () => {
 		expect(ctx.editor.onEscape).toBe(originalOnEscape);
 		expect(ctx.session.handoff).toHaveBeenCalledWith("focus on tests");
 		expect(refreshSlashCommandState).not.toHaveBeenCalled();
-		expect(ctx.resetIrcSidebarSession).toHaveBeenCalledTimes(1);
+		expect(ctx.resetIrcSession).toHaveBeenCalledTimes(1);
 		expect(ctx.rebuildChatFromMessages).toHaveBeenCalledWith("replace-identity");
 	});
 

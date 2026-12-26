@@ -93,7 +93,7 @@ const SEMANTIC_ANCHOR_KEYS = [
 	"frame_text_sha256",
 ] as const;
 const SEMANTIC_ROOT_IDS = [
-	"irc-split",
+	"chat-container",
 	"pending-messages",
 	"status-container",
 	"todos",
@@ -470,11 +470,11 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 	Record<string, { frameRow: number; graphemeStart: number; graphemeEnd: number; cellStart: number; cellEnd: number }>
 > = Object.freeze({
 	"live-overflow/80x24/unicode-color": {
-		frameRow: 2,
+		frameRow: 0,
 		graphemeStart: 0,
-		graphemeEnd: 1638400,
+		graphemeEnd: 3276800,
 		cellStart: 0,
-		cellEnd: 1638400,
+		cellEnd: 3276800,
 	},
 	"live-overflow/120x36/unicode-color": {
 		frameRow: 2,
@@ -484,10 +484,10 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 		cellEnd: 3276800,
 	},
 	"manual-history/80x24/unicode-color": {
-		frameRow: 0,
-		graphemeStart: 1638400,
+		frameRow: 1,
+		graphemeStart: 0,
 		graphemeEnd: 3276800,
-		cellStart: 1638400,
+		cellStart: 0,
 		cellEnd: 3276800,
 	},
 	"manual-history/120x36/unicode-color": {
@@ -498,10 +498,10 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 		cellEnd: 3276800,
 	},
 	"manual-new-output/80x24/unicode-color": {
-		frameRow: 0,
-		graphemeStart: 1638400,
+		frameRow: 1,
+		graphemeStart: 0,
 		graphemeEnd: 3276800,
-		cellStart: 1638400,
+		cellStart: 0,
 		cellEnd: 3276800,
 	},
 	"manual-new-output/120x36/unicode-color": {
@@ -512,11 +512,11 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 		cellEnd: 3276800,
 	},
 	"multiline-editor-hooks-pet/80x24/unicode-color": {
-		frameRow: 3,
+		frameRow: 4,
 		graphemeStart: 0,
-		graphemeEnd: 1638400,
+		graphemeEnd: 3276800,
 		cellStart: 0,
-		cellEnd: 1638400,
+		cellEnd: 3276800,
 	},
 	"multiline-editor-hooks-pet/120x36/unicode-color": {
 		frameRow: 3,
@@ -526,10 +526,10 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 		cellEnd: 3276800,
 	},
 	"capacity-many/80x24/unicode-color": {
-		frameRow: 0,
-		graphemeStart: 1638400,
+		frameRow: 1,
+		graphemeStart: 0,
 		graphemeEnd: 3276800,
-		cellStart: 1638400,
+		cellStart: 0,
 		cellEnd: 3276800,
 	},
 	"capacity-many/120x36/unicode-color": {
@@ -542,9 +542,9 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 	"capacity-one/80x24/unicode-color": {
 		frameRow: 0,
 		graphemeStart: 0,
-		graphemeEnd: 1605632,
+		graphemeEnd: 3211264,
 		cellStart: 0,
-		cellEnd: 1605632,
+		cellEnd: 3211264,
 	},
 	"capacity-one/120x36/unicode-color": {
 		frameRow: 0,
@@ -554,10 +554,10 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 		cellEnd: 3211264,
 	},
 	"selection-boundary/80x24/unicode-color": {
-		frameRow: 0,
-		graphemeStart: 1638400,
+		frameRow: 1,
+		graphemeStart: 0,
 		graphemeEnd: 3276800,
-		cellStart: 1638400,
+		cellStart: 0,
 		cellEnd: 3276800,
 	},
 	"selection-boundary/120x36/unicode-color": {
@@ -568,10 +568,10 @@ const SEMANTIC_ANCHOR_EXPECTATION: Readonly<
 		cellEnd: 3276800,
 	},
 	"manual-new-output/80x24/ascii-no-color": {
-		frameRow: 0,
-		graphemeStart: 1638400,
+		frameRow: 1,
+		graphemeStart: 0,
 		graphemeEnd: 3276800,
-		cellStart: 1638400,
+		cellStart: 0,
 		cellEnd: 3276800,
 	},
 	"multiline-editor-hooks-pet/48x10/unicode-color": {
@@ -919,15 +919,13 @@ export async function verifyStickyViewportShowcase(rootInput: string, requireInd
 			observations.some((value, index) => {
 				const probe = object(value, `metadata ${key} resize observation`);
 				const frame = object(probe.frame, `metadata ${key} resize frame`);
-				const split = probeWidths[index]! >= 65;
+				const populated = probeWidths[index]! >= 65;
 				return (
 					probe.columns !== probeWidths[index] ||
-					probe.effective_lane !== (split ? "split" : "transcript") ||
-					probe.separator_width !== (split ? 3 : 0) ||
-					(probe.left_width as number) + (probe.separator_width as number) + (probe.right_width as number) !==
-						probeWidths[index] ||
-					probe.irc_records !== (split ? 1 : 0) ||
-					probe.todo_rows !== (split ? 1 : 0) ||
+					probe.transcript_width !== probeWidths[index] ||
+					probe.todo_width !== probeWidths[index] ||
+					probe.irc_records !== (populated ? 1 : 0) ||
+					probe.todo_rows !== (populated ? 1 : 0) ||
 					probe.todo_expanded !== (probe.columns as number) >= 80 ||
 					typeof frame.ansi !== "string" ||
 					frame.text !== Bun.stripANSI(frame.ansi) ||
@@ -935,16 +933,16 @@ export async function verifyStickyViewportShowcase(rootInput: string, requireInd
 					// Required ASCII metadata frames must be escape-free too, or the bundle
 					// digest stays host-dependent even when the top-level payload is canonical.
 					(mode === "ascii-no-color" && /\x1b\[/.test(frame.ansi as string)) ||
-					(!capacityConstrained && split && !frame.text.includes("│")) ||
+					frame.text.includes("long IRC observation") ||
+					frame.text.includes("streaming IRC observation") ||
+					frame.text.includes("worker → you") ||
 					(!capacityConstrained &&
-						!split &&
+						!populated &&
 						(frame.text.includes("worker → you") || frame.text.includes("Todos"))) ||
 					(!capacityConstrained &&
 						(probe.columns as number) >= 80 &&
-						(!frame.text.includes("long IRC observation") ||
-							!frame.text.includes("☑ verify production todo") ||
-							!frame.text.includes("☐ expanded production todo"))) ||
-					(!capacityConstrained && (probe.columns as number) >= 120 && !frame.text.includes("worker → you"))
+						(!frame.text.includes("☑ verify production todo") ||
+							!frame.text.includes("☐ expanded production todo")))
 				);
 			}) ||
 			typeof visibleEmpty.ansi !== "string" ||
@@ -953,7 +951,7 @@ export async function verifyStickyViewportShowcase(rootInput: string, requireInd
 			(mode === "ascii-no-color" && /\x1b\[/.test(visibleEmpty.ansi as string)) ||
 			JSON.stringify(rootOrder) !==
 				JSON.stringify([
-					"irc-split",
+					"chat-container",
 					"pending-messages",
 					"status-container",
 					"todos",

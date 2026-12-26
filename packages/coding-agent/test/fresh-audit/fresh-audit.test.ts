@@ -2022,7 +2022,7 @@ function freshAuditCommandView(
 		showWarning: vi.fn(),
 		showHookSelector,
 		rebuildChatFromMessages: vi.fn(),
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		resetObserverRegistry: vi.fn(),
 		resetAssistantTextPresentation: vi.fn(),
 		updateEditorTopBorder: vi.fn(),
