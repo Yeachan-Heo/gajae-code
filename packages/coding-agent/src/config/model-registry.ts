@@ -6427,30 +6427,31 @@ export class ModelRegistry {
 				rejectedPersistedProvenance,
 			};
 		};
+		const publishedProviderModelIds = (): string[] =>
+			this.#models.filter(model => model.provider === provider).map(model => model.id);
+		const rejectPersistedProvenance = (authGeneration: string): ConfiguredDiscoveryResult => {
+			// Rejecting a persisted provenance row must fail closed on dynamic rows:
+			// an old-version writer can replace the shared row without withdrawal
+			// evidence while warm in-memory models are still published. Static and
+			// configured overrides survive the final removal pass.
+			this.#discoveryManager.invalidate(provider);
+			this.#configuredDiscoveryEvidence.delete(provider);
+			return {
+				provider: effectiveProviderConfig.provider,
+				current: true,
+				models: [],
+				authGeneration,
+				configurationGeneration: preflightAuthConfigurationGeneration,
+				endpoint,
+				fetched: false,
+				clearPublishedModelIds: publishedProviderModelIds(),
+			};
+		};
 		if (optionalAuth && preflightFailed) {
 			const authGeneration = this.#getProviderEvidenceGeneration(provider, preflightApiKey);
 			const persistedProvenance = inspectPersistedProvenance(authGeneration);
 			if (persistedProvenance.rejectedPersistedProvenance) {
-				// Rejecting a persisted provenance row must fail closed on dynamic rows
-				// even when credential preflight fails: an old-version writer can replace
-				// the shared row without withdrawal evidence while warm in-memory models
-				// are still published. Static and configured overrides survive the final
-				// removal pass.
-				this.#discoveryManager.invalidate(provider);
-				this.#configuredDiscoveryEvidence.delete(provider);
-				const previouslyPublishedModelIds = this.#models
-					.filter(model => model.provider === provider)
-					.map(model => model.id);
-				return {
-					provider: effectiveProviderConfig.provider,
-					current: true,
-					models: [],
-					authGeneration,
-					configurationGeneration: preflightAuthConfigurationGeneration,
-					endpoint,
-					fetched: false,
-					clearPublishedModelIds: previouslyPublishedModelIds,
-				};
+				return rejectPersistedProvenance(authGeneration);
 			}
 			return {
 				provider: effectiveProviderConfig.provider,
@@ -6520,9 +6521,7 @@ export class ModelRegistry {
 				this.#discoveryManager.invalidate(provider);
 				// A previous failed fetch may have cleared evidence but left rows visible.
 				// The final removal pass preserves static IDs.
-				previouslyPublishedModelIds = this.#models
-					.filter(model => model.provider === provider)
-					.map(model => model.id);
+				previouslyPublishedModelIds = publishedProviderModelIds();
 			}
 			this.#configuredDiscoveryEvidence.delete(provider);
 			return {
@@ -6605,12 +6604,18 @@ export class ModelRegistry {
 		}
 		// A failed non-offline refresh cannot establish current provenance when
 		// the persisted row was rejected: an old-version writer may have restored a
-		// stale snapshot and cleared withdrawal evidence. Fail closed on dynamic
-		// rows instead of retaining previously published IDs in memory. Static and
-		// configured overrides survive the final removal pass.
+		// stale snapshot and cleared withdrawal evidence. The rewrite can also land
+		// while discovery is pending, after the pre-discovery check, so re-inspect
+		// the persisted row on failure. Fail closed on dynamic rows instead of
+		// retaining previously published IDs in memory. Static and configured
+		// overrides survive the final removal pass.
 		const clearRejectedProvenanceModels =
-			strategy !== "offline" && rejectedPersistedProvenance && !mergeInput.fetched
-				? this.#models.filter(model => model.provider === provider).map(model => model.id)
+			strategy !== "offline" &&
+			!mergeInput.fetched &&
+			(rejectedPersistedProvenance ||
+				(mergeInput.state.error !== undefined &&
+					inspectPersistedProvenance(authGeneration).rejectedPersistedProvenance))
+				? publishedProviderModelIds()
 				: undefined;
 		if (mergeInput.warning) {
 			const baseUrl = effectiveProviderConfig.baseUrl ?? "";
