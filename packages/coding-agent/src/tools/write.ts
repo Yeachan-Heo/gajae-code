@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
 import type { Component } from "@gajae-code/tui";
-import { Text } from "@gajae-code/tui";
 import { isEnoent, isRecord, pathIsWithin, prompt, sanitizeText, untilAborted } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
@@ -843,9 +842,8 @@ interface WriteRenderArgs {
 	content?: string;
 }
 
-// Streaming and final previews share one row budget: a streaming preview taller
-// than the collapsed result shrinks the transcript when the call completes, which
-// the live frontier pads with blank rows.
+// Streaming and final previews share one row budget: the streaming footer only
+// appears when the content is truncated, matching the settled hidden-line hint.
 const WRITE_PREVIEW_LINES = 6;
 
 function countLines(text: string): number {
@@ -884,9 +882,11 @@ function formatStreamingContent(content: string, language: string | undefined, u
 		const body = replaceTabs(highlighted[i] ?? "");
 		text += ` ${gutter}${body}\n`;
 	}
-	const earlier = hidden > 0 ? `${hidden} earlier line${hidden === 1 ? "" : "s"}, ` : "";
-	text += uiTheme.fg("dim", `… (${earlier}streaming)`);
-	return text;
+	if (hidden > 0) {
+		const earlier = `${hidden} earlier line${hidden === 1 ? "" : "s"}, `;
+		text += uiTheme.fg("dim", `… (${earlier}streaming)`);
+	}
+	return text.trimEnd();
 }
 
 function renderContentPreview(
@@ -926,19 +926,25 @@ export const writeToolRenderer = {
 		const lang = getLanguageFromPath(rawPath) ?? "text";
 		const langIcon = uiTheme.fg("muted", uiTheme.getLangIcon(lang));
 		const pathDisplay = filePath ? uiTheme.fg("accent", filePath) : uiTheme.fg("toolOutput", "…");
-		const spinner =
-			options?.spinnerFrame !== undefined ? formatStatusIcon("running", uiTheme, options.spinnerFrame) : "";
+		const content = typeof args.content === "string" ? args.content : "";
 
-		let text = `${formatTitle("Write", uiTheme)} ${spinner ? `${spinner} ` : ""}${langIcon} ${pathDisplay}`;
-
-		if (!args.content) {
-			return new Text(text, 0, 0);
-		}
-
-		// Show streaming preview of content (tail)
-		text += formatStreamingContent(args.content, lang, uiTheme);
-
-		return new Text(text, 0, 0);
+		return {
+			render(width: number): string[] {
+				const spinner =
+					options?.spinnerFrame !== undefined ? formatStatusIcon("running", uiTheme, options.spinnerFrame) : "";
+				let text = `${formatTitle("Write", uiTheme)} ${spinner ? `${spinner} ` : ""}${langIcon} ${pathDisplay}`;
+				if (content) {
+					// Live streaming shows the tail; a settled call (e.g. a loop-failure
+					// envelope) shows the normal collapsed preview instead of a
+					// pending-only "(streaming)" footer.
+					text += options.isPartial
+						? formatStreamingContent(content, lang, uiTheme)
+						: renderContentPreview(content, options.expanded, lang, uiTheme);
+				}
+				return text.split("\n").map(line => truncateToWidth(line, width, Ellipsis.Omit));
+			},
+			invalidate(): void {},
+		};
 	},
 
 	renderResult(
@@ -1001,4 +1007,5 @@ export const writeToolRenderer = {
 		};
 	},
 	mergeCallAndResult: true,
+	supportsSettledCall: true,
 };
