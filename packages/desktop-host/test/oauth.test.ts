@@ -247,8 +247,11 @@ describe("desktop authorization through the public SDK", () => {
 		// A local server needs no credential; a headless-only sign-in is not offered at all.
 		expect(providers.find(provider => provider.id === "ollama")?.methods?.keyless).toBe(true);
 		expect(providers.some(provider => provider.id === "openai-codex-device")).toBe(false);
-		// Its sign-in needs an OAuth client the app does not have, so the catalog keeps it out of the app.
+		// The desktop enrollment policy is independent of the CLI OAuth catalog.
 		expect(providers.some(provider => provider.id === "google-ai-ultra")).toBe(false);
+		expect(await h.call<string[]>("auth.keyProviders")).not.toContain("google-ai-ultra");
+		await expect(h.call("auth.login", { provider: "google-ai-ultra" })).rejects.toThrow("Unknown provider");
+		expect(await h.call("auth.state")).toBeNull();
 		// Catalog providers with neither a sign-in nor a stored key are still offered: local servers
 		// that need no credential (with their address form) and a provider set up outside the app.
 		for (const id of ["llama.cpp", "omlx", "rapid-mlx"]) {

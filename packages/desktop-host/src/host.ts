@@ -273,6 +273,8 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 /** The longest API key the app accepts (`auth.setKey`, provider adds). */
 const MAX_API_KEY_LENGTH = 16_384;
+// CLI OAuth support does not imply that the desktop app can enroll this provider.
+const DESKTOP_EXCLUDED_ENROLLMENT = "google-ai-ultra";
 /** Keyless local servers use these placeholder keys; they are not credentials to mask. */
 const PLACEHOLDER_CREDENTIAL_VALUES = new Set(["none", "empty", "ollama"]);
 /** Unicode format/bidi controls can split an exact credential match without changing display. */
@@ -1370,7 +1372,7 @@ export class DesktopHost {
 	async #authorizationProviders(): Promise<AuthorizationProviderStatus[]> {
 		const result = await this.#authorization!.execute("auth.providers.status", {});
 		if (!isProviderStatusList(result)) throw new Error("Invalid authorization provider response");
-		return result;
+		return result.filter(status => status.provider !== DESKTOP_EXCLUDED_ENROLLMENT);
 	}
 	/**
 	 * Accounts, import and provider setup through the SDK's secure-local controls. A change to
@@ -5028,7 +5030,9 @@ export class DesktopHost {
 		if (method === "auth.login") {
 			if (this.#authState?.status === "authorizing" || this.#authState?.status === "waiting")
 				throw new Error("An authorization flow is already active");
-			return this.#authorizationFlow("auth.start", { provider: requiredString(params, "provider", 100) });
+			const provider = requiredString(params, "provider", 100);
+			if (provider === DESKTOP_EXCLUDED_ENROLLMENT) throw new Error("Unknown provider");
+			return this.#authorizationFlow("auth.start", { provider });
 		}
 		if (method === "auth.cancel")
 			return this.#authorizationFlow("auth.cancel", { flowId: identifier(params, "flowId") });
