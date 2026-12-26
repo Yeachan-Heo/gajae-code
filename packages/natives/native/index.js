@@ -65,6 +65,7 @@ export const editPatchApplyText = nativeBindings.editPatchApplyText;
 export const editSeekSequence = nativeBindings.editSeekSequence;
 export const encodeSixel = nativeBindings.encodeSixel;
 export const exactRemoveDirectoryTree = nativeBindings.exactRemoveDirectoryTree;
+export const exactReplaceOwnerOnlyPath = nativeBindings.exactReplaceOwnerOnlyPath;
 export const exactReplacePath = nativeBindings.exactReplacePath;
 export const exactReplaceRetained = nativeBindings.exactReplaceRetained;
 export const exactRestore = nativeBindings.exactRestore;
