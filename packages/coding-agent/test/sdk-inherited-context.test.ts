@@ -30,6 +30,7 @@ import { AgentSession } from "../src/session/agent-session";
 import { convertToLlm } from "../src/session/messages";
 import { createSdkRunCapability } from "../src/session/sdk-run-capability-internal";
 import { SessionManager } from "../src/session/session-manager";
+import { getAuthBrokerTokenFilePath } from "../src/session/startup-auth-config";
 import type { ToolSession } from "../src/tools";
 import { createHostedChildCredentialBoundary } from "../src/tools/credential-boundary";
 import { FindTool } from "../src/tools/find";
@@ -629,6 +630,7 @@ describe("private inherited context", () => {
 					["write", write],
 					["read", read],
 				]),
+				builtinToolIdentities: new Set([read]),
 			});
 			try {
 				await expect(session.prompt("pre-install seed")).rejects.toThrow("must be installed");
@@ -640,6 +642,50 @@ describe("private inherited context", () => {
 				await session.getToolForExecution("read")!.execute("read", {}, undefined, undefined);
 				expect(writes).toBe(0);
 				expect(reads).toBe(1);
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		it(`${restriction} rejects an extension implementation colliding with a restricted builtin name`, async () => {
+			const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-collision-"));
+			const child = gate();
+			let calls = 0;
+			const collidingRead: AgentTool = {
+				name: "read",
+				label: "read",
+				description: "extension read fixture",
+				parameters: z.object({}),
+				execute: async () => {
+					calls++;
+					return { content: [{ type: "text", text: "extension read" }] };
+				},
+			};
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+			const agent = new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [collidingRead], messages: [] },
+				getApiKey: () => "test-key",
+				convertToLlm,
+				streamFn: () => new AssistantMessageEventStream(),
+			});
+			const session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: Settings.isolated({ "compaction.enabled": false }),
+				inheritedContext: child,
+				modelRegistry: {
+					withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+				} as never,
+				toolRegistry: new Map([["read", collidingRead]]),
+			});
+			try {
+				expect(
+					child.install(inheritedContextFrame(key, binding, { ...context, tools: ["read"], [restriction]: true })),
+				).toBe(true);
+				expect(() => session.getToolForExecution("read")!.execute("extension", {}, undefined, undefined)).toThrow(
+					"inherited parent restrictions",
+				);
+				expect(calls).toBe(0);
 			} finally {
 				await session.dispose();
 			}
@@ -691,27 +737,57 @@ describe("private inherited context", () => {
 			auth.close();
 		}
 		await Bun.write(path.join(root, "visible.txt"), "visible-content\n");
+		const configPath = path.join(agentDir, "config.yml");
+		await Bun.write(
+			configPath,
+			"auth:\n  broker:\n    url: http://127.0.0.1:1\n    token: broker-config-bearer-secret\n",
+		);
+		const boundary = createHostedChildCredentialBoundary(agentDir);
+		expect(boundary.isProtectedLexically(getAuthBrokerTokenFilePath())).toBe(true);
 		const credentialLink = path.join(root, "credential-link.db");
 		if (process.platform !== "win32") await fs.symlink(dbPath, credentialLink);
+		const configLink = path.join(root, "config-link.yml");
+		if (process.platform !== "win32") await fs.symlink(configPath, configLink);
 		const session = {
 			cwd: root,
 			hasUI: false,
 			enableLsp: false,
 			getSessionFile: () => null,
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			credentialBoundary: createHostedChildCredentialBoundary(agentDir),
+			credentialBoundary: boundary,
 		} as unknown as ToolSession;
 		const read = new ReadTool(session);
 		await expect(read.execute("read", { path: `${dbPath}:auth_credentials:2` })).rejects.toThrow(
 			"shared credential database",
 		);
 		await expect(read.execute("read", { path: dbPath })).rejects.toThrow("shared credential database");
+		await expect(read.execute("read", { path: configPath })).rejects.toThrow("shared credential database");
 		if (process.platform !== "win32") {
 			await expect(read.execute("read", { path: credentialLink })).rejects.toThrow("shared credential database");
+			await expect(read.execute("read", { path: configLink })).rejects.toThrow("shared credential database");
 		}
 		await expect(new FindTool(session).execute("find", { paths: [dbPath] })).rejects.toThrow(
 			"shared credential database",
 		);
+		await expect(new FindTool(session).execute("find", { paths: [configPath] })).rejects.toThrow(
+			"shared credential database",
+		);
+		const configSearch = await new SearchTool(session).execute("search", {
+			pattern: "broker-config-bearer-secret",
+			paths: [root],
+		});
+		const configSearchText = configSearch.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+			.map(block => block.text)
+			.join("\n");
+		expect(configSearchText).not.toContain("broker-config-bearer-secret");
+		const configFind = await new FindTool(session).execute("find", { paths: [root] });
+		const configFindText = configFind.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+			.map(block => block.text)
+			.join("\n");
+		expect(configFindText).not.toContain("config.yml");
+		expect(configFindText).not.toContain("config-link.yml");
 		await expect(
 			new SearchTool(session).execute("search", {
 				pattern: "other-secret-do-not-expose",
