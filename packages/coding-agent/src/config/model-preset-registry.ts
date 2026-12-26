@@ -340,6 +340,7 @@ const ThinkingSchema = z
 		minLevel: EffortSchema.optional(),
 		maxLevel: EffortSchema.optional(),
 		defaultLevel: EffortSchema.optional(),
+		supportsOff: z.boolean().optional(),
 		levels: z
 			.array(EffortSchema)
 			.min(1)
@@ -498,7 +499,14 @@ const COMPAT_KEYS: ReadonlySet<string> = new Set([
 	"supportsToolChoice",
 	"supportsUsageInStreaming",
 ]);
-const THINKING_KEYS: ReadonlySet<string> = new Set(["mode", "minLevel", "maxLevel", "defaultLevel", "levels"]);
+const THINKING_KEYS: ReadonlySet<string> = new Set([
+	"mode",
+	"minLevel",
+	"maxLevel",
+	"defaultLevel",
+	"levels",
+	"supportsOff",
+]);
 const LONG_CONTEXT_PRICING_KEYS: ReadonlySet<string> = new Set(["threshold", "cost"]);
 const REGISTRY_PRESET_KEYS: ReadonlySet<string> = new Set([
 	"id",
@@ -646,6 +654,7 @@ function isValidThinking(value: unknown): boolean {
 	if (!hasOnlyAllowedKeys(value, THINKING_KEYS)) return false;
 	const mode = value.mode;
 	if (typeof mode !== "string" || !THINKING_MODES.has(mode)) return false;
+	if (value.supportsOff !== undefined && typeof value.supportsOff !== "boolean") return false;
 	const minLevel = value.minLevel;
 	const maxLevel = value.maxLevel;
 	if (typeof minLevel !== "string" || typeof maxLevel !== "string") return false;

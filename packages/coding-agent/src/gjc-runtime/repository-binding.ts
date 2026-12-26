@@ -236,6 +236,10 @@ export async function resolveTaskRepositoryBinding(
 	// would follow model-made symlinks on the host and report what lies outside the root.
 	const confinedRoot = WorkspaceConfinement.rootContaining(sessionCwd);
 	if (confinedRoot !== undefined) {
+		// The task tool stamps each item with this binding and resolves the stamped items
+		// again when it runs them. The same value names nothing new, so it needs no lookup.
+		const stamped = publicRepositoryBinding(sessionBinding);
+		if (Bun.deepEquals(parseRepositoryBinding(declared), parseRepositoryBinding(stamped))) return stamped;
 		throw new RepositoryBindingError(
 			"invalid_binding",
 			`A confined session takes no declared repository binding; tasks run in the session root (${confinedRoot}).`,

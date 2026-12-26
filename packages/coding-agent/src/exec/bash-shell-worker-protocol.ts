@@ -1,9 +1,15 @@
 import type { MinimizerOptions, ShellOptions, ShellRunOptions, ShellRunResult } from "@gajae-code/natives";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "@gajae-code/utils/withhold-dotenv-arg";
 import type { ReleasedProcess } from "./bash-shell-release";
 
 export const BASH_SHELL_WORKER_ARG = "--internal-bash-shell-worker";
 export const BASH_SHELL_SUPERVISOR_ARG = "--internal-bash-shell-supervisor";
 export const BASH_SHELL_RUNTIME_ARG = "--internal-bash-shell-runtime";
+
+/** Whether `argv` is exactly what gjc passes to its own helper `workerArg` in a compiled binary. */
+export function isHelperArgv(argv: readonly string[], workerArg: string): boolean {
+	return argv.length === 2 && argv[0] === workerArg && argv[1] === WITHHOLD_PROJECT_DOTENV_ARG;
+}
 
 export type IsolatedShellOptions = Pick<ShellOptions, "sessionEnv" | "snapshotPath"> & {
 	minimizer?: MinimizerOptions;
