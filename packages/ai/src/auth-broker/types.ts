@@ -161,6 +161,44 @@ export interface CredentialReadbackResponse {
 	epoch?: string;
 }
 
+/** POST /v1/credential/bind-origin request body. */
+export interface CredentialBindOriginRequest {
+	provider: string;
+	baseUrl: string;
+	/** Hold a provider credential-write guard across an endpoint commit; returned as `guard`. */
+	hold?: boolean;
+}
+
+/** POST /v1/credential/bind-origin response body. */
+export interface CredentialBindOriginResponse {
+	bound: number;
+	/** Opaque guard token when the request asked to hold the provider write guard. */
+	guard?: string;
+}
+
+/** POST /v1/credential/bind-origin/check request body. */
+export interface CredentialOriginGuardCheckRequest {
+	provider: string;
+	baseUrl: string;
+	guard: string;
+}
+
+/** POST /v1/credential/bind-origin/check response body. */
+export interface CredentialOriginGuardCheckResponse {
+	bound: number;
+}
+
+/** POST /v1/credential/bind-origin/release request body. */
+export interface CredentialOriginGuardReleaseRequest {
+	provider: string;
+	guard: string;
+}
+
+/** POST /v1/credential/bind-origin/release response body. */
+export interface CredentialOriginGuardReleaseResponse {
+	ok: true;
+}
+
 /**
  * SSE event kinds emitted on `GET /v1/snapshot/stream`. The same value is set
  * as the SSE `event:` name (load-bearing for clients) **and** embedded as a

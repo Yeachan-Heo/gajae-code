@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	type AuthStorage,
 	bindCredentialToOrigin,
+	type CredentialOriginTransition,
 	credentialMatchesOrigin,
 	getEnvApiKey,
 	isStoredApiKeyCredentialForProvider,
@@ -46,6 +47,7 @@ interface ModelsConfigFileLike {
 interface ModelRegistryModule {
 	validateModelsConfig(config: ModelsConfig): void;
 	ModelsConfigFile: ModelsConfigFileLike;
+	resolveEffectiveAnthropicCredentialBaseUrl(modelsPath?: string): string | undefined;
 }
 
 interface ConfigValueResolverModule {
@@ -77,6 +79,15 @@ export function createRetryingModuleLoader<T>(load: () => Promise<T>): () => Pro
 const loadModelRegistryModule = createRetryingModuleLoader(
 	() => import("../config/model-registry") as Promise<ModelRegistryModule>,
 );
+
+/**
+ * Resolve the Anthropic credential import endpoint through the same lazy loader
+ * so unrelated `gjc setup <component>` flows keep model-registry out of their eager graph.
+ */
+export async function resolveAnthropicCredentialBaseUrlForSetup(modelsPath?: string): Promise<string | undefined> {
+	const { resolveEffectiveAnthropicCredentialBaseUrl } = await loadModelRegistryModule();
+	return resolveEffectiveAnthropicCredentialBaseUrl(modelsPath);
+}
 
 // Stored credential values may be `!<command>` or env-name references. The
 // runtime resolves them with this module's resolver, and setup must resolve
@@ -165,6 +176,12 @@ export interface ProviderSetupInput {
 	beforeCommit?: (current: ModelsConfig) => void | Promise<void>;
 	/** Performs the models.yml rename inside the caller's fence; see {@link ModelsConfigCommit}. */
 	commit?: ModelsConfigCommit;
+	/**
+	 * SDK setup resolves the effective prior endpoint from the locked models config (including a
+	 * registry or provider default when the replaced entry has no explicit baseUrl); the origin
+	 * transition uses that same value instead of only the replaced entry's field.
+	 */
+	resolveReplacementOriginBaseUrl?: () => string | undefined;
 }
 
 /**
@@ -224,6 +241,8 @@ type ProviderSetupCredentialStore = Pick<
 		Pick<
 			AuthStorage,
 			| "setApiKeyUnlessSignedIn"
+			| "bindUnboundCredentialsToOrigin"
+			| "beginCredentialOriginTransition"
 			| "underCredentialWriteLock"
 			| "listCredentialInventory"
 			| "snapshotBacked"
@@ -566,6 +585,31 @@ async function resolveLiteralApiKeyForProbe(value: string): Promise<string | und
 	} catch {
 		return undefined;
 	}
+}
+
+/**
+ * Before a provider moves to another origin, pin every legacy unbound stored credential to the
+ * origin it was already being sent to. A crash between the models.yml rename and the credential
+ * update then leaves old rows bound to the old origin, so the new endpoint cannot inherit them.
+ * Confirmations never strip or redirect a key; only rows with no binding are fixed here.
+ */
+async function beginCredentialOriginTransition(
+	store: ProviderSetupCredentialStore,
+	providerId: string,
+	baseUrl: string,
+): Promise<CredentialOriginTransition | undefined> {
+	if (store.beginCredentialOriginTransition) {
+		const transition = await store.beginCredentialOriginTransition(providerId, baseUrl);
+		try {
+			await transition.verify();
+		} catch (error) {
+			await transition.release();
+			throw error;
+		}
+		return transition;
+	}
+	if (store.bindUnboundCredentialsToOrigin) await store.bindUnboundCredentialsToOrigin(providerId, baseUrl);
+	return undefined;
 }
 
 function assertReplacementEnvResolves(providerId: string, envName: string): void {
@@ -1001,23 +1045,46 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const provider = validated.providerId;
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const carriesEnv = validated.preset !== undefined || entry.apiKeyEnv === validated.apiKey;
+		const brokerBacked = store.snapshotBacked !== false;
 		// A pasted key is not published until after rename. Even unresolved rows and
 		// sign-ins can therefore follow the provider. A broker snapshot cannot exclude a race.
+		const hasStoredCredentials =
+			Boolean(store.listCredentialInventory) &&
+			(store.listCredentialInventory?.(storageProvider).some(row => !row.disabled) ?? false);
+		const hasRuntimeCredential = Boolean(store.hasRuntimeApiKey) && (store.hasRuntimeApiKey?.(provider) ?? false);
+		const hasEnvCredential = Boolean(getEnvApiKey(storageProvider)?.trim());
+		const hasConfigCredential =
+			validated.credentialSource === "env" &&
+			(store.hasConfigApiKey?.(provider) !== false ||
+				(carriesEnv && Boolean($rotatingCredentialEnv(validated.apiKey)?.trim())));
 		if (
-			store.snapshotBacked !== false ||
+			brokerBacked ||
 			!store.underCredentialWriteLock ||
 			!store.listCredentialInventory ||
 			!store.hasRuntimeApiKey ||
-			store.hasRuntimeApiKey(provider) ||
-			store.listCredentialInventory(storageProvider).some(row => !row.disabled) ||
-			getEnvApiKey(storageProvider)?.trim() ||
-			(validated.credentialSource === "env" &&
-				(store.hasConfigApiKey?.(provider) !== false ||
-					(carriesEnv && $rotatingCredentialEnv(validated.apiKey)?.trim())))
+			hasRuntimeCredential ||
+			hasStoredCredentials ||
+			hasEnvCredential ||
+			hasConfigCredential
 		) {
-			throw new Error(
-				`Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address.`,
-			);
+			const recovery = brokerBacked
+				? `Cannot replace provider '${provider}' across origins while credentials come from a credential broker. Use a different provider id for the new address.`
+				: hasStoredCredentials && !hasRuntimeCredential && !hasEnvCredential && !hasConfigCredential
+					? `Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address, or remove the old credentials first with \`gjc accounts logout ${provider} --all\`.`
+					: `Cannot replace provider '${provider}' across origins while credentials may come from ${[
+							hasRuntimeCredential ? "a runtime API key override" : undefined,
+							hasEnvCredential ? "the provider's environment key" : undefined,
+							hasConfigCredential ? "the provider's config key" : undefined,
+						]
+							.filter(Boolean)
+							.join(
+								", ",
+							)}. Use a different provider id for the new address, or unset/change that credential source first${
+							hasStoredCredentials
+								? `; stored credentials can be removed with \`gjc accounts logout ${provider} --all\``
+								: ""
+						}.`;
+			throw new Error(recovery);
 		}
 	};
 	// Cleanup only exists for a store-declared entry being switched to an env
@@ -1199,6 +1266,27 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
+			let originTransition: CredentialOriginTransition | undefined;
+			// The SDK may confirm a move while legacy stored rows have no origin binding. Pin
+			// them to the replaced endpoint before the rename, so a crash or a kept key cannot
+			// pair them with the new origin (#8202). CLI/wizard moves with credentials are refused
+			// by the fence below instead. A broker-backed store also holds its provider write
+			// guard across binding and the models.yml rename.
+			if (sdkFenced) {
+				const replacedBaseUrl = input.resolveReplacementOriginBaseUrl
+					? input.resolveReplacementOriginBaseUrl()
+					: replacedEntry?.baseUrl;
+				const replacedOrigin = endpointOrigin(replacedBaseUrl);
+				if (replacedOrigin !== undefined && replacedOrigin !== endpointOrigin(validated.baseUrl)) {
+					await withCredentialStore(async store => {
+						originTransition = await beginCredentialOriginTransition(
+							store,
+							validated.providerId,
+							replacedBaseUrl!,
+						);
+					});
+				}
+			}
 			const publish = async (commit?: ModelsConfigCommit): Promise<void> => {
 				await writeModelsConfig(
 					modelsPath,
@@ -1208,20 +1296,24 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 				);
 				configCommitted = true;
 			};
-			if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
-				await withCredentialStore(async store => {
-					await publish(rename => {
-						const commit = (): void => {
-							if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
-							else assertBoundCredentials(store);
-							if (input.commit) input.commit(rename);
-							else rename();
-						};
-						if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
-						else commit();
+			try {
+				if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
+					await withCredentialStore(async store => {
+						await publish(rename => {
+							const commit = (): void => {
+								if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
+								else assertBoundCredentials(store);
+								if (input.commit) input.commit(rename);
+								else rename();
+							};
+							if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
+							else commit();
+						});
 					});
-				});
-			} else await publish(input.commit);
+				} else await publish(input.commit);
+			} finally {
+				if (originTransition) await originTransition.release();
+			}
 			// Verify the just-written config through the loader before touching the
 			// credential authority: a disagreement rolls back cleanly with no
 			// credential change instead of stranding a committed config whose stored

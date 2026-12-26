@@ -135,6 +135,10 @@ describe("auth-broker wire surface", () => {
 			}
 			expect(store!.listAuthCredentials(provider)).toEqual([]);
 			await storage!.set(provider, credential);
+			await expect(client.bindCredentialsToOrigin(provider, "https://models.example.test/v1")).rejects.toThrow(
+				`Unbound ${provider} API keys stay in client-local storage until bound to a non-loopback endpoint`,
+			);
+			expect(storage!.get(provider)).toMatchObject({ key: "unbound-secret" });
 			const snapshot = await client.fetchSnapshot();
 			if (snapshot.status !== 200) throw new Error("expected snapshot");
 			expect(snapshot.snapshot.credentials.map(entry => entry.provider)).toEqual(["anthropic"]);
@@ -145,6 +149,167 @@ describe("auth-broker wire surface", () => {
 		expect(response.headers.get(AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_HEADER)).toBe(
 			AUTH_BROKER_LOCAL_INFERENCE_ISOLATION_VERSION,
 		);
+	});
+
+	test("broker binds legacy rows and requires explicit origins for later uploads", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const provider = "litellm";
+		const oldOrigin = "https://old.litellm.example.test";
+		const newOrigin = "https://new.litellm.example.test";
+		await storage!.set(provider, { type: "api_key", key: "legacy-key" });
+		expect(await client.bindCredentialsToOrigin(provider, `${oldOrigin}/v1`)).toEqual({ bound: 1 });
+		await expect(client.uploadCredential(provider, { type: "api_key", key: "concurrent-key" })).rejects.toMatchObject(
+			{
+				status: 400,
+			},
+		);
+		await client.uploadCredential(provider, { type: "api_key", key: "concurrent-key", origin: newOrigin });
+		let rows = store!.listAuthCredentials(provider);
+		expect(
+			rows.find(row => row.credential.type === "api_key" && row.credential.key === "concurrent-key")?.credential
+				.origin,
+		).toBe(newOrigin);
+		await expect(
+			client.replaceCredentials(provider, [{ type: "api_key", key: "replacement-key" }]),
+		).rejects.toMatchObject({ status: 400 });
+		await client.replaceCredentials(provider, [{ type: "api_key", key: "replacement-key", origin: newOrigin }]);
+		rows = store!.listAuthCredentials(provider);
+		expect(rows.map(row => row.credential)).toEqual([{ type: "api_key", key: "replacement-key", origin: newOrigin }]);
+	});
+
+	test("broker keeps the explicit-origin requirement after restart without reusing the prior endpoint", async () => {
+		const provider = "moved-restart";
+		const oldBase = "https://old.moved.example.test/v1";
+		const oldOrigin = "https://old.moved.example.test";
+		const newBase = "https://new.moved.example.test/v1";
+		const newOrigin = "https://new.moved.example.test";
+		await storage!.set(provider, { type: "api_key", key: "legacy-moved" });
+		const firstClient = new AuthBrokerClient({ url: handle!.url, token });
+		expect(await firstClient.bindCredentialsToOrigin(provider, oldBase)).toEqual({ bound: 1 });
+		await handle!.close();
+		handle = undefined;
+		storage!.close();
+		storage = undefined;
+		store!.close();
+		store = undefined;
+
+		const restartedStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		const restartedStorage = new AuthStorage(restartedStore);
+		try {
+			await restartedStorage.reload();
+			const restartedHandle = startAuthBroker({
+				storage: restartedStorage,
+				bind: "127.0.0.1:0",
+				bearerTokens: [token],
+				disableRefresher: true,
+			});
+			try {
+				const client = new AuthBrokerClient({ url: restartedHandle.url, token });
+				await expect(
+					client.uploadCredential(provider, { type: "api_key", key: "post-restart-originless" }),
+				).rejects.toMatchObject({ status: 400 });
+				await client.uploadCredential(provider, {
+					type: "api_key",
+					key: "post-restart-explicit",
+					origin: newOrigin,
+				});
+				expect(restartedStore.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+					{ type: "api_key", key: "legacy-moved", origin: oldOrigin },
+					{ type: "api_key", key: "post-restart-explicit", origin: newOrigin },
+				]);
+				expect(await restartedStorage.getApiKey(provider, undefined, { baseUrl: newBase })).toBe(
+					"post-restart-explicit",
+				);
+				expect(await restartedStorage.getApiKey(provider, undefined, { baseUrl: oldBase })).toBe("legacy-moved");
+			} finally {
+				await restartedHandle.close();
+			}
+		} finally {
+			restartedStorage.close();
+			restartedStore.close();
+		}
+	});
+
+	test("broker origin guards and requirements canonicalize provider aliases", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		const canonical = "openai-codex";
+		const alias = "openai-codex-device";
+		const oldOrigin = "https://old.codex.example.test";
+		const newOrigin = "https://new.codex.example.test";
+		await storage!.set(canonical, { type: "api_key", key: "codex-legacy" });
+
+		const held = await client.bindCredentialsToOriginHeld(alias, `${oldOrigin}/v1`);
+		expect(held.bound).toBe(1);
+		expect(store!.listAuthCredentials(canonical).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "codex-legacy", origin: oldOrigin },
+		]);
+
+		// The guard held for the alias blocks the canonical provider and the alias itself while active.
+		await expect(
+			client.replaceCredentials(canonical, [{ type: "api_key", key: "guard-bypass-canonical" }]),
+		).rejects.toMatchObject({ status: 409 });
+		await expect(
+			client.replaceCredentials(alias, [{ type: "api_key", key: "guard-bypass-alias" }]),
+		).rejects.toMatchObject({ status: 409 });
+		await expect(
+			client.uploadCredential(alias, { type: "api_key", key: "guard-bypass-upload" }),
+		).rejects.toMatchObject({
+			status: 409,
+		});
+		await expect(client.checkCredentialOriginGuard(canonical, `${oldOrigin}/v1`, held.guard)).resolves.toEqual({
+			bound: 0,
+		});
+		await client.releaseCredentialOriginGuard(alias, held.guard);
+
+		// After release, the durable origin requirement still applies across both names.
+		for (const provider of [canonical, alias] as const) {
+			await expect(
+				client.replaceCredentials(provider, [{ type: "api_key", key: `originless-${provider}` }]),
+			).rejects.toMatchObject({ status: 400 });
+		}
+		await expect(
+			client.uploadCredential(alias, { type: "api_key", key: "originless-upload-alias" }),
+		).rejects.toMatchObject({ status: 400 });
+
+		await client.replaceCredentials(alias, [{ type: "api_key", key: "explicit-alias", origin: newOrigin }]);
+		expect(store!.listAuthCredentials(canonical).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "explicit-alias", origin: newOrigin },
+		]);
+		expect(store!.listAuthCredentials(alias)).toEqual([]);
+	});
+
+	test("broker origin binding never binds host-local local-inference keys even to loopback origins", async () => {
+		const client = new AuthBrokerClient({ url: handle!.url, token });
+		for (const provider of ["vllm", "sglang"] as const) {
+			const credential = { type: "api_key" as const, key: `${provider}-legacy-unbound` };
+			await storage!.set(provider, credential);
+			expect(await client.bindCredentialsToOrigin(provider, "http://127.0.0.1:8000/v1")).toEqual({ bound: 0 });
+			expect(store!.listAuthCredentials(provider).map(row => row.credential)).toEqual([credential]);
+		}
+	});
+
+	test("broker bind-origin rejects broker-local fallback scopes in a shared agent.db", async () => {
+		const authority = "wire-authority";
+		const provider = "wire-fallback-provider";
+		const qualified = `${authority}:${provider}`;
+		const localStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		try {
+			const credential = { type: "api_key" as const, key: "local-fallback-key" };
+			localStore.markBrokerLocalProvider(authority, provider);
+			localStore.upsertAuthCredentialForProvider(qualified, credential);
+			await storage!.reload();
+
+			const client = new AuthBrokerClient({ url: handle!.url, token });
+			const baseUrl = "https://moved.fallback.example.test/v1";
+			await expect(client.bindCredentialsToOriginHeld(qualified, baseUrl)).rejects.toMatchObject({
+				status: 400,
+				message: expect.stringContaining("stored locally by a hybrid client"),
+			});
+			await expect(client.bindCredentialsToOrigin(qualified, baseUrl)).rejects.toMatchObject({ status: 400 });
+			expect(localStore.listAuthCredentials(qualified).map(row => row.credential)).toEqual([credential]);
+		} finally {
+			localStore.close();
+		}
 	});
 
 	test("credential import and upsert responses omit pre-existing legacy local-inference keys", async () => {

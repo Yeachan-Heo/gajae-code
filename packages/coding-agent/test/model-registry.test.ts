@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -25,6 +26,7 @@ import {
 	ModelRegistry,
 	type ModelsConfigReloadCandidate,
 	requiresExplicitThinkingChoice,
+	resolveEffectiveAnthropicCredentialBaseUrl,
 	resolveImplicitDefaultEffort,
 } from "@gajae-code/coding-agent/config/model-registry";
 import {
@@ -42,6 +44,8 @@ import {
 } from "@gajae-code/coding-agent/config/provider-selection-policy";
 import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-agent/config/settings";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { runExternalCredentialAutoImport } from "@gajae-code/coding-agent/setup/credential-auto-import";
+import { discoverExternalCredentials } from "@gajae-code/coding-agent/setup/credential-import";
 import { addApiCompatibleProvider } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { getSelectableThinkingLevels } from "@gajae-code/coding-agent/thinking";
 import { $credentialEnv, hookFetch, Snowflake } from "@gajae-code/utils";
@@ -2418,13 +2422,14 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("beta", [
-				{ type: "api_key", key: "stored-beta-key" },
+				{ type: "api_key", key: "stored-beta-key", origin: "https://beta.example.com" },
 				{
 					type: "oauth",
 					access: "beta-oauth-access",
 					refresh: "beta-oauth-refresh",
 					expires: Date.now() + 120_000,
 					email: "beta@example.com",
+					origin: "https://beta.example.com",
 				},
 			]);
 
@@ -2498,12 +2503,13 @@ describe("ModelRegistry", () => {
 					},
 				});
 				await authStorage.set("anthropic", [
-					{ type: "api_key", key: "!missing-anthropic-key" },
+					{ type: "api_key", key: "!missing-anthropic-key", origin: "https://api.anthropic.com" },
 					{
 						type: "oauth",
 						access: "anthropic-oauth-access",
 						refresh: "anthropic-oauth-refresh",
 						expires: Date.now() + 60 * 60_000,
+						origin: "https://api.anthropic.com",
 					},
 				]);
 
@@ -4502,6 +4508,475 @@ describe("ModelRegistry", () => {
 		});
 	});
 
+	describe("Anthropic credential import endpoint alignment", () => {
+		test("binds imported Claude OAuth to the configured models.yml endpoint ahead of environment", async () => {
+			const configuredUrl = "https://configured.example/v1";
+			await Bun.write(modelsJsonPath, JSON.stringify({ providers: { anthropic: { baseUrl: configuredUrl } } }));
+			const importHome = path.join(tempDir, "claude-import-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "imported-access",
+						refreshToken: "imported-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(configuredUrl);
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: {
+						homeDir: importHome,
+						env: { ANTHROPIC_BASE_URL: "https://env.example/v1" },
+						platform: "linux",
+					},
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => registry.getCredentialBaseUrl("anthropic"),
+				});
+				expect(result.imported).toHaveLength(1);
+				expect(authStorage.get("anthropic")).toMatchObject({
+					type: "oauth",
+					access: "imported-access",
+					origin: "https://configured.example",
+				});
+				const model = registry.find("anthropic", "claude-sonnet-4-5");
+				expect(model).toBeDefined();
+				expect(await registry.getApiKey(model!)).toBe("imported-access");
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("binds imported Claude OAuth to the openaiCompat endpoint and resolves it at runtime", async () => {
+			const restoreBaseUrl = unsetEnvForTest("ANTHROPIC_BASE_URL");
+			const compatOrigin = "https://compat.anthropic.example";
+			const compatBaseUrl = `${compatOrigin}/compat`;
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({ providers: { anthropic: { openaiCompat: { baseUrl: compatBaseUrl } } } }),
+			);
+			const importHome = path.join(tempDir, "claude-compat-import-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "compat-access",
+						refreshToken: "compat-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				const baseUrl = resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath);
+				expect(baseUrl).toBe(`${compatBaseUrl}/v1`);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(baseUrl);
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: { homeDir: importHome, env: {}, platform: "linux" },
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => baseUrl,
+				});
+				expect(result.imported).toHaveLength(1);
+				expect(authStorage.get("anthropic")).toMatchObject({
+					type: "oauth",
+					access: "compat-access",
+					origin: compatOrigin,
+				});
+				const model = registry.find("anthropic", "claude-sonnet-4-5");
+				expect(model).toBeDefined();
+				expect(new URL(model!.baseUrl).origin).toBe(compatOrigin);
+				expect(await registry.getApiKey(model!)).toBe("compat-access");
+			} finally {
+				restoreBaseUrl();
+				await registry.dispose();
+			}
+		});
+
+		test("rejects Claude OAuth import when an Anthropic model uses a different origin", async () => {
+			const configuredUrl = "https://api.anthropic.com/v1";
+			const modelUrl = "https://proxy.anthropic.example/v1";
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({
+					providers: {
+						anthropic: {
+							baseUrl: configuredUrl,
+							api: "anthropic-messages",
+							apiKeyEnv: "ANTHROPIC_PROXY_KEY",
+							models: [{ id: "claude-proxy", baseUrl: modelUrl }],
+						},
+					},
+				}),
+			);
+			const importHome = path.join(tempDir, "claude-mismatched-model-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "mismatched-access",
+						refreshToken: "mismatched-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(registry.find("anthropic", "claude-proxy")?.baseUrl).toBe(modelUrl);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBeUndefined();
+				const baseUrl = resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath);
+				expect(baseUrl).toBeUndefined();
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: { homeDir: importHome, env: {}, platform: "linux" },
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => baseUrl,
+				});
+				expect(result.imported).toHaveLength(0);
+				expect(result.discovery?.skipped).toEqual([
+					expect.objectContaining({
+						reason: expect.stringContaining("Anthropic credential endpoint is unavailable or ambiguous"),
+					}),
+				]);
+				expect(authStorage.get("anthropic")).toBeUndefined();
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("keeps the configured Anthropic endpoint when model-level URLs share its origin", async () => {
+			const configuredUrl = "https://proxy.anthropic.example/v1";
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({
+					providers: {
+						anthropic: {
+							baseUrl: configuredUrl,
+							api: "anthropic-messages",
+							apiKeyEnv: "ANTHROPIC_PROXY_KEY",
+							models: [{ id: "claude-proxy", baseUrl: "https://proxy.anthropic.example/beta/v1" }],
+						},
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath)).toBe(configuredUrl);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(configuredUrl);
+			} finally {
+				await registry.dispose();
+			}
+		});
+	});
+
+	describe("Kiro OAuth region alignment", () => {
+		test("discovers and retrieves an imported social token when API and OAuth regions differ", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "eu-west-3");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "ap-northeast-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			try {
+				const importHome = path.join(tempDir, "kiro-import-home");
+				const databasePath = path.join(importHome, "kiro-cli", "data.sqlite3");
+				fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+				const database = new Database(databasePath);
+				try {
+					database.exec("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+					database.prepare("INSERT INTO auth_kv (key, value) VALUES (?, ?)").run(
+						"kirocli:social:token",
+						JSON.stringify({
+							access_token: "social-access",
+							refresh_token: "social-refresh",
+							expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+							profile_arn: "arn:aws:codewhisperer:ap-northeast-1:123456789012:profile/social",
+							provider: "github",
+						}),
+					);
+				} finally {
+					database.close();
+				}
+				const discovery = await discoverExternalCredentials({
+					homeDir: importHome,
+					env: {},
+					platform: "linux",
+					kiroCliDatabasePath: databasePath,
+				});
+				expect(discovery.importable[0]?.credential.origin).toBe(
+					"https://codewhisperer.ap-northeast-1.amazonaws.com",
+				);
+				const imported = await runExternalCredentialAutoImport({
+					authStorage,
+					discover: async () => discovery,
+					trigger: "startup",
+				});
+				expect(imported.imported).toHaveLength(1);
+
+				let discoveryRequest: { url: string; authorization: string | null } | undefined;
+				using _hook = hookFetch((input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url === "https://codewhisperer.ap-northeast-1.amazonaws.com/") {
+						discoveryRequest = {
+							url,
+							authorization: new Headers(init?.headers).get("Authorization"),
+						};
+						return new Response(
+							JSON.stringify({ models: [{ modelId: "discovery-only", modelName: "Discovery Only" }] }),
+							{ status: 200, headers: { "Content-Type": "application/json" } },
+						);
+					}
+					throw new Error(`Unexpected URL: ${url}`);
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				try {
+					// The bundled static fallback model has an OAuth-region-independent URL; its credential
+					// lookup must still align with the effective OAuth region.
+					const bundled = registry.find("kiro", "auto");
+					expect(bundled?.baseUrl).toBe("https://q.us-east-1.amazonaws.com/");
+					const bundledKey = await registry.getApiKey(bundled!);
+					expect(JSON.parse(bundledKey!)).toMatchObject({ token: "social-access" });
+
+					await registry.refreshProvider("kiro", "online");
+					expect(discoveryRequest).toEqual({
+						url: "https://codewhisperer.ap-northeast-1.amazonaws.com/",
+						authorization: "Bearer social-access",
+					});
+					const staticFallback = registry.find("kiro", "auto");
+					expect(staticFallback?.baseUrl).toBe("https://codewhisperer.ap-northeast-1.amazonaws.com/");
+					const dynamic = registry.find("kiro", "discovery-only");
+					expect(dynamic?.baseUrl).toBe("https://codewhisperer.ap-northeast-1.amazonaws.com/");
+					const key = await registry.getApiKey(dynamic!);
+					expect(JSON.parse(key!)).toMatchObject({ token: "social-access" });
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("honors an explicit API-key selector when the session selects OAuth", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "eu-west-3");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "ap-northeast-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			const sessionId = "kiro-explicit-api-key-session";
+			let registry: ModelRegistry | undefined;
+			try {
+				const apiKeyOrigin = "https://q.eu-west-3.amazonaws.com";
+				const oauthOrigin = "https://codewhisperer.ap-northeast-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiKeyOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "auto", baseUrl: `${apiKeyOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", [
+					{ type: "api_key", key: "ksk_explicit_api_key", origin: apiKeyOrigin },
+					{
+						type: "oauth",
+						access: "social-access",
+						refresh: "social-refresh",
+						expires: Date.now() + 60 * 60 * 1000,
+						email: "social@example.com",
+						origin: oauthOrigin,
+					},
+				]);
+				const rows = authStorage.exportSnapshot().credentials.filter(row => row.provider === "kiro");
+				const apiKeyRow = rows.find(row => row.credential.type === "api_key");
+				const oauthRow = rows.find(row => row.credential.type === "oauth");
+				if (!apiKeyRow || !oauthRow) throw new Error("expected Kiro API-key and OAuth rows");
+				const apiKeySelector = { kind: "id" as const, value: String(apiKeyRow.id) };
+				const oauthSelector = { kind: "id" as const, value: String(oauthRow.id) };
+
+				authStorage.acquireCredentialScope(sessionId);
+				authStorage.setSessionCredentialSelector(sessionId, "kiro", oauthSelector);
+				expect(authStorage.getEffectiveCredentialType("kiro", sessionId)).toBe("oauth");
+
+				registry = new ModelRegistry(authStorage, modelsJsonPath);
+				const bundled = registry.find("kiro", "auto");
+				if (!bundled) throw new Error("expected bundled Kiro model");
+				const model = { ...bundled, baseUrl: `${apiKeyOrigin}/` };
+
+				await expect(registry.getApiKey(model, sessionId, { credentialSelector: apiKeySelector })).resolves.toBe(
+					"ksk_explicit_api_key",
+				);
+				await expect(
+					registry.getApiKeyWithCredentialRowId(model, sessionId, { credentialSelector: apiKeySelector }),
+				).resolves.toEqual({ apiKey: "ksk_explicit_api_key", credentialRowId: apiKeyRow.id });
+				await expect(
+					registry.getApiKeyForProvider("kiro", sessionId, undefined, { credentialSelector: apiKeySelector }),
+				).resolves.toBe("ksk_explicit_api_key");
+				await expect(
+					registry.getApiKeyForProviderWithCredentialRowId("kiro", sessionId, undefined, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toEqual({ apiKey: "ksk_explicit_api_key", credentialRowId: apiKeyRow.id });
+				const oauthKey = await registry.getApiKey(model, sessionId, { credentialSelector: oauthSelector });
+				expect(JSON.parse(oauthKey!)).toMatchObject({ token: "social-access" });
+
+				await expect(
+					registry.getApiKeyForProvider("kiro", sessionId, `${oauthOrigin}/`, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toBeUndefined();
+				await expect(
+					registry.getApiKey({ ...model, baseUrl: `${oauthOrigin}/` }, sessionId, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toBeUndefined();
+			} finally {
+				authStorage.releaseCredentialScope(sessionId);
+				await registry?.dispose();
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("rejects a Kiro API-key model destination in another region", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "us-east-1");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				const modelUrl = "https://q.eu-west-3.amazonaws.com/";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-eu-model", baseUrl: modelUrl }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", { type: "api_key", key: "ksk_region_bound", origin: apiOrigin });
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					expect(registry.getError()).toBeUndefined();
+					const model = registry.find("kiro", "kiro-eu-model");
+					expect(model?.baseUrl).toBe(modelUrl);
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "api_key" })).toBeUndefined();
+					await expect(registry.getApiKey(model!)).resolves.toBeUndefined();
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("keeps a Kiro API-key destination when model URLs share its origin", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "us-east-1");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-us-model", baseUrl: `${apiOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", { type: "api_key", key: "ksk_region_bound", origin: apiOrigin });
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "api_key" })).toBe(`${apiOrigin}/`);
+					const model = registry.find("kiro", "kiro-us-model");
+					await expect(registry.getApiKey(model!)).resolves.toBe("ksk_region_bound");
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("allows the Kiro OAuth host pair only for the same region", async () => {
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-oauth-model", baseUrl: `${apiOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", {
+					type: "oauth",
+					access: "oauth-access",
+					refresh: "oauth-refresh",
+					expires: Date.now() + 3_600_000,
+					origin: apiOrigin,
+				});
+				let registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					// The configured q host resolves through the same-region CodeWhisperer endpoint.
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "oauth" })).toBe(`${apiOrigin}/`);
+				} finally {
+					await registry.dispose();
+				}
+				const restoreOtherRegion = setEnvForTest("KIRO_REGION", "eu-west-1");
+				registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					// A different OAuth region would send lookups to a host the q-host credential cannot serve.
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "oauth" })).toBeUndefined();
+				} finally {
+					restoreOtherRegion();
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+			}
+		});
+	});
+
 	describe("github-copilot oauth endpoint alignment", () => {
 		const account = (name: string) => ({
 			type: "oauth" as const,
@@ -4719,7 +5194,7 @@ describe("ModelRegistry", () => {
 					models: [{ id: "user-copilot-chat", name: "User Copilot Chat", api: "anthropic-messages" }],
 				},
 			});
-			await authStorage.set("github-copilot", account("first"));
+			await authStorage.set("github-copilot", { ...account("first"), origin: "https://api.githubcopilot.com" });
 			const scope = "copilot-explicit-user-model";
 			using _hook = hookFetch(input => {
 				const url = input instanceof Request ? input.url : String(input);
@@ -8174,6 +8649,7 @@ describe("ModelRegistry", () => {
 					refresh: "runtime-proxy-pinned-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "runtime-proxy@example.com",
+					origin: "https://runtime-proxy.example",
 				},
 			]);
 			writeRawModelsJson({
@@ -8229,6 +8705,7 @@ describe("ModelRegistry", () => {
 				authStorage.peekApiKey("runtime-proxy", {
 					sessionId,
 					owner: registry.getAuthStorageOwner(),
+					baseUrl: "https://runtime-proxy.example/v1",
 				}),
 			).resolves.toBe("runtime-proxy-pinned-oauth-access");
 			expect(registry.find("runtime-proxy", "runtime-model")?.headers?.Authorization).toBeUndefined();
@@ -8492,7 +8969,7 @@ describe("ModelRegistry", () => {
 			expect(await registry.getApiKeyForProvider("local")).toBe("LOCAL_TEST_KEY");
 		});
 		test("uses stored credentials for OpenAI-compatible providers without inline auth", async () => {
-			await authStorage.set("local", [{ type: "api_key", key: "STORED_TEST_KEY" }]);
+			await authStorage.set("local", [{ type: "api_key", key: "STORED_TEST_KEY", origin: "http://127.0.0.1:1234" }]);
 			writeRawModelsJson({
 				local: {
 					openaiCompat: {
@@ -9974,7 +10451,9 @@ describe("ModelRegistry", () => {
 				contextWindow: 128000,
 				maxTokens: 8192,
 			};
-			await authStorage.set("stored-discovery", [{ type: "api_key", key: "stored-discovery-key" }]);
+			await authStorage.set("stored-discovery", [
+				{ type: "api_key", key: "stored-discovery-key", origin: "http://localhost:4000" },
+			]);
 			writeRawModelsJson({
 				"stored-discovery": {
 					baseUrl: endpoint,
@@ -10280,7 +10759,9 @@ describe("ModelRegistry", () => {
 					discovery: { type: "openai-models-list" },
 				},
 			});
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!discovery-key" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!discovery-key", origin: "https://discovery.example.com" },
+			]);
 			using _hook = hookFetch(
 				() =>
 					new Response(JSON.stringify({ data: [{ id: "discovered-model" }] }), {
@@ -10724,8 +11205,8 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("discovery-provider", [
-				{ type: "api_key", key: "credential-a" },
-				{ type: "api_key", key: "credential-b" },
+				{ type: "api_key", key: "credential-a", origin: "https://discovery.example.com" },
+				{ type: "api_key", key: "credential-b", origin: "https://discovery.example.com" },
 			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
@@ -10916,8 +11397,8 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("discovery-provider", [
-				{ type: "api_key", key: "credential-a" },
-				{ type: "api_key", key: "credential-b" },
+				{ type: "api_key", key: "credential-a", origin: "https://discovery.example.com" },
+				{ type: "api_key", key: "credential-b", origin: "https://discovery.example.com" },
 			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
@@ -10961,7 +11442,9 @@ describe("ModelRegistry", () => {
 					return config === "!credential-b" ? "credential-b" : undefined;
 				},
 			});
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!credential-a" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!credential-a", origin: "https://discovery.example.com" },
+			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
 				requestKeys.push((init?.headers as Record<string, string>).Authorization);
@@ -10974,7 +11457,9 @@ describe("ModelRegistry", () => {
 
 			const staleRefresh = registry.refreshProvider("discovery-provider", "online");
 			await firstKeyRequested.promise;
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!credential-b" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!credential-b", origin: "https://discovery.example.com" },
+			]);
 			firstKeyResolution.resolve("credential-a");
 			await staleRefresh;
 
@@ -13935,6 +14420,245 @@ describe("ModelRegistry config reload", () => {
 		candidate.rollback();
 	});
 
+	test("restores registry and quarantine state when reconciliation throws during commit", async () => {
+		const snapshotText = JSON.stringify({
+			providers: {
+				"reload-proxy": {
+					baseUrl: "https://new.example.com/v1",
+					credential: "store",
+					api: "openai-responses",
+					models: [{ id: "new-model" }],
+				},
+			},
+		});
+		const candidate = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: snapshotText,
+			identity: "snapshot-throwing-reconcile",
+		});
+		expect(candidate.valid).toBe(true);
+		const beforeOriginBound = authStorage.getOriginBoundProviders();
+		const beforeEndpointOwned = authStorage.getEndpointOwnedProviders();
+		// A supported local SQLite list query behind startup reconciliation can throw.
+		using _reconcile = vi.spyOn(authStorage, "reconcileAmbiguousLegacyCredentialOrigins").mockImplementation(() => {
+			throw new Error("credential store read failed");
+		});
+
+		expect(() => candidate.commit()).toThrow("credential store read failed");
+		candidate.rollback();
+
+		expect(registry.find("reload-proxy", "old-model")).toBeDefined();
+		expect(registry.find("reload-proxy", "new-model")).toBeUndefined();
+		expect(await authStorage.peekApiKey("reload-proxy")).toBe("old-models-key");
+		expect(authStorage.getOriginBoundProviders()).toEqual(beforeOriginBound);
+		expect(authStorage.getEndpointOwnedProviders()).toEqual(beforeEndpointOwned);
+	});
+
+	test("quarantines originless stored keys for auth: none keyless openaiCompat providers", async () => {
+		const compatModelsPath = path.join(tempDir, "models-none-compat.json");
+		await Bun.write(
+			compatModelsPath,
+			JSON.stringify({
+				providers: {
+					"compat-none": {
+						auth: "none",
+						api: "openai-completions",
+						baseUrl: "https://moved.example.com/v1",
+						openaiCompat: { baseUrl: "https://moved.example.com/v1" },
+						models: [{ id: "compat-model" }],
+					},
+				},
+			}),
+		);
+		await authStorage.set("compat-none", { type: "api_key", key: "legacy-keyless-key" });
+		const compatRegistry = new ModelRegistry(authStorage, compatModelsPath, undefined, { automaticRefresh: false });
+		try {
+			// The originless legacy row must be rejected before dispatch instead of being sent to
+			// the moved compatibility endpoint; only an explicit rebind may make it usable again.
+			expect(
+				await compatRegistry.getApiKeyForProvider("compat-none", undefined, "https://moved.example.com/v1"),
+			).toBeUndefined();
+			expect(
+				await authStorage.peekApiKey("compat-none", { baseUrl: "https://moved.example.com/v1" }),
+			).toBeUndefined();
+		} finally {
+			await compatRegistry.dispose();
+		}
+	});
+
+	test("keeps legacy originless credentials when a provider entry configures no endpoint", async () => {
+		const providerId = "anthropic";
+		const overrideModelsPath = path.join(tempDir, "models-overrides-only.json");
+		const overrideConfig = {
+			providers: {
+				[providerId]: {
+					api: "anthropic-messages",
+					modelOverrides: { "claude-sonnet-4-5": { name: "Legacy sign-in" } },
+				},
+			},
+		};
+		await Bun.write(overrideModelsPath, JSON.stringify(overrideConfig));
+		// A pre-origin sign-in has no origin binding. Without a configured endpoint it resolves
+		// against the provider's built-in default, which a models.yml edit cannot move, so the
+		// upgrade must not quarantine it.
+		await authStorage.set(providerId, {
+			type: "oauth",
+			access: "legacy-originless-access",
+			refresh: "legacy-originless-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const overrideRegistry = new ModelRegistry(authStorage, overrideModelsPath, undefined, {
+			automaticRefresh: false,
+		});
+		try {
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(false);
+			await expect(overrideRegistry.getApiKeyForProvider(providerId)).resolves.toBe("legacy-originless-access");
+			await expect(authStorage.peekApiKey(providerId, { baseUrl: "https://api.anthropic.com" })).resolves.toBe(
+				"legacy-originless-access",
+			);
+
+			// Configuring an endpoint makes the same row ambiguous again: it fails closed until rebound.
+			Object.assign(overrideConfig.providers[providerId], { baseUrl: "https://api.anthropic.com" });
+			await Bun.write(overrideModelsPath, JSON.stringify(overrideConfig));
+			await overrideRegistry.refreshStatic({ force: true });
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			await expect(overrideRegistry.getApiKeyForProvider(providerId)).resolves.toBeUndefined();
+		} finally {
+			await overrideRegistry.dispose();
+		}
+	});
+
+	test("keeps legacy quarantine after a configured baseUrl is removed and across restart", async () => {
+		const providerId = "anthropic";
+		const removalModelsPath = path.join(tempDir, "models-endpoint-removal.json");
+		const config = {
+			providers: {
+				[providerId]: {
+					baseUrl: "https://api.anthropic.com",
+					api: "anthropic-messages",
+					modelOverrides: { "claude-sonnet-4-5": { name: "Legacy endpoint move" } },
+				},
+			} as Record<string, Record<string, unknown>>,
+		};
+		await Bun.write(removalModelsPath, JSON.stringify(config));
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-removed-endpoint" });
+		const removalRegistry = new ModelRegistry(authStorage, removalModelsPath, undefined, {
+			automaticRefresh: false,
+		});
+		try {
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await removalRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+
+			// Remove only baseUrl while retaining the provider entry: it falls back to the built-in endpoint.
+			delete config.providers[providerId]!.baseUrl;
+			await Bun.write(removalModelsPath, JSON.stringify(config));
+			await removalRegistry.refreshStatic({ force: true });
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await removalRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: "https://api.anthropic.com" })).toBeUndefined();
+
+			// A fresh auth instance simulates restart with the endpoint already removed.
+			const restartedAuth = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			const restartedRegistry = new ModelRegistry(restartedAuth, removalModelsPath, undefined, {
+				automaticRefresh: false,
+			});
+			try {
+				expect(restartedAuth.getOriginBoundProviders().has(providerId)).toBe(true);
+				expect(await restartedRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+				await restartedAuth.set(providerId, {
+					type: "api_key",
+					key: "sk-rebound-after-removal",
+					origin: "https://api.anthropic.com",
+				});
+				expect(restartedAuth.getOriginBoundProviders().has(providerId)).toBe(false);
+				await expect(restartedRegistry.getApiKeyForProvider(providerId)).resolves.toBe("sk-rebound-after-removal");
+			} finally {
+				await restartedRegistry.dispose();
+				restartedAuth.close();
+			}
+		} finally {
+			await removalRegistry.dispose();
+		}
+	});
+
+	test("quarantines an originless legacy row when a pre-pinned startup suppresses a literal key at a moved endpoint", async () => {
+		const providerId = "pinned-literal-move";
+		const movedUrl = "https://moved-pinned.example/v1";
+		const pinnedModelsPath = path.join(tempDir, "models-pinned-literal.json");
+		await Bun.write(
+			pinnedModelsPath,
+			JSON.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: movedUrl,
+						apiKey: "literal-config-key",
+						api: "openai-responses",
+						models: [{ id: "pinned-model" }],
+					},
+				},
+			}),
+		);
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-legacy-pin" });
+		const legacy = authStorage.exportSnapshot().credentials.find(row => row.provider === providerId);
+		if (!legacy) throw new Error("Expected legacy stored credential row");
+		// Pin before registry construction: the active hard pin suppresses the configured literal
+		// key, so stored rows become the effective credential source and must be quarantined.
+		authStorage.setRuntimeCredentialSelector(providerId, { kind: "id", value: String(legacy.id) });
+		const pinnedRegistry = new ModelRegistry(authStorage, pinnedModelsPath, undefined, { automaticRefresh: false });
+		try {
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getEndpointOwnedProviders().has(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await pinnedRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: movedUrl })).toBeUndefined();
+		} finally {
+			await pinnedRegistry.dispose();
+		}
+	});
+
+	test("quarantines an originless legacy row when a non-staged reload runs under an active pin", async () => {
+		const providerId = "pinned-reload-move";
+		const oldUrl = "https://before-pinned-reload.example/v1";
+		const movedUrl = "https://after-pinned-reload.example/v1";
+		const reloadModelsPath = path.join(tempDir, "models-pinned-reload.json");
+		const config = {
+			providers: {
+				[providerId]: {
+					baseUrl: oldUrl,
+					apiKeyEnv: "PINNED_RELOAD_MOVE_KEY",
+					api: "openai-responses",
+					models: [{ id: "pinned-model" }],
+				},
+			},
+		};
+		await Bun.write(reloadModelsPath, JSON.stringify(config));
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-reload-pin" });
+		const legacy = authStorage.exportSnapshot().credentials.find(row => row.provider === providerId);
+		if (!legacy) throw new Error("Expected legacy stored credential row");
+		// Pin before registry construction: the stored originless row is quarantined at startup.
+		authStorage.setRuntimeCredentialSelector(providerId, { kind: "id", value: String(legacy.id) });
+		const reloadRegistry = new ModelRegistry(authStorage, reloadModelsPath, undefined, { automaticRefresh: false });
+		try {
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await reloadRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			// A normal refresh that moves the endpoint and adds a literal config key must not drop
+			// the quarantine: the active pin suppresses that literal key, so the stored originless
+			// row would otherwise be dispatched to the changed endpoint.
+			config.providers[providerId].baseUrl = movedUrl;
+			Object.assign(config.providers[providerId], { apiKey: "literal-config-key" });
+			await Bun.write(reloadModelsPath, JSON.stringify(config));
+			await reloadRegistry.refreshStatic({ force: true });
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getEndpointOwnedProviders().has(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await reloadRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: movedUrl })).toBeUndefined();
+		} finally {
+			await reloadRegistry.dispose();
+		}
+	});
+
 	test("rebases provider discovery that drains ahead of a staged reload publication", async () => {
 		const initialConfig = {
 			providers: {
@@ -14410,6 +15134,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "pinned-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "pinned@example.com",
+					origin: "https://pinned.example",
 				},
 			]);
 			authStorage.setSessionCredentialSelector(pinnedSessionId, authProvider, {
@@ -14443,16 +15168,16 @@ describe("ModelRegistry config reload", () => {
 
 			expect(authStorage.hasEffectiveCredentialSelector(authProvider, pinnedSessionId)).toBe(true);
 			expect(authStorage.hasConfigApiKey(authProvider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
-			await expect(authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId })).resolves.toBe(
-				"pinned-oauth-access",
-			);
+			await expect(
+				authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId, baseUrl: "https://pinned.example/v1" }),
+			).resolves.toBe("pinned-oauth-access");
 			await pinnedRegistry.refresh("offline", pinnedSessionId);
 
 			expect(authStorage.hasEffectiveCredentialSelector(authProvider, pinnedSessionId)).toBe(true);
 			expect(authStorage.hasConfigApiKey(authProvider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
-			await expect(authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId })).resolves.toBe(
-				"pinned-oauth-access",
-			);
+			await expect(
+				authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId, baseUrl: "https://pinned.example/v1" }),
+			).resolves.toBe("pinned-oauth-access");
 			authStorage.clearSessionCredentialSelector(authProvider, pinnedSessionId);
 			expect(await pinnedRegistry.getApiKeyForProvider(authProvider, pinnedSessionId)).not.toBe(
 				"conflicting-literal-key",
@@ -14500,6 +15225,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "unresolved-pin-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "unresolved-pin@example.com",
+					origin: "https://unresolved-pin.example",
 				},
 			]);
 			authStorage.acquireCredentialScope(sessionId);
@@ -14545,7 +15271,11 @@ describe("ModelRegistry config reload", () => {
 			).rejects.toThrow(/aborted/);
 			expect(authStorage.hasConfigApiKey(provider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
 			await expect(
-				authStorage.peekApiKey(provider, { sessionId, owner: pinnedRegistry.getAuthStorageOwner() }),
+				authStorage.peekApiKey(provider, {
+					sessionId,
+					owner: pinnedRegistry.getAuthStorageOwner(),
+					baseUrl: "https://unresolved-pin.example/v1",
+				}),
 			).resolves.toBe("unresolved-pin-oauth-access");
 			authStorage.releaseCredentialScope(sessionId);
 			await expect(pinnedRegistry.getApiKeyForProvider(provider)).resolves.toBe("late-conflicting-config-key");
@@ -14587,6 +15317,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "rotating-pin-oauth-refresh",
 					expires: Date.now() + 60 * 60_000,
 					email: "rotating-pin@example.com",
+					origin: "https://rotating-pin.example",
 				},
 			]);
 			pinnedRegistry = new ModelRegistry(authStorage, modelsPathForTest, undefined, {
@@ -14598,7 +15329,9 @@ describe("ModelRegistry config reload", () => {
 				value: "rotating-pin@example.com",
 			});
 			expect(authStorage.hasEffectiveCredentialSelector(provider, sessionId)).toBe(true);
-			await expect(authStorage.peekApiKey(provider, { sessionId })).resolves.toBe("rotating-pin-oauth-access");
+			await expect(
+				authStorage.peekApiKey(provider, { sessionId, baseUrl: "https://rotating-pin.example/v1" }),
+			).resolves.toBe("rotating-pin-oauth-access");
 			Bun.env[apiKeyEnv] = "late-conflicting-config-key";
 			const controller = new AbortController();
 			controller.abort(new Error("stop after credential refresh check"));
@@ -14608,7 +15341,11 @@ describe("ModelRegistry config reload", () => {
 			).rejects.toThrow(/aborted/);
 			expect(authStorage.hasConfigApiKey(provider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
 			await expect(
-				authStorage.peekApiKey(provider, { sessionId, owner: pinnedRegistry.getAuthStorageOwner() }),
+				authStorage.peekApiKey(provider, {
+					sessionId,
+					owner: pinnedRegistry.getAuthStorageOwner(),
+					baseUrl: "https://rotating-pin.example/v1",
+				}),
 			).resolves.toBe("rotating-pin-oauth-access");
 		} finally {
 			authStorage.releaseCredentialScope(sessionId);

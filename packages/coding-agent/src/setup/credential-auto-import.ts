@@ -11,6 +11,7 @@ import { getAgentDir, logger, VERSION } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	alignAnthropicImportCredential,
 	type CredentialDiscoveryResult,
 	type CredentialOrigin,
 	type DiscoveryOptions,
@@ -226,6 +227,7 @@ export enum CredentialAutoImportFailureClass {
 	SourceUnreadable = "source-unreadable",
 	SourceMalformed = "source-malformed",
 	KeychainDenied = "keychain-denied",
+	OriginMismatch = "origin-mismatch",
 	WriteInvalid = "write-invalid",
 	WriteConflict = "write-conflict",
 	BrokerUnavailable = "broker-unavailable",
@@ -316,12 +318,20 @@ export function logCredentialAutoImportFailures(
 
 export type CredentialAutoImportAuthStorage = Pick<AuthStorage, "importCredentialIfAbsent">;
 
+export type AnthropicCredentialBaseUrlResolver = () => string | undefined | Promise<string | undefined>;
+
 export interface CredentialAutoImportOptions {
 	authStorage: CredentialAutoImportAuthStorage;
 	discover?: (options?: DiscoveryOptions) => Promise<CredentialDiscoveryResult>;
 	discoveryOptions?: DiscoveryOptions;
 	trigger: CredentialAutoImportTrigger;
 	sourceLabel?: CredentialAutoImportSourceLabel;
+	/**
+	 * Resolve the effective Anthropic credential destination (models.yml precedence).
+	 * When supplied, Claude imports bind to this endpoint or are skipped with an
+	 * explicit origin-mismatch result instead of being stored for another origin.
+	 */
+	resolveAnthropicCredentialBaseUrl?: AnthropicCredentialBaseUrlResolver;
 }
 
 function classifyDiscoverySkip(reason: string, origin: CredentialOrigin): CredentialAutoImportFailureClass {
@@ -334,6 +344,9 @@ function classifyDiscoverySkip(reason: string, origin: CredentialOrigin): Creden
 	}
 	if (lower.includes("malformed")) return CredentialAutoImportFailureClass.SourceMalformed;
 	if (lower.includes("unreadable")) return CredentialAutoImportFailureClass.SourceUnreadable;
+	if (lower.includes("origin mismatch") || lower.includes("anthropic credential endpoint")) {
+		return CredentialAutoImportFailureClass.OriginMismatch;
+	}
 	return CredentialAutoImportFailureClass.Unknown;
 }
 
@@ -358,10 +371,26 @@ export async function runExternalCredentialAutoImport({
 	authStorage,
 	discover = discoverExternalCredentials,
 	discoveryOptions,
+	resolveAnthropicCredentialBaseUrl,
 }: CredentialAutoImportOptions): Promise<CredentialAutoImportResult> {
+	const hasAnthropicDestinationResolver = resolveAnthropicCredentialBaseUrl !== undefined;
+	let anthropicCredentialBaseUrl: string | undefined;
+	if (resolveAnthropicCredentialBaseUrl) {
+		try {
+			anthropicCredentialBaseUrl = await resolveAnthropicCredentialBaseUrl();
+		} catch {
+			anthropicCredentialBaseUrl = undefined;
+		}
+	}
+	const effectiveDiscoveryOptions = hasAnthropicDestinationResolver
+		? {
+				...discoveryOptions,
+				...(anthropicCredentialBaseUrl !== undefined ? { anthropicCredentialBaseUrl } : {}),
+			}
+		: discoveryOptions;
 	let discovery: CredentialDiscoveryResult;
 	try {
-		discovery = await discover(discoveryOptions);
+		discovery = await discover(effectiveDiscoveryOptions);
 	} catch {
 		const globalDiscoveryFailure = { failureClass: CredentialAutoImportFailureClass.DiscoveryUnavailable };
 		return {
@@ -371,6 +400,16 @@ export async function runExternalCredentialAutoImport({
 			discovered: false,
 			globalDiscoveryFailure,
 		};
+	}
+	if (hasAnthropicDestinationResolver) {
+		const importable: ImportableCredential[] = [];
+		const skipped = [...discovery.skipped];
+		for (const credential of discovery.importable) {
+			const aligned = alignAnthropicImportCredential(credential, anthropicCredentialBaseUrl);
+			if ("reason" in aligned) skipped.push(aligned);
+			else importable.push(aligned);
+		}
+		discovery = { ...discovery, importable, skipped };
 	}
 
 	const candidates = filterAutoImportOAuthCredentials(discovery.importable);
@@ -430,7 +469,7 @@ export function formatCredentialAutoImportResult(result: CredentialAutoImportRes
 
 export interface StartupCredentialAutoImportOptions {
 	authStorage: CredentialAutoImportOptions["authStorage"];
-	modelRegistry: Pick<ModelRegistry, "refresh">;
+	modelRegistry: Pick<ModelRegistry, "refresh"> & Partial<Pick<ModelRegistry, "getCredentialBaseUrl">>;
 	discover?: CredentialAutoImportOptions["discover"];
 	version?: string;
 	agentDir?: string;
@@ -470,6 +509,11 @@ export async function runStartupCredentialAutoImportIfNeeded({
 	agentDir,
 	stateStore,
 }: StartupCredentialAutoImportOptions): Promise<string | undefined> {
+	const getCredentialBaseUrl = activeModelRegistry.getCredentialBaseUrl;
+	const resolveAnthropicCredentialBaseUrl =
+		typeof getCredentialBaseUrl === "function"
+			? () => getCredentialBaseUrl.call(activeModelRegistry, "anthropic")
+			: undefined;
 	const store = stateStore ?? createCredentialAutoImportStateStore(agentDir);
 	const stateRead = await readStateSafely(store);
 	if (stateRead.unreadable) {
@@ -482,6 +526,7 @@ export async function runStartupCredentialAutoImportIfNeeded({
 		authStorage: activeAuthStorage,
 		discover,
 		trigger: "startup",
+		resolveAnthropicCredentialBaseUrl,
 	});
 	if (!result.discovered) {
 		logCredentialAutoImportFailures("startup", result.failures);

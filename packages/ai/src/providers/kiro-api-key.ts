@@ -86,7 +86,7 @@ export function kiroApiRegion(options?: { region?: string }): string {
 	);
 }
 
-function kiroOAuthRegion(region?: string): string {
+export function kiroOAuthRegion(region?: string): string {
 	return region ?? $env.KIRO_REGION ?? $env.AWS_REGION ?? $env.AWS_DEFAULT_REGION ?? DEFAULT_REGION;
 }
 
@@ -95,49 +95,46 @@ export function kiroApiBaseUrl(region: string): string {
 	return `https://q.${region}.amazonaws.com/`;
 }
 
-function kiroOAuthBaseUrl(region: string): string {
+export function kiroOAuthBaseUrl(region: string): string {
 	assertAwsRegionLabel(region);
 	return `https://codewhisperer.${region}.amazonaws.com/`;
 }
 
-function isRegionDerivedKiroApiBaseUrl(baseUrl: string): boolean {
+export function parseKiroOriginBaseUrl(
+	baseUrl: string | undefined,
+): { kind: "api" | "oauth"; region: string } | undefined {
+	if (typeof baseUrl !== "string") return undefined;
 	try {
 		const url = new URL(baseUrl);
-		const match = /^q\.([a-z0-9-]+)\.amazonaws\.com$/.exec(url.hostname);
-		if (!match) return false;
-		assertAwsRegionLabel(match[1]);
-		return (
-			url.protocol === "https:" &&
-			url.username === "" &&
-			url.password === "" &&
-			url.port === "" &&
-			url.pathname === "/" &&
-			url.search === "" &&
-			url.hash === ""
-		);
+		if (
+			url.protocol !== "https:" ||
+			url.username !== "" ||
+			url.password !== "" ||
+			url.port !== "" ||
+			url.pathname !== "/" ||
+			url.search !== "" ||
+			url.hash !== ""
+		)
+			return undefined;
+		const match = /^(q|codewhisperer)\.([a-z0-9-]+)\.amazonaws\.com$/.exec(url.hostname);
+		if (!match) return undefined;
+		assertAwsRegionLabel(match[2]);
+		return { kind: match[1] === "q" ? "api" : "oauth", region: match[2] };
 	} catch {
-		return false;
+		return undefined;
 	}
 }
 
+function isRegionDerivedKiroApiBaseUrl(baseUrl: string): boolean {
+	return parseKiroOriginBaseUrl(baseUrl)?.kind === "api";
+}
+
 function isRegionDerivedKiroOAuthBaseUrl(baseUrl: string): boolean {
-	try {
-		const url = new URL(baseUrl);
-		const match = /^codewhisperer\.([a-z0-9-]+)\.amazonaws\.com$/.exec(url.hostname);
-		if (!match) return false;
-		assertAwsRegionLabel(match[1]);
-		return (
-			url.protocol === "https:" &&
-			url.username === "" &&
-			url.password === "" &&
-			url.port === "" &&
-			url.pathname === "/" &&
-			url.search === "" &&
-			url.hash === ""
-		);
-	} catch {
-		return false;
-	}
+	return parseKiroOriginBaseUrl(baseUrl)?.kind === "oauth";
+}
+
+export function isKiroOriginBaseUrl(baseUrl: string | undefined): boolean {
+	return parseKiroOriginBaseUrl(baseUrl) !== undefined;
 }
 
 export function toKiroModelId(modelId: string): string {
@@ -335,9 +332,9 @@ const STATIC_KIRO_API_CATALOG: Array<{
 	},
 ];
 
-export function kiroApiStaticModels(): Model<"kiro-codewhisperer-stream">[] {
-	const baseUrl = kiroApiBaseUrl(kiroApiRegion());
+function kiroStaticModels(baseUrl: string): Model<"kiro-codewhisperer-stream">[] {
 	const models: Model<"kiro-codewhisperer-stream">[] = [];
+	const trustedEndpoint = isKiroOriginBaseUrl(baseUrl);
 	for (const item of STATIC_KIRO_API_CATALOG) {
 		const model = toModel(
 			{
@@ -349,20 +346,28 @@ export function kiroApiStaticModels(): Model<"kiro-codewhisperer-stream">[] {
 			baseUrl,
 		);
 		// Register as trusted identity if baseUrl is an official region-derived endpoint
-		if (isRegionDerivedKiroApiBaseUrl(baseUrl)) {
+		if (trustedEndpoint) {
 			registerProviderSafetyStopModel(model);
 		}
 		models.push(model);
 		const dashed = toGjcModelId(item.modelId);
 		if (dashed !== item.modelId) {
 			const dashedModel = { ...model, id: dashed };
-			if (isRegionDerivedKiroApiBaseUrl(baseUrl)) {
+			if (trustedEndpoint) {
 				registerProviderSafetyStopModel(dashedModel);
 			}
 			models.push(dashedModel);
 		}
 	}
 	return models;
+}
+
+export function kiroApiStaticModels(): Model<"kiro-codewhisperer-stream">[] {
+	return kiroStaticModels(kiroApiBaseUrl(kiroApiRegion()));
+}
+
+export function kiroOAuthStaticModels(): Model<"kiro-codewhisperer-stream">[] {
+	return kiroStaticModels(kiroOAuthBaseUrl(kiroOAuthRegion()));
 }
 
 /** Discover models available to a Kiro API key. */

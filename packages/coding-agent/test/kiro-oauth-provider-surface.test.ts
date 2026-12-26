@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as kiroOAuthModule from "@gajae-code/ai";
+import { kiroOAuthBaseUrl, kiroOAuthRegion } from "@gajae-code/ai/providers/kiro-api-key";
 import * as kiroLoginModule from "@gajae-code/ai/utils/oauth/kiro";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest } from "@gajae-code/coding-agent/config/settings";
@@ -86,8 +87,8 @@ describe("Kiro OAuth CLI surface (package/direct)", () => {
 
 			const store = await kiroOAuthModule.SqliteAuthCredentialStore.open(getAgentDbPath());
 			try {
-				const { baseUrl } = kiroOAuthModule.getBundledModel("kiro", "auto");
-				const oauth = store.getOAuth("kiro", baseUrl);
+				const oauthBaseUrl = kiroOAuthBaseUrl(kiroOAuthRegion());
+				const oauth = store.getOAuth("kiro", oauthBaseUrl);
 				expect(oauth?.access).toBe("broker-kiro-access");
 				expect(store.getOAuth("kiro")).toBeNull();
 				expect(store.getOAuth("kiro", "https://device.sso.us-east-1.amazonaws.com/")).toBeNull();
@@ -97,6 +98,47 @@ describe("Kiro OAuth CLI surface (package/direct)", () => {
 		} finally {
 			loginKiroSpy.mockRestore();
 			restore();
+		}
+	});
+
+	test("`gjc auth-broker login kiro` binds first login to the OAuth region when KIRO_API_REGION differs", async () => {
+		const savedEnv = {
+			KIRO_BASE_URL: process.env.KIRO_BASE_URL,
+			KIRO_REGION: process.env.KIRO_REGION,
+			KIRO_API_REGION: process.env.KIRO_API_REGION,
+			KIRO_API_KEY: process.env.KIRO_API_KEY,
+		};
+		delete process.env.KIRO_BASE_URL;
+		delete process.env.KIRO_API_KEY;
+		process.env.KIRO_REGION = "ap-northeast-1";
+		process.env.KIRO_API_REGION = "eu-west-3";
+		const restore = silenceStdout();
+		const loginKiroSpy = vi.spyOn(kiroLoginModule, "loginKiro").mockImplementation(async options => {
+			options.onAuth("https://device.sso.ap-northeast-1.amazonaws.com/", "Enter code: SPLIT-CODE");
+			return { access: "split-broker-access", refresh: "split-broker-refresh", expires: Date.now() + 3600_000 };
+		});
+		try {
+			await runAuthBrokerCommand({
+				action: "login",
+				flags: { provider: "kiro" },
+			});
+			const store = await kiroOAuthModule.SqliteAuthCredentialStore.open(getAgentDbPath());
+			try {
+				expect(store.getOAuth("kiro", "https://codewhisperer.ap-northeast-1.amazonaws.com/")?.access).toBe(
+					"split-broker-access",
+				);
+				expect(store.getOAuth("kiro", "https://q.eu-west-3.amazonaws.com/")).toBeNull();
+				expect(store.getOAuth("kiro", "https://q.us-east-1.amazonaws.com/")).toBeNull();
+			} finally {
+				store.close();
+			}
+		} finally {
+			loginKiroSpy.mockRestore();
+			restore();
+			for (const [name, value] of Object.entries(savedEnv)) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
 		}
 	});
 });

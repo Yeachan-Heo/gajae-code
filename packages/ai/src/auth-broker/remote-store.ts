@@ -26,9 +26,11 @@ import {
 	type CredentialDispatchTicket,
 	CredentialImportUnsupportedError,
 	type CredentialInventoryRecord,
+	type CredentialOriginTransition,
 	formatOAuthIdentityLabel,
 	type MCPOAuthRefreshClient,
 	type OAuthCredential,
+	ORIGIN_QUARANTINE_CACHE_PREFIX,
 	REMOTE_REFRESH_SENTINEL,
 	type SafeUsageReport,
 	type SnapshotCredential,
@@ -41,6 +43,7 @@ import {
 	type AuthBrokerClient,
 	AuthBrokerCredentialMetadataUnsupportedError,
 	AuthBrokerError,
+	AuthBrokerOriginBindingUnsupportedError,
 	AuthBrokerStreamUnsupportedError,
 } from "./client";
 import {
@@ -245,6 +248,7 @@ interface PresentationSidecarFile {
 	authorities: Record<string, Record<string, PersistedPresentation>>;
 	sourceHealth?: Record<string, Record<string, CacheEntry>>;
 	sourceUsage?: Record<string, Record<string, CacheEntry>>;
+	originQuarantine?: Record<string, Record<string, CacheEntry>>;
 }
 
 const SOURCE_HEALTH_CACHE_PREFIX = "account_health:v1:source:";
@@ -311,6 +315,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#sidecarAuthorities: Record<string, Record<string, PersistedPresentation>> = {};
 	#persistedSourceHealth: Record<string, Record<string, CacheEntry>> = {};
 	#persistedSourceUsage: Record<string, Record<string, CacheEntry>> = {};
+	#persistedOriginQuarantine: Record<string, Record<string, CacheEntry>> = {};
 	#presentationReady: Promise<void>;
 	#presentationWriteChain: Promise<void> = Promise.resolve();
 	#closed = false;
@@ -382,7 +387,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			this.#sidecarAuthorities = parsed.authorities;
 			this.#persistedSourceHealth = parsed.sourceHealth ?? {};
 			this.#persistedSourceUsage = parsed.sourceUsage ?? {};
-			for (const persisted of [this.#persistedSourceHealth, this.#persistedSourceUsage]) {
+			this.#persistedOriginQuarantine = parsed.originQuarantine ?? {};
+			for (const persisted of [
+				this.#persistedSourceHealth,
+				this.#persistedSourceUsage,
+				this.#persistedOriginQuarantine,
+			]) {
 				for (const [key, entry] of Object.entries(persisted[this.#presentationAuthority] ?? {})) {
 					if (entry.expiresAtSec * 1000 > Date.now()) this.#cache.set(key, entry);
 				}
@@ -467,6 +477,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 					},
 					sourceHealth: this.#persistedSourceHealth,
 					sourceUsage: this.#persistedSourceUsage,
+					originQuarantine: this.#persistedOriginQuarantine,
 				};
 				this.#sidecarAuthorities = parsed.authorities;
 				const directory = path.dirname(this.#presentationPath);
@@ -1176,6 +1187,58 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		};
 	}
 
+	/**
+	 * Bind legacy unbound rows on the broker in one transaction. A client-side replacement
+	 * from the cached snapshot would drop rows another peer added or updated after the snapshot.
+	 */
+	async bindUnboundCredentialsToOriginRemote(provider: string, baseUrl: string): Promise<number> {
+		try {
+			const { bound } = await this.#client.bindCredentialsToOrigin(provider, baseUrl);
+			await this.refreshSnapshot();
+			return bound;
+		} catch (error) {
+			if (error instanceof AuthBrokerError && error.status === 404) {
+				throw new AuthBrokerOriginBindingUnsupportedError(undefined, { cause: error });
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * Bind legacy unbound rows on the broker and hold its per-provider credential-write guard
+	 * until the endpoint commit finishes. Concurrent originless uploads are rejected while held.
+	 */
+	async beginCredentialOriginTransitionRemote(provider: string, baseUrl: string): Promise<CredentialOriginTransition> {
+		let response: { bound: number; guard: string };
+		try {
+			response = await this.#client.bindCredentialsToOriginHeld(provider, baseUrl);
+		} catch (error) {
+			if (error instanceof AuthBrokerError && error.status === 404) {
+				throw new AuthBrokerOriginBindingUnsupportedError(undefined, { cause: error });
+			}
+			throw error;
+		}
+		try {
+			await this.refreshSnapshot();
+		} catch (error) {
+			await this.#client.releaseCredentialOriginGuard(provider, response.guard).catch(() => undefined);
+			throw error;
+		}
+		let released = false;
+		return {
+			bound: response.bound,
+			verify: async () => {
+				await this.#client.checkCredentialOriginGuard(provider, baseUrl, response.guard);
+				await this.refreshSnapshot();
+			},
+			release: async () => {
+				if (released) return;
+				released = true;
+				await this.#client.releaseCredentialOriginGuard(provider, response.guard).catch(() => undefined);
+			},
+		};
+	}
+
 	/** Never emulate replacement with separate disable and upload requests. */
 	async replaceAuthCredentialsRemote(
 		provider: string,
@@ -1408,7 +1471,9 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			? this.#persistedSourceHealth
 			: key.startsWith(SOURCE_USAGE_CACHE_PREFIX)
 				? this.#persistedSourceUsage
-				: undefined;
+				: key.startsWith(ORIGIN_QUARANTINE_CACHE_PREFIX)
+					? this.#persistedOriginQuarantine
+					: undefined;
 		if (persisted) {
 			persisted[this.#presentationAuthority] = {
 				...(persisted[this.#presentationAuthority] ?? {}),
