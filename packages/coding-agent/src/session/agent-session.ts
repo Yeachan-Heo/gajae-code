@@ -761,6 +761,9 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
 
+/** Internal capability for joining startup work before extension and registry resources are released; browser leases keep their independent expiry policy. */
+export const disposalJoinCapability: unique symbol = Symbol.for("gajae-code.agent-session.disposal-join.v1");
+
 /** Internal built-in monitor ingress; public custom-message sends remain fenced. */
 export const captureMonitorNotificationDestination = Symbol("captureMonitorNotificationDestination");
 export const sendMonitorNotification = Symbol("sendMonitorNotification");
@@ -5312,6 +5315,7 @@ export class AgentSession {
 	#disposeDeadlineExpired: PromiseWithResolvers<void> | undefined;
 	#disposeTimeoutMs = SIGNAL_TEARDOWN_TIMEOUT_MS;
 	#disposeActiveStepLabel: string | undefined;
+	readonly #disposalJoins = new Set<() => Promise<void> | void>();
 	readonly #toolSessionCleanups = new Set<() => Promise<void> | void>();
 	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
@@ -9792,6 +9796,13 @@ export class AgentSession {
 	}
 	get isDisposed(): boolean {
 		return this.#isDisposed;
+	}
+
+	/** Join work disposal must finish before releasing extension and registry resources; internal lifecycle seam. */
+	[disposalJoinCapability](join: () => Promise<void> | void): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register a disposal join after session disposal has started.");
+		this.#disposalJoins.add(join);
+		return () => this.#disposalJoins.delete(join);
 	}
 
 	registerToolSessionCleanup(cleanup: () => Promise<void> | void): () => void {
@@ -15360,7 +15371,11 @@ export class AgentSession {
 		return boundedTeardown;
 	}
 
-	/** Join the retained teardown owner without allocating another public deadline. */
+	/**
+	 * Join the retained teardown owner without allocating another public deadline.
+	 * After the public dispose deadline rejects with SessionDisposalIncompleteError, callers
+	 * that borrowed resources must wait for this completion before releasing them.
+	 */
 	awaitDisposeCompletion(): Promise<void> {
 		if (!this.#disposeRunPromise) void this.dispose().catch(() => {});
 		return this.#disposeRunPromise!;
@@ -15414,9 +15429,6 @@ export class AgentSession {
 
 	async #dispose(): Promise<void> {
 		const disposeFailures: Array<{ label: string; error: unknown; critical: boolean }> = [];
-		this.#restoreManagedFallbackGetApiKey?.();
-		this.#restoreManagedFallbackGetApiKey = undefined;
-		this.#managedFallbackNextCredentialOverride = undefined;
 		const awaitDisposeStep = async <T>(
 			label: string,
 			operation: Promise<T>,
@@ -15433,6 +15445,21 @@ export class AgentSession {
 				if (this.#disposeActiveStepLabel === label) this.#disposeActiveStepLabel = undefined;
 			}
 		};
+		const disposalJoins = Array.from(this.#disposalJoins);
+		this.#disposalJoins.clear();
+		if (disposalJoins.length > 0) {
+			await awaitDisposeStep(
+				"pending disposal joins",
+				Promise.allSettled(disposalJoins.map(async join => await join())).then(results => {
+					const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+					if (failures.length > 0) throw new AggregateError(failures, "Session disposal joins failed.");
+				}),
+				true,
+			);
+		}
+		this.#restoreManagedFallbackGetApiKey?.();
+		this.#restoreManagedFallbackGetApiKey = undefined;
+		this.#managedFallbackNextCredentialOverride = undefined;
 		const drainCoordinatorEventHandlers = async (): Promise<void> => {
 			while (this.#coordinatorEventHandlers.size > 0) {
 				await Promise.allSettled([...this.#coordinatorEventHandlers]);

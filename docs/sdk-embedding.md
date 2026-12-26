@@ -230,6 +230,13 @@ Construct an interaction service for one session ID, admit a renderer with
 reportRuntimeError, onShutdown })` to initialize extension/function-hook context
 and emit `session_start`; it is not a repeatable UI setter.
 
+Pass `drainStartupOnDispose: true` to `initializeExtensions` to keep extension
+modules and the model registry alive until startup handlers settle, even when
+an event times out. This does not extend the public disposal deadline. Browser
+tabs and leases may be reclaimed at that deadline. If `session.dispose()` raises
+`SessionDisposalIncompleteError`, wait for `session.awaitDisposeCompletion()`
+before releasing resources the session borrowed from the host.
+
 `subscribe()` and `snapshot()` expose bounded detached pending requests. Replies
 require matching session, connection and request IDs. Reconnect rotates responder
 authority while retaining pending requests. Unsupported terminal/dialog callbacks

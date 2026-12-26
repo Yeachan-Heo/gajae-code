@@ -38,7 +38,7 @@ import { isProviderSetupOperation } from "../sdk/provider-setup-controls";
 import { reviseSession } from "../sdk/revision-controls";
 import { getSdkClientControlOperations, getSessionClientControls } from "../sdk/session-client-controls";
 import { isSideConversationOperation } from "../sdk/side-conversation";
-import { type AgentSession, prepareIdleRelease } from "../session/agent-session";
+import { type AgentSession, disposalJoinCapability, prepareIdleRelease } from "../session/agent-session";
 import { bashBackgroundControlError } from "../session/fold-coordinator";
 import { parseThinkingLevel } from "../thinking";
 import type { TodoPhase } from "../tools/todo-write";
@@ -64,6 +64,18 @@ export interface InitializeExtensionsOptions {
 	onSessionClose?: (request: { ifIdle: boolean }) => Promise<void>;
 	/** Optional interactive UI context; omitted for headless callers. */
 	uiContext?: ExtensionUIContext;
+	/**
+	 * Opt in to making session disposal wait for this initialization and every `session_start`
+	 * handler that has actually started (legacy handlers and function hooks, including
+	 * downstream `next()` work) before releasing extension and registry resources.
+	 *
+	 * This guarantees only extension and registry resource lifetime. Browser leases keep
+	 * their existing independent expiry policy: the public disposal deadline can still
+	 * release this owner's browser tabs while startup handlers are draining. When the public
+	 * dispose deadline rejects with `SessionDisposalIncompleteError`, callers that borrowed
+	 * resources must wait for the retained `awaitDisposeCompletion()` before releasing them.
+	 */
+	drainStartupOnDispose?: boolean;
 }
 
 /**
@@ -76,7 +88,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 	const runner = session.extensionRunner;
 	if (!runner) return;
 
-	const { reportSendError, reportRuntimeError, onShutdown, uiContext, onSessionClose } = options;
+	const { reportSendError, reportRuntimeError, onShutdown, uiContext, onSessionClose, drainStartupOnDispose } =
+		options;
 	const shutdown = onShutdown ?? (() => {});
 	// Before session_start registers this session's endpoint, so that registration (and only this
 	// session's) publishes the close marker the Broker routes the close with. Disposal forgets it.
@@ -549,6 +562,40 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 		uiContext,
 	);
 
-	runner.onError(reportRuntimeError);
-	await runner.emit({ type: "session_start" });
+	const pendingStartupHandlers = new Set<Promise<void>>();
+	const waitForPendingStartupHandlers = async (): Promise<void> => {
+		while (pendingStartupHandlers.size > 0) {
+			const pending = [...pendingStartupHandlers];
+			await Promise.allSettled(pending);
+			for (const settlement of pending) pendingStartupHandlers.delete(settlement);
+		}
+	};
+	const startup = drainStartupOnDispose ? Promise.withResolvers<void>() : undefined;
+	const unregisterDisposalJoin = startup
+		? session[disposalJoinCapability](async () => {
+				await startup.promise;
+				await waitForPendingStartupHandlers();
+			})
+		: undefined;
+	try {
+		runner.onError(reportRuntimeError);
+		await runner.emit(
+			{ type: "session_start" },
+			undefined,
+			undefined,
+			drainStartupOnDispose
+				? {
+						onHandlerStarted: settlement => {
+							pendingStartupHandlers.add(settlement);
+						},
+					}
+				: undefined,
+		);
+	} finally {
+		startup?.resolve();
+		if (unregisterDisposalJoin) {
+			const clearDisposalJoin = unregisterDisposalJoin;
+			void waitForPendingStartupHandlers().then(clearDisposalJoin, clearDisposalJoin);
+		}
+	}
 }
