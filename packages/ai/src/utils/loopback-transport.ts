@@ -61,12 +61,6 @@ export function isLoopbackHost(hostname: string): boolean {
 	return isIpv6Loopback || isIpv4MappedLoopback;
 }
 
-/** True only for an http(s) URL whose host is a loopback literal or `localhost`. */
-export function isLoopbackEndpointUrl(url: URL): boolean {
-	if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-	return isLoopbackHost(url.hostname);
-}
-
 /**
  * Hosts the direct transport dials: loopback literals and `localhost`, plus `*.localhost`
  * names (RFC 6761; trailing root dot allowed). A `*.localhost` name is only a routing hint:
