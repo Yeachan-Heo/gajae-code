@@ -72,7 +72,10 @@ describe("exact managed artifact cleanup", () => {
 				expect(failure.message).toContain("reconciliation required");
 				expect(failure.message).not.toContain(root);
 				if (state === "unknown") expect(failure.cause).toBe(fault);
-				else expect(failure.cause).toMatchObject({ message: "managed_publish_identity_unavailable" });
+				else if (process.platform === "win32")
+					expect(failure.cause).toMatchObject({ message: "managed_publish_identity_unavailable" });
+				else
+					expect(failure.cause).toMatchObject({ classification: "identity_mismatch", stagingCleanupSafe: false });
 				expect(remove.mock.calls.map(([name]) => name)).toEqual([path.basename(first)]);
 				expect(fs.existsSync(first)).toBe(false);
 				expect(fs.existsSync(current)).toBe(true);
