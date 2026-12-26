@@ -2866,9 +2866,15 @@ export class ModelRegistry {
 	#suspendedCanonicalSource:
 		| { models: readonly Model<Api>[]; equivalence: ModelEquivalenceConfig | undefined }
 		| undefined;
+	#staticCopilotModels: Model<Api>[] = [];
 	#availableModelsCache = new Map<
 		string,
-		{ models: Model<Api>[]; disabledProviders: string; envFingerprint: string }
+		{
+			models: Model<Api>[];
+			disabledProviders: string;
+			envFingerprint: string;
+			copilotIds?: ReadonlySet<string> | null;
+		}
 	>();
 	#googleSessionDiscoveryCatalogs = new Map<string, Map<string, GoogleSessionDiscoveryCatalog>>();
 	#sessionCanonicalVariants = new Map<string, string>();
@@ -3152,6 +3158,7 @@ export class ModelRegistry {
 
 	#swapReloadableState(other: ModelRegistry): void {
 		[this.#models, other.#models] = [other.#models, this.#models];
+		[this.#staticCopilotModels, other.#staticCopilotModels] = [other.#staticCopilotModels, this.#staticCopilotModels];
 		[this.#canonicalIndex, other.#canonicalIndex] = [other.#canonicalIndex, this.#canonicalIndex];
 		[this.#suspendedCanonicalSource, other.#suspendedCanonicalSource] = [
 			other.#suspendedCanonicalSource,
@@ -4584,6 +4591,9 @@ export class ModelRegistry {
 		const combined = this.#mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
 		const withModelOverrides = this.#applyModelOverrides(combined, this.#modelOverrides);
 		this.#models = this.#finalizeModels(this.#applyRuntimeProviderOverrides(withModelOverrides));
+		// Keep the actual fallback objects: a different account can advertise a
+		// different transport and effort list for the very same bundled ID.
+		this.#staticCopilotModels = this.#models.filter(model => model.provider === "github-copilot");
 		this.#publishModelProfiles(profiles, acceptedPresets);
 		this.#rebuildProviderActivity();
 		this.#invalidateCanonicalIndex();
@@ -4918,6 +4928,8 @@ export class ModelRegistry {
 		const cachedModels: Model<Api>[] = [];
 		for (const descriptor of PROVIDER_DESCRIPTORS) {
 			if (providerId && descriptor.providerId !== providerId) continue;
+			// Load subscription rows only through a credential-scoped refresh.
+			if (descriptor.providerId === "github-copilot" && authEvidence === undefined) continue;
 			if (configuredDiscoveryProviders.has(descriptor.providerId)) {
 				continue;
 			}
@@ -7047,18 +7059,18 @@ export class ModelRegistry {
 			}
 			const subscriptionIds =
 				options.providerId === "github-copilot" &&
-				result.dynamicModelIds?.length &&
 				this.authStorage.getEffectiveCredentialType(options.providerId, credentialSessionId, {
 					owner: this.#authStorageConfigOwner,
 				}) === "oauth"
 					? new Set(result.dynamicModelIds)
 					: undefined;
 			const preservesExistingDescriptorEvidence =
-				(result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
-				// A provenance-matched cache hit can return dynamic IDs without a new probe.
-				(!result.fetched && !result.stale && !discoveryContextChanged && evidence?.fresh === true) ||
-				(result.stale && result.cacheFresh && result.cacheAuthoritative && evidence?.fresh === true) ||
-				(strategy === "offline" && result.dynamicModelIds === undefined && !discoveryContextChanged);
+				subscriptionIds === undefined &&
+				((result.dynamicModelIds === undefined && !result.fetched && !result.stale) ||
+					// A provenance-matched cache hit can return dynamic IDs without a new probe.
+					(!result.fetched && !result.stale && !discoveryContextChanged && evidence?.fresh === true) ||
+					(result.stale && result.cacheFresh && result.cacheAuthoritative && evidence?.fresh === true) ||
+					(strategy === "offline" && result.dynamicModelIds === undefined && !discoveryContextChanged));
 			if (
 				isCurrentDiscovery() &&
 				!preservesExistingDescriptorEvidence &&
@@ -8543,8 +8555,8 @@ export class ModelRegistry {
 		);
 	}
 
-	/** Restrict picker candidates, not explicit find() or the fallback catalog. */
-	#copilotAvailableIds(credentialSessionId?: string): ReadonlySet<string> | undefined {
+	/** undefined: no subscription filter; null: use static objects, not another account's metadata. */
+	#copilotAvailableIds(credentialSessionId?: string): ReadonlySet<string> | null | undefined {
 		const provider = "github-copilot";
 		const evidence = this.#descriptorDiscoveryEvidence.get(provider);
 		if (!evidence?.subscriptionIds || this.#discoveryManager.providerIds().has(provider)) return undefined;
@@ -8554,6 +8566,7 @@ export class ModelRegistry {
 			this.authStorage.getSessionCredentialRowId(provider, credentialSessionId);
 		const key = this.#providerEvidenceApiKeys.get(provider);
 		if (
+			!evidence.subscriptionIds.size ||
 			!key ||
 			// A first request can establish session affinity after the initial catalog peek.
 			(selected !== evidence.credentialRowId &&
@@ -8565,7 +8578,7 @@ export class ModelRegistry {
 			evidence.endpoint !==
 				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(provider) ?? "")
 		) {
-			return this.#providerActivity.get(provider)?.staticModelIds;
+			return null;
 		}
 		return evidence.subscriptionIds;
 	}
@@ -8582,8 +8595,8 @@ export class ModelRegistry {
 		if (this.#keylessProviders.has(model.provider)) return true;
 		if (
 			model.provider === "github-copilot" &&
-			copilotIds &&
-			!copilotIds.has(model.id) &&
+			copilotIds !== undefined &&
+			!(copilotIds?.has(model.id) ?? this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id)) &&
 			!this.#registryModelKeys.has(`${model.provider}\u0000${model.id}`) &&
 			!this.#customModelOverlays.some(row => row.provider === model.provider && row.id === model.id) &&
 			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
@@ -9028,9 +9041,8 @@ export class ModelRegistry {
 	/**
 	 * Get selectable models with auth configured.
 	 * This is a fast check that doesn't refresh OAuth tokens. The bundled catalog
-	 * is authoritative for visibility: live discovery only enriches entries and
-	 * adds unknown ids, and never removes a bundled model. A provider that cannot
-	 * serve a model reports its own error when the model is used.
+	 * normally remains visible alongside discovered models. Copilot OAuth uses
+	 * its account's non-empty chat inventory, with static models as fallback.
 	 * Without a credential session, project-scoped Google OAuth discoveries are omitted.
 	 */
 	getAvailable(credentialSessionId?: string, options?: { passive?: boolean }): Model<Api>[] {
@@ -9044,11 +9056,15 @@ export class ModelRegistry {
 		const envFingerprint = envAvailabilityFingerprint(availabilityEnvNames);
 		const cacheKey = credentialSessionId ?? "";
 		const cached = this.#availableModelsCache.get(cacheKey);
-		if (cached?.disabledProviders === disabledProviderKey && cached.envFingerprint === envFingerprint) {
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		if (
+			cached?.disabledProviders === disabledProviderKey &&
+			cached.envFingerprint === envFingerprint &&
+			cached.copilotIds === copilotIds
+		) {
 			return cached.models;
 		}
-		const catalog = this.#getCredentialScopedCatalog(credentialSessionId);
-		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		const catalog = this.#getCredentialScopedCatalog(credentialSessionId, copilotIds);
 		const models = catalog.filter(model =>
 			this.#isModelAvailable(model, disabledProviders, credentialSessionId, passive, copilotIds),
 		);
@@ -9056,11 +9072,15 @@ export class ModelRegistry {
 			models,
 			disabledProviders: disabledProviderKey,
 			envFingerprint,
+			copilotIds,
 		});
 		return models;
 	}
 
-	#getCredentialScopedCatalog(credentialSessionId?: string): Model<Api>[] {
+	#getCredentialScopedCatalog(
+		credentialSessionId?: string,
+		copilotIds = this.#copilotAvailableIds(credentialSessionId),
+	): Model<Api>[] {
 		const sessionScopedProviders = new Set(
 			([] as string[]).filter(
 				provider =>
@@ -9070,10 +9090,12 @@ export class ModelRegistry {
 			),
 		);
 		const commonModels = this.#models.filter(model => {
+			if (copilotIds === null && model.provider === "github-copilot") return false;
 			if (!sessionScopedProviders.has(model.provider) || this.#discoveryManager.providerIds().has(model.provider))
 				return true;
 			return this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id) === true;
 		});
+		if (copilotIds === null) commonModels.push(...this.#staticCopilotModels);
 		// Commands such as `--list-models` read without a credential session. The
 		// effective (default) credential still has a descriptor identity, so its
 		// discovery overlay must be visible here instead of being dropped.

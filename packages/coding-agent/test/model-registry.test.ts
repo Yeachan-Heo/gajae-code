@@ -4725,6 +4725,54 @@ describe("ModelRegistry", () => {
 			});
 		}
 
+		test("a session switching OAuth rows sees static objects until its own Copilot inventory arrives", async () => {
+			const provider = "github-copilot";
+			const scope = "switch-copilot";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const fallback = copilotThinkingSnapshot(registry, scope);
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+			expect(availableCopilotModels(registry, scope)).toHaveLength(2);
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
+			expect(registry.find(provider, "gpt-6-luna", scope)?.api).toBe("openai-responses");
+			await registry.refreshProvider(provider, "offline", scope);
+			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
+		});
+
+		test("an offline reload adopts a newer Copilot inventory written by a second registry", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "shared-copilot-cache";
+			let rows = liveChatRows;
+			using _hook = hookFetch(() => Response.json({ data: rows }));
+			const first = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const second = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await first.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(first, scope)).toHaveLength(2);
+			rows = liveChatRows.slice(1);
+			await second.refreshProvider("github-copilot", "online", scope);
+			await first.refreshProvider("github-copilot", "offline", scope);
+			expect(availableCopilotModels(first, scope).map(model => model.id)).toEqual(["gpt-6-nova"]);
+		});
+
+		for (const data of [[], [{ id: "embedding", capabilities: { type: "embeddings" } }]]) {
+			test(`restores the static catalog after a Copilot response with ${data.length} non-chat rows`, async () => {
+				await authStorage.set("github-copilot", account("first"));
+				const scope = "copilot-empty";
+				let initial = true;
+				using _hook = hookFetch(() => Response.json({ data: initial ? liveChatRows : data }));
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				const fallback = copilotThinkingSnapshot(registry, scope);
+				await registry.refreshProvider("github-copilot", "online", scope);
+				expect(availableCopilotModels(registry, scope)).toHaveLength(2);
+				initial = false;
+				await registry.refreshProvider("github-copilot", "online", scope);
+				expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
+			});
+		}
+
 		test("hides a dynamic Copilot model missing from a later successful response", async () => {
 			await authStorage.set("github-copilot", account("first"));
 			const scope = "copilot-dynamic-retraction";
