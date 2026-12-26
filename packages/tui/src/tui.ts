@@ -1401,6 +1401,9 @@ export class TUI extends Container {
 	#viewportTopRow = 0; // Content row currently mapped to screen row 0
 	#scrollbackResumeViewportTop: number | undefined; // Reflowed history below this frontier is already committed
 	#nativeScrollbackViewportTop = 0;
+	// The resume frontier came from a pinned-suffix contraction, so the rows below it are
+	// still the committed transcript rows and must not be admitted a second time.
+	#suffixContractionFrontier = false;
 	#compactReplayFrontier = false;
 	#nativeScrollbackAdmissionPending = false;
 	#transcriptIdentityResetPending = false;
@@ -5823,6 +5826,7 @@ export class TUI extends Container {
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
 		let retainedFrontierContraction = false;
+		let suffixOnlyContraction = false;
 		if (
 			reusedAnchor !== null &&
 			layoutPrefixEligible &&
@@ -6103,7 +6107,12 @@ export class TUI extends Container {
 				// A stranded contraction would otherwise repaint the whole live viewport as frontier
 				// padding. Drop the frontier padding for it so the transcript tail stays visible;
 				// the viewport-only repaint below still preserves native scrollback.
-				const strandedContraction = retainedFrontierContraction && sourceTranscriptLineCount <= prevViewportTop;
+				// Likewise when only the pinned suffix shrank (a closed popup, a cleared draft):
+				// the transcript is intact, so show its tail instead of a gap.
+				suffixOnlyContraction =
+					retainedFrontierContraction && sourceTranscriptLineCount >= this.#manualTranscriptLineCount;
+				const strandedContraction =
+					retainedFrontierContraction && (suffixOnlyContraction || sourceTranscriptLineCount <= prevViewportTop);
 				const minimumLineCount =
 					liveTailPresent || settlingLiveTail
 						? liveTailRetainedFrontier
@@ -6175,6 +6184,7 @@ export class TUI extends Container {
 			}
 		}
 		const nextTranscriptLineCount = sourceTranscriptLineCount;
+		const previousTranscriptLineCount = this.#manualTranscriptLineCount;
 		// Live-only frontier rows must not consume the manual viewport's pinned-suffix capacity.
 		const nextSuffixLineCount = hasStickySuffix
 			? Math.max(0, newLines.length - nextTranscriptLineCount - frontierSpacerLineCount)
@@ -6214,6 +6224,7 @@ export class TUI extends Container {
 				this.#scrollbackResumeViewportTop ?? 0,
 				this.#nativeScrollbackViewportTop,
 			);
+			this.#suffixContractionFrontier ||= suffixOnlyContraction;
 		}
 
 		if (this.#manualViewportTop !== undefined) {
@@ -6555,13 +6566,44 @@ export class TUI extends Container {
 							: findSafeReflowSuffixStart(previousFrameLines, rawLines);
 			}
 		}
-		const distinctPostContractionRows = hasDistinctPostContractionRows(
-			previousLogicalFrame,
-			newLines,
-			this.#durableRenderedLines,
-			rawLines,
-			this.#durableRawLines,
-		);
+		// Editor rows differ on every keystroke; they do not prove new transcript output while
+		// the visible committed rows are unchanged. Rows inserted above them (an expanded
+		// header, say) move the committed frontier down by the same amount.
+		let committedPrefixIntact = false;
+		if (this.#suffixContractionFrontier && this.#scrollbackResumeViewportTop !== undefined && !widthChanged) {
+			const frontier = this.#scrollbackResumeViewportTop;
+			const previousLines = this.#previousLines;
+			const previousTranscriptEnd = Math.min(previousTranscriptLineCount, previousLines.length);
+			const committedRowsMatch = (offset: number): boolean => {
+				if (nextTranscriptLineCount < frontier + offset) return false;
+				for (let row = prevViewportTop; row < frontier; row++)
+					if (previousLines[row] !== newLines[row + offset]) return false;
+				return true;
+			};
+			const growth = Math.max(0, nextTranscriptLineCount - previousTranscriptLineCount);
+			for (let offset = 0; !committedPrefixIntact && offset <= growth; offset++) {
+				if (previousTranscriptEnd < frontier || !committedRowsMatch(offset)) continue;
+				// The viewport can start at the frontier, and the transcript tail can change in
+				// the same frame, so require most visible rows to sit at this offset.
+				let moved = 0;
+				for (let row = prevViewportTop; row < previousTranscriptEnd; row++)
+					if (previousLines[row] === newLines[row + offset]) moved += 1;
+				if (moved * 2 <= previousTranscriptEnd - prevViewportTop) continue;
+				committedPrefixIntact = true;
+				this.#scrollbackResumeViewportTop = frontier + offset;
+			}
+			committedPrefixIntact ||= committedRowsMatch(0);
+		}
+		if (!committedPrefixIntact) this.#suffixContractionFrontier = false;
+		const distinctPostContractionRows =
+			!committedPrefixIntact &&
+			hasDistinctPostContractionRows(
+				previousLogicalFrame,
+				newLines,
+				this.#durableRenderedLines,
+				rawLines,
+				this.#durableRawLines,
+			);
 		const durableAppend = newLines.length > this.#durableLineCount || distinctPostContractionRows;
 		// A stale durable frontier can sit behind a transient reflow frame. Coalesced
 		// resize/mutation output is an append only when the desired frame also grew
