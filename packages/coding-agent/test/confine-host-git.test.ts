@@ -24,6 +24,7 @@ import { autosaveWorktreeOnPromptDeadline } from "../src/sdk/prompt-deadline-flu
 import { createAgentSession } from "../src/sdk/session";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import { captureRecoverablePatchBaseline } from "../src/session/recoverable-patch";
 import { createReadonlySessionManager, SessionManager } from "../src/session/session-manager";
 import { TaskTool } from "../src/task";
 import * as discoveryModule from "../src/task/discovery";
@@ -496,6 +497,7 @@ describe("host git in a confined root (H11)", () => {
 		const spawned = await spawnText(["git", "add", "-A"], { cwd: sub });
 		expect(spawned.ok).toBe(false);
 		expect(spawned.stderr).toContain("confined session root");
+		expect(captureRecoverablePatchBaseline(sub).captureError).toContain("confined session root");
 		expect(await exists(marker)).toBe(false);
 
 		// A repository outside every confined root still runs host git, filter included.

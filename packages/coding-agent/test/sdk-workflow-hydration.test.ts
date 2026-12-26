@@ -6,6 +6,7 @@ import { getBundledModel } from "@gajae-code/ai";
 import { runNativeStateCommand } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { Settings } from "../src/config/settings";
+import * as retirement from "../src/fresh-audit/restart-cleanup";
 import { ensureWorkflowSkillActivationState } from "../src/hooks/skill-state";
 import type { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
@@ -27,7 +28,10 @@ afterEach(async () => {
 	cwd = undefined;
 });
 
-async function resumeSession(workflow?: string, beforeRestore?: () => void): Promise<AgentSession> {
+async function resumeSession(
+	workflow?: string,
+	beforeRestore?: (sessionId: string) => void | Promise<void>,
+): Promise<AgentSession> {
 	cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-workflow-hydration-"));
 	const manager = SessionManager.create(cwd, cwd);
 	await manager.ensureOnDisk();
@@ -46,7 +50,7 @@ async function resumeSession(workflow?: string, beforeRestore?: () => void): Pro
 	}
 	authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 	authStorage.setRuntimeApiKey("openai", "test-key");
-	beforeRestore?.();
+	await beforeRestore?.(resumed.getSessionId());
 	({ session } = await createAgentSession({
 		cwd,
 		agentDir: cwd,
@@ -264,6 +268,179 @@ for (const boundary of ["abort", "new-session", "dispose"] as const) {
 		expect(current.getActiveToolNames()).not.toContain("ask");
 	}, 30_000);
 }
+
+test("cached deep-interview reconciles ask after nonexplicit active tool reset before prompt", async () => {
+	const current = await resumeSession("deep-interview");
+	const withoutAsk = current.getActiveToolNames().filter(name => name !== "ask");
+	expect(withoutAsk.length).toBeGreaterThan(0);
+	await current.setActiveToolsByName(withoutAsk, { explicit: false });
+	expect(current.getActiveToolNames()).not.toContain("ask");
+	const prompt = vi.spyOn(current.agent, "prompt").mockImplementation(async () => {
+		expect(current.getActiveToolNames()).toContain("ask");
+		const message = createAssistantMessage("Recorded.");
+		current.agent.emitExternalEvent({ type: "turn_start" });
+		current.agent.emitExternalEvent({ type: "message_end", message });
+		current.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	});
+	try {
+		await current.prompt("Continue the current work.");
+		await current.waitForIdle();
+	} finally {
+		prompt.mockRestore();
+	}
+}, 30_000);
+
+test("newSession before the second restored signature settles cannot attach stale ask", async () => {
+	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+	const current = await resumeSession("deep-interview", () => {
+		stateRead.mockRejectedValueOnce(new Error("Transient state read failure"));
+	});
+	const originalSignature = activeState.computeActiveStateSignature;
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let signatureCalls = 0;
+	const signature = vi.spyOn(activeState, "computeActiveStateSignature").mockImplementation(async (cwd, sessionId) => {
+		const result = await originalSignature(cwd, sessionId);
+		signatureCalls++;
+		if (signatureCalls === 2) {
+			reached.resolve();
+			await release.promise;
+		}
+		return result;
+	});
+	const refresh = current.refreshGjcSubskillTools();
+	try {
+		await reached.promise;
+		await current.newSession();
+		expect(current.getActiveToolNames()).not.toContain("ask");
+	} finally {
+		release.resolve();
+		await refresh;
+		signature.mockRestore();
+	}
+	expect(current.getActiveToolNames()).not.toContain("ask");
+	expect(current.getEffectiveActiveWorkflowSkillState()).toBeUndefined();
+}, 30_000);
+
+test("abort during changed signature probe cannot publish the replacement workflow", async () => {
+	const current = await resumeSession("deep-interview");
+	const cwd = current.sessionManager.getCwd();
+	const sessionId = current.sessionId;
+	const originalSignature = activeState.computeActiveStateSignature;
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let signatureCalls = 0;
+	const signature = vi
+		.spyOn(activeState, "computeActiveStateSignature")
+		.mockImplementation(async (probeCwd, probeSessionId) => {
+			const result = await originalSignature(probeCwd, probeSessionId);
+			signatureCalls++;
+			if (signatureCalls === 1) {
+				reached.resolve();
+				await release.promise;
+			}
+			return result;
+		});
+	await activeState.syncSkillActiveState({ cwd, skill: "deep-interview", sessionId, active: false });
+	await ensureWorkflowSkillActivationState({ cwd, skill: "ralplan", sessionId });
+	const continuation = current.continuePersistedHistory();
+	let aborting: Promise<void> | undefined;
+	try {
+		await reached.promise;
+		aborting = current.abort();
+	} finally {
+		release.resolve();
+		await Promise.allSettled([continuation, aborting]);
+		await current.waitForIdle();
+		signature.mockRestore();
+	}
+	await expect(continuation).rejects.toThrow(/Prompt preflight was cancelled/);
+	await expect(aborting).resolves.toBeUndefined();
+	expect(current.getEffectiveActiveWorkflowSkillState()?.skill).not.toBe("ralplan");
+}, 30_000);
+
+test("abort during an ordinary prompt's changed signature probe cancels before agent.prompt", async () => {
+	const current = await resumeSession("deep-interview");
+	const cwd = current.sessionManager.getCwd();
+	const sessionId = current.sessionId;
+	const originalSignature = activeState.computeActiveStateSignature;
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	let signatureCalls = 0;
+	const signature = vi
+		.spyOn(activeState, "computeActiveStateSignature")
+		.mockImplementation(async (probeCwd, probeSessionId) => {
+			const result = await originalSignature(probeCwd, probeSessionId);
+			signatureCalls++;
+			if (signatureCalls === 1) {
+				reached.resolve();
+				await release.promise;
+			}
+			return result;
+		});
+	const agentPrompt = vi.spyOn(current.agent, "prompt");
+	const refresh = vi.spyOn(current, "refreshGjcSubskillTools").mockResolvedValue();
+	await activeState.syncSkillActiveState({ cwd, skill: "deep-interview", sessionId, active: false });
+	await ensureWorkflowSkillActivationState({ cwd, skill: "ralplan", sessionId });
+	const prompting = current.prompt("Continue the current work.");
+	let aborting: Promise<void> | undefined;
+	try {
+		await reached.promise;
+		aborting = current.abort();
+	} finally {
+		release.resolve();
+		await Promise.allSettled([prompting, aborting]);
+		await current.waitForIdle();
+		signature.mockRestore();
+		refresh.mockRestore();
+	}
+	try {
+		await expect(prompting).rejects.toThrow(/Prompt preflight was cancelled/);
+		await expect(aborting).resolves.toBeUndefined();
+		expect(agentPrompt).not.toHaveBeenCalled();
+		expect(current.getEffectiveActiveWorkflowSkillState()?.skill).not.toBe("ralplan");
+	} finally {
+		agentPrompt.mockRestore();
+	}
+}, 30_000);
+
+test("uncommitted-only restart cleanup keeps its warning without forcing workflow hydration", async () => {
+	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");
+	const current = await resumeSession("deep-interview", async sessionId => {
+		await retirement.prepareRestartCleanup({
+			cwd: cwd!,
+			sourceSessionId: "source-unreceipted",
+			sourceArtifact: "artifact://1",
+			successorSessionId: sessionId,
+			seedId: "00000000-0000-4000-8000-000000000099",
+			runs: [{ skill: "ralplan" }],
+		});
+	});
+	await current.workflowGateToolRestoration;
+	expect(current.getEffectiveActiveWorkflowSkillState()).toEqual({
+		skill: "deep-interview",
+		sessionId: current.sessionId,
+	});
+	expect(current.restartCleanupWarning).toContain("restart receipt");
+	expect(current.getActiveToolNames()).toContain("ask");
+	stateRead.mockClear();
+	let readsBeforeRun = -1;
+	const prompt = vi.spyOn(current.agent, "prompt").mockImplementation(async () => {
+		readsBeforeRun = stateRead.mock.calls.length;
+		const message = createAssistantMessage("Recorded.");
+		current.agent.emitExternalEvent({ type: "turn_start" });
+		current.agent.emitExternalEvent({ type: "message_end", message });
+		current.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+	});
+	try {
+		await current.prompt("Continue the current work.");
+		await current.waitForIdle();
+	} finally {
+		prompt.mockRestore();
+	}
+	expect(readsBeforeRun).toBe(0);
+	expect(current.restartCleanupWarning).toContain("restart receipt");
+}, 30_000);
 
 test("disposed sessions do not retry an unknown hydration", async () => {
 	const stateRead = vi.spyOn(activeState, "readVisibleSkillActiveStateWithStatus");

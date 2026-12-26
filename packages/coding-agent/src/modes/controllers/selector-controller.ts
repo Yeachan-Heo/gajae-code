@@ -10,6 +10,7 @@ import {
 	isSqliteError,
 	type Model,
 	resolveOAuthStorageProvider,
+	type ServiceTier,
 } from "@gajae-code/ai/core";
 import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
@@ -1436,6 +1437,25 @@ export class SelectorController {
 					this.ctx.updateEditorBorderColor();
 					this.ctx.ui.requestRender();
 				});
+			}
+
+			case "serviceTier": {
+				const session = this.ctx.session;
+				const serviceTier = value === "none" ? undefined : (value as ServiceTier);
+				return session.setServiceTier(serviceTier).then(
+					() => {
+						if (this.ctx.session !== session || this.ctx.isStopped?.()) return;
+						this.ctx.statusLine.invalidate();
+						this.ctx.updateEditorBorderColor();
+						this.ctx.updateEditorTopBorder();
+						this.ctx.ui.requestRender();
+					},
+					error => {
+						this.ctx.showError(
+							`Failed to apply Service Tier: ${error instanceof Error ? error.message : String(error)}`,
+						);
+					},
+				);
 			}
 
 			case "modelProfile.default": {
