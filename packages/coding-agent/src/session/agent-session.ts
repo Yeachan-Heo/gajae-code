@@ -573,7 +573,12 @@ import { invalidateHostMetadata } from "../ssh/connection-manager";
 import { buildVolatileProjectContext } from "../system-prompt";
 import { DelegationHintController } from "../task/delegation-hint";
 import { SessionTaskPool } from "../task/task-pool";
-import { modelSupportsThinkingOff, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
+import {
+	modelSupportsThinkingOff,
+	resolveThinkingLevelForModel,
+	toReasoningEffort,
+	toReasoningOptions,
+} from "../thinking";
 import {
 	buildDiscoverableToolSearchIndex,
 	collectDiscoverableTools,
@@ -7784,6 +7789,9 @@ export class AgentSession {
 		}
 		this.#scopedModels = config.scopedModels ?? [];
 		this.#thinkingLevel = config.thinkingLevel;
+		if (this.#thinkingLevel !== undefined) {
+			this.agent.disableReasoning = this.#thinkingLevel === ThinkingLevel.Off;
+		}
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
@@ -9131,7 +9139,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = scope.thinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(scope.thinkingLevel));
+		this.#syncAgentThinking(scope.thinkingLevel);
 	}
 
 	/** Promote a temporary scope. The suspended provider state is permanently closed. */
@@ -26539,7 +26547,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = inheritedThinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(inheritedThinkingLevel));
+		this.#syncAgentThinking(inheritedThinkingLevel);
 		this.sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
 		if (this.model) {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
@@ -29534,7 +29542,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = thinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(thinkingLevel));
+		this.#syncAgentThinking(thinkingLevel);
 		if (thinkingLevelChanged) {
 			const event: AgentSessionEvent = { type: "thinking_level_changed", thinkingLevel };
 			// Selection admission must not leak into subscriber continuations: a
@@ -30188,6 +30196,11 @@ export class AgentSession {
 		this.#applyThinkingLevel(level, persist, false);
 	}
 
+	#syncAgentThinking(level: ThinkingLevel | undefined): void {
+		this.agent.setThinkingLevel(toReasoningEffort(level));
+		this.agent.disableReasoning = level === ThinkingLevel.Off;
+	}
+
 	/**
 	 * `operatorIntent` marks the appended branch entry as operator-chosen session
 	 * effort (issue #4695): only control surfaces may pass true, so model-default
@@ -30212,7 +30225,7 @@ export class AgentSession {
 
 		this.#thinkingLevel = effectiveLevel;
 		onApplied?.(this.#thinkingLevelLiveMutationRevision);
-		this.agent.setThinkingLevel(toReasoningEffort(effectiveLevel));
+		this.#syncAgentThinking(effectiveLevel);
 		if (isChanging) this.#defaultModelSelectionMutationRevision++;
 
 		if (persist) {
@@ -36070,12 +36083,12 @@ export class AgentSession {
 			const previousEditMode = this.#resolveActiveEditMode();
 			this.#setModelAuthoritatively(previousModel, "fallback-switch");
 			this.#thinkingLevel = previousThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+			this.#syncAgentThinking(previousThinkingLevel);
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 		}
 		if (previousModel && this.model === previousModel && this.thinkingLevel !== previousThinkingLevel) {
 			this.#thinkingLevel = previousThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+			this.#syncAgentThinking(previousThinkingLevel);
 		}
 	}
 
@@ -36327,7 +36340,7 @@ export class AgentSession {
 				this.model,
 				this.#thinkingLevelForResolvedFallback(resolved.explicitThinkingLevel, resolved.thinkingLevel),
 			);
-			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+			this.#syncAgentThinking(this.#thinkingLevel);
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 			if (
 				cancellationSignal.aborted ||
@@ -38681,7 +38694,7 @@ export class AgentSession {
 						// Optional for the same reason as the main metadata resolver above.
 						this.#modelRegistry.getAuthStorageOwner?.(),
 					),
-					reasoning: toReasoningEffort(this.thinkingLevel),
+					...toReasoningOptions(this.thinkingLevel),
 					hideThinkingSummary: this.agent.hideThinkingSummary,
 					serviceTier: this.serviceTier,
 					signal: args.signal,
@@ -38930,7 +38943,7 @@ export class AgentSession {
 				apiKey,
 				sessionId: scope.sideSessionId,
 				providerSessionId: scope.sideSessionId,
-				reasoning: toReasoningEffort(scope.thinkingLevel),
+				...toReasoningOptions(scope.thinkingLevel),
 				hideThinkingSummary: scope.hideThinkingSummary,
 				serviceTier: scope.serviceTier,
 				signal: requestSignal,
@@ -39860,7 +39873,7 @@ export class AgentSession {
 				this.#pendingThinkingVisibilityControlSuccess = undefined;
 				this.#pendingThinkingVisibilityControlFailure = undefined;
 				this.#thinkingLevel = nextThinkingLevel;
-				this.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
+				this.#syncAgentThinking(nextThinkingLevel);
 				this.agent.serviceTier = hasServiceTierEntry
 					? sessionContext.serviceTier
 					: configuredServiceTier === "none"
@@ -40266,7 +40279,7 @@ export class AgentSession {
 				this.#pendingThinkingVisibilityControlSuccess = undefined;
 				this.#pendingThinkingVisibilityControlFailure = undefined;
 				this.#thinkingLevel = previousThinkingLevel;
-				this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+				this.#syncAgentThinking(previousThinkingLevel);
 				this.agent.serviceTier = previousServiceTier;
 				this.#syncTodoPhasesFromBranch();
 				let reconcileMcpError: unknown;
