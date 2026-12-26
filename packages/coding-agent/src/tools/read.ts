@@ -3495,8 +3495,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		const context: ResolveContext = {
 			cwd: this.session.cwd,
-			getArtifactsDir: this.session.getArtifactsDir,
-			getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+			getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+			getAuthorizedArtifactsDirs: () => this.session.getAuthorizedArtifactsDirs?.() ?? [],
 			...(managedArtifactReader && { managedArtifactReader }),
 			settings: this.session.settings,
 			signal,

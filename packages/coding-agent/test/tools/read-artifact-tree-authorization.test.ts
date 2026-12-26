@@ -161,7 +161,7 @@ describe("ReadTool managed artifact authority", () => {
 		expect(read).toHaveBeenCalledTimes(1);
 	});
 
-	for (const revoked of ["manager", "root", "permission"]) {
+	for (const revoked of ["manager", "root", "root accessor", "permission"]) {
 		it(`rejects a revoked ${revoked} between protocol resolution and delivery`, async () => {
 			const manager = owner.getArtifactManager()!;
 			const id = await manager.save("secret", "note");
@@ -172,6 +172,7 @@ describe("ReadTool managed artifact authority", () => {
 				const bytes = read(...args);
 				queueMicrotask(() => {
 					expired = true;
+					if (revoked === "root accessor") expiring.getArtifactsDir = () => tempDir;
 				});
 				return bytes;
 			});
