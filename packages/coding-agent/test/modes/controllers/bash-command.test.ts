@@ -128,7 +128,7 @@ function createHarness(options: { isStreaming: boolean }): Harness {
 			resetAssistantTextPresentation();
 			chatContainer.clear();
 		},
-		resetIrcSidebarSession: () => {},
+		resetIrcSession: () => {},
 		resetObserverRegistry: () => {},
 		reloadTodos: async () => {},
 		isStopped: () => false,

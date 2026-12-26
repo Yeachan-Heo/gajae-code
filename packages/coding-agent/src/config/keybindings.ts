@@ -57,7 +57,7 @@ interface AppKeybindings {
 	"app.session.fork": true;
 	"app.session.resume": true;
 	"app.session.observe": true;
-	"app.jobs.open": true;
+
 	"app.session.togglePath": true;
 	"app.session.toggleSort": true;
 	"app.session.rename": true;
@@ -68,7 +68,7 @@ interface AppKeybindings {
 	"app.plan.toggle": true;
 	"app.history.search": true;
 	"app.stt.toggle": true;
-	"app.irc.sidebar.toggle": true;
+	"app.hub.irc.open": true;
 	"app.transcript.browse": true;
 	"app.transcript.prevTurn": true;
 	"app.transcript.nextTurn": true;
@@ -211,12 +211,9 @@ export const KEYBINDINGS = {
 	},
 	"app.session.observe": {
 		defaultKeys: "ctrl+s",
-		description: "Observe subagent sessions",
+		description: "Open Agent Hub: Sessions",
 	},
-	"app.jobs.open": {
-		defaultKeys: "alt+j",
-		description: "Open monitor/cron jobs overlay",
-	},
+
 	"app.session.togglePath": {
 		defaultKeys: "ctrl+p",
 		description: "Toggle session path display",
@@ -257,9 +254,9 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+h",
 		description: "Toggle speech-to-text",
 	},
-	"app.irc.sidebar.toggle": {
+	"app.hub.irc.open": {
 		defaultKeys: "alt+i",
-		description: "Toggle IRC sidebar",
+		description: "Open Agent Hub: IRC",
 	},
 	"app.transcript.browse": {
 		defaultKeys: [],
@@ -279,7 +276,7 @@ export const KEYBINDINGS = {
 	},
 	"app.tasks.toggle": {
 		defaultKeys: "alt+t",
-		description: "Toggle tasks pane",
+		description: "Open Agent Hub: Jobs",
 	},
 	"app.todo.toggle": {
 		defaultKeys: "alt+shift+t",
@@ -298,6 +295,11 @@ export const KEYBINDINGS = {
 /**
  * Migration map from old keybinding names to new namespaced IDs.
  */
+const REMOVED_KEYBINDING_ID_MIGRATIONS = {
+	"app.jobs.open": "app.tasks.toggle",
+	"app.irc.sidebar.toggle": "app.hub.irc.open",
+} as const satisfies Record<string, Keybinding>;
+
 const KEYBINDING_NAME_MIGRATIONS = {
 	// App-specific (old names)
 	interrupt: "app.interrupt",
@@ -371,6 +373,10 @@ function isLegacyKeybindingName(key: string): key is keyof typeof KEYBINDING_NAM
 	return key in KEYBINDING_NAME_MIGRATIONS;
 }
 
+function isRemovedKeybindingId(key: string): key is keyof typeof REMOVED_KEYBINDING_ID_MIGRATIONS {
+	return key in REMOVED_KEYBINDING_ID_MIGRATIONS;
+}
+
 function toKeybindingsConfig(value: unknown): KeybindingsConfig {
 	if (typeof value !== "object" || value === null) {
 		return {};
@@ -378,7 +384,7 @@ function toKeybindingsConfig(value: unknown): KeybindingsConfig {
 
 	const config: KeybindingsConfig = {};
 	for (const [key, val] of Object.entries(value)) {
-		if (!(key in KEYBINDINGS) && !isLegacyKeybindingName(key)) {
+		if (!(key in KEYBINDINGS) && !isLegacyKeybindingName(key) && !isRemovedKeybindingId(key)) {
 			logger.info("Ignoring unknown keybinding entry", { key });
 			continue;
 		}
@@ -418,21 +424,24 @@ function migrateKeybindingNames(rawConfig: unknown): {
 	migrated: boolean;
 } {
 	const config = toKeybindingsConfig(rawConfig);
-	const migrated: KeybindingsConfig = {};
+	const aliases: KeybindingsConfig = {};
+	const direct: KeybindingsConfig = {};
 	let didMigrate = false;
 
 	for (const [key, value] of Object.entries(config)) {
 		if (isLegacyKeybindingName(key)) {
-			const newKey = KEYBINDING_NAME_MIGRATIONS[key];
-			migrated[newKey] = value;
+			aliases[KEYBINDING_NAME_MIGRATIONS[key]] = value;
+			didMigrate = true;
+		} else if (isRemovedKeybindingId(key)) {
+			aliases[REMOVED_KEYBINDING_ID_MIGRATIONS[key]] = value;
 			didMigrate = true;
 		} else {
-			// Already a new-style key
-			migrated[key] = value;
+			// Explicit current IDs always win over migrated aliases.
+			direct[key] = value;
 		}
 	}
 
-	return { config: migrated, migrated: didMigrate };
+	return { config: { ...aliases, ...direct }, migrated: didMigrate };
 }
 
 /**
@@ -616,11 +625,11 @@ function loadKeybindingsConfig(filePath: string, writeBack: boolean): Keybinding
 		markerPresent = marker.present;
 	} catch (error) {
 		logger.warn("Failed to read keybindings migration marker", { path: markerPath, error: String(error) });
-		return toKeybindingsConfig(rawConfig);
+		// Keep migrated bindings working in memory even when marker lookup fails.
+		return migrateKeybindingNames(rawConfig).config;
 	}
-	const { config: migratedConfig, migrated } = markerPresent
-		? { config: toKeybindingsConfig(rawConfig), migrated: false }
-		: migrateKeybindingNames(rawConfig);
+	const { config: migratedConfig, migrated: didMigrate } = migrateKeybindingNames(rawConfig);
+	const migrated = didMigrate && !markerPresent;
 	if (writeBack && migrated) {
 		const ordered = orderKeybindingsConfig(migratedConfig);
 		try {

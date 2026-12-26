@@ -188,7 +188,7 @@ export class BashExecutionComponent extends Container {
 						// or when the line itself opens a new sequence.
 						const isBlockStart = selectedIndex === 0 || !sixelLineMask[index - 1] || containsSixelSequence(line);
 						if (isBlockStart) {
-							displayLines.push(theme.fg("muted", "[SIXEL image hidden while IRC sidebar is visible]"));
+							displayLines.push(theme.fg("muted", "[SIXEL image hidden in this layout]"));
 						}
 					} else {
 						displayLines.push(theme.fg("muted", line));

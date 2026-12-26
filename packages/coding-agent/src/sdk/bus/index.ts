@@ -125,6 +125,7 @@ import {
 	reattestMasterSessionIdentity,
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	type SessionSdkHost,
+	type SessionSdkHostOptions,
 	SessionSdkSessionRuntime,
 	shouldHostSdk,
 	TURN_STREAM_CAPABILITY,
@@ -4681,6 +4682,10 @@ export function createNotificationsExtension(
 		primaryControlSurface?: "cli" | "sdk";
 		/** In-memory master capability for private broker verification only. */
 		masterCapability?: string;
+		/** Trusted bootstrap enrollment; never exposed through ExtensionContext. */
+		parentCapabilityVerify?: SessionSdkHostOptions["parentCapabilityVerify"];
+		inheritedContext?: SessionSdkHostOptions["inheritedContext"];
+		abortInheritedSeed?: SessionSdkHostOptions["abortInheritedSeed"];
 		/** Opaque direct-role epoch this effective host may adopt. */
 		masterAttestationEpoch?: string;
 		/** Stable master lineage identity retained across session switches/branches. */
@@ -9047,6 +9052,9 @@ export function createNotificationsExtension(
 					expectedEpoch: options.masterAttestationEpoch,
 					replay: consumedMasterNonces,
 				}),
+			parentCapabilityVerify: options.parentCapabilityVerify,
+			inheritedContext: options.inheritedContext,
+			abortInheritedSeed: options.abortInheritedSeed,
 			connectionCapabilities: liveHostCapabilities,
 			installProviderDefinitions,
 			onProviderDefinitionsRemoved: removeProviderDefinitions,

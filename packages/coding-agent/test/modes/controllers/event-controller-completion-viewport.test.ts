@@ -2,9 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:te
 import type { AssistantMessage } from "@gajae-code/ai";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { AssistantMessageComponent } from "@gajae-code/coding-agent/modes/components/assistant-message";
-import { IrcSplitViewComponent } from "@gajae-code/coding-agent/modes/components/irc-sidebar";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
-import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
@@ -114,11 +112,6 @@ describe("EventController completion viewport", () => {
 					const anchorId = `assistant:test:${testCase.label}:${clearOnShrink}`;
 					associateSessionMessageViewportAnchorId(startMessage, anchorId);
 					const streamingComponent = new AssistantMessageComponent(startMessage, false, undefined, anchorId);
-					const split = new IrcSplitViewComponent(chatContainer, new IrcObservationLedger(), {
-						fg: (_color: "dim" | "accent", text: string) => text,
-						bold: (text: string) => text,
-						boxSharp: { vertical: "│" },
-					});
 					const pendingMessagesContainer = new Container();
 					const statusContainer = new Container();
 					statusContainer.addChild(new Text("working", 0, 0));
@@ -126,8 +119,8 @@ describe("EventController completion viewport", () => {
 					const btwContainer = new Container();
 					const statusLine = new Text("status", 0, 0);
 					const editor = new Text("editor", 0, 0);
-					ui.addChild(split);
-					ui.setViewportAnchorComponent(split);
+					ui.addChild(chatContainer);
+					ui.setViewportAnchorComponent(chatContainer);
 					ui.addChild(pendingMessagesContainer);
 					ui.addChild(statusContainer);
 					ui.addChild(todoContainer);

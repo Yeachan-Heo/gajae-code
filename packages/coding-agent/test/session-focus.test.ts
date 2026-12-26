@@ -32,6 +32,102 @@ function emit(bus: EventBus, id: string, event: AgentEvent) {
 }
 
 describe("focused sub-session", () => {
+	test("paused Task disables steering without losing its draft across a hosted cycle", () => {
+		const { registry, bus } = setup();
+		const sent: string[] = [];
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			intervene: async id => {
+				sent.push(id);
+			},
+			hosted: () => [{ sessionId: "main", label: "Remote", cwd: "/repo", hostState: "closed" }],
+		});
+		overlay.focusSession("b");
+		overlay.handleInput("i");
+		overlay.handleInput("hold");
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "b", status: "paused" });
+		overlay.refreshFromRegistry();
+		overlay.handleInput("i");
+		overlay.handleInput("\r");
+		expect(sent).toEqual([]);
+		expect(overlay.render(80).join("\n")).toContain("[paused]");
+		overlay.handleInput("]");
+		expect(overlay.render(80).join("\n")).toContain("[GJC] [closed]");
+		overlay.handleInput("[");
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "b", status: "started" });
+		overlay.refreshFromRegistry();
+		overlay.handleInput("i");
+		expect(overlay.render(80).join("\n")).toContain("hold");
+	});
+	test("mixed roster pins source and identity across reorder, loss and colliding Task IDs", () => {
+		const { registry } = setup();
+		const child = { sessionId: "a", label: "Hosted", cwd: "/repo", hostState: "open" as const };
+		let hosted = [child];
+		let closed = false;
+		const sent: string[] = [];
+		const overlay = new SessionObserverOverlayComponent(
+			registry,
+			() => {
+				closed = true;
+			},
+			[],
+			{
+				hosted: () => hosted,
+				intervene: async id => {
+					sent.push(id);
+				},
+			},
+		);
+		const view = () => overlay.render(80).join("\n");
+		overlay.focusSession("a");
+		overlay.handleInput("i");
+		overlay.handleInput("draft-a");
+		overlay.handleInput("\x1b");
+		overlay.handleInput("s");
+		expect(view()).toContain("Sessions [3]");
+		expect(view()).toContain("[Task]");
+		for (let i = 0; i < 3; i++) overlay.handleInput("j");
+		hosted = [{ ...child, sessionId: "other", label: "Another" }, child];
+		overlay.handleInput("\r");
+		expect(view()).toContain("Hosted");
+		expect(view()).toContain("[GJC]");
+		expect(view()).not.toContain("i:steer");
+		overlay.handleInput("i");
+		overlay.handleInput("\r");
+		expect(sent).toEqual([]);
+		expect(view()).not.toContain("draft-a");
+		hosted = [];
+		overlay.refreshFromRegistry();
+		expect(view()).toContain("unavailable");
+		expect(closed).toBe(false);
+		overlay.focusSession("b");
+		overlay.handleInput("i");
+		expect(view()).not.toContain("draft-a");
+		overlay.handleInput("\x1b");
+		overlay.focusSession("a");
+		overlay.handleInput("i");
+		expect(view()).toContain("draft-a");
+	});
+	test("hosted-only focus reports host state without inventing a turn", async () => {
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		let closed = false;
+		const overlay = new SessionObserverOverlayComponent(
+			registry,
+			() => {
+				closed = true;
+			},
+			[],
+			{
+				hosted: () => [{ sessionId: "x", label: "검토", cwd: "/project", hostState: "uncertain" }],
+			},
+		);
+		await Promise.resolve();
+		expect(closed).toBe(false);
+		const view = overlay.render(80).join("\n");
+		expect(view).toContain("uncertain");
+		expect(view).toContain("/project");
+		expect(view).not.toContain("Finished");
+	});
 	test("selector returns focus and subsequent input to the main editor", () => {
 		for (const returnViaRoster of [false, true]) {
 			const { registry } = setup();

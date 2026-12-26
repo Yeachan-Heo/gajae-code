@@ -29,6 +29,7 @@ const originalFetch = global.fetch;
 const originalOpenRouterKey = Bun.env.OPENROUTER_API_KEY;
 const originalGeminiKey = Bun.env.GEMINI_API_KEY;
 const originalGoogleKey = Bun.env.GOOGLE_API_KEY;
+const originalAlibabaKey = Bun.env.ALIBABA_TOKEN_PLAN_API_KEY;
 const originalOpenAIBaseUrl = Bun.env.OPENAI_BASE_URL;
 const generatedImagePaths: string[] = [];
 
@@ -61,6 +62,11 @@ afterEach(async () => {
 		delete Bun.env.GOOGLE_API_KEY;
 	} else {
 		Bun.env.GOOGLE_API_KEY = originalGoogleKey;
+	}
+	if (originalAlibabaKey === undefined) {
+		delete Bun.env.ALIBABA_TOKEN_PLAN_API_KEY;
+	} else {
+		Bun.env.ALIBABA_TOKEN_PLAN_API_KEY = originalAlibabaKey;
 	}
 });
 
@@ -99,6 +105,24 @@ const OPENAI_MODEL = {
 	id: "gpt-5.5",
 	name: "GPT 5.5",
 	baseUrl: "https://api.openai.com/v1",
+	output: ["text", "image"],
+} as Model;
+
+const ALIBABA_MODEL = {
+	api: "openai-completions",
+	provider: "alibaba-token-plan",
+	id: "wan2.7-image",
+	name: "Wan 2.7 Image",
+	baseUrl: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/v1",
+	output: ["text", "image"],
+} as Model;
+
+const GOOGLE_MODEL = {
+	api: "google-generative-ai",
+	provider: "google",
+	id: "gemini-3-pro-image-preview",
+	name: "Gemini 3 Pro Image Preview",
+	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
 	output: ["text", "image"],
 } as Model;
 
@@ -1494,6 +1518,72 @@ describe("imageGenTool modelRoles.image resolution", () => {
 		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
 			/No image model configured/,
 		);
+	});
+});
+
+describe("imageGenTool persisted-auth tool boundary", () => {
+	function persistedRegistry(extra: Partial<ModelRegistry>, models: Model[]): ModelRegistry {
+		return makeMockRegistry(
+			{
+				authStorage: { persistedCredentialsRequired: true } as unknown as ModelRegistry["authStorage"],
+				...extra,
+			},
+			models,
+		);
+	}
+
+	function toolContext(modelRegistry: ModelRegistry, imageRole: string, model: Model): CustomToolContext {
+		return {
+			sessionManager: {
+				getCwd: () => "/tmp",
+				getSessionId: () => "test-session",
+			} as unknown as ReadonlySessionManager,
+			modelRegistry,
+			model,
+			settings: makeMockSettings(imageRole),
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
+	}
+
+	it("refuses an Alibaba image role when only an ambient env key exists", async () => {
+		Bun.env.ALIBABA_TOKEN_PLAN_API_KEY = "ambient-alibaba-secret";
+		const fetchSpy = vi.fn();
+		global.fetch = fetchSpy as unknown as typeof fetch;
+		const getApiKeyForProvider = vi.fn(async () => {
+			throw new Error("Hosted children require persisted auth login without runtime keys.");
+		});
+		const ctx = toolContext(
+			persistedRegistry({ getApiKeyForProvider }, [ALIBABA_MODEL]),
+			"alibaba-token-plan/wan2.7-image",
+			ALIBABA_MODEL,
+		);
+
+		await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
+			"Hosted children require persisted auth login",
+		);
+		expect(getApiKeyForProvider).toHaveBeenCalledWith("alibaba-token-plan", "test-session");
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("does not fall back to environment keys for OpenRouter or Google image roles", async () => {
+		Bun.env.OPENROUTER_API_KEY = "ambient-openrouter-secret";
+		Bun.env.GEMINI_API_KEY = "ambient-gemini-secret";
+		Bun.env.GOOGLE_API_KEY = "ambient-google-secret";
+		const fetchSpy = vi.fn();
+		global.fetch = fetchSpy as unknown as typeof fetch;
+		const getApiKey = vi.fn(async () => undefined);
+		for (const [model, role] of [
+			[OPENROUTER_MODEL, "openrouter/google/gemini-3-pro-image-preview"],
+			[GOOGLE_MODEL, "google/gemini-3-pro-image-preview"],
+		] as const) {
+			const ctx = toolContext(persistedRegistry({ getApiKey }, [model]), role, model);
+			await expect(imageGenTool.execute("call-1", { subject: "a cat" }, undefined, ctx)).rejects.toThrow(
+				/No image model configured/,
+			);
+		}
+		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 });
 
