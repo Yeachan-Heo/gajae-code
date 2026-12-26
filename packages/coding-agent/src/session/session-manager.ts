@@ -149,7 +149,11 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { confinedRootRefusal, confinedStoragePlacementRefusal } from "../tools/workspace-confine";
+import {
+	confinedHostEnvironmentRefusal,
+	confinedRootRefusal,
+	confinedStoragePlacementRefusal,
+} from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -26104,18 +26108,9 @@ export class SessionManager {
 		let published = false;
 		try {
 			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				const stagedArtifactFiles = await stagedManager.listFiles();
-				if (stagedArtifactFiles.length > 0 || stagedManager.getAllocatedIds().length > 0) {
-					await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-						beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-					});
-				} else {
-					try {
-						await stagedManager.discardAttemptStaging();
-					} catch (error) {
-						if (!isAuthorizedPendingCleanup(toError(error))) throw error;
-					}
-				}
+				await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+					beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+				});
 			}
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
@@ -26381,6 +26376,10 @@ export class SessionManager {
 				growing: true,
 			});
 			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+			if (header.ok && header.inspection.cwd !== undefined) {
+				const environmentRefusal = confinedHostEnvironmentRefusal(header.inspection.cwd);
+				if (environmentRefusal) throw new Error(environmentRefusal);
+			}
 			if (header.ok && expectedConfinedRoot !== undefined) {
 				const refusal = confinedTranscriptRootRefusal(
 					{ confined: header.inspection.confined, cwd: header.inspection.cwd },
