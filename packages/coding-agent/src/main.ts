@@ -30,7 +30,12 @@ import {
 	setProjectDir,
 	VERSION,
 } from "@gajae-code/utils";
-import { isEmbeddedCompiledModule, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import {
+	bunDotenvAutoloadRan,
+	isEmbeddedCompiledModule,
+	projectDotenvWithheld,
+	startupProjectEnvSnapshot,
+} from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
@@ -164,7 +169,14 @@ import { persistTaskTokenLog, resolveTaskTokenLogDir, taskTokenLogFromUsage } fr
 import type { LspStartupServerInfo } from "./tools";
 import { sandboxExecAvailable } from "./tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "./tools/confine-source-worker";
-import { BUN_CONFIG_FILE, confinedRootRefusal, confinedStorageRefusal } from "./tools/workspace-confine";
+import {
+	BUN_CONFIG_FILE,
+	confinedHostEnvironmentRefusal,
+	confinedRootRefusal,
+	confinedStorageRefusal,
+	confinedUserConfigRefusal,
+	WorkspaceConfinement,
+} from "./tools/workspace-confine";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -1158,6 +1170,9 @@ function confinedForkRootRefusal(
 		: confinedRootMismatch(sourceScope.cwd, launchRoot);
 }
 
+export const CONFINE_EXPORT_ERROR =
+	"--confine cannot be combined with --export, which starts no session. Run the export without --confine, in a directory you trust.";
+
 export const CONFINE_WORKTREE_ERROR =
 	"--confine cannot be combined with --worktree: linked worktrees use external Git metadata outside the confined directory. Omit --worktree and use a standalone checkout for confinement, or omit --confine.";
 
@@ -2105,6 +2120,16 @@ export async function maybeAutoChdir(parsed: Pick<Args, "allowHome" | "cwd" | "c
 	}
 }
 
+/** {@link resolvePromptInput} for a launch argument: a file that may not be read ends the launch with its reason. */
+async function resolvePromptArgument(input: string | undefined, description: string): Promise<string | undefined> {
+	try {
+		return await resolvePromptInput(input, description);
+	} catch (error) {
+		process.stderr.write(`${chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`)}\n`);
+		process.exit(1);
+	}
+}
+
 async function buildSessionOptions(
 	parsed: Args,
 	scopedModels: ScopedModel[],
@@ -2128,9 +2153,9 @@ async function buildSessionOptions(
 	if (parsed.noMcp === true) options.enableMcpAutoload = false;
 
 	const systemPromptSource = parsed.systemPrompt;
-	const resolvedSystemPrompt = await resolvePromptInput(systemPromptSource, "system prompt");
+	const resolvedSystemPrompt = await resolvePromptArgument(systemPromptSource, "system prompt");
 	const appendPromptSource = parsed.appendSystemPrompt ?? (await discoverAppendSystemPromptFile());
-	const resolvedAppendPrompt = await resolvePromptInput(appendPromptSource, "append system prompt");
+	const resolvedAppendPrompt = await resolvePromptArgument(appendPromptSource, "append system prompt");
 
 	if (sessionManager) {
 		options.sessionManager = sessionManager;
@@ -2640,6 +2665,9 @@ export function rejectProjectHerdrBinPath(
 export const CONFINE_PROJECT_ENV_INCOMPLETE_ERROR =
 	"--confine refused: the project .env files could not be read in full, so the values they supply to this process cannot be identified and removed.";
 
+export const CONFINE_DOTENV_AUTOLOAD_ERROR =
+	"--confine refused: Bun loaded this directory's .env files before gjc started, because gjc was run without --no-env-file. Bun passes those values to every process gjc starts without an explicit environment, and a confined model can write them. Start gjc through its installed command or the prebuilt binary, which do not load .env files, or omit --confine.";
+
 /**
  * Remove every live value the project dotenv files supplied. A confined root is
  * model-writable, so its dotenv must not configure the unsandboxed host. An
@@ -2652,6 +2680,38 @@ export function dropProjectSuppliedDotenvEnv(env: NodeJS.ProcessEnv, snapshot: P
 		if (isProjectSuppliedEnvValue(env[key], snapshot.values[key], snapshot.dynamic.has(key))) delete env[key];
 	}
 	return true;
+}
+
+/**
+ * Clear the root's dotenv values out of this process before a confined launch, or say
+ * why that cannot be done. The root is model-writable, so its dotenv must not configure
+ * the unsandboxed host. Deleting a value from `process.env` does not reach Bun's own
+ * startup environment, which every `Bun.spawn` without an explicit `env` still passes
+ * on, so a launch in which Bun itself loaded dotenv values is refused instead.
+ *
+ * The CLI withholds these values when its own argv has `--confine`, leaving nothing to
+ * clear. Clearing is for a caller that runs a confined launch inside another process.
+ */
+export function confineProjectEnvRefusal(
+	env: NodeJS.ProcessEnv,
+	snapshot: ProjectEnvSnapshot,
+	autoloaded = bunDotenvAutoloadRan(),
+): string | undefined {
+	const declaresAny = snapshot.incomplete || Object.keys(snapshot.values).length > 0 || snapshot.dynamic.size > 0;
+	if (autoloaded && declaresAny) return CONFINE_DOTENV_AUTOLOAD_ERROR;
+	// Nothing was installed, so a value equal to a project declaration is the operator's own.
+	if (projectDotenvWithheld && !autoloaded) return undefined;
+	if (!dropProjectSuppliedDotenvEnv(env, snapshot)) return CONFINE_PROJECT_ENV_INCOMPLETE_ERROR;
+	return undefined;
+}
+
+/** Why this process's environment or the user's configuration rules out a confined launch, or `undefined`. */
+export function confineLaunchEnvRefusal(): string | undefined {
+	return (
+		confineProjectEnvRefusal(process.env, startupProjectEnvSnapshot()) ??
+		confinedHostEnvironmentRefusal(process.cwd()) ??
+		confinedUserConfigRefusal(process.cwd())
+	);
 }
 
 /** Drop a project-supplied Herdr executable before this command spawns anything. */
@@ -2684,13 +2744,19 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
+	if (parsedArgs.confine && parsedArgs.export) {
+		process.stderr.write(`${CONFINE_EXPORT_ERROR}\n`);
+		if (!deps.suppressProcessExit) process.exitCode = 1;
+		return;
+	}
 	if (parsedArgs.confine && parseLaunchWorktreeMode(rawArgs).mode.enabled) {
 		process.stderr.write(`${CONFINE_WORKTREE_ERROR}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
-	if (parsedArgs.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
-		process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+	const confineEnvRefusal = parsedArgs.confine ? confineLaunchEnvRefusal() : undefined;
+	if (confineEnvRefusal) {
+		process.stderr.write(`${confineEnvRefusal}\n`);
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
@@ -2720,6 +2786,9 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
+	// Pinned before the first model refresh or configured command, which must not run in the root.
+	if (parsedArgs.confine) WorkspaceConfinement.forRoot(process.cwd());
+
 	let initialThemeInitialized = false;
 	let autoChdirApplied = false;
 	let bareResumeSessionManager: SessionManager | undefined;

@@ -13,7 +13,7 @@ import {
 } from "../internal-urls/local-protocol";
 import { validateRelativePath } from "../internal-urls/skill-protocol";
 import type { InternalResource, ResolveContext } from "../internal-urls/types";
-import { normalizeLocalScheme } from "./path-utils";
+import { getActiveWorkspaceConfinement, normalizeLocalScheme } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
 /** Regex to find skill:// tokens in command text. */
@@ -1238,6 +1238,12 @@ async function resolveInternalUrlToPath(
 	}
 
 	if (scheme === "local") {
+		// The local root is session storage outside the confined root, and resolving a URL creates directories there.
+		if (getActiveWorkspaceConfinement()) {
+			throw new ToolError(
+				"local:// is unavailable in a confined session: it names session storage outside the root.",
+			);
+		}
 		if (!localOptions) {
 			throw new ToolError(
 				"Cannot resolve local:// URL in bash command: local protocol options are unavailable for this session.",
