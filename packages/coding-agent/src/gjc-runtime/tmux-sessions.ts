@@ -788,16 +788,6 @@ export function listTmuxSessionsForGc(env: NodeJS.ProcessEnv = process.env): Gjc
 	return { tagged, untagged };
 }
 
-export function findGjcTmuxSessionByBranch(
-	branch: string,
-	env: NodeJS.ProcessEnv = process.env,
-	project?: string | null,
-): GjcTmuxSessionStatus | undefined {
-	return listGjcTmuxSessions(env).find(
-		session => session.branch === branch && (!project || session.project === project),
-	);
-}
-
 export function findGjcTmuxSessionByName(
 	sessionName: string,
 	env: NodeJS.ProcessEnv = process.env,

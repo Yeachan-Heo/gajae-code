@@ -1163,6 +1163,5 @@ export const evalToolRenderer = {
 		};
 	},
 	mergeCallAndResult: true,
-	supportsSettledCall: true,
 	inline: true,
 };
