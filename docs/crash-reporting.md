@@ -9,12 +9,12 @@ per-invocation, digest-confirmed confirmation. Fully automatic issue creation is
 explicit non-goal. The separate Sentry upstream is default-off and config-gated; it
 transmits only fields approved by `sanitizeExternalCrashV1`.**
 
-## 1. Fingerprinting (algorithms v1 and v2)
+## 1. Fingerprinting (algorithms v1 through v5)
 
 Every new fatal record gains one machine-readable identity line:
 
 ```
-gjc-crash-record.v1 fp:<32 hex> fpv:2 id:<random>
+gjc-crash-record.v1 fp:<32 hex> fpv:5 id:<random>
 ```
 
 The fingerprint is computed at `recordFatalCrash` time from the already-captured
@@ -23,24 +23,25 @@ diagnostic text (error name, message, stack) — the throwable is never read aga
 - **Canonical serialization** is length-prefixed UTF-8 (`<byteLength>:<bytes>`) over
   `"gjc-crash-fp.v1"`, `errorName`, `normalizedMessageClass`, and up to three normalized
   in-app frames. The digest is sha256 truncated to 128 bits, published as 32 lowercase
-  hex characters. New records use `fpv:2`; the v2 normalizer recognizes additional `pw`
-  credential aliases but retains the v1 domain string so unaffected crash classes keep
-  their existing identity.
+  hex characters. New records use `fpv:5`. Version 5 keeps v4's multiline key/value
+  separator handling while strengthening masking of escaped quotes, CRLF continuations,
+  and line continuations. It keeps the original domain string so unchanged normalized
+  inputs retain their identity.
 - **Message normalization is typed, not "strip all digits".** Absolute POSIX/Windows/UNC
   /BunFS paths become `<path>`, home-rooted paths become `<home>`, UUIDs become `<uuid>`,
   hex runs become `<hex>`, digit runs of four or more become `<num>`, and everything
   `redactCrashSecrets` rewrites keeps its marker. Runs of three or fewer digits and errno
   names survive verbatim, so `404` and `500` stay distinct crash classes.
 - **Historical records remain verifiable.** Recovery dispatches on the marker's `fpv`:
-  v1 records use the original normalizer, while new v2 records use the expanded redactor.
-  A complete base-era v1 record can therefore still recover an index entry if its journal
-  append was lost; markerless pre-feature records remain unmatchable.
+  v1 through v4 records use their frozen historical normalization rules for verification;
+  v4 is verification-only and is never issued for new records. Displayed fields still
+  use current redaction. Markerless pre-feature records remain unmatchable.
 - **Frame normalization** keeps the install-root-relative file path and the function name
   and drops line/column numbers, which churn on every release. Source-tree, compiled
   BunFS (`/$bunfs/root/…`, `B:\~BUN\root\…`) and Windows stacks normalize identically.
   Dependency and `node:`/`bun:` frames are skipped. A stack with no in-app frame yields
   the literal `<no-app-frame>`; distinct roots can merge there, which is an accepted and
-  documented v1 property.
+  documented v1 property. Frame selection is identical across fingerprint versions.
 
 ### The fingerprint is a public, pseudonymous correlation token
 
@@ -257,7 +258,7 @@ fatal crashes are rare and precious; under a shared cap the noisy class would ev
 signal and break `gjc crash report`. Their fingerprint uses the error class and first
 normalized in-app frame, not the full wrapper stack, so recurring failures group together
 even when call-site frames or command output change. Everything else is reused verbatim:
-the same record format, the same `redactCrashSecrets` scrubbing, the same v1 fingerprint,
+the same record format, the same `redactCrashSecrets` scrubbing, the same fingerprint version,
 the same `sanitizeExternalCrashV1` egress contract.
 
 Two bounds keep the capture path cheap enough to run inside a live turn. A fingerprint is

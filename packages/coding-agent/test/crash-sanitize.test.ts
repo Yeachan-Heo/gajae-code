@@ -94,6 +94,39 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 	});
 
+	it("preserves diagnostics after paired trailing backslashes but masks continued secrets before egress", () => {
+		for (const newline of ["\n", "\r\n"]) {
+			for (const quote of ['"', '\\"']) {
+				const closed = `password=${quote}private-value${quote}`;
+				const diagnostics = ["TypeError: useful diagnostic", "    at run (file.ts:1:2)"].join(newline);
+				const even = sanitized(closed + "\\".repeat(2) + newline + diagnostics);
+				expect(even).not.toContain("private-value");
+				expect(even).toContain("TypeError: useful diagnostic");
+				expect(even).toContain("at run");
+				const odd = sanitized(closed + "\\".repeat(3) + newline + "opaque-secret-fragment");
+				expect(odd).not.toContain("private-value");
+				expect(odd).not.toContain("opaque-secret-fragment");
+			}
+		}
+	});
+
+	it("redacts escaped unterminated nested credentials before egress", () => {
+		const backslash = "\\";
+		for (const input of [
+			`database: sqlite\npassword=${backslash}"outer\napiKey=${backslash}" secret-value\nafter=keep`,
+			`database: sqlite\npassword=${backslash}"outer\n${backslash}"apiKey${backslash}": ${backslash}" secret-value\nafter=keep`,
+		]) {
+			const verdict = sanitizeExternalCrashV1(input);
+			expect(verdict.ok).toBe(true);
+			if (verdict.ok) {
+				for (const secret of ["outer", "secret-value", "after=keep"]) {
+					expect(verdict.value).not.toContain(secret);
+				}
+				expect(verdict.value).toContain("«redacted»");
+			}
+		}
+	});
+
 	it("redacts closed multiline credentials followed by concatenation before egress", () => {
 		for (const input of [
 			"database: sqlite\npassword=`first-secret\nsecret-continuation` + suffix",
@@ -106,6 +139,147 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 				expect(verdict.value).toContain("«redacted»");
 				expect(verdict.value).toContain("+ suffix");
 			}
+		}
+	});
+
+	it("masks unindented Authorization containers after a source statement", () => {
+		for (const prefix of ["", "+", "-"]) {
+			for (const value of ["[secondCanary]", "{secondCanary}", `["secondCanary\n${prefix}"]`]) {
+				const output = sanitized(`${prefix}Authorization:\n${prefix}  return\n${prefix}${value}\nError: keep`);
+				expect(output).not.toContain("secondCanary");
+				expect(output).toContain("Error: keep");
+			}
+		}
+	});
+
+	it("keeps an outer credential continuation masked after a nested header", () => {
+		const output = sanitized("+password:\n+  [\n+    token:\n+Error: nested\n+  ]\n+  secondCanary\nError: keep");
+		expect(output).not.toContain("secondCanary");
+		expect(output).toContain("Error: keep");
+	});
+
+	it("masks a nested credential after a plural possessive without swallowing the stack", () => {
+		for (const quote of ["'", "\\'"]) {
+			for (const row of [
+				"users' private, b'alpha][",
+				"users' favorite '90s archive, b'alpha][",
+				`users' favorite 'alpha "beta"][`,
+				"users' '90s archive, b'alpha][",
+				"users' 'tis private, b'alpha][",
+				"'tis private\n+  ]",
+			]) {
+				const close = row.endsWith("][") ? quote : "";
+				if (close)
+					expect(
+						sanitized(`+password:\n+  [\n+    ${row.replaceAll("'", quote)}\n+Error: secondCanary`),
+					).not.toContain("secondCanary");
+				const diff = `+password:\n+  [\n+    ${row.replaceAll("'", quote)}\n+Error: secondCanary${close}\n+  ]\nError: keep`;
+				expect(sanitized(diff)).not.toContain("secondCanary");
+			}
+			for (const first of [`users' favorite '90s "playlist"]`, `users' favorite '90s archive, b'alpha'\n+  ]`]) {
+				const pair = `+password:\n+  [\n+    ${first.replaceAll("'", quote)}\n+password:\n+  [\n+    ${quote}beta]\n+Error: secondCanary${quote}\n+  ]\nError: keep`;
+				expect(sanitized(pair)).not.toMatch(/secondCanary|playlist|alpha|beta/);
+			}
+			const triple = `+password:\n+  [users' favorite '90s "playlist"]\n+password:\n+  ['tis private]\n+password:\n+  [users' favorite '90s archive, b'alpha][\n+Error: secondCanary'\n+  ]\nError: keep`;
+			expect(sanitized(triple.replaceAll("'", quote))).not.toContain("secondCanary");
+			const input = `password:\n  [\n    users${quote} [${quote}alpha]\nError: secondCanary`;
+			expect(sanitized(input)).not.toContain("secondCanary");
+			const output = sanitized(`${input}${quote}]\n  ]\nError: keep\n    at main (app.ts:2:3)`);
+			expect(output).not.toMatch(/alpha|secondCanary/);
+			expect(output).toContain("Error: keep");
+			expect(output).toContain("at main");
+		}
+	});
+
+	it("preserves diagnostics after short contractions in folded credentials", () => {
+		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
+		for (const word of [
+			"it's",
+			"I'm",
+			"we're",
+			"he'd",
+			"he'd've",
+			"I'd've",
+			"we'd've",
+			"o'clock",
+			"ma'am",
+			"y'all",
+		]) {
+			const output = sanitized(`password:\n  [\n    ${word} private\n  ]\n${diagnostics}`);
+			expect(output).not.toContain("private");
+			expect(output).toContain("Error: keep");
+			expect(output).toContain("at main");
+		}
+		const folded = `+password=\n+  [\n+    it's private,\n+    \\"alpha]\n+Error: secondCanary`;
+		expect(sanitized(folded)).not.toContain("secondCanary");
+		const closed = sanitized(`${folded}\\"\n+  ]\n${diagnostics}`);
+		expect(closed).not.toContain("secondCanary");
+		expect(closed).toContain("Error: keep");
+		expect(closed).toContain("at main");
+		for (const lead of [
+			"it's",
+			"wait—it's",
+			"he'd've told O'Brien",
+			"O'Brien and D'Angelo",
+			"D'Angelo and O'NEILL",
+		]) {
+			const input = `+password=\n+  [\n+${lead} private, b'alpha]\n+Error: secondCanary`;
+			expect(sanitized(input)).not.toContain("secondCanary");
+			const result = sanitized(`${input}'\n+  ]\n${diagnostics}`);
+			expect(result).not.toContain("secondCanary");
+			expect(result).toContain("Error: keep");
+			expect(result).toContain("at main");
+		}
+		for (const prefix of ["+", "-"]) {
+			for (const quote of ["'", "\\'"]) {
+				for (const [open, close] of [
+					["[", "]"],
+					["{", "}"],
+				] as const) {
+					const nested = `${prefix}password=\n${prefix}  ${open}\n${prefix}O'Brien and D'Angelo,\n${prefix}  ${open}\n${prefix}${quote}alpha${quote}${close},\n${prefix}Error: secondCanary`;
+					expect(sanitized(nested)).not.toContain("secondCanary");
+					const closed = sanitized(`${nested}\n${prefix}  ${close}\n${diagnostics}`);
+					expect(closed).not.toContain("secondCanary");
+					expect(closed).toContain("Error: keep");
+					expect(closed).toContain("at main");
+				}
+				const input = `${prefix}password=\n${prefix}  [\n${prefix}O'Brien and D'Angelo,\n${prefix}${quote}alpha]\n${prefix}Error: secondCanary`;
+				expect(sanitized(input)).not.toContain("secondCanary");
+				const result = sanitized(`${input}${quote}\n${prefix}  ]\n${diagnostics}`);
+				expect(result).not.toContain("secondCanary");
+				expect(result).toContain("Error: keep");
+				expect(result).toContain("at main");
+			}
+		}
+		const mixed = `password:\n  [\n    it's private, don\\'t share,\n    b's][\nError: secondCanary`;
+		expect(sanitized(mixed)).not.toContain("secondCanary");
+		const recovered = sanitized(`${mixed}'\n  ]\n${diagnostics}`);
+		expect(recovered).not.toContain("secondCanary");
+		expect(recovered).toContain("Error: keep");
+		expect(recovered).toContain("at main");
+		for (const opener of [
+			"b's",
+			"rb'd",
+			"'m",
+			"br'clock",
+			"E'Alpha",
+			"N'Alpha",
+			"b'abc'b'",
+			"b'abc'b'!alpha",
+			"O'Brien and D'Angelo private, b'!alpha",
+			"O'Brien and D'Angelo private, '!alpha",
+			"O'Brien and D'Angelo private, b'x', '!alpha",
+			"r'all",
+			"'am",
+			"'abc'y'all",
+			"'abc'o'clock",
+			"'abc'ma'am",
+			"he'd've told O'Brien, b'alpha",
+		]) {
+			const output = sanitized(`password:\n  [\n    ${opener}]\nError: secondCanary'\n  ]\n${diagnostics}`);
+			expect(output).not.toContain("secondCanary");
+			expect(output).toContain("Error: keep");
+			expect(output).toContain("at main");
 		}
 	});
 

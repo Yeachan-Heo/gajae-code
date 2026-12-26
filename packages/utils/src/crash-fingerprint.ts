@@ -1,5 +1,5 @@
 /**
- * Crash fingerprinting, algorithms v1 through v4.
+ * Crash fingerprinting, algorithms v1 through v5.
  *
  * A fingerprint is a stable, versioned identity for a crash *class*, computed
  * at `recordFatalCrash` time from the already-captured diagnostic text (error
@@ -30,8 +30,10 @@
  * while retaining this domain string so unaffected crash classes keep their
  * existing identity; records carry the normalizer version in their marker.
  * Version 3 adds folded and multiline credential handling. Version 4 extends
- * multiline key/value separator handling. V2 and V3 verification use frozen
- * normalizers, independent of evolving persistence-time policy.
+ * multiline key/value separator handling. Version 5 merges the v4 separator
+ * handling with escaped-quote, CRLF and line-continuation boundary fixes. V2,
+ * V3 and V4 verification use frozen normalizers, independent of evolving
+ * persistence-time policy.
  */
 import { createHash } from "node:crypto";
 import * as os from "node:os";
@@ -39,11 +41,13 @@ import * as path from "node:path";
 import { redactCrashSecrets, redactCrashSecretsV1 } from "./crash-redaction";
 import { redactCrashSecrets as redactCrashSecretsV2 } from "./crash-redaction-v2";
 import { redactCrashSecrets as redactCrashSecretsV3 } from "./crash-redaction-v3";
+import { redactCrashSecrets as redactCrashSecretsV4 } from "./crash-redaction-v4";
 
 /** Algorithm version recorded beside every emitted fingerprint. */
-export const CRASH_FINGERPRINT_VERSION = 4;
+export const CRASH_FINGERPRINT_VERSION = 5;
 const CRASH_FINGERPRINT_VERSION_V1 = 1;
 const CRASH_FINGERPRINT_VERSION_V3 = 3;
+const CRASH_FINGERPRINT_VERSION_V4 = 4;
 /** Hex length of a published fingerprint (128 bits). */
 export const CRASH_FINGERPRINT_HEX_LENGTH = 32;
 /** Matches exactly a published fingerprint. */
@@ -84,14 +88,14 @@ export interface CrashFingerprintOptions {
 	/** Home directory used for `<home>` substitution. Defaults to `os.homedir()`. */
 	readonly homeDir?: string;
 	/**
-	 * The name and message are already the masked text a record persists. The v2 identity then
-	 * normalizes them without running detection a second time over its own output. Ignored for v1,
-	 * whose historical identity must reproduce the redaction it was written with.
+	 * The name and message are already the masked text a record persists. V4 and later can
+	 * normalize them without running detection a second time over its own output. Omit for
+	 * early v4 records, whose identity used the frozen v4 redactor.
 	 */
 	readonly alreadyMasked?: boolean;
 	/**
 	 * Recovery-only: keep a literal `cue «redacted-auth»` diagnostic unchanged when reading a
-	 * base-produced v3 record. Current v3 records fold the flattened cue and marker to preserve the
+	 * base-produced v4 record. Later v4 records fold the flattened cue and marker to preserve the
 	 * historical identity; base records may have persisted that marker text literally.
 	 */
 	readonly preserveV3LiteralAuthMarkers?: boolean;
@@ -176,6 +180,8 @@ function normalizeMessageForVersion(message: string, options: CrashFingerprintOp
 	if (version === 2) return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV2);
 	if (version === CRASH_FINGERPRINT_VERSION_V3)
 		return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV3);
+	if (version === CRASH_FINGERPRINT_VERSION_V4 && !options.alreadyMasked)
+		return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV4);
 	return normalizeCrashMessage(message, options);
 }
 
@@ -335,12 +341,13 @@ function computeFingerprint(
 ): CrashFingerprint {
 	const fingerprintErrorName = truncateUtf8(normalizeMessageForVersion(input.name, options, version) || "Error", 128);
 	const fingerprintMessageClass = normalizeMessageForVersion(input.message, options, version);
-	const errorName =
-		version !== CRASH_FINGERPRINT_VERSION
-			? truncateUtf8(normalizeCrashMessage(input.name, options) || "Error", 128)
-			: fingerprintErrorName;
-	const messageClass =
-		version !== CRASH_FINGERPRINT_VERSION ? normalizeCrashMessage(input.message, options) : fingerprintMessageClass;
+	let errorName = fingerprintErrorName;
+	let messageClass = fingerprintMessageClass;
+	if (version !== CRASH_FINGERPRINT_VERSION) {
+		const displayOptions = { ...options, alreadyMasked: false, preserveV3LiteralAuthMarkers: false };
+		errorName = truncateUtf8(normalizeCrashMessage(input.name, displayOptions) || "Error", 128);
+		messageClass = normalizeCrashMessage(input.message, displayOptions);
+	}
 	const frames = normalizeCrashFrames(input.stack, options);
 	const identity = includeMessage
 		? ["gjc-crash-fp.v1", fingerprintErrorName, fingerprintMessageClass, ...frames]
@@ -425,6 +432,21 @@ export function computeHandledErrorFingerprintV3(
 	options: CrashFingerprintOptions = {},
 ): CrashFingerprint {
 	return computeFingerprint(input, options, false, CRASH_FINGERPRINT_VERSION_V3);
+}
+
+/** Immutable v4 identities; verification only, never emitted by new records. */
+export function computeCrashFingerprintV4(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, true, CRASH_FINGERPRINT_VERSION_V4);
+}
+
+export function computeHandledErrorFingerprintV4(
+	input: CrashFingerprintInput,
+	options: CrashFingerprintOptions = {},
+): CrashFingerprint {
+	return computeFingerprint(input, options, false, CRASH_FINGERPRINT_VERSION_V4);
 }
 
 /** The machine-readable identity line appended to every new crash record. */

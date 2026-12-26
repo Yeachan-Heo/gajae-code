@@ -384,6 +384,7 @@ const AUTHORIZATION_HEADER_PREFIX = String.raw`(?<![A-Za-z0-9_-])((?:\\*["'\x60]
 const CREDENTIAL_COMPOUND_FIELD_PREFIX =
 	"(?:api|account|access|refresh|id|session|client|aws|secret|private|encryption|signing|key)";
 const CREDENTIAL_VALUE_QUOTED_BOUNDARY = String.raw`(?=$|[\s,;}):.\]]|/?>)`;
+const CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN = new RegExp(`^${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`);
 const CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN = String.raw`[^\s,;}\]]*`;
 const CREDENTIAL_AUTHORIZATION_VALUE_PATTERN = new RegExp(
 	String.raw`${AUTHORIZATION_HEADER_PREFIX}(?!\s*(?:["'«\x60]|\\+["'\x60]))(?:(?!\\+n|\\+r\\+n)[^\r\n])+`,
@@ -459,6 +460,8 @@ interface CredentialRedactionRules {
 	readonly camelKeySuffix: RegExp;
 	readonly assignmentPrefix: string;
 	readonly camelAssignmentPrefix: string;
+	readonly emptyAssignment: RegExp;
+	readonly emptyCamelAssignment: RegExp;
 	readonly assignmentCandidatePattern: RegExp;
 	readonly containerCandidatePattern: RegExp;
 	readonly containerAssignmentPattern: RegExp;
@@ -472,6 +475,10 @@ interface CredentialRedactionRules {
 	readonly camelValuePattern: RegExp;
 	readonly escapedBacktickValuePattern: RegExp;
 	readonly camelEscapedBacktickValuePattern: RegExp;
+	readonly evenBacktickValuePattern: RegExp;
+	readonly camelEvenBacktickValuePattern: RegExp;
+	readonly evenBacktickUnclosedPattern: RegExp;
+	readonly camelEvenBacktickUnclosedPattern: RegExp;
 	readonly escapedBacktickUnclosedPattern: RegExp;
 	readonly camelEscapedBacktickUnclosedPattern: RegExp;
 }
@@ -488,19 +495,28 @@ function createCredentialRedactionRules(
 	const whitespaceFollowingFieldPattern = String.raw`[ \t]+(?:${keyLabels}|(?<!(?:^|[^A-Za-z0-9_.=:-])${CREDENTIAL_COMPOUND_FIELD_PREFIX}[ \t])[A-Za-z][A-Za-z0-9_.-]{0,127})[ \t]*[=:]`;
 	const followingFieldPattern = String.raw`(?:[,;][ \t]*[A-Za-z][A-Za-z0-9_. \t-]{0,127}[ \t]*[=:]|${whitespaceFollowingFieldPattern})`;
 	const unquotedValuePatternBody = String.raw`(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\s"'\x60}\]]))(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\r\n"'}\]]))*`;
-	const valuePatternBody = String.raw`(?:(\\+")((?:\\[^\r\n]|[^"\\\r\n])*?)(\\+")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+')((?:\\[^\r\n]|[^'\\\r\n])*?)(\\+')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+")([^\r\n]*)(?=\r?\n|$)|(")([^\r\n]*)(?=\r?\n|$)|(\\+')([^\r\n]*)(?=\r?\n|$)|(')([^\r\n]*)(?=\r?\n|$)|(\x60)([^\r\n]*)(?=\r?\n|$)|(${unquotedValuePatternBody}))`;
+	const evenDoubleBranch = isV1
+		? ""
+		: String.raw`((?<!\\)(?:\\\\)+")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|`;
+	const evenSingleBranch = isV1
+		? ""
+		: String.raw`((?<!\\)(?:\\\\)+')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|`;
+	const valuePatternBody = String.raw`(?:(\\+")((?:\\[^\r\n]|[^"\\\r\n])*?)(\\+")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|${evenDoubleBranch}(")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+')((?:\\[^\r\n]|[^'\\\r\n])*?)(\\+')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|${evenSingleBranch}(')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+")([^\r\n]*)(?=\r?\n|$)|(")([^\r\n]*)(?=\r?\n|$)|(\\+')([^\r\n]*)(?=\r?\n|$)|(')([^\r\n]*)(?=\r?\n|$)|(\x60)([^\r\n]*)(?=\r?\n|$)|(${unquotedValuePatternBody}))`;
 	return {
 		isV1,
 		keySuffix: new RegExp(`^${keyPattern}$`, "i"),
 		camelKeySuffix: new RegExp(`^${camelKeyPattern}$`),
 		assignmentPrefix,
 		camelAssignmentPrefix,
+		emptyAssignment: new RegExp(`^${assignmentPrefix}$`, "i"),
+		emptyCamelAssignment: new RegExp(`^${camelAssignmentPrefix}$`),
+		// Verification must match the historical v1 candidate checks in the frozen v3/v4 modules.
 		assignmentCandidatePattern: new RegExp(
-			String.raw`(?<![A-Za-z0-9_.-])(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*)`,
+			isV1 ? String.raw`(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*)` : assignmentPrefix,
 			"i",
 		),
 		containerCandidatePattern: new RegExp(
-			String.raw`(?<![A-Za-z0-9_.-])(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*[\[{])`,
+			isV1 ? String.raw`(?:${keyLabels})(?:\\*["'\x60]?\s*[=:]\s*[\[{])` : String.raw`${assignmentPrefix}(?=[\[{])`,
 			"i",
 		),
 		containerAssignmentPattern: new RegExp(String.raw`${assignmentPrefix}(?=[\[{])`, "gi"),
@@ -529,12 +545,40 @@ function createCredentialRedactionRules(
 			String.raw`${camelAssignmentPrefix}(\\+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*?)(\\+\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
 			"g",
 		),
+		evenBacktickValuePattern: isV1
+			? /(?!)/gi
+			: new RegExp(
+					String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
+					"gi",
+				),
+		camelEvenBacktickValuePattern: isV1
+			? /(?!)/g
+			: new RegExp(
+					String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
+					"g",
+				),
+		evenBacktickUnclosedPattern: isV1
+			? /(?!)/gi
+			: new RegExp(
+					String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n]|\\(?=\r?\n|$))*)(?=\r?\n|$)`,
+					"gi",
+				),
+		camelEvenBacktickUnclosedPattern: isV1
+			? /(?!)/g
+			: new RegExp(
+					String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n]|\\(?=\r?\n|$))*)(?=\r?\n|$)`,
+					"g",
+				),
 		escapedBacktickUnclosedPattern: new RegExp(
-			String.raw`${assignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
+			isV1
+				? String.raw`${assignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`
+				: String.raw`${assignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"gi",
 		),
 		camelEscapedBacktickUnclosedPattern: new RegExp(
-			String.raw`${camelAssignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
+			isV1
+				? String.raw`${camelAssignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`
+				: String.raw`${camelAssignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"g",
 		),
 	};
@@ -552,7 +596,8 @@ function getCurrentCredentialRedactionRules(): CredentialRedactionRules {
 	return currentCredentialRedactionRules;
 }
 
-// Historical v1 fingerprints were computed before these two short aliases were recognized.
+// Historical v1 fingerprints were computed before these two short aliases and
+// the even-backslash quoting rules were recognized.
 function getV1CredentialRedactionRules(): CredentialRedactionRules {
 	v1CredentialRedactionRules ??= createCredentialRedactionRules(
 		CREDENTIAL_KEY_LABELS_V1,
@@ -1025,41 +1070,17 @@ function credentialValueOffsets(match: RegExpExecArray): ValueOffsets | undefine
 	const whole = match[0];
 	if (parseCredentialYamlBlockScalarHeader(whole) !== undefined) return undefined;
 	const prefix = match[1] ?? "";
-	const escapedDoubleQuoted = match[3];
-	const doubleQuoted = match[6];
-	const escapedSingleQuoted = match[9];
-	const singleQuoted = match[12];
-	const backtickQuoted = match[15];
-	const unclosedEscapedDoubleQuoted = match[18];
-	const unclosedDoubleQuoted = match[20];
-	const unclosedEscapedSingleQuoted = match[22];
-	const unclosedSingleQuoted = match[24];
-	const unclosedBacktickQuoted = match[26];
-	const value =
-		escapedDoubleQuoted ??
-		doubleQuoted ??
-		escapedSingleQuoted ??
-		singleQuoted ??
-		backtickQuoted ??
-		unclosedEscapedDoubleQuoted ??
-		unclosedDoubleQuoted ??
-		unclosedEscapedSingleQuoted ??
-		unclosedSingleQuoted ??
-		unclosedBacktickQuoted ??
-		whole.slice(prefix.length);
-	const open =
-		match[2] ??
-		match[5] ??
-		match[8] ??
-		match[11] ??
-		match[14] ??
-		match[17] ??
-		match[19] ??
-		match[21] ??
-		match[23] ??
-		match[25] ??
-		"";
-	const close = match[4] ?? match[7] ?? match[10] ?? match[13] ?? match[16] ?? "";
+	// Each closed branch captures open/value/close; unterminated branches capture open/value.
+	let open = "";
+	let value = whole.slice(prefix.length);
+	let close = "";
+	for (let index = 2; index < 33; index += index < 23 ? 3 : 2) {
+		if (match[index] === undefined) continue;
+		open = match[index];
+		value = match[index + 1];
+		if (index < 23) close = match[index + 2];
+		break;
+	}
 	const suffix = whole.slice(prefix.length + open.length + value.length + close.length);
 	if (REDACTION_PLACEHOLDER_PATTERN.test(value.trim()) && /^(?:[):.]|\/?>)*$/.test(suffix)) return undefined;
 	const markerStart = prefix.length + open.length;
@@ -1425,11 +1446,15 @@ function collectLineRanges(line: string, rules: CredentialRedactionRules, base: 
 	collectAuthorizationRanges(line, base, out);
 	if (rules.assignmentCandidatePattern.test(line)) {
 		collectClosedEscapedBacktickRanges(rules.escapedBacktickValuePattern, line, base, out);
+		collectClosedEscapedBacktickRanges(rules.evenBacktickValuePattern, line, base, out);
+		collectUnclosedEscapedBacktickRanges(rules.evenBacktickUnclosedPattern, line, base, out);
 		collectUnclosedEscapedBacktickRanges(rules.escapedBacktickUnclosedPattern, line, base, out);
 		collectValueRanges(rules.valuePattern, line, base, out);
 	}
 	if (rules.camelAssignmentCandidatePattern.test(line)) {
 		collectClosedEscapedBacktickRanges(rules.camelEscapedBacktickValuePattern, line, base, out);
+		collectClosedEscapedBacktickRanges(rules.camelEvenBacktickValuePattern, line, base, out);
+		collectUnclosedEscapedBacktickRanges(rules.camelEvenBacktickUnclosedPattern, line, base, out);
 		collectUnclosedEscapedBacktickRanges(rules.camelEscapedBacktickUnclosedPattern, line, base, out);
 		collectValueRanges(rules.camelValuePattern, line, base, out);
 	}
@@ -1558,6 +1583,24 @@ interface FoldedHeaderLine {
  * following unindented continuation until the next header.
  */
 function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules, out: RedactionRange[]): void {
+	const isEmptyAssignment = (header: string): boolean => {
+		if (!header.endsWith("=") && !header.endsWith(":")) return false;
+		const assignment = header.replace(/^[+-]?[ \t]*/, "");
+		return (
+			/^(?:set-)?cookies?[ \t]*[=:]$/i.test(assignment) ||
+			rules.emptyAssignment.test(assignment) ||
+			rules.emptyCamelAssignment.test(assignment)
+		);
+	};
+	const lastApostrophe = text.lastIndexOf("'");
+	const lastCloser = Math.max(text.lastIndexOf("]"), text.lastIndexOf("}"));
+	const isHeader = (header: string, key: string) =>
+		/cookies?$/i.test(key) ||
+		isEmptyAssignment(header) ||
+		(header.endsWith(":") &&
+			(isCredentialKeyWithRules(key, rules) ||
+				/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?$/i.test(key)));
+	const headerKey = (header: string) => header.slice(/^[+-]/.test(header) ? 1 : 0, -1).trim();
 	const lines: FoldedHeaderLine[] = [];
 	let position = 0;
 	while (position <= text.length) {
@@ -1569,67 +1612,89 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 		if (newline < 0) break;
 		position = next;
 	}
-	let i = 0;
-	while (i < lines.length) {
-		const line = lines[i].content;
+	// Each header owns its own quote interpretation. A prior quoted value can
+	// span another credential header, so do not skip that header during discovery.
+	const lineScan = createLineEndScan();
+	let remaining = 6 * text.length;
+	for (let header = 0; header < lines.length; header++) {
+		const line = lines[header].content;
 		const headerLine = line.trimEnd();
 		if (headerLine.endsWith(":") || headerLine.endsWith("=")) {
-			const trimmedHeader = headerLine.slice(/^[+-]/.test(headerLine) ? 1 : 0, -1).trim();
-			const cookie = /cookies?$/i.test(trimmedHeader);
-			if (
-				cookie ||
-				(headerLine.endsWith(":") &&
-					(isCredentialKeyWithRules(trimmedHeader, rules) ||
-						/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?$/i.test(
-							trimmedHeader,
-						)))
-			) {
-				i += 1;
+			const trimmedHeader = headerKey(headerLine);
+			if (isHeader(headerLine, trimmedHeader)) {
+				const cookie = /cookies?$/i.test(trimmedHeader);
+				let i = header + 1;
 				let sourceLabel = false;
-				let awaitingCookie = cookie;
+				let awaitingValue = cookie || headerLine.endsWith("=");
 				while (i < lines.length) {
 					const current = lines[i];
 					const continuationLine = current.content;
-					if (awaitingCookie && /^[+-]?\s*$/.test(continuationLine)) {
+					remaining -= continuationLine.length + 1;
+					if (remaining < 0) {
+						for (let j = header + 1; j < lines.length; j++) {
+							const row = lines[j];
+							if (row.end > row.start) out.push({ start: row.start, end: row.end, label: "«redacted»" });
+						}
+						return;
+					}
+					if (awaitingValue && /^[+-]?\s*$/.test(continuationLine)) {
 						i += 1;
 						continue;
 					}
-					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+)(.*)\r?$/);
+					if (isEmptyAssignment(continuationLine.trimEnd())) break;
+					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=[[{]))(.*)\r?$/);
 					if (continuationMatch) {
-						awaitingCookie = false;
+						awaitingValue = false;
 						const [, diffPrefix, indent, content] = continuationMatch;
-						if (/^authorization$/i.test(trimmedHeader) && (sourceLabel || isSourceStatement(content))) {
+						if (
+							indent.length > 0 &&
+							/^authorization$/i.test(trimmedHeader) &&
+							(sourceLabel || isSourceStatement(content))
+						) {
 							sourceLabel = true;
 							collectSourceCredentialRanges(content, current.start + diffPrefix.length + indent.length, out);
 							i += 1;
 							continue;
 						}
-						if (content.trim() === "[" || content.trim() === "{") {
-							const openBracket = content.trim()[0];
+						const openBracket = content.trimStart()[0];
+						if (openBracket === "[" || openBracket === "{") {
 							const closeBracket = openBracket === "[" ? "]" : "}";
-							i += 1;
-							let bracketDepth = 1;
-							while (i < lines.length && bracketDepth > 0) {
-								const containerLine = lines[i];
-								const containerMatch = containerLine.content.match(/^([+-]?)(.*)$/);
-								if (!containerMatch) {
-									i += 1;
-									continue;
-								}
-								const [, containerDiffPrefix, containerContent] = containerMatch;
-								for (const character of containerContent) {
-									if (character === openBracket) bracketDepth += 1;
-									else if (character === closeBracket) bracketDepth -= 1;
-								}
-								if (bracketDepth > 0) {
-									out.push({
-										start: containerLine.start + containerDiffPrefix.length,
-										end: containerLine.end,
-										label: "  «redacted»",
-									});
-								}
-								i += 1;
+							const start = current.start + continuationLine.indexOf(openBracket);
+							// Overlapping headers can be adversarial. Charge each scan against
+							// a linear work budget and mask the remaining lines on exhaustion.
+							const scan = (elisions: boolean) => {
+								const result = findCredentialContainerEnd(
+									text,
+									start,
+									Math.min(remaining, text.length - start),
+									lineScan,
+									"folded",
+									lastApostrophe,
+									elisions,
+									lastCloser,
+								);
+								remaining = Math.max(0, remaining - result.scanned);
+								return result.value > start + result.scanned ? text.length + 1 : result.value;
+							};
+							const quoted = scan(false);
+							const end =
+								lastApostrophe > start && quoted <= text.length ? Math.max(quoted, scan(true)) : quoted;
+							if (content.trim() !== openBracket) {
+								out.push({ start, end: current.end, label: "«redacted»" });
 							}
+							i++;
+							while (i < lines.length && lines[i].start < end) {
+								const row = lines[i++];
+								const prefix = /^[+-]?[ \t]*/.exec(row.content)?.[0] ?? "";
+								const closing = end <= row.end;
+								if (closing && row.content.slice(prefix.length).trim() === closeBracket) continue;
+								out.push({
+									start: row.start + prefix.length,
+									end: row.end,
+									label: closing ? "«redacted»" + closeBracket : "«redacted»",
+								});
+							}
+							if (end > text.length) break;
 							continue;
 						}
 						if (indent.length >= 1 || !content.trim()) {
@@ -1646,11 +1711,11 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						const nonIndentedMatch = continuationLine.match(/^([+-]?)(.*)\r?$/);
 						if (nonIndentedMatch) {
 							const [, diffPrefix, content] = nonIndentedMatch;
-							const newHeader = awaitingCookie
+							const newHeader = awaitingValue
 								? /^[A-Za-z0-9][A-Za-z0-9_-]*[ \t]*:/.test(content)
 								: /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\s|:)/.test(content);
 							if (content.trim() && !newHeader) {
-								awaitingCookie = false;
+								awaitingValue = false;
 								out.push({
 									start: current.start + diffPrefix.length,
 									end: current.end,
@@ -1663,10 +1728,8 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						break;
 					}
 				}
-				continue;
 			}
 		}
-		i += 1;
 	}
 }
 
@@ -1696,6 +1759,7 @@ function collectMultilineAuthorizationRanges(text: string, out: RedactionRange[]
 interface MultilineQuotedCredentialSpan {
 	readonly start: number;
 	readonly end: number;
+	readonly suffixEnd?: number;
 }
 
 const MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN =
@@ -1715,16 +1779,125 @@ interface MultilineQuoteScan {
 	readonly count: number;
 }
 
+interface MultilineQuotedValueEnd {
+	readonly end: number;
+	readonly resume: number;
+}
+
+function hasLineContinuation(text: string, start: number): boolean {
+	let end = start;
+	while (text[end] === "\\") end++;
+	if (end === text.length) return end > start;
+	return (end - start) % 2 === 1 && (text[end] === "\n" || text[end] === "\r");
+}
+
+/** Mask each logical line of an ambiguous multiline value, preserving LF/CRLF endings. */
+function redactMultilineQuotedValueLines(value: string): string {
+	const lines = value.split("\n");
+	let output = "";
+	for (let index = 0; index < lines.length; index++) {
+		if (index > 0) output += "\n";
+		const line = lines[index]!;
+		const hasCarriageReturn = line.endsWith("\r");
+		if (index === lines.length - 1 && line === "") continue;
+		output += hasCarriageReturn ? "«redacted»\r" : "«redacted»";
+	}
+	return output;
+}
+
+/** Find the close of an escaped-delimiter quoted value with continuation and boundary handling. */
+function findMultilineQuotedValueEnd(
+	text: string,
+	start: number,
+	quote: string,
+	openingBackslashCount: number,
+	assignmentPrefixes: readonly RegExp[],
+): MultilineQuotedValueEnd {
+	let index = start;
+	let onOpeningLine = true;
+	let contextualLine = false;
+	let delimiterCount = 0;
+	let candidate: MultilineQuotedValueEnd | undefined;
+	// A nested assignment line's first value delimiter opens that assignment's
+	// quoted value; it cannot close the enclosing credential on its own.
+	let nestedValueStart = -1;
+	while (index < text.length) {
+		const character = text[index];
+		if (character === "\\") {
+			let runEnd = index;
+			while (text[runEnd + 1] === "\\") runEnd++;
+			const backslashCount = runEnd - index + 1;
+			const next = text[runEnd + 1];
+			if (next === quote) {
+				const quoteIndex = runEnd + 1;
+				const escaped = backslashCount % 2 === 1;
+				const matchesOpening = backslashCount === openingBackslashCount;
+				const lineContinuation = onOpeningLine && hasLineContinuation(text, quoteIndex + 1);
+				const closed = onOpeningLine
+					? !lineContinuation
+					: CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(quoteIndex + 1, quoteIndex + 3));
+				if (!escaped || matchesOpening) {
+					delimiterCount++;
+					if (index === nestedValueStart) {
+						candidate = undefined;
+					} else {
+						candidate =
+							closed && !hasLineContinuation(text, quoteIndex + 1)
+								? { end: index, resume: quoteIndex + 1 }
+								: undefined;
+						if (candidate && !contextualLine) return candidate;
+					}
+				}
+				index = quoteIndex + 1;
+				continue;
+			}
+			index = runEnd + 1;
+			continue;
+		}
+		if (character === "\n") {
+			if (candidate && delimiterCount % 2 === 1) return candidate;
+			onOpeningLine = false;
+			candidate = undefined;
+			delimiterCount = 0;
+			nestedValueStart = -1;
+			// Balanced literals on a nested assignment or stack line belong to that line.
+			const next = text.indexOf("\n", index + 1);
+			const line = text.slice(index + 1, next === -1 ? text.length : next);
+			contextualLine = MULTILINE_DIAGNOSTIC_BOUNDARY_PATTERN.test(line);
+			for (const prefix of assignmentPrefixes) {
+				const assignment = prefix.exec(line);
+				if (!assignment) continue;
+				// Count delimiters in the nested value, never those enclosing its key.
+				nestedValueStart = index + 1 + assignment[0].length;
+				index += assignment[0].length;
+				contextualLine = true;
+				break;
+			}
+		}
+		index++;
+	}
+	if (candidate && delimiterCount % 2 === 1) return candidate;
+	return { end: text.length, resume: text.length };
+}
+
 function scanMultilineQuotedCredentialsForPrefix(
 	text: string,
 	rules: CredentialRedactionRules,
 	prefix: string,
 ): MultilineQuotedCredentialSpan[] {
+	const assignmentPrefixes = [
+		new RegExp(`^\\s*${rules.assignmentPrefix}`, "i"),
+		new RegExp(`^\\s*${rules.camelAssignmentPrefix}`),
+	];
 	const credentialAssignmentLinePatterns = [
 		new RegExp(`^\\s*${rules.assignmentPrefix}(["'\x60])`, "i"),
 		new RegExp(`^\\s*${rules.camelAssignmentPrefix}(["'\x60])`),
 	];
-	const pattern = new RegExp(`${prefix}(["'\x60])`, prefix === rules.assignmentPrefix ? "gi" : "g");
+	// String.raw keeps the delimiter backslash run as a regex quantifier.
+	const pattern = new RegExp(
+		`${prefix}${String.raw`(\\*)(["'\x60])`}`,
+		prefix === rules.assignmentPrefix ? "gi" : "g",
+	);
 	const lineStarts: number[] = [0];
 	for (let newline = text.indexOf("\n"); newline !== -1; newline = text.indexOf("\n", newline + 1)) {
 		lineStarts.push(newline + 1);
@@ -1783,7 +1956,7 @@ function scanMultilineQuotedCredentialsForPrefix(
 				index += 1;
 				continue;
 			}
-			if (source[index] === quote) return index;
+			if (source[index] === quote && !hasLineContinuation(source, index + 1)) return index;
 		}
 		return -1;
 	};
@@ -1805,7 +1978,7 @@ function scanMultilineQuotedCredentialsForPrefix(
 		const outerClose = findUnescapedQuote(lineText, quote, nestedClose + 1);
 		return outerClose === -1 ? -1 : line.start + outerClose;
 	};
-	const closingPositionOnLine = (lineIndex: number, quote: string): number => {
+	const closingCandidateOnLine = (lineIndex: number, quote: string): number => {
 		const line = getLine(lineIndex);
 		if (line.credentialAssignment) return closingPositionOnAssignmentLine(line, quote);
 		const scan = getQuoteScan(lineIndex, quote);
@@ -1821,6 +1994,16 @@ function scanMultilineQuotedCredentialsForPrefix(
 			return scan.last;
 		}
 		return scan.first;
+	};
+	const closingPositionOnLine = (lineIndex: number, quote: string): number => {
+		const candidate = closingCandidateOnLine(lineIndex, quote);
+		// A delimiter followed by a credential suffix cannot safely end the value.
+		return candidate >= 0 &&
+			!hasLineContinuation(text, candidate + 1) &&
+			(/[ \t]/.test(text[candidate - 1]) ||
+				CREDENTIAL_VALUE_QUOTED_BOUNDARY_PATTERN.test(text.slice(candidate + 1, candidate + 3)))
+			? candidate
+			: -1;
 	};
 	const nextClosingByQuote = new Map<string, number[]>();
 	const findNextClosingLine = (fromLine: number, quote: string): number => {
@@ -1850,7 +2033,23 @@ function scanMultilineQuotedCredentialsForPrefix(
 	const spans: MultilineQuotedCredentialSpan[] = [];
 	for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
 		const start = pattern.lastIndex;
-		const quote = match[2];
+		const openingBackslashCount = match[2]?.length ?? 0;
+		const quote = match[3]!;
+		if (openingBackslashCount % 2 === 1) {
+			const { end, resume } = findMultilineQuotedValueEnd(
+				text,
+				start,
+				quote,
+				openingBackslashCount,
+				assignmentPrefixes,
+			);
+			const value = text.slice(start, end);
+			if (value.includes("\n") || value.includes(quote)) {
+				spans.push({ start, end });
+			}
+			pattern.lastIndex = Math.min(resume, text.length);
+			continue;
+		}
 		const startLine = findLineIndex(start);
 		const startLineInfo = getLine(startLine);
 		let sameLineClose = -1;
@@ -1860,25 +2059,53 @@ function scanMultilineQuotedCredentialsForPrefix(
 				continue;
 			}
 			if (text[index] === quote) {
+				if (hasLineContinuation(text, index + 1)) continue;
 				sameLineClose = index;
 				break;
 			}
 		}
 		if (sameLineClose !== -1) {
-			// Single-line values stay with the line-bounded rules.
-			pattern.lastIndex = start;
+			const value = text.slice(start, sameLineClose);
+			if (value.includes("\n") || value.includes(quote)) {
+				spans.push({ start, end: sameLineClose });
+			}
+			pattern.lastIndex = Math.min(sameLineClose + 1, text.length);
 			continue;
 		}
 		const closingLine = findNextClosingLine(startLine + 1, quote);
 		if (closingLine !== -1) {
 			const end = closingPositionOnLine(closingLine, quote);
-			spans.push({ start, end });
+			const value = text.slice(start, end);
+			if (value.includes("\n") || value.includes(quote)) {
+				spans.push({ start, end });
+			}
 			pattern.lastIndex = Math.min(end + 1, text.length);
+			continue;
+		}
+		// Only when no stronger close exists, accept a single delimiter with an adjacent
+		// identifier before a stack trace. Drop the suffix but keep the quote so a second
+		// scrub still sees a closed value. A frame alone never terminates a credential.
+		let suffixEnd = -1;
+		for (let lineIndex = startLine + 1; lineIndex + 1 < lineStarts.length; lineIndex++) {
+			const line = getLine(lineIndex);
+			const next = getLine(lineIndex + 1);
+			if (line.diagnosticLine || !next.stackDiagnostic) continue;
+			if (!/^\s*at\s+.+:\d+:\d+\)?\s*$/.test(text.slice(next.start, next.end))) continue;
+			const { first, count } = getQuoteScan(lineIndex, quote);
+			if (count !== 1 || first <= line.start) continue;
+			const end = text[line.end - 1] === "\r" ? line.end - 1 : line.end;
+			if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(text.slice(first + 1, end))) continue;
+			suffixEnd = end;
+			spans.push({ start, end: first, suffixEnd });
+			break;
+		}
+		if (suffixEnd !== -1) {
+			pattern.lastIndex = suffixEnd;
 			continue;
 		}
 		// No closing quote on a later line. An unterminated value with no physical
 		// newline stays with the line-bounded rules.
-		if (text.indexOf("\n", start) === -1) {
+		if (text.indexOf("\n", start) === -1 && !(openingBackslashCount > 0 && text.includes(quote, start))) {
 			pattern.lastIndex = start;
 			continue;
 		}
@@ -1900,11 +2127,25 @@ function collectMultilineQuotedCredentialRanges(
 ): void {
 	for (const prefix of [rules.assignmentPrefix, rules.camelAssignmentPrefix]) {
 		for (const span of scanMultilineQuotedCredentialsForPrefix(text, rules, prefix)) {
+			if (span.suffixEnd !== undefined) {
+				out.push({ start: span.end + 1, end: span.suffixEnd, label: "" });
+			}
+			// Escaped interior quotes can make the line rule stop before the real close.
+			// In that case its adjacent suffix belongs to the secret as well.
+			if (text[span.end] === text[span.start - 1] && !text.slice(span.start, span.end).includes("\n")) {
+				let suffixEnd = span.end + 1;
+				while (suffixEnd < text.length && !/[\s,;}\]]/.test(text[suffixEnd])) suffixEnd++;
+				if (suffixEnd > span.end + 1) out.push({ start: span.end + 1, end: suffixEnd, label: "" });
+			}
 			let segmentStart = span.start;
 			for (const segment of text.slice(span.start, span.end).split("\n")) {
 				const segmentEnd = segmentStart + segment.length;
-				if (segmentEnd > segmentStart) {
-					out.push({ start: segmentStart, end: segmentEnd, label: "«redacted»" });
+				const contentEnd = segment.endsWith("\r") ? segmentEnd - 1 : segmentEnd;
+				if (contentEnd > segmentStart) {
+					out.push({ start: segmentStart, end: contentEnd, label: "«redacted»" });
+				} else if (segmentEnd < span.end) {
+					// An empty continuation owns the newline so the mask is never zero-width.
+					out.push({ start: segmentStart, end: segmentEnd + 1, label: `«redacted»${segment}\n` });
 				}
 				segmentStart = segmentEnd + 1;
 			}
@@ -1929,7 +2170,7 @@ export function collectCrashRedactionRanges(
 	if (
 		!rules.isV1 &&
 		(original.includes(":") || original.includes("=")) &&
-		original.includes("\n") &&
+		(original.includes("\n") || original.includes("\\\\")) &&
 		CREDENTIAL_KEY_WORD_PATTERN.test(original)
 	) {
 		collectMultilineQuotedCredentialRanges(original, rules, folded);
@@ -2025,8 +2266,14 @@ function redactHistoricalCrashSecrets(text: OriginalText, rules: CredentialRedac
 		// reinterpret the indentation its output left behind.
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
-	if (!rules.isV1 && hasCredentialKeyWord && hasKeyValueSeparator && redacted.includes("\n")) {
-		redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
+	if (
+		!rules.isV1 &&
+		hasCredentialKeyWord &&
+		hasKeyValueSeparator &&
+		(redacted.includes("\n") || redacted.includes("\\"))
+	) {
+		redacted = redactMultilineQuotedCredentials(redacted, rules);
+		if (redacted.includes("\n")) redacted = redactFoldedHeaders(redacted, rules);
 	}
 	// URL userinfo runs before the auth-token rule: `Token postgres://user:secret@host` would
 	// otherwise lose its scheme word to the token rule and leave the authority unrecognizable.
@@ -2144,13 +2391,22 @@ function redactHistoricalCrashSecrets(text: OriginalText, rules: CredentialRedac
 						`${prefix}${open}«redacted»${close}`,
 				);
 				redacted = redacted.replace(
+					rules.evenBacktickValuePattern,
+					(_match: string, prefix: string, open: string, _value: string, close: string) =>
+						`${prefix}${open}«redacted»${close}`,
+				);
+				redacted = redacted.replace(
+					rules.evenBacktickUnclosedPattern,
+					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
+				);
+				redacted = redacted.replace(
 					rules.escapedBacktickUnclosedPattern,
 					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 				);
 			}
 			redacted = redacted.replace(
 				rules.valuePattern,
-				rules.isV1 ? redactCredentialValue : redactCredentialValuePreservingSource,
+				rules.isV1 ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
 			);
 		}
 		if (rules.camelAssignmentCandidatePattern.test(redacted)) {
@@ -2161,13 +2417,22 @@ function redactHistoricalCrashSecrets(text: OriginalText, rules: CredentialRedac
 						`${prefix}${open}«redacted»${close}`,
 				);
 				redacted = redacted.replace(
+					rules.camelEvenBacktickValuePattern,
+					(_match: string, prefix: string, open: string, _value: string, close: string) =>
+						`${prefix}${open}«redacted»${close}`,
+				);
+				redacted = redacted.replace(
+					rules.camelEvenBacktickUnclosedPattern,
+					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
+				);
+				redacted = redacted.replace(
 					rules.camelEscapedBacktickUnclosedPattern,
 					(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 				);
 			}
 			redacted = redacted.replace(
 				rules.camelValuePattern,
-				rules.isV1 ? redactCredentialValue : redactCredentialValuePreservingSource,
+				rules.isV1 ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
 			);
 		}
 	}
@@ -2226,14 +2491,9 @@ function redactMultilineQuotedCredentials(text: string, rules: CredentialRedacti
 		let output = "";
 		let copied = 0;
 		for (const span of spans) {
-			output +=
-				text.slice(copied, span.start) +
-				text
-					.slice(span.start, span.end)
-					.split("\n")
-					.map(() => "«redacted»")
-					.join("\n");
-			copied = span.end;
+			output += text.slice(copied, span.start) + redactMultilineQuotedValueLines(text.slice(span.start, span.end));
+			if (span.suffixEnd !== undefined) output += text[span.end];
+			copied = span.suffixEnd ?? span.end;
 		}
 		text = output + text.slice(copied);
 	}
@@ -2266,12 +2526,18 @@ function redactCredentialValue(
 	escapedDoubleOpen: string | undefined,
 	escapedDoubleQuoted: string | undefined,
 	escapedDoubleClose: string | undefined,
+	evenDoubleOpen: string | undefined,
+	evenDoubleQuoted: string | undefined,
+	evenDoubleClose: string | undefined,
 	doubleOpen: string | undefined,
 	doubleQuoted: string | undefined,
 	doubleClose: string | undefined,
 	escapedSingleOpen: string | undefined,
 	escapedSingleQuoted: string | undefined,
 	escapedSingleClose: string | undefined,
+	evenSingleOpen: string | undefined,
+	evenSingleQuoted: string | undefined,
+	evenSingleClose: string | undefined,
 	singleOpen: string | undefined,
 	singleQuoted: string | undefined,
 	singleClose: string | undefined,
@@ -2292,8 +2558,10 @@ function redactCredentialValue(
 	if (parseCredentialYamlBlockScalarHeader(_match) !== undefined) return _match;
 	const value =
 		escapedDoubleQuoted ??
+		evenDoubleQuoted ??
 		doubleQuoted ??
 		escapedSingleQuoted ??
+		evenSingleQuoted ??
 		singleQuoted ??
 		backtickQuoted ??
 		unclosedEscapedDoubleQuoted ??
@@ -2304,8 +2572,10 @@ function redactCredentialValue(
 		_match.slice(prefix.length);
 	const open =
 		escapedDoubleOpen ??
+		evenDoubleOpen ??
 		doubleOpen ??
 		escapedSingleOpen ??
+		evenSingleOpen ??
 		singleOpen ??
 		backtickOpen ??
 		unclosedEscapedDoubleOpen ??
@@ -2314,7 +2584,15 @@ function redactCredentialValue(
 		unclosedSingleOpen ??
 		unclosedBacktickOpen ??
 		"";
-	const close = escapedDoubleClose ?? doubleClose ?? escapedSingleClose ?? singleClose ?? backtickClose ?? "";
+	const close =
+		escapedDoubleClose ??
+		evenDoubleClose ??
+		doubleClose ??
+		escapedSingleClose ??
+		evenSingleClose ??
+		singleClose ??
+		backtickClose ??
+		"";
 	const suffix = _match.slice(prefix.length + open.length + value.length + close.length);
 	// Only quoted-value boundary punctuation may follow a complete placeholder, never a credential suffix.
 	if (REDACTION_PLACEHOLDER_PATTERN.test(value.trim()) && /^(?:[):.]|\/?>)*$/.test(suffix)) {
@@ -2323,11 +2601,17 @@ function redactCredentialValue(
 	if (escapedDoubleQuoted !== undefined && escapedDoubleOpen !== undefined && escapedDoubleClose !== undefined) {
 		return `${prefix}${escapedDoubleOpen}«redacted»${escapedDoubleClose}`;
 	}
+	if (evenDoubleQuoted !== undefined && evenDoubleOpen !== undefined && evenDoubleClose !== undefined) {
+		return `${prefix}${evenDoubleOpen}«redacted»${evenDoubleClose}`;
+	}
 	if (doubleQuoted !== undefined && doubleOpen !== undefined && doubleClose !== undefined) {
 		return `${prefix}${doubleOpen}«redacted»${doubleClose}`;
 	}
 	if (escapedSingleQuoted !== undefined && escapedSingleOpen !== undefined && escapedSingleClose !== undefined) {
 		return `${prefix}${escapedSingleOpen}«redacted»${escapedSingleClose}`;
+	}
+	if (evenSingleQuoted !== undefined && evenSingleOpen !== undefined && evenSingleClose !== undefined) {
+		return `${prefix}${evenSingleOpen}«redacted»${evenSingleClose}`;
 	}
 	if (singleQuoted !== undefined && singleOpen !== undefined && singleClose !== undefined) {
 		return `${prefix}${singleOpen}«redacted»${singleClose}`;
@@ -2351,6 +2635,72 @@ function redactCredentialValue(
 		return `${prefix}${unclosedBacktickOpen}«redacted»`;
 	}
 	return `${prefix}«redacted»`;
+}
+
+function redactCredentialValueV1(
+	_match: string,
+	prefix: string,
+	escapedDoubleOpen: string | undefined,
+	escapedDoubleQuoted: string | undefined,
+	escapedDoubleClose: string | undefined,
+	doubleOpen: string | undefined,
+	doubleQuoted: string | undefined,
+	doubleClose: string | undefined,
+	escapedSingleOpen: string | undefined,
+	escapedSingleQuoted: string | undefined,
+	escapedSingleClose: string | undefined,
+	singleOpen: string | undefined,
+	singleQuoted: string | undefined,
+	singleClose: string | undefined,
+	backtickOpen: string | undefined,
+	backtickQuoted: string | undefined,
+	backtickClose: string | undefined,
+	unclosedEscapedDoubleOpen: string | undefined,
+	unclosedEscapedDoubleQuoted: string | undefined,
+	unclosedDoubleOpen: string | undefined,
+	unclosedDoubleQuoted: string | undefined,
+	unclosedEscapedSingleOpen: string | undefined,
+	unclosedEscapedSingleQuoted: string | undefined,
+	unclosedSingleOpen: string | undefined,
+	unclosedSingleQuoted: string | undefined,
+	unclosedBacktickOpen: string | undefined,
+	unclosedBacktickQuoted: string | undefined,
+): string {
+	return redactCredentialValue(
+		_match,
+		prefix,
+		escapedDoubleOpen,
+		escapedDoubleQuoted,
+		escapedDoubleClose,
+		undefined,
+		undefined,
+		undefined,
+		doubleOpen,
+		doubleQuoted,
+		doubleClose,
+		escapedSingleOpen,
+		escapedSingleQuoted,
+		escapedSingleClose,
+		undefined,
+		undefined,
+		undefined,
+		singleOpen,
+		singleQuoted,
+		singleClose,
+		backtickOpen,
+		backtickQuoted,
+		backtickClose,
+		unclosedEscapedDoubleOpen,
+		unclosedEscapedDoubleQuoted,
+		unclosedDoubleOpen,
+		unclosedDoubleQuoted,
+		unclosedEscapedSingleOpen,
+		unclosedEscapedSingleQuoted,
+		unclosedSingleOpen,
+		unclosedSingleQuoted,
+		unclosedBacktickOpen,
+		unclosedBacktickQuoted,
+	);
 }
 
 /**
@@ -2496,7 +2846,13 @@ function collectCredentialContainerSpans(
 			state.exhausted = true;
 			return;
 		}
-		const scan = findCredentialContainerEnd(text, containerStart, suffixLength, lineScan);
+		const scan = findCredentialContainerEnd(
+			text,
+			containerStart,
+			suffixLength,
+			lineScan,
+			bounded ? "current" : "historical",
+		);
 		budget.remaining -= scan.scanned;
 		const containerEnd = scan.value;
 		// `[REDACTED_TOKEN]` from an earlier pass is bracketed but is a placeholder, not a
@@ -2613,13 +2969,28 @@ function findCredentialContainerEnd(
 	start: number,
 	lookahead: number,
 	lineScan: LineEndScan,
+	mode: "current" | "folded" | "historical" = "current",
+	lastApostrophe = -1,
+	elisions = false,
+	lastCloser = -1,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
 	// caller's scan position strictly advances.
-	const unclosedEnd = Math.max(Math.min(currentLineEnd(text, start, lineScan), limit), start + 1);
-	const delimiterScan = findEscapedQuoteDelimiter(text, start, limit);
-	const escapedQuoteDelimiter = delimiterScan.value;
+	// Folded values span physical lines. Searching for a missing CR from each
+	// independent header would repeatedly scan the remaining document.
+	const unclosedEnd =
+		mode === "folded" ? limit + 1 : Math.max(Math.min(currentLineEnd(text, start, lineScan), limit), start + 1);
+	// Folded input may mix raw and serialized literals. Track each opening delimiter
+	// independently rather than inferring a serialization layer for the whole value.
+	const delimiterScan = mode === "folded" ? undefined : findEscapedQuoteDelimiter(text, start, limit);
+	const escapedQuoteDelimiter = delimiterScan?.value;
+	const preScanned = delimiterScan?.scanned ?? 0;
+	let quoteEscapeDepth = 0;
+	let lastContraction = -1;
+	// A word-internal apostrophe may turn out to be prose. Preserve any nesting
+	// after it, but never let an ambiguous closer end its enclosing container.
+	let ambiguousDepth = 0;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
 	for (let index = start + 1; index < limit; index++) {
@@ -2629,6 +3000,40 @@ function findCredentialContainerEnd(
 			while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
 			const backslashCount = backslashEnd - index + 1;
 			const nextCharacter = text[backslashEnd + 1];
+			if (
+				mode === "folded" &&
+				backslashCount % 2 === 1 &&
+				(nextCharacter === '"' || nextCharacter === "'" || nextCharacter === "`")
+			) {
+				if (quote === undefined || (ambiguousDepth > 0 && startsFoldedLiteral(text, index))) {
+					const delimiter = backslashEnd + 1;
+					if (
+						nextCharacter === "'" &&
+						isFoldedContraction(text, start, index, lastContraction, lastApostrophe, lastCloser, delimiter)
+					) {
+						lastContraction = delimiter;
+					} else {
+						quote = nextCharacter;
+						ambiguousDepth =
+							quote === "'" &&
+							(isWordApostrophe(text, index, delimiter) ||
+								(elisions && ambiguousDepth > 0 && followsFoldedWord(text, index)))
+								? closing.length
+								: 0;
+						quoteEscapeDepth = backslashCount;
+					}
+				} else if (
+					quote === nextCharacter &&
+					quoteEscapeDepth === backslashCount &&
+					!(ambiguousDepth > 0 && isWordApostrophe(text, index, backslashEnd + 1))
+				) {
+					quote = undefined;
+					ambiguousDepth = 0;
+					quoteEscapeDepth = 0;
+				}
+				index = backslashEnd + 1;
+				continue;
+			}
 			// The opening escape run identifies this serialization layer; matching runs delimit strings.
 			if (
 				escapedQuoteDelimiter !== undefined &&
@@ -2643,24 +3048,134 @@ function findCredentialContainerEnd(
 			index = nextCharacter !== undefined && backslashCount % 2 === 1 ? backslashEnd + 1 : backslashEnd;
 			continue;
 		}
-		if (quote) {
-			if (character === quote) quote = undefined;
-			continue;
-		}
-		if ((character === '"' || character === "'" || character === "`") && opensQuotedValue(text, index, start)) {
+		if (
+			ambiguousDepth > 0 &&
+			(character === "'" || character === '"' || character === "`") &&
+			startsFoldedLiteral(text, index)
+		) {
 			quote = character;
+			quoteEscapeDepth = 0;
+			// A bare apostrophe after ambiguous prose can still be an elision.
+			// Protect this depth until a definite literal takes over or closes.
+			ambiguousDepth = elisions && character === "'" && followsFoldedWord(text, index) ? closing.length : 0;
 			continue;
 		}
-		if (character === "[") closing.push("]");
-		else if (character === "{") closing.push("}");
-		else if (character === closing[closing.length - 1]) {
-			closing.pop();
-			if (closing.length === 0) {
-				return { value: index + 1, scanned: delimiterScan.scanned + (index + 1 - start) };
+		if (!quote || ambiguousDepth > 0) {
+			if (character === "[") closing.push("]");
+			else if (character === "{") closing.push("}");
+			else if (closing.length > ambiguousDepth && character === closing[closing.length - 1]) {
+				closing.pop();
+				if (closing.length === 0) {
+					return { value: index + 1, scanned: preScanned + (index + 1 - start) };
+				}
 			}
 		}
+		if (quote) {
+			if (
+				character === quote &&
+				quoteEscapeDepth === 0 &&
+				!(ambiguousDepth > 0 && isWordApostrophe(text, index, index))
+			) {
+				quote = undefined;
+				ambiguousDepth = 0;
+			}
+			continue;
+		}
+		if (
+			mode === "folded" &&
+			character === "'" &&
+			isFoldedContraction(text, start, index, lastContraction, lastApostrophe, lastCloser)
+		) {
+			lastContraction = index;
+			continue;
+		}
+		if (
+			(character === '"' || character === "'" || character === "`") &&
+			(mode !== "current" ||
+				opensQuotedValue(text, index, start) ||
+				/(?:^|\W)(?:rb|br|b)$/i.test(text.slice(Math.max(start, index - 3), index)))
+		) {
+			quote = character;
+			ambiguousDepth =
+				mode === "folded" && character === "'" && isWordApostrophe(text, index, index) ? closing.length : 0;
+		}
 	}
-	return { value: unclosedEnd, scanned: delimiterScan.scanned + (limit - start) };
+	return { value: unclosedEnd, scanned: preScanned + (limit - start) };
+}
+
+function hasLiteralPrefix(text: string, index: number): boolean {
+	return /\b(?:b|r|rb|br|f|fr|rf|u|ur|ru|t|rt|tr|e|n|x)$/i.test(text.slice(Math.max(0, index - 3), index));
+}
+
+// A word-internal apostrophe or possessive before prose is ambiguous. A later
+// literal must open its own quote instead of closing the possessive.
+function isWordApostrophe(text: string, index: number, apostrophe: number): boolean {
+	if (/\p{L}s$/iu.test(text.slice(Math.max(0, index - 3), index))) {
+		let next = apostrophe + 1;
+		while (text[next] === " " || text[next] === "\t") next++;
+		if (next > apostrophe + 1 && /^\p{L}/u.test(text.slice(next, next + 2))) return true;
+	}
+	return (
+		/\p{L}$/u.test(text.slice(Math.max(0, index - 2), index)) &&
+		/^\p{L}/u.test(text.slice(apostrophe + 1, apostrophe + 3)) &&
+		!hasLiteralPrefix(text, index)
+	);
+}
+
+function followsFoldedWord(text: string, index: number): boolean {
+	let end = index;
+	while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+	return end < index && /[\p{L}\p{N}]$/u.test(text.slice(Math.max(0, end - 2), end));
+}
+
+// A new token after ambiguous prose owns its own opening delimiter. In
+// particular the last character of its content cannot become a prefix.
+function startsFoldedLiteral(text: string, index: number): boolean {
+	return hasLiteralPrefix(text, index) || !/[\p{L}\p{N}_]$/u.test(text.slice(Math.max(0, index - 2), index));
+}
+
+// Byte prefixes like b's and rb'd still open literals, even after a contraction.
+function isFoldedContraction(
+	text: string,
+	start: number,
+	index: number,
+	lastContraction: number,
+	lastApostrophe: number,
+	lastCloser: number,
+	apostrophe = index,
+): boolean {
+	const before = text.slice(Math.max(start, index - 3), index);
+	const after = text.slice(apostrophe + 1, apostrophe + 7);
+	// Only extend an already recognized 'd, never a closing quote followed by d.
+	if (lastContraction === index - 2 && /'d$/i.test(before) && /^ve\b/i.test(after)) return true;
+	// Preserve punctuation (including diff prefixes) as a word boundary, but
+	// never interpret a prefix attached to a closing quote as a short word.
+	if (/['"`][a-z]{1,2}$/i.test(before)) return false;
+	// A possessive before a nested value must not consume that value's opener.
+	const possessive = /\p{L}s$/iu.test(before);
+	if (possessive) {
+		let next = apostrophe + 1;
+		while (text[next] === " " || text[next] === "\t") next++;
+		if (text[next] === "[" || text[next] === "{") return true;
+	}
+	// A name or elision on the final prose line may precede a standalone closer.
+	// Never infer this from a bracket attached to the word, or across a later quote.
+	if (
+		apostrophe === lastApostrophe &&
+		(possessive || isWordApostrophe(text, index, apostrophe) || (/\s$/.test(before) && /^tis\b/i.test(after)))
+	) {
+		const tail = text.slice(apostrophe + 1);
+		const closer = /^[\p{L} \t]*\r?\n[+-]?[ \t]*[\]}](?=[ \t]*\r?\n)/u.exec(tail);
+		// A later closer could be the real end of an unterminated value.
+		if (closer && apostrophe + closer[0].length === lastCloser) return true;
+	}
+	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
+	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;
+	if (/\by$/i.test(before) && /^all\b/i.test(after)) return true;
+	if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) return true;
+	if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
+	if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
+	return /\b(?:it|he)$/i.test(before) && /^(?:s|d|ll)\b/i.test(after);
 }
 
 function findEscapedQuoteDelimiter(
@@ -2922,6 +3437,17 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 		);
 		redacted = replacePreservingLines(
 			redacted,
+			rules.evenBacktickValuePattern,
+			(_match: string, prefix: string, open: string, _value: string, close: string) =>
+				`${prefix}${open}«redacted»${close}`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
+			rules.evenBacktickUnclosedPattern,
+			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
 			rules.escapedBacktickUnclosedPattern,
 			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 		);
@@ -2933,6 +3459,17 @@ function redactCrashSecretsWithRulesPreservingLines(text: string, rules: Credent
 			rules.camelEscapedBacktickValuePattern,
 			(_match: string, prefix: string, open: string, _value: string, close: string) =>
 				`${prefix}${open}«redacted»${close}`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
+			rules.camelEvenBacktickValuePattern,
+			(_match: string, prefix: string, open: string, _value: string, close: string) =>
+				`${prefix}${open}«redacted»${close}`,
+		);
+		redacted = replacePreservingLines(
+			redacted,
+			rules.camelEvenBacktickUnclosedPattern,
+			(_match: string, prefix: string, open: string) => `${prefix}${open}«redacted»`,
 		);
 		redacted = replacePreservingLines(
 			redacted,
@@ -2986,137 +3523,7 @@ function redactCredentialContainersPreservingLines(text: string, rules: Credenti
  * but no value should have their indented continuation lines redacted.
  */
 function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): string {
-	const output: string[] = [];
-	const lines = text.split("\n");
-	let i = 0;
-
-	while (i < lines.length) {
-		const line = lines[i];
-
-		// Trim once and inspect the terminal delimiter: overlapping whitespace
-		// regex groups backtrack quadratically on `x: <many spaces> z`.
-		const headerLine = line.trimEnd();
-		if (headerLine.endsWith(":") || headerLine.endsWith("=")) {
-			const trimmedHeader = headerLine.slice(/^[+-]/.test(headerLine) ? 1 : 0, -1).trim();
-			const cookie = /cookies?$/i.test(trimmedHeader);
-
-			// Check if header content ends with a credential keyword
-			if (
-				cookie ||
-				(headerLine.endsWith(":") &&
-					(isCredentialKeyWithRules(trimmedHeader, rules) ||
-						/(?:auth|authorization|cookie|token|password|secret)(?:\s+(?:Bearer|Basic|Token))?$/i.test(
-							trimmedHeader,
-						)))
-			) {
-				// This is a credential header with no value on the same line
-				// Emit the header line as-is
-				output.push(line);
-				i += 1;
-
-				// Redact all following indented lines until we hit a non-indented line
-				let sourceLabel = false;
-				let awaitingCookie = cookie;
-				while (i < lines.length) {
-					const continuationLine = lines[i];
-					if (awaitingCookie && /^[+-]?\s*$/.test(continuationLine)) {
-						output.push(continuationLine);
-						i += 1;
-						continue;
-					}
-
-					// Check if this line is indented or is an opening bracket (which starts a container)
-					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+)(.*)\r?$/);
-					if (continuationMatch) {
-						awaitingCookie = false;
-						const [, diffPrefix, indent, content] = continuationMatch;
-						// A JavaScript/TypeScript label is not a serialized credential header.
-						// Preserve recognizable statements while retaining opaque folded values.
-						if (/^authorization$/i.test(trimmedHeader) && (sourceLabel || isSourceStatement(content))) {
-							sourceLabel = true;
-							output.push(`${diffPrefix}${indent}${redactSourceCredentials(content)}`);
-							i += 1;
-							continue;
-						}
-						// Check if this line opens a container (bracket)
-						if (content.trim() === "[" || content.trim() === "{") {
-							// This line opens a container; preserve the line and redact contents
-							const openBracket = content.trim()[0];
-							const closeBracket = openBracket === "[" ? "]" : "}";
-							output.push(continuationLine);
-							i += 1;
-
-							// Redact all lines inside the container until we find the closing bracket
-							let bracketDepth = 1;
-							while (i < lines.length && bracketDepth > 0) {
-								const containerLine = lines[i];
-								const containerMatch = containerLine.match(/^([+-]?)(.*)$/);
-								if (!containerMatch) {
-									i += 1;
-									continue;
-								}
-
-								const [, containerDiffPrefix, containerContent] = containerMatch;
-								// Count brackets to track nesting
-								for (const char of containerContent) {
-									if (char === openBracket) {
-										bracketDepth += 1;
-									} else if (char === closeBracket) {
-										bracketDepth -= 1;
-									}
-								}
-
-								if (bracketDepth > 0) {
-									// Inside the container: redact the content
-									output.push(`${containerDiffPrefix}  «redacted»`);
-								} else {
-									// Closing bracket line: preserve it
-									output.push(containerLine);
-								}
-								i += 1;
-							}
-							continue;
-						}
-
-						// Not a bracket: redact the continuation line content, preserving diff prefix and indent
-						if (indent.length >= 1 || !content.trim()) {
-							// Any non-zero indentation or empty: redact it
-							output.push(`${diffPrefix}${indent}«redacted»`);
-							i += 1;
-						} else {
-							// Only 1 space indentation and not empty: stop folded header processing
-							break;
-						}
-					} else {
-						// Not indented: check if it's an unindented continuation value or a new header
-						const nonIndentedMatch = continuationLine.match(/^([+-]?)(.*)\r?$/);
-						if (nonIndentedMatch) {
-							const [, diffPrefix, content] = nonIndentedMatch;
-							// Check if this looks like a header (contains ':' after some non-whitespace)
-							// or if it's empty. If not, it might be a continuation value - redact it.
-							const newHeader = awaitingCookie
-								? /^[A-Za-z0-9][A-Za-z0-9_-]*[ \t]*:/.test(content)
-								: /^[A-Za-z0-9][A-Za-z0-9_-]*(?:\s|:)/.test(content);
-							if (content.trim() && !newHeader) {
-								awaitingCookie = false;
-								// Looks like a continuation value, not a header: redact it
-								output.push(`${diffPrefix}«redacted»`);
-								i += 1;
-								continue;
-							}
-						}
-						// Either empty, a header, or end of input: stop folded header processing
-						break;
-					}
-				}
-				continue;
-			}
-		}
-
-		// Not a credential header with no value: pass through unchanged
-		output.push(line);
-		i += 1;
-	}
-
-	return output.join("\n");
+	const ranges: RedactionRange[] = [];
+	collectFoldedHeaderRanges(text, rules, ranges);
+	return applyRedactions(asOriginalText(text), ranges);
 }
