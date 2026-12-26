@@ -6099,6 +6099,9 @@ export class TUI extends Container {
 					!heightChanged &&
 					!clearOnShrinkReplays &&
 					unpaddedViewportTop < prevViewportTop &&
+					// A retained-frontier frame already raised prevViewportTop; only a smaller
+					// pinned suffix justifies dropping that frontier on the next frame.
+					suffixRowCount < this.#manualSuffixLineCount &&
 					sourceTranscriptLineCount >= this.#manualTranscriptLineCount;
 				liveTailRetainedFrontier =
 					wasLiveTailActive &&
@@ -6111,6 +6114,9 @@ export class TUI extends Container {
 					) &&
 					!this.#foldedHistory &&
 					!clearOnShrinkReplays &&
+					// A transcript shorter than the committed frontier has no rows to anchor at
+					// that frontier; padding there would replace the visible tail with blanks.
+					sourceTranscriptLineCount > this.#liveTailBaselineViewportTop &&
 					unpaddedViewportTop < this.#liveTailBaselineViewportTop;
 				const preserveLiveFrontier =
 					!clearOnShrinkReplays &&

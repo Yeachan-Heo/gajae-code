@@ -1450,6 +1450,56 @@ describe("TUI bottom-pinned layout", () => {
 		});
 	}
 
+	for (const isProcessTerminal of [false, true]) {
+		for (const rewindMode of ["idle", "rebuild", "same-frame"] as const) {
+			it(`keeps a short rewound transcript visible across live tool redraws (${isProcessTerminal ? "process" : "virtual"} terminal, ${rewindMode})`, async () => {
+				const term = new VirtualTerminal(40, 12, { isProcessTerminal });
+				const tui = new TUI(term);
+				tui.setClearOnShrink(false);
+				const transcript = new MutableLinesComponent(Array.from({ length: 60 }, (_, index) => `t-${index}`));
+				let settled = true;
+				let toolLines = 0;
+				let spin = 0;
+				const tool = Object.assign(new MutableLinesComponent([]), { isTranscriptSettled: () => settled });
+				const editor = new MutableLinesComponent(["status", "draft"]);
+				tui.addChild(transcript);
+				tui.addChild(tool);
+				tui.addChild(editor);
+				tui.setBottomPinnedComponent(editor);
+				const paint = async (): Promise<string[]> => {
+					tui.requestRender();
+					await term.waitForRender();
+					return term.getViewport().map(line => line.trimEnd());
+				};
+				try {
+					tui.start();
+					await term.waitForRender();
+					const rewound = Array.from({ length: 20 }, (_, index) => `n-${index}`);
+					if (rewindMode === "rebuild") tui.prepareViewportAnchorForTranscriptRebuild();
+					transcript.setLines(rewound);
+					if (rewindMode !== "same-frame") await paint();
+					settled = false;
+					toolLines = 2;
+					const blankCounts: number[] = [];
+					let lastViewport: string[] = [];
+					for (let frame = 0; frame < 8; frame++) {
+						tool.setLines([
+							...Array.from({ length: toolLines - 1 }, (_, index) => `live-${index}`),
+							`spin-${spin++}`,
+						]);
+						lastViewport = await paint();
+						blankCounts.push(lastViewport.filter(line => line === "").length);
+					}
+					expect(blankCounts).toEqual(Array.from({ length: 8 }, () => 0));
+					expect(lastViewport).toContain("n-19");
+					expect(lastViewport).toContain(`spin-${spin - 1}`);
+				} finally {
+					tui.stop();
+				}
+			});
+		}
+	}
+
 	it("leaves a blank handoff row after manual history on permanent stop", async () => {
 		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
 		const tui = new TUI(term);
