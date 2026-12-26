@@ -1650,14 +1650,24 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						if (openBracket === "[" || openBracket === "{") {
 							const closeBracket = openBracket === "[" ? "]" : "}";
 							const start = current.start + continuationLine.indexOf(openBracket);
-							const end = findCredentialContainerEnd(
-								text,
-								start,
-								text.length - start,
-								lineScan,
-								"folded",
-								lastApostrophe,
-							).value;
+							// An apostrophe after prose can start a string or an elision. Either
+							// interpretation can hide the real closing bracket. Mask the union;
+							// two forward scans avoid backtracking over individual apostrophes.
+							const scan = (elisions: boolean) =>
+								findCredentialContainerEnd(
+									text,
+									start,
+									text.length - start,
+									lineScan,
+									"folded",
+									lastApostrophe,
+									elisions,
+								).value;
+							const quotedEnd = scan(false);
+							const end =
+								lastApostrophe > start && quotedEnd <= text.length
+									? Math.max(quotedEnd, scan(true))
+									: quotedEnd;
 							if (content.trim() !== openBracket) {
 								out.push({ start, end: current.end, label: "«redacted»" });
 							}
@@ -2951,6 +2961,7 @@ function findCredentialContainerEnd(
 	lineScan: LineEndScan,
 	mode: "current" | "folded" | "historical" = "current",
 	lastApostrophe = -1,
+	elisions = false,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -2992,7 +3003,7 @@ function findCredentialContainerEnd(
 						ambiguousDepth =
 							quote === "'" &&
 							(isWordApostrophe(text, index, delimiter) ||
-								(ambiguousDepth > 0 && followsFoldedWord(text, index)))
+								(elisions && ambiguousDepth > 0 && followsFoldedWord(text, index)))
 								? closing.length
 								: 0;
 						quoteEscapeDepth = backslashCount;
@@ -3032,7 +3043,7 @@ function findCredentialContainerEnd(
 			quoteEscapeDepth = 0;
 			// A bare apostrophe after ambiguous prose can still be an elision.
 			// Protect this depth until a definite literal takes over or closes.
-			ambiguousDepth = character === "'" && followsFoldedWord(text, index) ? closing.length : 0;
+			ambiguousDepth = elisions && character === "'" && followsFoldedWord(text, index) ? closing.length : 0;
 			continue;
 		}
 		if (!quote || ambiguousDepth > 0) {

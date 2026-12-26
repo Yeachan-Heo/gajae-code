@@ -157,6 +157,7 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 			for (const row of [
 				"users' private, b'alpha][",
 				"users' favorite '90s archive, b'alpha][",
+				`users' favorite 'alpha "beta"][`,
 				"users' '90s archive, b'alpha][",
 				"users' 'tis private, b'alpha][",
 				"'tis private\n+  ]",
