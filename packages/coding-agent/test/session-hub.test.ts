@@ -164,7 +164,7 @@ function fixture(initial?: "Jobs" | "Sessions", id?: string) {
 const esc = "\x1b",
 	back = "\x18",
 	prev = "\x1b[Z";
-test("mounted hub returns input to the same editor after browsing other tabs", () => {
+test("mounted hub returns input to the same editor after browsing other tabs", async () => {
 	const registry = new SessionObserverRegistry();
 	registry.setMainSession();
 	let draft = "existing";
@@ -179,6 +179,8 @@ test("mounted hub returns input to the same editor after browsing other tabs", (
 		editor,
 		ircLedger: new IrcObservationLedger(),
 		session: {},
+		sessionManager: { getEntries: () => [] },
+		settings: { getAgentDir: () => "/tmp" },
 		keybindings: { getKeys: () => ["ctrl+x"] },
 		ui: {
 			showOverlay: () => ({
@@ -193,7 +195,7 @@ test("mounted hub returns input to the same editor after browsing other tabs", (
 		},
 	} as unknown as InteractiveModeContext);
 	for (let i = 0; i < 2; i++) {
-		controller.showSessionObserver(registry);
+		await controller.showSessionObserver(registry);
 		for (const key of ["\t", "\t", "g", back]) focus.handleInput(key);
 		expect(focus).toBe(editor);
 		focus.handleInput("!");

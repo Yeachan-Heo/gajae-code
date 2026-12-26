@@ -7,7 +7,7 @@ import { getAgentDbPath } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { Broker, type SpawnQ26Reconciliation, type SpawnRegistrationRequest } from "../src/sdk/broker/broker";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
-import { readSessionLifecycleLaunchRequest } from "../src/sdk/broker/lifecycle";
+import { readSessionLifecycleLaunchRequest, setEnsureLaunchWorktreeForTest } from "../src/sdk/broker/lifecycle";
 import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../src/sdk/broker/parent-capability";
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
@@ -29,6 +29,7 @@ import { SessionRouter } from "../src/sdk/router/session-router";
 import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
 import { createSubsessionService } from "../src/sdk/subsession-bootstrap";
+import { isSpawnRelationV1, type SpawnRelationV1 } from "../src/sdk/subsession-relation";
 import { SubsessionService } from "../src/sdk/subsession-service";
 import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
@@ -40,12 +41,37 @@ async function fixture(
 	persistent: boolean | "bootstrap" = false,
 	existingRoot?: string,
 	recoveredChildAlive = false,
+	gitRepo = false,
 	recovery: SpawnLaunchRecovery = { kind: "uncertain" },
 	initialBeforeClose?: () => Promise<void>,
 ) {
 	const root = existingRoot ?? (await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-admission-")));
 	const cwd = path.join(root, "workspace");
 	await fs.mkdir(cwd, { recursive: true });
+	if (gitRepo) {
+		const git = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: {
+					...process.env,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.invalid",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.invalid",
+				},
+			});
+			if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+			return result.stdout.toString();
+		};
+		git("init", "-q", "-b", "main");
+		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\n");
+		await Bun.write(path.join(cwd, "README.md"), "fixture\n");
+		git("add", ".gitignore", "README.md");
+		git("commit", "-q", "-m", "init");
+	}
 	const auth = await AuthStorage.create(getAgentDbPath(root));
 	await auth.set("fixture", { type: "api_key", key: "persisted-fixture-key" });
 	await Bun.write(
@@ -107,10 +133,11 @@ async function fixture(
 	const seedAborts: string[] = [];
 	const seedAborted = Promise.withResolvers<void>();
 	let launchEnvironment: Record<string, string> = {};
+	let launchRequestCwd: string | undefined;
 	const seedAttempts: SdkFrame[] = [];
 	const preInstallResponses: unknown[] = [];
 
-	async function host(sessionId: string, stateRoot: string, gate?: InheritedContextGate) {
+	async function host(sessionId: string, stateRoot: string, gate?: InheritedContextGate, sessionCwd = cwd) {
 		const transport = await createSdkWebSocketTransport({ sessionId, stateRoot, token: "private-endpoint-token" });
 		transports.push(transport);
 		const sdkHost = new SessionSdkHost({
@@ -184,7 +211,7 @@ async function fixture(
 		const stat = await fs.stat(endpointPath);
 		rows.push({
 			sessionId,
-			locator: { cwd, stateRoot, worktreeRoot: null },
+			locator: { cwd: sessionCwd, stateRoot, worktreeRoot: sessionCwd === cwd ? null : sessionCwd },
 			endpointGeneration: 1,
 			pid: process.pid,
 			processIncarnation: incarnation,
@@ -218,6 +245,7 @@ async function fixture(
 					};
 				const request = readSessionLifecycleLaunchRequest(input.env!.GJC_SDK_LIFECYCLE_REQUEST!);
 				childId = request.sessionId;
+				launchRequestCwd = request.cwd;
 				childGate = new InheritedContextGate(
 					await getSecureLocalAuthority(root),
 					request.inheritedContext!,
@@ -225,7 +253,7 @@ async function fixture(
 					request.modelId!,
 				);
 				childGate.bindCredentialStore("test-store");
-				childUrl = await host(request.sessionId, request.stateRoot, childGate);
+				childUrl = await host(request.sessionId, request.stateRoot, childGate, request.cwd);
 				if (mode === "unsupported") {
 					// An actual old-host hello: no request is accepted or answered by this endpoint.
 					const old = Bun.serve({
@@ -423,6 +451,9 @@ async function fixture(
 		},
 		get environment() {
 			return launchEnvironment;
+		},
+		get requestCwd() {
+			return launchRequestCwd;
 		},
 		get counts() {
 			return { launches: launchCount, seeds: seedCount, closes: closeCount };
@@ -1340,7 +1371,7 @@ describe("connection-owned parent spawn admission", () => {
 				to: "uncertain",
 			});
 		}
-		const f = await fixture("supported", false, root, true, { kind: "uncertain" }, async () => {
+		const f = await fixture("supported", false, root, true, false, { kind: "uncertain" }, async () => {
 			throw new Error("close-unproven");
 		});
 		try {
@@ -1414,7 +1445,7 @@ describe("connection-owned parent spawn admission", () => {
 			childId: "unproved-child",
 			launchCwd: root,
 		});
-		const f = await fixture("supported", false, root, false, { kind: "absent" });
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
 		try {
 			const claims = (await f.store()).claims();
 			expect(claims.find(c => c.lifecycleIdentity === "slot-0")?.state).toBe("closed");
@@ -1445,7 +1476,7 @@ describe("connection-owned parent spawn admission", () => {
 			pid: process.pid,
 			processIncarnation: processIncarnation(process.pid)!,
 		};
-		const f = await fixture("supported", false, root, true, { kind: "found", proof });
+		const f = await fixture("supported", false, root, true, false, { kind: "found", proof });
 		try {
 			expect((await f.store()).claims().find(c => c.lifecycleIdentity === "slot-0")?.state).toBe("closed");
 			expect(f.recoverLocator).toEqual({ childSessionId: "recovered-child", cwd: root });
@@ -1479,7 +1510,13 @@ describe("connection-owned parent spawn admission", () => {
 				to: "substrate_starting",
 				childId: source.childId,
 			});
-			const authority = { ...source, ownerSessionId: "root", claimId: claim.claimId, lifecycleIdentity: "slot-0" };
+			const authority = {
+				...source,
+				ownerSessionId: "root",
+				...(source.relation ? { relation: { ...source.relation, parentSessionId: "root" } } : {}),
+				claimId: claim.claimId,
+				lifecycleIdentity: "slot-0",
+			};
 			await store.persistTransition("slot-0", {
 				claimId: claim.claimId,
 				from: "substrate_starting",
@@ -1930,4 +1967,302 @@ describe("connection-owned parent spawn admission", () => {
 			await f.dispose();
 		}
 	});
+
+	it("records a deterministic parent relation and serves it only on the owning connection", async () => {
+		const f = await fixture("supported", true);
+		try {
+			const first = (await f.parentConnection.spawn(
+				{ task: "child task", cwd: f.cwd, label: "Graph child", toolCallId: "call-graph" },
+				"graph-key",
+				30_000,
+			)) as { ok: true; result: { sessionId: string; cwd: string; relation: unknown } };
+			expect(first.ok).toBe(true);
+			expect(isSpawnRelationV1(first.result.relation)).toBe(true);
+			const relation = first.result.relation as SpawnRelationV1;
+			expect(relation).toMatchObject({
+				version: 1,
+				parentSessionId: "parent-session",
+				rootSessionId: "parent-session",
+				childSessionId: first.result.sessionId,
+				label: "Graph child",
+				spawningToolCallId: "call-graph",
+			});
+			expect(relation.workspace.cwd).toBe(await fs.realpath(f.cwd));
+			expect(first.result.cwd).toBe(f.cwd);
+
+			const replay = (await f.parentConnection.spawn(
+				{ task: "child task", cwd: f.cwd, label: "Graph child", toolCallId: "call-graph" },
+				"graph-key",
+				30_000,
+			)) as { ok: true; result: { sessionId: string; relation: unknown } };
+			expect(replay.result.sessionId).toBe(first.result.sessionId);
+			expect(replay.result.relation).toEqual(relation);
+
+			const listed = (await f.parentConnection.relations()) as {
+				ok: true;
+				result: { relations: { relation: unknown; closeState: string }[] };
+			};
+			expect(listed.ok).toBe(true);
+			expect(listed.result.relations).toHaveLength(1);
+			expect(listed.result.relations[0]?.relation).toEqual(relation);
+			await expect(f.owner.global("subsession.relations", {}, { connectedOnly: true })).rejects.toMatchObject({
+				code: "not_owned",
+			});
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("retains the parent relation across a Broker restart", async () => {
+		const f = await fixture("supported", true);
+		const root = f.root;
+		let relation: SpawnRelationV1 | undefined;
+		try {
+			const reply = (await f.parentConnection.spawn(
+				{ task: "child task", cwd: f.cwd, label: "Restart child" },
+				"restart-key",
+				30_000,
+			)) as { ok: true; result: { relation: unknown } };
+			expect(isSpawnRelationV1(reply.result.relation)).toBe(true);
+			relation = reply.result.relation as SpawnRelationV1;
+		} finally {
+			await f.dispose();
+		}
+		const reopened = await fixture("supported", true, root);
+		try {
+			const listed = (await reopened.parentConnection.relations()) as {
+				ok: true;
+				result: { relations: { relation: unknown; closeState: string }[] };
+			};
+			expect(
+				listed.result.relations.find(
+					item => isSpawnRelationV1(item.relation) && item.relation.relationId === relation?.relationId,
+				),
+			).toMatchObject({ relation });
+		} finally {
+			await reopened.dispose();
+		}
+	});
+
+	it("rejects a concurrent spawn reserving the same worktree before the first host is indexed", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let prepared = 0;
+		setEnsureLaunchWorktreeForTest(undefined, async plan => {
+			prepared += 1;
+			started.resolve();
+			await release.promise;
+			await fs.mkdir(plan.worktreePath, { recursive: true });
+			return {
+				enabled: true as const,
+				cwd: plan.worktreePath,
+				created: true,
+				reused: false,
+				createdBranch: false,
+			};
+		});
+		try {
+			const first = f.owner.global(
+				"subsession.spawn",
+				{ task: "first shared worktree", cwd: f.cwd, worktree: { name: "shared-concurrent" } },
+				{ idempotencyKey: "worktree-shared-first" },
+			);
+			await started.promise;
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "second shared worktree", cwd: f.cwd, worktree: { name: "shared-concurrent" } },
+					{ idempotencyKey: "worktree-shared-second" },
+				),
+			).rejects.toMatchObject({ code: "worktree_in_use" });
+			expect(prepared).toBe(1);
+			release.resolve();
+			const response = (await first) as { ok: true; result: { sessionId: string } };
+			expect(response.ok).toBe(true);
+			expect(prepared).toBe(1);
+		} finally {
+			release.resolve();
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
+	it("launches explicit named and detached worktrees, rejects occupancy and preserves files on cancellation", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		try {
+			const detached = (await f.owner.global(
+				"subsession.spawn",
+				{ task: "detached child", cwd: f.cwd, worktree: true, label: "Detached", toolCallId: "tool-detached" },
+				{ idempotencyKey: "worktree-detached" },
+			)) as { ok: true; result: { sessionId: string; cwd: string; relation: unknown } };
+			expect(detached.ok).toBe(true);
+			expect(isSpawnRelationV1(detached.result.relation)).toBe(true);
+			const detachedRelation = detached.result.relation as SpawnRelationV1;
+			expect(detachedRelation.workspace.worktree).toMatchObject({ created: true, reused: false });
+			expect(detachedRelation.workspace.worktree?.name).toBeUndefined();
+			expect(detachedRelation.workspace.worktree?.branch).toBeUndefined();
+			expect(await fs.stat(path.join(detachedRelation.workspace.worktree!.path, "README.md"))).toBeTruthy();
+			expect(detached.result.cwd).toBe(detachedRelation.workspace.worktree!.path);
+			expect(f.requestCwd).toBe(detachedRelation.workspace.worktree!.path);
+
+			const named = (await f.owner.global(
+				"subsession.spawn",
+				{
+					task: "named child",
+					cwd: f.cwd,
+					worktree: { name: "task-alpha" },
+					label: "Named",
+					toolCallId: "tool-named",
+				},
+				{ idempotencyKey: "worktree-named" },
+			)) as { ok: true; result: { sessionId: string; relation: unknown } };
+			expect(named.ok).toBe(true);
+			const namedRelation = named.result.relation as SpawnRelationV1;
+			expect(namedRelation.workspace.worktree).toMatchObject({
+				name: "task-alpha",
+				branch: "task-alpha",
+				created: true,
+				reused: false,
+			});
+
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "same worktree", cwd: f.cwd, worktree: { name: "task-alpha" } },
+					{ idempotencyKey: "worktree-occupied" },
+				),
+			).rejects.toMatchObject({ code: "worktree_in_use" });
+
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "bad worktree", cwd: f.cwd, worktree: { name: "" } },
+					{ idempotencyKey: "worktree-invalid" },
+				),
+			).rejects.toMatchObject({ code: "invalid_input" });
+
+			const started = Promise.withResolvers<void>();
+			let prefixedPath = "";
+			setEnsureLaunchWorktreeForTest(undefined, async (plan, options) => {
+				prefixedPath = plan.worktreePath;
+				await fs.mkdir(plan.worktreePath, { recursive: true });
+				await Bun.write(path.join(plan.worktreePath, "user-notes.txt"), "keep these files");
+				started.resolve();
+				await new Promise<never>((_, reject) => {
+					const abort = () => reject(new Error("worktree preparation cancelled"));
+					if (options.signal.aborted) abort();
+					else options.signal.addEventListener("abort", abort, { once: true });
+				});
+				return {
+					enabled: true as const,
+					cwd: plan.worktreePath,
+					created: true,
+					reused: false,
+					createdBranch: false,
+				};
+			});
+			const cancelled = f.owner.global(
+				"subsession.spawn",
+				{ task: "cancelled worktree", cwd: f.cwd, worktree: { name: "cancel-me" } },
+				{ idempotencyKey: "worktree-cancel" },
+			);
+			await started.promise;
+			f.broker.parentConnections.close(f.connection);
+			await Promise.race([
+				cancelled.then(
+					() => undefined,
+					() => undefined,
+				),
+				Bun.sleep(5_000),
+			]);
+			await expect(Bun.file(path.join(prefixedPath, "user-notes.txt")).text()).resolves.toBe("keep these files");
+			expect(f.counts.launches).toBe(2);
+		} finally {
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
+	for (const restriction of ["readOnly", "plan"] as const) {
+		it(`blocks model-triggered worktree preparation under parent ${restriction}`, async () => {
+			const f = await fixture("supported", false, undefined, false, true);
+			let prepared = 0;
+			setEnsureLaunchWorktreeForTest(undefined, async plan => {
+				prepared += 1;
+				return {
+					enabled: true as const,
+					cwd: plan.worktreePath,
+					created: true,
+					reused: false,
+					createdBranch: false,
+				};
+			});
+			try {
+				f.context[restriction] = true;
+				await expect(
+					f.owner.global(
+						"subsession.spawn",
+						{ task: "restricted worktree", cwd: f.cwd, worktree: true },
+						{ idempotencyKey: `worktree-restricted-${restriction}` },
+					),
+				).rejects.toMatchObject({ code: "spawn_failed" });
+				expect(prepared).toBe(0);
+				expect(f.counts.launches).toBe(0);
+			} finally {
+				setEnsureLaunchWorktreeForTest(undefined, undefined);
+				await f.dispose();
+			}
+		});
+	}
+
+	it("releases durable child capacity after failed model-triggered worktree preparation", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		setEnsureLaunchWorktreeForTest(undefined, async () => {
+			throw new Error("worktree_path_conflict:test");
+		});
+		try {
+			for (let index = 0; index < HOSTED_CHILDREN_PER_ROOT; index += 1) {
+				await expect(
+					f.owner.global(
+						"subsession.spawn",
+						{ task: `failed worktree ${index}`, cwd: f.cwd, worktree: { name: `failed-${index}` } },
+						{ idempotencyKey: `worktree-failed-${index}` },
+					),
+				).rejects.toMatchObject({ code: "spawn_failed" });
+			}
+			const store = await f.store();
+			expect(store.claims()).toHaveLength(HOSTED_CHILDREN_PER_ROOT);
+			expect(store.claims().every(claim => claim.state === "closed")).toBe(true);
+			expect(await f.spawn("after-failed-worktree-preparations")).toMatchObject({ ok: true });
+			expect(f.counts.launches).toBe(1);
+		} finally {
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"does not run a configured post-checkout hook during model-triggered worktree preparation",
+		async () => {
+			const f = await fixture("supported", false, undefined, false, true);
+			try {
+				const marker = path.join(f.root, "post-checkout-ran");
+				const hook = path.join(f.cwd, ".git", "hooks", "post-checkout");
+				await fs.mkdir(path.dirname(hook), { recursive: true });
+				await Bun.write(hook, `#!/bin/sh\necho ran >> "${marker}"\n`);
+				await fs.chmod(hook, 0o755);
+				const response = (await f.owner.global(
+					"subsession.spawn",
+					{ task: "hook-safe worktree", cwd: f.cwd, worktree: true },
+					{ idempotencyKey: "worktree-hook-safe" },
+				)) as { ok: true; result: { cwd: string } };
+				expect(response.ok).toBe(true);
+				await expect(fs.stat(response.result.cwd)).resolves.toBeTruthy();
+				expect(await fs.stat(marker).catch(() => null)).toBeNull();
+			} finally {
+				await f.dispose();
+			}
+		},
+	);
 });
