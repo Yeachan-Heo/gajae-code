@@ -184,11 +184,16 @@ export class DeliveryJournal {
 				await file.close();
 			}
 			await fs.rename(temporary, path.join(this.directory, "deliveries.json"));
-			const directory = await fs.open(this.directory, "r");
-			try {
-				await directory.sync();
-			} finally {
-				await directory.close();
+			// Windows does not expose a directory fsync through Bun/Node. The synced temporary
+			// file and atomic rename still commit the file; only the renamed entry's crash
+			// durability is weaker there, matching the managed session storage contract.
+			if (process.platform !== "win32") {
+				const directory = await fs.open(this.directory, "r");
+				try {
+					await directory.sync();
+				} finally {
+					await directory.close();
+				}
 			}
 		} finally {
 			await fs.rm(temporary, { force: true });

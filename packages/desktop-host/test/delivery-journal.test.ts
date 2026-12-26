@@ -134,6 +134,30 @@ describe("delivery journal", () => {
 		expect(restored.list()).toContainEqual(expect.objectContaining({ id: "id", disposition: "unknown" }));
 	});
 
+	test("Windows keeps file sync and atomic rename but skips the unsupported directory fsync", async () => {
+		const dir = await directory();
+		const journal = new DeliveryJournal(dir);
+		await journal.initialize();
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		try {
+			const probe = await fs.open(path.join(dir, "probe"), "w");
+			const prototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
+			await probe.close();
+			const sync = vi.spyOn(prototype, "sync");
+			await journal.begin("id", "session");
+			expect(sync).toHaveBeenCalledTimes(1);
+			sync.mockClear();
+			const restored = new DeliveryJournal(dir);
+			await restored.initialize();
+			expect(sync).toHaveBeenCalledTimes(1);
+			expect(restored.list()).toContainEqual({ id: "id", sessionId: "session", disposition: "unknown" });
+			sync.mockRestore();
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	test("competing lifecycle transitions never regress a terminal outcome", async () => {
 		const journal = new DeliveryJournal(await directory());
 		await journal.initialize();
