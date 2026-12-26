@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
+import { STRICT_SESSION_MAX_EMPTY_LINES, STRICT_SESSION_MAX_RECORDS } from "../src/sdk/session-readonly/format";
 import {
 	ManagedAppendRepairUnavailableError,
 	ManagedCommittedMutationError,
@@ -255,6 +256,39 @@ test("has no tail when a later entry has a missing, blank, or duplicate id", asy
 		await Bun.write(file, `${[header, first, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
 		expect(await readEmbeddedTranscriptTail(session(file))).toBeUndefined();
 	}
+});
+
+const tailForFile = (file: string, sessionId: string) => ({
+	sessionManager: {
+		getSessionFile: () => file,
+		getSessionId: () => sessionId,
+		getSessionIdentityGeneration: () => 0,
+		lastHeldEntryId: () => null,
+	} as unknown as SessionManager,
+});
+
+test("has no tail when a record type is not recognized by the strict resume schema", async () => {
+	const { directory } = await store();
+	const sessionId = "unknown-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const unknown = { type: "future_entry", id: "future", parentId: "first", timestamp: "0" };
+	const file = path.join(directory, "unknown-tail.jsonl");
+	await Bun.write(file, `${[header, first, unknown].map(record => JSON.stringify(record)).join("\n")}\n`);
+	expect(await readEmbeddedTranscriptTail(tailForFile(file, sessionId))).toBeUndefined();
+});
+
+test("has no tail for excessive blank lines or record counts", async () => {
+	const { directory } = await store();
+	const sessionId = "bounded-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const blanks = path.join(directory, "bounded-blanks.jsonl");
+	await Bun.write(blanks, `${JSON.stringify(header)}\n${"\n".repeat(STRICT_SESSION_MAX_EMPTY_LINES + 1)}`);
+	expect(await readEmbeddedTranscriptTail(tailForFile(blanks, sessionId))).toBeUndefined();
+	const records = path.join(directory, "bounded-records.jsonl");
+	const lines = [JSON.stringify(header), ...Array.from({ length: STRICT_SESSION_MAX_RECORDS }, () => "{}")];
+	await Bun.write(records, `${lines.join("\n")}\n`);
+	expect(await readEmbeddedTranscriptTail(tailForFile(records, sessionId))).toBeUndefined();
 });
 
 test("has no tail when any non-empty line is not valid JSON", async () => {

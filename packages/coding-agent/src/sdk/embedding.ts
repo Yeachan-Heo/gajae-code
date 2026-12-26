@@ -6,6 +6,7 @@ import { ManagedCommittedMutationError } from "../session/internal/managed-sessi
 import {
 	buildSessionContext,
 	type FileEntry,
+	hasStrictSessionSchema,
 	migrateSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type SessionEntry,
@@ -193,6 +194,7 @@ export async function readEmbeddedTranscriptTail(
 	const header = entries[0];
 	if (header?.type !== "session" || !isValidTranscriptId(header.id) || header.id !== sessionId) return undefined;
 	if (header.version === undefined || header.version < 2) return undefined;
+	if (!hasStrictSessionSchema(entries)) return undefined;
 	const sessionEntries = validatedSessionEntries(entries);
 	if (!sessionEntries) return undefined;
 	const entryIds = sessionEntries.map(entry => entry.id);
@@ -362,6 +364,7 @@ function projectHistory(
 	if (!sessionEntries) return undefined;
 	// Migration only shapes this in-memory copy; the file is never rewritten here.
 	migrateSessionEntries(entries);
+	if (!hasStrictSessionSchema(entries)) return undefined;
 	const tail = sessionEntries.at(-1)?.id ?? null;
 	const target = leaf?.entryId;
 	const parents = new Map(sessionEntries.map(entry => [entry.id, entry.parentId]));

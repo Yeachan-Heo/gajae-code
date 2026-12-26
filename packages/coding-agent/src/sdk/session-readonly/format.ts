@@ -162,17 +162,42 @@ export function parseStoredSessionEntries<T extends StoredSessionRecord = Stored
 }
 
 /**
- * Parse a complete JSONL string, refusing any non-empty line that is not valid JSON, then apply
- * the same append-only record normalization as {@link parseStoredSessionEntries}. Readers that
- * promise a trustworthy transcript use this so a torn or corrupt line cannot silently truncate it.
+ * Strict parsing bounds for a transcript within the byte cap. Newline-only content can otherwise
+ * turn one bounded read into millions of split entries; empty lines and records are counted while
+ * scanning and rejected before the next line or record is retained.
+ */
+export const STRICT_SESSION_MAX_EMPTY_LINES = 64 * 1024;
+export const STRICT_SESSION_MAX_RECORDS = 256 * 1024;
+
+/**
+ * Parse a complete JSONL string line by line, refusing any non-empty line that is not valid JSON
+ * and rejecting excessive empty-line or record counts, then apply the same append-only record
+ * normalization as {@link parseStoredSessionEntries}. Readers that promise a trustworthy transcript
+ * use this so a torn or corrupt line cannot silently truncate it.
  */
 export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = StoredSessionRecord>(
 	content: string,
 ): T[] {
 	const records: Array<T | StoredSessionPatchRecord> = [];
-	for (const line of content.split(/\r?\n/)) {
-		if (line.length === 0) continue;
-		records.push(JSON.parse(line) as T | StoredSessionPatchRecord);
+	let emptyLines = 0;
+	let lineStart = 0;
+	while (lineStart < content.length) {
+		const newline = content.indexOf("\n", lineStart);
+		const lineEnd = newline === -1 ? content.length : newline;
+		const hasCarriageReturn = newline !== -1 && lineEnd > lineStart && content[lineEnd - 1] === "\r";
+		const end = hasCarriageReturn ? lineEnd - 1 : lineEnd;
+		if (end === lineStart) {
+			if (++emptyLines > STRICT_SESSION_MAX_EMPTY_LINES) {
+				throw new RangeError("Session transcript exceeds the maximum number of empty lines.");
+			}
+		} else {
+			if (records.length >= STRICT_SESSION_MAX_RECORDS) {
+				throw new RangeError("Session transcript exceeds the maximum number of records.");
+			}
+			records.push(JSON.parse(content.slice(lineStart, end)) as T | StoredSessionPatchRecord);
+		}
+		if (newline === -1) break;
+		lineStart = newline + 1;
 	}
 	return buildStoredSessionEntries(records);
 }

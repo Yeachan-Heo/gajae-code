@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { readEmbeddedTranscriptHistory } from "../src/sdk/embedding";
+import { STRICT_SESSION_MAX_EMPTY_LINES, STRICT_SESSION_MAX_RECORDS } from "../src/sdk/session-readonly/format";
 import { RESUME_TRANSCRIPT_MAX_BYTES, SessionManager } from "../src/session/session-manager";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -226,6 +227,28 @@ test("keeps valid built-in messages and app extension roles", async () => {
 	await Bun.write(file, `${[header, ...entries].map(record => JSON.stringify(record)).join("\n")}\n`);
 	const history = await readEmbeddedTranscriptHistory(file);
 	expect<unknown>(history?.messages).toEqual(messages);
+});
+
+test("has nothing to show for a record type the strict resume schema does not recognize", async () => {
+	const { directory } = await transcript();
+	const header = { type: "session", version: 5, id: "unknown-record", timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const unknown = { type: "future_entry", id: "future", parentId: "first", timestamp: "0" };
+	const file = path.join(directory, "unknown-record.jsonl");
+	await Bun.write(file, `${[header, first, unknown].map(record => JSON.stringify(record)).join("\n")}\n`);
+	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+});
+
+test("has nothing to show for excessive blank lines or record counts", async () => {
+	const { directory } = await transcript();
+	const header = { type: "session", version: 5, id: "bounded", timestamp: "0", cwd: directory };
+	const blanks = path.join(directory, "blanks.jsonl");
+	await Bun.write(blanks, `${JSON.stringify(header)}\n${"\n".repeat(STRICT_SESSION_MAX_EMPTY_LINES + 1)}`);
+	expect(await readEmbeddedTranscriptHistory(blanks)).toBeUndefined();
+	const records = path.join(directory, "records.jsonl");
+	const lines = [JSON.stringify(header), ...Array.from({ length: STRICT_SESSION_MAX_RECORDS }, () => "{}")];
+	await Bun.write(records, `${lines.join("\n")}\n`);
+	expect(await readEmbeddedTranscriptHistory(records)).toBeUndefined();
 });
 
 test("preserves a valid external entry ID containing spaces", async () => {

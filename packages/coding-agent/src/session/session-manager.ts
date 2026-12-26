@@ -4928,7 +4928,7 @@ function resumeReadFailure(error: unknown, storage: SessionStorage, path: string
 	return { kind: "error", reason: missing ? "missing" : "read-failed" };
 }
 
-function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
+export function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
 	for (const entry of entries) {
 		const value = entry as unknown as Record<string, unknown>;
 		if (typeof value.type !== "string") return false;
