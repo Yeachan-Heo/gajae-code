@@ -342,18 +342,18 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 			candidates: [modern, baseline],
 			requireCandidate: candidate =>
 				candidate === baseline
-					? { __piNativesVCurrent: (): void => undefined, __piNativesPublishOutcomeV1: (): void => undefined }
+					? { __piNativesVCurrent: (): void => undefined, __piNativesPublishOutcomeV2: (): void => undefined }
 					: { __piNativesVCurrent: (): void => undefined },
 			validateCandidate: bindings => {
 				validateCurrentSentinel(bindings);
-				if (typeof bindings.__piNativesPublishOutcomeV1 !== "function")
+				if (typeof bindings.__piNativesPublishOutcomeV2 !== "function")
 					throw new Error("missing publish outcome sentinel");
 			},
 			describeCandidate: candidate => candidate,
 		});
 		expect(loaded.bindings).toEqual({
 			__piNativesVCurrent: expect.any(Function),
-			__piNativesPublishOutcomeV1: expect.any(Function),
+			__piNativesPublishOutcomeV2: expect.any(Function),
 		});
 		expect(loaded.errors).toEqual([`${modern}: missing publish outcome sentinel`]);
 	});
@@ -380,18 +380,18 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 			requireCandidate: candidate => {
 				attempted.push(candidate);
 				return candidate === baseline
-					? { __piNativesVCurrent: (): void => undefined, __piNativesPublishOutcomeV1: (): void => undefined }
+					? { __piNativesVCurrent: (): void => undefined, __piNativesPublishOutcomeV2: (): void => undefined }
 					: { __piNativesVCurrent: (): void => undefined };
 			},
 			validateCandidate: value => {
 				validateCurrentSentinel(value);
-				if (typeof value.__piNativesPublishOutcomeV1 !== "function")
+				if (typeof value.__piNativesPublishOutcomeV2 !== "function")
 					throw new Error("missing publish outcome sentinel");
 			},
 		});
 		expect(bindings).toEqual({
 			__piNativesVCurrent: expect.any(Function),
-			__piNativesPublishOutcomeV1: expect.any(Function),
+			__piNativesPublishOutcomeV2: expect.any(Function),
 		});
 		expect(attempted).toEqual([modern, baseline]);
 		expect(stageCalls).toBe(0);
@@ -419,17 +419,17 @@ describe("issue 823: standalone-binary native loader path resolution", () => {
 			requireCandidate: candidate => {
 				attempted.push(candidate);
 				if (candidate !== baseline) throw new Error(`unexpected candidate ${candidate}`);
-				return { __piNativesVCurrent: (): void => undefined, __piNativesPublishOutcomeV1: (): void => undefined };
+				return { __piNativesVCurrent: (): void => undefined, __piNativesPublishOutcomeV2: (): void => undefined };
 			},
 			validateCandidate: value => {
 				validateCurrentSentinel(value);
-				if (typeof value.__piNativesPublishOutcomeV1 !== "function")
+				if (typeof value.__piNativesPublishOutcomeV2 !== "function")
 					throw new Error("missing publish outcome sentinel");
 			},
 		});
 		expect(bindings).toEqual({
 			__piNativesVCurrent: expect.any(Function),
-			__piNativesPublishOutcomeV1: expect.any(Function),
+			__piNativesPublishOutcomeV2: expect.any(Function),
 		});
 		expect(attempted).toEqual([baseline]);
 	});

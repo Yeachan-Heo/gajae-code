@@ -697,10 +697,10 @@ export declare function __gjcInstallTokioRuntime(): void
  * Publish-result wire-contract sentinel.
  *
  * The loader requires this in addition to the release sentinel, so a
- * same-version modern artifact built before the retained-publish contract
- * cannot be selected over a compatible baseline.
+ * same-version addon cannot rename a file before the caller discovers that
+ * it lacks the terminal identity receipt required for compensation.
  */
-export declare function __piNativesPublishOutcomeV1(): void
+export declare function __piNativesPublishOutcomeV2(): void
 
 /**
  * Distinguishes mark-before-remove pruning from the same-signature one-pass
