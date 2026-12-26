@@ -1,9 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { modelSupportsVideoRead } from "../src/model-thinking";
 import { getBundledModel } from "../src/models";
-import { buildParams, streamOpenAIResponses } from "../src/providers/openai-responses";
+import {
+	buildParams,
+	mapOpenAIResponsesToolChoiceForTools,
+	streamOpenAIResponses,
+} from "../src/providers/openai-responses";
 import { transformMessages } from "../src/providers/transform-messages";
-import type { AssistantMessage, Message, Model, ToolResultMessage, UserMessage } from "../src/types";
+import type { AssistantMessage, Message, Model, Tool, ToolResultMessage, UserMessage } from "../src/types";
 import { createOpenAIResponsesHistoryPayload } from "../src/utils";
 import { finalizeVideoInput, videoCallItem, videoResultItem } from "../src/utils/openai-responses-video";
 import {
@@ -197,6 +201,53 @@ describe("Astra video_read", () => {
 			expect(sent).toContain(changeModel ? "Previous video_read result" : VIDEO_LIMIT_DIAGNOSTIC);
 			if (changeModel) expect(sent).not.toMatch(/base64|video_read_call|"type":"video_read"/);
 		}
+	});
+	it("rejects a forced video_read tool choice before HTTP and leaves auto tool choice unaffected", async () => {
+		let fetchCalls = 0;
+		const reply = await streamOpenAIResponses(
+			model,
+			{ messages: [user] },
+			{
+				apiKey: "test-key",
+				requestMaxRetries: 0,
+				toolChoice: { type: "tool", name: "video_read" },
+				fetch: (async (_url: unknown, _init?: RequestInit) => {
+					fetchCalls++;
+					return Response.json({ error: { message: "unexpected request" } }, { status: 500 });
+				}) as typeof fetch,
+			},
+		).result();
+		expect(reply.stopReason).toBe("error");
+		expect(reply.errorMessage).toContain("video_read");
+		expect(fetchCalls).toBe(0);
+
+		expect(() =>
+			buildParams(
+				model,
+				{ messages: [user] },
+				{ toolChoice: { type: "tool", name: "video_read" } },
+				undefined,
+				"none",
+			),
+		).toThrow(/video_read/);
+		expect(() =>
+			mapOpenAIResponsesToolChoiceForTools({ type: "function", function: { name: "video_read" } }, [], model),
+		).toThrow(/video_read/);
+
+		const videoTool = {
+			name: "video_read",
+			description: "Inspect videos",
+			parameters: { type: "object", properties: {} },
+		} as Tool;
+		const { params: auto } = buildParams(
+			model,
+			{ messages: [user], tools: [videoTool] },
+			{ toolChoice: "auto" },
+			undefined,
+			"none",
+		);
+		expect(auto.tool_choice).toBe("auto");
+		expect(auto.tools as unknown).toEqual([{ type: "video_read", execution: "client" }]);
 	});
 	it("charges encoded audio URLs and decoded audio across full replacement histories", () => {
 		const prefix = "data:audio/wav;base64,";
