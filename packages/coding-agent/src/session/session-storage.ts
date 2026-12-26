@@ -8,28 +8,6 @@ import type * as native from "@gajae-code/natives";
 
 let nativeSessionStorageBindings: typeof import("@gajae-code/natives") | undefined;
 
-let realApplyOwnerOnlyPathSecurity: unknown;
-let realVerifyOwnerOnlyPathSecurity: unknown;
-
-function isUnmockedNativeFn(fn: unknown): boolean {
-	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
-}
-
-function applyIncludesVerifyOnPosix(
-	native: Pick<typeof import("@gajae-code/natives"), "applyOwnerOnlyPathSecurity" | "verifyOwnerOnlyPathSecurity">,
-): boolean {
-	if (process.platform !== "darwin" && process.platform !== "linux") return false;
-	const applyFn = native.applyOwnerOnlyPathSecurity;
-	const verifyFn = native.verifyOwnerOnlyPathSecurity;
-	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
-	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
-		realApplyOwnerOnlyPathSecurity = applyFn;
-		realVerifyOwnerOnlyPathSecurity = verifyFn;
-		return true;
-	}
-	return false;
-}
-
 function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 	if (!nativeSessionStorageBindings) {
 		nativeSessionStorageBindings = require("@gajae-code/natives") as typeof import("@gajae-code/natives");
@@ -1033,9 +1011,8 @@ function secureOwnerOnlyFileDescriptor(
 				"file",
 			);
 			if (!applied.ok) throw new Error(`Owner-only security rejected ${pathname}: ${applied.code}`);
-			// On Darwin/Linux, native apply_authority already proves the exact
-			// verify_authority postcondition before returning ok.
-			if (applyIncludesVerifyOnPosix(native)) return;
+			// A successful chmod does not prove the filesystem retained the requested mode.
+			// Verify before allowing the first write, including for real native bindings.
 		}
 		const verified = validateNativeSecurityResult(
 			native.verifyOwnerOnlyPathSecurity(pathname, "file"),

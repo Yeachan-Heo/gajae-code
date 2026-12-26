@@ -6015,7 +6015,7 @@ describe("FileSessionStorage staged publication evidence", () => {
 		}) as typeof fs.openSync);
 		const writer = storage.openStagedWriter!(destination);
 		openSpy.mockRestore();
-		expect(stagedFd).toBeDefined();
+		if (stagedFd === undefined) throw new Error("Staged descriptor was not opened");
 		writer.writeLine(Buffer.from("alpha", "utf8"));
 		const staged = fs.readdirSync(root).find(name => name.endsWith(".staged"));
 		if (!staged) throw new Error("Missing staged transcript");
@@ -6040,7 +6040,7 @@ describe("FileSessionStorage staged publication evidence", () => {
 		expect(closeSpy).toHaveBeenCalledTimes(1);
 		let inspectError: unknown;
 		try {
-			fs.fstatSync(stagedFd!);
+			fs.fstatSync(stagedFd);
 		} catch (error) {
 			inspectError = error;
 		}
