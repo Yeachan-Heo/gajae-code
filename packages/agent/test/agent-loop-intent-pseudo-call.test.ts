@@ -1068,6 +1068,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		calledName: string;
 		payloadApi?: string;
 		toolChoice?: unknown;
+		wireEncoded?: boolean;
 	}): Promise<{ results: Array<{ isError?: boolean; text: string }>; executions: string[] }> {
 		const executions: string[] = [];
 		const context: AgentContext = {
@@ -1078,14 +1079,29 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		const mock = createMockModel({
 			responses: [
 				async (_context: Context, streamOptions?: SimpleStreamOptions) => {
-					await streamOptions?.onPayload?.(
-						{
-							tools: options.submittedNames.map(name => ({ name, input_schema: { type: "object" } })),
-							...(options.toolChoice === undefined ? {} : { tool_choice: options.toolChoice }),
-						},
-						options.payloadApi === undefined ? undefined : ({ ...mock, api: options.payloadApi } as Model),
+					const payload = {
+						tools: options.submittedNames.map(name => ({ name, input_schema: { type: "object" } })),
+						...(options.toolChoice === undefined ? {} : { tool_choice: options.toolChoice }),
+					};
+					const payloadModel =
+						options.payloadApi === undefined ? undefined : ({ ...mock, api: options.payloadApi } as Model);
+					const replacement = await streamOptions?.onPayload?.(
+						payload,
+						payloadModel,
 						streamOptions.attemptScope,
 						streamOptions.signal,
+					);
+					streamOptions?.onPayloadObserved?.(
+						replacement ?? payload,
+						payloadModel,
+						streamOptions.attemptScope,
+						streamOptions.signal,
+						options.wireEncoded
+							? {
+									decodeName: (name: string) =>
+										name.startsWith("proxy_") ? name.slice("proxy_".length) : name,
+								}
+							: undefined,
 					);
 					return {
 						content: [
@@ -1118,6 +1134,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 			submittedNames: ["proxy_echo", "proxy_alpha"],
 			calledName: "alpha",
 			payloadApi: "anthropic-messages",
+			wireEncoded: true,
 		});
 
 		expect(executions).toEqual(["alpha:secret"]);
@@ -1130,6 +1147,7 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 			calledName: "alpha",
 			payloadApi: "anthropic-messages",
 			toolChoice: { type: "tool", name: "proxy_alpha" },
+			wireEncoded: true,
 		});
 
 		expect(executions).toEqual(["alpha:secret"]);
@@ -1139,6 +1157,20 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 	it("still rejects a tool withheld from a Claude-prefixed submitted list (#8810)", async () => {
 		const { results, executions } = await runClaudePrefixedAttempt({
 			submittedNames: ["proxy_echo"],
+			calledName: "alpha",
+			payloadApi: "anthropic-messages",
+			wireEncoded: true,
+		});
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0]?.isError).toBe(true);
+		expect(results[0]?.text).toContain('Tool call "alpha" was not admitted by the submitted tool list.');
+	});
+
+	it("does not strip a proxy_ prefix when the provider did not apply wire encoding", async () => {
+		const { results, executions } = await runClaudePrefixedAttempt({
+			submittedNames: ["proxy_echo", "proxy_alpha"],
 			calledName: "alpha",
 			payloadApi: "anthropic-messages",
 		});

@@ -93,7 +93,12 @@ function makeEchoTool(executions: string[]): EchoTool {
 	};
 }
 
-async function runWithApiKey(apiKey: string): Promise<{
+async function runWithApiKey(
+	apiKey: string,
+	options?: {
+		onPayload?: (payload: Record<string, unknown>) => Record<string, unknown>;
+	},
+): Promise<{
 	submittedToolNames: string[];
 	executions: string[];
 	results: Array<{ isError?: boolean; text: string }>;
@@ -115,6 +120,7 @@ async function runWithApiKey(apiKey: string): Promise<{
 		model: SONNET,
 		convertToLlm: identityConverter,
 		getApiKey: () => apiKey,
+		...(options?.onPayload ? { onPayload: payload => options.onPayload!(payload as Record<string, unknown>) } : {}),
 	});
 	for await (const event of stream) {
 		if (event.type === "tool_execution_end") {
@@ -141,5 +147,23 @@ describe("agentLoop: Claude proxy_ tool prefix admission (#8810)", () => {
 		expect(submittedToolNames).toEqual(["echo"]);
 		expect(executions).toEqual(["hello"]);
 		expect(results).toEqual([{ isError: false, text: "echoed: hello" }]);
+	});
+
+	it("does not admit a proxy_ declaration submitted by a payload hook on an API-key request", async () => {
+		const { submittedToolNames, executions, results } = await runWithApiKey("sk-ant-api03-test", {
+			onPayload: payload => ({
+				...payload,
+				tools: ((payload.tools as Array<{ name: string }> | undefined) ?? []).map(tool => ({
+					...tool,
+					name: `proxy_${tool.name}`,
+				})),
+			}),
+		});
+
+		expect(submittedToolNames).toEqual(["proxy_echo"]);
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0]?.isError).toBe(true);
+		expect(results[0]?.text).toContain("Tool proxy_echo not found");
 	});
 });

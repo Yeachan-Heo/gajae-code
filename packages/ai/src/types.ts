@@ -563,8 +563,16 @@ export interface StreamOptions {
 	 * payload after `onPayload` has been resolved. Its return value is ignored.
 	 * The agent loop uses it to capture the actual submitted tool list and wire
 	 * tool choice for dispatch admission without installing a user payload hook.
+	 * `wireEncoding` is present only when the provider itself encoded submitted
+	 * tool declarations for this request (for example the Claude OAuth prefix).
 	 */
-	onPayloadObserved?: (payload: unknown, model?: Model<Api>, scope?: AttemptScopeRef, signal?: AbortSignal) => void;
+	onPayloadObserved?: (
+		payload: unknown,
+		model?: Model<Api>,
+		scope?: AttemptScopeRef,
+		signal?: AbortSignal,
+		wireEncoding?: PayloadToolWireEncoding,
+	) => void;
 	/**
 	 * Optional callback for provider response metadata after headers are received.
 	 * The `scope` parameter carries the per-attempt identity for execution attribution.
@@ -655,6 +663,16 @@ export interface StreamOptions {
 	antigravityAcp?: AntigravityAcpConfig;
 	/** Per-attempt identity for execution attribution. Threaded into onPayload/onResponse calls. */
 	attemptScope?: AttemptScopeRef;
+}
+
+/**
+ * Provider-owned wire-name encoding applied to submitted tool declarations.
+ * Present only when the request actually used that wire transform, so
+ * admission never decodes names the provider sent unchanged.
+ */
+export interface PayloadToolWireEncoding {
+	/** Map a submitted wire tool name back to its configured name. */
+	decodeName: (name: string) => string | undefined;
 }
 
 /**
