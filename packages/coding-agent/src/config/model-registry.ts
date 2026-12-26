@@ -53,6 +53,7 @@ import {
 	kiroApiRegion,
 	kiroOAuthBaseUrl,
 	kiroOAuthRegion,
+	parseKiroOriginBaseUrl,
 } from "@gajae-code/ai/providers/kiro-api-key";
 import { resolveOpenAIProviderBaseUrl } from "@gajae-code/ai/providers/openai-base-url";
 import { CODEX_BASE_URL } from "@gajae-code/ai/providers/openai-codex/constants";
@@ -8080,17 +8081,26 @@ export class ModelRegistry {
 		};
 	}
 
+	#kiroCredentialType(
+		sessionId?: string,
+		credentialSelector?: AuthCredentialSelector,
+		credentialTypeOverride?: "api_key" | "oauth",
+	): "api_key" | "oauth" | undefined {
+		return (
+			credentialTypeOverride ??
+			this.authStorage.getEffectiveCredentialType("kiro", sessionId, {
+				owner: this.#authStorageConfigOwner,
+				credentialSelector,
+			})
+		);
+	}
+
 	#kiroEffectiveCredentialBaseUrl(
 		sessionId?: string,
 		credentialSelector?: AuthCredentialSelector,
 		credentialTypeOverride?: "api_key" | "oauth",
 	): string | undefined {
-		const credentialType =
-			credentialTypeOverride ??
-			this.authStorage.getEffectiveCredentialType("kiro", sessionId, {
-				owner: this.#authStorageConfigOwner,
-				credentialSelector,
-			});
+		const credentialType = this.#kiroCredentialType(sessionId, credentialSelector, credentialTypeOverride);
 		if (credentialType === "oauth") return kiroOAuthBaseUrl(kiroOAuthRegion());
 		if (credentialType === "api_key") return kiroApiBaseUrl(kiroApiRegion());
 		return undefined;
@@ -9493,16 +9503,38 @@ export class ModelRegistry {
 		try {
 			const { origin, protocol } = new URL(baseUrl);
 			if (protocol !== "https:" && protocol !== "http:") return undefined;
+			const kiroCredentialType =
+				storageProvider === "kiro"
+					? this.#kiroCredentialType(options?.sessionId, options?.credentialSelector, options?.credentialType)
+					: undefined;
+			const baseKiroOrigin =
+				storageProvider === "kiro" && kiroCredentialType === "oauth"
+					? parseKiroOriginBaseUrl(baseUrl)
+					: undefined;
 			for (const model of this.#models) {
 				if (model.provider !== storageProvider) continue;
 				const destination =
 					model.api === "openai-codex-responses" && model.baseUrl === ""
 						? CODEX_BASE_URL
 						: modelCredentialBaseUrl(model);
-				if (storageProvider === "kiro" && isKiroOriginBaseUrl(baseUrl) && isKiroOriginBaseUrl(destination))
-					continue;
-				const url = new URL(destination);
-				if (url.protocol !== protocol || url.origin !== origin) return undefined;
+				// Kiro OAuth lookups normalize any official Kiro origin to the effective OAuth
+				// endpoint. API keys keep the model URL and require an exact origin match.
+				const effectiveDestination =
+					storageProvider === "kiro" && kiroCredentialType === "oauth" && isKiroOriginBaseUrl(destination)
+						? kiroOAuthBaseUrl(kiroOAuthRegion())
+						: destination;
+				const url = new URL(effectiveDestination);
+				if (url.protocol === protocol && url.origin === origin) continue;
+				if (baseKiroOrigin) {
+					const destinationKiroOrigin = parseKiroOriginBaseUrl(effectiveDestination);
+					if (
+						destinationKiroOrigin &&
+						destinationKiroOrigin.region === baseKiroOrigin.region &&
+						destinationKiroOrigin.kind !== baseKiroOrigin.kind
+					)
+						continue;
+				}
+				return undefined;
 			}
 			return baseUrl;
 		} catch {

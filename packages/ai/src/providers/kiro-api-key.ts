@@ -100,51 +100,41 @@ export function kiroOAuthBaseUrl(region: string): string {
 	return `https://codewhisperer.${region}.amazonaws.com/`;
 }
 
-function isRegionDerivedKiroApiBaseUrl(baseUrl: string): boolean {
+export function parseKiroOriginBaseUrl(
+	baseUrl: string | undefined,
+): { kind: "api" | "oauth"; region: string } | undefined {
+	if (typeof baseUrl !== "string") return undefined;
 	try {
 		const url = new URL(baseUrl);
-		const match = /^q\.([a-z0-9-]+)\.amazonaws\.com$/.exec(url.hostname);
-		if (!match) return false;
-		assertAwsRegionLabel(match[1]);
-		return (
-			url.protocol === "https:" &&
-			url.username === "" &&
-			url.password === "" &&
-			url.port === "" &&
-			url.pathname === "/" &&
-			url.search === "" &&
-			url.hash === ""
-		);
+		if (
+			url.protocol !== "https:" ||
+			url.username !== "" ||
+			url.password !== "" ||
+			url.port !== "" ||
+			url.pathname !== "/" ||
+			url.search !== "" ||
+			url.hash !== ""
+		)
+			return undefined;
+		const match = /^(q|codewhisperer)\.([a-z0-9-]+)\.amazonaws\.com$/.exec(url.hostname);
+		if (!match) return undefined;
+		assertAwsRegionLabel(match[2]);
+		return { kind: match[1] === "q" ? "api" : "oauth", region: match[2] };
 	} catch {
-		return false;
+		return undefined;
 	}
 }
 
-export function isKiroOriginBaseUrl(baseUrl: string | undefined): boolean {
-	return (
-		typeof baseUrl === "string" &&
-		(isRegionDerivedKiroApiBaseUrl(baseUrl) || isRegionDerivedKiroOAuthBaseUrl(baseUrl))
-	);
+function isRegionDerivedKiroApiBaseUrl(baseUrl: string): boolean {
+	return parseKiroOriginBaseUrl(baseUrl)?.kind === "api";
 }
 
 function isRegionDerivedKiroOAuthBaseUrl(baseUrl: string): boolean {
-	try {
-		const url = new URL(baseUrl);
-		const match = /^codewhisperer\.([a-z0-9-]+)\.amazonaws\.com$/.exec(url.hostname);
-		if (!match) return false;
-		assertAwsRegionLabel(match[1]);
-		return (
-			url.protocol === "https:" &&
-			url.username === "" &&
-			url.password === "" &&
-			url.port === "" &&
-			url.pathname === "/" &&
-			url.search === "" &&
-			url.hash === ""
-		);
-	} catch {
-		return false;
-	}
+	return parseKiroOriginBaseUrl(baseUrl)?.kind === "oauth";
+}
+
+export function isKiroOriginBaseUrl(baseUrl: string | undefined): boolean {
+	return parseKiroOriginBaseUrl(baseUrl) !== undefined;
 }
 
 export function toKiroModelId(modelId: string): string {

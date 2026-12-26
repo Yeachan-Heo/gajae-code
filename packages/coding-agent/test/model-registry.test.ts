@@ -4768,6 +4768,19 @@ describe("ModelRegistry", () => {
 			try {
 				const apiKeyOrigin = "https://q.eu-west-3.amazonaws.com";
 				const oauthOrigin = "https://codewhisperer.ap-northeast-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiKeyOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "auto", baseUrl: `${apiKeyOrigin}/` }],
+							},
+						},
+					}),
+				);
 				await authStorage.set("kiro", [
 					{ type: "api_key", key: "ksk_explicit_api_key", origin: apiKeyOrigin },
 					{
@@ -4829,6 +4842,132 @@ describe("ModelRegistry", () => {
 				restoreBaseUrl();
 				restoreRegion();
 				restoreApiRegion();
+			}
+		});
+
+		test("rejects a Kiro API-key model destination in another region", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "us-east-1");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				const modelUrl = "https://q.eu-west-3.amazonaws.com/";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-eu-model", baseUrl: modelUrl }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", { type: "api_key", key: "ksk_region_bound", origin: apiOrigin });
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					expect(registry.getError()).toBeUndefined();
+					const model = registry.find("kiro", "kiro-eu-model");
+					expect(model?.baseUrl).toBe(modelUrl);
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "api_key" })).toBeUndefined();
+					await expect(registry.getApiKey(model!)).resolves.toBeUndefined();
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("keeps a Kiro API-key destination when model URLs share its origin", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "us-east-1");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-us-model", baseUrl: `${apiOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", { type: "api_key", key: "ksk_region_bound", origin: apiOrigin });
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "api_key" })).toBe(`${apiOrigin}/`);
+					const model = registry.find("kiro", "kiro-us-model");
+					await expect(registry.getApiKey(model!)).resolves.toBe("ksk_region_bound");
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("allows the Kiro OAuth host pair only for the same region", async () => {
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-oauth-model", baseUrl: `${apiOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", {
+					type: "oauth",
+					access: "oauth-access",
+					refresh: "oauth-refresh",
+					expires: Date.now() + 3_600_000,
+					origin: apiOrigin,
+				});
+				let registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					// The configured q host resolves through the same-region CodeWhisperer endpoint.
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "oauth" })).toBe(`${apiOrigin}/`);
+				} finally {
+					await registry.dispose();
+				}
+				const restoreOtherRegion = setEnvForTest("KIRO_REGION", "eu-west-1");
+				registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					// A different OAuth region would send lookups to a host the q-host credential cannot serve.
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "oauth" })).toBeUndefined();
+				} finally {
+					restoreOtherRegion();
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
 			}
 		});
 	});
