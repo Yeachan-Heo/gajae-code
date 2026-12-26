@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel, type Model } from "@gajae-code/ai/core";
 import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
+import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { TempDir } from "@gajae-code/utils";
 import { $ } from "bun";
 import { Settings } from "../src/config/settings";
@@ -72,11 +73,17 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 											status: "completed",
 											content: [{ type: "output_text", text: "Done.", annotations: [] }],
 										};
-						const response = { id: `resp_${n}`, status: "completed", output: [item] };
+						const output =
+							n === 2
+								? [item, { ...item, id: "vrc_3", call_id: "call_3", start_seconds: 0.5, end_seconds: 1 }]
+								: [item];
+						const response = { id: `resp_${n}`, status: "completed", output };
 						const events = [
 							{ type: "response.created", response: { id: response.id } },
-							{ type: "response.output_item.added", output_index: 0, item },
-							{ type: "response.output_item.done", output_index: 0, item },
+							...output.flatMap((item, output_index) => [
+								{ type: "response.output_item.added", output_index, item },
+								{ type: "response.output_item.done", output_index, item },
+							]),
 							{ type: "response.completed", response },
 						];
 						return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
@@ -84,7 +91,21 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 						});
 					}) as typeof fetch,
 				});
-			await session.prompt("Inspect @demo.mp4");
+			// Both reads arrive together. The second must see the first result before decoding,
+			// not just have its output trimmed during final request serialization.
+			const budgets: VideoMediaBudget[] = [];
+			const unsubscribe = session.agent.subscribe(event => {
+				if (event.type === "tool_execution_start" && event.toolName === "video_read")
+					budgets.push(getVideoMediaBudget(session.messages));
+			});
+			try {
+				await session.prompt("Inspect @demo.mp4");
+			} finally {
+				unsubscribe();
+			}
+			expect(budgets).toHaveLength(3); // metadata, then two reads
+			expect(budgets[2].remainingInlineBytes).toBeLessThan(budgets[1].remainingInlineBytes);
+			expect(budgets[2].remainingAudioBytes).toBeLessThan(budgets[1].remainingAudioBytes);
 			expect(requests).toHaveLength(3);
 			expect(requests[0]).toContain("input_video_reference");
 			expect(requests[0]).not.toContain(file);
@@ -92,8 +113,8 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			expect(JSON.parse(requests[2]).input).toContainEqual(
 				expect.objectContaining({ type: "video_read_call", execution: "client" }),
 			);
-			expect(requests[2]).toContain("data:image/jpeg;base64,");
-			expect(requests[2]).toContain("data:audio/wav;base64,");
+			expect(requests[2].match(/data:image\/jpeg;base64,/g)).toHaveLength(2);
+			expect(requests[2].match(/data:audio\/wav;base64,/g)).toHaveLength(2);
 			await session.setModelTemporary(getBundledModel("openai", "gpt-5-mini")!, undefined, {
 				cause: "temporary-operation",
 				reason: "temporary-cycle",

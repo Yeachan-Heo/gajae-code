@@ -161,6 +161,8 @@ function sanitizeDisplayText(value: unknown, maxLength = 160): string {
  */
 export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoReadToolDetails, Theme> {
 	readonly name = "video_read";
+	// Each decode must see earlier results in session history before spending the remaining media budget.
+	readonly concurrency = "exclusive";
 	readonly approval = "read" as const;
 	readonly label = "Video Read";
 	readonly description = prompt.render(videoReadDescription);

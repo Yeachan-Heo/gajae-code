@@ -1276,7 +1276,7 @@ On Windows, both binaries must support the `fd` input protocol (check `ffprobe -
 
 **Privacy and replay.** Samples and requested extracts **are sent to OpenAI** and can be replayed in later requests. GJC does not upload the original file. Keep it unchanged for follow-up reads; if you edit or replace it, attach it again. Attachments stay scoped to the active branch and transport. Remote compaction can restore a missing reference or preview on the next question. Session history stores local paths, file identities and media blob references; HTML exports omit those private fields and hidden extracts. Disabling `video_read`, blocking images or running in confinement prevents automatic frame sharing. Decoder errors, missing binaries and oversized reads return short diagnostics.
 
-Each native read is limited to 16,384 frames. Images are limited to 50 MiB before encoding, audio URLs to 50 MiB including encoding, and decoded audio to 64 MiB per request. All inline media URLs together, including replay, must stay below 512 MiB.
+Each native read is limited to 16,384 frames. Images are limited to 50 MiB before encoding, audio URLs to 50 MiB including encoding, and decoded audio to 64 MiB per request. All inline media URLs together, including replay, must stay below 512 MiB. When Astra requests several video reads in one turn, GJC runs them one at a time so each decoder accounts for media already returned.
 
 ### Persistent reasoning (`gpt-6.3-astra`)
 

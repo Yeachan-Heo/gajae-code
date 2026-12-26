@@ -3152,6 +3152,7 @@ export const TOOL_CATALOG: Readonly<Record<string, ToolCatalogEntry>> = {
 		"deferrable": false,
 		"loadMode": "essential",
 		"summary": "Inspect metadata, frames, and audio segments from attached videos",
+		"concurrency": "exclusive",
 		"intent": "omit"
 	},
 	"yield": {
