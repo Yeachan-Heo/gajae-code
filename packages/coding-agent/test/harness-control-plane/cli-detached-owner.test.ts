@@ -379,7 +379,7 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		expect(submit.json?.ok).toBe(false);
 		expect((submit.json?.state as Record<string, unknown>).ownerLive).toBe(false);
 		expect((submit.json?.evidence as Record<string, unknown>).accepted).toBe(false);
-		expect((submit.json?.evidence as Record<string, unknown>).reason).toBe("owner-not-live");
+		expect((submit.json?.evidence as Record<string, unknown>).reason).toBe("owner-not-started");
 		expect(submit.json?.nextAllowedActions).toContainEqual({
 			verb: "submit",
 			available: false,
