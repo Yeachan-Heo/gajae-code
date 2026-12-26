@@ -1,5 +1,0 @@
-### Fixed
-
-- SDK queued steer/follow-up submissions that cannot be withdrawn after a preflight refusal now report a distinct `delivery_uncertain` outcome through reconciliation, the control response, and Coordinator retry handling instead of `busy` or a definite rejection, so clients only resend on refusals that left nothing queued. The Coordinator seals a settled host uncertainty in its idempotency receipt so retries, including after the turn ends, replay that uncertainty instead of replacing it with `turn_not_active`. Confirmed preflight-abort withdrawals of custom messages also preserve the original `busy` refusal.
-- Legacy rejected steer reconciliation rows without proof of a pre-send refusal are conservatively migrated to `uncertain` on upgrade so they are never replayed as terminal rejections; newly settled pre-send refusals persist versioned provenance.
-- Pre-admission transition refusals now propagate `admitted:false` through control error responses, clientRef results, Coordinator projections, and ACP error data.

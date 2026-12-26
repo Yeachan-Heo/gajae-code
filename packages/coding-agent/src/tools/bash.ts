@@ -1516,6 +1516,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			sessionCwd: this.session.cwd,
 			sessionAgentDir,
+			settings: this.session.settings,
 		};
 		command = await expandInternalUrls(command, {
 			...internalUrlOptions,
@@ -3428,7 +3429,6 @@ export function createShellRenderer<TArgs>(config: ShellRendererConfig<TArgs>) {
 			};
 		},
 		mergeCallAndResult: true,
-		supportsSettledCall: true,
 		inline: true,
 	};
 }
