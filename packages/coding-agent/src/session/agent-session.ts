@@ -148,10 +148,11 @@ import {
 	isSqliteError,
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
+	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
-	modelSupportsVideoRead,
+	modelSupportsVideoAttachments,
 	modelsAreEqual,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
@@ -620,6 +621,7 @@ import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { prepareCodexVideo } from "../utils/video-read";
 import {
 	buildWorkflowIntentDiff,
 	WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
@@ -17364,7 +17366,8 @@ export class AgentSession {
 			!!tool &&
 			this.#builtinToolIdentities.has(tool) &&
 			(this.#requestedToolNames?.has(tool.name) ?? true) &&
-			modelSupportsVideoRead(model) &&
+			modelSupportsVideoAttachments(model) &&
+			!this.settings.get("images.blockImages") &&
 			!this.sessionManager.isFilesystemConfined()
 		);
 	}
@@ -21202,7 +21205,7 @@ export class AgentSession {
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
-		const videoReferences =
+		let videoReferences =
 			!options?.synthetic &&
 			options?.attribution !== "agent" &&
 			options?.videoReferences?.length &&
@@ -21347,6 +21350,19 @@ export class AgentSession {
 		const deepInterviewUserIntentEpoch =
 			claimsGenuineUserIntent && !this.isStreaming ? this.#claimDeepInterviewUserIntent() : undefined;
 		const cancellationGeneration = this.#promptPreflightCancellationGeneration;
+		if (videoReferences && modelSupportsCodexVideoFrames(this.model)) {
+			const prepared: VideoReferenceContent[] = [];
+			for (const ref of videoReferences) {
+				prepared.push(
+					await this.#awaitPromptPreflight(
+						admissionGeneration,
+						admissionSignal,
+						prepareCodexVideo(ref, admissionSignal),
+					),
+				);
+			}
+			videoReferences = prepared;
+		}
 		const onQueuedAfterAdmission = pending
 			? (message: AgentMessage, cancelQueued: () => boolean): void => {
 					// A predecessor rotates the shared turn signal without cancelling this waiter.
@@ -22202,6 +22218,19 @@ export class AgentSession {
 							},
 							promptMessage.role === "user" && promptMessage.attribution !== "agent" && this.#canAttachVideo(),
 						);
+						if (modelSupportsCodexVideoFrames(this.model)) {
+							for (const mention of fileMentionMessages) {
+								if (mention.role !== "fileMention") continue;
+								for (const file of mention.files) {
+									if (file.video)
+										file.video = await this.#awaitPromptPreflight(
+											generation,
+											preflightSignal,
+											prepareCodexVideo(file.video, preflightSignal),
+										);
+								}
+							}
+						}
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and

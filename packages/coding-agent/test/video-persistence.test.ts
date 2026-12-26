@@ -64,6 +64,25 @@ function videoResultMessage(frames: string[], audio: string, timestamp = 1): Too
 	};
 }
 
+function codexVideoResultMessage(frames: string[], timestamp = 4): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: "call-codex-video",
+		toolName: "video_read",
+		content: [{ type: "text", text: "1 frame" }],
+		providerMetadata: {
+			type: "video_read",
+			execution: "client",
+			codex: true,
+			output: {
+				frames: frames.map((image_url, index) => ({ timestamp_seconds: index, image_url })),
+			},
+		},
+		isError: false,
+		timestamp,
+	};
+}
+
 function historyUserMessage(imageUrl: string, audioUrl: string, smallAudioUrl: string, timestamp = 2): UserMessage {
 	return {
 		role: "user",
@@ -113,6 +132,15 @@ function expectVideoOutput(metadata: ToolResultMessage["providerMetadata"], fram
 	const output = metadata.output as VideoReadMediaWireOutput;
 	expect(output.frames?.map(frame => frame.image_url)).toEqual(frames);
 	expect(output.audio?.audio_url).toBe(audio);
+}
+
+function expectCodexVideoOutput(metadata: ToolResultMessage["providerMetadata"], frames: string[]): void {
+	expect(metadata?.type).toBe("video_read");
+	if (metadata?.type !== "video_read") throw new Error("Expected video_read provider metadata");
+	expect(metadata.codex).toBe(true);
+	const output = metadata.output as VideoReadMediaWireOutput;
+	expect(output.frames?.map(frame => frame.image_url)).toEqual(frames);
+	expect(output.audio).toBeUndefined();
 }
 
 describe("video_read session persistence", () => {
@@ -216,6 +244,158 @@ describe("video_read session persistence", () => {
 			const dump = formatSessionDumpText({ messages: context.messages, model: null, thinkingLevel: null });
 			expect(dump).toContain("### Tool Result: video_read");
 			expectNoMediaLeak(dump, allUrls);
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("externalizes Codex preview frames and restores frame-only codex results across reload", async () => {
+		isolateAgentDir();
+		const root = makeTempDir();
+		const sm = SessionManager.create(root, path.join(root, "sessions"));
+		const userFrame0 = mediaDataUrl("image/jpeg", "codex-user-frame-0");
+		const userFrame1 = mediaDataUrl("image/jpeg", "codex-user-frame-1");
+		const mentionFrame = mediaDataUrl("image/jpeg", "codex-mention-frame");
+		const resultFrame = mediaDataUrl("image/jpeg", "codex-result-frame");
+		const urls = [userFrame0, userFrame1, mentionFrame, resultFrame];
+		const userPreview = {
+			durationSeconds: 12.5,
+			width: 1280,
+			height: 720,
+			frames: [
+				{ timestamp_seconds: 0, image_url: userFrame0 },
+				{ timestamp_seconds: 5, image_url: userFrame1 },
+			],
+		};
+		const mentionPreview = {
+			durationSeconds: 4.25,
+			width: 640,
+			height: 360,
+			frames: [{ timestamp_seconds: 2, image_url: mentionFrame }],
+		};
+		const unavailablePreview = "Codex preview unavailable for this video";
+		const userId = sm.appendMessage({
+			role: "user",
+			content: "codex video",
+			videoReferences: [
+				{
+					type: "video",
+					videoId: "codex-user-video",
+					mimeType: "video/mp4",
+					sourcePath: path.join(root, "codex-user.mp4"),
+					codexPreview: userPreview,
+				},
+				{
+					type: "video",
+					videoId: "codex-unavailable-video",
+					mimeType: "video/mp4",
+					sourcePath: path.join(root, "codex-unavailable.mp4"),
+					codexPreview: unavailablePreview,
+				},
+			],
+			timestamp: 1,
+		});
+		const mentionId = sm.appendMessage({
+			role: "fileMention",
+			files: [
+				{
+					path: "clip.mov",
+					content: "(video, video/quicktime, 2 MB)",
+					video: {
+						type: "video",
+						videoId: "codex-mention-video",
+						mimeType: "video/quicktime",
+						sourcePath: path.join(root, "clip.mov"),
+						codexPreview: mentionPreview,
+					},
+				},
+			],
+			timestamp: 2,
+		});
+		const resultId = sm.appendMessage(codexVideoResultMessage([resultFrame]));
+
+		for (const id of [userId, mentionId, resultId]) {
+			const canonical = JSON.stringify(sm.getCanonicalEntryForTests(id));
+			expect(canonical).toContain("__gjcResidentBlob");
+			expect(canonical).toContain("imageUrl");
+			for (const url of urls) {
+				expect(canonical).not.toContain(url);
+				expect(canonical).not.toContain(dataUrlBase64(url));
+			}
+		}
+
+		await sm.ensureOnDisk();
+		await sm.flush();
+		const sessionFile = sm.getSessionFile();
+		if (!sessionFile) throw new Error("Expected persisted session file");
+		await sm.close();
+
+		const persisted = await Bun.file(sessionFile).text();
+		for (const url of urls) {
+			expect(persisted).not.toContain(url);
+			expect(persisted).not.toContain(dataUrlBase64(url));
+		}
+		expect(persisted).not.toContain("data:image/");
+		expect(persisted).not.toContain("data:audio/");
+		expect(persisted).toContain("blob:sha256:");
+		expect(persisted).toContain('"type":"video_read"');
+		expect(persisted).toContain('"codex":true');
+		expect(persisted).toContain('"codexPreview"');
+		expect(persisted).toContain(unavailablePreview);
+
+		const reopened = await SessionManager.open(sessionFile);
+		try {
+			for (const id of [userId, mentionId, resultId]) {
+				const canonical = JSON.stringify(reopened.getCanonicalEntryForTests(id));
+				expect(canonical).toContain("__gjcResidentBlob");
+				for (const url of urls) expect(canonical).not.toContain(dataUrlBase64(url));
+			}
+
+			const entries = reopened.getEntries();
+			const userEntry = entries.find(
+				(entry): entry is SessionMessageEntry => entry.id === userId && entry.type === "message",
+			);
+			if (userEntry?.message.role !== "user") throw new Error("Expected user entry");
+			expect(userEntry.message.videoReferences?.[0]?.codexPreview).toEqual(userPreview);
+			expect(userEntry.message.videoReferences?.[1]?.codexPreview).toBe(unavailablePreview);
+
+			const mentionEntry = entries.find(
+				(entry): entry is SessionMessageEntry => entry.id === mentionId && entry.type === "message",
+			);
+			if (mentionEntry?.message.role !== "fileMention") throw new Error("Expected file mention entry");
+			expect(mentionEntry.message.files[0]?.video?.codexPreview).toEqual(mentionPreview);
+
+			const resultEntry = entries.find(
+				(entry): entry is SessionMessageEntry => entry.id === resultId && entry.type === "message",
+			);
+			if (resultEntry?.message.role !== "toolResult") throw new Error("Expected codex tool result entry");
+			expectCodexVideoOutput(resultEntry.message.providerMetadata, [resultFrame]);
+
+			const context = reopened.buildSessionContext();
+			const serialized = JSON.stringify(context.messages);
+			for (const url of urls) expect(serialized).toContain(url);
+			expect(serialized).not.toContain("blob:sha256:");
+			expect(serialized).not.toContain("__gjcResidentBlob");
+
+			const contextUser = context.messages.find(message => message.role === "user" && message.timestamp === 1);
+			if (contextUser?.role !== "user") throw new Error("Expected context user message");
+			expect(contextUser.videoReferences?.[0]?.codexPreview).toEqual(userPreview);
+			expect(contextUser.videoReferences?.[1]?.codexPreview).toBe(unavailablePreview);
+
+			const contextMention = context.messages.find(
+				message => message.role === "fileMention" && message.timestamp === 2,
+			);
+			if (contextMention?.role !== "fileMention") throw new Error("Expected context file mention");
+			expect(contextMention.files[0]?.video?.codexPreview).toEqual(mentionPreview);
+
+			const contextResult = context.messages.find(
+				message => message.role === "toolResult" && message.toolCallId === "call-codex-video",
+			);
+			if (contextResult?.role !== "toolResult") throw new Error("Expected context codex result");
+			expectCodexVideoOutput(contextResult.providerMetadata, [resultFrame]);
+
+			const dump = formatSessionDumpText({ messages: context.messages, model: null, thinkingLevel: null });
+			expectNoMediaLeak(dump, urls);
 		} finally {
 			await reopened.close();
 		}

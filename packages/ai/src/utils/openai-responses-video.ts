@@ -115,8 +115,8 @@ function adaptPart(part: Item, budget: VideoMediaBudget, enabled: boolean): Item
  * prior calls and change the budget. Both Responses and remote compaction use this pass.
  * T bridges the installed SDK union (which predates video) and native history records.
  */
-export function finalizeVideoInput<T>(items: T[], enabled: boolean): T[] {
-	if (!enabled && !hasResponsesVideoItems(items)) return items;
+export function finalizeVideoInput<T>(items: T[], enabled: boolean, sampledFrames = false): T[] {
+	if (!enabled && !sampledFrames && !hasResponsesVideoItems(items)) return items;
 	const budget = new VideoMediaBudget();
 	const calls = new Map<string, string>();
 	const degraded = new Set<string>();

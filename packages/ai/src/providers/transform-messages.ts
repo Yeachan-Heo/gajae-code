@@ -237,9 +237,13 @@ export function transformMessages<TApi extends Api>(
 	const latestAssistantIndex = messages.findLastIndex(msg => msg.role === "assistant");
 	// First pass: transform messages (thinking blocks, tool call ID normalization)
 	const transformed = messages.map((msg, index) => {
-		if (!supportsVideo && msg.role === "user" && msg.videoReferences) {
-			const { videoReferences: _refs, ...rest } = msg;
-			return rest;
+		if (msg.role === "user" && msg.videoReferences) {
+			// Sampled previews are private to the Codex transport. They are never native
+			// attachments, even when switching to the API model with the same ID.
+			const { videoReferences, ...rest } = msg;
+			if (!supportsVideo) return rest;
+			const native = videoReferences.filter(ref => ref.codexPreview === undefined);
+			return native.length ? { ...rest, videoReferences: native } : rest;
 		}
 		// User and developer messages pass through unchanged
 		if (msg.role === "user" || msg.role === "developer") {
@@ -248,6 +252,9 @@ export function transformMessages<TApi extends Api>(
 
 		// Handle toolResult messages - normalize toolCallId if we have a mapping
 		if (msg.role === "toolResult") {
+			// The Codex serializer already projected any authorized sampled frames. Other
+			// transports only replay this as an ordinary text function result.
+			if (msg.providerMetadata?.codex) msg = { ...msg, providerMetadata: undefined };
 			const normalizedId = toolCallIdMap.get(msg.toolCallId);
 			if (normalizedId && normalizedId !== msg.toolCallId) {
 				return { ...msg, toolCallId: normalizedId };

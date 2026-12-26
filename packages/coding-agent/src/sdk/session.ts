@@ -27,7 +27,8 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
-	modelSupportsVideoRead,
+	modelSupportsCodexVideoFrames,
+	modelSupportsVideoAttachments,
 	type ProviderSessionState,
 	type ResolvedApiKey,
 	resolveOAuthStorageProvider,
@@ -3784,16 +3785,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Recover only pre-compaction attachments on this leaf. Do not materialize old
 		// tool results, collect sibling IDs, or move a newer video into an earlier turn.
-		const compactedVideos = () => {
+		const attachedVideos = (message: AgentMessage) => {
+			if (message.role === "user") return message.videoReferences ?? [];
+			if (message.role === "fileMention") return message.files.flatMap(file => (file.video ? [file.video] : []));
+			return [];
+		};
+		const compactedVideos = (restorePreviews = false) => {
 			const branch = session.sessionManager.getActivePathEntriesCanonical();
 			const end = branch.findLastIndex(entry => entry.type === "compaction");
 			if (end < 0) return [];
 			return branch.slice(0, end).flatMap(entry => {
 				if (entry.type !== "message") return [];
-				const message = entry.message;
-				if (message.role === "user") return message.videoReferences ?? [];
-				if (message.role === "fileMention") return message.files.flatMap(file => (file.video ? [file.video] : []));
-				return [];
+				const refs = attachedVideos(entry.message);
+				if (!restorePreviews || !refs.some(ref => typeof ref.codexPreview === "object")) return refs;
+				// Canonical entries reference external blobs. Resolve just this attachment,
+				// never the full branch or historical tool-result images.
+				const restored = session.sessionManager.getEntry(entry.id);
+				return restored?.type === "message" ? attachedVideos(restored.message) : [];
 			});
 		};
 
@@ -4199,8 +4207,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
+			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
 			getVideoMessages: () => {
-				if (!modelSupportsVideoRead(session?.model) || session.sessionManager.isFilesystemConfined()) return [];
+				if (
+					!modelSupportsVideoAttachments(session?.model) ||
+					session.sessionManager.isFilesystemConfined() ||
+					settings.get("images.blockImages") ||
+					!session.getActiveToolNames().includes("video_read")
+				)
+					return [];
 				const messages = session.messages;
 				if (!messages.some(message => message.role === "compactionSummary")) return messages;
 				const refs = compactedVideos();
@@ -6281,7 +6296,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
 
 		// Keep the built-in registered for model switches, but out of the active prompt and tools elsewhere.
-		if (!modelSupportsVideoRead(model) || sessionManager.isFilesystemConfined()) {
+		if (
+			!modelSupportsVideoAttachments(model) ||
+			sessionManager.isFilesystemConfined() ||
+			settings.get("images.blockImages")
+		) {
 			initialToolNames = initialToolNames.filter(name => name !== "video_read");
 		}
 
@@ -6323,6 +6342,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Filter out ImageContent from all messages, replacing with text placeholder
 			return converted.map(msg => {
 				if (msg.role === "user" || msg.role === "toolResult") {
+					if (msg.role === "user" && msg.videoReferences) msg = { ...msg, videoReferences: undefined };
+					if (msg.role === "toolResult" && msg.providerMetadata) msg = { ...msg, providerMetadata: undefined };
 					const content = msg.content;
 					if (Array.isArray(content)) {
 						const hasImages = content.some(c => c.type === "image");
@@ -6351,12 +6372,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// The compact endpoint may drop client references. Restore missing IDs on the
 			// first real follow-up, not inside encrypted history or a synthetic reminder.
 			if (
-				modelSupportsVideoRead(session?.model) &&
+				modelSupportsVideoAttachments(session?.model) &&
+				!settings.get("images.blockImages") &&
 				!session.sessionManager.isFilesystemConfined() &&
 				session.getActiveToolNames().includes("video_read")
 			) {
 				const history = messages.findLast(message => message.role === "compactionSummary")?.providerPayload;
-				if (history?.type === "openaiResponsesHistory" && history.provider === "openai") {
+				if (history?.type === "openaiResponsesHistory" && history.provider === session.model?.provider) {
 					const summaryIndex = converted.findIndex(
 						message => message.role === "user" && message.providerPayload === history,
 					);
@@ -6370,8 +6392,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 					if (next?.role === "user" && summaryIndex >= 0) {
 						const retained = submittedVideoIds(history.items);
-						for (const ref of next.videoReferences ?? []) retained.add(ref.videoId);
-						const missing = compactedVideos().filter(ref => !retained.has(ref.videoId));
+						const codex = modelSupportsCodexVideoFrames(session.model);
+						for (const message of converted) {
+							if (message.role === "user")
+								for (const ref of message.videoReferences ?? []) retained.add(ref.videoId);
+						}
+						const missing = compactedVideos(codex).filter(
+							ref => (ref.codexPreview !== undefined) === codex && !retained.has(ref.videoId),
+						);
 						if (missing.length) next.videoReferences = [...(next.videoReferences ?? []), ...missing];
 					}
 				}

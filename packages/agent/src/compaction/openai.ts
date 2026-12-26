@@ -970,7 +970,16 @@ async function requestCodexInlineCompactionWithContext(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	const codexModel = model as Model<"openai-codex-responses">;
 	const serializerOptions = options.sessionId ? { sessionId: options.sessionId } : undefined;
-	const transformedBody = await buildTransformedCodexRequestBody(codexModel, providerContext, serializerOptions);
+	// Retain only text in the remote checkpoint. Projecting sampled frames here would
+	// turn them into portable user images and leak them on export or model switches.
+	const transformedBody = await buildTransformedCodexRequestBody(
+		codexModel,
+		{
+			...providerContext,
+			tools: providerContext.tools?.filter(tool => tool.name !== "video_read"),
+		},
+		serializerOptions,
+	);
 	const toolChars = transformedBody.tools ? JSON.stringify(transformedBody.tools).length : 0;
 	const input = trimOpenAiCompactInput(
 		transformedBody.input as unknown as Array<Record<string, unknown>>,

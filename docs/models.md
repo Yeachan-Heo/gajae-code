@@ -1264,14 +1264,17 @@ Other Anthropic-side compatibility knobs such as `disableAdaptiveThinking` and `
 With `ffprobe` and `ffmpeg` on `PATH`, mention `@recording.mp4` in a prompt inside the workspace, or pass an explicit file argument:
 
 ```sh
+gjc --model openai-codex/gpt-6.3-astra -p @recording.mp4 "What changes between 4 and 6 seconds?"
 gjc --model openai/gpt-6.3-astra -p @recording.mp4 "When does the demo start?"
 ```
 
-GJC sends an opaque video ID, not the full file. Astra can request metadata, frames and audio intervals using [client-side `video_read`](https://developers.openai.com/api/docs/guides/tools-video-understanding). Those extracts **are sent to OpenAI** and can be replayed in later requests. Keep the original file unchanged for follow-up reads. If you edit or replace it, attach it again. After remote compaction, GJC restores missing video IDs on the next user message without resending earlier extracts. Session history stores local paths, file identities and media blob references; HTML exports omit those private fields and hidden extracts. Decoder errors, missing binaries and oversized reads return short diagnostics; try a smaller interval or lower resolution.
+**Codex login (`openai-codex/gpt-6.3-astra`).** The official ChatGPT Codex backend does not accept the native video tool. GJC automatically sends up to eight timestamped JPEG samples as images, not the MP4. For events between samples, Astra can request another interval from the original file through a local `video_read` function (up to 12 frames per read). This mode is visual only: it does not send audio. Short events can be missed; specify the time range of interest. Only the official ChatGPT Codex endpoint for Astra gets these samples.
 
-Only the `openai/gpt-6.3-astra` catalog entry with `compat.supportsVideoRead: true`, `openai-responses` and the default or official `https://api.openai.com` endpoint can use this tool. Setting the flag cannot enable Codex login, Azure, a proxy, or another model. Switching away leaves text summaries instead of forwarding native video items. GJC does not upload the video to the Files API or run server-side reads.
+**OpenAI API (`openai/gpt-6.3-astra`).** GJC sends an opaque video ID. Astra requests metadata, frames and audio intervals using [native client-side `video_read`](https://developers.openai.com/api/docs/guides/tools-video-understanding). This requires `compat.supportsVideoRead: true`, `openai-responses` and the default or official `https://api.openai.com` endpoint. Setting the flag cannot enable the native tool on Codex login, Azure, a proxy, or another model.
 
-Each read is limited to 16,384 frames. Images are limited to 50 MiB before encoding, audio URLs to 50 MiB including encoding, and decoded audio to 64 MiB per request. All inline media URLs together, including replay, must stay below 512 MiB.
+**Privacy and replay.** Samples and requested extracts **are sent to OpenAI** and can be replayed in later requests. GJC does not upload the original file. Keep it unchanged for follow-up reads; if you edit or replace it, attach it again. Attachments stay scoped to the active branch and transport. Remote compaction can restore a missing reference or preview on the next question. Session history stores local paths, file identities and media blob references; HTML exports omit those private fields and hidden extracts. Disabling `video_read`, blocking images or running in confinement prevents automatic frame sharing. Decoder errors, missing binaries and oversized reads return short diagnostics.
+
+Each native read is limited to 16,384 frames. Images are limited to 50 MiB before encoding, audio URLs to 50 MiB including encoding, and decoded audio to 64 MiB per request. All inline media URLs together, including replay, must stay below 512 MiB.
 
 ### Persistent reasoning (`gpt-6.3-astra`)
 

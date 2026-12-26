@@ -407,10 +407,11 @@ export interface ToolSession {
 	getActiveModelString?: () => string | undefined;
 	/**
 	 * Conversation messages used to resolve attached videos and charge inline
-	 * media budget. Wired only for models with native video_read support; returns
-	 * [] elsewhere.
+	 * media budget. Empty outside permitted video sessions.
 	 */
 	getVideoMessages?: () => readonly AgentMessage[];
+	/** Official Codex Astra uses a local frames-only function instead of a native tool. */
+	useCodexVideoFrames?: () => boolean;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;
 	/** Model registry for passing to subagents (avoids re-discovery) */

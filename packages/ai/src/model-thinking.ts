@@ -1401,6 +1401,32 @@ export function modelSupportsVideoRead(model: ApiModel<Api> | null | undefined, 
 	);
 }
 
+/** ChatGPT Codex rejects native video_read. Only this verified route receives sampled images. */
+export function modelSupportsCodexVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
+	if (
+		model?.provider !== "openai-codex" ||
+		model.api !== "openai-codex-responses" ||
+		model.id !== "gpt-6.3-astra" ||
+		(model.wireModelId ?? model.id) !== model.id ||
+		!model.input.includes("image")
+	)
+		return false;
+	if (!model.baseUrl) return true;
+	const url = URL.parse(model.baseUrl);
+	return (
+		url?.origin === "https://chatgpt.com" &&
+		!url.username &&
+		!url.password &&
+		!url.search &&
+		!url.hash &&
+		/^\/backend-api(?:\/codex(?:\/responses)?)?\/*$/.test(url.pathname)
+	);
+}
+
+export function modelSupportsVideoAttachments(model: ApiModel<Api> | null | undefined): boolean {
+	return modelSupportsVideoRead(model) || modelSupportsCodexVideoFrames(model);
+}
+
 /** The endpoints whose operators ship the experimental persistent contract. */
 function isFirstPartyPersistentEndpoint(model: { provider: string; baseUrl?: string }): boolean {
 	const baseUrl = model.baseUrl?.trim();

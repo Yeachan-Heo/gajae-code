@@ -26,6 +26,16 @@ const REATTACH = "The attached video changed or is unavailable. Attach the file 
 const PROBE_FAILED = "The decoder could not inspect this video.";
 const READ_FAILED = "The decoder could not read this interval.";
 const JPEG_PREFIX = "data:image/jpeg;base64,";
+const CODEX_PREVIEW_MAX_FRAMES = 8;
+const CODEX_PREVIEW_MAX_SIDE = 640;
+const CODEX_PREVIEW_MAX_INLINE_BYTES = 4 * 1024 * 1024;
+const CODEX_FOLLOWUP_MAX_FRAMES = 12;
+const CODEX_FOLLOWUP_MAX_SIDE = 1280;
+const CODEX_FOLLOWUP_MAX_INLINE_BYTES = 8 * 1024 * 1024;
+const CODEX_PREVIEW_UNAVAILABLE = "The video preview is unavailable. Attach the video again.";
+const CODEX_FRAMES_ONLY = "The Codex video reader only returns frames.";
+const CODEX_FRAME_LIMIT =
+	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
 // Never let a file masquerade as a playlist, concat script or network stream.
 const INPUT_OPTIONS = [
 	"-protocol_whitelist",
@@ -239,13 +249,15 @@ async function readFrames(
 	end: number,
 	options: VideoReadFrameOptions,
 	remaining: number,
+	// Codex seeks individual samples instead of decoding a whole long recording.
+	singleFrameMaxSide?: number,
 ) {
 	const { fps, crop, size } = options;
 	if (!Number.isFinite(fps) || fps <= 0) throw new VideoDiagnostic("Choose a positive frame rate.");
-	const count = Math.ceil((end - start) * fps);
+	const count = singleFrameMaxSide ? 1 : Math.ceil((end - start) * fps);
 	if (count > MAX_VIDEO_FRAMES || remaining <= 0) throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 	const { width, height } = info.metadata;
-	const filters = [`fps=${fps}:start_time=0:round=near`];
+	const filters = singleFrameMaxSide ? [] : [`fps=${fps}:start_time=0:round=near`];
 	if (info.scalePixels) filters.push(`scale=${width}:${height}:flags=bilinear`);
 	if (crop) {
 		const { x, y, width: w, height: h } = crop;
@@ -270,8 +282,10 @@ async function readFrames(
 		)
 			throw new VideoDiagnostic("Choose positive frame dimensions.");
 		if (!validSize(size.width, size.height)) throw new VideoDiagnostic("Choose smaller frame dimensions.");
-		filters.push(`scale=${size.width}:${size.height}:flags=lanczos`);
 	}
+	const original = size ?? crop ?? info.metadata;
+	const target = singleFrameMaxSide ? (fitWithin(original.width, original.height, singleFrameMaxSide) ?? size) : size;
+	if (target) filters.push(`scale=${target.width}:${target.height}:flags=lanczos`);
 	// mpjpeg supplies an exact Content-length per JPEG. Limit each frame before
 	// allocation, rather than writing an unbounded directory of temporary frames.
 	const frames: NonNullable<VideoReadMediaWireOutput["frames"]> = [];
@@ -291,8 +305,7 @@ async function readFrames(
 			(end - start).toFixed(6),
 			"-map",
 			`0:${info.stream}`,
-			"-vf",
-			filters.join(","),
+			...(filters.length ? ["-vf", filters.join(",")] : []),
 			"-frames:v",
 			String(count),
 			"-c:v",
@@ -332,9 +345,118 @@ async function readFrames(
 			}
 		},
 	);
-	if (jpeg || !frames.length)
+	if (jpeg || (!frames.length && !singleFrameMaxSide))
 		throw new VideoDiagnostic("No complete frame falls inside this interval. Try a wider interval.");
 	return { frames, remaining };
+}
+
+function codexPreviewTimestamps(duration: number, sourceFps: number): number[] {
+	const shortCount = Math.max(1, Math.ceil(duration));
+	if (shortCount <= CODEX_PREVIEW_MAX_FRAMES) {
+		return Array.from({ length: shortCount }, (_, index) => index);
+	}
+	const count = CODEX_PREVIEW_MAX_FRAMES;
+	const fps = Number.isFinite(sourceFps) && sourceFps > 0 ? sourceFps : 1;
+	const margin = Math.min(duration * 0.25, Math.max(1.5 / fps, duration * 0.001, 0.01));
+	const last = Math.max(0, duration - margin);
+	return Array.from({ length: count }, (_, index) => (last * index) / (count - 1));
+}
+
+function fitWithin(width: number, height: number, maxSide: number): { width: number; height: number } | undefined {
+	const longest = Math.max(width, height);
+	if (longest <= maxSide) return undefined;
+	const scale = maxSide / longest;
+	return {
+		width: Math.max(1, Math.round(width * scale)),
+		height: Math.max(1, Math.round(height * scale)),
+	};
+}
+
+async function sampleCodexFrames(
+	input: VideoInput,
+	info: VideoInfo,
+	timestamps: number[],
+	end: number,
+	options: VideoReadFrameOptions,
+	remaining: number,
+	maxSide: number,
+) {
+	const frames: NonNullable<VideoReadMediaWireOutput["frames"]> = [];
+	for (const timestamp of timestamps) {
+		if (timestamp >= end) break;
+		const result = await readFrames(input, info, timestamp, end, options, remaining, maxSide);
+		remaining = result.remaining;
+		frames.push(...result.frames);
+	}
+	if (!frames.length) throw new VideoDiagnostic("No complete frame falls inside this interval. Try a wider interval.");
+	return frames;
+}
+
+/**
+ * Build bounded, aspect-preserving preview frames for the official Codex Astra route,
+ * which rejects native video_read but accepts ordinary image input.
+ */
+export async function prepareCodexVideo(
+	reference: VideoReferenceContent,
+	signal?: AbortSignal,
+): Promise<VideoReferenceContent> {
+	const codexPreview = await withVideo(reference, signal, async (input, info) => {
+		const timestamps = codexPreviewTimestamps(info.metadata.duration_seconds, info.metadata.source_fps ?? 0);
+		const frames = await sampleCodexFrames(
+			input,
+			info,
+			timestamps,
+			info.metadata.duration_seconds,
+			{ fps: 1 },
+			CODEX_PREVIEW_MAX_INLINE_BYTES,
+			CODEX_PREVIEW_MAX_SIDE,
+		);
+		return {
+			durationSeconds: info.metadata.duration_seconds,
+			width: info.metadata.width,
+			height: info.metadata.height,
+			frames,
+		};
+	});
+	return { ...reference, codexPreview };
+}
+
+/** Explicit Codex frames follow-up. Never decodes audio and never resolves model paths. */
+export function readCodexVideoFrames(
+	reference: VideoReferenceContent,
+	request: VideoReadSegmentRequest,
+	options?: VideoReadExecutionOptions,
+): Promise<VideoReadMediaWireOutput | string> {
+	if (options?.signal?.aborted) return Promise.resolve(CANCELLED);
+	const preview = reference.codexPreview;
+	if (preview === undefined) return Promise.resolve(CODEX_PREVIEW_UNAVAILABLE);
+	if (typeof preview === "string") return Promise.resolve(preview);
+	return withVideo(reference, options?.signal, async (input, info) => {
+		const { startSeconds: start, endSeconds: requestedEnd, modalities, frames } = request;
+		if (!Number.isFinite(start) || !Number.isFinite(requestedEnd))
+			throw new VideoDiagnostic("Specify a finite start and end time.");
+		const end = Math.min(requestedEnd, info.metadata.duration_seconds);
+		if (start < 0 || start >= end) throw new VideoDiagnostic("Choose a nonempty interval inside the video.");
+		const wantsFrames = modalities.includes("frames");
+		const wantsAudio = modalities.includes("audio");
+		if (!modalities.length || modalities.length !== Number(wantsFrames) + Number(wantsAudio))
+			throw new VideoDiagnostic("Invalid modalities or frame options.");
+		if (wantsAudio) throw new VideoDiagnostic(CODEX_FRAMES_ONLY);
+		if (!wantsFrames || !frames) throw new VideoDiagnostic("Invalid modalities or frame options.");
+		const { fps } = frames;
+		if (!Number.isFinite(fps) || fps <= 0) throw new VideoDiagnostic("Choose a positive frame rate.");
+		const count = Math.ceil((end - start) * fps);
+		if (count > CODEX_FOLLOWUP_MAX_FRAMES) throw new VideoDiagnostic(CODEX_FRAME_LIMIT);
+		const remaining = Math.min(
+			options?.remainingInlineBytes ?? CODEX_FOLLOWUP_MAX_INLINE_BYTES,
+			CODEX_FOLLOWUP_MAX_INLINE_BYTES,
+		);
+		if (!Number.isFinite(remaining) || remaining <= 0) throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+		const timestamps = Array.from({ length: count }, (_, i) => start + i / fps);
+		return {
+			frames: await sampleCodexFrames(input, info, timestamps, end, frames, remaining, CODEX_FOLLOWUP_MAX_SIDE),
+		};
+	});
 }
 
 async function readAudio(

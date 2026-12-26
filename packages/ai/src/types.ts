@@ -795,6 +795,15 @@ export interface VideoReferenceContent {
 	sourcePath: string;
 	/** Local file identity at attachment time. Required for local decoding, never sent to the provider. */
 	sourceIdentity?: string;
+	/** Private, sampled visual input for Codex Astra only. Never ordinary user images. */
+	codexPreview?:
+		| {
+				durationSeconds: number;
+				width: number;
+				height: number;
+				frames: NonNullable<VideoReadMediaWireOutput["frames"]>;
+		  }
+		| string;
 }
 
 // Responses client media shapes adapted from oh-my-pi (MIT), 180c1f056c8d.
@@ -838,9 +847,13 @@ export interface VideoReadMediaWireOutput {
 	audio?: { start_seconds: number; audio_url: string } | null;
 }
 
-export type ToolResultProviderMetadata =
+export type ToolResultProviderMetadata = (
 	| { type: "video_metadata"; execution: "client"; output: VideoMetadataWireOutput | string }
-	| { type: "video_read"; execution: "client"; output: VideoReadMediaWireOutput | string };
+	| { type: "video_read"; execution: "client"; output: VideoReadMediaWireOutput | string }
+) & {
+	/** An ordinary Codex function result, not a native Responses item. */
+	codex?: true;
+};
 
 export interface ToolCall {
 	type: "toolCall";

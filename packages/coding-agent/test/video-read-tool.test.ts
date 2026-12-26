@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import type { UserMessage } from "@gajae-code/ai";
+import type { UserMessage, VideoReferenceContent } from "@gajae-code/ai";
 import { Settings } from "../src/config/settings";
 import type { Theme } from "../src/modes/theme/theme";
 import type { FileMentionMessage } from "../src/session/messages";
@@ -14,7 +14,7 @@ const fakeTheme = {
 	sep: { dot: "·" },
 } as unknown as Theme;
 
-function createSession(messages: readonly AgentMessage[]): ToolSession {
+function createSession(messages: readonly AgentMessage[], options?: { codexVideoFrames?: boolean }): ToolSession {
 	return {
 		cwd: "/workspace",
 		hasUI: false,
@@ -22,6 +22,26 @@ function createSession(messages: readonly AgentMessage[]): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		getVideoMessages: () => messages,
+		...(options?.codexVideoFrames !== undefined
+			? { useCodexVideoFrames: () => options.codexVideoFrames === true }
+			: {}),
+	};
+}
+
+function createVideoUser(videoId: string, codexPreview?: VideoReferenceContent["codexPreview"]): UserMessage {
+	return {
+		role: "user",
+		content: "",
+		videoReferences: [
+			{
+				type: "video",
+				videoId,
+				mimeType: "video/mp4",
+				sourcePath: `/secret/local/${videoId}.mp4`,
+				...(codexPreview !== undefined ? { codexPreview } : {}),
+			},
+		],
+		timestamp: 1,
 	};
 }
 
@@ -113,6 +133,30 @@ describe("VideoReadTool", () => {
 				frames: { fps: 2, crop: null, size: null },
 			}).success,
 		).toBe(true);
+	});
+
+	test("Codex reads require a Codex attachment and reject path and audio requests", async () => {
+		const messages = [
+			createVideoUser("native"),
+			createVideoUser("clip", { durationSeconds: 4.25, width: 640, height: 360, frames: [] }),
+		];
+		const tool = new VideoReadTool(createSession(messages, { codexVideoFrames: true }));
+		const invalid = await tool.execute("path", { action: "read", video_id: "/secret/local/clip.mp4" });
+		expect(invalid.details?.diagnostic).toContain("Unknown video_id");
+		expect(JSON.stringify(invalid)).not.toContain("/secret");
+		const meta = await tool.execute("meta", { action: "metadata", video_id: "clip" });
+		expect(meta.providerMetadata).toMatchObject({
+			codex: true,
+			type: "video_metadata",
+			output: expect.stringContaining("Attach the file again"),
+		});
+		const audio = await tool.execute("audio", { action: "read", video_id: "clip", modalities: ["audio"] });
+		expect(audio.details?.diagnostic).toContain("Audio is not available");
+		const missing = await tool.execute("missing", { action: "metadata", video_id: "native" });
+		expect(missing.details?.diagnostic).toContain("no Codex preview");
+		const native = new VideoReadTool(createSession(messages));
+		const other = await native.execute("other", { action: "metadata", video_id: "clip" });
+		expect(other.details?.diagnostic).toContain("cannot be used by native");
 	});
 
 	test("renderer shows only sanitized summaries", () => {

@@ -5,7 +5,12 @@ import type { VideoReferenceContent } from "@gajae-code/ai/core";
 import { MAX_VIDEO_FRAMES, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
 import { TempDir } from "@gajae-code/utils/temp";
 import { createVideoReference, videoFileIdentity } from "../src/utils/video";
-import { executeVideoRead, probeVideoReadMetadata } from "../src/utils/video-read";
+import {
+	executeVideoRead,
+	prepareCodexVideo,
+	probeVideoReadMetadata,
+	readCodexVideoFrames,
+} from "../src/utils/video-read";
 
 const hasMediaBinaries = Bun.which("ffmpeg") !== null && Bun.which("ffprobe") !== null;
 
@@ -58,6 +63,8 @@ describe("video_read decoder", () => {
 	let invalidRef: VideoReferenceContent;
 	let playlistRef: VideoReferenceContent;
 	let symlink: VideoReferenceContent;
+	let large: VideoReferenceContent;
+	let long: VideoReferenceContent;
 	async function attach(file: string): Promise<VideoReferenceContent> {
 		const ref = await createVideoReference(file);
 		if (!ref) throw new Error("Failed to attach test clip");
@@ -109,8 +116,36 @@ describe("video_read decoder", () => {
 				"5",
 				silentPath,
 			]);
+			const largePath = path.join(testDir.path(), "large.mp4");
+			const longPath = path.join(testDir.path(), "long.mp4");
+			runFfmpeg([
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc=size=1600x900:rate=2:duration=1",
+				"-an",
+				"-c:v",
+				"mpeg4",
+				"-q:v",
+				"5",
+				largePath,
+			]);
+			runFfmpeg([
+				"-f",
+				"lavfi",
+				"-i",
+				"testsrc=size=160x90:rate=2:duration=12",
+				"-an",
+				"-c:v",
+				"mpeg4",
+				"-q:v",
+				"5",
+				longPath,
+			]);
 			video = await attach(videoPath);
 			silent = await attach(silentPath);
+			large = await attach(largePath);
+			long = await attach(longPath);
 			if (process.platform !== "win32") {
 				await fsp.copyFile(videoPath, symlinkPath);
 				symlink = await attach(symlinkPath);
@@ -441,6 +476,180 @@ describe("video_read decoder", () => {
 			});
 			if (typeof result === "string") throw new Error(result);
 			expect(result.frames?.map(frame => Number(frame.timestamp_seconds.toFixed(2)))).toEqual([0.2, 0.4, 0.6]);
+		});
+
+		describe("Codex Astra sampled frames", () => {
+			it("prepares bounded 1 fps previews without upscaling or mutating the reference", async () => {
+				const prepared = await prepareCodexVideo(video);
+				expect(prepared).not.toBe(video);
+				expect(video.codexPreview).toBeUndefined();
+				if (!prepared.codexPreview || typeof prepared.codexPreview === "string") {
+					throw new Error("Expected a prepared Codex preview");
+				}
+				const preview = prepared.codexPreview;
+				expect(preview.durationSeconds).toBeGreaterThan(0.8);
+				expect(preview.width).toBe(64);
+				expect(preview.height).toBe(48);
+				expect(preview.frames.length).toBeGreaterThanOrEqual(1);
+				expect(preview.frames.length).toBeLessThanOrEqual(8);
+				expect(preview.frames[0]!.timestamp_seconds).toBe(0);
+				for (const frame of preview.frames) {
+					expect(jpegDimensionsFromBase64(frame.image_url)).toEqual({ width: 64, height: 48 });
+				}
+				for (let index = 1; index < preview.frames.length; index++) {
+					expect(
+						preview.frames[index]!.timestamp_seconds - preview.frames[index - 1]!.timestamp_seconds,
+					).toBeCloseTo(1, 5);
+				}
+				const totalBytes = preview.frames.reduce((sum, frame) => sum + frame.image_url.length, 0);
+				expect(totalBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+			});
+
+			it("uniformly samples long previews up to 8 frames including late scenes", async () => {
+				const prepared = await prepareCodexVideo(long);
+				if (!prepared.codexPreview || typeof prepared.codexPreview === "string") {
+					throw new Error("Expected a prepared Codex preview");
+				}
+				const preview = prepared.codexPreview;
+				expect(preview.frames.length).toBe(8);
+				const timestamps = preview.frames.map(frame => frame.timestamp_seconds);
+				expect(timestamps[0]).toBe(0);
+				expect(timestamps[7]!).toBeGreaterThan(preview.durationSeconds * 0.8);
+				expect(timestamps[7]!).toBeLessThan(preview.durationSeconds);
+				const firstGap = timestamps[1]! - timestamps[0]!;
+				for (let index = 1; index < timestamps.length; index++) {
+					expect(timestamps[index]! - timestamps[index - 1]!).toBeCloseTo(firstGap, 3);
+				}
+				for (const frame of preview.frames) {
+					expect(jpegDimensionsFromBase64(frame.image_url)).toEqual({ width: 160, height: 90 });
+				}
+				const totalBytes = preview.frames.reduce((sum, frame) => sum + frame.image_url.length, 0);
+				expect(totalBytes).toBeLessThanOrEqual(4 * 1024 * 1024);
+			});
+
+			it("caps previews at 640 and follow-ups at 1280 while preserving aspect", async () => {
+				const prepared = await prepareCodexVideo(large);
+				if (!prepared.codexPreview || typeof prepared.codexPreview === "string") {
+					throw new Error("Expected a prepared Codex preview");
+				}
+				expect(prepared.codexPreview.width).toBe(1600);
+				expect(prepared.codexPreview.height).toBe(900);
+				expect(jpegDimensionsFromBase64(prepared.codexPreview.frames[0]!.image_url)).toEqual({
+					width: 640,
+					height: 360,
+				});
+
+				const capped = await readCodexVideoFrames(prepared, {
+					startSeconds: 0,
+					endSeconds: 0.5,
+					modalities: ["frames"],
+					frames: { fps: 1 },
+				});
+				if (typeof capped === "string") throw new Error(capped);
+				expect(capped.frames?.length).toBe(1);
+				expect(capped.audio).toBeUndefined();
+				expect(jpegDimensionsFromBase64(capped.frames![0]!.image_url)).toEqual({ width: 1280, height: 720 });
+
+				const smaller = await readCodexVideoFrames(prepared, {
+					startSeconds: 0,
+					endSeconds: 0.5,
+					modalities: ["frames"],
+					frames: { fps: 1, size: { width: 320, height: 180 } },
+				});
+				if (typeof smaller === "string") throw new Error(smaller);
+				expect(jpegDimensionsFromBase64(smaller.frames![0]!.image_url)).toEqual({ width: 320, height: 180 });
+
+				const clamped = await readCodexVideoFrames(prepared, {
+					startSeconds: 0,
+					endSeconds: 0.5,
+					modalities: ["frames"],
+					frames: { fps: 1, size: { width: 2560, height: 1440 } },
+				});
+				if (typeof clamped === "string") throw new Error(clamped);
+				expect(jpegDimensionsFromBase64(clamped.frames![0]!.image_url)).toEqual({ width: 1280, height: 720 });
+			});
+
+			it("respects fps, accurate offsets for single short intervals, and crop", async () => {
+				const prepared = await prepareCodexVideo(video);
+				const offset = await readCodexVideoFrames(prepared, {
+					startSeconds: 0.4,
+					endSeconds: 0.5,
+					modalities: ["frames"],
+					frames: { fps: 10 },
+				});
+				if (typeof offset === "string") throw new Error(offset);
+				expect(offset.frames?.length).toBe(1);
+				expect(offset.frames![0]!.timestamp_seconds).toBeCloseTo(0.4, 5);
+
+				const rate = await readCodexVideoFrames(prepared, {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"],
+					frames: { fps: 3 },
+				});
+				if (typeof rate === "string") throw new Error(rate);
+				expect(rate.frames?.length).toBe(3);
+				expect(rate.frames?.map(frame => Number(frame.timestamp_seconds.toFixed(2)))).toEqual([0, 0.33, 0.67]);
+
+				const cropped = await readCodexVideoFrames(prepared, {
+					startSeconds: 0,
+					endSeconds: 0.5,
+					modalities: ["frames"],
+					frames: { fps: 1, crop: { x: 8, y: 6, width: 32, height: 24 }, size: { width: 16, height: 12 } },
+				});
+				if (typeof cropped === "string") throw new Error(cropped);
+				expect(jpegDimensionsFromBase64(cropped.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
+			});
+
+			it("enforces the 12-frame cap, inline budget, frames-only modality, and preview gate", async () => {
+				const prepared = await prepareCodexVideo(video);
+				const request = {
+					startSeconds: 0,
+					endSeconds: 1,
+					modalities: ["frames"] as const,
+					frames: { fps: 1 },
+				};
+				const tooMany = await readCodexVideoFrames(prepared, { ...request, frames: { fps: 13 } });
+				expect(typeof tooMany).toBe("string");
+				expect(tooMany as string).toContain("12");
+				await expect(readCodexVideoFrames(prepared, request, { remainingInlineBytes: 100 })).resolves.toBe(
+					VIDEO_LIMIT_DIAGNOSTIC,
+				);
+				const audio = await readCodexVideoFrames(prepared, {
+					...request,
+					modalities: ["frames", "audio"],
+				});
+				expect(typeof audio).toBe("string");
+				expect(audio as string).not.toContain(testDir.path());
+				await expect(readCodexVideoFrames(video, request)).resolves.toBe(
+					"The video preview is unavailable. Attach the video again.",
+				);
+				await expect(
+					readCodexVideoFrames({ ...prepared, codexPreview: "The preview failed safely." }, request),
+				).resolves.toBe("The preview failed safely.");
+			});
+
+			it("handles cancellation and sanitized preview diagnostics", async () => {
+				const controller = new AbortController();
+				controller.abort();
+				const cancelled = await prepareCodexVideo(video, controller.signal);
+				expect(cancelled.codexPreview).toBe("The video read was cancelled.");
+				expect(video.codexPreview).toBeUndefined();
+				const prepared = await prepareCodexVideo(video);
+				await expect(
+					readCodexVideoFrames(
+						prepared,
+						{ startSeconds: 0, endSeconds: 0.5, modalities: ["frames"], frames: { fps: 1 } },
+						{ signal: controller.signal },
+					),
+				).resolves.toBe("The video read was cancelled.");
+				const missing = await prepareCodexVideo({
+					...invalidRef,
+					sourcePath: path.join(testDir.path(), "missing.mp4"),
+				});
+				expect(typeof missing.codexPreview).toBe("string");
+				expect(missing.codexPreview as string).not.toContain(testDir.path());
+			});
 		});
 	});
 });
