@@ -96,8 +96,7 @@ describe("G007 teardown red-team: waitForProjectLoaded abort listener lifecycle 
 	});
 
 	it("resolves without listener churn when no signal is provided", async () => {
-		await waitForProjectLoaded(lspClient(Promise.resolve()));
-		expect(true).toBe(true);
+		await expect(waitForProjectLoaded(lspClient(Promise.resolve()))).resolves.toBeUndefined();
 	});
 
 	it("does not accumulate listeners across repeated calls on the same signal", async () => {

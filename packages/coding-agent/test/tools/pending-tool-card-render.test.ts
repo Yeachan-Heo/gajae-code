@@ -252,6 +252,57 @@ describe("pending tool card rendering", () => {
 		expect(text).toContain("command-0");
 	});
 
+	it("does not reuse a pending preview floor captured at a different width", async () => {
+		await getUiTheme();
+		const uiStub = { requestRender() {} } as unknown as TUI;
+		const command = `printf ${"wrapped-command-".repeat(20)}`;
+		const component = new ToolExecutionComponent("bash", { command }, {}, undefined, uiStub);
+		const narrowPending = component.renderTranscriptStatus(40, component.render(40));
+		expect(narrowPending.length).toBeGreaterThan(5);
+		component.updateResult({ content: [{ type: "text", text: "live" }] }, true);
+		const widePreview = component.renderTranscriptStatus(100, component.render(100));
+		expect(widePreview.length).toBeLessThan(narrowPending.length);
+		expect(widePreview.at(-1)).toContain(themeModule.theme.boxSharp.bottomLeft);
+	});
+
+	it("prioritizes streaming output over timeout metadata in two-slot previews", async () => {
+		await getUiTheme();
+		const uiStub = {
+			requestRender() {},
+			getLiveTranscriptRowBudget: () => 5,
+		} as unknown as TUI;
+		const component = new ToolExecutionComponent(
+			"bash",
+			{ command: "printf live", timeout: 30 },
+			{},
+			undefined,
+			uiStub,
+		);
+		component.renderTranscriptStatus(80, component.render(80));
+		component.updateResult({ content: [{ type: "text", text: "live" }], details: { timeoutSeconds: 30 } }, true);
+		const preview = Bun.stripANSI(component.renderTranscriptStatus(80, component.render(80)).join("\n"));
+		expect(preview).toContain("live");
+		expect(preview).not.toContain("Timeout");
+	});
+
+	it("normalizes control characters in the pending write path", async () => {
+		await getUiTheme();
+		const uiStub = { requestRender() {} } as unknown as TUI;
+		const component = new ToolExecutionComponent(
+			"write",
+			{ file_path: "notes/tab\tline\n\u202eevil.txt", content: "value" },
+			{},
+			undefined,
+			uiStub,
+		);
+		const pending = component.renderTranscriptStatus(80, component.render(80));
+		const pendingText = Bun.stripANSI(pending.join("\n"));
+		expect(pendingText).not.toContain("\u202e");
+		expect(pendingText).toContain("notes/tab line evil.txt");
+		component.updateResult({ content: [], details: {} }, false);
+		expect(pending.length).toBe(component.render(80).length);
+	});
+
 	it("keeps the latest eval output in a narrow one-slot preview", async () => {
 		await getUiTheme();
 		const uiStub = { requestRender() {} } as unknown as TUI;
@@ -282,6 +333,53 @@ describe("pending tool card rendering", () => {
 		);
 		const preview = Bun.stripANSI(component.renderTranscriptStatus(36, component.render(36)).join("\n"));
 		expect(preview).toContain("eval-11");
+	});
+
+	it("renders a boxed ellipsis row when a streaming card clips its middle", async () => {
+		const uiTheme = await getUiTheme();
+		const uiStub = { requestRender() {} } as unknown as TUI;
+		const command = `printf ${"wide-command-".repeat(8)}`;
+		const component = new ToolExecutionComponent("bash", { command }, {}, undefined, uiStub);
+		component.renderTranscriptStatus(40, component.render(40));
+		component.updateResult(
+			{
+				content: [
+					{
+						type: "text",
+						text: Array.from({ length: 20 }, (_, index) => `output-${index}`).join("\n"),
+					},
+				],
+			},
+			true,
+		);
+		const preview = component.renderTranscriptStatus(40, component.render(40));
+		const ellipsisRow = preview.find(line => Bun.stripANSI(line).includes("…"));
+		expect(ellipsisRow).toBeDefined();
+		expect(Bun.stripANSI(ellipsisRow!).split(uiTheme.boxSharp.vertical).length - 1).toBeGreaterThanOrEqual(2);
+		expect(Bun.stripANSI(preview.join("\n"))).toContain("output-19");
+	});
+
+	it("does not keep an empty-argument floor when eval args update before the first partial", async () => {
+		const uiTheme = await getUiTheme();
+		const uiStub = { requestRender() {} } as unknown as TUI;
+		const component = new ToolExecutionComponent("eval", {}, {}, undefined, uiStub);
+		component.renderTranscriptStatus(80, component.render(80));
+		component.updateArgs({ cells: [{ language: "py", code: "value = 1" }] });
+		component.setArgsComplete();
+		component.updateResult(
+			{
+				content: [],
+				details: {
+					cells: [{ index: 0, code: "value = 1", language: "py", output: "live-output", status: "running" }],
+				},
+			},
+			true,
+		);
+		const preview = component.renderTranscriptStatus(80, component.render(80));
+		const text = Bun.stripANSI(preview.join("\n"));
+		expect(preview.length).toBeGreaterThan(2);
+		expect(text).toContain("live-output");
+		expect(text).toContain(uiTheme.boxSharp.bottomLeft);
 	});
 
 	it("keeps expanded pending edit preview rows", async () => {

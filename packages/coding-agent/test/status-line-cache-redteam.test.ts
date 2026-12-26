@@ -349,11 +349,14 @@ describe("StatusLineComponent cache red-team coverage", () => {
 		spyOn(git.head, "resolveSync").mockImplementation(() => refHead("feature/mutation"));
 		const component = makeComponent();
 		const original = component.render(160);
+		const afterFirst = component.getCacheStatsForTest();
 		const expected = [...original];
 		original.splice(0, original.length, "CORRUPTED");
 		const rerendered = component.render(160);
+		const afterSecond = component.getCacheStatsForTest();
 		expect(rerendered).toEqual(expected);
 		expect(rerendered).not.toContain("CORRUPTED");
+		expect(afterSecond.rowHits).toBe(afterFirst.rowHits + 1);
 	});
 
 	it("does not freeze time-based animation-like segments behind the rendered-row cache", () => {
