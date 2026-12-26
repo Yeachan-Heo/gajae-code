@@ -33,6 +33,7 @@ export type {
 	SessionAgentModelRole,
 	TrackedSendUserMessageOptions,
 } from "../session/agent-session";
+export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
 export { getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
@@ -42,6 +43,7 @@ export {
 	type SessionOwnerHolder,
 	type SessionOwnerProbe,
 	type SessionOwnerSurface,
+	SessionOwnershipError,
 	type SessionOwnerUnknownReason,
 } from "../session/session-ownership";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
