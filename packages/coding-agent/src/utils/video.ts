@@ -5,6 +5,7 @@
  * canonical source path). The video bytes stay on disk until a request that
  * supports native video reads asks for them.
  */
+import type * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
@@ -18,6 +19,11 @@ const VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".avi": "video/x-msvideo",
 	".wmv": "video/x-ms-wmv",
 };
+
+/** Preserve full-width device, inode and timestamps across JSONL round trips. */
+export function videoFileIdentity(stat: nodeFs.BigIntStats): string {
+	return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
 
 /** Container MIME for a video path, or undefined for a non-video path. */
 export function videoMimeType(filePath: string): string | undefined {
@@ -40,17 +46,14 @@ export async function createVideoReference(filePath: string): Promise<VideoRefer
 	const mimeType = videoMimeType(sourcePath);
 	if (!mimeType) return undefined;
 
-	try {
-		const stat = await fs.stat(sourcePath);
-		if (!stat.isFile()) return undefined;
-	} catch {
-		return undefined;
-	}
+	const stat = await fs.lstat(sourcePath, { bigint: true }).catch(() => undefined);
+	if (!stat?.isFile()) return undefined;
 
 	return {
 		type: "video",
 		videoId: crypto.randomUUID(),
 		mimeType,
 		sourcePath,
+		sourceIdentity: videoFileIdentity(stat),
 	};
 }

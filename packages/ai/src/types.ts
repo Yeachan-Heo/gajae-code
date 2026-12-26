@@ -793,6 +793,8 @@ export interface VideoReferenceContent {
 	videoId: string;
 	mimeType: string;
 	sourcePath: string;
+	/** Local file identity at attachment time. Required for local decoding, never sent to the provider. */
+	sourceIdentity?: string;
 }
 
 // Responses client media shapes adapted from oh-my-pi (MIT), 180c1f056c8d.

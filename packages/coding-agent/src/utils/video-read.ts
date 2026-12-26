@@ -4,7 +4,12 @@
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { VideoMetadataWireOutput, VideoReadFrameOptions, VideoReadMediaWireOutput } from "@gajae-code/ai/core";
+import type {
+	VideoMetadataWireOutput,
+	VideoReadFrameOptions,
+	VideoReadMediaWireOutput,
+	VideoReferenceContent,
+} from "@gajae-code/ai/core";
 import {
 	MAX_VIDEO_FRAMES,
 	MAX_VIDEO_INLINE_BYTES,
@@ -13,9 +18,11 @@ import {
 } from "@gajae-code/ai/video-limits";
 import { TempDir } from "@gajae-code/utils/temp";
 import { $which } from "@gajae-code/utils/which";
+import { videoFileIdentity } from "./video";
 
 const AUDIO_RATE = 24_000;
 const CANCELLED = "The video read was cancelled.";
+const REATTACH = "The attached video changed or is unavailable. Attach the file again.";
 const PROBE_FAILED = "The decoder could not inspect this video.";
 const READ_FAILED = "The decoder could not read this interval.";
 const JPEG_PREFIX = "data:image/jpeg;base64,";
@@ -70,7 +77,7 @@ export interface VideoReadExecutionOptions {
 }
 
 async function withVideo<T>(
-	file: string,
+	{ sourcePath: file, sourceIdentity }: VideoReferenceContent,
 	signal: AbortSignal | undefined,
 	run: (input: VideoInput, info: VideoInfo) => Promise<T>,
 ): Promise<T | string> {
@@ -78,21 +85,31 @@ async function withVideo<T>(
 	let handle: fs.FileHandle | undefined;
 	try {
 		// Attachments already store canonical paths. Do not follow a replacement symlink.
-		if (!path.isAbsolute(file) || (await fs.realpath(file)) !== file) return PROBE_FAILED;
+		if (!sourceIdentity || !path.isAbsolute(file) || (await fs.realpath(file)) !== file) return REATTACH;
 		const { constants } = nodeFs;
 		const flags = process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK;
 		handle = await fs.open(file, constants.O_RDONLY | flags);
-		const stat = await handle.stat();
-		if (!stat.isFile() || !stat.size || (await fs.realpath(file)) !== file) return PROBE_FAILED;
+		const stat = await handle.stat({ bigint: true });
+		if (
+			!stat.isFile() ||
+			!stat.size ||
+			videoFileIdentity(stat) !== sourceIdentity ||
+			(await fs.realpath(file)) !== file
+		)
+			return REATTACH;
 		// On POSIX reuse the same open file for inspection and both extraction passes.
 		const arg = process.platform === "win32" ? file : process.platform === "linux" ? "/proc/self/fd/0" : "/dev/fd/0";
 		const input = { arg, fd: handle.fd, signal };
 		const info = await probe(input);
 		const output = await run(input, info);
+		// Discard media if a writer modified the file during the decode. Windows opens by path.
+		const after =
+			process.platform === "win32" ? await fs.lstat(file, { bigint: true }) : await handle.stat({ bigint: true });
+		if (videoFileIdentity(after) !== sourceIdentity) return REATTACH;
 		return signal?.aborted ? CANCELLED : output;
 	} catch (error) {
 		if (signal?.aborted) return CANCELLED;
-		return error instanceof VideoDiagnostic ? error.message : PROBE_FAILED;
+		return error instanceof VideoDiagnostic ? error.message : handle ? PROBE_FAILED : REATTACH;
 	} finally {
 		await handle?.close().catch(() => {});
 	}
@@ -203,10 +220,10 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 }
 
 export function probeVideoReadMetadata(
-	absolutePath: string,
+	reference: VideoReferenceContent,
 	signal?: AbortSignal,
 ): Promise<VideoMetadataWireOutput | string> {
-	return withVideo(absolutePath, signal, async (_input, info) => info.metadata);
+	return withVideo(reference, signal, async (_input, info) => info.metadata);
 }
 
 async function readFrames(
@@ -366,11 +383,11 @@ async function readAudio(
 }
 
 export function executeVideoRead(
-	absolutePath: string,
+	reference: VideoReferenceContent,
 	request: VideoReadSegmentRequest,
 	options?: VideoReadExecutionOptions,
 ): Promise<VideoReadMediaWireOutput | string> {
-	return withVideo(absolutePath, options?.signal, async (input, info) => {
+	return withVideo(reference, options?.signal, async (input, info) => {
 		const { startSeconds: start, endSeconds: requestedEnd, modalities, frames } = request;
 		if (!Number.isFinite(start) || !Number.isFinite(requestedEnd))
 			throw new VideoDiagnostic("Specify a finite start and end time.");

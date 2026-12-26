@@ -215,10 +215,9 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 				providerMetadata,
 			};
 		}
-		const resolvedPath = reference.sourcePath;
 
 		if (params.action === "metadata") {
-			const output = await probeVideoReadMetadata(resolvedPath, signal);
+			const output = await probeVideoReadMetadata(reference, signal);
 			const summary =
 				typeof output === "string"
 					? output
@@ -240,7 +239,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 
 		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages);
 		const output = await executeVideoRead(
-			resolvedPath,
+			reference,
 			{
 				startSeconds: params.start_seconds ?? Number.NaN,
 				endSeconds: params.end_seconds ?? Number.NaN,
