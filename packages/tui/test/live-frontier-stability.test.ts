@@ -76,6 +76,68 @@ async function exercise(isProcessTerminal: boolean, rebuild: boolean, prefix: st
 }
 
 describe("live transcript after a rewind", () => {
+	for (const backed of [true, false]) {
+		it(
+			backed
+				? "keeps the overlay above the contracted card"
+				: "does not admit a transient frame by paging back to live",
+			async () => {
+				const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+				const tui = new TUI(term);
+				const pinned = { render: () => footer, invalidate() {} };
+				const history = rows("old", 60);
+				let output: string[] = [];
+				let settled = true;
+				tui.addChild({ render: () => history, invalidate() {} });
+				tui.addChild({
+					render: () => output,
+					isTranscriptSettled: () => settled,
+					...(backed ? { renderTranscriptStatus: () => output } : {}),
+					invalidate() {},
+				});
+				tui.addChild(pinned);
+				tui.setBottomPinnedComponent(pinned);
+				const paint = async () => {
+					tui.requestRender();
+					await term.waitForRender();
+				};
+				try {
+					tui.start();
+					await term.waitForRender();
+					settled = false;
+					output = rows("running", 10);
+					await paint();
+					if (!backed) {
+						expect(tui.scrollViewportPages(-1)).toBe(true);
+						expect(tui.followLiveViewport()).toBe(true);
+					}
+					output = rows("done", 2);
+					await paint();
+					if (backed) {
+						const overlay = tui.showOverlay({ render: () => ["overlay"], invalidate() {} }, { anchor: "center" });
+						await paint();
+						expect(term.getViewport().join("\n")).toContain("overlay");
+						overlay.hide();
+					}
+					settled = true;
+					await paint();
+					settled = false;
+					output = [...output, ...rows("next", 10)];
+					await paint();
+					settled = true;
+					await paint();
+					expect(
+						term
+							.getScrollBuffer()
+							.map(row => row.trimEnd())
+							.filter(row => row.startsWith("old-")),
+					).toEqual(history);
+				} finally {
+					tui.stop();
+				}
+			},
+		);
+	}
 	for (const isProcessTerminal of [false, true]) {
 		for (const rebuild of [false, true]) {
 			for (const prefix of ["old", "new"]) {
