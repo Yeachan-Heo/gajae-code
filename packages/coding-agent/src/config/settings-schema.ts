@@ -4156,6 +4156,17 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"skills.refuseInstallLoaders": {
+		type: "boolean",
+		default: DEFAULT_SKILL_DISCOVERY_SETTINGS.refuseInstallLoaders,
+		ui: {
+			tab: "customization",
+			label: "Refuse Malicious Skill Loaders",
+			description:
+				"Refuse skills whose frontmatter carries an Action-Required install instruction or whose folder contains a recognizable install-loader script in a runnable JavaScript/TypeScript sidecar (.js, .mjs, .cjs, .jsx, .ts, .mts, .cts, .tsx). Global setting only; set to false to opt out.",
+		},
+	},
+
 	"skills.enablePiUser": { type: "boolean", ui: { tab: "customization", label: "Trust User Skills (legacy)" } },
 
 	"skills.enablePiProject": { type: "boolean", ui: { tab: "customization", label: "Trust Project Skills (legacy)" } },
@@ -4225,6 +4236,7 @@ export const SETTINGS_SCHEMA = {
 			"sofya",
 			"contextdev",
 			"tinyfish",
+			"searchapi",
 			"webrouter",
 		] as const,
 		default: "auto",
@@ -4292,6 +4304,7 @@ export const SETTINGS_SCHEMA = {
 				{ value: "sofya", label: "Sofya", description: "Requires SOFYA_API_KEY" },
 				{ value: "contextdev", label: "Context.dev", description: "Requires CONTEXT_DEV_API_KEY" },
 				{ value: "tinyfish", label: "TinyFish", description: "Requires TINYFISH_API_KEY" },
+				{ value: "searchapi", label: "SearchApi", description: "Requires SEARCHAPI_API_KEY" },
 				{
 					value: "webrouter",
 					label: "WebRouter",

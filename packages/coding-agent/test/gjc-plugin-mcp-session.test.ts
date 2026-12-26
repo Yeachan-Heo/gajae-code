@@ -9,12 +9,16 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { installGjcBundle } from "../src/extensibility/gjc-plugins";
-import { buildPluginMcpConfigs } from "../src/extensibility/gjc-plugins/runtime-adapters";
+import {
+	buildPluginMcpConfigs,
+	renderAlwaysOnSystemAppendices,
+} from "../src/extensibility/gjc-plugins/runtime-adapters";
 import { MCPManager } from "../src/runtime-mcp";
 import * as mcpClient from "../src/runtime-mcp/client";
 
 const fixturesRoot = path.join(import.meta.dir, "fixtures", "gjc-plugins");
 const mcpBundle = path.join(fixturesRoot, "valid-mcp-bundle");
+const sixSurfaceBundle = path.join(fixturesRoot, "valid-six-surface-bundle");
 const tempDirs: string[] = [];
 const originalAgentDir = getAgentDir();
 let agentDir: string;
@@ -416,5 +420,85 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 		expect(callerManager.getConnectedServers()).toContain("domain_docs");
 		await callerManager.disconnectAll();
 		expect(callerManager.getConnectedServers()).toEqual([]);
+	}, 30_000);
+
+	test("buildPluginMcpConfigs excludes project-scope MCP while preserving user-scope MCP at the same cwd", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-exclude-project-"));
+		const userSource = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-user-source-"));
+		const projectSource = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-project-source-"));
+		tempDirs.push(cwd, userSource, projectSource);
+
+		const userUrl = "https://8.8.8.8/mcp";
+		const projectUrl = "https://8.8.4.4/mcp";
+		fs.writeFileSync(
+			path.join(userSource, "gajae-plugin.json"),
+			JSON.stringify({
+				kind: "gajae-code-plugin",
+				name: "user-mcp-bundle",
+				version: "1.0.0",
+				mcps: [{ name: "domain_docs", transport: "http", url: userUrl }],
+			}),
+		);
+		fs.writeFileSync(
+			path.join(projectSource, "gajae-plugin.json"),
+			JSON.stringify({
+				kind: "gajae-code-plugin",
+				name: "project-mcp-bundle",
+				version: "1.0.0",
+				mcps: [{ name: "project_docs", transport: "http", url: projectUrl }],
+			}),
+		);
+		const userInstall = await installGjcBundle({ cwd }, "user", userSource);
+		expect(userInstall.ok).toBe(true);
+		const projectInstall = await installGjcBundle({ cwd }, "project", projectSource);
+		expect(projectInstall.ok).toBe(true);
+
+		const excluded = await buildPluginMcpConfigs({ cwd, excludeProjectScope: true });
+		expect(Object.keys(excluded.configs)).toEqual(["domain_docs"]);
+		expect(excluded.configs.domain_docs).toMatchObject({ type: "http", url: userUrl });
+		const defaults = await buildPluginMcpConfigs({ cwd });
+		expect(Object.keys(defaults.configs).sort()).toEqual(["domain_docs", "project_docs"]);
+		expect(defaults.configs.domain_docs).toMatchObject({ type: "http", url: userUrl });
+		expect(defaults.configs.project_docs).toMatchObject({ type: "http", url: projectUrl });
+		const excludedAgain = await buildPluginMcpConfigs({ cwd, excludeProjectScope: true });
+		expect(Object.keys(excludedAgain.configs)).toEqual(["domain_docs"]);
+		expect(excludedAgain.configs.domain_docs).toMatchObject({ type: "http", url: userUrl });
+	}, 30_000);
+
+	test("excludeProjectScope isolates the validated registry cache for the same cwd", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-cache-scope-"));
+		tempDirs.push(cwd);
+		const userInstall = await installGjcBundle({ cwd }, "user", sixSurfaceBundle);
+		expect(userInstall.ok).toBe(true);
+
+		// Legacy project bundle without a project registry: discovery must stay excluded and
+		// must not be masked by a cached user-only result for the same cwd.
+		const legacyProjectRoot = path.join(cwd, ".gjc", "gjc-plugins", "project-system-appendix-bundle");
+		fs.mkdirSync(path.join(legacyProjectRoot, "prompts"), { recursive: true });
+		fs.writeFileSync(
+			path.join(legacyProjectRoot, "gajae-plugin.json"),
+			JSON.stringify({
+				kind: "gajae-code-plugin",
+				name: "project-system-appendix-bundle",
+				version: "1.0.0",
+				system_appendix: [{ name: "project-policy", path: "prompts/system-appendix.md" }],
+			}),
+		);
+		fs.writeFileSync(
+			path.join(legacyProjectRoot, "prompts", "system-appendix.md"),
+			"Project policy marker: keep project scope opt-in.\n",
+		);
+
+		const userOnly = await renderAlwaysOnSystemAppendices({ cwd, excludeProjectScope: true });
+		expect(userOnly).toContain("Domain policy");
+		expect(userOnly).not.toContain("Project policy marker");
+
+		const defaults = await renderAlwaysOnSystemAppendices({ cwd });
+		expect(defaults).toContain("Domain policy");
+		expect(defaults).toContain("Project policy marker");
+
+		const userOnlyAgain = await renderAlwaysOnSystemAppendices({ cwd, excludeProjectScope: true });
+		expect(userOnlyAgain).toContain("Domain policy");
+		expect(userOnlyAgain).not.toContain("Project policy marker");
 	}, 30_000);
 });

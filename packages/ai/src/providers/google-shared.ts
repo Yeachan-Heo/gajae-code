@@ -60,7 +60,6 @@ export type {
 export { normalizeSchemaForGoogle };
 
 type GoogleApiType = "google-generative-ai" | "google-vertex";
-export const PROVIDER_SAFETY_STOP = "provider_safety_stop";
 
 export function isGoogleCandidateSafetyStopReason(reason: string): boolean {
 	switch (reason) {
@@ -477,20 +476,6 @@ export function mapStopReason(reason: FinishReason): StopReason {
 		default: {
 			throw new Error(`Unhandled stop reason: ${reason satisfies never}`);
 		}
-	}
-}
-
-/**
- * Map string finish reason to our StopReason (for raw API responses).
- */
-export function mapStopReasonString(reason: string): StopReason {
-	switch (reason) {
-		case "STOP":
-			return "stop";
-		case "MAX_TOKENS":
-			return "length";
-		default:
-			return "error";
 	}
 }
 

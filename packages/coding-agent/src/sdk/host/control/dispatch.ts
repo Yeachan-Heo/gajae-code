@@ -51,6 +51,8 @@ export interface ControlError {
 	details?: ControlValue;
 	/** The process that holds the session, on a `live_session` refusal (as the broker reports it). */
 	holder?: SessionOwnerHolderSummary;
+	/** Present as false when a refusal was decided before the submission was admitted. */
+	admitted?: false;
 }
 
 export interface ControlResponse {
@@ -133,6 +135,7 @@ function failure(
 	message: string,
 	currentRevision?: string,
 	details?: ControlValue,
+	admitted?: false,
 ): ControlResponse {
 	return {
 		id,
@@ -142,6 +145,7 @@ function failure(
 			message,
 			...(currentRevision === undefined ? {} : { currentRevision }),
 			...(details === undefined ? {} : { details }),
+			...(admitted === false ? { admitted: false } : {}),
 		},
 	};
 }
@@ -181,7 +185,13 @@ function inputHash(input: unknown): string {
 }
 
 export interface TerminalAbortIdentity {
-	input: { mode: "terminal"; scope: "turn" | "owned"; operator?: true };
+	input: {
+		mode: "terminal";
+		scope: "turn" | "owned";
+		operator?: true;
+		expectedTurnId?: string;
+		expectedHoldGeneration?: number;
+	};
 	inputHash: string;
 }
 
@@ -195,10 +205,26 @@ export function terminalAbortIdentity(input: unknown, operatorAuthorized: boolea
 	else return undefined;
 	if (input.operator !== undefined && input.operator !== true) return undefined;
 	if (input.operator === true && !operatorAuthorized) return undefined;
+	if (
+		input.expectedTurnId !== undefined &&
+		(typeof input.expectedTurnId !== "string" ||
+			input.expectedTurnId.length === 0 ||
+			input.expectedTurnId.length > 512)
+	)
+		return undefined;
+	if (
+		input.expectedHoldGeneration !== undefined &&
+		(typeof input.expectedHoldGeneration !== "number" ||
+			!Number.isSafeInteger(input.expectedHoldGeneration) ||
+			input.expectedHoldGeneration < 0)
+	)
+		return undefined;
 	const normalized = {
 		mode: "terminal" as const,
 		scope,
 		...(input.operator === true ? { operator: true as const } : {}),
+		...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId } : {}),
+		...(input.expectedHoldGeneration !== undefined ? { expectedHoldGeneration: input.expectedHoldGeneration } : {}),
 	};
 	return { input: normalized, inputHash: inputHash(normalized) };
 }
@@ -207,7 +233,7 @@ function text(input: ControlInput, key = "text"): string {
 	return input[key] as string;
 }
 
-const TERMINAL_ABORT_FIELDS = new Set(["mode", "scope", "operator"]);
+const TERMINAL_ABORT_FIELDS = new Set(["mode", "scope", "operator", "expectedTurnId", "expectedHoldGeneration"]);
 
 function invalidInput(message: string): never {
 	throw new TypedControlError("invalid_input", message);
@@ -233,7 +259,8 @@ function enqueueReplacementBarrier(surface: ControlSurface): () => void {
  * input is dropped and the ordinary argument-less `surface.abort()` runs.
  *
  * Terminal mode (`mode:"terminal"`) is validated strictly and side-effect-free
- * before any surface call: only `mode`/`scope`/`operator` fields are accepted,
+ * before any surface call: only `mode`/`scope`/`operator` and the optional
+ * `expectedTurnId`/`expectedHoldGeneration` conditions are accepted,
  * `scope` must be `"turn"` or `"owned"` (default `"turn"`), and a nonempty
  * idempotency key of at most 128 UTF-8 bytes is required on the request envelope.
  * A cross-connection local operator must arrive through the Broker route with a
@@ -259,6 +286,20 @@ function invokeAbort(
 	if (scope !== "turn" && scope !== "owned") invalidInput('turn.abort terminal scope must be "turn" or "owned".');
 	if (input.operator !== undefined && input.operator !== true)
 		invalidInput("turn.abort terminal operator must be true when provided.");
+	if (
+		input.expectedTurnId !== undefined &&
+		(typeof input.expectedTurnId !== "string" ||
+			input.expectedTurnId.length === 0 ||
+			input.expectedTurnId.length > 512)
+	)
+		invalidInput("turn.abort terminal expectedTurnId must be a nonempty string of at most 512 characters.");
+	if (
+		input.expectedHoldGeneration !== undefined &&
+		(typeof input.expectedHoldGeneration !== "number" ||
+			!Number.isSafeInteger(input.expectedHoldGeneration) ||
+			input.expectedHoldGeneration < 0)
+	)
+		invalidInput("turn.abort terminal expectedHoldGeneration must be a non-negative safe integer.");
 	if (input.operator === true && confirm !== true) invalidInput("operator terminal abort requires confirm:true.");
 	if (typeof idempotencyKey !== "string" || idempotencyKey.length === 0)
 		invalidInput("terminal abort requires a nonempty idempotency key.");
@@ -266,7 +307,15 @@ function invokeAbort(
 		invalidInput("terminal abort idempotency key must be at most 128 UTF-8 bytes.");
 	if (!surface.abortTerminal) invalidInput("terminal abort is not supported by this surface.");
 	return surface.abortTerminal(
-		{ mode: "terminal", scope, ...(input.operator === true ? { operator: true } : {}) },
+		{
+			mode: "terminal",
+			scope,
+			...(input.operator === true ? { operator: true } : {}),
+			...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId as string } : {}),
+			...(input.expectedHoldGeneration !== undefined
+				? { expectedHoldGeneration: input.expectedHoldGeneration as number }
+				: {}),
+		},
 		idempotencyKey,
 	);
 }
@@ -375,6 +424,17 @@ function invoke(
 			return surface.preferenceControl(operation, input);
 		case "model.set":
 			return surface.setModel(text(input, "id"), input.thinkingLevel);
+		case "model.startup_bind": {
+			if (!surface.bindStartupModel)
+				throw new TypedControlError("unavailable", "Startup model binding is unavailable.");
+			const deadline = input.deadline;
+			if (deadline !== undefined && (typeof deadline !== "number" || !Number.isFinite(deadline) || deadline <= 0))
+				invalidInput("model.startup_bind deadline must be a positive number.");
+			return surface.bindStartupModel(text(input, "id"), input.thinkingLevel, {
+				...(typeof deadline === "number" ? { deadline } : {}),
+				...(signal === undefined ? {} : { signal }),
+			});
+		}
 		case "model.profile.set":
 			return surface.setModelProfile(text(input, "id"));
 		case "model.cycle":
@@ -508,9 +568,16 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 			return failure(id, error.code, error.message);
 		return failure(id, "internal", "Control operation failed.");
 	}
-	const candidate = error as { code?: unknown; message?: unknown; recovery?: unknown; handoffDocument?: unknown };
+	const candidate = error as {
+		code?: unknown;
+		message?: unknown;
+		recovery?: unknown;
+		handoffDocument?: unknown;
+		admitted?: unknown;
+	};
 	const code = typeof candidate?.code === "string" ? candidate.code : undefined;
 	const message = typeof candidate?.message === "string" ? candidate.message : "Control operation failed.";
+	const admitted = candidate?.admitted === false ? (false as const) : undefined;
 	// A failed session.handoff is non-destructive and retains the generated
 	// document; surface it on the control protocol so external SDK/ACP/daemon
 	// clients can copy/retry it, mirroring the in-process seams and TUI.
@@ -518,7 +585,7 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 		row.sdkId === "session.handoff" && typeof candidate?.handoffDocument === "string"
 			? ({ handoffDocument: candidate.handoffDocument } as ControlValue)
 			: undefined;
-	if (error instanceof BusyError) return failure(id, "busy", message, undefined, details);
+	if (error instanceof BusyError) return failure(id, "busy", message, undefined, details, admitted);
 	// Under enforce a turn (or a later write) on a session another process now holds is refused
 	// with `SessionHeldError`. Remote clients get the broker's `live_session` outcome for a held
 	// session, with the same holder summary, not an opaque `internal`.
@@ -527,7 +594,12 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 		return {
 			id,
 			ok: false,
-			error: { code: "live_session", message: error.operatorMessage, ...(holder ? { holder } : {}) },
+			error: {
+				code: "live_session",
+				message: error.operatorMessage,
+				...(holder ? { holder } : {}),
+				...(admitted === false ? { admitted: false } : {}),
+			},
 		};
 	}
 	if (code === "default_model_selection_recovery" && row.errorCodes.includes(code)) {
@@ -535,23 +607,31 @@ function errorResponse(id: string, row: Operation, error: unknown): ControlRespo
 			message: DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE,
 			rollback: { disposition: "unknown" as const, failures: [] },
 		};
-		return failure(id, code, DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE, undefined, recovery);
+		return failure(id, code, DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE, undefined, recovery, admitted);
 	}
 	// The missing-model preflight message carries local onboarding guidance
 	// (providers, commands, env vars, setup paths); publish the fixed safe text
 	// instead so the client still learns the actual, actionable state.
 	if (code === MODEL_NOT_SELECTED_CODE && row.errorCodes.includes(code))
-		return failure(id, code, MODEL_NOT_SELECTED_PUBLIC_MESSAGE);
+		return failure(id, code, MODEL_NOT_SELECTED_PUBLIC_MESSAGE, undefined, undefined, admitted);
 	if (code && (row.errorCodes.includes(code) || SHARED_ERROR_CODES.has(code)))
-		return failure(id, code, message, undefined, details);
-	if (code === "resource_gone" || /not found|gone/i.test(message)) return failure(id, "resource_gone", message);
-	if (code === "unknown_gate") return failure(id, "resource_gone", message);
+		return failure(id, code, message, undefined, details, admitted);
+	if (code === "resource_gone" || /not found|gone/i.test(message))
+		return failure(id, "resource_gone", message, undefined, undefined, admitted);
+	if (code === "unknown_gate") return failure(id, "resource_gone", message, undefined, undefined, admitted);
 	if (code === "invalid_input" || /invalid input/i.test(message))
-		return failure(id, "invalid_input", message, undefined, details);
+		return failure(id, "invalid_input", message, undefined, details, admitted);
 	// Operator messages are fixed, path-free text that names the recovery (for example a
 	// transcript another process changed), so they replace the opaque fallback text
 	// while the code stays `internal`.
-	return failure(id, "internal", findOperatorMessage(error) ?? "Control operation failed.", undefined, details);
+	return failure(
+		id,
+		"internal",
+		findOperatorMessage(error) ?? "Control operation failed.",
+		undefined,
+		details,
+		admitted,
+	);
 }
 
 async function execute(surface: ControlSurface, row: Operation, request: ControlRequest): Promise<ControlResponse> {

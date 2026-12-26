@@ -195,8 +195,10 @@ describe("AgentSession deep-interview continuation", () => {
 
 	it("schedules one wake for an empty non-admitted steer fallback", async () => {
 		const wake = Promise.withResolvers<void>();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			wake.resolve();
+			session.agent.clearFollowUpQueue();
 		});
 		session.agent.appendMessage({ ...createAssistantMessage("assistant tail"), timestamp: 1 });
 		let isStreaming = true;
@@ -212,11 +214,15 @@ describe("AgentSession deep-interview continuation", () => {
 	it("keeps one wake for a later steer when a follow-up queue is already nonempty", async () => {
 		const firstWake = Promise.withResolvers<void>();
 		const secondWake = Promise.withResolvers<void>();
+		const queuedAtWake: string[][] = [];
 		let wakeCount = 0;
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			queuedAtWake.push([...session.getQueuedMessages().followUp]);
 			wakeCount++;
 			if (wakeCount === 1) firstWake.resolve();
 			if (wakeCount === 2) secondWake.resolve();
+			session.clearQueue();
 		});
 		session.agent.appendMessage({ ...createAssistantMessage("assistant tail"), timestamp: 1 });
 		let isStreaming = true;
@@ -224,12 +230,13 @@ describe("AgentSession deep-interview continuation", () => {
 
 		await session.steer("first fallback");
 		await firstWake.promise;
+		await session.followUp("existing queued");
 		await session.steer("second fallback");
 		await secondWake.promise;
 		isStreaming = false;
 
 		expect(continueQueuedSpy).toHaveBeenCalledTimes(2);
-		expect(session.getQueuedMessages().followUp).toEqual(["first fallback", "second fallback"]);
+		expect(queuedAtWake).toEqual([["first fallback"], ["existing queued", "second fallback"]]);
 	});
 
 	async function emitLifecycleAndWait(
@@ -813,8 +820,13 @@ describe("AgentSession deep-interview continuation", () => {
 
 	it("resets the attempt budget on a genuine user prompt", async () => {
 		await activateWorkflow("deep-interview");
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+		});
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			session.agent.clearFollowUpQueue();
+		});
 
 		await emitAssistantStop(100);
 		await emitAssistantStop(200);
@@ -922,7 +934,10 @@ describe("AgentSession deep-interview continuation", () => {
 	it("supersedes an old stop when a genuine queued user input arrives before agent_end", async () => {
 		await activateWorkflow("deep-interview");
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			session.clearQueue();
+		});
 		const assistantMessage = { ...createAssistantMessage("Round recorded."), timestamp: 100 };
 
 		session.agent.emitExternalEvent({ type: "turn_start" });
@@ -961,7 +976,10 @@ describe("AgentSession deep-interview continuation", () => {
 	it("keeps a superseded assistant stop terminal after a newer user turn starts", async () => {
 		await activateWorkflow("deep-interview");
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			session.clearQueue();
+		});
 		const assistantMessage = { ...createAssistantMessage("Round recorded."), timestamp: 100 };
 
 		session.agent.emitExternalEvent({ type: "turn_start" });
@@ -973,6 +991,7 @@ describe("AgentSession deep-interview continuation", () => {
 		const continuationCalls = continueSpy.mock.calls.length;
 		const queuedContinuationCalls = continueQueuedSpy.mock.calls.length;
 
+		session.agent.followUp({ role: "user", content: "newer user turn", attribution: "user", timestamp: 2 });
 		const [queued] = session.agent.snapshotFollowUp();
 		if (queued?.role !== "user") throw new Error("Expected queued user message");
 		session.agent.emitExternalEvent({ type: "turn_start" });
@@ -1302,8 +1321,15 @@ describe("AgentSession deep-interview continuation", () => {
 
 	it("claims genuine ingress exactly once while synthetic and agent-attributed streaming inputs cannot supersede", async () => {
 		await activateWorkflow("deep-interview");
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockResolvedValue();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+		});
+		const queuedBatches: string[][] = [];
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+			queuedBatches.push([...session.getQueuedMessages().followUp]);
+			session.clearQueue();
+		});
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
 		let isStreaming = false;
 		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => isStreaming });
@@ -1356,11 +1382,11 @@ describe("AgentSession deep-interview continuation", () => {
 		}
 		expect(promptSpy).toHaveBeenCalledTimes(1);
 		expect(continueSpy).toHaveBeenCalledTimes(2);
-		expect(continueQueuedSpy).toHaveBeenCalledTimes(6);
+		expect(continueQueuedSpy).toHaveBeenCalledTimes(10);
 		// The session reports streaming but no agent run is live, so every steer is
 		// refused at admission and routed as a follow-up in submission order.
 		expect(session.getQueuedMessages().steering).toEqual([]);
-		expect(session.getQueuedMessages().followUp).toEqual([
+		expect(queuedBatches.flat()).toEqual([
 			"synthetic",
 			"agent-attributed",
 			"stream-steer",

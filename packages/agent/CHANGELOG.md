@@ -2,6 +2,66 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Fixed
+
+- Codex inline compaction now serializes the live provider context (real agent system prompt, tools, and messages) through the normal Codex request serializer instead of the summarization system prompt, and filters user-authored messages before serialization when rebuilding retained replacement history (#8669).
+
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Expose optional `cache` (`AgentRunCacheSummary`) on `AgentRunSummary` with aggregate `hitRate`, `firstStepInputTokens`, `firstStepCachedInputTokens`, `warmStart`, `warmStartRuns`, `runs`, and `partial`, and emit corresponding `pi.gen_ai.usage.*` OpenTelemetry span attributes on `invoke_agent`. First-step metrics use the lowest non-negative chat step number rather than completion order, so concurrent steps sharing one collector still report the logical first step; a run whose chats carry no step number reports `0` first-step tokens and `warmStart: false`. `runs` counts the constituent runs that carry cache detail; when aggregation also folds in legacy summaries without it, `partial` is true and `hitRate` still covers every input.
+
+- Context compaction on first-party Anthropic models that support on-demand compaction now asks the API to summarize the conversation as the model saw it: the same message conversion as a normal turn (signed thinking blocks unchanged), the live system prompt and tools (new `SummaryOptions.systemPrompt` and `tools`), and the summary prompt as `instructions`, selected exactly like the local path: a caller prompt override wins, otherwise the update prompt governs when a previous summary exists (so an iterative native compaction preserves the content of the prior summary, whose discarded turns exist only there), and the plain prompt otherwise. The server-side summarizer reads the earlier thinking, so decisions, reasons, and plans that only appeared there can survive compaction without pasting thinking text into a summarization prompt (#8204). The returned summary text replaces the history and turn-prefix summaries. The signed `compaction` block is preserved in the compaction entry's provider payload and replayed unchanged first on later requests when the model and endpoint support it (the first-party Anthropic API or the same configured Foundry endpoint); on other models or endpoints the readable summary is used instead and retained thinking is marked stale. A refusal, an empty `end_turn`, `max_tokens`, `tool_use`, or an HTTP error falls back to local summarization and records the reason through the remote-compaction health hook. `compaction.remoteEnabled: false`, a configured `compaction.remoteEndpoint`, or a caller without the live system prompt keeps local summarization.
+- When the server rejects the compaction request's replayed thinking signatures (HTTP 400), compaction falls back to the local summary and the health hook names the rejected thinking signature, instead of reporting a silently repaired thinking-free summary as success.
+- A `stop` reply without compaction proof (a proxy that ignored the beta or the compaction field and answered the last user turn) is no longer accepted as the summary: the native path rejects it and falls back to the local summary, with the reason recorded through the remote-compaction health hook.
+- The native compaction request is now built the way an ordinary turn builds its request: tools pass through the same intent-field normalization (`SummaryOptions.intentTracing`), and the history goes through the session's own pre-request pipeline (extension `context` transform, image annotation, provider message normalization; `SummaryOptions.requestConvertToLlm`) over the persisted history. A thinking signature is bound to the tools list and the earlier messages, so the previous request, which sent tools without the intent field, was rejected with HTTP 400 on default settings. The request-scoped messages a turn sends but the session never persists (project context, MCP instructions, memory recall, peer roster) are never part of it, because the server's summary is stored and replayed after a reload: when one of them precedes signed thinking in the summarized part (whether or not an ordinary request would replay it), no native request is sent and compaction uses the local summary, with the reason named in the health hook; nothing is stripped from the request to make it fit. The project context is built for every turn and precedes the first prompt of every session, so the request goes out only when the summarized part holds no signed thinking block. When the persisted history cannot be matched to the live conversation, compaction falls back to the local summary without sending a native request. On a session that was compacted before, the history starts with the previous summary message the session holds (its own timestamp, token count and short summary, not a rebuilt copy) followed by the messages that compaction kept, so an extension that filters messages by timestamp or size sees what an ordinary turn shows it. The extension `context` transform may observe that history but not change it: it can add or rewrite content that exists only in the request, which nothing marks by type, so a transform that adds, removes or rewrites any message (the previous summary included) leaves the summary to the local path, with the reason named in the health hook. The transform is handed a copy of the history and its result is compared with an untouched one, so a handler that edits its input in place is caught as well, and the local path summarizes the messages unchanged.
+- The native compaction request now carries the reasoning level the session's ordinary turns send (`SummaryOptions.turnReasoning`, supplied when the compaction model is the session model) instead of the maintenance level `high`. Anthropic includes the effort in the cached prompt prefix, so the request at another effort did not read the conversation cache the turns had built and wrote it again; at the turns' effort it reads the history from the cache as far as the history is the turns' own (a request that leaves out request-scoped messages differs from the turns' requests from the first of them on). A compaction model that is not the session model keeps the maintenance level.
+- The native compaction request also passes the session's `before_provider_request` payload hook (`SummaryOptions.onPayload`), so extensions that shape or redact provider payloads apply to the live system prompt and tools on the compaction request, not only on ordinary turns.
+
+- Added `ThinkingLevel.Persistent`, mapping to the opt-in `persistent` effort level for supported persistent-reasoning models.
+
+### Changed
+
+- The injected intent argument is now `intent` (appended to tool schemas instead of forced first), omitted for DeepSeek models, and skipped when a tool schema already defines its own `intent` argument.
+- Union-root tool schemas are left untouched instead of receiving a root `intent` property beside `anyOf`/`oneOf`.
+
+### Fixed
+
+- Recover `_i` intent pseudo-tool-calls from any provider before tool dispatch, and report a missing tool name instead of `Tool _i not found` when the real call cannot be reconstructed (#7465).
+
+- Normalized tools now preserve `customFormat` and `customWireName` metadata from prototype getters, keeping provider wire dispatch and custom-wire permission checks aligned with the original tool contract.
+
+- A `deepseek_malformed_tool_call` completion now gets the one-shot retry for every provider, not only Venice. When the rejected attempt had already streamed only reasoning before the leaked markup, it is closed as an empty message marked `retried_attempt` before the retry, so the retry still runs instead of the turn ending silently. That marked message renders as a silent abort and is left out of later requests, so it adds no `<turn-aborted>` guidance to the next turn. An attempt that already published answer text is not retried and ends with the `deepseek_malformed_tool_call` error, because streaming clients such as ACP cannot retract text they have already shown.
+
+## [0.23.4] - 2026-12-20
+
+## [0.23.3] - 2026-12-19
+
+## [0.23.2] - 2026-12-19
+
+## [0.23.1] - 2026-12-19
+
+### Fixed
+
+- Codex remote compaction now targets the canonical `/codex/responses` route when the configured base URL already ends in `/codex/responses/`, instead of keeping the trailing slash.
+
+- Remote compaction now works for `openai-codex` models. The ChatGPT Codex backend answers `/codex/responses/compact` with 404, so every Codex compaction silently fell back to a full local summary at high reasoning effort, which took minutes per compaction. It now streams the history to `/codex/responses` with a trailing `compaction_trigger` item, the way codex-rs compacts, and keeps the returned encrypted `compaction` item after the user's own messages.
+
+- A provider refusal or provider safety stop during the compaction summary is now raised as a typed `SummarizationRefusedError` instead of a generic error, so the manual compaction fallback-model chain can recognize the deterministic refusal and move to the next candidate model (#8204).
+- Refusal and safety-flag message labels are now matched as complete labels only, so an incidental error that merely begins with one of them (for example a truncated transport error starting with `Refusal (`) stays an ordinary failure instead of being classified as a deterministic refusal (#8204).
+- When one of the two concurrent split-turn summaries fails, `compact()` now aborts the other summary request and waits for it to settle before rejecting, so a caller that moves on to another candidate model or retries never overlaps a request from the failed attempt (#8204).
+- Summarization refusal classification now requires the first-party adapter's authenticated provider-safety-stop provenance before either `errorKind` or legacy refusal labels can advance the fallback candidate chain, so unauthenticated custom-provider labels remain ordinary failures.
+
+- Merge a split turn that directly follows a compaction into the previous summary, so its goals and recorded user language survive and the stored summary stays one bounded summary. It used to be replaced by "No prior history."; compacting one long turn repeatedly no longer stacks a `Turn Context` section per compaction.
+- Budget the previous summary together with the conversation in a summary-update request. An oversized stored summary, such as one stacked by earlier split-turn compactions, is cut head and tail to at most half the input budget instead of overflowing the request and failing compaction.
+- Cap a summary request's output reserve at half of what the model window leaves after the prompt overhead. On a small window (for example 16k tokens) the default reserve left no input budget, so a summary update dropped both the previous summary and the conversation it was meant to summarize.
+- Keep the previous summary's `User language:` line when that summary has to be cut to fit a summary-update request. A middle cut could drop it, and when the summarized turn holds no user text the update then lost the only record of the user's language.
+- Preserve a legacy `## User Language` section when an oversized previous summary is cut, normalizing it to the `User language:` line so an assistant-only split-turn update still keeps the recorded language.
+- Never pass a zero summary output cap. When a small model window leaves no room under the conservative prompt overhead, use a measured positive cap that fits the window or fail before dispatch instead of letting zero expand to the model's full output default.
+
 ## [0.23.0] - 2026-12-15
 
 ### Added

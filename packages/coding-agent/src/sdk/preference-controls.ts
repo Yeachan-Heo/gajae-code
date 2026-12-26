@@ -32,6 +32,7 @@ import {
 	type ModelRegistry,
 	registrySelectorResolvesToModel,
 } from "../config/model-registry";
+import { resolveAllowedModelsSync } from "../config/model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "../config/model-selector-value";
 import type { Settings, SettingsAtomicPatch, SettingsPathResolution } from "../config/settings";
 import {
@@ -452,12 +453,18 @@ export class SdkPreferenceControls {
 		const overrides = this.#session.getAgentModelOverrides();
 		const installed = this.#session.getProfileInstalledOverrideState();
 		const resolution = this.#settings.getResolutionSnapshot()["task.agentModelOverrides"];
+		const allowedModels = resolveAllowedModelsSync(
+			this.#registry,
+			this.#settings,
+			{ usageOrder: this.#settings.getStorage()?.getModelUsageOrder() },
+			this.#session.credentialSessionId,
+		);
 		return {
 			roles: ROLES.map(role => {
 				const owned = this.#session.hasSessionAgentModelOverride(role);
 				const runtime = this.#settings.getOverride("task.agentModelOverrides")?.[role] !== undefined;
 				const configured = overrides[role];
-				const resolved = this.#session.resolveRoleModelWithThinking(role);
+				const resolved = this.#session.resolveRoleModelWithThinking(role, allowedModels);
 				return {
 					role,
 					configured: configured === undefined ? null : structuredClone(configured),
@@ -482,13 +489,14 @@ export class SdkPreferenceControls {
 					canClear: owned,
 				};
 			}),
-			defaults: this.#readDefaults(overrides, installed),
+			defaults: this.#readDefaults(overrides, installed, allowedModels),
 		};
 	}
 
 	#readDefaults(
 		overrides: Readonly<Record<string, ModelSelectorValue>>,
 		installed: AgentSessionProfileInstalledOverrideState,
+		allowedModels: Model[],
 	): SdkModelDefaultsSnapshot {
 		const globalModelRoles = this.#settings.getGlobal("modelRoles") ?? {};
 		const cycleOrder = [...(this.#settings.getGlobal("cycleOrder") ?? ["default"])];
@@ -506,7 +514,7 @@ export class SdkPreferenceControls {
 					? installed.agentModelOverrides.has(role) && !installed.manualAgentModelOverrides.has(role)
 					: installed.modelRoles.has(role) && !installed.manualModelRoles.has(role);
 			const configured = target === "task.agentModelOverrides" ? overrides[role] : this.#settings.getModelRole(role);
-			const resolved = this.#session.resolveRoleModelWithThinking(role);
+			const resolved = this.#session.resolveRoleModelWithThinking(role, allowedModels);
 			roles.push({
 				role,
 				target,

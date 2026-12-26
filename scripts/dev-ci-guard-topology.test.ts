@@ -4,7 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
 import { parse } from "yaml";
-import { planTargetedTasks } from "./ci-dev-affected";
+import { collectChangedPaths, planTargetedTasks } from "./ci-dev-affected";
+import { changedFiles as stateGateChangedFiles } from "./ci-gjc-state-gates";
 
 // The dev-ci workflow wires the Telegram daemon generation guard into the sharded
 // aggregate. These assertions pin the exact-revision + fail-closed topology so a
@@ -133,7 +134,12 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		const run = namedStep(resolve, "Resolve effective base").run;
 		expect(run).toContain('if [ "$PR_BASE_REF" = "dev" ]; then\n  echo "effective_base_sha=$PR_BASE_SHA"');
 		expect(run).toContain('refs/heads/dev:refs/remotes/origin/dev');
-		expect(run).toContain('git merge-base --is-ancestor "$dev_sha" "$PR_HEAD_SHA"');
+		// Pin complete stack diffs to the common ancestor and prove clean dev integration
+		expect(run).toContain('base_sha="$(git merge-base "$dev_sha" "$PR_HEAD_SHA"');
+		expect(run).toContain('git merge-base --all "$dev_sha" "$PR_HEAD_SHA"');
+		expect(run).toContain('if [ "${#merge_bases[@]}" -gt 20 ]; then');
+		expect(run).toContain('merge-recursive "${merge_bases[@]}" -- "$dev_sha" "$PR_HEAD_SHA"');
+		expect(run).toContain('echo "effective_base_sha=$base_sha"');
 		// Validate that target branch commits are included in the head
 		expect(run).toContain('git merge-base --is-ancestor "$PR_BASE_SHA" "$PR_HEAD_SHA"');
 		expect(run).not.toContain("${{");
@@ -427,6 +433,10 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		// daemon guard validates another.
 		expect(requiredEnvValue(guard, "GITHUB_BASE_SHA")).toBe(baseExpression);
 		expect(requiredEnvValue(plan, "GITHUB_BASE_SHA")).toBe(baseExpression);
+		expect(requiredEnvValue(plan, "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
+		for (const name of ["gjc-state-gates-relevance", "gjc-state-gates-matrix"]) {
+			expect(requiredEnvValue(requiredJob(d, name), "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
+		}
 		const shard = requiredJob(d, "affected-shards");
 		const shardRun = namedStep(shard, "Run affected task shard");
 		expect(requiredEnvValue(shardRun, "GITHUB_BASE_SHA")).toBe(baseExpression);
@@ -785,64 +795,175 @@ afterEach(async () => {
 });
 
 /**
- * Builds a served repository with dev at D and a lower stack branch whose tip T
- * advanced past the commit A the upper layer was cut from. `upperWithDev` merges D
- * into the upper layer but not T; `upperWithBoth` also merges T.
+ * Builds a served repository whose dev branch advanced cleanly beyond a stack.
+ * `cleanHead` contains the lower target tip and merges cleanly into dev;
+ * `upperWithDev` contains dev but not the advanced lower target;
+ * `upperWithBoth` contains both; `conflictHead` contains the target but conflicts
+ * with dev on shared.txt; `unrelatedDev` is an unrelated root history.
  */
-async function stackedRepository(): Promise<{ root: string; shas: Record<string, string> }> {
+async function stackedRepository(options: { commitDate?: string } = {}): Promise<{
+	root: string;
+	served: string;
+	shas: Record<string, string>;
+}> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-stacked-"));
+	tempDirs.push(root);
+	const work = path.join(root, "work");
+	await fs.mkdir(work);
+	const dateEnv = options.commitDate
+		? { GIT_AUTHOR_DATE: options.commitDate, GIT_COMMITTER_DATE: options.commitDate }
+		: {};
+	const git = (...args: string[]) =>
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`
+			.cwd(work)
+			.env({ ...process.env, ...dateEnv })
+			.quiet();
+	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
+		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
+		await git("add", "-A");
+		await git("commit", "-q", "-m", message);
+		return (await git("rev-parse", "HEAD")).text().trim();
+	};
+	await git("init", "-q", "-b", "dev");
+	const base = await commit({ "root.txt": "base\n", "shared.txt": "base\n" }, "base");
+	const devTip = await commit({ "shared.txt": "dev\n", "dev.txt": "dev\n" }, "dev-d");
+	await git("checkout", "-q", "-b", "lower", base);
+	await commit({ "parent.txt": "parent\n" }, "lower-parent");
+	await git("checkout", "-q", "-b", "upper");
+	await commit({ "child.txt": "child\n" }, "upper-child");
+	await git("checkout", "-q", "lower");
+	const lowerTip = await commit({ "parent-tip.txt": "parent-tip\n" }, "lower-tip");
+	await git("checkout", "-q", "-b", "clean", "upper");
+	await git("merge", "-q", "--no-edit", "lower");
+	const cleanHead = (await git("rev-parse", "HEAD")).text().trim();
+	await git("checkout", "-q", "-b", "conflict", lowerTip);
+	const conflictHead = await commit({ "shared.txt": "pr\n" }, "conflict");
+	await git("checkout", "-q", "-b", "upper-with-dev", "upper");
+	await git("merge", "-q", "--no-edit", "dev");
+	const upperWithDev = (await git("rev-parse", "HEAD")).text().trim();
+	await git("merge", "-q", "--no-edit", "lower");
+	const upperWithBoth = (await git("rev-parse", "HEAD")).text().trim();
+	await git("checkout", "-q", "--orphan", "unrelated-dev");
+	await git("rm", "-qrf", ".");
+	const unrelatedDev = await commit({ "unrelated.txt": "unrelated\n" }, "unrelated");
+
+	const served = path.join(root, "repo.git");
+	await $`git clone -q --bare ${work} ${served}`.quiet();
+	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+	// Keep blobs in the initial fetch so the conflict merge verifies local trees
+	// without falling back to a promisor lazy-fetch against a partial clone.
+	await $`git -C ${served} config uploadpack.allowFilter false`.quiet();
+	return {
+		root,
+		served,
+		shas: { base, lowerTip, devTip, cleanHead, conflictHead, upperWithDev, upperWithBoth, unrelatedDev },
+	};
+}
+
+/**
+ * Builds a real criss-cross history whose two best merge bases are `lowerTip`
+ * and `sideTip`: dev merged both cleanly, while `head` merged them with a
+ * different resolution. A regular Git merge is clean, but a single-base
+ * merge-recursive check conflicts on whichever base is chosen.
+ */
+async function crissCrossRepository(): Promise<{
+	root: string;
+	served: string;
+	shas: Record<string, string>;
+}> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-criss-cross-"));
 	tempDirs.push(root);
 	const work = path.join(root, "work");
 	await fs.mkdir(work);
 	const git = (...args: string[]) =>
 		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
-	const commit = async (file: string): Promise<string> => {
-		await Bun.write(path.join(work, file), file);
-		await git("add", file);
-		await git("commit", "-q", "-m", file);
+	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
+		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
+		await git("add", "-A");
+		await git("commit", "-q", "-m", message);
 		return (await git("rev-parse", "HEAD")).text().trim();
 	};
 	await git("init", "-q", "-b", "dev");
-	await commit("base");
-	await git("checkout", "-q", "-b", "lower");
-	const lowerStart = await commit("lower-a");
-	await git("checkout", "-q", "-b", "upper");
-	await commit("upper");
-	await git("checkout", "-q", "lower");
-	const lowerTip = await commit("lower-t");
+	const base = await commit({ "f.txt": "base\n", "h.txt": "base\n", "target-only.txt": "base\n" }, "base");
+	const lowerTip = await commit({ "f.txt": "b\n", "target-only.txt": "lower\n" }, "lower-b");
+	await git("checkout", "-q", "-b", "head", base);
+	const sideTip = await commit({ "h.txt": "c\n" }, "head-c");
+	await git("merge", "-q", "--no-commit", "--no-ff", lowerTip);
+	// Resolve the target-only path back to the alternate best base's value so a
+	// single-base diff from sideTip omits it while target-to-head still sees it.
+	const head = await commit({ "f.txt": "eb\n", "h.txt": "e\n", "target-only.txt": "base\n" }, "head-criss-cross-merge");
 	await git("checkout", "-q", "dev");
-	const devTip = await commit("dev-d");
-	await git("checkout", "-q", "upper");
-	await git("merge", "-q", "--no-edit", "dev");
-	const upperWithDev = (await git("rev-parse", "HEAD")).text().trim();
-	await git("merge", "-q", "--no-edit", "lower");
-	const upperWithBoth = (await git("rev-parse", "HEAD")).text().trim();
-	await git("checkout", "-q", "-b", "stale", lowerStart);
-	const upperWithoutDev = await commit("stale");
+	await git("merge", "-q", "--no-edit", sideTip);
+	const devTip = (await git("rev-parse", "HEAD")).text().trim();
 
 	const served = path.join(root, "repo.git");
 	await $`git clone -q --bare ${work} ${served}`.quiet();
 	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
 	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
-	return { root, shas: { lowerTip, devTip, upperWithDev, upperWithBoth, upperWithoutDev } };
+	return { root, served, shas: { base, lowerTip, sideTip, devTip, head } };
+}
+
+async function manyMergeBasesRepository(count: number): Promise<{
+	root: string;
+	served: string;
+	shas: Record<string, string>;
+}> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-many-bases-"));
+	tempDirs.push(root);
+	const work = path.join(root, "work");
+	await fs.mkdir(work);
+	const git = (...args: string[]) =>
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
+		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
+		await git("add", "-A");
+		await git("commit", "-q", "-m", message);
+		return (await git("rev-parse", "HEAD")).text().trim();
+	};
+	await git("init", "-q", "-b", "dev");
+	const base = await commit({ "base.txt": "base\n" }, "base");
+	const parents: string[] = [];
+	for (let index = 0; index < count; index += 1) {
+		await git("checkout", "-q", "-B", `side-${index}`, base);
+		parents.push(await commit({ [`side-${index}.txt`]: `${index}\n` }, `side-${index}`));
+	}
+	const tree = (await git("rev-parse", `${base}^{tree}`)).text().trim();
+	const parentArgs = parents.flatMap(parent => ["-p", parent]);
+	const devTip = (await git("commit-tree", tree, ...parentArgs, "-m", "dev-octopus")).text().trim();
+	const head = (await git("commit-tree", tree, ...parentArgs, "-m", "head-octopus")).text().trim();
+	await git("update-ref", "refs/heads/dev", devTip);
+	await git("update-ref", "refs/heads/head", head);
+
+	const served = path.join(root, "repo.git");
+	await $`git clone -q --bare ${work} ${served}`.quiet();
+	await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+	await $`git -C ${served} config uploadpack.allowFilter true`.quiet();
+	return { root, served, shas: { base, target: parents[0]!, devTip, head } };
 }
 
 async function resolve(
 	root: string,
-	env: { PR_BASE_REF: string; PR_BASE_SHA: string; PR_HEAD_SHA: string },
+	env: {
+		PR_BASE_REF: string;
+		PR_BASE_SHA: string;
+		PR_HEAD_SHA: string;
+		extraEnv?: Record<string, string>;
+	},
 ): Promise<{ exitCode: number; output: string; log: string }> {
 	const cwd = await fs.mkdtemp(path.join(root, "runner-"));
 	const outputFile = path.join(cwd, "..", `${path.basename(cwd)}.out`);
 	await Bun.write(outputFile, "");
+	const { extraEnv, ...prEnv } = env;
 	const result = await $`bash -c ${await resolverScript()}`
 		.cwd(cwd)
 		.env({
 			...process.env,
-			...env,
+			...prEnv,
 			EVENT_NAME: "pull_request",
 			GITHUB_OUTPUT: outputFile,
 			GITHUB_SERVER_URL: `file://${root}`,
 			GITHUB_REPOSITORY: "repo",
+			...extraEnv,
 		})
 		.quiet()
 		.nothrow();
@@ -850,6 +971,50 @@ async function resolve(
 }
 
 describe("dev-ci resolve-effective-base", () => {
+	test("pins a cleanly advanced dev stack to its common ancestor with full parent and child paths", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.cleanHead,
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe(`effective_base_sha=${shas.base}\n`);
+		const changed = await $`git -C ${path.join(root, "work")} diff --name-only ${shas.base} ${shas.cleanHead}`.quiet();
+		const paths = changed.text().trim().split("\n");
+		expect(paths).toContain("parent.txt");
+		expect(paths).toContain("child.txt");
+	});
+
+	test("uses all best merge bases for criss-cross histories and keeps target-only paths covered", async () => {
+		const { root, shas } = await crissCrossRepository();
+		const work = path.join(root, "work");
+		const bases = await $`git -C ${work} merge-base --all ${shas.devTip} ${shas.head}`.quiet();
+		expect(bases.text().trim().split("\n").sort()).toEqual([shas.lowerTip, shas.sideTip].sort());
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.head,
+		});
+		expect(result.exitCode).toBe(0);
+		const effective = result.output.trim().replace(/^effective_base_sha=/, "");
+		expect([shas.lowerTip, shas.sideTip]).toContain(effective);
+		// The alternate base cannot see the target-only path because head restored
+		// it to that base's value, but the planner's base union must retain it.
+		expect(await collectChangedPaths(work, [shas.sideTip], shas.head)).not.toContain("target-only.txt");
+		expect(await collectChangedPaths(work, [shas.lowerTip], shas.head)).toContain("target-only.txt");
+		expect(await collectChangedPaths(work, [shas.sideTip, shas.lowerTip], shas.head)).toContain("target-only.txt");
+		expect(await collectChangedPaths(work, [effective, shas.lowerTip], shas.head)).toContain("target-only.txt");
+		await $`git -C ${work} checkout -q ${shas.head}`.quiet();
+		expect(await stateGateChangedFiles(work, { GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_SHA: shas.sideTip })).not.toContain("target-only.txt");
+		const stateGateFiles = await stateGateChangedFiles(work, {
+			GITHUB_EVENT_NAME: "pull_request",
+			GITHUB_BASE_SHA: shas.sideTip,
+			CI_DEV_TARGET_BASE_SHA: shas.lowerTip,
+		});
+		expect(stateGateFiles).toContain("target-only.txt");
+	});
+
 	test("uses dev as the comparison base when the stacked head contains dev and its target tip", async () => {
 		const { root, shas } = await stackedRepository();
 		const result = await resolve(root, {
@@ -859,6 +1024,19 @@ describe("dev-ci resolve-effective-base", () => {
 		});
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
+	});
+
+	test("rejects criss-cross histories with more than 20 best merge bases", async () => {
+		const { root, shas } = await manyMergeBasesRepository(21);
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.target,
+			PR_HEAD_SHA: shas.head,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe("");
+		expect(result.log).toContain("best common ancestors");
+		expect(result.log).toContain("exceeding merge-recursive's 20-base limit");
 	});
 
 	test("rejects a stacked head that contains dev but not its advanced target", async () => {
@@ -873,15 +1051,69 @@ describe("dev-ci resolve-effective-base", () => {
 		expect(result.log).toContain(`does not contain target lower at ${shas.lowerTip}`);
 	});
 
-	test("rejects a stacked head that does not contain current dev", async () => {
+	test("rejects a stacked head that conflicts with the pinned dev tip", async () => {
+		const { root, shas } = await stackedRepository({ commitDate: "2026-12-23T20:38:45Z" });
+		const markerBlob = "1b392f6ec5363516f2bf816cf36e11885bf4fa66";
+		expect(shas.devTip).toBe("bb60f7c64d90065fad249621e2cf089587a0f853");
+		expect(shas.conflictHead).toBe("d28f2f2adc63f96280f1a48de38abc2040181fe7");
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.conflictHead,
+			extraEnv: { GIT_TRACE_PACKET: "1" },
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe("");
+		expect(result.log).toContain(`conflicts with current dev ${shas.devTip} at common ancestor ${shas.base}`);
+		expect(result.log).not.toContain(markerBlob);
+	});
+
+	test("rejects unrelated histories without a common ancestor", async () => {
+		const { root, served, shas } = await stackedRepository();
+		await $`git -C ${served} update-ref refs/heads/dev ${shas.unrelatedDev}`.quiet();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.cleanHead,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toBe("");
+		expect(result.log).toContain(`shares no common ancestor with current dev ${shas.unrelatedDev}`);
+	});
+
+	test("fails closed when Git fetch fails", async () => {
 		const { root, shas } = await stackedRepository();
 		const result = await resolve(root, {
 			PR_BASE_REF: "lower",
 			PR_BASE_SHA: shas.lowerTip,
-			PR_HEAD_SHA: shas.upperWithoutDev,
+			PR_HEAD_SHA: shas.cleanHead,
+			extraEnv: { GITHUB_REPOSITORY: "missing" },
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.output).toBe("");
+	});
+
+	test("fails closed when Git integration verification returns an error", async () => {
+		const { root, shas } = await stackedRepository();
+		const realGit = Bun.which("git");
+		if (!realGit) throw new Error("git executable not found");
+		const bin = path.join(root, "fake-bin");
+		await fs.mkdir(bin);
+		const fakeGit = path.join(bin, "git");
+		await Bun.write(
+			fakeGit,
+			`#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "merge-recursive" ]; then\n    echo "fatal: simulated merge failure" >&2\n    exit 2\n  fi\ndone\nexec "${realGit}" "$@"\n`,
+		);
+		await fs.chmod(fakeGit, 0o755);
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.cleanHead,
+			extraEnv: { PATH: `${bin}:${process.env.PATH ?? ""}` },
 		});
 		expect(result.exitCode).toBe(1);
-		expect(result.log).toContain(`does not contain current dev ${shas.devTip}`);
+		expect(result.output).toBe("");
+		expect(result.log).toContain("Could not verify clean integration");
 	});
 
 	test("keeps the event base for PRs that target dev", async () => {
@@ -893,5 +1125,17 @@ describe("dev-ci resolve-effective-base", () => {
 		});
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
+	});
+
+	test("keeps non-PR events unchanged", async () => {
+		const { root, shas } = await stackedRepository();
+		const result = await resolve(root, {
+			PR_BASE_REF: "lower",
+			PR_BASE_SHA: shas.lowerTip,
+			PR_HEAD_SHA: shas.cleanHead,
+			extraEnv: { EVENT_NAME: "push" },
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toBe("");
 	});
 });
