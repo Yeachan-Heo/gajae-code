@@ -72,6 +72,6 @@ export function reserveArtifactIds(store: ManagedSessionDescendantStore, count: 
 	const start = decode(current.bytes);
 	const nextId = start + BigInt(count);
 	if (nextId > EXHAUSTED) throw new RangeError("artifact_id_exhausted");
-	store.replaceExpected(LEAF, encode(nextId), current);
+	store.replaceExpected(LEAF, encode(nextId), current, "artifact-id-control");
 	return Number(start);
 }

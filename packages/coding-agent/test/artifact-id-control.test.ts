@@ -3,6 +3,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import { initializeArtifactIdControl, reserveArtifactIds } from "../src/session/internal/artifact-id-control";
 import {
 	ManagedSessionDescendantStore,
@@ -121,11 +122,72 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		expect(reserveArtifactIds(store, 1)).toBe(3);
 	});
 
+	it("rejects growth before allocating the CAS recapture", () => {
+		const store = openStore();
+		initializeArtifactIdControl(store, 3n);
+		const file = path.join(store.dir, "next-id");
+		const replace = store.replaceExpected.bind(store);
+		vi.spyOn(store, "replaceExpected").mockImplementationOnce((...args) => {
+			fs.truncateSync(file, 1024 * 1024);
+			replace(...args);
+		});
+		expect(() => reserveArtifactIds(store, 1)).toThrow("artifact_capacity_exceeded");
+		expect(fs.statSync(file).size).toBe(1024 * 1024);
+	});
+
+	it("rejects an owner-only replacement missing the predecessor ctime", () => {
+		const store = openStore();
+		initializeArtifactIdControl(store, 3n);
+		const replace = native.exactReplaceOwnerOnlyPath;
+		vi.spyOn(native, "exactReplaceOwnerOnlyPath").mockImplementationOnce((source, destination, from, to) => {
+			return replace(source, destination, from, { ...to, ctimeNs: undefined });
+		});
+		expect(() => reserveArtifactIds(store, 1)).toThrow("managed_replace_failed:invalid_request");
+	});
+
+	for (const target of ["file", "directory"] as const) {
+		it(`refuses ${target} permission changes between recapture and native replacement`, () => {
+			const store = openStore();
+			initializeArtifactIdControl(store, 3n);
+			const file = path.join(store.dir, "next-id");
+			const before = fs.statSync(file, { bigint: true });
+			const pathname = target === "file" ? file : store.dir;
+			const mode = target === "file" ? 0o644 : 0o755;
+			const replace = native.exactReplaceOwnerOnlyPath;
+			const write = vi.spyOn(native, "exactReplaceOwnerOnlyPath").mockImplementationOnce((...args) => {
+				fs.chmodSync(pathname, mode);
+				return replace(...args);
+			});
+			expect(() => reserveArtifactIds(store, 1)).toThrow("managed_replace_failed:identity_mismatch");
+			expect(write.mock.calls[0]?.[3].ctimeNs).toBe(before.ctimeNs);
+			expect(fs.statSync(pathname).mode & 0o777).toBe(mode);
+			expect(fs.statSync(file, { bigint: true }).ino).toBe(before.ino);
+		});
+	}
+
+	it("does not advance through a read-only store", () => {
+		const store = openStore();
+		initializeArtifactIdControl(store, 9n);
+		const root = managedDirectoryRoot(store.dir);
+		const reader = new ManagedSessionDescendantStore(
+			root,
+			store.dir,
+			undefined,
+			undefined,
+			undefined,
+			root,
+			"read-only",
+		);
+		stores.push(reader);
+		expect(() => reserveArtifactIds(reader, 1)).toThrow("managed_store_read_only");
+		expect(reserveArtifactIds(store, 1)).toBe(9);
+	});
+
 	it("does not reissue a block when a competing process dies after commit and before returning its IDs", () => {
 		const store = openStore();
 		initializeArtifactIdControl(store, 400n);
 		const replace = store.replaceExpected.bind(store);
-		const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((leaf, bytes, snapshot) => {
+		const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((...args) => {
 			const child = Bun.spawnSync(
 				[
 					process.execPath,
@@ -152,7 +214,7 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 			);
 			if (child.signalCode !== "SIGKILL")
 				throw new Error(`unexpected child exit: ${child.exitCode} ${child.stderr.toString()}`);
-			replace(leaf, bytes, snapshot);
+			replace(...args);
 		});
 		expect(() => reserveArtifactIds(store, 5)).toThrow("managed_replace_identity_mismatch");
 		expect(write).toHaveBeenCalledTimes(1);
@@ -164,9 +226,9 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		initializeArtifactIdControl(store, 4n);
 		const other = openStore(store.dir);
 		const replace = store.replaceExpected.bind(store);
-		const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((leaf, bytes, snapshot) => {
+		const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((...args) => {
 			expect(reserveArtifactIds(other, 10)).toBe(4);
-			replace(leaf, bytes, snapshot);
+			replace(...args);
 		});
 		expect(() => reserveArtifactIds(store, 1)).toThrow("managed_replace_identity_mismatch");
 		expect(write).toHaveBeenCalledTimes(1);
@@ -178,8 +240,8 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 			const store = openStore();
 			initializeArtifactIdControl(store, 8n);
 			const replace = store.replaceExpected.bind(store);
-			const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((leaf, bytes, snapshot) => {
-				if (committed) replace(leaf, bytes, snapshot);
+			const write = vi.spyOn(store, "replaceExpected").mockImplementationOnce((...args) => {
+				if (committed) replace(...args);
 				throw new Error("write failure");
 			});
 			expect(() => reserveArtifactIds(store, 5)).toThrow("write failure");
