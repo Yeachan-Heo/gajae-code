@@ -29,7 +29,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		tempDir = path.join(os.tmpdir(), `pi-sdk-model-selection-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
 		authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+		// Provider discovery probes must not intercept the independent preset manifest download.
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), undefined, {
+			automaticRefresh: false,
+		});
 		registerRuntimeProvider(modelRegistry);
 	});
 
@@ -3045,6 +3048,51 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await session.dispose();
 			}
 		});
+
+		for (const restorePrimary of [false, true])
+			test(`a missing primary excluded by a current listing ${restorePrimary ? "wins again if restored during successor preparation" : "allows its saved successor"}`, async () => {
+				const provider = "fixture-commit";
+				const successor = "successor-model";
+				await seedProviders({ [provider]: OLD });
+				using hosts = recordHosts(host => (host === NEW ? [successor] : [commitModel, successor]));
+				await modelRegistry.refreshProvider(provider, "online", commitScope);
+				let excluded = false;
+				let restored = false;
+				const exclusion = modelRegistry.isModelExcludedByCurrentEndpoint.bind(modelRegistry);
+				using _exclusion = vi
+					.spyOn(modelRegistry, "isModelExcludedByCurrentEndpoint")
+					.mockImplementation(async (model, scope) => {
+						excluded = await exclusion(model, scope);
+						return excluded;
+					});
+				const wait = modelRegistry.waitForSavedModelCommit.bind(modelRegistry);
+				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelCommit").mockImplementation(async () => {
+					if (restorePrimary && excluded && !restored) {
+						restored = true;
+						await queueCommit({ [provider]: OLD });
+						await modelRegistry.refreshProvider(provider, "online", commitScope);
+					}
+					await wait();
+				});
+				const { session } = await createAgentSession({
+					...sharedRegistrySessionOptions(commitSession(`${provider}/${commitModel}`, `${provider}/${successor}`)),
+					extensions: [
+						async () => {
+							await queueCommit({ [provider]: NEW });
+							await modelRegistry.refreshProvider(provider, "online", commitScope);
+							expect(modelRegistry.find(provider, commitModel, commitScope)).toBeUndefined();
+						},
+					],
+				});
+				try {
+					expect(hosts.seen).toEqual(restorePrimary ? [OLD, NEW, OLD] : [OLD, NEW]);
+					expect(restored).toBe(restorePrimary);
+					expect(session.model?.id).toBe(restorePrimary ? commitModel : successor);
+					expect(session.model?.baseUrl).toContain(restorePrimary ? OLD : NEW);
+				} finally {
+					await session.dispose();
+				}
+			});
 
 		test("a failed changed-endpoint listing cannot turn cache eviction into proof of removal", async () => {
 			const KEPT = "kept.commit.example.test";

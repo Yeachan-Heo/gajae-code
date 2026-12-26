@@ -6720,9 +6720,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!rebound && selectedModelRemoved && !selectedModelApiChanged && modelFromSavedChain) {
 					const successors = savedChainSuccessors();
 					if (successors.length > 0) {
+						const removalGeneration = modelRegistry.savedModelCommitGeneration;
 						await prepareSavedModelRebind(restoreDiscoverySelectors(successors), true);
 						let replacement: { model: Model<Api>; selector: string } | undefined;
 						try {
+							// Preparation advances the selection baseline. A newer catalog can restore the primary.
+							if (modelRegistry.savedModelCommitGeneration !== removalGeneration) {
+								selectionInterrupted = true;
+								continue;
+							}
 							replacement = await findValidSavedSuccessor(successors, api);
 						} finally {
 							if (savedModelProviderMutationAllowed) endSavedModelRestore();
