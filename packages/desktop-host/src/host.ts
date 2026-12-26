@@ -1940,10 +1940,6 @@ export class DesktopHost {
 	#hasPendingDeletion(metadata: SavedSession): boolean {
 		return this.#pendingDeletion(metadata) !== undefined;
 	}
-	#clearPendingDeletion(metadata: SavedSession): void {
-		const deletion = this.#pendingDeletion(metadata);
-		if (deletion) this.#removePendingDeletion(deletion);
-	}
 	/** The app may open its own writer for this conversation. */
 	#writable(metadata: SavedSession): boolean {
 		return (
@@ -2395,7 +2391,7 @@ export class DesktopHost {
 		const file = metadata.file!;
 		const scope = metadata.scope;
 		const identity = this.#transcriptIdentity(metadata);
-		const existing = this.#catalog.pendingDeletes?.find(item => item.id === metadata.id);
+		const existing = this.#pendingDeletion(metadata);
 		if (existing) {
 			// Repeating a failed request must not authorize a replacement at the same path.
 			if (existing.file !== metadata.file || existing.scope !== metadata.scope || existing.sessionId !== identity)
@@ -2559,16 +2555,20 @@ export class DesktopHost {
 		}
 		const expectedSessionId = deletion.sessionId;
 		// Saving the intent can yield long enough for the original file to be replaced.
+		const current = await this.#transcriptFingerprint(deletion.file, deletion.scope);
 		if (
 			metadata.file !== deletion.file ||
 			metadata.scope !== deletion.scope ||
 			this.#transcriptIdentity(metadata) !== expectedSessionId ||
-			(await this.#transcriptFingerprint(deletion.file, deletion.scope)) !== deletion.transcriptFingerprint
+			(current !== undefined && current !== deletion.transcriptFingerprint)
 		)
 			throw new Error("Transcript changed since deletion was requested");
 		let deletionError: unknown;
 		try {
-			await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+			// An interrupted request whose original file is gone can release its catalog row,
+			// but cannot authorize deletion of newly created files at the old path.
+			if (current !== undefined || added)
+				await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
 		} catch (error) {
 			deletionError = error;
 		}
@@ -5373,13 +5373,6 @@ export class DesktopHost {
 			if (params.confirm !== undefined && typeof params.confirm !== "boolean") throw new Error("Invalid confirm");
 			return this.#releaseConversation(metadata, params.confirm === true, arrival);
 		}
-		if (
-			method === "session.delete" &&
-			this.#hasPendingDeletion(metadata) &&
-			!this.#releasing.has(metadata.id) &&
-			this.#connection(metadata) === "connected"
-		)
-			this.#clearPendingDeletion(metadata);
 		if (method === "session.select") this.#select(metadata.id);
 		if (method === "session.continue") return this.#continue(metadata);
 		if (!this.#writable(metadata)) {
