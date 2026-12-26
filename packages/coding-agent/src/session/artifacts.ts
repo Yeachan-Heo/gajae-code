@@ -11,7 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
-import { artifactFileId, findArtifactFilename } from "./artifact-filename";
+import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
 	ManagedSessionDescendantStore,
@@ -42,14 +42,6 @@ function isSafeFilename(filename: string): boolean {
 const MAX_ATTEMPT_ID_LENGTH = 128;
 // Allow races with other writers, but never spin indefinitely on a busy ID namespace.
 const MAX_ID_CLAIM_ATTEMPTS = 64;
-
-function observedArtifactId(file: string): number {
-	const match = artifactFileId(file) ?? /^\.artifact-id-(\d+)$/.exec(file)?.[1];
-	if (!match) return -1;
-	const id = Number(match);
-	if (!Number.isSafeInteger(id)) throw new Error("artifact_id_out_of_range");
-	return id;
-}
 
 function assertSafeAttemptId(attemptId: string): void {
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) || attemptId.length > MAX_ATTEMPT_ID_LENGTH)

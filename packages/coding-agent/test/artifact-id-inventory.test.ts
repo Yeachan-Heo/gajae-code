@@ -1,0 +1,163 @@
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
+import { observedArtifactId } from "../src/session/artifact-filename";
+import { inventoryArtifactIds } from "../src/session/internal/artifact-id-inventory";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+
+const stores: ManagedSessionDescendantStore[] = [];
+
+function openStore(): ManagedSessionDescendantStore {
+	const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "artifact-inventory-"));
+	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
+	stores.push(store);
+	return store;
+}
+
+function leaf(store: ManagedSessionDescendantStore, name: string, size = 0): string {
+	const file = path.join(store.dir, name);
+	const fd = fs.openSync(file, "wx", 0o600);
+	try {
+		if (size) fs.ftruncateSync(fd, size);
+	} finally {
+		fs.closeSync(fd);
+	}
+	return file;
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	for (const store of stores.splice(0)) {
+		store.close();
+		fs.rmSync(store.dir, { recursive: true, force: true });
+	}
+});
+
+describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("offline artifact inventory", () => {
+	it("reports only surviving evidence without provisioning an empty store", async () => {
+		const store = openStore();
+		expect((await inventoryArtifactIds(store)).observedNextIdLowerBound).toBe(0n);
+		expect(fs.readdirSync(store.dir)).toEqual([]);
+		for (const name of ["0.bash.log", ".artifact-id-0", "7.custom", ".artifact-id-11"]) leaf(store, name);
+		fs.symlinkSync("missing", path.join(store.dir, "999.bash.meta.json"));
+		fs.mkdirSync(path.join(store.dir, "nested"));
+		leaf(store, "nested/999.log");
+		const capture = vi.spyOn(store, "captureArtifactDescriptor");
+		expect(await inventoryArtifactIds(store)).toEqual({
+			distinctIdCount: 3,
+			claimCount: 2,
+			payloadCount: 2,
+			missingClaimCount: 1,
+			missingPayloadCount: 1,
+			observedNextIdLowerBound: 12n,
+		});
+		expect(capture).toHaveBeenCalledTimes(4);
+	});
+
+	it("counts an oversized sparse payload and reports exhaustion exactly", async () => {
+		const store = openStore();
+		leaf(store, `${Number.MAX_SAFE_INTEGER}.tool.log`, MANAGED_ARTIFACT_MAX_FILE_BYTES + 1);
+		expect((await inventoryArtifactIds(store)).observedNextIdLowerBound).toBe(BigInt(Number.MAX_SAFE_INTEGER) + 1n);
+	});
+
+	it("keeps legacy allocation hints permissive while rejecting ambiguous inventory names", async () => {
+		expect(observedArtifactId("007.log")).toBe(7);
+		expect(observedArtifactId(".artifact-id-007")).toBe(7);
+		const store = openStore();
+		for (const name of ["007.log", ".artifact-id-007", ".artifact-id-", ".artifact-id-1.tmp", "-1.log", "12"]) {
+			const file = leaf(store, name);
+			await expect(inventoryArtifactIds(store)).rejects.toThrow("invalid_artifact_id");
+			fs.unlinkSync(file);
+		}
+		for (const name of ["9007199254740992.log", ".artifact-id-9007199254740992"]) {
+			const file = leaf(store, name);
+			await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_id_out_of_range");
+			fs.unlinkSync(file);
+		}
+		leaf(store, "1.log");
+		leaf(store, "1.other");
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_duplicate");
+	});
+
+	it.skipIf(process.platform !== "linux")("rejects undecodable unrelated names", async () => {
+		const store = openStore();
+		const file = Buffer.concat([Buffer.from(`${store.dir}/other`), Buffer.from([0xff])]);
+		fs.closeSync(fs.openSync(file, "wx", 0o600));
+		try {
+			await expect(inventoryArtifactIds(store)).rejects.toThrow();
+		} finally {
+			fs.unlinkSync(file);
+		}
+	});
+
+	it("refuses nonempty claims and unsafe files of either kind", async () => {
+		const store = openStore();
+		const claim = leaf(store, ".artifact-id-0", 1);
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_invalid_claim");
+		fs.unlinkSync(claim);
+		const target = leaf(store, "other");
+		for (const name of [".artifact-id-4", "4.log"]) {
+			const file = path.join(store.dir, name);
+			fs.symlinkSync(target, file);
+			await expect(inventoryArtifactIds(store)).rejects.toThrow();
+			fs.unlinkSync(file);
+			fs.linkSync(target, file);
+			await expect(inventoryArtifactIds(store)).rejects.toThrow();
+			fs.unlinkSync(file);
+			fs.chmodSync(leaf(store, name), 0o644);
+			await expect(inventoryArtifactIds(store)).rejects.toThrow();
+			fs.unlinkSync(file);
+		}
+		fs.chmodSync(store.dir, 0o755);
+		await expect(inventoryArtifactIds(store)).rejects.toThrow();
+	});
+
+	it("fails on a missing leaf or a change during the final partial batch", async () => {
+		const store = openStore();
+		const file = leaf(store, "1.log");
+		const capture = store.captureArtifactDescriptor.bind(store);
+		const spy = vi.spyOn(store, "captureArtifactDescriptor");
+		spy.mockImplementationOnce(name => {
+			const stat = capture(name);
+			fs.utimesSync(store.dir, 1, 1);
+			return stat;
+		});
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_changed");
+		spy.mockImplementationOnce(name => {
+			fs.unlinkSync(file);
+			return capture(name);
+		});
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_changed");
+		fs.rmdirSync(store.dir);
+		await expect(inventoryArtifactIds(store)).rejects.toThrow();
+	});
+
+	it("closes the stream and propagates enumeration errors after a partial result", async () => {
+		const store = openStore();
+		leaf(store, "1.log");
+		const directory = fs.opendirSync(store.dir);
+		const read = directory.readSync.bind(directory);
+		vi.spyOn(directory, "readSync")
+			.mockImplementationOnce(read)
+			.mockImplementationOnce(() => {
+				throw new Error("enumeration failed");
+			});
+		const close = vi.spyOn(directory, "closeSync");
+		vi.spyOn(fs, "opendirSync").mockReturnValueOnce(directory);
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("enumeration failed");
+		expect(close).toHaveBeenCalledTimes(1);
+	});
+
+	it("yields even for unrelated names and fails on cancellation or directory mutation", async () => {
+		const store = openStore();
+		for (let i = 0; i < 130; i++) leaf(store, `other-${i}`);
+		const controller = new AbortController();
+		setImmediate(() => controller.abort(new Error("cancelled")));
+		await expect(inventoryArtifactIds(store, controller.signal)).rejects.toThrow("cancelled");
+		await expect(inventoryArtifactIds(store, controller.signal)).rejects.toThrow("cancelled");
+		setImmediate(() => fs.utimesSync(store.dir, 1, 1));
+		await expect(inventoryArtifactIds(store)).rejects.toThrow("artifact_inventory_changed");
+	});
+});
