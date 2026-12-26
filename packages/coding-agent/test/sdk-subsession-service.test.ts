@@ -1381,6 +1381,72 @@ describe("SubsessionService ownership and observation", () => {
 		}
 	});
 
+	test("child steer maps an uncertain host outcome distinctly and reuses the wire reference", async () => {
+		const pin = {
+			sessionId: "uncertain-steer",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const wireRefs: string[] = [];
+		let attempts = 0;
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			reconcileSpawn: forbidden,
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(async (_sessionId, frame) => {
+			const input = frame.input;
+			const clientRef =
+				typeof input === "object" && input !== null && "clientRef" in input ? input.clientRef : undefined;
+			if (typeof clientRef === "string") wireRefs.push(clientRef);
+			attempts++;
+			if (attempts === 1) return { ok: true, result: { accepted: false, status: "uncertain" } };
+			return { ok: true, result: { accepted: true, status: "acknowledged" } };
+		});
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			await expect(service.steer(receipt.handle, receipt.initialTurn, "adjust", "steer-key")).rejects.toMatchObject({
+				code: "uncertain",
+			});
+			expect(await service.steer(receipt.handle, receipt.initialTurn, "adjust", "steer-key")).toBe("acknowledged");
+			expect(wireRefs).toHaveLength(2);
+			expect(wireRefs[0]).toBe(wireRefs[1]);
+		} finally {
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
 	test("result correlation is exact and content is UTF-8 bounded without copying backend authority", async () => {
 		const fixture = childFixture("one");
 		const service = new SubsessionService({ spawn: async () => fixture.child });

@@ -30,7 +30,13 @@ const DEFINITE_REJECTION_CODES = new Set([
 	"prompt_rejected",
 	"model_not_selected",
 ]);
-const UNCONFIRMED_CODES = new Set(["client_ref_conflict", "uncertain_after_send", "connection_closed", "timeout"]);
+const UNCONFIRMED_CODES = new Set([
+	"client_ref_conflict",
+	"uncertain",
+	"uncertain_after_send",
+	"connection_closed",
+	"timeout",
+]);
 
 function requestWasNotSent(error: Error): boolean {
 	if (!("details" in error)) return false;

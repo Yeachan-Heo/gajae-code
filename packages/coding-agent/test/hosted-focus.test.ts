@@ -5,6 +5,7 @@ import { SessionObserverRegistry } from "../src/modes/session-observer-registry"
 import { initTheme } from "../src/modes/theme/theme";
 import {
 	type SubsessionChild,
+	SubsessionError,
 	SubsessionService,
 	type SubsessionTranscriptPage,
 	type SubsessionTurn,
@@ -125,6 +126,24 @@ test("ambiguous delivery retries with the same request identity", async () => {
 	f.children.get("alpha")!.steer = async (_, ref) => {
 		refs.push(ref);
 		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return "acknowledged";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[0]).toBe(refs[1]);
+	expect(f.view()).toContain("Steer acknowledged");
+});
+test("uncertain host steer outcome retains the retry identity", async () => {
+	const f = await fixture();
+	const refs: string[] = [];
+	f.children.get("alpha")!.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1)
+			throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
 		return "acknowledged";
 	};
 	f.keys("i", "retain", "\r");
