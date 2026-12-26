@@ -3164,7 +3164,7 @@ export class SelectorController {
 				);
 				return;
 			}
-			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
+			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId, { credentialType: "oauth" });
 			if (!baseUrl) throw new Error("Login requires a single known provider origin");
 			await this.ctx.session.modelRegistry.authStorage.login(
 				providerId as OAuthProvider,

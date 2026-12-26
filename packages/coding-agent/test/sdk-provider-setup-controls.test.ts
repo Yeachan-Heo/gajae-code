@@ -26,6 +26,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import {
 	AuthBrokerClient,
 	AuthStorage,
+	HybridAuthCredentialStore,
 	RemoteAuthCredentialStore,
 	SqliteAuthCredentialStore,
 } from "@gajae-code/coding-agent/session/auth-storage";
@@ -1264,7 +1265,12 @@ describe("SDK secure-local provider setup controls", () => {
 			initialSnapshot: snapshot.snapshot,
 			streamSnapshots: false,
 		});
-		const brokerAuth = new AuthStorage(remoteStore);
+		// Production SDK broker sessions wrap the remote store in HybridAuthCredentialStore.
+		const hybridStore = new HybridAuthCredentialStore({
+			broker: remoteStore,
+			localPath: path.join(dir, "hybrid-agent.db"),
+		});
+		const brokerAuth = new AuthStorage(hybridStore);
 		await brokerAuth.reload();
 		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
 			automaticRefresh: false,

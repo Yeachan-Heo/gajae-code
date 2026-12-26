@@ -1313,8 +1313,11 @@ export function resolveEffectiveAnthropicCredentialBaseUrl(modelsPath?: string):
 		"readonly",
 	);
 	const loaded = configFile.tryLoad();
-	const configuredBaseUrl = loaded.status === "ok" ? loaded.value.providers?.anthropic?.baseUrl?.trim() : undefined;
+	const anthropicConfig = loaded.status === "ok" ? loaded.value.providers?.anthropic : undefined;
+	const configuredBaseUrl = anthropicConfig?.baseUrl?.trim();
 	if (configuredBaseUrl) return configuredBaseUrl;
+	const compatBaseUrl = anthropicConfig?.openaiCompat?.baseUrl?.trim();
+	if (compatBaseUrl) return normalizeLocalOpenAICompatBaseUrl(compatBaseUrl);
 	return resolveProviderBaseUrlFromEnv("anthropic") ?? "https://api.anthropic.com";
 }
 

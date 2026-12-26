@@ -10866,6 +10866,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		baseUrl: string,
 		options?: BindUnboundCredentialsToOriginOptions,
 	): number {
+		const routed = this.#routeProviderStore(provider);
+		if (routed !== this) return routed.bindUnboundCredentialsToOrigin(provider, baseUrl, options);
 		const origin = requireCredentialOrigin(baseUrl);
 		const excludeBrokerRestricted = options?.excludeBrokerRestrictedLocalInference === true;
 		const bind = this.#db.transaction((providerName: string, canonicalOrigin: string) => {

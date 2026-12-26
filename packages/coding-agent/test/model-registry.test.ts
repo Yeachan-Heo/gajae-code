@@ -25,6 +25,7 @@ import {
 	ModelRegistry,
 	type ModelsConfigReloadCandidate,
 	requiresExplicitThinkingChoice,
+	resolveEffectiveAnthropicCredentialBaseUrl,
 	resolveImplicitDefaultEffort,
 } from "@gajae-code/coding-agent/config/model-registry";
 import {
@@ -4509,6 +4510,53 @@ describe("ModelRegistry", () => {
 				expect(model).toBeDefined();
 				expect(await registry.getApiKey(model!)).toBe("imported-access");
 			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("binds imported Claude OAuth to the openaiCompat endpoint and resolves it at runtime", async () => {
+			const restoreBaseUrl = unsetEnvForTest("ANTHROPIC_BASE_URL");
+			const compatOrigin = "https://compat.anthropic.example";
+			const compatBaseUrl = `${compatOrigin}/compat`;
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({ providers: { anthropic: { openaiCompat: { baseUrl: compatBaseUrl } } } }),
+			);
+			const importHome = path.join(tempDir, "claude-compat-import-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "compat-access",
+						refreshToken: "compat-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				const baseUrl = resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath);
+				expect(baseUrl).toBe(`${compatBaseUrl}/v1`);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(baseUrl);
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: { homeDir: importHome, env: {}, platform: "linux" },
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => baseUrl,
+				});
+				expect(result.imported).toHaveLength(1);
+				expect(authStorage.get("anthropic")).toMatchObject({
+					type: "oauth",
+					access: "compat-access",
+					origin: compatOrigin,
+				});
+				const model = registry.find("anthropic", "claude-sonnet-4-5");
+				expect(model).toBeDefined();
+				expect(new URL(model!.baseUrl).origin).toBe(compatOrigin);
+				expect(await registry.getApiKey(model!)).toBe("compat-access");
+			} finally {
+				restoreBaseUrl();
 				await registry.dispose();
 			}
 		});

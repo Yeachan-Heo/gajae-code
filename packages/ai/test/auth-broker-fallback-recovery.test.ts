@@ -564,4 +564,56 @@ describe("Auth broker fallback with recovery", () => {
 			}
 		}
 	});
+
+	test("hybrid store binds legacy fallback credentials locally before an endpoint move", async () => {
+		const localStore = await SqliteAuthCredentialStore.open(path.join(tempDir, "hybrid-origin.db"));
+		const brokerAuthority = "hybrid-origin-authority";
+		const mockBroker = {
+			client: { baseUrl: "http://hybrid-origin" } as AuthBrokerClient,
+			listAuthCredentials: () => [],
+			upsertAuthCredentialRemote: async (provider: string) => {
+				throw new AuthBrokerUnservedProviderError(provider, []);
+			},
+			getCache: () => null,
+			setCache: () => {},
+			refreshSnapshot: async () => {},
+			onSnapshotChanged: (_callback: () => void) => () => {},
+			close: () => {},
+		} as any as RemoteAuthCredentialStore;
+		const hybrid = new HybridAuthCredentialStore({
+			broker: mockBroker,
+			local: localStore,
+			brokerAuthority,
+		});
+		const storage = new AuthStorage(hybrid);
+		try {
+			const credential: AuthCredential = { type: "api_key", key: "local-fallback" };
+			await hybrid.upsertAuthCredentialRemote(UNSERVED_PROVIDER, credential);
+			await storage.reload();
+			const oldBase = "https://old.fallback.example/v1";
+			const oldOrigin = "https://old.fallback.example";
+			const transition = await storage.beginCredentialOriginTransition(UNSERVED_PROVIDER, oldBase);
+			expect(transition.bound).toBe(1);
+			await transition.verify();
+			await transition.release();
+			const qualified = `${brokerAuthority}:${UNSERVED_PROVIDER}`;
+			expect(localStore.listAuthCredentials(qualified).map(row => row.credential)).toEqual([
+				{ ...credential, origin: oldOrigin },
+			]);
+
+			// A row added after the transition still pins to the old origin under the final commit lock.
+			localStore.upsertAuthCredentialForProvider(qualified, { type: "api_key", key: "late-local" });
+			let committed = false;
+			storage.underCredentialWriteLockWithOriginPin(UNSERVED_PROVIDER, oldBase, () => {
+				committed = true;
+			});
+			expect(committed).toBe(true);
+			expect(localStore.listAuthCredentials(qualified).map(row => row.credential)).toEqual([
+				{ ...credential, origin: oldOrigin },
+				{ type: "api_key", key: "late-local", origin: oldOrigin },
+			]);
+		} finally {
+			storage.close();
+		}
+	});
 });

@@ -664,7 +664,7 @@ export class AuthorizationControls {
 	#start(provider: string, manualCode: boolean): AuthorizationFlowState {
 		if (this.#active || this.#mutation) throw new AuthorizationBusyError();
 		if (!this.#status(provider).canEnroll) throw new Error("Provider enrollment is unavailable");
-		const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
+		const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider, { credentialType: "oauth" });
 		if (!baseUrl) throw new CredentialOriginRequiredError();
 		const flow: AuthorizationFlow = {
 			state: { id: crypto.randomUUID(), provider, status: "authorizing", stored: this.#status(provider).stored },
