@@ -1288,6 +1288,9 @@ function findCredentialContainerEnd(text: string, start: number, unclosedFallbac
 			if (character === quote) quote = undefined;
 			continue;
 		}
+		// An apostrophe inside a word is data, not the start of a quoted value.
+		// A real multiline quote must still protect brackets on their own line.
+		if (character === "'" && /\p{L}/u.test(text[index - 1] ?? "") && /\p{L}/u.test(text[index + 1] ?? "")) continue;
 		if (character === '"' || character === "'" || character === "`") {
 			quote = character;
 			continue;
@@ -1718,7 +1721,7 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 						// Not a bracket: redact the continuation line content, preserving diff prefix and indent
 						if (indent.length >= 1 || !content.trim()) {
 							// Any non-zero indentation or empty: redact it
-							output.push(`${diffPrefix}${indent}«redacted»`);
+							output.push(`${diffPrefix}${indent}«redacted»${continuationLine.endsWith("\r") ? "\r" : ""}`);
 							i += 1;
 						} else {
 							// Only 1 space indentation and not empty: stop folded header processing
@@ -1737,7 +1740,7 @@ function redactFoldedHeaders(text: string, rules: CredentialRedactionRules): str
 							if (content.trim() && !newHeader) {
 								awaitingCookie = false;
 								// Looks like a continuation value, not a header: redact it
-								output.push(`${diffPrefix}«redacted»`);
+								output.push(`${diffPrefix}«redacted»${continuationLine.endsWith("\r") ? "\r" : ""}`);
 								i += 1;
 								continue;
 							}

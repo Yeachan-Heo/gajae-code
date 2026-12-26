@@ -487,6 +487,30 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("preserves diagnostics after apostrophes in folded credential containers", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const input = ["password=", "+  [", "+    user's token", "+  ]", "Error: keep"].join("\n");
+			const result = redact(input);
+			expect(result).not.toContain("user's token");
+			expect(result).toContain("«redacted»");
+			expect(result.endsWith("+  ]\nError: keep")).toBe(true);
+		}
+		const colonInput = ["password:", "  [", "  don't", "  ]", "Error: keep"].join("\n");
+		const result = redactCrashSecretsPreservingLines(colonInput);
+		expect(result).not.toContain("don't");
+		expect(result).toContain("«redacted»");
+		expect(result.endsWith("  ]\nError: keep")).toBe(true);
+	});
+
+	it("preserves carriage returns on masked folded continuation lines", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact("password=\r\n  secret\r\nError: keep")).toBe("password=\r\n  «redacted»\r\nError: keep");
+			expect(redact("Set-Cookie=\r\nsecret\r\nError: keep")).toBe(
+				"Set-Cookie=«redacted»\r\n«redacted»\r\nError: keep",
+			);
+		}
+	});
+
 	it("masks the closing row of a diff-prefixed container and ignores quoted brackets", () => {
 		for (const prefix of ["+", "-"]) {
 			const rows = ["Cookie=", "sid=one", "password=", "  [", '  "alpha]",', '  "secondCanary"]', "Error: keep"];
