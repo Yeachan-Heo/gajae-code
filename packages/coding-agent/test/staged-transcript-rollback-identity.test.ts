@@ -245,6 +245,42 @@ for (const managed of [false, true]) {
 			expect(await payload()).toBe("candidate payload");
 		});
 
+		it("preserves an identical staging successor installed before a collision receipt", async () => {
+			const { manager, store, final, payload } = await candidate(managed);
+			const staged = manager.getSessionFile();
+			if (!staged) throw new Error("Missing staging path");
+			await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+			let successor: Buffer<ArrayBuffer> | undefined;
+			const move = store?.moveFileNoReplace.bind(store);
+			const publish = native.renameNoReplacePathAsync;
+			const hook =
+				store && move
+					? spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+							try {
+								return await move(...args);
+							} catch (error) {
+								successor = await replaceWithCopy(staged);
+								throw error;
+							}
+						})
+					: spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+							const receipt = await publish(...args);
+							if (!receipt.ok && args[1] === final) successor = await replaceWithCopy(staged);
+							return receipt;
+						});
+			try {
+				await expect(manager.commitStaged(deferred)).rejects.toThrow("Staged publication and cleanup both failed");
+			} finally {
+				hook.mockRestore();
+			}
+			if (!successor) throw new Error("Collision did not reach the replacement hook");
+			expect(await readFile(staged)).toEqual(successor);
+			await expect(manager.discardStaged()).rejects.toThrow("Staged session cleanup failed");
+			expect(await readFile(staged)).toEqual(successor);
+			expect(await readFile(final, "utf8")).toBe("other");
+			expect(await payload()).toBeUndefined();
+		});
+
 		it("compensates artifacts on definite final name collision", async () => {
 			const { manager, final, payload } = await candidate(managed);
 			await writeFile(final, "other", { mode: 0o600, flag: "wx" });

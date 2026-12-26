@@ -9211,6 +9211,7 @@ export class SessionManager {
 				committed: boolean;
 				discarded: boolean;
 				stagingSealed?: boolean;
+				moveSource?: ManagedFileSnapshot;
 				withdrawalStarted?: boolean;
 				publishedFinalSnapshot?: ManagedFileSnapshot;
 				pendingInit?: { line: Buffer; receipt: ManagedFileIdentity | SessionStorageStat | undefined };
@@ -26195,6 +26196,7 @@ export class SessionManager {
 				const relative = path.posix.join(SESSION_STAGING_DIRNAME, stagedName);
 				const expected = staged.managedStagingStore.readExpected(stagedName);
 				if (!expected) throw new Error("staged_session_missing");
+				staged.moveSource = expected;
 				publication = "unknown";
 				staged.publishedFinalSnapshot = await staged.managedParentStore.moveFileNoReplace(
 					relative,
@@ -26204,6 +26206,7 @@ export class SessionManager {
 				);
 			} else {
 				const source = captureManagedFileNoFollow(staged.stagedSessionFile);
+				staged.moveSource = source;
 				publication = "unknown";
 				const outcome = classifyNativePublishOutcome(
 					await nativeSessionManager().renameNoReplacePathAsync(
@@ -26222,6 +26225,7 @@ export class SessionManager {
 				};
 			}
 			publication = "published";
+			staged.moveSource = undefined;
 			const current = staged.managedParentStore
 				? staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile))
 				: captureManagedFileNoFollow(staged.finalSessionFile);
@@ -26430,25 +26434,22 @@ export class SessionManager {
 				captureCleanupError(error);
 			}
 		}
-		if (staged.managedParentStore) {
-			const stagedName = path.basename(staged.stagedSessionFile);
-			try {
+		// A failed move proves non-publication, not continued ownership of the staging name.
+		try {
+			if (staged.managedParentStore) {
+				// The shared directory grants no authority over sibling attempts' recovery files.
 				const stagingStore = staged.managedStagingStore;
 				if (stagingStore) {
-					const expected = stagingStore.readExpected(stagedName);
+					const expected = staged.moveSource ?? stagingStore.readExpected(stagedName);
 					if (expected) stagingStore.removeExpected(stagedName, expected);
 				}
-			} catch (error) {
-				captureCleanupError(error);
-			}
-			// The directory is shared by concurrent attempts. Neither a new name nor a
-			// protocol-looking suffix grants authority to remove a sibling's recovery files.
-		} else {
-			try {
+			} else if (staged.moveSource) {
+				removePublishedFileExpected(staged.stagedSessionFile, staged.moveSource.identity);
+			} else {
 				await fs.promises.rm(staged.stagedSessionFile, { force: true });
-			} catch (error) {
-				captureCleanupError(error);
 			}
+		} catch (error) {
+			captureCleanupError(error);
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
