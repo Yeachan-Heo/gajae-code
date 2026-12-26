@@ -48,8 +48,11 @@ function extractTextFromContent(content: Message["content"]): string {
 }
 
 export const SESSION_LIST_PREFIX_BYTES = 4096;
-/** Explicit bound for completing a single oversized session header line. */
-export const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
+/**
+ * Longest header line the listing reads in full when the list prefix cuts it off (a long
+ * cwd or title). A longer one keeps only what the prefix shows, and no cwd.
+ */
+const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
 // Reverse-scan chunk for trailing header patches. Sized independently of the
 // 4 KiB prefix buffer: the scan walks back to BOF whenever a field stays
 // unresolved (#3633), which is the common case because most transcripts carry
