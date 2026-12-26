@@ -268,11 +268,11 @@ for (const kind of ["claim", "body"]) {
 		await fs.rename(`${dir}.old`, dir);
 		// Replace the directory immediately after #beginWrite observes the old inode.
 		const observed = fsSync.lstatSync(dir, { bigint: true });
-		const hook = vi.spyOn(fsSync, "lstatSync").mockImplementationOnce(() => {
+		const hook = vi.spyOn(fsSync, "lstatSync").mockImplementationOnce((() => {
 			fsSync.renameSync(dir, `${dir}.old`);
 			fsSync.renameSync(`${dir}.new`, dir);
 			return observed;
-		});
+		}) as typeof fsSync.lstatSync);
 		try {
 			expect(() =>
 				kind === "claim" ? stale.allocateId() : stale.publishAllocatedSync(id, "read", Buffer.from("stale")),
