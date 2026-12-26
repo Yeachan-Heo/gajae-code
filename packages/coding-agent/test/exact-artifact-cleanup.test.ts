@@ -92,9 +92,13 @@ describe("exact managed artifact cleanup", () => {
 				return result;
 			});
 			try {
-				await expect(manager.commitAttemptStaging(attempt, "terminal")).rejects.toThrow(
+				const failure = await manager.commitAttemptStaging(attempt, "terminal").catch((error: unknown) => error);
+				if (!(failure instanceof AggregateError))
+					throw new Error("Expected publication and rollback failures", { cause: failure });
+				expect(failure.errors.map(error => error.message)).toEqual([
 					"managed_publish_identity_mismatch",
-				);
+					"Failed to roll back published artifacts: 0.tool.log",
+				]);
 				await manager.rollbackLastAttemptCommit(attempt);
 				expect(await Bun.file(target).text()).toBe("candidate");
 			} finally {
