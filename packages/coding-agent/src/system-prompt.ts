@@ -3,6 +3,7 @@
  */
 
 import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentTool } from "@gajae-code/agent-core";
 import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { $env, getProjectDir, hasFsCode, isEnoent, logger, prompt } from "@gajae-code/utils";
@@ -18,6 +19,7 @@ import volatileProjectContextTemplate from "./prompts/system/volatile-project-co
 import { escapePromptMetadata, wrapUntrustedContent } from "./session/messages";
 import { DEFAULT_ESSENTIAL_TOOL_NAMES } from "./tools";
 import { shortenPath } from "./tools/render-utils";
+import { namesNothing, WorkspaceConfinement } from "./tools/workspace-confine";
 import { AGENTS_MD_LIMIT, buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
 
 interface AlwaysApplyRule {
@@ -191,6 +193,17 @@ export async function resolvePromptInput(input: string | undefined, description:
 		return undefined;
 	} else if (input.includes("\n")) {
 		return input;
+	}
+
+	// In a confined root only the pinned walk may open the path: by name, a link the model
+	// creates between a check and the read would be followed.
+	try {
+		const confinement = WorkspaceConfinement.forUserPath(input);
+		if (confinement) return (await confinement.readFile(path.resolve(input))).toString("utf8");
+	} catch (error) {
+		// No such file, or a directory, so the input is the prompt itself.
+		if (["ENOENT", "ENOTDIR", "EISDIR"].some(code => hasFsCode(error, code)) || namesNothing(input)) return input;
+		throw error;
 	}
 
 	try {
