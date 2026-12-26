@@ -6731,6 +6731,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							if (savedModelProviderMutationAllowed) endSavedModelRestore();
 						}
 						if (commitSinceSelection()) continue;
+						if (!replacement && !(await isSelectedModelRemoved())) {
+							// Even the last candidate's failed authentication can race a restored primary.
+							selectionInterrupted = true;
+							continue;
+						}
+						if (commitSinceSelection()) continue;
 						if (replacement) {
 							rebound = replacement.model;
 							reboundSelector = replacement.selector;
@@ -6758,7 +6764,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 				// An ordinary provider refresh does not advance the saved commit generation.
 				// It may restore the primary or invalidate exclusion while the successor is prepared.
-				if (selectedModelRemoved && !(await isSelectedModelRemoved())) {
+				if (
+					selectedModelRemoved &&
+					(!(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) ||
+						!(await isSelectedModelRemoved()) ||
+						!modelRegistry.find(rebound.provider, rebound.id, credentialSessionId))
+				) {
 					selectionInterrupted = true;
 					continue;
 				}

@@ -3094,8 +3094,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}
 			});
 
-		for (const result of ["restored", "503"] as const)
-			test(`an ordinary primary refresh during successor authentication ${result === "restored" ? "restores primary priority" : "fails closed on 503"}`, async () => {
+		for (const result of [
+			"restored",
+			"503",
+			"restored without successor credentials",
+			"successor withdrawn",
+		] as const)
+			test(`an ordinary primary refresh during successor authentication: ${result}`, async () => {
 				const primary = "fixture-commit-a";
 				const successor = "fixture-commit-b";
 				const kept = "kept.commit.example.test";
@@ -3105,9 +3110,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				let servedRefresh = false;
 				using _hook = hookFetch(input => {
 					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+					if (host === kept && refreshing && result === "successor withdrawn") {
+						servedRefresh = true;
+						return Response.json({ data: [{ id: "other-model" }] });
+					}
 					if (host === OLD || host === kept) return Response.json({ data: [{ id: commitModel }] });
 					if (host !== NEW) throw new Error(`Unexpected catalog host: ${host}`);
-					if (!refreshing) return Response.json({ data: [{ id: "other-model" }] });
+					if (!refreshing || result === "successor withdrawn")
+						return Response.json({ data: [{ id: "other-model" }] });
 					servedRefresh = true;
 					if (result === "503") return new Response("unavailable", { status: 503 });
 					return Response.json({ data: [{ id: commitModel }] });
@@ -3119,7 +3129,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					if (excluded && !refreshing && model.provider === successor && scope === commitScope) {
 						refreshing = true;
 						// Another caller refreshes the shared catalog without committing configuration.
-						await modelRegistry.refreshProvider(primary, "online", commitScope);
+						await modelRegistry.refreshProvider(
+							result === "successor withdrawn" ? successor : primary,
+							"online",
+							commitScope,
+						);
+						if (result === "restored without successor credentials") return undefined;
 					}
 					return getApiKey(model, scope, options);
 				});
@@ -3136,7 +3151,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						},
 					],
 				};
-				if (result === "503") {
+				if (result === "503" || result === "successor withdrawn") {
 					const error = await startupError(options);
 					expect(error.message).toContain(`Model ${primary}/${commitModel} is no longer available`);
 				} else {
