@@ -90,8 +90,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:tutorial": "visual/local-only onboarding selector, not a user-facing SDK control seam",
 	"slash_command:transcript": "visual/local-only transcript viewer, not a user-facing SDK control seam",
 	"slash_command:sessions": "visual/local-only sessions dashboard, not a user-facing SDK control seam",
-	"slash_command:modelpreset":
-		"interactive saved-profile selector; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:star":
 		"local transcript-discovery metadata command; no SDK operation counterpart or runtime/retention authority",
 	"slash_command:unstar":
@@ -533,6 +531,7 @@ const SEAM_TO_SDK: Readonly<Record<string, string>> = {
 	"agent_session:formatCompactContext": "context.get",
 	"slash_command:goal": "mode.goal.operate",
 	"slash_command:model": "model.set",
+	"slash_command:modelpreset": "model.profile.set",
 	"slash_command:effort": "thinking.set",
 	"slash_command:fast": "service_tier.set",
 	"slash_command:export": "session.export_html",
