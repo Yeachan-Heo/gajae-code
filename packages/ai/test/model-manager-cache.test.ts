@@ -1262,6 +1262,264 @@ describe("online-if-uncached model refresh", () => {
 		expect(result.dynamicModelIds).toBeUndefined();
 	});
 
+	test.each([
+		"refresh",
+		"insert",
+		"update",
+	] as const)("retains Copilot subscription and withdrawal evidence from the %s winner", async race => {
+		const providerId = "github-copilot";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const provenance = "account-a";
+		const publish = (id: string, authoritative: boolean) =>
+			writeModelCache(
+				providerId,
+				now - 1000,
+				[...staticModels, model(providerId, id)],
+				authoritative,
+				fingerprint(staticModels),
+				cacheDbPath,
+				[id],
+				provenance,
+				undefined,
+				[`withdrawn-${id}`],
+			);
+		if (race !== "insert") publish("old", race === "refresh");
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				cacheDynamicModelProvenance: provenance,
+				now: () => now,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					if (race === "refresh") publish("winner", true);
+					return null;
+				},
+				canPublishCache: () => {
+					if (race !== "refresh") publish("winner", true);
+					return true;
+				},
+			},
+			"online",
+		);
+		expect(result.models.map(row => row.id)).toEqual(["static", "winner"]);
+		expect(result).toMatchObject({
+			dynamicModelIds: ["winner"],
+			withheldModelIds: ["withdrawn-winner"],
+			fallbackSnapshotRejected: false,
+			fetched: false,
+			stale: true,
+			cacheAuthoritative: true,
+			cacheFresh: true,
+		});
+		expect(readModelCache(providerId, CACHE_TTL_MS, () => now, cacheDbPath)?.updatedAt).toBe(now - 1000);
+	});
+
+	test("propagates withdrawals from a fresh authoritative fallback snapshot after an explicit online failure", async () => {
+		const providerId = "cache-failed-fetch-withdrawal-fallback";
+		const staticModels = [model(providerId, "static")];
+		const kept = model(providerId, "kept");
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		const staticFingerprint = fingerprint(staticModels);
+		writeModelCache(
+			providerId,
+			now,
+			[...staticModels, kept],
+			true,
+			staticFingerprint,
+			cacheDbPath,
+			["kept"],
+			provenance,
+		);
+
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				cacheDynamicModelProvenance: provenance,
+				now: () => now,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					// Another same-context registry publishes a fresh authoritative
+					// withdrawal while this explicit refresh is in flight, then the
+					// refresh fails and must reuse that verified snapshot.
+					writeModelCache(
+						providerId,
+						now,
+						[...staticModels, kept],
+						true,
+						staticFingerprint,
+						cacheDbPath,
+						["kept"],
+						provenance,
+						undefined,
+						["withdrawn-a"],
+					);
+					return null;
+				},
+			},
+			"online",
+		);
+
+		expect(result.withheldModelIds).toEqual(["withdrawn-a"]);
+		expect(result.models.map(entry => entry.id)).toEqual(["static", "kept"]);
+	});
+
+	// Contract change (P2): retained withdrawals are same-provenance evidence,
+	// not authority over the admitted model list. A failed refresh demotes the
+	// row while keeping its withdrawals, so a later reuse must still surface
+	// them instead of letting a warm peer keep offering the withdrawn ID.
+	test("returns preserved withdrawals from a non-authoritative cache row without a fetcher", async () => {
+		const providerId = "cache-non-authoritative-withheld";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		writeModelCache(
+			providerId,
+			now,
+			[...staticModels, model(providerId, "dynamic-a")],
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			["dynamic-a"],
+			provenance,
+			undefined,
+			["withdrawn-a"],
+		);
+
+		const failed = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModelsWithWithdrawals: async () => null,
+			},
+			"online",
+		);
+		expect(failed.withheldModelIds).toEqual(["withdrawn-a"]);
+		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath)).toMatchObject({
+			authoritative: false,
+			withheldModelIds: ["withdrawn-a"],
+		});
+
+		const reusedWithoutFetcher = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: provenance,
+			},
+			"online-if-uncached",
+		);
+		expect(reusedWithoutFetcher.withheldModelIds).toEqual(["withdrawn-a"]);
+		expect(reusedWithoutFetcher.cacheAuthoritative).toBe(false);
+		expect(reusedWithoutFetcher.models.map(entry => entry.id)).toEqual(["static", "dynamic-a"]);
+	});
+
+	// A legacy cache row predates provenance-bound dynamic IDs. A failed refresh
+	// rewrites it with the current provenance and an empty dynamic ID list, but
+	// must not launder its old withdrawal column into that new context: the next
+	// reuse would otherwise trust withdrawals that were never confirmed for the
+	// current provenance. The CAS still compares the legacy row's withheld value.
+	test.each(["legacy", "expired"])("does not refresh %s withdrawal evidence after a failed refresh", async kind => {
+		const providerId = "cache-legacy-withheld-provenance";
+		const staticModels = [model(providerId, "static")];
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		writeModelCache(
+			providerId,
+			kind === "expired" ? now - CACHE_TTL_MS - 1 : now,
+			[...staticModels, model(providerId, "dynamic-a")],
+			true,
+			fingerprint(staticModels),
+			cacheDbPath,
+			kind === "expired" ? ["dynamic-a"] : undefined,
+			kind === "expired" ? provenance : undefined,
+			undefined,
+			["withdrawn-legacy"],
+		);
+
+		const failed = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModelsWithWithdrawals: async () => null,
+			},
+			"online",
+		);
+		expect(failed.withheldModelIds).toBeUndefined();
+
+		const refreshed = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath);
+		expect(refreshed).toMatchObject({
+			authoritative: false,
+			dynamicModelIds: [],
+			dynamicModelProvenance: provenance,
+		});
+		expect(refreshed?.withheldModelIds).toBeUndefined();
+
+		const reused = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: provenance,
+			},
+			"online-if-uncached",
+		);
+		expect(reused.withheldModelIds).toBeUndefined();
+		expect(reused.models.map(entry => entry.id)).toEqual(kind === "expired" ? ["static", "dynamic-a"] : ["static"]);
+	});
+
+	test("does not promote a non-authoritative cache row during static transport repair", async () => {
+		const providerId = "cache-repair-non-authoritative";
+		const staticModels: Model<Api>[] = [{ ...model(providerId, "static"), api: "anthropic-messages" }];
+		const poisonedCache: Model<Api>[] = [{ ...model(providerId, "static"), api: "openai-completions" }];
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		writeModelCache(
+			providerId,
+			now,
+			poisonedCache,
+			false,
+			fingerprint(staticModels),
+			cacheDbPath,
+			["static"],
+			provenance,
+			undefined,
+			["withdrawn-a"],
+		);
+
+		const repaired = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now,
+				cacheDynamicModelProvenance: provenance,
+			},
+			"online-if-uncached",
+		);
+
+		expect(repaired.cacheAuthoritative).toBe(false);
+		// Static transport repair still does not promote the row's authority, but
+		// preserves the fresh same-provenance withdrawal evidence it carries.
+		expect(repaired.withheldModelIds).toEqual(["withdrawn-a"]);
+		expect(repaired.models.find(entry => entry.id === "static")?.api).toBe("anthropic-messages");
+		expect(readModelCache<Api>(providerId, CACHE_TTL_MS, () => now, cacheDbPath)).toMatchObject({
+			authoritative: false,
+			withheldModelIds: ["withdrawn-a"],
+		});
+	});
+
 	test("does not downgrade an authoritative cache when the failed-fetch guard denies publication", async () => {
 		const providerId = "cache-guard-failure-denied";
 		const now = 1_700_000_000_000;

@@ -1603,7 +1603,11 @@ function usesImpactRelayCatalog(providerConfig: DiscoveryProviderConfig): boolea
 // discovery filters wire rows, but cached Models cannot be re-admitted, so
 // bumping the policy invalidates base-version caches that may contain
 // media- or embedding-only rows.
-const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v2";
+// v3 adds withdrawal evidence to the cache reuse contract. A still-running v2
+// process can rewrite the shared row without `withheld_model_ids` under the
+// same provider identity, so v2 provenance must not be mistaken for current
+// withdrawal-aware evidence by fresh or authoritative cache reuse.
+const MODELS_LIST_METADATA_PARSER_VERSION = "advertised-metadata-v3";
 
 function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boolean {
 	const type = providerConfig.discovery.type;
@@ -2475,10 +2479,17 @@ interface ProviderActivityEvidence {
 	endpoint: string;
 }
 
+interface ConfiguredDiscoveryEvidence {
+	authGeneration: string;
+	configurationGeneration: number;
+	endpoint: string;
+	modelIds: ReadonlySet<string>;
+}
+
 interface PreservedProviderDiscovery {
 	models: Model<Api>[];
 	discoveryState: ProviderDiscoveryState | undefined;
-	configuredEvidence: { authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> } | undefined;
+	configuredEvidence: ConfiguredDiscoveryEvidence | undefined;
 	descriptorEvidence:
 		| {
 				fresh: boolean;
@@ -2914,10 +2925,7 @@ export class ModelRegistry {
 		}
 	>();
 	#descriptorDiscoveryGenerations = new Map<string, number>();
-	#configuredDiscoveryEvidence = new Map<
-		string,
-		{ authGeneration: string; endpoint: string; modelIds: ReadonlySet<string> }
-	>();
+	#configuredDiscoveryEvidence = new Map<string, ConfiguredDiscoveryEvidence>();
 	#discoveryManager = new ModelDiscoveryManager<DiscoveryProviderConfig>();
 	#customModelOverlays: CustomModelOverlay[] = [];
 	#providerOverrides: Map<string, ProviderOverride> = new Map();
@@ -5030,6 +5038,10 @@ export class ModelRegistry {
 				) {
 					this.#configuredDiscoveryEvidence.set(effectiveConfig.provider, {
 						authGeneration: expectedAuthGeneration,
+						configurationGeneration: this.authStorage.getProviderConfigurationGeneration(
+							effectiveConfig.provider,
+							this.#authStorageConfigOwner,
+						),
 						endpoint: expectedEndpoint,
 						modelIds: new Set(cache.dynamicModelIds),
 					});
@@ -5969,6 +5981,7 @@ export class ModelRegistry {
 					result.provider,
 					{
 						authGeneration: result.authGeneration,
+						configurationGeneration: result.configurationGeneration,
 						endpoint: result.endpoint,
 						modelIds: new Set(result.models.map(model => model.id)),
 					},
@@ -5992,9 +6005,8 @@ export class ModelRegistry {
 				continue;
 			}
 			const currentAuthGeneration = discovery.authGeneration;
-			const currentEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(
-				this.#effectiveDiscoveryProviderConfig(provider).baseUrl ?? "",
-			);
+			const effectiveProvider = this.#effectiveDiscoveryProviderConfig(provider);
+			const currentEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(effectiveProvider.baseUrl ?? "");
 			const authoritativeState =
 				state !== undefined &&
 				state.error === undefined &&
@@ -6002,14 +6014,27 @@ export class ModelRegistry {
 				((state.status === "ok" && discovery.fetched) ||
 					state.status === "empty" ||
 					(state.status === "ok" && !discovery.fetched));
-			// A verified offline strict-catalog snapshot can retract dynamic IDs without
+			// A verified offline snapshot can apply explicit withdrawals without
 			// establishing new online credential evidence.
-			const replacesOfflineCatalog =
-				usesStrictCatalogFormat(provider) &&
-				state?.status === "cached" &&
+			const verifiedOfflineCacheReuse =
+				!discovery.fetched &&
+				state !== undefined &&
+				state.status === "cached" &&
 				!state.stale &&
 				state.error === undefined;
-			if (authoritativeState || replacesOfflineCatalog)
+			const replacesOfflineCatalog = usesStrictCatalogFormat(effectiveProvider) && verifiedOfflineCacheReuse;
+			const appliesOfflineWithdrawals =
+				verifiedOfflineCacheReuse &&
+				!usesStrictCatalogFormat(effectiveProvider) &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			// Verified withdrawals survive a failed refresh or retry-window reuse, even
+			// when no chat models remain and the provider status is unavailable.
+			const appliesFallbackWithdrawals =
+				!discovery.fetched &&
+				state?.stale &&
+				(state.status === "cached" || state.status === "unavailable") &&
+				(discovery.withheldDiscoveredModelIds?.length ?? 0) > 0;
+			if (authoritativeState || replacesOfflineCatalog || appliesOfflineWithdrawals || appliesFallbackWithdrawals)
 				authoritativeConfiguredDiscoveryProviders.add(provider.provider);
 			if (
 				evidence !== undefined &&
@@ -6035,6 +6060,15 @@ export class ModelRegistry {
 						modelIds: new Set([...previous.modelIds].filter(id => evidence.modelIds.has(id))),
 					});
 				}
+			} else if ((appliesOfflineWithdrawals || appliesFallbackWithdrawals) && evidence) {
+				const previous = this.#configuredDiscoveryEvidence.get(provider.provider);
+				if (previous) {
+					const withheld = new Set(discovery.withheldDiscoveredModelIds ?? []);
+					this.#configuredDiscoveryEvidence.set(provider.provider, {
+						...previous,
+						modelIds: new Set([...previous.modelIds].filter(id => !withheld.has(id))),
+					});
+				}
 			}
 		}
 		this.#rebuildProviderActivity();
@@ -6057,6 +6091,18 @@ export class ModelRegistry {
 				const effective = this.#effectiveDiscoveryProviderConfig(providerConfig);
 				const authoritativeRefresh =
 					result.fetched && state !== undefined && state.error === undefined && !state.stale;
+				const authoritativeCacheReuse =
+					!result.fetched &&
+					state !== undefined &&
+					(state.status === "ok" || state.status === "empty") &&
+					state.error === undefined &&
+					!state.stale;
+				const verifiedOfflineCacheReuse =
+					!result.fetched &&
+					state !== undefined &&
+					state.status === "cached" &&
+					state.error === undefined &&
+					!state.stale;
 				// The shared /models parser filters rows by advertised endpoint
 				// capability. An authoritative refresh that publishes no chat rows at
 				// all must retire previously discovered dynamic IDs for every provider
@@ -6064,11 +6110,32 @@ export class ModelRegistry {
 				const authoritativeEmptyCatalog =
 					(effective.discovery.type === "openai-models-list" && state?.status === "empty") ||
 					(authoritativeRefresh && usesModelsListDiscovery(effective) && state?.status === "empty");
+				const targetedFallback =
+					!result.fetched &&
+					state?.stale &&
+					(state.status === "cached" || state.status === "unavailable") &&
+					(result.withheldDiscoveredModelIds?.length ?? 0) > 0;
 				if (authoritativeRefresh && effective.discovery.catalogFormat !== "kunavo") {
 					withheldIds = result.withheldDiscoveredModelIds ?? [];
+				} else if (targetedFallback) {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
+				} else if (
+					(authoritativeCacheReuse && !usesImpactRelayCatalog(effective) && !usesStrictCatalogFormat(effective)) ||
+					(verifiedOfflineCacheReuse && !usesStrictCatalogFormat(effective))
+				) {
+					withheldIds = result.withheldDiscoveredModelIds ?? [];
 				}
+				// A fresh verified offline Impact Relay snapshot applies its explicit
+				// withdrawals without retiring unrelated partial rows; online refresh
+				// and strict offline reuse still replace the full discovered catalog.
+				// A failed online refresh only applies targeted withdrawals from its
+				// verified fallback snapshot, never a full catalog replacement.
+				const offlineImpactRelayWithdrawal = verifiedOfflineCacheReuse && usesImpactRelayCatalog(effective);
 				retireAllDiscovered =
-					usesImpactRelayCatalog(effective) || usesStrictCatalogFormat(effective) || authoritativeEmptyCatalog;
+					!targetedFallback &&
+					(usesStrictCatalogFormat(effective) ||
+						(usesImpactRelayCatalog(effective) && !offlineImpactRelayWithdrawal) ||
+						authoritativeEmptyCatalog);
 			} catch {
 				continue;
 			}
@@ -6338,12 +6405,85 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		const inspectPersistedProvenance = (authGeneration: string) => {
+			const cacheDynamicModelProvenance = fingerprintConfiguredDiscoveryRequestShape(
+				effectiveProviderConfig,
+				authGeneration,
+				endpoint,
+			);
+			const requiresWireAdmission =
+				effectiveProviderConfig.discovery.type === "rapid-mlx" &&
+				rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
+			// The implicit Rapid-MLX probe admits rows by evidence that exists only in
+			// the wire response, and a cached Model cannot be re-admitted; the offline
+			// cache path also serves a provenance-mismatched row on purpose. Impact
+			// Relay cache rows likewise encode the pricing policy in their provenance,
+			// so a pre-policy row must not be served offline after upgrade. An offline
+			// refresh may therefore serve these cached catalogs only while the row
+			// itself carries the current provenance. Rows from any other policy are
+			// refused instead of published, while generic providers retain stale-cache
+			// behavior for their offline refresh.
+			// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
+			// exist only on the wire. Models-list endpoint-type admission likewise runs
+			// only while parsing the live wire response, so an offline read must not
+			// reuse a cache that predates the current parser policy.
+			const requiresCurrentOfflineProvenance =
+				requiresWireAdmission ||
+				usesModelsListDiscovery(effectiveProviderConfig) ||
+				usesImpactRelayCatalog(effectiveProviderConfig) ||
+				usesStrictCatalogFormat(effectiveProviderConfig);
+			// Read the shared cache once; the same verified snapshot seeds both offline
+			// admission and discovery, so a concurrent writer cannot invalidate the
+			// row between those two reads.
+			const offlineCacheSnapshot =
+				requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
+					? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+					: null;
+			const offlineCacheAdmitted =
+				offlineCacheSnapshot !== null &&
+				offlineCacheSnapshot.dynamicModelIds !== undefined &&
+				offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
+			const rejectedPersistedProvenance =
+				cacheDynamicModelProvenance !== undefined && requiresCurrentOfflineProvenance && !offlineCacheAdmitted;
+			return {
+				cacheDynamicModelProvenance,
+				requiresCurrentOfflineProvenance,
+				offlineCacheSnapshot,
+				offlineCacheAdmitted,
+				rejectedPersistedProvenance,
+			};
+		};
+		const publishedProviderModelIds = (): string[] =>
+			this.#models.filter(model => model.provider === provider).map(model => model.id);
+		const rejectPersistedProvenance = (authGeneration: string): ConfiguredDiscoveryResult => {
+			// Rejecting a persisted provenance row must fail closed on dynamic rows:
+			// an old-version writer can replace the shared row without withdrawal
+			// evidence while warm in-memory models are still published. Static and
+			// configured overrides survive the final removal pass.
+			this.#discoveryManager.invalidate(provider);
+			this.#configuredDiscoveryEvidence.delete(provider);
+			return {
+				provider: effectiveProviderConfig.provider,
+				current: true,
+				models: [],
+				authGeneration,
+				configurationGeneration: preflightAuthConfigurationGeneration,
+				endpoint,
+				fetched: false,
+				clearPublishedModelIds: publishedProviderModelIds(),
+			};
+		};
 		if (optionalAuth && preflightFailed) {
+			const authGeneration = this.#getProviderEvidenceGeneration(provider, preflightApiKey);
+			const persistedProvenance = inspectPersistedProvenance(authGeneration);
+			if (persistedProvenance.rejectedPersistedProvenance) {
+				return rejectPersistedProvenance(authGeneration);
+			}
 			return {
 				provider: effectiveProviderConfig.provider,
 				current: false,
 				models: [],
-				authGeneration: this.#getProviderEvidenceGeneration(provider, preflightApiKey),
+				authGeneration,
 				configurationGeneration: preflightAuthConfigurationGeneration,
 				endpoint,
 				fetched: false,
@@ -6386,55 +6526,28 @@ export class ModelRegistry {
 				: (this.#providerRefreshGenerations.get(provider) ?? 0) ===
 					(providerRefresh.generations.get(provider) ?? 0));
 		const evidence = this.#configuredDiscoveryEvidence.get(provider);
-		const cacheDynamicModelProvenance = fingerprintConfiguredDiscoveryRequestShape(
-			effectiveProviderConfig,
-			authGenerationBeforeDiscovery,
-			endpoint,
-		);
-		const requiresWireAdmission =
-			effectiveProviderConfig.discovery.type === "rapid-mlx" &&
-			rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
-		// The implicit Rapid-MLX probe admits rows by evidence that exists only in
-		// the wire response, and a cached Model cannot be re-admitted; the offline
-		// cache path also serves a provenance-mismatched row on purpose. Impact
-		// Relay cache rows likewise encode the pricing policy in their provenance,
-		// so a pre-policy row must not be served offline after upgrade. An offline
-		// refresh may therefore serve these cached catalogs only while the row
-		// itself carries the current provenance. Rows from any other policy are
-		// refused instead of published, while generic providers retain stale-cache
-		// behavior for their offline refresh.
-		// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
-		// exist only on the wire. Models-list endpoint-type admission likewise runs
-		// only while parsing the live wire response, so an offline read must not
-		// reuse a cache that predates the current parser policy.
-		const requiresCurrentOfflineProvenance =
-			requiresWireAdmission ||
-			usesModelsListDiscovery(effectiveProviderConfig) ||
-			usesImpactRelayCatalog(effectiveProviderConfig) ||
-			usesStrictCatalogFormat(effectiveProviderConfig);
-		// Read the shared cache once; the same verified snapshot seeds both offline
-		// admission and discovery, so a concurrent writer cannot invalidate the
-		// row between those two reads.
-		const offlineCacheSnapshot =
-			requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
-				? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
-				: null;
-		const offlineCacheAdmitted =
-			offlineCacheSnapshot !== null &&
-			offlineCacheSnapshot.dynamicModelIds !== undefined &&
-			offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
+		const {
+			cacheDynamicModelProvenance,
+			requiresCurrentOfflineProvenance,
+			offlineCacheSnapshot,
+			offlineCacheAdmitted,
+			rejectedPersistedProvenance,
+		} = inspectPersistedProvenance(authGenerationBeforeDiscovery);
 		if (
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"
 		) {
+			// Rejecting a persisted provenance row must fail closed on dynamic rows
+			// instead of trusting older in-memory evidence: an old-version writer can
+			// clear withdrawal evidence in the shared row, so local IDs cannot prove
+			// that another registry's withdrawal is absent. Static IDs survive the
+			// final removal pass.
 			let previouslyPublishedModelIds = [...(evidence?.modelIds ?? [])];
-			if (usesStrictCatalogFormat(effectiveProviderConfig)) {
+			if (rejectedPersistedProvenance || usesStrictCatalogFormat(effectiveProviderConfig)) {
 				this.#discoveryManager.invalidate(provider);
 				// A previous failed fetch may have cleared evidence but left rows visible.
 				// The final removal pass preserves static IDs.
-				previouslyPublishedModelIds = this.#models
-					.filter(model => model.provider === provider)
-					.map(model => model.id);
+				previouslyPublishedModelIds = publishedProviderModelIds();
 			}
 			this.#configuredDiscoveryEvidence.delete(provider);
 			return {
@@ -6458,7 +6571,6 @@ export class ModelRegistry {
 				? "online"
 				: strategy;
 		let discoveryFailureEvidence: unknown;
-		let withheldModelIds: string[] = [];
 
 		const mergeInput = await this.#discoveryManager.discover(effectiveProviderConfig, refreshStrategy, {
 			cacheDbPath: this.#cacheDbPath,
@@ -6476,8 +6588,10 @@ export class ModelRegistry {
 			fetchModels: async (provider, apiKey) => {
 				try {
 					const discovery = await this.#discoverModelsByProviderType(provider, apiKey);
-					withheldModelIds = discovery.withheldModelIds;
-					return this.#sanitizeDiscoverableModelsForCache(provider, discovery.models);
+					return {
+						models: this.#sanitizeDiscoverableModelsForCache(provider, discovery.models),
+						withheldModelIds: discovery.withheldModelIds,
+					};
 				} catch (error) {
 					// ONE credential-safe discovery error boundary: transport
 					// layers may echo request details (including the bearer)
@@ -6514,6 +6628,21 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		// A failed non-offline refresh cannot establish current provenance when
+		// the persisted row was rejected: an old-version writer may have restored a
+		// stale snapshot and cleared withdrawal evidence, including while discovery
+		// is pending. Consume the manager's actual fallback rejection signal instead
+		// of re-reading the shared row, which another process may have restored with
+		// current provenance during the race. Fail closed on dynamic rows instead of
+		// retaining previously published IDs in memory. Static and configured
+		// overrides survive the final removal pass.
+		const clearRejectedProvenanceModels =
+			strategy !== "offline" &&
+			!mergeInput.fetched &&
+			(rejectedPersistedProvenance ||
+				(requiresCurrentOfflineProvenance && mergeInput.fallbackSnapshotRejected === true))
+				? publishedProviderModelIds()
+				: undefined;
 		if (mergeInput.warning) {
 			const baseUrl = effectiveProviderConfig.baseUrl ?? "";
 			const fields = {
@@ -6526,6 +6655,17 @@ export class ModelRegistry {
 			else logger.warn("model discovery failed for provider", fields);
 		}
 		this.#providerEvidenceApiKeys.set(effectiveProviderConfig.provider, preflightApiKey);
+		const discoveredModels = this.#applyProviderModelOverrides(
+			effectiveProviderConfig.provider,
+			this.#normalizeDiscoverableModels(
+				effectiveProviderConfig,
+				this.#applyProviderCompat(effectiveProviderConfig.compat, [...mergeInput.models]),
+			),
+		);
+		// An ID admitted by any row in this snapshot wins over a duplicate row
+		// withheld by capability filtering. Both catalog retirement and evidence
+		// deduction below consume this same filtered withdrawal set.
+		const admittedIds = new Set(discoveredModels.map(model => model.id));
 		return {
 			provider: effectiveProviderConfig.provider,
 			current: true,
@@ -6533,14 +6673,11 @@ export class ModelRegistry {
 			configurationGeneration: preflightAuthConfigurationGeneration,
 			endpoint,
 			fetched: mergeInput.fetched ?? false,
-			withheldDiscoveredModelIds: withheldModelIds,
-			models: this.#applyProviderModelOverrides(
-				effectiveProviderConfig.provider,
-				this.#normalizeDiscoverableModels(
-					effectiveProviderConfig,
-					this.#applyProviderCompat(effectiveProviderConfig.compat, [...mergeInput.models]),
-				),
-			),
+			withheldDiscoveredModelIds: mergeInput.withheldModelIds?.filter(id => !admittedIds.has(id)),
+			...(clearRejectedProvenanceModels !== undefined
+				? { clearPublishedModelIds: clearRejectedProvenanceModels }
+				: {}),
+			models: discoveredModels,
 		};
 	}
 	#effectiveDiscoveryProviderConfig(providerConfig: DiscoveryProviderConfig): DiscoveryProviderConfig {
@@ -7878,9 +8015,13 @@ export class ModelRegistry {
 			models.length > 0 &&
 			safeCatalogRows === models.length &&
 			capabilityFilteredRows + (impactRelay ? pricingRejectedRows : 0) === safeCatalogRows;
+		const discoveredModels = this.#applyProviderModelOverrides(providerConfig.provider, discovered);
+		const admittedIds = new Set(discoveredModels.map(model => model.id));
 		return {
-			models: this.#applyProviderModelOverrides(providerConfig.provider, discovered),
-			withheldModelIds,
+			models: discoveredModels,
+			// A duplicate row admitted by the same response takes precedence over a
+			// capability-filtered row with the same ID.
+			withheldModelIds: withheldModelIds.filter(id => !admittedIds.has(id)),
 			// Count safe, recognized Kunavo rows before modality filters and safe,
 			// recognized AIGROW rows (image-only or withheld by advertised endpoint
 			// capability) before chat filtering. A fully filtered list retires old
