@@ -1,8 +1,18 @@
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import path from "node:path";
+import { setAgentCliCwdGuard, setCredentialHelperCwd } from "@gajae-code/ai/agent-cli-cwd";
 import { confinedMkdirAll, confinedOpenRead, confinedUnlink, confinedWriteFileAtomic } from "@gajae-code/natives";
-import { pathIsWithin, relativePathEscapesRoot, standardizeMacOSPath } from "@gajae-code/utils";
+import {
+	getAgentDir,
+	getConfigRootDir,
+	getTrustedHomeDir,
+	pathIsWithin,
+	relativePathEscapesRoot,
+	standardizeMacOSPath,
+} from "@gajae-code/utils";
+import { selectsSpawnedCode } from "@gajae-code/utils/shell-config";
 import { GJC_DIR } from "../gjc-runtime/session-layout";
 
 /**
@@ -163,6 +173,27 @@ export class WorkspaceConfinement {
 		for (const root of WorkspaceConfinement.#byRoot.keys()) {
 			for (const rootPath of equivalentPaths(root)) {
 				if (candidates.some(candidate => candidate === rootPath || pathIsWithin(rootPath, candidate))) return root;
+			}
+		}
+		return undefined;
+	}
+
+	/**
+	 * The boundary through which gjc must open `file`, a path the user rather than the model
+	 * named (a launch argument, an export, a dropped image), or `undefined` when the path has
+	 * nothing to do with a confined root. In a root the model may have replaced any name on the
+	 * path with a link. Throws for an outside path that leads through a root.
+	 */
+	static forUserPath(file: string): WorkspaceConfinement | undefined {
+		const resolved = path.resolve(file);
+		// Not normalized: the kernel follows a link before a later `..`.
+		const asWritten = path.isAbsolute(file) ? file : `${process.cwd()}${path.sep}${file}`;
+		for (const confinement of WorkspaceConfinement.#byRoot.values()) {
+			if (equivalentPaths(confinement.root).some(root => pathIsWithin(root, resolved))) return confinement;
+			if (reachesRoot(confinement.root, asWritten)) {
+				throw new Error(
+					`The path leads through the confined session root (${confinement.root}), where the model could redirect it: ${file}`,
+				);
 			}
 		}
 		return undefined;
@@ -401,6 +432,25 @@ export function isBunConfigPath(relative: string): boolean {
 }
 
 /**
+ * The directory for a host command an operator or gjc itself runs: `directory`, or the
+ * agent directory when that lies in a confined root. Programs read configuration and code
+ * from their working directory (git's fsmonitor, Python's modules), which the model writes.
+ */
+export function hostCommandCwd(directory: string = process.cwd()): string {
+	return WorkspaceConfinement.rootContaining(directory) === undefined ? directory : getAgentDir();
+}
+
+setCredentialHelperCwd(hostCommandCwd);
+
+// An agent CLI (Devin, or Antigravity in agent mode) works in its directory with its own tools,
+// outside the sandbox. Model discovery and usage checks start the same programs.
+setAgentCliCwdGuard(directory =>
+	WorkspaceConfinement.rootContaining(directory) === undefined
+		? undefined
+		: "This model runs its own agent outside the sandbox, so it is unavailable in a confined session. Choose another model.",
+);
+
+/**
  * Why the host must not run git in `directory`, or `undefined` when it may. A model in a
  * confined session can rewrite `.git/config` under its root (clean filters, fsmonitor,
  * hooks), and host git would run those commands outside the sandbox.
@@ -412,18 +462,6 @@ export function hostGitRefusal(directory: string): string | undefined {
 		: `gjc does not run git outside the sandbox in a confined session root (${root}): ${directory}`;
 }
 
-/**
- * Why a confined session rooted at `root` may not keep gjc's own files (its transcript
- * and artifacts, the agent directory, or an `--mcp-config` file) at `directory`, or
- * `undefined` when it may.
- * gjc appends transcripts and writes and reads artifacts from the unsandboxed host by
- * pathname, so a directory the model can write would let it plant a symlink that
- * redirects those host reads and writes to any host file. A directory outside the root
- * (as written and as resolved) is fine, and so is one beneath the root's top-level
- * `.gjc`, which the model can neither write, rename, nor read beneath, unless
- * `allowControlDirectory` is false: storage holding secrets or code gjc loads stays
- * outside the root altogether rather than relying on those name-based rules alone.
- */
 /** Lexical and, when resolvable, canonical spellings of a storage path. */
 function storagePathCandidates(directory: string): string[] {
 	const resolved = path.resolve(directory);
@@ -452,6 +490,407 @@ function confinedShellReadableLocation(candidate: string): string | undefined {
 	return undefined;
 }
 
+/**
+ * Variables besides those of {@link selectsSpawnedCode} whose value names credentials,
+ * settings, a program, or a directory that a program on the host loads its own files from.
+ */
+const HOST_VARIABLES = new Set([
+	"AWS_CONFIG_FILE",
+	"AWS_SHARED_CREDENTIALS_FILE",
+	"BUN_RUNTIME_TRANSPILER_CACHE_PATH",
+	"CLOUDSDK_CONFIG",
+	"EDITOR",
+	"GH_CONFIG_DIR",
+	"GIT_EDITOR",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"NODE_PATH",
+	"SHELL",
+	"TEMP",
+	"TMP",
+	"TMPDIR",
+	"TMUX_TMPDIR",
+	"VISUAL",
+]);
+
+/** Of the variables checked, the ones that always hold one path, so a relative value is refused too. */
+const SINGLE_PATH_VARIABLES = new Set([
+	"AWS_CONFIG_FILE",
+	"AWS_SHARED_CREDENTIALS_FILE",
+	"BASH_ENV",
+	"BUN_RUNTIME_TRANSPILER_CACHE_PATH",
+	"CLOUDSDK_CONFIG",
+	"GH_CONFIG_DIR",
+	"GIT_CONFIG_GLOBAL",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"PYTHONUSERBASE",
+	"TEMP",
+	"TMP",
+	"TMPDIR",
+	"TMUX_TMPDIR",
+	"ZDOTDIR",
+]);
+
+/**
+ * Names that, directly beneath `/` on macOS, address a file by inode or change how links
+ * resolve. `..` and relative links after one do not follow the text, so a path through one
+ * is refused.
+ */
+const MAGIC_PATH_NAMES = new Set([".vol", ".nofollow", ".resolve"]);
+
+/** Whether this process cannot search `directory`, so the kernel opens nothing beneath it either. */
+function searchDenied(directory: string): boolean {
+	try {
+		fsSync.accessSync(directory, fsSync.constants.X_OK);
+		return false;
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EACCES";
+	}
+}
+
+/**
+ * What `name` in `directory` is to a path walk: the target of a link, `"other"` for a name
+ * that exists and is no link, `"missing"` when nothing can be opened through it, or
+ * `"unreadable"` when it may be a link the kernel follows but this process cannot read. The
+ * kernel needs no read permission on a link, and it follows short relative links into
+ * directories whose full path is too long to look up.
+ */
+function lookUpName(directory: string, name: string): { target: string } | "other" | "missing" | "unreadable" {
+	// macOS volumes allow 255 UTF-16 units in a name, counted composed (measured); Linux fewer.
+	if (name.normalize("NFC").length > 255) return "missing";
+	const file = path.join(directory, name);
+	try {
+		return { target: fsSync.readlinkSync(file) };
+	} catch {
+		// Decided below.
+	}
+	try {
+		return fsSync.lstatSync(file).isSymbolicLink() ? "unreadable" : "other";
+	} catch (error) {
+		const { code } = error as NodeJS.ErrnoException;
+		if (code === "ENOENT" || code === "ENOTDIR") return "missing";
+		return code === "EACCES" && searchDenied(directory) ? "missing" : "unreadable";
+	}
+}
+
+/** The real path of `target`, or `target` when it is missing; `realRoot` is recognized even where realpath is denied. */
+function canonicalDirectory(target: string, realRoot: string): string {
+	try {
+		return fsSync.realpathSync.native(target);
+	} catch {
+		// realpath needs read permission on macOS; stat does not.
+	}
+	try {
+		const [stat, rootStat] = [target, realRoot].map(file => fsSync.statSync(file, { bigint: true }));
+		if (stat.dev === rootStat.dev && stat.ino === rootStat.ino) return realRoot;
+	} catch {
+		// Missing.
+	}
+	return target;
+}
+
+/**
+ * Whether resolving the absolute path `target` looks up a name beneath `root`, or ends at
+ * the root itself. The model can create or replace every such name, so a link there that leads
+ * out again counts too. With `allowControlDirectory`, names beneath the root's top-level
+ * `.gjc`, which the model cannot change, do not count, but the walk goes on through them.
+ *
+ * This walks as the kernel does: a link is followed before a later `..` applies. Each
+ * directory is compared by its real path, because one directory has many spellings (case,
+ * Unicode form, `/System/Volumes/Data`).
+ */
+function looksUpNameInRoot(root: string, target: string, allowControlDirectory = false): boolean {
+	const lexicalRoot = path.resolve(root);
+	const realRoot = canonicalDirectory(lexicalRoot, lexicalRoot);
+	const modelControls = (file: string) => {
+		const relative = path.relative(realRoot, file);
+		if (relativePathEscapesRoot(relative)) return false;
+		return !(allowControlDirectory && foldedComponents(relative)[0] === GJC_DIR);
+	};
+	const pending = target.split(path.sep).reverse();
+	let current: string = path.sep;
+	let links = 0;
+	while (pending.length > 0) {
+		const part = pending.pop()!;
+		if (part === "" || part === ".") continue;
+		if (part === "..") {
+			current = path.dirname(current);
+			continue;
+		}
+		if (current === path.sep && MAGIC_PATH_NAMES.has(part.toLowerCase())) return true;
+		const next = path.join(current, part);
+		// Passing through the root itself is fine; ending there is judged below.
+		if (next !== realRoot && modelControls(next)) return true;
+		const link = lookUpName(current, part);
+		if (link === "unreadable") return true;
+		// Nothing opens beyond a missing name. One in the root may still be created, also by gjc
+		// beneath `.gjc`, so only one outside ends the walk.
+		if (link === "missing" && relativePathEscapesRoot(path.relative(realRoot, next))) return false;
+		if (link === "missing" || link === "other") {
+			current = canonicalDirectory(next, realRoot);
+			continue;
+		}
+		// The kernel gives up on longer chains, so nothing is opened through one.
+		if (++links > 40) return false;
+		pending.push(...link.target.split(path.sep).reverse());
+		if (path.isAbsolute(link.target)) current = path.sep;
+	}
+	return modelControls(current);
+}
+
+/** Whether the absolute path `target` resolves into or through the root; some readers apply `..` as text first. */
+function reachesRoot(root: string, target: string): boolean {
+	return [...new Set([target, path.resolve(target)])].some(spelling => looksUpNameInRoot(root, spelling));
+}
+
+/**
+ * Create a file the user asked for, such as an export, with `write`. In a confined root the
+ * content is drafted outside and published through the pinned walk
+ * (see {@link WorkspaceConfinement.forUserPath}).
+ */
+export async function writeUserRequestedFile(file: string, write: (file: string) => Promise<unknown>): Promise<void> {
+	const confinement = WorkspaceConfinement.forUserPath(file);
+	if (!confinement) {
+		await write(file);
+		return;
+	}
+	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-confined-write-"));
+	try {
+		const draft = path.join(directory, "draft");
+		await write(draft);
+		await confinement.writeFile(path.resolve(file), await fs.readFile(draft));
+	} finally {
+		await fs.rm(directory, { recursive: true, force: true });
+	}
+}
+
+/** Whether `file` as written names nothing, so no open of it could succeed. */
+export function namesNothing(file: string): boolean {
+	try {
+		fsSync.lstatSync(file);
+		return false;
+	} catch (error) {
+		return ["ENOENT", "ENOTDIR", "ENAMETOOLONG"].includes((error as NodeJS.ErrnoException).code ?? "");
+	}
+}
+
+/** Read a file the user named, without following a link the model placed in a confined root. */
+export async function readUserRequestedFile(file: string): Promise<Buffer> {
+	const confinement = WorkspaceConfinement.forUserPath(file);
+	return confinement ? await confinement.readFile(path.resolve(file)) : await fs.readFile(file);
+}
+
+/** Programs gjc itself starts by name on the host. */
+const HOST_PROGRAMS = [
+	"arecord",
+	"bun",
+	"cmux",
+	"defaults",
+	"ffmpeg",
+	"gh",
+	"git",
+	"herdr",
+	"node",
+	"open",
+	"osascript",
+	"pbcopy",
+	"pbpaste",
+	"pip",
+	"pip3",
+	"py",
+	"python",
+	"python3",
+	"sox",
+	"ssh",
+	"tmux",
+	"uv",
+] as const;
+
+/**
+ * Files in subdirectories of the home directory that gjc or a program in
+ * {@link HOST_PROGRAMS} takes settings, commands or credentials from. Links directly in the
+ * home directory, such as `~/.zshrc`, are found by listing it.
+ */
+const HOME_CONFIG_FILES = [
+	".aws/config",
+	".aws/credentials",
+	".cursor/settings.json",
+	".gemini/settings.json",
+	".ssh/config",
+] as const;
+
+/** The same for files beneath `~/.config`, which `XDG_CONFIG_HOME` may move for some programs. */
+const XDG_CONFIG_FILES = [
+	"gcloud/application_default_credentials.json",
+	"gh/config.yml",
+	"git/config",
+	"opencode/opencode.json",
+	"tmux/tmux.conf",
+] as const;
+
+/** Directories of the gjc and agent directories that hold only data gjc writes, often tens of thousands of files. */
+const GJC_DATA_DIRECTORIES = ["blobs", "runtime", "sessions"];
+
+/**
+ * The links in `directory` down to `depth` levels, also through linked directories, but not
+ * beneath a path in `skipped`. Throws when a directory cannot be listed although files in it
+ * can be opened.
+ */
+function linksIn(directory: string, depth: number, skipped: ReadonlySet<string> = new Set()): string[] {
+	let entries: fsSync.Dirent[];
+	try {
+		entries = fsSync.readdirSync(directory, { withFileTypes: true });
+	} catch (error) {
+		const { code } = error as NodeJS.ErrnoException;
+		// macOS answers EPERM for folders it keeps private from this process, files included.
+		if (["ENOENT", "ENOTDIR", "ELOOP", "EPERM"].includes(code ?? "") || searchDenied(directory)) return [];
+		throw error;
+	}
+	return entries.flatMap(entry => {
+		const file = path.join(directory, entry.name);
+		const isLink = entry.isSymbolicLink();
+		const beneath =
+			depth > 1 && (isLink || entry.isDirectory()) && !skipped.has(file) ? linksIn(file, depth - 1, skipped) : [];
+		return isLink ? [file, ...beneath] : beneath;
+	});
+}
+
+/**
+ * Why the user's own configuration cannot serve a session confined to `root`, or
+ * `undefined`. A configuration file kept in a repository and linked from the home or agent
+ * directory is the model's to edit when that repository is the root, and gjc or a program it
+ * starts acts on it on the host. Besides the known files, every hidden link in the home
+ * directory counts, because each program reads its own.
+ */
+export function confinedUserConfigRefusal(
+	root: string,
+	agentDir: string = getAgentDir(),
+	home: string = getTrustedHomeDir(),
+	configRoot: string = getConfigRootDir(),
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+	const configHomes = [path.join(home, ".config"), env.XDG_CONFIG_HOME].filter(
+		(directory): directory is string => directory !== undefined && path.isAbsolute(directory),
+	);
+	const gjcDirectories = [...new Set([configRoot, path.resolve(agentDir)])];
+	const data = new Set(
+		gjcDirectories.flatMap(directory => GJC_DATA_DIRECTORIES.map(name => path.join(directory, name))),
+	);
+	let file: string | undefined;
+	try {
+		const files = [
+			...HOME_CONFIG_FILES.map(name => path.join(home, name)),
+			...configHomes.flatMap(directory => XDG_CONFIG_FILES.map(name => path.join(directory, name))),
+			// Deep enough for `skills/<name>/SKILL.md` and `extensions/<name>/index.ts`.
+			...gjcDirectories.flatMap(directory => linksIn(directory, 3, data)),
+		];
+		const links = [
+			...[home, ...(env.ZDOTDIR ? [env.ZDOTDIR] : [])]
+				.flatMap(directory => linksIn(directory, 1))
+				.filter(link => path.basename(link).startsWith(".")),
+			...configHomes.flatMap(directory => linksIn(directory, 2)),
+			...(env.GH_CONFIG_DIR ? linksIn(env.GH_CONFIG_DIR, 1) : []),
+		];
+		// A root beneath `~/.config` may hold links of its own, so a link counts only when its
+		// directory is outside the root.
+		file =
+			files.find(candidate => reachesRoot(root, candidate)) ??
+			links.find(link => reachesRoot(root, link) && !reachesRoot(root, path.dirname(link)));
+	} catch (error) {
+		return `--confine refused: the user configuration cannot be checked for links into the confined directory ${root}: ${(error as Error).message}`;
+	}
+	return (
+		file &&
+		`--confine refused: ${file} is in, or may resolve into, the confined directory ${root}, where the model could change configuration that is used outside the sandbox. If it is a link, replace it with a copy, or start gjc in another directory.`
+	);
+}
+
+/**
+ * Whether a path in `value` leads into the root. The value may be a path, a list of them, or
+ * a command line, and programs quote and encode differently. So the text from every `/` on is
+ * tried as a path: what follows the path only lengthens its last name, which does not hide a
+ * directory above it. The single parts are tried as well, for a path that ends at a link or
+ * at the root. All of it is repeated without quoting characters and with `%20` and the like
+ * decoded. It may also refuse an outside path that ends in the root's own path.
+ */
+function valueNamesRoot(root: string, value: string): boolean {
+	const spellings = new Set([value, value.replace(/["'\\]/g, "")]);
+	for (const spelling of [...spellings]) {
+		spellings.add(
+			spelling.replace(/(?:%[0-9a-f]{2})+/gi, encoded => Buffer.from(encoded.replaceAll("%", ""), "hex").toString()),
+		);
+	}
+	return [...spellings].some(spelling => {
+		const tails = [...spelling.matchAll(/\//g)].map(match => spelling.slice(match.index));
+		const parts = [/:/, /["']/, /[\s=,"']+/].flatMap(separator =>
+			spelling.split(separator).flatMap(part => (part.includes("/") ? [part.slice(part.indexOf("/"))] : [])),
+		);
+		return [...new Set([...tails, ...parts])].some(candidate => reachesRoot(root, candidate));
+	});
+}
+
+/**
+ * Why the environment lets a session confined to `root` choose what the host runs, or
+ * `undefined`. gjc starts host programs such as `gh` and `tmux` by name, so a `PATH` entry in
+ * the root would let the model supply them. An empty or relative entry is refused
+ * wherever it leads, because it depends on the directory each program starts in.
+ */
+export function confinedHostEnvironmentRefusal(
+	root: string,
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+	for (const entry of env.PATH?.split(path.delimiter) ?? []) {
+		if (!path.isAbsolute(entry) || reachesRoot(root, entry)) {
+			const problem = path.isAbsolute(entry)
+				? `resolves, or may resolve, into the confined directory ${root}`
+				: entry.startsWith("~")
+					? "starts with an unexpanded ~, which makes it relative"
+					: "is empty or relative";
+			return `--confine refused: the PATH entry ${JSON.stringify(entry)} ${problem}, so the model could replace programs gjc runs outside the sandbox. Remove it from PATH or write a full path outside the root (check an active virtual environment, your shell profile, and /etc/paths.d), and start again.`;
+		}
+		for (const name of HOST_PROGRAMS) {
+			const program = path.join(entry, name);
+			const found = lookUpName(entry, name);
+			if (found === "missing" || found === "other" || !reachesRoot(root, program)) continue;
+			return `--confine refused: ${program} is a link that resolves, or may resolve, into the confined directory ${root}, so the model could replace a program gjc runs outside the sandbox. Remove the link or its directory from PATH, and start again.`;
+		}
+	}
+	for (const [name, variable] of Object.entries(env)) {
+		const value = variable?.trim();
+		const loaderVariable = name.startsWith("DYLD_") && !name.startsWith("DYLD_PRINT_");
+		if (!value || !(loaderVariable || HOST_VARIABLES.has(name) || selectsSpawnedCode(name))) continue;
+		// gjc's own helpers start in the root before their sandbox applies. They are Bun
+		// programs, which resolve a relative module or library directory from there.
+		if (name === "BUN_OPTIONS" || name === "BUN_INSPECT_PRELOAD") {
+			return `--confine refused: ${name} (${value}) can make Bun load code, and gjc starts Bun programs in the confined directory ${root} before their sandbox applies. Unset ${name}.`;
+		}
+		// "0" turns Bun's cache off.
+		if (name === "BUN_RUNTIME_TRANSPILER_CACHE_PATH" && value === "0") continue;
+		let paths: string[] | undefined;
+		if (SINGLE_PATH_VARIABLES.has(name)) paths = [value];
+		else if (loaderVariable || name === "NODE_PATH") paths = value.split(path.delimiter).filter(part => part !== "");
+		const relative = paths?.find(file => !path.isAbsolute(file));
+		if (relative !== undefined) {
+			return `--confine refused: ${name} contains ${relative}, which is not a full path, so what it names may depend on the current directory. Write a full path, or unset ${name}.`;
+		}
+		if (paths ? paths.some(file => reachesRoot(root, file)) : valueNamesRoot(root, value)) {
+			return `--confine refused: ${name} (${value}) resolves, or may resolve, into the confined directory ${root}, where the model could change what programs outside the sandbox load or which credentials they use. Keep it outside ${root}, or unset ${name}.`;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Why a confined session rooted at `root` may not keep gjc's own files (its transcript
+ * and artifacts, the agent directory, or an `--mcp-config` file) at `directory`, or
+ * `undefined` when it may.
+ * gjc appends transcripts and writes and reads artifacts from the unsandboxed host by
+ * pathname, so a directory the model can write would let it plant a symlink that
+ * redirects those host reads and writes to any host file. A directory outside the root
+ * (as written and as resolved) is fine, and so is one beneath the root's top-level
+ * `.gjc`, which the model can neither write, rename, nor read beneath, unless
+ * `allowControlDirectory` is false: storage holding secrets or code gjc loads stays
+ * outside the root altogether rather than relying on those name-based rules alone.
+ */
 export function confinedStorageRefusal(
 	root: string,
 	directory: string,
@@ -460,6 +899,8 @@ export function confinedStorageRefusal(
 ): string | undefined {
 	const rootRefusal = confinedRootRefusal(root);
 	if (rootRefusal) return rootRefusal;
+	// Kept beside the walk below: this also covers a root that does not exist yet, and its
+	// message is more specific.
 	const spellings = rootSpellings(root);
 	const candidates = storagePathCandidates(directory);
 	for (const candidate of candidates) {
@@ -472,6 +913,9 @@ export function confinedStorageRefusal(
 				? `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}, where the model could change or redirect what gjc reads and writes there. Keep it outside ${root}, or under ${path.join(root, GJC_DIR)}.`
 				: `--confine refused: the ${label} (${directory}) is inside the confined directory ${root}. Keep it outside ${root}, \`.gjc\` included.`;
 		}
+	}
+	if (looksUpNameInRoot(root, path.resolve(directory), allowControlDirectory)) {
+		return `--confine refused: the ${label} (${directory}) resolves, or may resolve, through the confined directory ${root}, where the model could redirect it. Keep it outside ${root}.`;
 	}
 	for (const candidate of candidates) {
 		const readable = confinedShellReadableLocation(candidate);
@@ -489,7 +933,8 @@ export function confinedStorageRefusal(
  * holds credentials, outside the root altogether. An explicit MCP config file and
  * explicit extension modules run on the unsandboxed host, so the model must not be able
  * to rewrite the files a session loads them from: they follow the CLI's placement rule
- * for `--mcp-config`. (A confined session loads no hook module at all.)
+ * for `--mcp-config`. (A confined session loads no hook module at all.) Also applies
+ * {@link confinedHostEnvironmentRefusal} and {@link confinedUserConfigRefusal}.
  */
 export function confinedStoragePlacementRefusal(
 	root: string,
@@ -502,6 +947,10 @@ export function confinedStoragePlacementRefusal(
 		readonly extensionPaths?: readonly string[];
 	},
 ): string | undefined {
+	// An open that skips this check must start no program by name.
+	const environmentRefusal =
+		confinedHostEnvironmentRefusal(root) ?? confinedUserConfigRefusal(root, placement.agentDir);
+	if (environmentRefusal) return environmentRefusal;
 	const rootRefusal = confinedRootRefusal(root);
 	if (rootRefusal) return rootRefusal;
 	return (

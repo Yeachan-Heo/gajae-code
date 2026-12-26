@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Dirent } from "node:fs";
+import type { BigIntStats, Dirent } from "node:fs";
 import * as fssync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -887,6 +887,120 @@ export async function assertExplicitTargetGjcNotSymlinked(root: string): Promise
 	}
 }
 
+function sameArtifactFileObject(left: BigIntStats, right: BigIntStats): boolean {
+	return left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino;
+}
+
+function sameArtifactFileIncarnation(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		sameArtifactFileObject(left, right) &&
+		left.nlink === right.nlink &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs
+	);
+}
+
+function assertArtifactWithinRoot(realRoot: string, resolved: string, candidate: string): void {
+	const relative = path.relative(realRoot, resolved);
+	if (relative.startsWith("..") || path.isAbsolute(relative)) {
+		throw new RalplanCommandError(2, `ralplan --artifact path escapes the invoking cwd: ${candidate}`);
+	}
+}
+
+/**
+ * Portable confined read for platforms without a usable `/proc/self/fd`
+ * (Windows, macOS) and Windows, which also lacks `O_NOFOLLOW`. Resolve the
+ * candidate first, verify confinement, then prove the opened regular file is the
+ * same unmodified incarnation before reading any bytes; recheck the resolved
+ * path after opening so a swapped directory link cannot redirect the read
+ * outside the invoking cwd.
+ */
+async function readConfinedArtifactFilePortable(candidate: string, realRoot: string): Promise<string> {
+	let candidateStat: BigIntStats;
+	try {
+		candidateStat = await fs.lstat(candidate, { bigint: true });
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	if (candidateStat.isSymbolicLink()) {
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: symbolic links are not allowed`);
+	}
+	if (!candidateStat.isFile()) {
+		throw new RalplanCommandError(2, `ralplan --artifact is not a regular file: ${candidate}`);
+	}
+	let resolved: string;
+	try {
+		resolved = await fs.realpath(candidate);
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	assertArtifactWithinRoot(realRoot, resolved, candidate);
+	let before: BigIntStats;
+	try {
+		before = await fs.lstat(resolved, { bigint: true });
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	if (before.isSymbolicLink() || !before.isFile()) {
+		throw new RalplanCommandError(2, `ralplan --artifact is not a regular file: ${candidate}`);
+	}
+	const openFlags =
+		process.platform === "win32"
+			? fssync.constants.O_RDONLY
+			: fssync.constants.O_RDONLY | fssync.constants.O_NOFOLLOW;
+	let handle: fs.FileHandle;
+	try {
+		handle = await fs.open(resolved, openFlags);
+	} catch (error) {
+		const err = error as NodeJS.ErrnoException;
+		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
+	}
+	try {
+		const opened = await handle.stat({ bigint: true });
+		if (!sameArtifactFileObject(before, opened)) {
+			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
+		}
+		const afterOpen = await fs.lstat(resolved, { bigint: true }).catch(() => undefined);
+		const refreshed = await fs.realpath(candidate).catch(() => undefined);
+		if (
+			!afterOpen ||
+			afterOpen.isSymbolicLink() ||
+			!sameArtifactFileObject(before, afterOpen) ||
+			refreshed !== resolved
+		) {
+			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
+		}
+		assertArtifactWithinRoot(realRoot, refreshed, candidate);
+		const contents = await handle.readFile("utf-8");
+		const settled = await handle.stat({ bigint: true });
+		const afterRead = await fs.lstat(resolved, { bigint: true }).catch(() => undefined);
+		if (
+			!sameArtifactFileIncarnation(opened, settled) ||
+			!afterRead ||
+			afterRead.isSymbolicLink() ||
+			!sameArtifactFileObject(opened, afterRead)
+		) {
+			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
+		}
+		return contents;
+	} finally {
+		await handle.close();
+	}
+}
+
+async function procFdAvailable(): Promise<boolean> {
+	if (process.platform !== "linux") return false;
+	try {
+		await fs.access("/proc/self/fd");
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function readConfinedArtifactFile(candidate: string, confineRoot: string): Promise<string> {
 	let realRoot: string;
 	try {
@@ -895,6 +1009,7 @@ async function readConfinedArtifactFile(candidate: string, confineRoot: string):
 		const err = error as NodeJS.ErrnoException;
 		throw new RalplanCommandError(2, `failed to read --artifact ${candidate}: ${err.message}`);
 	}
+	if (!(await procFdAvailable())) return await readConfinedArtifactFilePortable(candidate, realRoot);
 	let handle: fs.FileHandle;
 	try {
 		handle = await fs.open(candidate, fssync.constants.O_RDONLY | fssync.constants.O_NOFOLLOW);
@@ -914,10 +1029,7 @@ async function readConfinedArtifactFile(candidate: string, confineRoot: string):
 		} catch {
 			throw new RalplanCommandError(2, `ralplan --artifact identity could not be established: ${candidate}`);
 		}
-		const relative = path.relative(realRoot, openedIdentity);
-		if (relative.startsWith("..") || path.isAbsolute(relative)) {
-			throw new RalplanCommandError(2, `ralplan --artifact path escapes the invoking cwd: ${candidate}`);
-		}
+		assertArtifactWithinRoot(realRoot, openedIdentity, candidate);
 		return await handle.readFile("utf-8");
 	} finally {
 		await handle.close();
@@ -1488,6 +1600,24 @@ function parsePersistedRoleStateArgs(
 	return update;
 }
 
+/** Extract the explicit lane verdict heading bound by a review artifact. */
+function extractArtifactLaneVerdict(content: string, lane: RalplanReviewLane): string | undefined {
+	const heading = lane === "critic" ? "Verdict" : "Architectural Status";
+	const sections = [...content.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+		match => match[1].trim() === heading,
+	);
+	if (sections.length !== 1) return undefined;
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z]+)\*\*|`([A-Z]+)`|([A-Z]+))\.?$/);
+	const value = token?.[1] ?? token?.[2] ?? token?.[3];
+	return value && LANE_VERDICTS[lane].has(value) ? value : undefined;
+}
+
+function assertArtifactMatchesLaneVerdict(update: LaneVerdictUpdate, content: string): void {
+	if (extractArtifactLaneVerdict(content, update.lane) !== update.verdict) {
+		throw new RalplanCommandError(2, "cannot persist ralplan review without a matching artifact-bound lane verdict");
+	}
+}
+
 /** Parse the self-reported review verdict carried by a lane artifact write. */
 function parseLaneVerdictArgs(
 	args: readonly string[],
@@ -1583,6 +1713,7 @@ async function applyLaneVerdictUpdate(
 	sessionId: string,
 	update: LaneVerdictUpdate,
 	expectedActiveRunId?: string,
+	replayContent?: string,
 ): Promise<boolean> {
 	const statePath = ralplanStatePath(cwd, sessionId);
 	const existingRead = await readExistingStateForMutation(statePath);
@@ -1595,6 +1726,91 @@ async function applyLaneVerdictUpdate(
 	let existing: Record<string, unknown> = existingRead.kind === "valid" ? existingRead.value : {};
 	if (ralplanClearSourceDigest(existing) !== undefined) return false;
 	if (expectedActiveRunId !== undefined && existing.run_id !== expectedActiveRunId) return false;
+	if (
+		existing.last_review_verdict_lane === update.lane &&
+		existing.last_review_verdict_stage_n === update.stageN &&
+		typeof existing.last_review_verdict === "string" &&
+		existing.last_review_verdict !== update.verdict
+	) {
+		throw new RalplanCommandError(2, "refusing conflicting lane verdict for an existing ralplan artifact");
+	}
+	if (replayContent !== undefined) {
+		// Same-pass sibling receipts remain replayable without replacing their
+		// routing projection. Re-read under the state lock rather
+		// than trusting the earlier deduplication snapshot.
+		if (typeof existing.run_id !== "string") return false;
+		const index = await loadRalplanIndexForCap(cwd, sessionId, existing.run_id);
+		const latest = index.rows.at(-1);
+		// A consensus pass is opened by planner/revision append order; stage_n
+		// values may differ across lanes in the same pass (Planner-1,
+		// Architect-2, Critic-3), so membership cannot be stage_n equality.
+		let openerIndex = -1;
+		for (let i = index.rows.length - 1; i >= 0; i--) {
+			const row = index.rows[i];
+			if (row?.stage === "planner" || row?.stage === "revision") {
+				openerIndex = i;
+				break;
+			}
+		}
+		const replayRowIndex = index.rows.findLastIndex(row => row.stage === update.lane && row.stageN === update.stageN);
+		if (replayRowIndex < 0) return false;
+		if (openerIndex >= 0) {
+			if (replayRowIndex <= openerIndex) return false;
+			const openerStageN = index.rows[openerIndex]?.stageN;
+			if (typeof openerStageN === "number" && update.stageN < openerStageN) return false;
+		} else if (
+			(latest?.stage !== "architect" && latest?.stage !== "critic") ||
+			latest?.stageN !== update.stageN ||
+			index.rows.some(row => (row.stageN ?? 0) > update.stageN)
+		) {
+			return false;
+		}
+		// State is authoritative for a completed same-stage write, including
+		// older artifacts that did not carry a machine-readable verdict.
+		if (
+			existing.last_review_verdict_lane === update.lane &&
+			existing.last_review_verdict_stage_n === update.stageN &&
+			typeof existing.last_review_verdict === "string"
+		) {
+			if (existing.last_review_verdict !== update.verdict) {
+				throw new RalplanCommandError(2, "refusing conflicting lane verdict for an existing ralplan artifact");
+			}
+			return true;
+		}
+		// A flag alone is not evidence of the original verdict after a crash.
+		// Require one explicit verdict section in the hash-matched artifact.
+		const artifactVerdict = extractArtifactLaneVerdict(replayContent, update.lane);
+		if (artifactVerdict !== update.verdict) {
+			throw new RalplanCommandError(
+				2,
+				"cannot repair ralplan review without a matching artifact-bound lane verdict",
+			);
+		}
+		if (latest?.stage !== update.lane) return true;
+		// Never replace a newer routing projection already persisted for this
+		// pass by a sibling lane; still return the artifact-bound verdict for
+		// the replayed lane. A newer same-lane replay may repair the projection.
+		const persistedLane = existing.last_review_verdict_lane;
+		const persistedStageN = existing.last_review_verdict_stage_n;
+		const hasPersistedVerdict =
+			typeof existing.last_review_verdict === "string" &&
+			(persistedLane === "architect" || persistedLane === "critic") &&
+			typeof persistedStageN === "number";
+		if (hasPersistedVerdict) {
+			const persistedRowIndex = index.rows.findLastIndex(
+				row => row.stage === persistedLane && row.stageN === persistedStageN,
+			);
+			const persistedInCurrentPass = openerIndex >= 0 ? persistedRowIndex > openerIndex : persistedRowIndex >= 0;
+			if (persistedInCurrentPass) {
+				if (persistedLane === update.lane) {
+					if (persistedStageN > update.stageN) return false;
+					if (persistedStageN === update.stageN) return true;
+				} else if (persistedStageN >= update.stageN) {
+					return true;
+				}
+			}
+		}
+	}
 	Object.assign(existing, {
 		last_review_verdict: update.verdict,
 		last_review_verdict_lane: update.lane,
@@ -1936,7 +2152,7 @@ async function resolveArtifactArgs(
 		throw new RalplanCommandError(2, `--artifact-env must be ${GJC_RALPLAN_ARTIFACT_ENV}`);
 	}
 
-	const explicitRunId = flagValue(args, "--run-id")?.trim();
+	const explicitRunId = flagValue(args, "--run-id")?.trim() || process.env.GJC_RALPLAN_RUN_ID?.trim() || undefined;
 	if (explicitRunId) assertSafePathComponent(explicitRunId, "run-id");
 
 	const sessionId = await resolveArtifactSessionId(args, cwd, explicitRunId);
@@ -2103,17 +2319,257 @@ async function appendRalplanIndexIdempotent(
 	);
 }
 
+/** The Planner/revision artifact a review receipt was actually written against. */
+interface RalplanReviewPlannerBinding {
+	stage: "planner" | "revision";
+	stage_n: number;
+	path: string;
+	sha256: string;
+}
+
+function isReviewLaneStage(stage: RalplanStage): stage is "architect" | "critic" {
+	return stage === "architect" || stage === "critic";
+}
+
+function parseReviewPlannerBinding(value: unknown): RalplanReviewPlannerBinding | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (record.stage !== "planner" && record.stage !== "revision") return undefined;
+	const stageN = record.stage_n;
+	if (typeof stageN !== "number" || !Number.isInteger(stageN) || stageN < 1 || stageN > 999) return undefined;
+	if (typeof record.path !== "string" || record.path.trim().length === 0) return undefined;
+	if (typeof record.sha256 !== "string" || record.sha256.trim().length === 0) return undefined;
+	const rawSha = record.sha256.startsWith("sha256:") ? record.sha256.slice(7) : record.sha256;
+	if (!/^[0-9a-f]{64}$/i.test(rawSha)) return undefined;
+	return { stage: record.stage, stage_n: stageN, path: record.path, sha256: rawSha.toLowerCase() };
+}
+
+/** Latest persisted Planner/revision receipt before a new review write. */
+function latestPlannerBindingFromIndex(indexText: string | undefined): RalplanReviewPlannerBinding | undefined {
+	if (indexText === undefined) return undefined;
+	let latest: RalplanReviewPlannerBinding | undefined;
+	for (const line of indexText.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let row: unknown;
+		try {
+			row = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+		const record = row as Record<string, unknown>;
+		if (record.stage !== "planner" && record.stage !== "revision") continue;
+		const binding = parseReviewPlannerBinding({
+			stage: record.stage,
+			stage_n: record.stage_n,
+			path: record.path,
+			sha256: record.sha256,
+		});
+		if (binding) latest = binding;
+	}
+	return latest;
+}
+
+function reviewPlannerBindingSidecarPath(runDir: string, stage: RalplanStage, stageN: number): string {
+	return path.join(runDir, `stage-${pad2(stageN)}-${stage}.planner.json`);
+}
+
+async function readReviewPlannerBindingSidecar(filePath: string): Promise<RalplanReviewPlannerBinding | undefined> {
+	try {
+		return parseReviewPlannerBinding(JSON.parse(await fs.readFile(filePath, "utf8")));
+	} catch {
+		return undefined;
+	}
+}
+
+function sameReviewPlannerBinding(left: RalplanReviewPlannerBinding, right: RalplanReviewPlannerBinding): boolean {
+	return (
+		left.stage === right.stage &&
+		left.stage_n === right.stage_n &&
+		left.path === right.path &&
+		left.sha256 === right.sha256
+	);
+}
+
+function indexHasReviewPlannerBinding(indexText: string | undefined, binding: RalplanReviewPlannerBinding): boolean {
+	if (indexText === undefined) return false;
+	for (const line of indexText.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		let row: unknown;
+		try {
+			row = JSON.parse(trimmed);
+		} catch {
+			continue;
+		}
+		if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+		const record = row as Record<string, unknown>;
+		if (record.stage !== binding.stage || record.stage_n !== binding.stage_n) continue;
+		const rowBinding = parseReviewPlannerBinding({
+			stage: record.stage,
+			stage_n: record.stage_n,
+			path: record.path,
+			sha256: record.sha256,
+		});
+		if (rowBinding && sameReviewPlannerBinding(rowBinding, binding)) return true;
+	}
+	return false;
+}
+
+async function plannerArtifactMatchesBinding(runDir: string, binding: RalplanReviewPlannerBinding): Promise<boolean> {
+	const candidate = path.isAbsolute(binding.path) ? binding.path : path.resolve(runDir, binding.path);
+	try {
+		const [runReal, artifactReal] = await Promise.all([fs.realpath(runDir), fs.realpath(candidate)]);
+		const relative = path.relative(runReal, artifactReal);
+		if (relative.startsWith("..") || path.isAbsolute(relative)) return false;
+		const stat = await fs.stat(artifactReal);
+		if (!stat.isFile()) return false;
+		const digest = createHash("sha256")
+			.update(await fs.readFile(artifactReal))
+			.digest("hex");
+		return digest === binding.sha256;
+	} catch {
+		return false;
+	}
+}
+
+/** Derive the latest Planner binding only when the indexed artifact still matches it. */
+async function validatedReviewPlannerBinding(
+	cwd: string,
+	sessionId: string,
+	runId: string,
+	indexText: string | undefined,
+): Promise<RalplanReviewPlannerBinding | undefined> {
+	const binding = latestPlannerBindingFromIndex(indexText);
+	if (!binding || !indexHasReviewPlannerBinding(indexText, binding)) return undefined;
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	if (!(await plannerArtifactMatchesBinding(runDir, binding))) return undefined;
+	return binding;
+}
+
+/** Prefer a verified sidecar binding, falling back to the validated indexed Planner artifact. */
+async function resolveRepairReviewPlannerBinding(
+	cwd: string,
+	sessionId: string,
+	runId: string,
+	stage: RalplanStage,
+	stageN: number,
+	indexText: string | undefined,
+	fallback: RalplanReviewPlannerBinding | undefined,
+): Promise<RalplanReviewPlannerBinding | undefined> {
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	const sidecar = await readReviewPlannerBindingSidecar(reviewPlannerBindingSidecarPath(runDir, stage, stageN));
+	if (
+		sidecar &&
+		indexHasReviewPlannerBinding(indexText, sidecar) &&
+		(await plannerArtifactMatchesBinding(runDir, sidecar))
+	) {
+		return sidecar;
+	}
+	return fallback;
+}
+
+/** Fill an indexed legacy review row's Planner binding without rewriting its existing receipt. */
+async function persistIndexedReviewPlannerBinding(
+	cwd: string,
+	resolved: Pick<ResolvedArtifactArgs, "sessionId" | "runId" | "stage" | "stageN">,
+	existing: ExistingStageArtifact,
+	binding: RalplanReviewPlannerBinding,
+): Promise<void> {
+	const runDir = path.join(sessionPlansDir(cwd, resolved.sessionId), "ralplan", resolved.runId);
+	await writeArtifact(
+		reviewPlannerBindingSidecarPath(runDir, resolved.stage, resolved.stageN),
+		`${JSON.stringify(binding)}\n`,
+		{
+			cwd,
+			audit: {
+				category: "artifact",
+				verb: "write",
+				owner: "gjc-runtime",
+				skill: "ralplan",
+				sessionId: resolved.sessionId,
+			},
+		},
+	);
+	await appendRalplanIndexIdempotent(
+		path.join(runDir, "index.jsonl"),
+		{
+			stage: resolved.stage,
+			stage_n: resolved.stageN,
+			path: existing.path,
+			created_at: existing.createdAt,
+			sha256: existing.sha256,
+			planner_receipt: binding,
+		},
+		{
+			cwd,
+			audit: {
+				category: "ledger",
+				verb: "append",
+				owner: "gjc-runtime",
+				skill: "ralplan",
+				sessionId: resolved.sessionId,
+			},
+			equals: (candidate, existingRow) => {
+				if (
+					!candidate ||
+					typeof candidate !== "object" ||
+					Array.isArray(candidate) ||
+					!existingRow ||
+					typeof existingRow !== "object" ||
+					Array.isArray(existingRow)
+				)
+					return false;
+				const candidateRecord = candidate as Record<string, unknown>;
+				const existingRecord = existingRow as Record<string, unknown>;
+				if (
+					candidateRecord.stage !== existingRecord.stage ||
+					candidateRecord.stage_n !== existingRecord.stage_n ||
+					candidateRecord.path !== existingRecord.path ||
+					candidateRecord.sha256 !== existingRecord.sha256
+				)
+					return false;
+				const candidateBinding = parseReviewPlannerBinding(candidateRecord.planner_receipt);
+				const existingBinding = parseReviewPlannerBinding(existingRecord.planner_receipt);
+				return (
+					candidateBinding !== undefined &&
+					existingBinding !== undefined &&
+					sameReviewPlannerBinding(candidateBinding, existingBinding)
+				);
+			},
+		},
+	);
+}
+
 async function persistArtifact(
 	resolved: ResolvedArtifactArgs,
 	cwd: string,
 	content: string,
 	sha256: string,
 	finalAdmission?: RalplanAutoHandoffResolution,
+	plannerBinding?: RalplanReviewPlannerBinding,
 ): Promise<PersistedArtifact> {
 	const runDir = path.join(sessionPlansDir(cwd, resolved.sessionId), "ralplan", resolved.runId);
 
 	const fileName = `stage-${pad2(resolved.stageN)}-${resolved.stage}.md`;
 	const filePath = path.join(runDir, fileName);
+	if (plannerBinding) {
+		await writeArtifact(
+			reviewPlannerBindingSidecarPath(runDir, resolved.stage, resolved.stageN),
+			`${JSON.stringify(plannerBinding)}\n`,
+			{
+				cwd,
+				audit: {
+					category: "artifact",
+					verb: "write",
+					owner: "gjc-runtime",
+					skill: "ralplan",
+					sessionId: resolved.sessionId,
+				},
+			},
+		);
+	}
 	await writeArtifact(filePath, content, {
 		cwd,
 		audit: {
@@ -2132,6 +2588,7 @@ async function persistArtifact(
 		path: filePath,
 		created_at: createdAt,
 		sha256,
+		...(plannerBinding ? { planner_receipt: plannerBinding } : {}),
 		...(finalAdmission ? { auto_handoff: finalAdmission } : {}),
 	};
 	await appendRalplanIndexIdempotent(path.join(runDir, "index.jsonl"), indexEntry, {
@@ -2178,6 +2635,7 @@ interface ExistingStageArtifact {
 	sha256: string;
 	createdAt: string;
 	autoHandoff?: RalplanAutoHandoffResolution;
+	plannerReceipt?: RalplanReviewPlannerBinding;
 }
 
 function parseRalplanFinalAdmission(value: unknown): RalplanAutoHandoffResolution | undefined {
@@ -2246,6 +2704,7 @@ function findExistingStageArtifact(
 			sha256: record.sha256,
 			createdAt: typeof record.created_at === "string" ? record.created_at : "",
 			...(stage === "final" ? { autoHandoff: parseRalplanFinalAdmission(record.auto_handoff) } : {}),
+			...(isReviewLaneStage(stage) ? { plannerReceipt: parseReviewPlannerBinding(record.planner_receipt) } : {}),
 		};
 	}
 	return match;
@@ -2341,6 +2800,7 @@ async function repairMissingStageArtifactLedger(
 	resolved: Pick<ResolvedArtifactArgs, "sessionId" | "runId" | "stage" | "stageN">,
 	onDisk: OnDiskStageArtifact,
 	finalAdmission?: RalplanAutoHandoffResolution,
+	plannerBinding?: RalplanReviewPlannerBinding,
 ): Promise<ExistingStageArtifact> {
 	const createdAt = new Date().toISOString();
 	const indexEntry = {
@@ -2349,6 +2809,7 @@ async function repairMissingStageArtifactLedger(
 		path: onDisk.path,
 		created_at: createdAt,
 		sha256: onDisk.sha256,
+		...(plannerBinding ? { planner_receipt: plannerBinding } : {}),
 		...(finalAdmission ? { auto_handoff: finalAdmission } : {}),
 	};
 	const result = await appendRalplanIndexIdempotent(
@@ -2780,6 +3241,9 @@ async function writeResolvedArtifact(
 	// disposition provenance consume this same snapshot so no additional ledger
 	// read can slip between gate evaluation and persistence.
 	const indexLoad = await loadRalplanIndexForCap(persistCwd, resolved.sessionId, resolved.runId);
+	const reviewPlannerBinding = isReviewLaneStage(resolved.stage)
+		? await validatedReviewPlannerBinding(persistCwd, resolved.sessionId, resolved.runId, indexLoad.rawText)
+		: undefined;
 
 	// Disposition stage: fail-closed parse/normalize with authoritative receipts (#2902).
 	const normalizedArtifact =
@@ -2794,7 +3258,7 @@ async function writeResolvedArtifact(
 	// Duplicate-write guard: a second `--write` for the same (stage, stage_n) must not
 	// silently clobber the artifact or append a duplicate ledger row. Classify before any
 	// state mutation so a conflict never regresses run-state phase.
-	const existingArtifact = findExistingStageArtifact(indexLoad.rawText, resolved.stage, resolved.stageN);
+	let existingArtifact = findExistingStageArtifact(indexLoad.rawText, resolved.stage, resolved.stageN);
 	if (existingArtifact) {
 		if (existingArtifact.sha256 !== sha256) {
 			throw new RalplanCommandError(
@@ -2844,9 +3308,30 @@ async function writeResolvedArtifact(
 				);
 			}
 		} else if (canRepairArtifactRetry(mode, resolved)) {
+			if (
+				isReviewLaneStage(resolved.stage) &&
+				reviewPlannerBinding &&
+				resolved.stageN >= reviewPlannerBinding.stage_n &&
+				!existingArtifact.plannerReceipt
+			) {
+				await persistIndexedReviewPlannerBinding(persistCwd, resolved, existingArtifact, reviewPlannerBinding);
+				existingArtifact = { ...existingArtifact, plannerReceipt: reviewPlannerBinding };
+			}
 			await repairStageProjection(persistCwd, resolved, mode, sha256);
 		}
-		return await buildDeduplicatedResult(resolved, existingArtifact, sha256, persistCwd, repositoryBinding);
+		const appliedLaneVerdict =
+			laneVerdict &&
+			(await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId, content))
+				? laneVerdict
+				: undefined;
+		return await buildDeduplicatedResult(
+			resolved,
+			existingArtifact,
+			sha256,
+			persistCwd,
+			repositoryBinding,
+			appliedLaneVerdict,
+		);
 	}
 
 	// `persistArtifact` writes the artifact before its ledger row. If a process crashed
@@ -2879,11 +3364,25 @@ async function writeResolvedArtifact(
 				await readRalplanExecutionBoundary(persistCwd, resolved.sessionId, resolved.runId),
 			);
 		}
+		if (laneVerdict) assertArtifactMatchesLaneVerdict(laneVerdict, content);
 		const repairedArtifact = await repairMissingStageArtifactLedger(
 			persistCwd,
 			resolved,
 			onDiskArtifact,
 			recoveryFinalAdmission,
+			isReviewLaneStage(resolved.stage)
+				? await resolveRepairReviewPlannerBinding(
+						persistCwd,
+						resolved.sessionId,
+						resolved.runId,
+						resolved.stage,
+						resolved.stageN,
+						indexLoad.rawText,
+						reviewPlannerBinding && resolved.stageN >= reviewPlannerBinding.stage_n
+							? reviewPlannerBinding
+							: undefined,
+					)
+				: undefined,
 		);
 		if (resolved.stage === "final") {
 			await repairRalplanFinalReplay(persistCwd, resolved, mode, sha256, recoveryFinalAdmission!);
@@ -2898,7 +3397,10 @@ async function writeResolvedArtifact(
 			appliedPersistedRoleState = persistedRoleState;
 		}
 		let appliedLaneVerdict: LaneVerdictUpdate | undefined;
-		if (laneVerdict && (await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId))) {
+		if (
+			laneVerdict &&
+			(await applyLaneVerdictUpdate(persistCwd, resolved.sessionId, laneVerdict, resolved.runId, content))
+		) {
 			appliedLaneVerdict = laneVerdict;
 		}
 		return await buildDeduplicatedResult(
@@ -2915,6 +3417,7 @@ async function writeResolvedArtifact(
 	// Consensus iteration budget (#3165): refuse new planner/revision openers past the cap.
 	// Dedupe returns above so identical re-writes never stuck-signal. Non-openers (architect,
 	// critic, final, …) remain allowed so operators can escalate without auto-implementation.
+	if (laneVerdict) assertArtifactMatchesLaneVerdict(laneVerdict, content);
 	// On-disk opener artifacts floor the count so a wiped/truncated/malformed index.jsonl cannot
 	// under-count and fail open after prior planner/revision writes.
 	//
@@ -2976,7 +3479,7 @@ async function writeResolvedArtifact(
 	}
 	// Keep run-state `current_phase` coherent with the stage being persisted.
 	const generation = finalPublication?.id ?? (await persistActiveRunId(persistCwd, resolved, sha256));
-	const persisted = await persistArtifact(resolved, persistCwd, content, sha256, autoHandoff);
+	const persisted = await persistArtifact(resolved, persistCwd, content, sha256, autoHandoff, reviewPlannerBinding);
 	if (persistedRoleState) {
 		await applyPersistedRoleStateUpdate(persistCwd, resolved.sessionId, persistedRoleState, resolved.runId);
 	}

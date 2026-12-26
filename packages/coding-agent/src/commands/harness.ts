@@ -95,6 +95,7 @@ import {
 	type SessionState,
 } from "../harness-control-plane/types";
 import { SPAWN_PROVENANCE_ENV } from "../sdk/bus/config";
+import { PS_COMMAND } from "../utils/ps-command";
 
 const PRIVATE_OWNER_CONTROL_FIELDS = new Set([
 	"socket_key",
@@ -659,7 +660,7 @@ function portableProcessStartTime(pid: number): string | null {
 	if (process.platform === "linux") return null;
 	const override = processStartCommandOverride();
 	if (override.kind === "invalid") return null;
-	const command: string[] = override.kind === "command" ? override.command : ["ps", "-o", "lstart=", "-p"];
+	const command: string[] = override.kind === "command" ? override.command : [PS_COMMAND, "-o", "lstart=", "-p"];
 	const result = Bun.spawnSync([...command, String(pid)], {
 		stdout: "pipe",
 		stderr: "ignore",
