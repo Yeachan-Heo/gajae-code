@@ -2863,10 +2863,11 @@ export class ModelRegistry {
 	#models: Model<Api>[] = [];
 	#catalogChangeListeners: Set<() => void> = new Set();
 	#canonicalIndex: CanonicalModelIndex | undefined;
+	#copilotFallbackIndex: CanonicalModelIndex | undefined;
 	#suspendedCanonicalSource:
 		| { models: readonly Model<Api>[]; equivalence: ModelEquivalenceConfig | undefined }
 		| undefined;
-	#staticCopilotModels: Model<Api>[] = [];
+	#configuredCopilotModels: Model<Api>[] = [];
 	#availableModelsCache = new Map<
 		string,
 		{
@@ -3158,8 +3159,15 @@ export class ModelRegistry {
 
 	#swapReloadableState(other: ModelRegistry): void {
 		[this.#models, other.#models] = [other.#models, this.#models];
-		[this.#staticCopilotModels, other.#staticCopilotModels] = [other.#staticCopilotModels, this.#staticCopilotModels];
+		[this.#configuredCopilotModels, other.#configuredCopilotModels] = [
+			other.#configuredCopilotModels,
+			this.#configuredCopilotModels,
+		];
 		[this.#canonicalIndex, other.#canonicalIndex] = [other.#canonicalIndex, this.#canonicalIndex];
+		[this.#copilotFallbackIndex, other.#copilotFallbackIndex] = [
+			other.#copilotFallbackIndex,
+			this.#copilotFallbackIndex,
+		];
 		[this.#suspendedCanonicalSource, other.#suspendedCanonicalSource] = [
 			other.#suspendedCanonicalSource,
 			this.#suspendedCanonicalSource,
@@ -4587,13 +4595,10 @@ export class ModelRegistry {
 			this.#pruneBundledFallbackCatalog(resolvedDefaults),
 			this.#customModelOverlays,
 		);
-		// Merge runtime extension models so they survive refresh() cycles
-		const combined = this.#mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
-		const withModelOverrides = this.#applyModelOverrides(combined, this.#modelOverrides);
-		this.#models = this.#finalizeModels(this.#applyRuntimeProviderOverrides(withModelOverrides));
-		// Keep the actual fallback objects: a different account can advertise a
-		// different transport and effort list for the very same bundled ID.
-		this.#staticCopilotModels = this.#models.filter(model => model.provider === "github-copilot");
+		// Save only the configured layer. Extensions may replace models or update
+		// transport overrides after this load, independently of account discovery.
+		this.#configuredCopilotModels = withConfigModels.filter(model => model.provider === "github-copilot");
+		this.#models = this.#applyRuntimeModels(withConfigModels, this.#runtimeModelOverlays);
 		this.#publishModelProfiles(profiles, acceptedPresets);
 		this.#rebuildProviderActivity();
 		this.#invalidateCanonicalIndex();
@@ -6222,8 +6227,11 @@ export class ModelRegistry {
 			this.#pruneBundledFallbackCatalog(resolved),
 			this.#customModelOverlays,
 		);
-		// Merge runtime extension models so they survive online discovery completion
-		const combined = this.#mergeCustomModels(withConfigModels, this.#runtimeModelOverlays);
+		return this.#applyRuntimeModels(withConfigModels, this.#runtimeModelOverlays);
+	}
+
+	#applyRuntimeModels(configured: Model<Api>[], overlays: CustomModelOverlay[]): Model<Api>[] {
+		const combined = this.#mergeCustomModels(configured, overlays);
 		const withModelOverrides = this.#applyModelOverrides(combined, this.#modelOverrides);
 		return this.#finalizeModels(this.#applyRuntimeProviderOverrides(withModelOverrides));
 	}
@@ -8352,12 +8360,25 @@ export class ModelRegistry {
 		return this.#canonicalIndex;
 	}
 
+	// Never resolve a fallback session's selector against another account's
+	// transport or effort metadata. All fallback sessions share the same catalog.
+	#canonicalQueryIndex(options?: CanonicalModelQueryOptions): CanonicalModelIndex {
+		const scope = options?.credentialSessionId ?? options?.sessionId;
+		if (this.#copilotAvailableIds(scope) !== null) return this.#getCanonicalIndex();
+		this.#copilotFallbackIndex ??= buildCanonicalModelIndex(
+			this.#getCredentialScopedCatalog(scope, null),
+			this.#equivalenceConfig,
+		);
+		return this.#copilotFallbackIndex;
+	}
+
 	#invalidateCanonicalIndex(): void {
 		if (this.#rebuildSuspended > 0) {
 			this.#rebuildPending = true;
 			return;
 		}
 		this.#canonicalIndex = undefined;
+		this.#copilotFallbackIndex = undefined;
 		this.#invalidateAvailableModels();
 		this.#notifyCatalogChanged();
 		this.#rebuildPending = false;
@@ -8396,6 +8417,7 @@ export class ModelRegistry {
 			if (this.#rebuildPending) {
 				this.#rebuildPending = false;
 				this.#canonicalIndex = undefined;
+				this.#copilotFallbackIndex = undefined;
 				this.#invalidateAvailableModels();
 				this.#notifyCatalogChanged();
 			}
@@ -8640,9 +8662,10 @@ export class ModelRegistry {
 				: options?.availableOnly
 					? getDisabledProviderIdsFromSettings(this.#settings)
 					: undefined;
+		const scope = options?.credentialSessionId ?? options?.sessionId;
 		return record.variants.filter(variant => {
 			if (candidateKeys && !candidateKeys.has(variant.selector)) return false;
-			if (options?.availableOnly && !this.#isModelAvailable(variant.model, disabledProviders)) return false;
+			if (options?.availableOnly && !this.#isModelAvailable(variant.model, disabledProviders, scope)) return false;
 			return true;
 		});
 	}
@@ -8819,7 +8842,7 @@ export class ModelRegistry {
 	getCanonicalModels(options?: CanonicalModelQueryOptions): CanonicalModelRecord[] {
 		const filterPlan = this.#buildCanonicalVariantFilterPlan(options);
 		const records: CanonicalModelRecord[] = [];
-		for (const record of this.#getCanonicalIndex().records) {
+		for (const record of this.#canonicalQueryIndex(options).records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -8846,7 +8869,7 @@ export class ModelRegistry {
 		);
 		const modelOrder = this.#catalogModelOrder();
 		const selections: CanonicalModelSelection[] = [];
-		for (const record of this.#getCanonicalIndex().records) {
+		for (const record of this.#canonicalQueryIndex(options).records) {
 			const variants = this.#filterCanonicalVariants(record, options, filterPlan);
 			if (variants.length === 0) {
 				continue;
@@ -8864,7 +8887,7 @@ export class ModelRegistry {
 	}
 
 	getCanonicalVariants(canonicalId: string, options?: CanonicalModelQueryOptions): CanonicalModelVariant[] {
-		const record = this.#getCanonicalIndex().byId.get(canonicalId.trim().toLowerCase());
+		const record = this.#canonicalQueryIndex(options).byId.get(canonicalId.trim().toLowerCase());
 		if (!record) {
 			return [];
 		}
@@ -8907,14 +8930,15 @@ export class ModelRegistry {
 	 */
 	resolveModelByLookupAlias(alias: string, options?: CanonicalModelQueryOptions): Model<Api> | undefined {
 		const normalizedAlias = alias.trim().toLowerCase();
-		const canonicalIndex = this.#getCanonicalIndex();
+		const scope = options?.credentialSessionId ?? options?.sessionId;
+		const canonicalIndex = this.#canonicalQueryIndex(options);
 		const aliasSelectors = canonicalIndex.aliases.get(normalizedAlias);
 		if (!aliasSelectors || aliasSelectors.length === 0) return undefined;
 
 		const candidateKeys = options?.candidates
 			? new Set(
 					options.candidates
-						.filter(candidate => this.#isModelAvailable(candidate))
+						.filter(candidate => this.#isModelAvailable(candidate, undefined, scope))
 						.map(candidate => formatCanonicalVariantSelector(candidate)),
 				)
 			: undefined;
@@ -8927,7 +8951,7 @@ export class ModelRegistry {
 			const variant = record.variants.find(entry => entry.selector.toLowerCase() === aliasSelector);
 			if (!variant) continue;
 			if (candidateKeys && !candidateKeys.has(variant.selector)) continue;
-			if (!this.#isModelAvailable(variant.model)) continue;
+			if (!this.#isModelAvailable(variant.model, undefined, scope)) continue;
 			eligible.push(variant);
 		}
 		if (eligible.length === 0) return undefined;
@@ -9095,7 +9119,10 @@ export class ModelRegistry {
 				return true;
 			return this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id) === true;
 		});
-		if (copilotIds === null) commonModels.push(...this.#staticCopilotModels);
+		if (copilotIds === null) {
+			const overlays = this.#runtimeModelOverlays.filter(model => model.provider === "github-copilot");
+			commonModels.push(...this.#applyRuntimeModels(this.#configuredCopilotModels, overlays));
+		}
 		// Commands such as `--list-models` read without a credential session. The
 		// effective (default) credential still has a descriptor identity, so its
 		// discovery overlay must be visible here instead of being dropped.

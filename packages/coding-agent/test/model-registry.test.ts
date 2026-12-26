@@ -18,6 +18,7 @@ import {
 
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import {
+	type CanonicalModelQueryOptions,
 	isQuietLocalDiscoveryFailure,
 	kNoAuth,
 	MODEL_ROLE_IDS,
@@ -4772,6 +4773,136 @@ describe("ModelRegistry", () => {
 				expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
 			});
 		}
+
+		test("a switched Copilot session resolves static model levels through picker, canonical, and alias paths", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-static-levels-after-switch";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+
+			const staticLuna = getBundledModels(provider).find(model => model.id === "gpt-6-luna");
+			if (!staticLuna) throw new Error("Expected bundled github-copilot/gpt-6-luna");
+			expect(staticLuna.api).toBe("openai-responses");
+			const staticLevels = getSelectableThinkingLevels(staticLuna);
+
+			const candidates = availableCopilotModels(registry, scope);
+			const pickerLuna = candidates.find(model => model.id === "gpt-6-luna");
+			if (!pickerLuna) throw new Error("Expected switched picker github-copilot/gpt-6-luna");
+			expect(pickerLuna.api).toBe("openai-responses");
+			expect(getSelectableThinkingLevels(pickerLuna)).toEqual(staticLevels);
+
+			const scoped = { sessionId: "role", credentialSessionId: scope, availableOnly: true, candidates };
+			const batch = registry.getCanonicalModelSelections(scoped).find(entry => entry.model?.id === pickerLuna.id);
+			for (const model of [
+				registry.resolveCanonicalModel(pickerLuna.id, scoped),
+				registry.resolveCanonicalModel(pickerLuna.id, { sessionId: scope }),
+				registry.resolveModelByLookupAlias(pickerLuna.id, scoped),
+				batch?.model,
+			]) {
+				expect(model).toMatchObject({
+					provider,
+					id: pickerLuna.id,
+					api: pickerLuna.api,
+					thinking: pickerLuna.thinking,
+				});
+			}
+		});
+
+		test("resolves a live-only Copilot model across scoped canonical and alias queries", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-live-only";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+
+			const candidates = availableCopilotModels(registry, scope);
+			expect(candidates.map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+			const nova = candidates.find(model => model.id === "gpt-6-nova");
+			if (!nova) throw new Error("Expected live github-copilot/gpt-6-nova");
+			expect(nova.api).toBe("openai-completions");
+			const novaLevels = [Effort.Low, Effort.High];
+			expect(getSelectableThinkingLevels(nova)).toEqual(novaLevels);
+
+			const queries: CanonicalModelQueryOptions[] = [
+				{ sessionId: scope, availableOnly: true },
+				{ sessionId: "role", credentialSessionId: scope, availableOnly: true, candidates },
+			];
+			for (const query of queries) {
+				const variants = registry.getCanonicalVariants(nova.id, query);
+				expect(variants.map(variant => variant.model)).toEqual([nova]);
+				expect(registry.resolveModelByLookupAlias(nova.id, query)).toEqual(nova);
+			}
+			expect(registry.resolveModelByLookupAlias(nova.id, { sessionId: "other" })).toBeUndefined();
+		});
+
+		test("keeps runtime OAuth Copilot models after live empty responses and account switches", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-runtime-model";
+			const sourceId = "test-runtime-copilot-oauth";
+			const runtimeModelId = "runtime-copilot-chat";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			let data = liveChatRows;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				registry.registerProvider(
+					provider,
+					{
+						baseUrl: "https://api.githubcopilot.com",
+						api: "openai-responses",
+						oauth: {
+							name: "Runtime Copilot OAuth",
+							login: async () => "unused",
+						},
+						models: [
+							{
+								id: runtimeModelId,
+								name: "Runtime Copilot Chat",
+								reasoning: false,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 128_000,
+								maxTokens: 8_192,
+							},
+						],
+					},
+					sourceId,
+				);
+				expect(registry.find(provider, runtimeModelId)).toBeDefined();
+
+				authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+				await registry.refreshProvider(provider, "online", scope);
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toContain(runtimeModelId);
+
+				data = [];
+				await registry.refreshProvider(provider, "online", scope);
+				expect(registry.resolveCanonicalModel(runtimeModelId, { sessionId: scope, availableOnly: true })?.id).toBe(
+					runtimeModelId,
+				);
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toContain(runtimeModelId);
+
+				data = liveChatRows;
+				await registry.refreshProvider(provider, "online", scope);
+				authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toContain(runtimeModelId);
+			} finally {
+				registry.clearSourceRegistrations(sourceId);
+			}
+		});
 
 		test("hides a dynamic Copilot model missing from a later successful response", async () => {
 			await authStorage.set("github-copilot", account("first"));
