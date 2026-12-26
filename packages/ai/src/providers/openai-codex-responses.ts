@@ -1134,7 +1134,11 @@ async function buildCodexRequestContext(
 	};
 }
 
-async function buildTransformedCodexRequestBody(
+/**
+ * Serialize a Codex request body from a provider context using the same path as a
+ * live turn. Normal turns and live-context compaction share this serializer.
+ */
+export async function buildTransformedCodexRequestBody(
 	model: Model<"openai-codex-responses">,
 	context: Context,
 	options: OpenAICodexResponsesOptions | undefined,
@@ -4239,6 +4243,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
 			if (historyItems) {
+				const normalizedContent = normalizeInputMessageContent(model, msg.content);
+				if (normalizedContent.length > 0) {
+					messages.push({ role: msg.role, content: normalizedContent });
+				}
 				const sanitizedHistoryItems = sanitizeOpenAIResponsesHistoryItemsForReplay(historyItems);
 				for (const item of sanitizedHistoryItems) {
 					const maybe = item as { type?: string; call_id?: string };

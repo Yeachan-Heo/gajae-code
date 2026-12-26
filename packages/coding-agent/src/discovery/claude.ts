@@ -31,7 +31,6 @@ import {
 } from "./helpers";
 
 export const CLAUDE_PROVIDER_ID = "claude";
-export const CLAUDE_DISPLAY_NAME = "Claude Code";
 export const CLAUDE_CONFIG_DIR = ".claude";
 
 function isMissingDirectoryError(error: unknown): boolean {
@@ -88,10 +87,6 @@ export async function scanClaudeUserSkills(ctx: LoadContext): Promise<LoadResult
 		level: "user",
 		requireDescription: true,
 	});
-}
-
-export function claudeSkillSourceMeta(filePath: string, level: "user" | "project") {
-	return createSourceMeta(CLAUDE_PROVIDER_ID, filePath, level);
 }
 
 // =============================================================================

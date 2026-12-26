@@ -23,9 +23,18 @@ beforeAll(async () => {
 	await initTheme();
 });
 
+const tempDirs: string[] = [];
+/** A project directory for path-segment fixtures, removed after the file. */
+function makeTempDir(prefix: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
 afterAll(() => {
 	resetSettingsForTest();
 	setProjectDir(originalProjectDir);
+	for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 /** Minimal SegmentContext factory — only path/git fields matter for these tests. */
@@ -179,7 +188,7 @@ describe("path segment truncation at varying maxLength", () => {
 	let tmpDir: string;
 
 	beforeAll(() => {
-		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-overflow-very-long-directory-name-for-testing-"));
+		tmpDir = makeTempDir("gjc-overflow-very-long-directory-name-for-testing-");
 		setProjectDir(tmpDir);
 	});
 
@@ -215,7 +224,7 @@ describe("overflow: path shrinks before git is dropped", () => {
 
 	beforeAll(() => {
 		// Long dir name guarantees the path segment is wide
-		tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-overflow-a-very-long-worktree-directory-name-here-"));
+		tmpDir = makeTempDir("gjc-overflow-a-very-long-worktree-directory-name-here-");
 		setProjectDir(tmpDir);
 	});
 
@@ -320,7 +329,7 @@ describe("overflow: path shrinks before git is dropped", () => {
 
 	it("shrinks a short path when maxLength exceeds actual path length", () => {
 		// Short dir name — rendered path is well under maxLength=80
-		const shortDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-short-"));
+		const shortDir = makeTempDir("gjc-short-");
 		setProjectDir(shortDir);
 		try {
 			const ctx = createCtx({ pathMaxLength: 80, branch: "feat/long-branch-name" });
@@ -345,7 +354,7 @@ describe("overflow: path shrinks before git is dropped", () => {
 		}
 	});
 	it("preserves git when overflow is only 1-2 columns", () => {
-		const shortDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-narrow-ovf-"));
+		const shortDir = makeTempDir("gjc-narrow-ovf-");
 		setProjectDir(shortDir);
 		try {
 			const ctx = createCtx({ pathMaxLength: 80, branch: "main" });
