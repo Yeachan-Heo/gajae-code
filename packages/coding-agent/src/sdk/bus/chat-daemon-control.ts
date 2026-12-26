@@ -156,10 +156,12 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 98 / Slack generation 105 replace the client-advertised
  * capability with a connection-bound provider credential attestation verified by
  * the session server.
+ * Discord generation 100 / Slack generation 107 keep SessionRouter notification
+ * timeout budgets monotonic across provider-wait pauses and re-attachment.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 100,
-	slack: 107,
+	discord: 101,
+	slack: 108,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

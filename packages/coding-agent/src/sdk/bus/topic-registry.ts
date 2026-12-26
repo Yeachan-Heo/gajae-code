@@ -901,6 +901,24 @@ export class TopicRegistry {
 
 	/** Resolve the exact disconnected topic an identity-less replay may resume, without broadening active inbound authority. */
 	disconnectedResumeAuthority(binding: TopicEndpointBinding, hostId: string, now: number): TopicEndpointAuthority {
+		return this.#graceResumeAuthority(binding, hostId, now, "unexpired");
+	}
+
+	/**
+	 * Resolve an expired disconnect-grace topic that a current identity header
+	 * obtained from its live host may resume. Same-chat, lease, duplicate-topic,
+	 * and create-claim fences stay identical to the grace-window resume.
+	 */
+	expiredGraceResumeAuthority(binding: TopicEndpointBinding, hostId: string, now: number): TopicEndpointAuthority {
+		return this.#graceResumeAuthority(binding, hostId, now, "expired");
+	}
+
+	#graceResumeAuthority(
+		binding: TopicEndpointBinding,
+		hostId: string,
+		now: number,
+		phase: "unexpired" | "expired",
+	): TopicEndpointAuthority {
 		const sessionId = binding.logicalSessionId;
 		if (
 			!hasValidBinding(binding) ||
@@ -918,7 +936,7 @@ export class TopicRegistry {
 			!hasCompleteBinding(record) ||
 			record.disconnectGraceExpiresAt === undefined ||
 			!Number.isFinite(record.disconnectGraceExpiresAt) ||
-			record.disconnectGraceExpiresAt <= now ||
+			(phase === "unexpired" ? record.disconnectGraceExpiresAt <= now : record.disconnectGraceExpiresAt > now) ||
 			record.chatId !== binding.chatId ||
 			record.telegramBinding?.chatId !== binding.chatId ||
 			(record.leaseOwner !== undefined && record.leaseOwner !== hostId && (record.leaseExpiresAt ?? 0) > now) ||
