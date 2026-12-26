@@ -71,13 +71,13 @@ import {
 	resolveMissingSessionModelRecovery,
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
+import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
 import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
-	withMaterializationEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
