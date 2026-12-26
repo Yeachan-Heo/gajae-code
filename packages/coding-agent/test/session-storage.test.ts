@@ -6516,4 +6516,51 @@ describe("FileSessionStorage staged publication evidence", () => {
 		expect(fs.readFileSync(destination)).toEqual(expectedBytes);
 		expect(fs.existsSync(stagingPath)).toBe(false);
 	});
+
+	it("exposes the confirmed destination identity when post-publication read-back fails", () => {
+		const root = makeTempRoot();
+		const destination = path.join(root, "fork.jsonl");
+		const storage = new FileSessionStorage();
+		const writer = storage.openStagedWriter!(destination);
+		writer.writeLine(Buffer.from("alpha", "utf8"));
+		writer.writeLine(Buffer.from("beta", "utf8"));
+		writer.closeSync();
+		const expectedBytes = Buffer.from("alpha\nbeta\n", "utf8");
+		const readbackFailure = new Error("destination_readback_failed");
+		const realOpenSync = fs.openSync;
+		let destinationFd: number | undefined;
+		vi.spyOn(fs, "openSync").mockImplementation(((pathname: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) => {
+			const fd = realOpenSync(pathname, flags ?? "r", mode);
+			if (pathname === destination) destinationFd = fd;
+			return fd;
+		}) as typeof fs.openSync);
+		const realReadSync = fs.readSync;
+		let failed = false;
+		vi.spyOn(fs, "readSync").mockImplementation(((
+			fd: number,
+			buffer: NodeJS.ArrayBufferView,
+			offset: number,
+			length: number,
+			position: fs.ReadPosition,
+		) => {
+			if (fd === destinationFd && !failed) {
+				failed = true;
+				throw readbackFailure;
+			}
+			return realReadSync(fd, buffer, offset, length, position);
+		}) as typeof fs.readSync);
+
+		let failure: unknown;
+		try {
+			writer.publishNoReplace();
+		} catch (error) {
+			failure = error;
+		}
+		expect(failed).toBe(true);
+		expect(failure).toBe(readbackFailure);
+		expect(stagedPublicationOutcomeOf(failure)).toBe("unknown");
+		expect(writer.getPublicationIdentity?.()).toBeUndefined();
+		expect(writer.getConfirmedPublicationIdentity?.()).toEqual(expectedIdentity(destination, expectedBytes));
+		expect(fs.readFileSync(destination)).toEqual(expectedBytes);
+	});
 });

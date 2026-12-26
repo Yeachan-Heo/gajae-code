@@ -352,6 +352,7 @@ import type {
 	SessionStorageBufferedWriter,
 	SessionStorageExactReplacementExpectation,
 	SessionStorageExclusiveLock,
+	SessionStorageFileIdentity,
 	SessionStorageSecurityContext,
 	SessionStorageWriter,
 	SessionStorageWriterCloseState,
@@ -4259,6 +4260,30 @@ type ForkArtifactPublication =
 			readonly snapshot: native.NativeDirectoryTreeSnapshot;
 	  };
 
+type ForkTranscriptPublishConfirmation = {
+	readonly publishedSha256: string;
+	readonly publishedIdentity?: SessionStorageFileIdentity;
+};
+
+function samePublishedTranscriptIdentity(
+	identity: SessionStorageFileIdentity,
+	observed: {
+		readonly dev: bigint;
+		readonly ino: bigint;
+		readonly nlink?: bigint;
+		readonly size: number;
+		readonly mtimeNs: bigint;
+	},
+): boolean {
+	return (
+		observed.dev === identity.dev &&
+		observed.ino === identity.ino &&
+		(identity.nlink === undefined || observed.nlink === identity.nlink) &&
+		observed.size === identity.size &&
+		observed.mtimeNs === identity.mtimeNs
+	);
+}
+
 type ForkTranscriptPublication =
 	| {
 			readonly kind: "managed";
@@ -4267,12 +4292,16 @@ type ForkTranscriptPublication =
 			readonly sessionFile: string;
 			/** SHA-256 of the bytes installed by no-replace publication. */
 			readonly publishedSha256: string;
+			/** Writer-proven identity of the exact destination inode. */
+			readonly publishedIdentity?: SessionStorageFileIdentity;
 	  }
 	| {
 			readonly kind: "explicit-file";
 			readonly sessionFile: string;
 			/** SHA-256 of the bytes installed by no-replace publication. */
 			readonly publishedSha256: string;
+			/** Writer-proven identity of the exact destination inode. */
+			readonly publishedIdentity?: SessionStorageFileIdentity;
 	  }
 	| {
 			readonly kind: "explicit-storage";
@@ -5494,12 +5523,14 @@ function publishForkTranscriptStreaming(
 	destination: SessionDestination,
 	entries: readonly FileEntry[],
 	persist: (entry: FileEntry) => FileEntry,
+	onPublished?: (confirmation: ForkTranscriptPublishConfirmation) => void,
 ): string {
 	if (typeof storage.openStagedWriter !== "function") throw new Error("fork_publication_storage_unsupported");
 	const staged: StagedStreamingWriter = storage.openStagedWriter(sessionFile, {
 		securityContext: destination.kind === "managed" ? destination.securityContext : undefined,
 	});
 	const hash = crypto.createHash("sha256");
+	let publishedSha256: string;
 	try {
 		for (const entry of entries) {
 			const persisted = persist(entry);
@@ -5510,7 +5541,19 @@ function publishForkTranscriptStreaming(
 		}
 		staged.fsync();
 		staged.closeSync();
-		staged.publishNoReplace();
+		publishedSha256 = hash.digest("hex");
+		try {
+			staged.publishNoReplace();
+		} catch (error) {
+			const confirmedIdentity = staged.getConfirmedPublicationIdentity?.();
+			if (confirmedIdentity)
+				onPublished?.({ publishedSha256: confirmedIdentity.sha256, publishedIdentity: confirmedIdentity });
+			throw error;
+		}
+		const publishedIdentity = staged.getPublicationIdentity?.() ?? staged.getConfirmedPublicationIdentity?.();
+		onPublished?.(
+			publishedIdentity ? { publishedSha256: publishedIdentity.sha256, publishedIdentity } : { publishedSha256 },
+		);
 	} catch (error) {
 		try {
 			staged.closeSync();
@@ -5519,7 +5562,7 @@ function publishForkTranscriptStreaming(
 		}
 		throw error;
 	}
-	return hash.digest("hex");
+	return publishedSha256;
 }
 
 /** Bounded read-back verification that an installed fork transcript matches the intended bytes. */
@@ -9745,6 +9788,12 @@ export class SessionManager {
 			const snapshot = publication.store.readExpected(publication.relativePath);
 			if (!snapshot) return;
 			if (snapshot.identity.sha256 !== publication.publishedSha256) throw new Error("fork_transcript_changed");
+			if (
+				publication.publishedIdentity &&
+				(!samePublishedTranscriptIdentity(publication.publishedIdentity, snapshot.identity) ||
+					snapshot.identity.sha256 !== publication.publishedIdentity.sha256)
+			)
+				throw new Error("fork_transcript_changed");
 			publication.store.removeExpected(publication.relativePath, snapshot);
 			return;
 		}
@@ -9757,11 +9806,24 @@ export class SessionManager {
 		if (!this.#storage.existsSync(publication.sessionFile)) return;
 		verifyForkTranscriptPublishedBounded(this.#storage, publication.sessionFile, publication.publishedSha256);
 		const named = fs.lstatSync(publication.sessionFile, { bigint: true });
+		if (
+			publication.publishedIdentity &&
+			(!samePublishedTranscriptIdentity(publication.publishedIdentity, {
+				dev: named.dev,
+				ino: named.ino,
+				nlink: named.nlink,
+				size: Number(named.size),
+				mtimeNs: named.mtimeNs,
+			}) ||
+				publication.publishedIdentity.sha256 !== publication.publishedSha256)
+		)
+			throw new Error("fork_transcript_changed");
+		const expected = publication.publishedIdentity;
 		const removed = nativeSessionManager().exactUnlink(publication.sessionFile, {
-			dev: named.dev,
-			ino: named.ino,
-			size: BigInt(named.size),
-			mtimeNs: named.mtimeNs,
+			dev: expected?.dev ?? named.dev,
+			ino: expected?.ino ?? named.ino,
+			size: BigInt(expected?.size ?? named.size),
+			mtimeNs: expected?.mtimeNs ?? named.mtimeNs,
 			sha256: publication.publishedSha256,
 			quarantineName: `.gjc-fork-${process.pid}-${crypto.randomUUID()}`,
 		});
@@ -13036,6 +13098,31 @@ export class SessionManager {
 		let forkArtifactPublication: ForkArtifactPublication | undefined;
 		let forkTranscriptPublication: ForkTranscriptPublication | undefined;
 		let transition: PreparedResidentStoreTransition | undefined;
+		const recordForkTranscriptPublication = (confirmation: ForkTranscriptPublishConfirmation): void => {
+			if (this.destination.kind === "managed") {
+				forkTranscriptPublication = {
+					kind: "managed",
+					store: this.#managedTranscriptStore(newSessionFile),
+					relativePath: path.basename(newSessionFile),
+					sessionFile: newSessionFile,
+					publishedSha256: confirmation.publishedSha256,
+					...(confirmation.publishedIdentity ? { publishedIdentity: confirmation.publishedIdentity } : {}),
+				};
+			} else if (this.#storage instanceof FileSessionStorage) {
+				forkTranscriptPublication = {
+					kind: "explicit-file",
+					sessionFile: newSessionFile,
+					publishedSha256: confirmation.publishedSha256,
+					...(confirmation.publishedIdentity ? { publishedIdentity: confirmation.publishedIdentity } : {}),
+				};
+			} else {
+				forkTranscriptPublication = {
+					kind: "explicit-storage",
+					sessionFile: newSessionFile,
+					publishedSha256: confirmation.publishedSha256,
+				};
+			}
+		};
 		try {
 			if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(newSessionId);
 			forkArtifactPublication = await this.copyArtifactsForFork(oldSessionFile, newSessionFile);
@@ -13043,37 +13130,22 @@ export class SessionManager {
 			// Publish each already-materialized entry through the staged writer without
 			// joining the transcript into another whole-file string/Buffer. Retired cold
 			// history was rehydrated above and is therefore not omitted.
-			const publishedSha256 = publishForkTranscriptStreaming(
+			publishForkTranscriptStreaming(
 				this.#storage,
 				newSessionFile,
 				this.destination,
 				entries,
 				entry => prepareEntryForPersistenceSync(entry, this.#blobStore),
+				recordForkTranscriptPublication,
 			);
 			if (this.destination.kind === "managed") {
-				const store = this.#managedTranscriptStore(newSessionFile);
-				const relativePath = path.basename(newSessionFile);
-				const snapshot = store.readExpected(relativePath);
+				const publication = forkTranscriptPublication;
+				if (!publication || publication.kind !== "managed")
+					throw new Error("managed_fork_transcript_publish_missing");
+				const snapshot = publication.store.readExpected(publication.relativePath);
 				if (!snapshot) throw new Error("managed_fork_transcript_publish_missing");
-				forkTranscriptPublication = {
-					kind: "managed",
-					store,
-					relativePath,
-					sessionFile: newSessionFile,
-					publishedSha256: snapshot.identity.sha256,
-				};
-			} else if (this.#storage instanceof FileSessionStorage) {
-				forkTranscriptPublication = {
-					kind: "explicit-file",
-					sessionFile: newSessionFile,
-					publishedSha256,
-				};
-			} else {
-				forkTranscriptPublication = {
-					kind: "explicit-storage",
-					sessionFile: newSessionFile,
-					publishedSha256,
-				};
+				if (snapshot.identity.sha256 !== publication.publishedSha256)
+					throw new Error("managed_fork_transcript_changed");
 			}
 			await SessionManagerTestHooks.afterForkTranscriptPublished?.();
 			if (forkArtifactPublication?.kind === "managed") {

@@ -533,6 +533,13 @@ export interface StagedStreamingWriter {
 	 * Absent or `undefined` for in-memory/non-file backends.
 	 */
 	getPublicationIdentity?(): SessionStorageFileIdentity | undefined;
+	/**
+	 * Identity of the destination inode confirmed by a committed native
+	 * no-replace publish before fallible post-publication verification. It stays
+	 * available if a later fsync, digest read-back, or cleanup step throws so the
+	 * caller can reconcile or remove only that exact file.
+	 */
+	getConfirmedPublicationIdentity?(): SessionStorageFileIdentity | undefined;
 }
 
 export type StagedPublicationOutcome = "not_published" | "unknown";
@@ -1989,6 +1996,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 	#outputBytes = 0;
 	#pinnedDescriptor: PinnedStagedDescriptor | undefined;
 	#pinnedSha256: string | undefined;
+	#confirmedPublicationIdentity: SessionStorageFileIdentity | undefined;
 	#publishedIdentity: SessionStorageFileIdentity | undefined;
 
 	constructor(destinationPath: string, options?: SessionStorageWriterOpenOptions) {
@@ -2205,6 +2213,11 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		return identity && { ...identity };
 	}
 
+	getConfirmedPublicationIdentity(): SessionStorageFileIdentity | undefined {
+		const identity = this.#confirmedPublicationIdentity;
+		return identity && { ...identity };
+	}
+
 	publishNoReplace(): void {
 		if (this.#published) throw new Error("Staged writer already published");
 		if (!this.#closed) throw new Error("Staged writer must be closed before publication");
@@ -2244,6 +2257,11 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 				if (mayCleanCurrentStaging(outcome)) publicationOutcome = "not_published";
 				throw new Error(`staged_publish_rejected:${outcome.reason}`);
 			}
+			const confirmedEvidence: SessionStorageFileIdentity = {
+				...stagedDescriptor,
+				sha256: sourceInfo.sha256,
+			};
+			this.#confirmedPublicationIdentity = confirmedEvidence;
 			const named = fs.lstatSync(this.#destinationPath, { bigint: true });
 			if (
 				!named.isFile() ||
@@ -2256,7 +2274,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 			fsyncDirectorySync(dir);
 			if (this.#hashVerifiedStagedFile(this.#destinationPath, stagedDescriptor) !== sourceInfo.sha256)
 				throw new Error("destination_content_changed");
-			evidence = { ...stagedDescriptor, sha256: sourceInfo.sha256 };
+			evidence = confirmedEvidence;
 		} catch (error) {
 			failure = toError(error);
 		}
