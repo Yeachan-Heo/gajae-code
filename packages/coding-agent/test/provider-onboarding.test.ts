@@ -9,6 +9,7 @@ import {
 	closeModelCache,
 	Effort,
 	getSupportedEfforts,
+	type Message,
 	type Model,
 	type ModelRefreshStrategy,
 	readModelCache,
@@ -22,6 +23,7 @@ import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/c
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import type { ForkContextSeed } from "../src/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
 import {
 	formatModelOnboardingGuidance,
@@ -44,9 +46,11 @@ import {
 	validateModelApi,
 	validateModelContextWindow,
 	validateModelInput,
+	validateModelMaxTokens,
 	validateModelReasoningEfforts,
 } from "../src/setup/provider-onboarding";
 import { formatUnknownBuiltinSlashCommandDiagnostic } from "../src/slash-commands/builtin-registry";
+import { trimForkContextSeedForModel } from "../src/task/executor";
 
 let tempRoot: string | undefined;
 const originalAgentDir = getAgentDir();
@@ -1037,7 +1041,7 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("hopscotch-labs")?.id).toBe("hopscotch");
 	});
 
-	it("adds DropRouter with seeded text models and their listed context window", async () => {
+	it("adds DropRouter with seeded text models and their listed context and output limits", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "droprouter", modelsPath });
 		const seeded = ["deepseek-v4.1-flash", "glm-5.4", "kimi-k3.1-pro"];
@@ -1056,16 +1060,44 @@ describe("provider onboarding setup core", () => {
 		});
 		expect(provider?.discovery).toBeUndefined();
 		expect(result.modelIds).toEqual(seeded);
-		expect(provider?.models).toEqual(seeded.map(id => ({ id, input: ["text"], contextWindow: 128_000 })));
+		expect(provider?.models).toEqual(
+			seeded.map(id => ({ id, input: ["text"], contextWindow: 128_000, maxTokens: 32_768 })),
+		);
 		expect(findProviderPreset("drop-router")?.id).toBe("droprouter");
 
-		// The bundled references advertise larger windows; the gateway limit must win.
+		// The bundled references advertise larger windows and output caps; the gateway limits must win.
 		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
 		authStorage.setRuntimeApiKey("droprouter", "test-key");
 		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
 		try {
+			const message: Message = {
+				role: "user",
+				content: [{ type: "text", text: "parent context" }],
+				attribution: "user",
+				timestamp: 1,
+			};
+			const seed: ForkContextSeed = {
+				messages: [message],
+				agentMessages: [message],
+				metadata: {
+					sourceSessionId: "parent-session",
+					parentMessageCount: 1,
+					includedMessages: 1,
+					skippedMessages: 0,
+					approximateTokens: 1,
+					maxMessages: 50,
+					maxTokens: 10_000,
+					skippedReasons: {},
+				},
+			};
 			for (const id of seeded) {
-				expect(registry.find("droprouter", id)).toMatchObject({ contextWindow: 128_000, input: ["text"] });
+				const model = registry.find("droprouter", id);
+				expect(model).toMatchObject({ contextWindow: 128_000, maxTokens: 32_768, input: ["text"] });
+				// The task-fork child ceiling must retain inherited messages at this preset's 128K window.
+				const trimmed = trimForkContextSeedForModel(seed, model);
+				expect(trimmed.messages).toHaveLength(1);
+				expect(trimmed.metadata.maxTokens).toBeGreaterThan(0);
+				expect(trimmed.metadata.skippedReasons["child-context-ceiling"]).toBeUndefined();
 			}
 		} finally {
 			await registry.dispose();
@@ -1079,6 +1111,13 @@ describe("provider onboarding setup core", () => {
 			expect(() => validateModelContextWindow({ model: value }, ["model"], "example")).toThrow(
 				"invalid modelContextWindow",
 			);
+		}
+	});
+
+	it("rejects preset output caps for unknown models or invalid sizes", () => {
+		expect(() => validateModelMaxTokens({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
+		for (const value of [0, -1, 1.5, Number.NaN]) {
+			expect(() => validateModelMaxTokens({ model: value }, ["model"], "example")).toThrow("invalid modelMaxTokens");
 		}
 	});
 
