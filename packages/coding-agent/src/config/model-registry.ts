@@ -6379,12 +6379,84 @@ export class ModelRegistry {
 				fetched: false,
 			};
 		}
+		const inspectPersistedProvenance = (authGeneration: string) => {
+			const cacheDynamicModelProvenance = fingerprintConfiguredDiscoveryRequestShape(
+				effectiveProviderConfig,
+				authGeneration,
+				endpoint,
+			);
+			const requiresWireAdmission =
+				effectiveProviderConfig.discovery.type === "rapid-mlx" &&
+				rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
+			// The implicit Rapid-MLX probe admits rows by evidence that exists only in
+			// the wire response, and a cached Model cannot be re-admitted; the offline
+			// cache path also serves a provenance-mismatched row on purpose. Impact
+			// Relay cache rows likewise encode the pricing policy in their provenance,
+			// so a pre-policy row must not be served offline after upgrade. An offline
+			// refresh may therefore serve these cached catalogs only while the row
+			// itself carries the current provenance. Rows from any other policy are
+			// refused instead of published, while generic providers retain stale-cache
+			// behavior for their offline refresh.
+			// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
+			// exist only on the wire. Models-list endpoint-type admission likewise runs
+			// only while parsing the live wire response, so an offline read must not
+			// reuse a cache that predates the current parser policy.
+			const requiresCurrentOfflineProvenance =
+				requiresWireAdmission ||
+				usesModelsListDiscovery(effectiveProviderConfig) ||
+				usesImpactRelayCatalog(effectiveProviderConfig) ||
+				usesStrictCatalogFormat(effectiveProviderConfig);
+			// Read the shared cache once; the same verified snapshot seeds both offline
+			// admission and discovery, so a concurrent writer cannot invalidate the
+			// row between those two reads.
+			const offlineCacheSnapshot =
+				requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
+					? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
+					: null;
+			const offlineCacheAdmitted =
+				offlineCacheSnapshot !== null &&
+				offlineCacheSnapshot.dynamicModelIds !== undefined &&
+				offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
+			const rejectedPersistedProvenance =
+				cacheDynamicModelProvenance !== undefined && requiresCurrentOfflineProvenance && !offlineCacheAdmitted;
+			return {
+				cacheDynamicModelProvenance,
+				requiresCurrentOfflineProvenance,
+				offlineCacheSnapshot,
+				offlineCacheAdmitted,
+				rejectedPersistedProvenance,
+			};
+		};
 		if (optionalAuth && preflightFailed) {
+			const authGeneration = this.#getProviderEvidenceGeneration(provider, preflightApiKey);
+			const persistedProvenance = inspectPersistedProvenance(authGeneration);
+			if (persistedProvenance.rejectedPersistedProvenance) {
+				// Rejecting a persisted provenance row must fail closed on dynamic rows
+				// even when credential preflight fails: an old-version writer can replace
+				// the shared row without withdrawal evidence while warm in-memory models
+				// are still published. Static and configured overrides survive the final
+				// removal pass.
+				this.#discoveryManager.invalidate(provider);
+				this.#configuredDiscoveryEvidence.delete(provider);
+				const previouslyPublishedModelIds = this.#models
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				return {
+					provider: effectiveProviderConfig.provider,
+					current: true,
+					models: [],
+					authGeneration,
+					configurationGeneration: preflightAuthConfigurationGeneration,
+					endpoint,
+					fetched: false,
+					clearPublishedModelIds: previouslyPublishedModelIds,
+				};
+			}
 			return {
 				provider: effectiveProviderConfig.provider,
 				current: false,
 				models: [],
-				authGeneration: this.#getProviderEvidenceGeneration(provider, preflightApiKey),
+				authGeneration,
 				configurationGeneration: preflightAuthConfigurationGeneration,
 				endpoint,
 				fetched: false,
@@ -6427,45 +6499,13 @@ export class ModelRegistry {
 				: (this.#providerRefreshGenerations.get(provider) ?? 0) ===
 					(providerRefresh.generations.get(provider) ?? 0));
 		const evidence = this.#configuredDiscoveryEvidence.get(provider);
-		const cacheDynamicModelProvenance = fingerprintConfiguredDiscoveryRequestShape(
-			effectiveProviderConfig,
-			authGenerationBeforeDiscovery,
-			endpoint,
-		);
-		const requiresWireAdmission =
-			effectiveProviderConfig.discovery.type === "rapid-mlx" &&
-			rapidMlxAdmissionPolicy(effectiveProviderConfig) === "identity-required";
-		// The implicit Rapid-MLX probe admits rows by evidence that exists only in
-		// the wire response, and a cached Model cannot be re-admitted; the offline
-		// cache path also serves a provenance-mismatched row on purpose. Impact
-		// Relay cache rows likewise encode the pricing policy in their provenance,
-		// so a pre-policy row must not be served offline after upgrade. An offline
-		// refresh may therefore serve these cached catalogs only while the row
-		// itself carries the current provenance. Rows from any other policy are
-		// refused instead of published, while generic providers retain stale-cache
-		// behavior for their offline refresh.
-		// Kunavo's endpoint discriminator and AIGROW's image-only row filter also
-		// exist only on the wire. Models-list endpoint-type admission likewise runs
-		// only while parsing the live wire response, so an offline read must not
-		// reuse a cache that predates the current parser policy.
-		const requiresCurrentOfflineProvenance =
-			requiresWireAdmission ||
-			usesModelsListDiscovery(effectiveProviderConfig) ||
-			usesImpactRelayCatalog(effectiveProviderConfig) ||
-			usesStrictCatalogFormat(effectiveProviderConfig);
-		// Read the shared cache once; the same verified snapshot seeds both offline
-		// admission and discovery, so a concurrent writer cannot invalidate the
-		// row between those two reads.
-		const offlineCacheSnapshot =
-			requiresCurrentOfflineProvenance && cacheDynamicModelProvenance !== undefined
-				? readModelCache<Api>(effectiveProviderConfig.provider, 24 * 60 * 60 * 1000, Date.now, this.#cacheDbPath)
-				: null;
-		const offlineCacheAdmitted =
-			offlineCacheSnapshot !== null &&
-			offlineCacheSnapshot.dynamicModelIds !== undefined &&
-			offlineCacheSnapshot.dynamicModelProvenance === cacheDynamicModelProvenance;
-		const rejectedPersistedProvenance =
-			cacheDynamicModelProvenance !== undefined && requiresCurrentOfflineProvenance && !offlineCacheAdmitted;
+		const {
+			cacheDynamicModelProvenance,
+			requiresCurrentOfflineProvenance,
+			offlineCacheSnapshot,
+			offlineCacheAdmitted,
+			rejectedPersistedProvenance,
+		} = inspectPersistedProvenance(authGenerationBeforeDiscovery);
 		if (
 			(cacheDynamicModelProvenance === undefined || (requiresCurrentOfflineProvenance && !offlineCacheAdmitted)) &&
 			strategy === "offline"

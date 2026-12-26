@@ -14084,6 +14084,108 @@ describe("ModelRegistry", () => {
 			}
 		});
 
+		test("clears warm dynamic models when optional-auth preflight fails after an old-version cache rewrite", async () => {
+			const optionalProvider = "optional-auth-withdrawal-provider";
+			const optionalBaseUrl = "https://optional-auth-withdrawal.example.com";
+			const optionalEndpoint = `${optionalBaseUrl}/v1`;
+			const optionalAccess = "optional-auth-withdrawal-access";
+			const staticId = "optional-auth-static-model";
+			writeRawModelsJson({
+				[optionalProvider]: {
+					openaiCompat: { baseUrl: optionalBaseUrl },
+					models: [{ id: staticId, name: staticId, contextWindow: 32768, maxTokens: 4096 }],
+				},
+			});
+			await authStorage.set(optionalProvider, [
+				{
+					type: "oauth",
+					access: optionalAccess,
+					refresh: "optional-auth-withdrawal-refresh",
+					expires: Date.now() + 60_000,
+					email: "optional-auth-withdrawal@example.com",
+				},
+			]);
+			const optionalCredential = await authStorage.getApiKey(optionalProvider);
+			if (!optionalCredential) throw new Error("Expected the optional-auth credential");
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${optionalEndpoint}/models`);
+				requests++;
+				return Response.json(modelList([withdrawnId, keptId], []));
+			});
+			let failPreflight = false;
+			const getApiKey = authStorage.getApiKey.bind(authStorage);
+			const getApiKeySpy = vi.spyOn(authStorage, "getApiKey").mockImplementation(async (...args) => {
+				if (failPreflight) throw new Error("transient optional-auth preflight failure");
+				return getApiKey(...args);
+			});
+			const reader = createRegistry();
+			try {
+				await reader.refreshProvider(optionalProvider, "online");
+				const withdrawnModel = reader.find(optionalProvider, withdrawnId);
+				const keptModel = reader.find(optionalProvider, keptId);
+				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
+				expect(reader.find(optionalProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				const requestsBeforeFailure = requests;
+
+				// A preflight failure with a current v3 cache row preserves the warm
+				// dynamic models and the cached credential generation.
+				failPreflight = true;
+				await reader.refreshProvider(optionalProvider, "online");
+				failPreflight = false;
+				expect(requests).toBe(requestsBeforeFailure);
+				expect(reader.find(optionalProvider, withdrawnId)).toBeDefined();
+				expect(reader.find(optionalProvider, keptId)).toBeDefined();
+				expect(await authStorage.getApiKey(optionalProvider)).toBe(optionalCredential);
+				const currentCache = readModelCache<Api>(optionalProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(currentCache?.withheldModelIds).toEqual([]);
+				expect(currentCache?.dynamicModelIds).toEqual(expect.arrayContaining([withdrawnId, keptId]));
+
+				// A still-running v2 process rewrites the shared row under the same
+				// credential without withdrawal evidence.
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(optionalProvider, optionalCredential),
+					optionalEndpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				writeModelCache(
+					optionalProvider,
+					Date.now(),
+					[withdrawnModel, keptModel],
+					true,
+					currentCache?.staticFingerprint ?? "",
+					cacheDbPath,
+					[withdrawnId, keptId],
+					oldProvenance,
+				);
+				const oldRow = readModelCache<Api>(optionalProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(oldRow?.dynamicModelProvenance).toBe(oldProvenance);
+				expect(oldRow?.withheldModelIds).toBeUndefined();
+
+				failPreflight = true;
+				await reader.refreshProvider(optionalProvider, "online");
+				failPreflight = false;
+				expect(requests).toBe(requestsBeforeFailure);
+				expect(reader.find(optionalProvider, withdrawnId)).toBeUndefined();
+				expect(reader.find(optionalProvider, keptId)).toBeUndefined();
+				expect(
+					reader.getAvailable().some(model => model.provider === optionalProvider && model.id === withdrawnId),
+				).toBe(false);
+				expect(
+					reader.getAvailable().some(model => model.provider === optionalProvider && model.id === keptId),
+				).toBe(false);
+				expect(reader.find(optionalProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(
+					reader.getAvailable().some(model => model.provider === optionalProvider && model.id === staticId),
+				).toBe(true);
+				expect(await authStorage.getApiKey(optionalProvider)).toBe(optionalCredential);
+			} finally {
+				getApiKeySpy.mockRestore();
+				await reader.dispose();
+			}
+		});
+
 		test("keeps legacy cache rows without withdrawal evidence distinct from explicit empty lists", async () => {
 			configureWithdrawalProvider();
 			let phase: "initial" | "reuse" = "initial";
