@@ -13,7 +13,7 @@ import {
 	type SubsessionTurn,
 } from "../subsession-service";
 import type { TurnResultPage } from "../turn-result";
-import type { SessionAttachment, SessionRouter } from "./session-router";
+import { type SessionAttachment, type SessionRouter, SessionRouterError } from "./session-router";
 
 type Parent = Pick<
 	PersistentParentBrokerConnection,
@@ -308,7 +308,7 @@ class RouterSubsessionChild implements SubsessionChild {
 	readonly cwd: string;
 	readonly transcriptRef: string;
 	readonly #connectionId: string;
-	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string }>();
+	readonly #turns = new Map<string, { wireRef: string; turn?: SubsessionTurn; text?: string; dispatched?: boolean }>();
 	#closing = false;
 	readonly #steers = new Map<string, { binding: string; wireRef: string }>();
 	readonly #cursors = new Map<string, ReadCursor>();
@@ -349,7 +349,10 @@ class RouterSubsessionChild implements SubsessionChild {
 		this.#assertPin(result(await this.parent.childAuthority(this.sessionId)).pin);
 		this.#assertAttachment();
 	}
-	async #request(frame: Record<string, unknown>, options?: { turn?: boolean }): Promise<Record<string, unknown>> {
+	async #request(
+		frame: Record<string, unknown>,
+		options?: { turn?: boolean; onDispatch?: () => void },
+	): Promise<Record<string, unknown>> {
 		const turn = options?.turn === true;
 		if (turn) this.#assertNotClosing();
 		await this.#authorize();
@@ -359,6 +362,7 @@ class RouterSubsessionChild implements SubsessionChild {
 				this.#assertAttachment();
 				if (turn) this.#assertNotClosing();
 			},
+			...(options?.onDispatch ? { onDispatch: () => options.onDispatch?.() } : {}),
 			...(turn
 				? {
 						dispatchFence: async (dispatch: () => Promise<Record<string, unknown>>) => {
@@ -382,7 +386,7 @@ class RouterSubsessionChild implements SubsessionChild {
 	}
 	async #reconcilePrompt(
 		clientRef: string,
-		reserved: { wireRef: string; turn?: SubsessionTurn; text?: string },
+		reserved: { wireRef: string; turn?: SubsessionTurn; text?: string; dispatched?: boolean },
 	): Promise<SubsessionTurn | undefined> {
 		const response = result(
 			await this.#request({
@@ -395,7 +399,7 @@ class RouterSubsessionChild implements SubsessionChild {
 		if (status === "unknown") return undefined;
 		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
 			throw new SubsessionError("unavailable", "Invalid child result status.");
-		if (response.clientRef !== undefined && response.clientRef !== reserved.wireRef)
+		if (response.clientRef !== undefined && string(response.clientRef) !== reserved.wireRef)
 			throw new SubsessionError("unavailable", "Child result correlation mismatch.");
 		if (status === "admitted")
 			throw new SdkClientError("uncertain_after_send", "Prompt preflight is still pending; retry after it settles.");
@@ -431,6 +435,11 @@ class RouterSubsessionChild implements SubsessionChild {
 		if (existing) {
 			const reconciled = await this.#reconcilePrompt(clientRef, existing);
 			if (reconciled) return reconciled;
+			if (existing.dispatched)
+				throw new SdkClientError(
+					"uncertain_after_send",
+					"Prompt delivery is unconfirmed; the host no longer retains a result for this reference.",
+				);
 		}
 		let reserved = existing;
 		if (!reserved) {
@@ -448,13 +457,32 @@ class RouterSubsessionChild implements SubsessionChild {
 						operation: "turn.prompt",
 						input: { text, clientRef: reserved.wireRef },
 					},
-					{ turn: true },
+					{
+						turn: true,
+						onDispatch: () => {
+							reserved.dispatched = true;
+						},
+					},
 				),
 			);
 		} catch (error) {
 			if (error instanceof SdkClientError && error.code === "client_ref_conflict") {
 				const reconciled = await this.#reconcilePrompt(clientRef, reserved);
 				if (reconciled) return reconciled;
+				throw error;
+			}
+			if (
+				!(error instanceof SdkPreparedDispatchError) &&
+				((error instanceof SdkClientError && error.code === "uncertain_after_send") ||
+					(error instanceof SessionRouterError && error.phase === "ambiguous"))
+			) {
+				reserved.dispatched = true;
+				const reconciled = await this.#reconcilePrompt(clientRef, reserved);
+				if (reconciled) return reconciled;
+				throw new SdkClientError(
+					"uncertain_after_send",
+					"Prompt delivery is unconfirmed; the host no longer retains a result for this reference.",
+				);
 			}
 			throw error;
 		}

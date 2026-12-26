@@ -68,11 +68,20 @@ const REQUIRED_SNIPPETS: Partial<Record<AgentHubShowcaseStateId, string[]>> = {
 	"attach-cjk-narrow": ["리뷰 세션", "한국어"],
 };
 
+function verifySourceHashes(key: string, recorded: unknown, expected: Record<string, string>): void {
+	expect(recorded && typeof recorded === "object" && !Array.isArray(recorded), `${key} source hashes missing`);
+	const source = recorded as Record<string, unknown>;
+	const actualKeys = Object.keys(source).sort();
+	const expectedKeys = Object.keys(expected).sort();
+	expect(actualKeys.join("\u0000") === expectedKeys.join("\u0000"), `${key} source hash entries mismatch`);
+	for (const name of expectedKeys) expect(source[name] === expected[name], `${key} stale source hash ${name}`);
+}
+
 async function verifyEntry(
 	entry: AgentHubShowcaseEntry,
 	index: Map<string, Record<string, unknown>>,
 	root: string,
-	sourceDigests: ReadonlyMap<string, string>,
+	sources: Record<string, string>,
 ): Promise<void> {
 	const key = entryKey(entry);
 	const manifestEntry = index.get(key);
@@ -83,19 +92,6 @@ async function verifyEntry(
 	const metadataPath = path.join(root, String(manifestEntry.metadata_path));
 	const metadata = JSON.parse(await fs.readFile(metadataPath, "utf8"));
 	expect(metadata.key === key, `${key} metadata key mismatch`);
-	const recordedSources = metadata.hashes?.source;
-	expect(
-		recordedSources !== null && typeof recordedSources === "object" && !Array.isArray(recordedSources),
-		`${key} source hashes missing`,
-	);
-	for (const file of sourceDigests.keys()) {
-		expect(typeof recordedSources[file] === "string", `${key} missing source hash for ${file}`);
-	}
-	for (const [file, recorded] of Object.entries(recordedSources as Record<string, unknown>)) {
-		const current = sourceDigests.get(file);
-		expect(current !== undefined, `${key} unexpected source hash entry ${file}`);
-		expect(recorded === current, `${key} stale source hash for ${file}`);
-	}
 	expect(metadata.state_id === entry.stateId, `${key} metadata state mismatch`);
 	expect(metadata.render_mode === entry.renderMode, `${key} metadata render mode mismatch`);
 	expect(
@@ -106,6 +102,7 @@ async function verifyEntry(
 		metadata.provenance?.live_pty === false && metadata.provenance?.network === false,
 		`${key} network/pty claim`,
 	);
+	verifySourceHashes(key, metadata.hashes?.source, sources);
 	const terminalTxt = await fs.readFile(path.join(root, key, "terminal.txt"), "utf8");
 	const terminalAnsi = await fs.readFile(path.join(root, key, "terminal-ansi.txt"), "utf8");
 	const terminalHtml = await fs.readFile(path.join(root, key, "terminal.html"), "utf8");
@@ -170,10 +167,10 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 	const manifest = JSON.parse(await readText(manifestPath));
 	expect(manifest.version === "agent-hub-showcase-v1", "manifest version");
 	expect(manifest.fixture === FIXTURE_PATH, "manifest fixture path");
-	const sourceDigests = new Map<string, string>();
-	sourceDigests.set("fixture", sha256(await readText(path.resolve(FIXTURE_PATH))));
+	const fixtureHash = sha256(await readText(path.resolve(FIXTURE_PATH)));
+	const sources: Record<string, string> = { fixture: fixtureHash };
 	for (const file of AGENT_HUB_SHOWCASE_SOURCE_PATHS) {
-		sourceDigests.set(file, sha256(await readText(path.resolve(file))));
+		sources[file] = sha256(await readText(path.resolve(file)));
 	}
 	expect(manifest.provenance?.fixture === true, "manifest fixture provenance");
 	expect(manifest.provenance?.live_pty === false, "manifest live-PTY provenance");
@@ -196,7 +193,7 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 			);
 		}
 	}
-	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root, sourceDigests);
+	for (const entry of AGENT_HUB_SHOWCASE_ENTRIES) await verifyEntry(entry, index, root, sources);
 	// Ensure scrolling states differ.
 	for (const stateId of ["sessions-gjc-detail-scroll", "irc-scroll", "attach-read-only-scroll"] as const) {
 		for (const viewport of [

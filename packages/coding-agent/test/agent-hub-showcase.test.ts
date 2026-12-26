@@ -14,6 +14,8 @@ function sha256(value: string): string {
 test("Agent Hub showcase captures every required state with valid files, widths, and provenance", async () => {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "agent-hub-showcase-"));
 	try {
+		const sentinel = path.join(root, "keep.txt");
+		await fs.writeFile(sentinel, "unrelated");
 		const capture = Bun.spawn(["bun", "packages/coding-agent/scripts/capture-agent-hub-showcase.ts", "--out", root], {
 			cwd: REPOSITORY_ROOT,
 			stdout: "pipe",
@@ -22,6 +24,7 @@ test("Agent Hub showcase captures every required state with valid files, widths,
 		expect(await capture.exited).toBe(0);
 		const manifestPath = path.join(root, "manifest.json");
 		const manifest = JSON.parse(await fs.readFile(manifestPath, "utf8"));
+		expect(await fs.readFile(sentinel, "utf8")).toBe("unrelated");
 		expect(manifest.entries).toHaveLength(AGENT_HUB_SHOWCASE_ENTRIES.length);
 		const verify = Bun.spawn(["bun", "packages/coding-agent/scripts/verify-agent-hub-showcase.ts", "--out", root], {
 			cwd: REPOSITORY_ROOT,

@@ -97,7 +97,10 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 	});
 	const rows: IndexedSession[] = [parentRow()];
 	const listed = spyOn(broker.index, "listSessionIdentities").mockImplementation(() => rows);
-	await broker.start();
+	// Enroll the live parent lease before startup so these live-broker reaper tests
+	// exercise an authority that the startup hard-restart fence would otherwise
+	// close immediately. Production startup has no connection yet and therefore
+	// always fences persisted parent-owned authorities.
 	const connection = broker.parentConnections.open(() => broker.parentConnections.close(connection));
 	const host: VerifiedParentHost = {
 		ownerSessionId: "parent-session",
@@ -116,6 +119,7 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 	};
 	const lease = await broker.parentConnections.enroll(connection, enrollment, async () => host);
 	if (bindChild) broker.parentConnections.bindChild(connection, lease, authority.lifecycleIdentity);
+	await broker.start();
 	return {
 		broker,
 		connection,
@@ -139,6 +143,26 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 }
 
 describe("parent-owned spawn reaping", () => {
+	it("closes an accepted parent-owned child during hard-restart startup before any reaper pass", async () => {
+		const f = await fixture(false, "active", 120_000);
+		try {
+			expect(f.lease.signal.aborted).toBe(false);
+			expect(f.closed).toEqual(["4321:child-incarnation"]);
+			expect((await f.current())?.closeState).toBe("closed");
+		} finally {
+			await f.dispose();
+		}
+		const f2 = await fixture(true, "active", 120_000);
+		try {
+			// A pre-start live-bound enrollment models the steady-state owner path,
+			// not a hard restart: the startup pass retains it.
+			expect(f2.closed).toEqual([]);
+			expect((await f2.current())?.closeState).toBe("active");
+		} finally {
+			await f2.dispose();
+		}
+	});
+
 	it("a recovered durable child without its original connection is orphaned despite fresh enrollment", async () => {
 		const f = await fixture(false);
 		try {
