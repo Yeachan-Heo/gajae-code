@@ -51,6 +51,7 @@ type NativeManagedSessionStorage = Pick<
 	| "exactReplacePath"
 	| "exactUnlink"
 	| "exactUnlinkDirect"
+	| "exactUnlinkOpenFile"
 	| "linkNoReplacePath"
 	| "linkNoReplacePathAsync"
 	| "openRecoveryFsRoot"
@@ -4756,6 +4757,22 @@ function publishManagedFileOrReceiptSync(
 			fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
 			0o600,
 		);
+		if (root) {
+			try {
+				assertManagedDirectoryRoot(root);
+			} catch (error) {
+				// An exchange before open can put our empty staging name in the
+				// successor. Only the open descriptor can authorize its removal.
+				const cleanup = nativeSessionStorage().exactUnlinkOpenFile(
+					staging,
+					fd,
+					`.gjc-remove-${process.pid}-${randomUUID()}`,
+				);
+				if (!cleanup.ok && cleanup.code !== "not_found")
+					throw new AggregateError([error, cleanup], "Staging root changed and empty file cleanup failed");
+				throw error;
+			}
+		}
 		secureFileDescriptor(staging, fd, "apply");
 		let offset = 0;
 		while (offset < bytes.byteLength) offset += fs.writeSync(fd, bytes, offset, bytes.byteLength - offset);
@@ -4771,8 +4788,10 @@ function publishManagedFileOrReceiptSync(
 			typeof target === "string"
 				? target
 				: replacementReceiptPath(parent, target.predecessor, publishedIdentity, "receipt-pending");
+		if (root) assertManagedDirectoryRoot(root);
 		outcome = classifyNativePublishOutcome(nativeSessionStorage().renameNoReplacePath(staging, destination));
 		if (renameFlagsUnsupported(outcome)) {
+			if (root) assertManagedDirectoryRoot(root);
 			// See publishManagedFileNoReplace: the staging link outlives this publication
 			// and is removed only after the secured descriptor is closed.
 			outcome = classifyNativePublishOutcome(nativeSessionStorage().linkNoReplacePath(staging, destination));

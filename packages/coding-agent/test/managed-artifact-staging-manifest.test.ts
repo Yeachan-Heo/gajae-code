@@ -255,6 +255,105 @@ for (const managed of [true, false]) {
 	});
 }
 
+for (const kind of ["claim", "body"]) {
+	it(`rejects synchronous ${kind} publication after a same-ID successor replaces the root`, async () => {
+		const { attempt, parent, attemptId } = await fixture(false);
+		const stale = attempt();
+		const { id } = await stale.allocatePath("read");
+		const dir = stale.dir;
+		await fs.rename(dir, `${dir}.old`);
+		const successor = attempt();
+		expect((await successor.allocatePath("read")).id).toBe(id);
+		await fs.rename(dir, `${dir}.new`);
+		await fs.rename(`${dir}.old`, dir);
+		// Replace the directory immediately after #beginWrite observes the old inode.
+		const observed = fsSync.lstatSync(dir, { bigint: true });
+		const hook = vi.spyOn(fsSync, "lstatSync").mockImplementationOnce((() => {
+			fsSync.renameSync(dir, `${dir}.old`);
+			fsSync.renameSync(`${dir}.new`, dir);
+			return observed;
+		}) as typeof fsSync.lstatSync);
+		try {
+			expect(() =>
+				kind === "claim" ? stale.allocateId() : stale.publishAllocatedSync(id, "read", Buffer.from("stale")),
+			).toThrow("Managed root authority changed");
+		} finally {
+			hook.mockRestore();
+		}
+		expect(await fs.readdir(dir)).toEqual([`.artifact-id-${id}`]);
+		successor.publishAllocatedSync(id, "read", Buffer.from("winner"));
+		const mapping = await parent.commitAttemptStaging(successor, attemptId);
+		expect(await parent.readRange(mapping.get(id)!)).toBe("winner");
+	});
+}
+
+for (const settlement of ["commit", "discard"]) {
+	it(`lets a successor ${settlement} when the root changed immediately before open`, async () => {
+		const { attempt, parent, attemptId } = await fixture(false);
+		const stale = attempt();
+		const { id } = await stale.allocatePath("read");
+		const dir = stale.dir;
+		await fs.rename(dir, `${dir}.old`);
+		const successor = attempt();
+		expect((await successor.allocatePath("read")).id).toBe(id);
+		await fs.rename(dir, `${dir}.new`);
+		await fs.rename(`${dir}.old`, dir);
+		const open = fsSync.openSync;
+		const hook = vi.spyOn(fsSync, "openSync").mockImplementationOnce((...args) => {
+			fsSync.renameSync(dir, `${dir}.old`);
+			fsSync.renameSync(`${dir}.new`, dir);
+			return open(...args);
+		});
+		try {
+			expect(() => stale.publishAllocatedSync(id, "read", Buffer.from("stale"))).toThrow(
+				"Managed root authority changed",
+			);
+		} finally {
+			hook.mockRestore();
+		}
+		expect(await fs.readdir(dir)).toEqual([`.artifact-id-${id}`]);
+		await successor.publishNamedNoReplace(`${id}.read.log`, Buffer.from("winner"));
+		if (settlement === "discard") await successor.discardAttemptStaging();
+		else {
+			const mapping = await parent.commitAttemptStaging(successor, attemptId);
+			expect(await parent.readRange(mapping.get(id)!)).toBe("winner");
+		}
+		expect(fsSync.existsSync(dir)).toBe(false);
+	});
+}
+
+for (const phase of ["inventory", "read"]) {
+	it(`rejects same-size replacement bytes before ${phase}`, async () => {
+		const { attempt, parent, attemptId } = await fixture(false);
+		const staged = attempt();
+		const { id } = await staged.allocatePath("read");
+		staged.publishAllocatedSync(id, "read", Buffer.from("owned"));
+		const replace = async () => {
+			const file = path.join(staged.dir, `${id}.read.log`);
+			await fs.unlink(file);
+			await fs.writeFile(file, "stale", { mode: 0o600 });
+		};
+		if (phase === "inventory") await replace();
+		const remap = vi.fn(async () => {
+			if (phase === "read") await replace();
+		});
+		await expect(parent.commitAttemptStaging(staged, attemptId, { beforePublish: remap })).rejects.toThrow(
+			"artifact_staging_inventory_changed",
+		);
+		expect(remap).toHaveBeenCalledTimes(phase === "read" ? 1 : 0);
+		expect(await parent.exists(id)).toBe(false);
+	});
+}
+
+it("refuses to commit unissued bytes for a matching reservation", async () => {
+	const { attempt, parent, attemptId } = await fixture(false);
+	const successor = attempt();
+	const { id } = await successor.allocatePath("read");
+	await fs.writeFile(path.join(successor.dir, `${id}.read.log`), "stale", { mode: 0o600 });
+	await expect(parent.commitAttemptStaging(successor, attemptId)).rejects.toThrow("unmapped_staged_artifact");
+	expect(await parent.exists(id)).toBe(false);
+});
+
 describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting rename flags", () => {
 	for (const code of ["invalid_request", "atomic_unavailable", "not_found", "io_error"]) {
 		it(`rejects ${code} without replacing an empty successor`, async () => {
@@ -285,6 +384,8 @@ describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting 
 							: "artifact_staging_requires_atomic_directory_rename",
 				);
 				expect(fallback).not.toHaveBeenCalled();
+				const temporary = hook.mock.calls[0]![0];
+				expect(fsSync.existsSync(temporary)).toBe(unknown);
 				if (!winner) throw new Error("successor was not issued");
 				await winner.replaceNamed("winner.md", "candidate");
 				expect(await Bun.file(path.join(destination, "winner.md")).text()).toBe("candidate");
