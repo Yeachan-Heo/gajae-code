@@ -171,7 +171,7 @@ async function readExistingInstallationSecret(deps: MachineIdentityDeps): Promis
 				const stat = await handle.stat();
 				if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino)
 					throw new Error(`installation identity secret changed while opening at ${file}`);
-				secret = (await handle.readFile("utf8")).trim();
+				secret = (await Bun.file(handle.fd).text()).trim();
 			} finally {
 				await handle.close();
 			}
@@ -230,7 +230,7 @@ async function loadInstallationSecret(deps: MachineIdentityDeps): Promise<string
 				if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino)
 					throw new Error(`installation identity secret changed while opening at ${file}`);
 				await handle.chmod(0o600);
-				secret = (await handle.readFile("utf8")).trim();
+				secret = (await Bun.file(handle.fd).text()).trim();
 			} finally {
 				await handle.close();
 			}
