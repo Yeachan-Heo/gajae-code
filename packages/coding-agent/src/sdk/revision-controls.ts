@@ -1,9 +1,14 @@
 import { type AttemptScope, attemptScopesEqual } from "@gajae-code/agent-core/attempt-scope";
 import type { ImageContent } from "@gajae-code/ai/core";
-import type { AgentSession } from "../session/agent-session";
-import { getSessionMessageEntryId, type SessionManager } from "../session/session-manager";
+import type { AgentSession, PromptOptions } from "../session/agent-session";
+import { getSessionMessageEntryId, type SessionManager, type SessionRevisionNode } from "../session/session-manager";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./host/prompt-image-upload";
-import { normalizeSdkRevisionInput, type SdkRevisionResult, validRevisionEntryId } from "./protocol/revision-contracts";
+import {
+	normalizeSdkRevisionInput,
+	type SdkRevisionInput,
+	type SdkRevisionResult,
+	validRevisionEntryId,
+} from "./protocol/revision-contracts";
 
 export { SDK_REVISION_MAX_BODY_CHARS, type SdkRevisionResult } from "./protocol/revision-contracts";
 
@@ -40,6 +45,21 @@ export class SdkRevisionError extends Error {
 /** Host-owned options, never read from the public operation's input. */
 export interface SdkRevisionRuntimeOptions {
 	sdkRunCapability?: unknown;
+	onRunAccepted?: PromptOptions["onRunAccepted"];
+	onPreflightAcceptCommit?: PromptOptions["onPreflightAcceptCommit"];
+}
+
+export type EmbeddedRevisionInput =
+	| Omit<Extract<SdkRevisionInput, { action?: "edit" }>, "sessionId">
+	| Omit<Extract<SdkRevisionInput, { action: "select" }>, "sessionId">;
+export type EmbeddedRevisionOptions = Pick<SdkRevisionRuntimeOptions, "onRunAccepted" | "onPreflightAcceptCommit">;
+
+/** Answered sibling prompt revisions; identifiers are exact transcript entry IDs. */
+export interface EmbeddedPromptRevision {
+	index: number;
+	count: number;
+	previous?: string;
+	next?: string;
 }
 
 // Retain admission across navigation, normal prompt execution, and persistence.
@@ -136,62 +156,201 @@ export async function restoreSessionView(session: AgentSession, view: SdkSession
 }
 
 // Manager ownership prevents a successor session from inheriting remembered branches.
-const rememberedLeaves = new WeakMap<SessionManager, { identity: number; leaves: Map<string, string> }>();
+const rememberedLeaves = new WeakMap<
+	SessionManager,
+	{ identity: number; leaves: Map<string, string>; version: number }
+>();
 const MAX_REMEMBERED_PROMPTS = 4096;
 
-function branchLeaves(manager: SessionManager): Map<string, string> {
+function rememberedState(manager: SessionManager): {
+	identity: number;
+	leaves: Map<string, string>;
+	version: number;
+} {
 	let state = rememberedLeaves.get(manager);
 	const identity = manager.getSessionIdentityGeneration();
 	if (!state || state.identity !== identity) {
-		state = { identity, leaves: new Map() };
+		state = { identity, leaves: new Map(), version: 0 };
 		rememberedLeaves.set(manager, state);
 	}
-	return state.leaves;
+	return state;
+}
+
+function branchLeaves(manager: SessionManager): Map<string, string> {
+	return rememberedState(manager).leaves;
+}
+
+/** Read-only version of the remembered-leaf state for caches that project selection availability. */
+function revisionMemoryVersion(manager: SessionManager): number {
+	return rememberedState(manager).version;
 }
 
 function rememberBranch(manager: SessionManager): void {
 	const leaf = manager.getLeafId();
 	if (!leaf) return;
-	const leaves = branchLeaves(manager);
+	const state = rememberedState(manager);
+	const leaves = state.leaves;
+	let changed = false;
 	for (const entry of manager.getBranch()) {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
 		leaves.delete(entry.id);
 		leaves.set(entry.id, leaf);
 		if (leaves.size > MAX_REMEMBERED_PROMPTS) leaves.delete(leaves.keys().next().value!);
+		changed = true;
 	}
+	if (changed) state.version++;
 }
 
-function selectionLeaf(manager: SessionManager, entryId: string): string {
+function selectionLeaf(manager: SessionManager, entryId: string): string | undefined {
 	const remembered = branchLeaves(manager).get(entryId);
-	if (remembered && manager.getEntry(remembered) && manager.getBranch(remembered).some(entry => entry.id === entryId))
-		return remembered;
+	if (remembered && branchAnswer(manager, entryId, remembered) === true) return remembered;
 	const visited = new Set<string>();
 	let current = entryId;
 	while (!visited.has(current)) {
 		visited.add(current);
-		// Archived PromptRevisions semantics: newest direct child by timestamp,
-		// retaining manager order for ties and unreadable timestamps.
-		const next = manager
-			.getChildren(current)
-			.map((entry, order) => ({ entry, order, time: Date.parse(entry.timestamp) }))
-			.sort((left, right) => {
-				const elapsed = left.time - right.time;
-				return (Number.isNaN(elapsed) ? 0 : elapsed) || left.order - right.order;
-			})
-			.at(-1)?.entry;
+		const children = manager.getRevisionChildren(current);
+		if (!children) return undefined;
+		const next = orderedRevisionEntries(children).at(-1);
 		if (!next) break;
 		current = next.id;
 	}
 	return current;
 }
 
-function answeredBranch(manager: SessionManager, entryId: string, leaf: string): boolean {
-	const branch = manager.getBranch(leaf);
-	const index = branch.findIndex(entry => entry.id === entryId);
-	return (
-		index >= 0 &&
-		branch.slice(index + 1).some(entry => entry.type === "message" && entry.message.role === "assistant")
+/** Undefined means the branch does not contain this prompt. */
+function branchAnswer(manager: SessionManager, entryId: string, leaf: string): boolean | undefined {
+	const visited = new Set<string>();
+	let answered = false;
+	let id: string | null = leaf;
+	while (id && !visited.has(id)) {
+		if (id === entryId) return answered;
+		visited.add(id);
+		const node = manager.getRevisionNode(id);
+		if (!node) return undefined;
+		if (node.role === "assistant") answered = true;
+		id = node.parentId;
+	}
+	return undefined;
+}
+
+/** Read-only equivalent of the leaf a select of `entryId` would navigate to. */
+function revisionSelectionLeaf(manager: SessionManager, entryId: string): string | undefined {
+	const leaf = manager.getLeafId();
+	if (leaf && branchAnswer(manager, entryId, leaf) === true) return leaf;
+	return selectionLeaf(manager, entryId);
+}
+
+/** Whether selecting `entryId` would land on a branch with an assistant answer after it. */
+function isRevisionSelectable(manager: SessionManager, entryId: string): boolean {
+	const leaf = revisionSelectionLeaf(manager, entryId);
+	return leaf !== undefined && branchAnswer(manager, entryId, leaf) === true && manager.canSelectRevisionLeaf(leaf);
+}
+
+const isUserPrompt = (entry: SessionRevisionNode): boolean => entry.role === "user";
+const isConversation = (entry: SessionRevisionNode): boolean =>
+	entry.type === "message" ||
+	entry.type === "custom_message" ||
+	entry.type === "compaction" ||
+	entry.type === "branch_summary";
+
+/** Oldest first, retaining manager order for ties and unreadable timestamps. */
+function orderedRevisionEntries(entries: SessionRevisionNode[]): SessionRevisionNode[] {
+	return entries
+		.map((entry, order) => ({ entry, order, time: Date.parse(entry.timestamp) }))
+		.sort((left, right) => {
+			const elapsed = left.time - right.time;
+			return (Number.isNaN(elapsed) ? 0 : elapsed) || left.order - right.order;
+		})
+		.map(item => item.entry);
+}
+
+const promptRevisionCache = new WeakMap<
+	SessionManager,
+	{
+		identity: number;
+		leaf: string | null;
+		memoryVersion: number;
+		entryRevision: number;
+		leafRevision: number;
+		revisions: Map<string, EmbeddedPromptRevision | null>;
+	}
+>();
+
+/** Project sibling prompt navigation without changing the session view or admitting a revision. */
+export function getEmbeddedPromptRevision(session: AgentSession, entryId: string): EmbeddedPromptRevision | undefined {
+	if (session.sessionLifecycle.disposed || session.sessionLifecycle.transitioning) return undefined;
+	const manager = session.sessionManager;
+	const identity = manager.getSessionIdentityGeneration();
+	const leaf = manager.getLeafId();
+	const memoryVersion = revisionMemoryVersion(manager);
+	const snapshot = manager.revisionSnapshot();
+	let cache = promptRevisionCache.get(manager);
+	if (
+		!cache ||
+		cache.identity !== identity ||
+		cache.leaf !== leaf ||
+		cache.memoryVersion !== memoryVersion ||
+		cache.entryRevision !== snapshot.entry ||
+		cache.leafRevision !== snapshot.leaf
+	) {
+		cache = {
+			identity,
+			leaf,
+			memoryVersion,
+			entryRevision: snapshot.entry,
+			leafRevision: snapshot.leaf,
+			revisions: new Map(),
+		};
+		promptRevisionCache.set(manager, cache);
+	}
+	const cached = cache.revisions.get(entryId);
+	if (cached !== undefined) return cached ? { ...cached } : undefined;
+	const entry = manager.getRevisionNode(entryId);
+	if (!entry || !isUserPrompt(entry)) return undefined;
+	let anchor = entry.parentId;
+	const ancestors = new Set<string>();
+	while (anchor) {
+		if (ancestors.has(anchor)) return undefined;
+		ancestors.add(anchor);
+		const parent = manager.getRevisionNode(anchor);
+		if (!parent) return undefined;
+		if (isConversation(parent)) break;
+		anchor = parent.parentId;
+	}
+	const prompts: SessionRevisionNode[] = [];
+	const pending = manager.getRevisionChildren(anchor);
+	if (!pending) return undefined;
+	const visited = new Set<string>();
+	for (let index = 0; index < pending.length; index++) {
+		const candidate = pending[index]!;
+		if (visited.has(candidate.id)) continue;
+		visited.add(candidate.id);
+		if (isUserPrompt(candidate)) prompts.push(candidate);
+		else if (!isConversation(candidate)) {
+			const children = manager.getRevisionChildren(candidate.id);
+			if (!children) return undefined;
+			for (const child of children) pending.push(child);
+		}
+	}
+	if (prompts.length < 2) {
+		cache.revisions.set(entryId, null);
+		return undefined;
+	}
+	const revisions = orderedRevisionEntries(prompts).filter(
+		prompt => (prompt.id === entryId && leaf === entryId) || isRevisionSelectable(manager, prompt.id),
 	);
+	const index = revisions.findIndex(prompt => prompt.id === entryId);
+	const result =
+		index < 0 || revisions.length < 2
+			? undefined
+			: {
+					index,
+					count: revisions.length,
+					...(index > 0 ? { previous: revisions[index - 1]!.id } : {}),
+					...(index < revisions.length - 1 ? { next: revisions[index + 1]!.id } : {}),
+				};
+	cache.revisions.set(entryId, result ?? null);
+	return result ? { ...result } : undefined;
 }
 
 function idle(session: AgentSession): void {
@@ -250,7 +409,9 @@ export async function reviseSession(
 	if (request.action !== "select" && !manager.getBranch().some(entry => entry.id === entryId))
 		throw new SdkRevisionError("resource_gone");
 	const previousLeaf = manager.getLeafId();
-	const before = new Set(manager.getEntries().map(entry => entry.id));
+	// Selection changes only the leaf. Its entry fence must not hydrate a bounded transcript.
+	const entryRevision = manager.getRevisionTopologyVersion();
+	const before = new Set(request.action === "select" ? [] : manager.getEntries().map(entry => entry.id));
 	const sameIdentity = () =>
 		!session.sessionLifecycle.disposed &&
 		session.sessionManager === manager &&
@@ -265,13 +426,20 @@ export async function reviseSession(
 		if (session.sessionLifecycle.transitioning) throw new SdkRevisionError("busy");
 	};
 	const unchanged = () => {
+		if (request.action === "select") return manager.getRevisionTopologyVersion() === entryRevision;
 		const entries = manager.getEntries();
 		return entries.length === before.size && entries.every(entry => before.has(entry.id));
 	};
 
+	// Resolve the selection leaf before rememberBranch can evict the remembered
+	// continuation, so read-only projections and select observe the same target.
+	const leafToSelect = request.action === "select" ? revisionSelectionLeaf(manager, entryId) : undefined;
+	if (
+		request.action === "select" &&
+		(!leafToSelect || !branchAnswer(manager, entryId, leafToSelect) || !manager.canSelectRevisionLeaf(leafToSelect))
+	)
+		throw new SdkRevisionError("invalid_input");
 	rememberBranch(manager);
-	const leafToSelect = request.action === "select" ? selectionLeaf(manager, entryId) : undefined;
-	if (leafToSelect && !answeredBranch(manager, entryId, leafToSelect)) throw new SdkRevisionError("invalid_input");
 	let imageReservation: { images: ImageContent[]; release: () => void } | undefined;
 	let imageRunId: string | undefined;
 	let navigationStarted = false;
@@ -333,7 +501,11 @@ export async function reviseSession(
 			}
 			navigationStarted = true;
 			if (leafToSelect) {
-				const navigation = await session.navigateTree(leafToSelect, { includeTarget: true, summarize: false });
+				const navigation = await session.navigateTree(leafToSelect, {
+					includeTarget: true,
+					summarize: false,
+					boundedOnly: true,
+				});
 				if (!sameIdentity()) throw new SdkRevisionError("resource_gone");
 				if (navigation.cancelled) throw new SdkRevisionError("revision_cancelled");
 				// Selecting the already active leaf is a native no-op (no generation commit).
@@ -343,7 +515,7 @@ export async function reviseSession(
 					session.sessionLifecycle.transitioning ||
 					manager.getLeafId() !== leafToSelect ||
 					!unchanged() ||
-					!answeredBranch(manager, entryId, leafToSelect)
+					!branchAnswer(manager, entryId, leafToSelect)
 				)
 					throw new SdkRevisionError("resource_gone");
 				idle(session);
@@ -356,11 +528,45 @@ export async function reviseSession(
 			idle(session);
 			if (manager.getLeafId() !== target.parentId || !unchanged()) throw new SdkRevisionError("resource_gone");
 
+			const assertPreflightCurrent = () => {
+				current();
+				if (session.agent.state.isStreaming) throw new SdkRevisionError("busy");
+				// Native admission can append metadata. Follow only that new suffix:
+				// the first pre-existing node must still be the requested edit parent.
+				let cursor = manager.getLeafId();
+				const seen = new Set<string>();
+				while (cursor !== target.parentId) {
+					if (!cursor || before.has(cursor) || seen.has(cursor)) throw new SdkRevisionError("busy");
+					seen.add(cursor);
+					const node = manager.getRevisionNode(cursor);
+					if (!node || node.role === "user" || node.role === "assistant") throw new SdkRevisionError("busy");
+					cursor = node.parentId;
+				}
+			};
+			const onPreflightAcceptCommit = runtime.onPreflightAcceptCommit;
 			await session.prompt(request.body ?? "", {
 				...(imageReservation ? { images: imageReservation.images } : {}),
 				// An edit is user text, not permission to execute a slash command.
 				expandPromptTemplates: false,
 				...(runtime.sdkRunCapability !== undefined ? { sdkRunCapability: runtime.sdkRunCapability } : {}),
+				...(onPreflightAcceptCommit
+					? {
+							onPreflightAcceptCommit: async () => {
+								assertPreflightCurrent();
+								const commitLeaf = manager.getLeafId();
+								try {
+									await onPreflightAcceptCommit();
+								} catch (error) {
+									// A host refusal is not a core busy signal; keep the native
+									// admission retry loop from re-invoking the durable commit.
+									throw failure(error);
+								}
+								assertPreflightCurrent();
+								if (manager.getLeafId() !== commitLeaf) throw new SdkRevisionError("busy");
+							},
+						}
+					: {}),
+				onAttemptPreflight: assertPreflightCurrent,
 				onRunAccepted: handle => {
 					acceptedScope = handle.scope;
 					imageRunId = String(handle.logicalRunId);
@@ -368,23 +574,9 @@ export async function reviseSession(
 					awaitingJobs = false;
 					terminalLeaf = undefined;
 					providerFailed = false;
+					return runtime.onRunAccepted?.(handle);
 				},
-				onPreflightAccepted: () => {
-					current();
-					// Native prompt admission may have waited behind another prompt.
-					// Refuse rather than append this edit to that competing turn.
-					if (
-						manager
-							.getBranch()
-							.some(
-								entry =>
-									!before.has(entry.id) &&
-									entry.type === "message" &&
-									(entry.message.role === "user" || entry.message.role === "assistant"),
-							)
-					)
-						throw new SdkRevisionError("busy");
-				},
+				onPreflightAccepted: assertPreflightCurrent,
 			});
 			current();
 			const completedLeaf = manager.getLeafId();
