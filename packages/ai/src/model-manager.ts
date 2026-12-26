@@ -284,7 +284,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		if (options.canPublishCache?.() ?? true) {
 			writeModelCache(
 				options.providerId,
-				now(),
+				options.providerId === "github-copilot" ? cache.updatedAt : now(),
 				repairedModels,
 				true,
 				staticFingerprint,
@@ -588,6 +588,8 @@ function hasStaticTransportDrift<TApi extends Api>(
 	for (const staticModel of staticModels) {
 		const cachedModel = cachedById.get(staticModel.id);
 		if (!cachedModel) continue;
+		// A Copilot-advertised route intentionally supersedes the bundled transport.
+		if (cachedModel.provider === "github-copilot" && cachedModel.advertisedCapabilities) continue;
 		if (cachedModel.api !== staticModel.api) return true;
 	}
 	return false;

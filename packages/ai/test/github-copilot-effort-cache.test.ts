@@ -49,8 +49,10 @@ test("Copilot retains sparse live efforts over bundled defaults after a cache ro
 test("a failed Copilot refresh keeps the verified inventory without extending its lifetime", async () => {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "copilot-refresh-"));
 	const cacheDbPath = path.join(dir, "models.db");
-	const [base] = getBundledModels("github-copilot");
-	const model = { ...base, id: "account-only" };
+	const base = getBundledModels("github-copilot").find(row => row.id === "gpt-6-luna");
+	if (!base) throw new Error("Missing bundled Luna");
+	// The advertised route deliberately differs from the bundled Responses API.
+	const model: Model<Api> = { ...base, api: "openai-completions", advertisedCapabilities: true };
 	let now = 1000;
 	const options = {
 		providerId: "github-copilot",
@@ -64,7 +66,11 @@ test("a failed Copilot refresh keeps the verified inventory without extending it
 		await resolveProviderModels({ ...options, fetchDynamicModels: async () => [model] }, "online");
 		now = 1500;
 		const failed = await resolveProviderModels(options, "online");
-		expect(failed).toMatchObject({ fetched: false, stale: true, dynamicModelIds: [model.id] });
+		expect(failed.fetched).toBe(false);
+		expect(failed.stale).toBe(true);
+		expect(failed.dynamicModelIds).toEqual([model.id]);
+		const offline = await resolveProviderModels(options, "offline");
+		expect(offline.models.find(row => row.id === model.id)?.api).toBe(model.api);
 		expect(readModelCache(options.providerId, options.cacheTtlMs, options.now, cacheDbPath)).toMatchObject({
 			authoritative: true,
 			updatedAt: 1000,
@@ -72,8 +78,9 @@ test("a failed Copilot refresh keeps the verified inventory without extending it
 		});
 		const other = await resolveProviderModels({ ...options, cacheDynamicModelProvenance: "account-b" }, "online");
 		expect(other.dynamicModelIds).toBeUndefined();
-		expect(other.models.some(row => row.id === model.id)).toBe(false);
+		expect(other.models.find(row => row.id === model.id)?.api).toBe(base.api);
 		now = 2001;
+		expect((await resolveProviderModels(options, "offline")).dynamicModelIds).toBeUndefined();
 		expect((await resolveProviderModels(options, "online")).dynamicModelIds).toBeUndefined();
 	} finally {
 		await fs.rm(dir, { recursive: true, force: true });
