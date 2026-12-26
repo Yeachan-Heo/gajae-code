@@ -1730,7 +1730,7 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 		const hookParent = new ArtifactManager(path.join(hookRoot, "parent"));
 		await hookParent.save("sibling", "tool");
 		const hookParentBefore = await tree(hookParent.dir);
-		const hookStaging = hookParent.createAttemptStaging("before-hook");
+		const hookStaging = await hookParent.createAttemptStaging("before-hook");
 		await hookStaging.save("candidate", "tool");
 		const hookBefore = await tree(hookParent.dir);
 		let hookError = "";
@@ -2456,7 +2456,7 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 		let stagingTree: string[] = [];
 		let finalExists = false;
 		try {
-			result = await runSubprocess({
+			const options: Parameters<typeof runSubprocess>[0] = {
 				cwd: root,
 				agent: taskAgent,
 				task: "gen4 successful discard",
@@ -2477,7 +2477,28 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 					substitutions: [],
 				},
 				sessionFile: finalPath,
-			});
+			};
+			// Fail artifact cleanup alone: the transcript is gone, but this attempt still owns its root.
+			let orphan = "";
+			const discard = vi
+				.spyOn(ArtifactManager.prototype, "discardAttemptStaging")
+				.mockImplementationOnce(async function (this: ArtifactManager) {
+					orphan = path.join(this.dir, "prior.log");
+					await writeFile(orphan, "prior attempt");
+					throw new Error("artifact cleanup failed");
+				});
+			try {
+				const failed = await runSubprocess(options);
+				expect(failed.routing?.terminal).toBe("preflight_exhausted");
+				expect(createCalls).toBe(2);
+				expect(await tree(path.join(root, ".staging"))).toEqual([]);
+				expect(await readFile(orphan, "utf8")).toBe("prior attempt");
+			} finally {
+				discard.mockRestore();
+			}
+			createCalls = 0;
+			result = await runSubprocess(options);
+			expect(await readFile(orphan, "utf8")).toBe("prior attempt");
 			stagingTree = await tree(path.join(root, ".staging"));
 			finalExists = await fileBytes(finalPath).then(value => value !== null);
 		} finally {
@@ -3179,7 +3200,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		const parentDir = path.join(root, "parent");
 		const parent = new ArtifactManager(new ManagedSessionDescendantStore(managedDirectoryRoot(root), parentDir));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("gen8-publication-retire");
+		const staged = await parent.createAttemptStaging("gen8-publication-retire");
 		await staged.save("first", "tool");
 		await staged.save("second", "tool");
 		const parentStore = parent.getManagedStore();
@@ -3296,7 +3317,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		const parentDir = path.join(root, "parent");
 		const parent = new ArtifactManager(new ManagedSessionDescendantStore(managedDirectoryRoot(root), parentDir));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("gen8-rollback-retire");
+		const staged = await parent.createAttemptStaging("gen8-rollback-retire");
 		await staged.save("first", "tool");
 		await staged.save("second", "tool");
 		const nativeResults: native.RecoveryFsRetainedCleanupResult[] = [];
@@ -3341,7 +3362,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			new ManagedSessionDescendantStore(managedDirectoryRoot(successRoot), successDir),
 		);
 		await successParent.save("sibling", "tool");
-		const successStaged = successParent.createAttemptStaging("gen8-rollback-success");
+		const successStaged = await successParent.createAttemptStaging("gen8-rollback-success");
 		await successStaged.save("candidate", "tool");
 		const successNativeResults: native.RecoveryFsRetainedCleanupResult[] = [];
 		const successNativeRemoveSpy = vi

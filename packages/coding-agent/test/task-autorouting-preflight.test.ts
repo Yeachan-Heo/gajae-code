@@ -725,6 +725,79 @@ describe("autorouting preflight contract", () => {
 		});
 	}
 
+	for (const memory of [true, false]) {
+		it(`retires a late issuance after cancellation without blocking the caller (memory=${memory})`, async () => {
+			const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-cancel-open-"));
+			const parent = new ArtifactManager(path.join(root, "artifacts"));
+			const controller = new AbortController();
+			const release = Promise.withResolvers<void>();
+			const retired = Promise.withResolvers<void>();
+			const rename = native.renameNoReplacePathAsync;
+			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (from, to) => {
+				if (path.basename(to) === "cancel-issue") {
+					controller.abort();
+					await release.promise;
+				}
+				return rename(from, to);
+			});
+			const discard = ArtifactManager.prototype.discardAttemptStaging;
+			const cleanup = spyOn(ArtifactManager.prototype, "discardAttemptStaging").mockImplementation(async function (
+				this: ArtifactManager,
+			) {
+				await discard.call(this);
+				if (memory) retired.resolve();
+			});
+			const close = SessionManager.prototype.close;
+			const closing = spyOn(SessionManager.prototype, "close").mockImplementation(async function (
+				this: SessionManager,
+				...args
+			) {
+				const result = await close.apply(this, args);
+				if (!memory) retired.resolve();
+				return result;
+			});
+			try {
+				const model = {
+					provider: "test",
+					id: "model",
+					name: "model",
+					api: "openai-completions",
+					contextWindow: 128_000,
+					maxTokens: 4096,
+					input: [],
+				};
+				const result = await runSubprocessOnce({
+					cwd: root,
+					agent,
+					task: "cancel",
+					assignment: "cancel",
+					index: 0,
+					id: "cancel",
+					modelOverride: ["test/model"],
+					settings: Settings.isolated(),
+					modelRegistry: { authStorage: {}, getAvailable: () => [model], getApiKey: async () => "key" } as never,
+					preflightDurable: true,
+					autoroutingAttemptId: "cancel-issue",
+					signal: controller.signal,
+					parentArtifactManager: parent,
+					sessionFile: memory ? undefined : path.join(root, "candidate.jsonl"),
+				});
+				expect(result.aborted, result.error).toBe(true);
+				expect(cleanup).not.toHaveBeenCalled();
+				release.resolve();
+				await retired.promise;
+				expect(cleanup).toHaveBeenCalledTimes(1);
+				expect(await readdir(path.join(parent.dir, ".staging"))).toEqual([]);
+				if (!memory) expect(await readdir(path.join(root, ".staging"))).toEqual([]);
+			} finally {
+				release.resolve();
+				closing.mockRestore();
+				cleanup.mockRestore();
+				hook.mockRestore();
+			}
+		});
+	}
+
 	it("fails closed to terminal when the pre-fence discard cleanup itself fails", async () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-real-preflight-discard-"));
 		const finalPath = path.join(root, "candidate.jsonl");
@@ -768,12 +841,18 @@ describe("autorouting preflight contract", () => {
 					getApiKey: async () => "key",
 				} as never,
 				preflightDurable: true,
-				autoroutingAttemptId: "discard-cleanup",
+				autoroutingAttemptId: "explicit-attempt",
 				sessionFile: finalPath,
 			});
 			expect(result.preflightFenceCrossed).toBe(false);
 			expect(result.preflightFailure).toEqual({ kind: "local", op: "preflight_validation", transient: false });
 			expect(result.error ?? "").toContain("Cleanup failure");
+			// The explicit attempt name is independent of the public job ID and stays exclusively owned.
+			const parent = new ArtifactManager(path.join(root, "candidate"));
+			const prior = path.join(parent.dir, ".staging", "explicit-attempt", "prior.log");
+			await writeFile(prior, "prior attempt");
+			await expect(parent.createAttemptStaging("explicit-attempt")).rejects.toThrow("unmapped_staged_artifact");
+			expect(await readFile(prior, "utf8")).toBe("prior attempt");
 		} finally {
 			discardSpy.mockRestore();
 			bootstrapSpy.mockRestore();
@@ -1033,7 +1112,7 @@ describe("autorouting preflight contract", () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-artifact-ledger-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("attempt");
+		const staged = await parent.createAttemptStaging("attempt");
 		const oldId = await staged.save("candidate", "tool");
 		const map = await parent.commitAttemptStaging(staged, "attempt");
 		expect(map.get(String(oldId))).toBe("1");
@@ -1167,7 +1246,7 @@ describe("autorouting preflight contract", () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-reservation-failure-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("reservation");
+		const staged = await parent.createAttemptStaging("reservation");
 		await staged.save("candidate", "tool");
 		const before = { tree: await snapshotTree(parent.dir, true), ids: parent.getAllocatedIds() };
 		(staged as unknown as { listFiles: () => Promise<string[]> }).listFiles = async () => {
@@ -1210,7 +1289,7 @@ describe("autorouting preflight contract", () => {
 			const parentStore = parent.getManagedStore();
 			if (!parentStore) throw new Error("managed parent artifact store unavailable");
 			await parent.save("sibling", "tool");
-			const staged = parent.createAttemptStaging("managed-reservation");
+			const staged = await parent.createAttemptStaging("managed-reservation");
 			const candidateId = await staged.save("candidate", "tool");
 			const before = { ids: parent.getAllocatedIds() };
 			(staged as unknown as { listFiles: () => Promise<string[]> }).listFiles = async () => {
@@ -1512,7 +1591,7 @@ describe("managed staged publication certainty", () => {
 		manager.appendSessionInit({ systemPrompt: "test", task: "double-root", tools: [] });
 		// Simulate the double-adoption the executor guard now prevents: a staging root
 		// for a different attempt replaces the publication's own root.
-		const foreignStaging = ctx.parentArtifacts.createAttemptStaging("attempt-foreign");
+		const foreignStaging = await ctx.parentArtifacts.createAttemptStaging("attempt-foreign");
 		manager.adoptArtifactManager(foreignStaging, ctx.parentArtifacts);
 		await expect(manager.commitStagedNestedManaged()).rejects.toThrow(/does not match the staged attempt/);
 		// The pre-fence discard path must fail closed the same way (surfaced through its

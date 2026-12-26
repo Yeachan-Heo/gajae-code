@@ -17,6 +17,7 @@ import {
 	type NativeDirectoryTreeEntry,
 	type NativeDirectoryTreeSnapshot,
 	renameNoReplacePath,
+	renameNoReplacePathAsync,
 	snapshotDirectoryTree,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
@@ -37,6 +38,7 @@ import {
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
 	replaceManagedFileSync,
+	UnreceiptedPublicationError,
 } from "./internal/managed-session-storage";
 import { classifyNativePublishOutcome, mayCleanCurrentStaging } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
@@ -704,7 +706,7 @@ export class ArtifactManager {
 	}
 
 	/** Create an isolated artifact manager rooted below this manager's staging area. */
-	createAttemptStaging(attemptId: string): ArtifactManager {
+	async createAttemptStaging(attemptId: string): Promise<ArtifactManager> {
 		using _write = this.#beginWrite();
 		assertSafeAttemptId(attemptId);
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
@@ -734,7 +736,7 @@ export class ArtifactManager {
 			)
 				throw new Error("unsafe_staged_artifact");
 			try {
-				issued = this.#store.moveTreeNoReplace(temporary, stagingRelativePath, empty);
+				issued = await this.#store.moveTreeNoReplaceAsync(temporary, stagingRelativePath, empty);
 			} catch (error) {
 				if (error instanceof ManagedTreeMoveOutcomeError && error.stagingCleanupSafe) {
 					try {
@@ -760,7 +762,9 @@ export class ArtifactManager {
 				dev: canonicalFileId(initial.dev),
 				ino: canonicalFileId(initial.ino),
 			};
-			const outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, pathRoot.canonicalPath));
+			const outcome = classifyNativePublishOutcome(
+				await renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
+			);
 			if (mayCleanCurrentStaging(outcome)) {
 				// Never remove a reused or populated name. A filesystem without
 				// exact detach support must retain the private directory instead.
@@ -923,7 +927,12 @@ export class ArtifactManager {
 				await this.#publishBytes(await staging.#readAttemptFile(source), name, identity => {
 					published.push({ filename: name, identity });
 				});
-				if (published.length === count) throw new Error("managed_publish_identity_unavailable");
+				if (published.length === count)
+					throw new UnreceiptedPublicationError(
+						name,
+						"committed",
+						new Error("managed_publish_identity_unavailable"),
+					);
 			}
 			try {
 				await staging.#retireAttempt(inventory);
@@ -941,7 +950,9 @@ export class ArtifactManager {
 			if (unremoved.length > 0)
 				throw new AggregateError(
 					[error, new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`)],
-					"Attempt-staging publication failed and rollback left artifacts behind.",
+					error instanceof UnreceiptedPublicationError
+						? `${error.message}; rollback failed for: ${unremoved.join(", ")}`
+						: "Attempt-staging publication failed and rollback left artifacts behind.",
 				);
 			throw error;
 		}
@@ -1131,8 +1142,35 @@ export class ArtifactManager {
 			});
 			if (!removed.ok) throw new Error(removed.code ?? "artifact_staging_cleanup_failed");
 			if (fd !== undefined) {
+				// Unlink changes ctime, and a writer can restore mtime after an
+				// equal-length overwrite. Trust only a stable, complete digest.
+				const before = fsSync.fstatSync(fd, { bigint: true });
+				let digest: string | undefined;
+				if (before.size === BigInt(file.size) && before.mtimeNs === BigInt(file.mtimeNs)) {
+					try {
+						const hash = createHash("sha256");
+						const size = Number(before.size);
+						const chunk = Buffer.allocUnsafe(Math.min(size, 64 * 1024));
+						let offset = 0;
+						while (offset < size) {
+							const length = Math.min(chunk.length, size - offset);
+							if (fsSync.readSync(fd, chunk, 0, length, offset) !== length) break;
+							hash.update(chunk.subarray(0, length));
+							offset += length;
+						}
+						if (BigInt(offset) === before.size) digest = hash.digest("hex");
+					} catch (error) {
+						logger.warn("Recovering unverifiable artifact", { pathname, error: String(error) });
+					}
+				}
 				const after = fsSync.fstatSync(fd, { bigint: true });
-				if (after.size !== BigInt(file.size) || after.mtimeNs !== BigInt(file.mtimeNs)) {
+				if (
+					!digest ||
+					digest !== file.sha256 ||
+					after.size !== before.size ||
+					after.mtimeNs !== before.mtimeNs ||
+					after.ctimeNs !== before.ctimeNs
+				) {
 					// A new writer may already own pathname. Secure the late bytes
 					// independently before trying to restore their original name.
 					const retained = path.join(detached, `.recovered-${randomUUID()}`);

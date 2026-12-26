@@ -1828,7 +1828,7 @@ describe("/fresh-audit runtime", () => {
 	it("keeps an attempt usable after a rejected audit append rolls back its body", async () => {
 		const parent = await ctx.sessionManager.ensureArtifactManager();
 		if (!parent) throw new Error("missing parent manager");
-		const attempt = parent.createAttemptStaging("audit-rollback");
+		const attempt = await parent.createAttemptStaging("audit-rollback");
 		ctx.sessionManager.adoptArtifactManager(attempt, parent);
 		const append = vi.spyOn(ctx.sessionManager, "appendCustomEntry").mockImplementationOnce(() => {
 			throw new Error("audit append rejected");
