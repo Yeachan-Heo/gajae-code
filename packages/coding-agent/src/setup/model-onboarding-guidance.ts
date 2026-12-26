@@ -1,4 +1,5 @@
 import { formatProviderCredentialHint } from "@gajae-code/ai/stream";
+import { markLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
 import { MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
 
 export { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
@@ -94,6 +95,7 @@ export class ModelUnavailableError extends Error {
 			`Provider configuration changed. Model ${model.provider}/${model.id} is no longer available with the current configuration. Choose the model again.`,
 		);
 		this.name = "ModelUnavailableError";
+		markLocalDispatchRefusalError(this);
 		markLocalModelRefusal(this);
 	}
 }

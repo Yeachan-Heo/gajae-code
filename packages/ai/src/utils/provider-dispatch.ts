@@ -1,9 +1,10 @@
-import { MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
+import { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
 import type { Api, AssistantMessage, FetchImpl, ProviderDispatch, StreamOptions } from "../types";
 
 export type ProviderDispatchCallback = NonNullable<StreamOptions["onProviderDispatch"]>;
 
 const dispatchRefusalErrors = new WeakSet<object>();
+const localDispatchRefusalMessages = new WeakSet<object>();
 
 function detachedBody(body: RequestInit["body"]): string | Uint8Array | undefined {
 	if (typeof body === "string") return body;
@@ -36,30 +37,35 @@ export function localDispatchRefusalMessage(error: unknown): string {
 }
 
 export function isLocalDispatchRefusalError(error: unknown): boolean {
-	if (typeof error !== "object" || error === null) return false;
-	if (dispatchRefusalErrors.has(error)) return true;
-	try {
-		return (error as { errorKind?: unknown }).errorKind === "local_dispatch_refusal";
-	} catch {
-		return false;
-	}
+	return typeof error === "object" && error !== null && dispatchRefusalErrors.has(error);
 }
 
 export function isLocalDispatchRefusalMessage(message: unknown): boolean {
-	if (typeof message !== "object" || message === null) return false;
-	try {
-		return (message as { errorKind?: unknown }).errorKind === "local_dispatch_refusal";
-	} catch {
-		return false;
-	}
+	return typeof message === "object" && message !== null && localDispatchRefusalMessages.has(message);
+}
+
+export function markLocalDispatchRefusalError(error: object): void {
+	dispatchRefusalErrors.add(error);
 }
 
 export function markLocalDispatchRefusal(output: AssistantMessage, error: unknown): void {
 	if (!isLocalDispatchRefusalError(error)) return;
+	localDispatchRefusalMessages.add(output);
 	output.errorKind = "local_dispatch_refusal";
 	const code = safeLocalErrorCode(error);
 	if (code !== undefined) output.errorCode = code;
 	if (code === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(output);
+}
+
+/**
+ * Carry locally authenticated dispatch-refusal authority onto a rebuilt message.
+ * Unauthenticated provider labels cannot mint authority through this transfer.
+ */
+export function transferLocalDispatchRefusal(source: unknown, destination: object): boolean {
+	if (!isLocalDispatchRefusalMessage(source)) return false;
+	localDispatchRefusalMessages.add(destination);
+	if (isLocalModelRefusal(source)) markLocalModelRefusal(destination);
+	return true;
 }
 
 export function localDispatchRefusalErrorFromMessage(message: {
@@ -72,7 +78,7 @@ export function localDispatchRefusalErrorFromMessage(message: {
 	};
 	error.errorKind = "local_dispatch_refusal";
 	if (message.errorCode !== undefined) error.code = message.errorCode;
-	dispatchRefusalErrors.add(error);
+	markLocalDispatchRefusalError(error);
 	return error;
 }
 

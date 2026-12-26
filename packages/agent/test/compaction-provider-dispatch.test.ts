@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, Model, ProviderDispatch, Usage } from "@gajae-code/ai";
 import * as ai from "@gajae-code/ai";
-import { invokeProviderDispatch, isLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
+import {
+	invokeProviderDispatch,
+	isLocalDispatchRefusalError,
+	markLocalDispatchRefusal,
+	markLocalDispatchRefusalError,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { generateBranchSummary } from "../src/compaction/branch-summarization";
 import { generateHandoff, generateSummary } from "../src/compaction/compaction";
 import type { AgentMessage } from "../src/types";
@@ -54,6 +59,14 @@ function localRefusalResponse(): AssistantMessage {
 	};
 }
 
+function authenticatedLocalRefusalResponse(): AssistantMessage {
+	const response = localRefusalResponse();
+	const error = Object.assign(new Error("Provider configuration changed."), { code: "model_unavailable" });
+	markLocalDispatchRefusalError(error);
+	markLocalDispatchRefusal(response, error);
+	return response;
+}
+
 const message: AgentMessage = { role: "user", content: "hello", timestamp: 1 };
 
 afterEach(() => {
@@ -66,7 +79,7 @@ describe("compaction provider dispatch forwarding", () => {
 		let seen: unknown;
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
 			seen = options?.onProviderDispatch;
-			return localRefusalResponse();
+			return authenticatedLocalRefusalResponse();
 		});
 
 		const error = await generateSummary([message], MODEL, 4096, "k", undefined, undefined, undefined, {
@@ -87,7 +100,7 @@ describe("compaction provider dispatch forwarding", () => {
 		let seen: unknown;
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
 			seen = options?.onProviderDispatch;
-			return localRefusalResponse();
+			return authenticatedLocalRefusalResponse();
 		});
 
 		const error = await generateHandoff([message], MODEL, "k", { systemPrompt: [], onProviderDispatch: hook }).catch(
@@ -104,7 +117,7 @@ describe("compaction provider dispatch forwarding", () => {
 		let seen: unknown;
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
 			seen = options?.onProviderDispatch;
-			return localRefusalResponse();
+			return authenticatedLocalRefusalResponse();
 		});
 
 		const error = await generateBranchSummary(
@@ -123,7 +136,7 @@ describe("compaction provider dispatch forwarding", () => {
 		});
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
 			await invokeProviderDispatch(options?.onProviderDispatch, dispatch);
-			return localRefusalResponse();
+			return authenticatedLocalRefusalResponse();
 		});
 
 		const error = await generateSummary([message], MODEL, 4096, "k", undefined, undefined, undefined, {
@@ -132,5 +145,20 @@ describe("compaction provider dispatch forwarding", () => {
 
 		expect(hook).toHaveBeenCalledTimes(1);
 		expect(isLocalDispatchRefusalError(error)).toBe(true);
+	});
+
+	it("treats an unauthenticated local_dispatch_refusal label as an ordinary provider error", async () => {
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(localRefusalResponse());
+
+		const error = await generateSummary([message], MODEL, 4096, "k").catch(caught => caught);
+		expect(error).toMatchObject({ name: "SummarizationProviderError" });
+		expect((error as { errorKind?: string }).errorKind).toBeUndefined();
+		expect(isLocalDispatchRefusalError(error)).toBe(false);
+
+		const branch = await generateBranchSummary(
+			[{ type: "message", id: "m1", parentId: null, timestamp: "1", message }],
+			{ model: MODEL, apiKey: "k" } as never,
+		);
+		expect(branch).toMatchObject({ error: "Provider configuration changed." });
 	});
 });

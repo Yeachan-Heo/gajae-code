@@ -13,6 +13,7 @@
 
 import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai";
 import { isProviderSafetyStopAuthenticated } from "@gajae-code/ai/agent-runtime";
+import { isLocalDispatchRefusalMessage, markLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
 
 export class CompactionCancelledError extends Error {
 	readonly name = "CompactionCancelledError" as const;
@@ -58,8 +59,10 @@ export class SummarizationProviderError extends Error {
 				? response.errorStatus
 				: undefined;
 		this.providerDiagnostic = sanitizeProviderDiagnostic(response.providerDiagnostic);
-		this.errorKind = response.errorKind;
-		this.errorCode = response.errorCode;
+		const localDispatchRefusal = isLocalDispatchRefusalMessage(response);
+		this.errorKind = localDispatchRefusal ? response.errorKind : undefined;
+		this.errorCode = localDispatchRefusal ? response.errorCode : undefined;
+		if (localDispatchRefusal) markLocalDispatchRefusalError(this);
 	}
 }
 

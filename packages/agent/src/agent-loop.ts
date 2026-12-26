@@ -61,7 +61,13 @@ import {
 	unicodeEscapeScalarTag,
 	verifyUnicodeEscapeEvidence,
 } from "@gajae-code/ai/utils/json-parse";
-import { isLocalDispatchRefusalError, safeLocalErrorCode } from "@gajae-code/ai/utils/provider-dispatch";
+import {
+	isLocalDispatchRefusalError,
+	isLocalDispatchRefusalMessage,
+	markLocalDispatchRefusal,
+	safeLocalErrorCode,
+	transferLocalDispatchRefusal,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { requestedToolChoiceLevel } from "@gajae-code/ai/utils/tool-choice-capability";
 import { $credentialEnv, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal, sanitizeText } from "@gajae-code/utils";
 import { markDesignedError } from "@gajae-code/utils/error-classification";
@@ -859,7 +865,7 @@ function isManagedProviderSafetyStopAuthenticated(value: unknown): boolean {
 function managedRetryableFailure(failure: unknown, transaction?: ManagedAttemptTransaction): boolean {
 	// A locally refused dispatch is terminal: retrying would resend against the
 	// configuration the boundary just rejected.
-	if (managedProperty(failure, "errorKind") === "local_dispatch_refusal") return false;
+	if (isLocalDispatchRefusalError(failure) || isLocalDispatchRefusalMessage(failure)) return false;
 	// The provider already executed tool calls in this attempt; a replay would
 	// repeat their side effects, and the attempt was published live.
 	if (transaction?.providerExecuted || managedMessageHasProviderResolvedToolCall(failure)) return false;
@@ -1127,7 +1133,10 @@ function managedFailureMessage(error: unknown, config: AgentLoopConfig): Assista
 		...(localDispatchRefusal ?? localDiagnostic ?? {}),
 		timestamp: Date.now(),
 	};
-	if (localDispatchRefusal && localDispatchCode === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(failure);
+	if (localDispatchRefusal) {
+		markLocalDispatchRefusal(failure, error);
+		if (localDispatchCode === MODEL_UNAVAILABLE_CODE) markLocalModelRefusal(failure);
+	}
 	return failure;
 }
 
@@ -2649,8 +2658,12 @@ function managedAssistantShell(
 	// stop terminal and to render the manual model-switch hint. Read only the
 	// closed literal, and only on an errored assistant turn; local diagnostic
 	// kinds remain runtime-owned and are never copied from provider data.
-	const errorKind =
-		stopReason === "error" && managedProperty(source, "errorKind") === "provider_safety_stop"
+	const authenticatedLocalDispatchRefusal =
+		stopReason === "error" &&
+		(isLocalDispatchRefusalMessage(value) || (source !== value && isLocalDispatchRefusalMessage(source)));
+	const errorKind = authenticatedLocalDispatchRefusal
+		? ("local_dispatch_refusal" as const)
+		: stopReason === "error" && managedProperty(source, "errorKind") === "provider_safety_stop"
 			? ("provider_safety_stop" as const)
 			: stopReason === "error" &&
 					((typeof value === "object" && value !== null && managedLocalEmptyResponses.has(value)) ||
@@ -2704,6 +2717,10 @@ function managedAssistantShell(
 		if (typeof value === "object" && value !== null) managedProviderSafetyStops.delete(value);
 	}
 	if (errorKind === "local_empty_response") managedLocalEmptyResponses.add(rebuilt);
+	if (authenticatedLocalDispatchRefusal) {
+		transferLocalDispatchRefusal(value, rebuilt);
+		if (source !== value) transferLocalDispatchRefusal(source, rebuilt);
+	}
 	return rebuilt;
 }
 
@@ -3233,6 +3250,33 @@ function managedMessageHasProviderResolvedToolCall(message: unknown): boolean {
 	const content = managedProperty(message, "content");
 	if (!Array.isArray(content)) return false;
 	return content.some(block => typeof block === "object" && block !== null && isProviderResolvedToolCall(block));
+}
+
+/**
+ * Carry authenticated local-dispatch-refusal authority across a staged event
+ * snapshot. Only a source already marked in AI's private WeakSet transfers it;
+ * shape labels copied by structuredClone cannot mint authority.
+ */
+function transferAssistantEventRefusalAuthority(source: AgentEvent, destination: AgentEvent): void {
+	if (source === destination) return;
+	if (
+		"message" in source &&
+		"message" in destination &&
+		source.message.role === "assistant" &&
+		destination.message.role === "assistant"
+	) {
+		transferLocalDispatchRefusal(source.message, destination.message);
+	}
+	if (source.type === "agent_end" && destination.type === "agent_end") {
+		const count = Math.min(source.messages.length, destination.messages.length);
+		for (let index = 0; index < count; index += 1) {
+			const sourceMessage = source.messages[index];
+			const destinationMessage = destination.messages[index];
+			if (sourceMessage?.role === "assistant" && destinationMessage?.role === "assistant") {
+				transferLocalDispatchRefusal(sourceMessage, destinationMessage);
+			}
+		}
+	}
 }
 
 type AssistantMessageEventConsumer = Pick<
@@ -3806,6 +3850,7 @@ class ManagedAttemptTransaction {
 				this.discard();
 				throw new ManagedAttemptSnapshotError("staging.losslessSnapshot");
 			}
+			transferAssistantEventRefusalAuthority(snapshot, detached);
 			const detachedBytes = managedSnapshotJsonByteLength(detached);
 			if (detachedBytes === undefined) {
 				this.discard();
@@ -3900,6 +3945,7 @@ class ManagedAttemptTransaction {
 			// snapshot or undercount the retained bytes.
 			bytes = detailed.jsonBytes;
 		}
+		transferAssistantEventRefusalAuthority(repaired, snapshot);
 		if (bytes === undefined) {
 			// The sanitizer's output is total (detached, JSON-safe), so this is
 			// unreachable unless the sanitizer itself regresses. Fail as a
@@ -3998,6 +4044,7 @@ class ManagedAttemptTransaction {
 				value,
 			);
 			restoreProviderResolvedMarkers(managedProperty(snapshot, "content") as AssistantMessage["content"], value);
+			transferLocalDispatchRefusal(value, snapshot);
 		}
 		return snapshot;
 	}

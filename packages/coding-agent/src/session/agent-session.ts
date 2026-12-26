@@ -177,6 +177,7 @@ import {
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import {
 	isLocalDispatchRefusalError,
+	isLocalDispatchRefusalMessage,
 	localDispatchRefusalErrorFromMessage,
 } from "@gajae-code/ai/utils/provider-dispatch";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
@@ -35281,7 +35282,7 @@ export class AgentSession {
 	}
 
 	#isRetryableError(message: AssistantMessage): boolean {
-		if (message.stopReason === "error" && message.errorKind === "local_dispatch_refusal") return false;
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return false;
 		if (isTerminalCodexProviderFailure(message)) return false;
 		if (this.#isTerminalProviderFirstEventTimeout(message)) return false;
 		if (message.errorMessage?.startsWith("Model fallback chain exhausted;")) return false;
@@ -35443,7 +35444,7 @@ export class AgentSession {
 	#classifyErrorForRetry(message: AssistantMessage): RetryErrorClassification {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return "terminal";
 		if (message.stopReason !== "error") return "none";
-		if (message.errorKind === "local_dispatch_refusal") return "terminal";
+		if (isLocalDispatchRefusalMessage(message)) return "terminal";
 		if (message.errorKind === "provider_safety_stop") return "terminal";
 		// A decode loop is deterministic for the submitted context: replaying the
 		// identical conversation re-trips the guard and re-bills the full context.
@@ -36212,7 +36213,7 @@ export class AgentSession {
 		// disable the terminal-403 guard in `#markFailedCredential`.
 	): FallbackTrigger | undefined {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return undefined;
-		if (message.stopReason === "error" && message.errorKind === "local_dispatch_refusal") return undefined;
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return undefined;
 		if (message.stopReason === "error" && message.errorKind === "provider_safety_stop") return undefined;
 		if (classifyContextOverflow(message, transportFailure, this.model?.contextWindow ?? 0)) return undefined;
 		const transport = classifyFallbackTrigger(transportFailure ?? { status: message.errorStatus });
@@ -36848,7 +36849,7 @@ export class AgentSession {
 			this.settings.has("retry.maxRetries") ||
 			this.settings.has("retry.baseDelayMs") ||
 			this.settings.has("retry.maxDelayMs");
-		if (message.stopReason === "error" && message.errorKind === "local_dispatch_refusal") {
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) {
 			return managedOutcome ? { type: "terminal", terminal: { stopReason: "error", messages: [message] } } : false;
 		}
 		const classification = this.#classifyErrorForRetry(message);

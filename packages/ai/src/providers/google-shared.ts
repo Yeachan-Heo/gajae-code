@@ -28,6 +28,7 @@ import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
+import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
 import { normalizeSchemaForCCA, normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { GeminiHeaderRunawayError, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
 import {
@@ -977,11 +978,24 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				options.toolChoice !== "auto" &&
 				options.toolChoice !== "none";
 			const fetchImpl = plan.fetch ?? options?.fetch ?? (globalThis.fetch.bind(globalThis) as FetchImpl);
+			const requestHeaders = {
+				...plan.headers,
+				"Content-Type": "application/json",
+				Accept: "text/event-stream",
+			};
 			options?.onStreamCreated?.();
+			const serializedBody = JSON.stringify(wireBody);
+			await invokeProviderDispatch(options?.onProviderDispatch, {
+				api: model.api,
+				url: plan.url,
+				method: "POST",
+				headers: new Headers(requestHeaders),
+				body: serializedBody,
+			});
 			let response = await fetchImpl(plan.url, {
 				method: "POST",
-				headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
-				body: JSON.stringify(wireBody),
+				headers: requestHeaders,
+				body: serializedBody,
 				signal: options?.signal,
 			});
 			if (!response.ok && sentForcedToolChoice) {
@@ -1024,10 +1038,18 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					rawRequestDump = { ...rawRequestDump, body: params };
 					wireBody = paramsToWireBody(params);
 					options?.onStreamCreated?.();
+					const retryBody = JSON.stringify(wireBody);
+					await invokeProviderDispatch(options?.onProviderDispatch, {
+						api: model.api,
+						url: plan.url,
+						method: "POST",
+						headers: new Headers(requestHeaders),
+						body: retryBody,
+					});
 					response = await fetchImpl(plan.url, {
 						method: "POST",
-						headers: { ...plan.headers, "Content-Type": "application/json", Accept: "text/event-stream" },
-						body: JSON.stringify(wireBody),
+						headers: requestHeaders,
+						body: retryBody,
 						signal: options?.signal,
 					});
 				} else {
@@ -1102,6 +1124,7 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 				}
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+			markLocalDispatchRefusal(output, error);
 			// Detect Gemini header runaway error and set error code for terminal classification.
 			if (error instanceof GeminiHeaderRunawayError) {
 				output.errorCode = error.errorCode;

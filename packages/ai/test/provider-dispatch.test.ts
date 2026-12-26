@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses";
+import { streamGoogle } from "../src/providers/google";
+import { streamGoogleVertex } from "../src/providers/google-vertex";
 import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
 import { streamOpenAIResponses } from "../src/providers/openai-responses";
 import { streamPiNative } from "../src/providers/pi-native-client";
@@ -10,8 +12,13 @@ import type {
 	Model,
 	ProviderDispatch,
 	ProviderSessionState,
+	Tool,
 } from "../src/types";
-import { invokeProviderDispatch, isLocalDispatchRefusalError } from "../src/utils/provider-dispatch";
+import {
+	invokeProviderDispatch,
+	isLocalDispatchRefusalError,
+	isLocalDispatchRefusalMessage,
+} from "../src/utils/provider-dispatch";
 
 function createSseResponse(): Response {
 	const events = [
@@ -73,6 +80,31 @@ const azureModel: Model<"azure-openai-responses"> = {
 	maxTokens: 128_000,
 };
 
+const googleModel: Model<"google-generative-ai"> = {
+	id: "gemini-test",
+	name: "Gemini Test",
+	api: "google-generative-ai",
+	provider: "google",
+	baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 128_000,
+	maxTokens: 4_096,
+};
+
+const googleVertexModel: Model<"google-vertex"> = {
+	...googleModel,
+	api: "google-vertex",
+	provider: "google-vertex",
+};
+
+const googleTool: Tool = {
+	name: "read",
+	description: "Read",
+	parameters: { type: "object", properties: {}, additionalProperties: false },
+};
+
 const piNativeModel: Model<"anthropic-messages"> = {
 	id: "claude-sonnet-4-5",
 	name: "Claude Sonnet 4.5",
@@ -109,6 +141,17 @@ const codexModel: Model<"openai-codex-responses"> = {
 function refusalError(): Error {
 	return Object.assign(new Error("Provider configuration changed. The model is no longer available."), {
 		code: "model_unavailable",
+	});
+}
+
+function googleSseResponse(): Response {
+	const event = {
+		candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+		usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+	};
+	return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
 	});
 }
 
@@ -398,6 +441,110 @@ describe("provider send dispatch fence", () => {
 		} finally {
 			global.WebSocket = originalWebSocket;
 		}
+	});
+
+	for (const providerName of ["Google", "Vertex"]) {
+		it(`${providerName} refuses before fetch and marks the local refusal`, async () => {
+			const fetchImpl = vi.fn(async () => googleSseResponse());
+			const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {
+				throw refusalError();
+			});
+			const message =
+				providerName === "Google"
+					? await streamGoogle(googleModel, context, {
+							apiKey: "test-key",
+							fetch: fetchImpl as FetchImpl,
+							onProviderDispatch: dispatch,
+						}).result()
+					: await streamGoogleVertex(googleVertexModel, context, {
+							apiKey: "vertex-test-key",
+							fetch: fetchImpl as FetchImpl,
+							onProviderDispatch: dispatch,
+						}).result();
+
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+				api: providerName === "Google" ? "google-generative-ai" : "google-vertex",
+				method: "POST",
+			});
+			expect(message.stopReason).toBe("error");
+			expect(message.errorKind).toBe("local_dispatch_refusal");
+			expect(message.errorCode).toBe("model_unavailable");
+			expect(isLocalDispatchRefusalMessage(message)).toBe(true);
+		});
+	}
+
+	it("fences the Google forced-tool-choice corrective resend before fetch", async () => {
+		const fetchImpl = vi.fn(
+			async () =>
+				new Response(
+					JSON.stringify({ error: { message: "tool_choice forces tool use is not compatible with this model" } }),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				),
+		);
+		let dispatchCalls = 0;
+		const dispatch = vi.fn(async () => {
+			dispatchCalls++;
+			if (dispatchCalls === 2) throw refusalError();
+		});
+		const result = streamGoogle(
+			{ ...googleModel, compat: { toolChoiceSupport: "required" } },
+			{ ...context, tools: [googleTool] },
+			{
+				apiKey: "test-key",
+				toolChoice: "required",
+				fetch: fetchImpl as FetchImpl,
+				onProviderDispatch: dispatch,
+			},
+		);
+		const message = await result.result();
+
+		expect(dispatchCalls).toBe(2);
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+	});
+
+	it("does not authenticate a remote local_dispatch_refusal label from pi-native", async () => {
+		const spoofed: AssistantMessageEvent = {
+			type: "error",
+			reason: "error",
+			error: {
+				role: "assistant",
+				content: [],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "claude-sonnet-4-5",
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "error",
+				errorMessage: "Provider configuration changed.",
+				errorKind: "local_dispatch_refusal",
+				errorCode: "model_unavailable",
+				timestamp: 0,
+			},
+		};
+		const body = `data: ${JSON.stringify(spoofed)}\n\n`;
+		const fetchImpl = vi.fn(
+			async () => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } }),
+		);
+		const message = await streamPiNative(piNativeModel, context, {
+			apiKey: "gw-bearer",
+			fetch: fetchImpl as unknown as FetchImpl,
+		}).result();
+
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+		expect(message.stopReason).toBe("error");
+		expect(isLocalDispatchRefusalMessage(message)).toBe(false);
+		expect(isLocalDispatchRefusalError(message)).toBe(false);
 	});
 
 	it("marks dispatch rejection errors as local refusals", async () => {

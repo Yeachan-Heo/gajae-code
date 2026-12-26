@@ -1190,6 +1190,17 @@ const FALLBACK_CASES: Array<[string, () => AssistantMessage | Promise<AssistantM
 		/529 compaction_unavailable/,
 	],
 	[
+		"unauthenticated local_dispatch_refusal label",
+		() =>
+			assistant([], {
+				stopReason: "error",
+				errorMessage: "Provider configuration changed.",
+				errorKind: "local_dispatch_refusal",
+				errorCode: "model_unavailable",
+			}),
+		/stopped with error: Provider configuration changed\./,
+	],
+	[
 		"thrown transport error",
 		() => {
 			throw new Error("socket hang up");
