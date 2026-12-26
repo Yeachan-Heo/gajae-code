@@ -1,0 +1,201 @@
+import { describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
+import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { wrapUntrustedContent } from "@gajae-code/coding-agent/session/messages";
+import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
+
+const secret = "persistence-test-secret-value";
+const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix-private-end TAIL`);
+const image = { type: "image", data: "YWJj", mimeType: "image/png" } as const;
+
+test("failed spill masks dense nested secrets, suffixes and bridged overlaps before cutting", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-excerpt-secrets-"));
+	const settings = Settings.isolated({
+		"secrets.enabled": true,
+		"tools.artifactSpillThreshold": 256,
+		"tools.maxInlineResultBytes": 1,
+	});
+	const project = vi.spyOn(settings, "getCwd").mockReturnValue(cwd);
+	const agent = vi.spyOn(settings, "getAgentDir").mockReturnValue(path.join(cwd, "agent"));
+	const manager = SessionManager.inMemory();
+	const save = vi.spyOn(manager, "saveArtifact").mockRejectedValue(new Error("offline"));
+	try {
+		const secrets = Array.from({ length: 600 }, (_, i) => "a".repeat(i + 1));
+		// xy is inherited at the nonterminal zxy; bcdef bridges bc and de.
+		secrets.push("xy", "zxyq", "bc", "de", "bcdef", "한글한");
+		await Bun.write(
+			path.join(cwd, ".gjc", "secrets.yml"),
+			secrets.map(value => `- type: plain\n  content: "${value}"`).join("\n"),
+		);
+		const text = `${"a".repeat(262145)}|zxy|bcdef|bcde|한글한글한`;
+		const tool = wrapToolWithMetaNotice({
+			name: "probe",
+			description: "",
+			parameters: {},
+			execute: async () => ({ content: [{ type: "text", text }] }),
+		} as unknown as AgentTool);
+		const result = await tool.execute("call", {}, undefined, undefined, {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as AgentToolContext);
+		expect(save.mock.calls).toEqual([[text, "probe"]]);
+		const block = result.content[0];
+		if (block.type !== "text") throw new Error("Missing text excerpt");
+		expect(block.text).toStartWith("[REDACTED]|z[REDACTED]|[REDACTED]|[REDACTED][REDACTED]|[REDACTED]");
+		expect(block.text).toContain("Artifact storage failed");
+		expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(1024);
+	} finally {
+		save.mockRestore();
+		agent.mockRestore();
+		project.mockRestore();
+		await manager.close();
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"keeps cancellation and a bounded excerpt when the session directory denies publication",
+	async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-denied-spill-"));
+		const manager = SessionManager.create(process.cwd(), dir);
+		const abort = new AbortController();
+		const execute = vi.fn(async () => {
+			abort.abort();
+			return {
+				content: [{ type: "text", text: "output".repeat(4000) }],
+				isError: true,
+				details: { cancelled: true },
+			};
+		});
+		const tool = wrapToolWithMetaNotice({
+			name: "probe",
+			description: "",
+			parameters: {},
+			execute,
+		} as unknown as AgentTool);
+		try {
+			await manager.ensureOnDisk();
+			const root = manager.getArtifactsDir();
+			if (!root) throw new Error("missing artifact root");
+			await fs.mkdir(root, { recursive: true, mode: 0o700 });
+			// Deny traversal above the artifact directory, which the writer itself can secure.
+			await fs.chmod(dir, 0o000);
+			try {
+				await expect(fs.writeFile(path.join(root, "probe"), "denied")).rejects.toMatchObject({ code: "EACCES" });
+				const save = vi.spyOn(manager, "saveArtifact");
+				try {
+					const result = await tool.execute("call", {}, abort.signal, undefined, {
+						settings: Settings.isolated({ "tools.artifactSpillThreshold": 1, "tools.maxInlineResultBytes": 1 }),
+						sessionManager: createReadonlySessionManager(manager),
+					} as AgentToolContext);
+					expect(execute).toHaveBeenCalledTimes(1);
+					expect(save).toHaveBeenCalledTimes(1);
+					expect(result).toMatchObject({ isError: true, details: { cancelled: true } });
+					const block = result.content[0];
+					if (block.type !== "text") throw new Error("expected cancellation excerpt");
+					expect(block.text).toContain("Artifact storage failed");
+					expect(block.text).not.toContain("artifact://");
+					expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(1024);
+				} finally {
+					save.mockRestore();
+				}
+			} finally {
+				await fs.chmod(dir, 0o700);
+			}
+		} finally {
+			await manager.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	},
+);
+
+for (const [path, name, cap] of [
+	["threshold", "probe", 0],
+	["backstop", "read", 1],
+	["threshold and backstop", "probe", 1],
+] as const) {
+	describe(`tool output persistence: ${path}`, () => {
+		for (const outcome of ["throw", "reject", "saved", "undefined", "standalone"] as const) {
+			test(outcome, async () => {
+				const original: AgentToolResult = {
+					content: [image, { type: "text", text: full }],
+					isError: outcome === "reject",
+					details: { exitCode: 42, meta: { source: { type: "path", value: "probe.txt" } } },
+				};
+				const execute = vi.fn(async () => original);
+				const tool = wrapToolWithMetaNotice({
+					name,
+					description: "",
+					parameters: {},
+					execute,
+				} as unknown as AgentTool);
+				const manager = SessionManager.inMemory();
+				const save = vi.spyOn(manager, "saveArtifact").mockImplementation(() => {
+					const error = new Error("/private/session artifact://bogus");
+					if (outcome === "throw") throw error;
+					if (outcome === "reject") return Promise.reject(error);
+					return Promise.resolve(outcome === "saved" ? "real-id" : undefined);
+				});
+				const previous = process.env.GJC_PERSISTENCE_TEST_SECRET;
+				const previousLong = process.env.GJC_PERSISTENCE_LONG_SECRET;
+				const previousCross = process.env.GJC_PERSISTENCE_CROSS_SECRET;
+				try {
+					process.env.GJC_PERSISTENCE_TEST_SECRET = secret;
+					process.env.GJC_PERSISTENCE_LONG_SECRET = `${secret}-sensitive-suffix`;
+					process.env.GJC_PERSISTENCE_CROSS_SECRET = "sensitive-suffix-private-end";
+					const result = await tool.execute("call", {}, undefined, undefined, {
+						settings: Settings.isolated({
+							"tools.artifactSpillThreshold": 1,
+							"tools.artifactTailBytes": 2,
+							"tools.artifactHeadBytes": 0,
+							"tools.maxInlineResultBytes": cap,
+							"secrets.enabled": true,
+						}),
+						sessionManager: outcome === "standalone" ? undefined : createReadonlySessionManager(manager),
+					} as AgentToolContext);
+					expect(execute).toHaveBeenCalledTimes(1);
+					expect(result.isError).toBe(original.isError);
+					expect(result.details).toMatchObject(original.details);
+					expect(result.content[0]).toEqual(image);
+					const block = result.content[1];
+					if (block.type !== "text") throw new Error("Missing text excerpt");
+					if (outcome === "standalone" || outcome === "undefined") {
+						expect(result).toEqual(original);
+						expect(save.mock.calls.length).toBe(
+							outcome === "standalone" ? 0 : path === "threshold and backstop" ? 2 : 1,
+						);
+						return;
+					}
+					expect(save.mock.calls).toEqual([[full, name]]);
+					expect(block.text).toStartWith("<untrusted-content>\n");
+					expect(block.text).toContain("TAIL\n</untrusted-content>");
+					if (outcome === "saved") {
+						expect(block.text).toContain("artifact://real-id");
+						expect(result.details?.meta.truncation.outputBytes).toBeLessThanOrEqual((cap || 2) * 1024);
+					} else {
+						expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual((cap || 2) * 1024);
+						expect(block.text).toContain("Artifact storage failed");
+						expect(block.text).toContain("[REDACTED] TAIL");
+						expect(block.text).not.toContain("private-end");
+						expect(result.details?.meta.truncation.artifactId).toBeUndefined();
+						expect(JSON.stringify(result)).not.toMatch(
+							/artifact:\/\/|private\/session|persistence-test-secret-value|sensitive-suffix/,
+						);
+					}
+				} finally {
+					save.mockRestore();
+					if (previous === undefined) delete process.env.GJC_PERSISTENCE_TEST_SECRET;
+					else process.env.GJC_PERSISTENCE_TEST_SECRET = previous;
+					if (previousLong === undefined) delete process.env.GJC_PERSISTENCE_LONG_SECRET;
+					else process.env.GJC_PERSISTENCE_LONG_SECRET = previousLong;
+					if (previousCross === undefined) delete process.env.GJC_PERSISTENCE_CROSS_SECRET;
+					else process.env.GJC_PERSISTENCE_CROSS_SECRET = previousCross;
+				}
+			});
+		}
+	});
+}

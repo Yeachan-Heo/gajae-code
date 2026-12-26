@@ -13,6 +13,7 @@
 
 use std::{
 	collections::{HashMap, HashSet},
+	fmt::Write as _,
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	path::PathBuf,
 	sync::{
@@ -58,6 +59,89 @@ use crate::{
 	query::{REQUEST_FRAME_BYTES, RESPONSE_CEILING_BYTES},
 };
 
+/// Server-side provider credential set accepted as proof of provider
+/// provenance for human-blocked ask replies.
+#[derive(Clone)]
+struct ProviderHumanReplyCredentials {
+	credentials: Vec<String>,
+	/// Monotonic generation incremented on every credential-set replacement.
+	/// Proofs verified under an older generation cannot be installed later.
+	generation:  u64,
+}
+
+impl std::fmt::Debug for ProviderHumanReplyCredentials {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("ProviderHumanReplyCredentials")
+			.field("credentials", &"<redacted>")
+			.field("generation", &self.generation)
+			.finish()
+	}
+}
+
+/// Proof verified against one credential-set generation, awaiting installation
+/// on its connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedProviderProof {
+	credential: String,
+	generation: u64,
+}
+
+fn provider_human_reply_proof(
+	credential: &str,
+	token: &str,
+	connection_id: &str,
+) -> Option<String> {
+	let mut mac = Hmac::<Sha256>::new_from_slice(credential.as_bytes()).ok()?;
+	mac.update(PROVIDER_HUMAN_REPLY_PROOF_DOMAIN.as_bytes());
+	mac.update(b"\0");
+	mac.update(token.as_bytes());
+	mac.update(b"\0");
+	mac.update(connection_id.as_bytes());
+	let mut expected = String::with_capacity(64);
+	for byte in mac.finalize().into_bytes() {
+		let _ = write!(expected, "{byte:02x}");
+	}
+	Some(expected)
+}
+
+impl ProviderHumanReplyCredentials {
+	fn new(credentials: impl IntoIterator<Item = String>) -> Self {
+		Self {
+			credentials: credentials
+				.into_iter()
+				.filter(|credential| !credential.is_empty())
+				.collect(),
+			generation:  0,
+		}
+	}
+
+	fn matching_credential(&self, token: &str, connection_id: &str, proof: &str) -> Option<String> {
+		self.credentials.iter().find_map(|credential| {
+			provider_human_reply_proof(credential, token, connection_id)
+				.is_some_and(|expected| tokens_match(&expected, proof))
+				.then(|| credential.clone())
+		})
+	}
+
+	fn verify_proof(
+		&self,
+		token: &str,
+		connection_id: &str,
+		proof: &str,
+	) -> Option<VerifiedProviderProof> {
+		self
+			.matching_credential(token, connection_id, proof)
+			.map(|credential| VerifiedProviderProof { credential, generation: self.generation })
+	}
+
+	fn contains(&self, credential: &str) -> bool {
+		self
+			.credentials
+			.iter()
+			.any(|candidate| candidate == credential)
+	}
+}
+
 /// Configuration for a per-session notification server.
 #[derive(Debug)]
 pub struct ServerConfig {
@@ -83,6 +167,10 @@ pub struct ServerConfig {
 	/// Enable only when the host handles fenced release and durable
 	/// checkpointing.
 	pub idle_release_v1:    bool,
+	/// Provider credentials accepted as server-side proof of provider
+	/// provenance for human-blocked ask replies. Empty disables provider
+	/// replies.
+	provider_credentials:   ProviderHumanReplyCredentials,
 }
 
 impl ServerConfig {
@@ -90,15 +178,22 @@ impl ServerConfig {
 	#[must_use]
 	pub fn new(session_id: impl Into<String>, token: impl Into<String>) -> Self {
 		Self {
-			session_id:         session_id.into(),
-			token:              token.into(),
-			host:               IpAddr::V4(Ipv4Addr::LOCALHOST),
-			port:               0,
-			resolver_available: true,
-			state_root:         None,
-			forward_replies:    false,
-			idle_release_v1:    false,
+			session_id:           session_id.into(),
+			token:                token.into(),
+			host:                 IpAddr::V4(Ipv4Addr::LOCALHOST),
+			port:                 0,
+			resolver_available:   true,
+			state_root:           None,
+			forward_replies:      false,
+			idle_release_v1:      false,
+			provider_credentials: ProviderHumanReplyCredentials::new([]),
 		}
+	}
+
+	/// Configure provider credentials accepted as server-side proof of provider
+	/// provenance for human-blocked ask replies.
+	pub fn set_provider_human_reply_credentials(&mut self, credentials: Vec<String>) {
+		self.provider_credentials = ProviderHumanReplyCredentials::new(credentials);
 	}
 }
 
@@ -132,6 +227,8 @@ const MAX_QUEUED_DIRECTED_FRAMES: usize = 256;
 /// Diagnostic frame kind used when the response ceiling rejects input before
 /// parsing can safely inspect its envelope.
 const OVERSIZED_DIRECTED_FRAME_KIND: &str = "oversized";
+
+const PROVIDER_HUMAN_REPLY_PROOF_DOMAIN: &str = "gjc-provider-human-reply-v1";
 
 /// Commands serialized through the owning connection task.
 #[derive(Debug)]
@@ -623,6 +720,7 @@ struct Connection {
 	capabilities:           Vec<String>,
 	negotiation:            Negotiation,
 	delivered:              Option<Delivered>,
+	provider_credential:    Option<String>,
 	queued_directed_frames: Arc<AtomicUsize>,
 	tx:                     mpsc::UnboundedSender<DirectCommand>,
 }
@@ -893,12 +991,49 @@ struct ServerState {
 	/// Connection lifecycle notifications for provider lease cleanup.
 	close_tx:             mpsc::UnboundedSender<String>,
 	connections:          Mutex<HashMap<String, Connection>>,
+	provider_credentials: Mutex<ProviderHumanReplyCredentials>,
 	acks:                 Mutex<AckRegistry>,
 	closing:              AtomicBool,
 	/// Buffered last readiness frame, replayed to late-connecting clients so a
 	/// lifecycle control client can wait for readiness deterministically.
 	session_ready:        Mutex<Option<SessionReady>>,
 	connection_sequence:  AtomicU64,
+}
+
+impl ServerState {
+	fn verify_provider_proof(
+		&self,
+		connection_id: &str,
+		proof: &str,
+	) -> Option<VerifiedProviderProof> {
+		self
+			.provider_credentials
+			.lock()
+			.verify_proof(&self.token, connection_id, proof)
+	}
+
+	/// Install a previously verified proof only when it was verified against the
+	/// current credential-set generation. Locks are ordered
+	/// `provider_credentials` then `connections`, matching credential
+	/// replacement.
+	fn install_provider_attestation(
+		&self,
+		connection_id: &str,
+		verified: &VerifiedProviderProof,
+	) -> bool {
+		let provider_credentials = self.provider_credentials.lock();
+		if provider_credentials.generation != verified.generation
+			|| !provider_credentials.contains(&verified.credential)
+		{
+			return false;
+		}
+		let mut connections = self.connections.lock();
+		let Some(connection) = connections.get_mut(connection_id) else {
+			return false;
+		};
+		connection.provider_credential = Some(verified.credential.clone());
+		true
+	}
 }
 
 struct ConnectionCleanup {
@@ -986,6 +1121,30 @@ impl ServerHandle {
 		format!("ws://{}", self.addr)
 	}
 
+	/// Replace provider credentials accepted for human-blocked ask replies while
+	/// the server is running. Connections attested with a removed credential
+	/// lose provider provenance and must re-attest against the current
+	/// credential set.
+	pub fn set_provider_human_reply_credentials(&self, credentials: Vec<String>) {
+		let next = ProviderHumanReplyCredentials::new(credentials);
+		let mut provider_credentials = self.state.provider_credentials.lock();
+		let mut connections = self.state.connections.lock();
+		for connection in connections.values_mut() {
+			if connection
+				.provider_credential
+				.as_deref()
+				.is_some_and(|credential| !next.contains(credential))
+			{
+				connection.provider_credential = None;
+			}
+		}
+		let generation = provider_credentials
+			.generation
+			.checked_add(1)
+			.expect("provider credential generation exhausted");
+		*provider_credentials = ProviderHumanReplyCredentials { generation, ..next };
+	}
+
 	/// Register an `ask` action and queue a connection-local reevaluation for
 	/// every client. Duplicate ids fail closed without reevaluating clients; use
 	/// [`Self::try_register_ask`] to observe the typed failure.
@@ -1002,11 +1161,24 @@ impl ServerHandle {
 		needed: ActionNeeded,
 		repliable: bool,
 	) -> Result<(), ActionRegistrationError> {
+		self.try_register_ask_with_provider_human_reply(needed, repliable, false)
+	}
+
+	pub fn try_register_ask_with_provider_human_reply(
+		&self,
+		needed: ActionNeeded,
+		repliable: bool,
+		requires_provider_human_reply: bool,
+	) -> Result<(), ActionRegistrationError> {
 		self
 			.state
 			.registry
 			.lock()
-			.try_register_ask(needed, repliable)?;
+			.try_register_ask_with_provider_human_reply(
+				needed,
+				repliable,
+				requires_provider_human_reply,
+			)?;
 		self.reevaluate_asks();
 		Ok(())
 	}
@@ -1032,12 +1204,45 @@ impl ServerHandle {
 		)
 	}
 
+	pub fn register_workflow_gate_ask_with_provider_human_reply(
+		&self,
+		needed: ActionNeeded,
+		workflow_gate_id: String,
+		repliable: bool,
+		requires_provider_human_reply: bool,
+	) -> Result<(), WorkflowGateRegistrationError> {
+		self.register_workflow_gate_ask_with_discriminator_and_provider(
+			needed,
+			workflow_gate_id,
+			WorkflowGateWireDiscriminator::ActionNeeded,
+			repliable,
+			requires_provider_human_reply,
+		)
+	}
+
 	pub(crate) fn register_workflow_gate_ask_with_discriminator(
 		&self,
 		needed: ActionNeeded,
 		workflow_gate_id: String,
 		wire_discriminator: WorkflowGateWireDiscriminator,
 		repliable: bool,
+	) -> Result<(), WorkflowGateRegistrationError> {
+		self.register_workflow_gate_ask_with_discriminator_and_provider(
+			needed,
+			workflow_gate_id,
+			wire_discriminator,
+			repliable,
+			false,
+		)
+	}
+
+	pub(crate) fn register_workflow_gate_ask_with_discriminator_and_provider(
+		&self,
+		needed: ActionNeeded,
+		workflow_gate_id: String,
+		wire_discriminator: WorkflowGateWireDiscriminator,
+		repliable: bool,
+		requires_provider_human_reply: bool,
 	) -> Result<(), WorkflowGateRegistrationError> {
 		if workflow_gate_id.is_empty() {
 			return Err(WorkflowGateRegistrationError::EmptyWorkflowGateId);
@@ -1046,11 +1251,12 @@ impl ServerHandle {
 			.state
 			.registry
 			.lock()
-			.try_register_workflow_gate_ask_with_discriminator(
+			.try_register_workflow_gate_ask_with_discriminator_and_provider(
 				needed,
 				workflow_gate_id,
 				wire_discriminator,
 				repliable,
+				requires_provider_human_reply,
 			)
 			.map_err(|error| match error {
 				ActionRegistrationError::ActionIdAlreadyRegistered => {
@@ -2069,6 +2275,7 @@ pub async fn start(config: ServerConfig) -> std::io::Result<ServerHandle> {
 		cap_tx,
 		close_tx,
 		connections: Mutex::new(HashMap::new()),
+		provider_credentials: Mutex::new(config.provider_credentials),
 		acks: Mutex::new(AckRegistry::default()),
 		closing: AtomicBool::new(false),
 		session_ready: Mutex::new(None),
@@ -2322,6 +2529,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 			capabilities:           Vec::new(),
 			negotiation:            Negotiation::AwaitingHello,
 			delivered:              None,
+			provider_credential:    None,
 			queued_directed_frames: Arc::clone(&queued_directed_frames),
 			tx:                     direct_tx.clone(),
 		});
@@ -2641,6 +2849,19 @@ where
 			return true;
 		};
 		let kind = frame.get("type").and_then(serde_json::Value::as_str);
+		if kind == Some("provider_human_reply_attestation") {
+			let claimed_connection = frame
+				.get("connectionId")
+				.and_then(serde_json::Value::as_str);
+			let proof = frame.get("proof").and_then(serde_json::Value::as_str);
+			if claimed_connection == Some(connection_id)
+				&& let Some(proof) = proof
+				&& let Some(verified) = state.verify_provider_proof(connection_id, proof)
+			{
+				state.install_provider_attestation(connection_id, &verified);
+			}
+			return true;
+		}
 		if matches!(kind, Some("inherited_context_install" | "parent_capability_verify")) {
 			// Unsupported requests (including a receiver lost after Hello) are ignored.
 			if state.frame_receiver_taken.load(Ordering::Acquire) {
@@ -2780,27 +3001,44 @@ where
 
 	let authorized = tokens_match(&reply.token, &state.token);
 	let resolver = state.resolver_available.load(Ordering::SeqCst);
-	let delivered = state
-		.connections
-		.lock()
-		.get(connection_id)
-		.filter(|connection| connection.generation == generation)
-		.and_then(|connection| match &connection.delivered {
-			Some(Delivered { identity, presentation: Presentation::Full }) => Some(identity.clone()),
-			_ => None,
-		});
 
 	// Forward mode: accepted replies go to the host, which must settle the exact
 	// claim receipt after resolving the real gate.
 	if let Some(reply_tx) = &state.reply_tx {
-		let classification = state.registry.lock().claim_reply_if_delivered(
-			delivered.as_ref(),
-			&reply,
-			connection_id,
-			generation,
-			authorized,
-			resolver,
-		);
+		// Hold credential and connection locks across registry claim creation so
+		// credential replacement is linearized with reply authorization and the
+		// claim revalidates current provenance instead of a cached boolean.
+		let classification = {
+			let provider_credentials = state.provider_credentials.lock();
+			let connections = state.connections.lock();
+			let connection = connections
+				.get(connection_id)
+				.filter(|connection| connection.generation == generation);
+			let delivered = connection.and_then(|connection| match &connection.delivered {
+				Some(Delivered { identity, presentation: Presentation::Full }) => {
+					Some(identity.clone())
+				},
+				_ => None,
+			});
+			let provider_human_reply = connection.is_some_and(|connection| {
+				connection
+					.provider_credential
+					.as_deref()
+					.is_some_and(|credential| provider_credentials.contains(credential))
+			});
+			state
+				.registry
+				.lock()
+				.claim_reply_if_delivered_with_provider(
+					delivered.as_ref(),
+					&reply,
+					connection_id,
+					generation,
+					authorized,
+					resolver,
+					provider_human_reply,
+				)
+		};
 		return match classification {
 			ClaimOutcome::Forward(claim) => {
 				let receipt_id = claim.reply_receipt_id.clone();
@@ -2823,6 +3061,15 @@ where
 		};
 	}
 
+	let delivered = state
+		.connections
+		.lock()
+		.get(connection_id)
+		.filter(|connection| connection.generation == generation)
+		.and_then(|connection| match &connection.delivered {
+			Some(Delivered { identity, presentation: Presentation::Full }) => Some(identity.clone()),
+			_ => None,
+		});
 	let outcome = state.registry.lock().apply_reply_if_delivered(
 		delivered.as_ref(),
 		&reply,
@@ -3025,6 +3272,13 @@ fn is_v3_frame(text: &str) -> bool {
 	};
 	match value.get("type").and_then(serde_json::Value::as_str) {
 		Some("inherited_context_install") => return valid_context_install(&value),
+		Some("provider_human_reply_attestation") => {
+			return only_keys(&value, &["type", "connectionId", "proof"])
+				&& value
+					.get("connectionId")
+					.is_some_and(serde_json::Value::is_string)
+				&& value.get("proof").is_some_and(serde_json::Value::is_string);
+		},
 		Some("parent_capability_verify") => {
 			return only_keys(&value, &[
 				"type",
@@ -3099,6 +3353,106 @@ mod tests {
 	static PAUSED_TIME_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 	#[tokio::test]
+	async fn replacing_provider_credentials_clears_removed_attestations() {
+		let mut config = ServerConfig::new("s", "secret");
+		config.set_provider_human_reply_credentials(vec!["removed".into(), "shared".into()]);
+		let handle = start(config).await.unwrap();
+		let mut channels = ["removed", "shared"].map(|id| {
+			let (tx, rx) = mpsc::unbounded_channel();
+			handle
+				.state
+				.connections
+				.lock()
+				.insert(id.into(), Connection {
+					generation: id.into(),
+					capabilities: Vec::new(),
+					negotiation: Negotiation::Negotiated,
+					delivered: None,
+					provider_credential: Some(id.into()),
+					queued_directed_frames: Arc::new(AtomicUsize::new(0)),
+					tx,
+				});
+			rx
+		});
+		handle.set_provider_human_reply_credentials(vec!["shared".into()]);
+		let connections = handle.state.connections.lock();
+		let removed = connections.get("removed").unwrap();
+		assert_eq!(removed.provider_credential, None);
+		let shared = connections.get("shared").unwrap();
+		assert_eq!(shared.provider_credential.as_deref(), Some("shared"));
+		drop(connections);
+		channels.iter_mut().for_each(|rx| rx.close());
+		handle.stop_and_wait().await;
+	}
+
+	#[tokio::test]
+	async fn obsolete_verified_proof_after_replacement_cannot_answer_provider_ask() {
+		let mut config = ServerConfig::new("s", "secret");
+		config.forward_replies = true;
+		config.set_provider_human_reply_credentials(vec!["old".into()]);
+		let handle = start(config).await.unwrap();
+		let mut replies = handle.take_reply_receiver().expect("forward receiver");
+		let mut ws = connect(&handle, "secret").await;
+		let connection_id = next_server_hello(&mut ws)
+			.await
+			.connection_id
+			.expect("connection id");
+		wait_for_clients(&handle, 1).await;
+
+		let proof = provider_human_reply_proof("old", "secret", &connection_id).expect("proof");
+		let verified = handle
+			.state
+			.verify_provider_proof(&connection_id, &proof)
+			.expect("proof verifies under old credentials");
+
+		// Replacement lands after proof verification and before attestation
+		// installation: an obsolete proof must not restore removed provenance.
+		handle.set_provider_human_reply_credentials(vec!["new".into()]);
+		assert!(
+			!handle
+				.state
+				.install_provider_attestation(&connection_id, &verified),
+			"proof verified under an obsolete credential generation must not install"
+		);
+		assert_eq!(
+			handle
+				.state
+				.connections
+				.lock()
+				.get(&connection_id)
+				.and_then(|connection| connection.provider_credential.clone()),
+			None
+		);
+
+		handle
+			.try_register_ask_with_provider_human_reply(ask("a1"), true, true)
+			.expect("register ask");
+		assert!(matches!(next_server_msg(&mut ws).await, ServerMessage::ActionNeeded(_)));
+
+		ws.send(Message::Text(
+			serde_json::to_string(&ClientMessage::Reply(Reply {
+				id:              "a1".into(),
+				answer:          ReplyAnswer::Index(0),
+				token:           "secret".into(),
+				idempotency_key: None,
+			}))
+			.unwrap(),
+		))
+		.await
+		.unwrap();
+		assert!(matches!(
+			next_server_msg(&mut ws).await,
+			ServerMessage::ReplyRejected(ReplyRejected { id, reason: RejectReason::Unauthorized })
+				if id == "a1"
+		));
+		assert!(
+			replies.try_recv().is_err(),
+			"stale connection must not claim a provider-human reply"
+		);
+		handle.stop_and_wait().await;
+	}
+
+	#[tokio::test]
 	async fn broadcast_shares_large_message_across_subscribers() {
 		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
 		let mut a = handle.state.tx.subscribe();
@@ -3127,6 +3481,7 @@ mod tests {
 					capabilities: Vec::new(),
 					negotiation: Negotiation::Negotiated,
 					delivered: None,
+					provider_credential: None,
 					queued_directed_frames: Arc::new(AtomicUsize::new(0)),
 					tx,
 				});
@@ -3338,6 +3693,7 @@ mod tests {
 				capabilities: Vec::new(),
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
+				provider_credential: None,
 				queued_directed_frames: Arc::clone(&queued),
 				tx,
 			});
@@ -3439,6 +3795,7 @@ mod tests {
 				capabilities:           Vec::new(),
 				negotiation:            Negotiation::Negotiated,
 				delivered:              None,
+				provider_credential:    None,
 				queued_directed_frames: Arc::clone(&unauthorized_queue),
 				tx:                     unauthorized_tx,
 			});
@@ -3466,6 +3823,7 @@ mod tests {
 				capabilities:           vec![capabilities::TOOL_ACTIVITY_V1.into()],
 				negotiation:            Negotiation::Negotiated,
 				delivered:              None,
+				provider_credential:    None,
 				queued_directed_frames: Arc::clone(&backlog_queue),
 				tx:                     backlog_tx,
 			});
@@ -3682,6 +4040,7 @@ mod tests {
 				capabilities: Vec::new(),
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
+				provider_credential: None,
 				queued_directed_frames: Arc::clone(&queued),
 				tx,
 			});
@@ -3765,6 +4124,7 @@ mod tests {
 				capabilities: Vec::new(),
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
+				provider_credential: None,
 				queued_directed_frames: Arc::clone(&queued),
 				tx,
 			});
@@ -3874,6 +4234,7 @@ mod tests {
 				capabilities: Vec::new(),
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
+				provider_credential: None,
 				queued_directed_frames: Arc::new(AtomicUsize::new(0)),
 				tx,
 			});
@@ -6256,6 +6617,7 @@ mod tests {
 				capabilities: vec![capabilities::ASK_SELECTED_ACK_V1.into()],
 				negotiation: Negotiation::Negotiated,
 				delivered: None,
+				provider_credential: None,
 				queued_directed_frames: Arc::new(AtomicUsize::new(0)),
 				tx,
 			});

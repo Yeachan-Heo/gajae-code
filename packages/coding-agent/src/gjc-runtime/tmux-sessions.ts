@@ -153,7 +153,9 @@ function managedOwnerSupervisorArgv(platform: NodeJS.Platform): string[] {
 	// The macOS pane process must stay the pinned supervisor PID. Bun's cwd `.env`
 	// autoload could reintroduce the malloc variables the pane scrubs and make the
 	// CLI malloc guard re-exec below the pane PID; a compiled binary never loads it.
-	return platform === "darwin" ? [process.execPath, "--no-env-file", entry] : [process.execPath, entry];
+	return platform === "darwin"
+		? [process.execPath, "--config=/dev/null", "--no-env-file", entry]
+		: [process.execPath, entry];
 }
 
 function validManagedLaunchSpec(spec: ManagedTmuxLaunchSpec, platform: NodeJS.Platform): boolean {

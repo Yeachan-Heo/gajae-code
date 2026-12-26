@@ -24,6 +24,8 @@ import { confinedGlob } from "./confine-walk";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
+	assertLocalOnlyReadPaths,
+	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
 	formatPathRelativeToCwd,
 	getActiveCredentialBoundary,
@@ -190,8 +192,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		return untilAborted(signal, async () => {
 			const credentialBoundary = getActiveCredentialBoundary();
 			const formatScopePath = (targetPath: string): string => formatPathRelativeToCwd(targetPath, this.session.cwd);
+			const fetchEnabled = this.session.settings?.get("fetch.enabled") ?? true;
+			assertLocalOnlyReadPaths(paths, fetchEnabled);
 			validateFindPathInputs(paths);
 			const rawPatterns = paths.map(normalizeFindPathInput);
+			assertLocalOnlyReadPaths(rawPatterns, fetchEnabled);
 			const internalRouter = InternalUrlRouter.instance();
 			const normalizedPatterns: string[] = [];
 			for (const rawPattern of rawPatterns) {
@@ -204,6 +209,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				}
 				const resource = await internalRouter.resolve(rawPattern, {
 					cwd: this.session.cwd,
+					settings: this.session.settings,
 					getArtifactsDir: this.session.getArtifactsDir,
 					mcpManager: this.session.getMcpManager?.(),
 					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
@@ -213,9 +219,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				}
 				normalizedPatterns.push(resource.sourcePath);
 			}
+			assertLocalOnlyReadPaths(normalizedPatterns, fetchEnabled);
 			if (normalizedPatterns.some(pattern => pattern.length === 0)) {
 				throw new ToolError("`paths` must contain non-empty globs or paths");
 			}
+			await assertLocalOnlyReadPathsResolved(normalizedPatterns, this.session.cwd, fetchEnabled);
 
 			// Tolerate missing entries in a multi-path call: skip ones whose base
 			// directory is gone, and only error if every entry is missing. Single
@@ -237,6 +245,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			const hasGlob = multiPattern ? true : (parsedPattern?.hasGlob ?? false);
 			const globPattern = multiPattern?.globPattern ?? parsedPattern?.globPattern ?? "**/*";
 			const searchPath = resolveToCwd(multiPattern?.basePath ?? parsedPattern?.basePath ?? ".", this.session.cwd);
+			await assertLocalOnlyReadPathsResolved([searchPath], this.session.cwd, fetchEnabled);
 			await assertRealpathInsideActiveWorkspace(searchPath);
 			const scopePath = multiPattern?.scopePath ?? formatScopePath(searchPath);
 
