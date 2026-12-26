@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -335,7 +335,7 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 				"--run-id",
 				session,
 				"--artifact",
-				"critic v1",
+				"## Verdict\n**OKAY**",
 				"--lane-verdict",
 				"OKAY",
 			],
@@ -471,14 +471,19 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 			).status,
 		).toBe(0);
 		expect((await writeStage("planner", 1, "plan v1")).status).toBe(0);
-		expect((await writeStage("architect", 1, "architect pass 1", ["--lane-verdict", "CLEAR"])).status).toBe(0);
+		expect(
+			(await writeStage("architect", 1, "## Architectural Status\n**CLEAR**", ["--lane-verdict", "CLEAR"])).status,
+		).toBe(0);
 		// Revision in the target ledger opens consensus iteration 2 (fresh lane budget).
 		expect((await writeStage("revision", 2, "revision opener")).status).toBe(0);
 		// Exactly the false PLANNING-STUCK from the issue: this re-review must now pass.
-		const reReview = await writeStage("architect", 2, "architect pass 1 of iteration 2", ["--lane-verdict", "CLEAR"]);
+		const reReview = await writeStage("architect", 2, "## Architectural Status\n**CLEAR**", [
+			"--lane-verdict",
+			"CLEAR",
+		]);
 		expect(reReview.status).toBe(0);
 		expect(reReview.stderr ?? "").not.toMatch(/PLANNING-STUCK/);
-		const critic = await writeStage("critic", 2, "critic pass 1 of iteration 2", ["--lane-verdict", "OKAY"]);
+		const critic = await writeStage("critic", 2, "## Verdict\n**OKAY**", ["--lane-verdict", "OKAY"]);
 		expect(critic.status).toBe(0);
 
 		const dir = runDir(target, session, session);
@@ -738,7 +743,7 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 						stage: "architect",
 						stageN: 1,
 						session,
-						artifact: "architect pass 1",
+						artifact: "## Architectural Status\n**CLEAR**",
 						extra: ["--lane-verdict", "CLEAR"],
 					}),
 					dispatcher,
@@ -751,7 +756,7 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 				stage: "architect",
 				stageN: 2,
 				session,
-				artifact: "architect pass 2 same iteration",
+				artifact: "## Architectural Status\n**CLEAR**",
 				extra: ["--lane-verdict", "CLEAR"],
 			}),
 			dispatcher,
@@ -842,6 +847,165 @@ describe("ralplan --worktree-root explicit target binding (#4693)", () => {
 		expect(write.status).toBe(2);
 		expect(write.stderr ?? "").toMatch(/escapes the invoking cwd/);
 		expect(await pathExists(path.join(runDir(target, session, session), "stage-01-planner.md"))).toBe(false);
+	});
+
+	it("replays an explicit-target artifact on Windows while preserving path confinement", async () => {
+		const session = "wt-artifact-windows";
+		const target = await initRepo("gjc-ralplan-target-");
+		const dispatcher = await initRepo("gjc-ralplan-dispatcher-");
+		const outside = await tempDir("gjc-ralplan-outside-windows-");
+		await fs.writeFile(path.join(outside, "secret.md"), "external bytes\n");
+		expect(
+			(
+				await runNativeRalplanCommand(
+					["--worktree-root", target, "--session-id", session, "windows replay task"],
+					dispatcher,
+				)
+			).status,
+		).toBe(0);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			const planner = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "planner",
+					stageN: 1,
+					session,
+					artifact: "# Plan",
+					extra: ["--json"],
+				}),
+				dispatcher,
+			);
+			expect(planner.status, planner.stderr).toBe(0);
+
+			const escapeResult = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "critic",
+					stageN: 2,
+					session,
+					artifact: path.join(outside, "secret.md"),
+				}),
+				dispatcher,
+			);
+			expect(escapeResult.status).toBe(2);
+			expect(escapeResult.stderr ?? "").toMatch(/escapes the invoking cwd/);
+
+			await fs.symlink(path.join(outside, "secret.md"), path.join(dispatcher, "linked.md"));
+			const symlink = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "critic",
+					stageN: 2,
+					session,
+					artifact: "linked.md",
+				}),
+				dispatcher,
+			);
+			expect(symlink.status).toBe(2);
+			expect(symlink.stderr ?? "").toMatch(/symbolic links are not allowed|failed to read --artifact/);
+
+			const reviewPath = path.join(dispatcher, "review.md");
+			const review = "# Verdict\nOKAY\n# Analysis\nWindows-safe replay\n";
+			await fs.writeFile(reviewPath, review);
+			const replay = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "critic",
+					stageN: 2,
+					session,
+					artifact: "review.md",
+					extra: ["--json"],
+				}),
+				dispatcher,
+			);
+			expect(replay.status, replay.stderr).toBe(0);
+			const receipt = JSON.parse(replay.stdout ?? "{}");
+			expect(receipt).toMatchObject({
+				stage: "critic",
+				stage_n: 2,
+				path: path.join(runDir(target, session, session), "stage-02-critic.md"),
+			});
+			expect(await Bun.file(receipt.path).text()).toContain("Windows-safe replay");
+		} finally {
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
+	});
+
+	it("replays and recovers explicit-target artifacts when /proc is unavailable (macOS)", async () => {
+		const session = "wt-artifact-darwin-recovery";
+		const target = await initRepo("gjc-ralplan-target-");
+		const dispatcher = await initRepo("gjc-ralplan-dispatcher-");
+		expect(
+			(
+				await runNativeRalplanCommand(
+					["--worktree-root", target, "--session-id", session, "darwin replay task"],
+					dispatcher,
+				)
+			).status,
+		).toBe(0);
+		const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+		const originalRealpath = fs.realpath;
+		const procSpy = spyOn(fs, "realpath").mockImplementation((async (
+			file: Parameters<typeof fs.realpath>[0],
+			options?: unknown,
+		) => {
+			if (typeof file === "string" && file.startsWith("/proc/self/fd/")) {
+				throw Object.assign(new Error("ENOENT: no /proc/self/fd on this platform"), { code: "ENOENT" });
+			}
+			return await originalRealpath(file, options as never);
+		}) as typeof fs.realpath);
+		try {
+			Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+			await fs.writeFile(path.join(dispatcher, "plan.md"), "# Plan\nPortable macOS replay\n");
+			const planner = await runNativeRalplanCommand(
+				explicitWriteArgs({
+					worktreeRoot: target,
+					stage: "planner",
+					stageN: 1,
+					session,
+					artifact: "plan.md",
+					extra: ["--json"],
+				}),
+				dispatcher,
+			);
+			expect(planner.status, planner.stderr).toBe(0);
+
+			const artifactPath = path.join(runDir(target, session, session), "stage-02-critic.md");
+			const original = "# Verdict\nOKAY\n# Analysis\nPortable recovery\n";
+			await fs.writeFile(artifactPath, original);
+			const recovery = await runNativeRalplanCommand(
+				[
+					"--write",
+					"--worktree-root",
+					target,
+					"--session-id",
+					session,
+					"--run-id",
+					session,
+					"--stage",
+					"critic",
+					"--stage_n",
+					"2",
+					"--artifact",
+					artifactPath,
+					"--json",
+				],
+				target,
+			);
+			expect(recovery.status, recovery.stderr).toBe(0);
+			expect(JSON.parse(recovery.stdout ?? "{}")).toMatchObject({
+				stage: "critic",
+				stage_n: 2,
+				path: artifactPath,
+				deduplicated: true,
+			});
+			expect(await Bun.file(artifactPath).text()).toBe(original);
+		} finally {
+			procSpy.mockRestore();
+			if (originalPlatform) Object.defineProperty(process, "platform", originalPlatform);
+		}
 	});
 
 	it("renders --worktree-root on the bundled role persistence command", () => {
