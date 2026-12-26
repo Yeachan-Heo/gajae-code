@@ -3116,13 +3116,19 @@ describe("generated JSON schema sync selection", () => {
 			expect(task).toBeDefined();
 			expect(task?.command).toEqual(CHECK_SCHEMAS);
 			expect(task?.cwd).toBeUndefined();
+			const described = (await describeTasks(tasks)).find(entry => entry.key === "check-schemas");
+			expect(described?.native).toBe(true);
 		}
+		const targeted = await planTargetedTasks(["schemas/config.schema.json"], schemaPackages, []);
+		expect(targeted.some(candidate => candidate.key === "native-linux-x64")).toBe(true);
 	});
 
 	test("changing the settings schema alone selects the sync check in both planners", async () => {
 		for (const tasks of await plans([SETTINGS_SCHEMA])) {
 			expect(tasks.find(candidate => candidate.key === "check-schemas")?.command).toEqual(CHECK_SCHEMAS);
 		}
+		const targeted = await planTargetedTasks([SETTINGS_SCHEMA], schemaPackages, []);
+		expect(targeted.some(candidate => candidate.key === "native-linux-x64")).toBe(true);
 	});
 
 	test("an unrelated path never selects the sync check", async () => {
