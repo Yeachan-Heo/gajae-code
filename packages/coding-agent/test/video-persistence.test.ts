@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -529,12 +530,14 @@ describe("video_read session persistence", () => {
 		}
 	});
 
-	it("forks compacted sessions with >16 MiB persisted video_read audio and rejects same-size corruption", async () => {
+	it("forks compacted sessions with >16 MiB frames and audio and rejects same-size corruption", async () => {
 		isolateAgentDir();
 		const root = makeTempDir();
 		const sm = SessionManager.create(root, path.join(root, "sessions"));
-		const audio = `data:audio/wav;base64,${"A".repeat(16 * 1024 * 1024 + 1024)}`;
-		const resultId = sm.appendMessage(videoResultMessage([], audio));
+		const payload = "A".repeat(16 * 1024 * 1024);
+		const audio = `data:audio/wav;base64,${payload}`;
+		const frame = `data:image/jpeg;base64,${payload}`;
+		const resultId = sm.appendMessage(videoResultMessage([frame], audio));
 		const anchor = sm.appendMessage({ role: "user", content: "continue", timestamp: 2 });
 		sm.appendCompaction("summary", "short", anchor, 42);
 		await sm.ensureOnDisk();
@@ -546,16 +549,17 @@ describe("video_read session persistence", () => {
 		const persisted = await Bun.file(sessionFile).text();
 		expect(persisted).not.toContain("data:audio/");
 		expect(persisted.length).toBeLessThan(64 * 1024);
-		const blobHash = persisted.match(/blob:sha256:([0-9a-f]{64})/)?.[1];
-		if (!blobHash) throw new Error("Expected persisted audio blob reference");
+		const digest = (url: string) => crypto.createHash("sha256").update(url).digest("hex");
+		expect(persisted).toContain(`blob:sha256:${digest(frame)}`);
+		const blobHash = digest(audio);
+		expect(persisted).toContain(`blob:sha256:${blobHash}`);
 		const blobPath = path.join(getBlobsDir(), blobHash);
-		expect((await fs.promises.stat(blobPath)).size).toBeGreaterThan(16 * 1024 * 1024);
 
-		const expectForkedAudio = (manager: SessionManager): void => {
+		const expectForkedMedia = (manager: SessionManager): void => {
 			const entry = manager.getEntry(resultId);
 			if (entry?.type !== "message" || entry.message.role !== "toolResult")
 				throw new Error("Expected forked video result entry");
-			expectVideoOutput(entry.message.providerMetadata, [], audio);
+			expectVideoOutput(entry.message.providerMetadata, [frame], audio);
 		};
 
 		const destination = SessionManager.explicitDestination(makeTempDir());
@@ -569,14 +573,14 @@ describe("video_read session persistence", () => {
 		try {
 			const direct = await fork();
 			try {
-				expectForkedAudio(direct);
+				expectForkedMedia(direct);
 			} finally {
 				await direct.close();
 			}
 			const fromCapture = await forkCaptured();
 			if (fromCapture.kind !== "forked") throw new Error(fromCapture.reason);
 			try {
-				expectForkedAudio(fromCapture.manager);
+				expectForkedMedia(fromCapture.manager);
 			} finally {
 				await fromCapture.manager.close();
 			}

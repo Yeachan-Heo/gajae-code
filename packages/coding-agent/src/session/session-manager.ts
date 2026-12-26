@@ -2414,6 +2414,8 @@ const MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES = 4096;
 const MEMORY_GUARD_CHECKPOINT_BLOB_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
 
 const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
+// The frame limit is decoded JPEG bytes; persistence stores the complete data URL.
+const FORK_VIDEO_FRAME_MAX_BYTES = "data:image/jpeg;base64,".length + 4 * Math.ceil(MAX_VIDEO_MEDIA_BYTES / 3);
 
 function collectCheckpointBlobRefs(
 	value: unknown,
@@ -2432,10 +2434,9 @@ function collectCheckpointBlobRefs(
 	if (!value || typeof value !== "object") return refs;
 	if (isRecord(value) && value.kind === "cold_spill") addRef(value.ref);
 	if (isImageBlock(value) && key === TEXT_CONTENT_KEY) addRef(value.data);
-	for (const field of MEDIA_URL_FIELDS) {
-		const ref = mediaUrlFieldValue(value, field);
-		if (ref !== undefined) addRef(ref, field === "audio_url" ? MAX_VIDEO_MEDIA_BYTES : FORK_BLOB_VERIFY_MAX_BYTES);
-	}
+	const videoFrame = key === "frames" && isRecord(value) && Number.isFinite(value.timestamp_seconds);
+	addRef(mediaUrlFieldValue(value, "image_url"), videoFrame ? FORK_VIDEO_FRAME_MAX_BYTES : FORK_BLOB_VERIFY_MAX_BYTES);
+	addRef(mediaUrlFieldValue(value, "audio_url"), MAX_VIDEO_MEDIA_BYTES);
 	for (const [childKey, item] of Object.entries(value as Record<string, unknown>)) {
 		if (childKey === "data" && key !== TEXT_CONTENT_KEY) addRef(item);
 		collectCheckpointBlobRefs(item, refs, childKey);
