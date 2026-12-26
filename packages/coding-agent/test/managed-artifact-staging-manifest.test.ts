@@ -111,6 +111,18 @@ for (const managed of [true, false]) {
 			expect(await parent.save("next", "read")).toBe("1");
 		});
 
+		it("rejects private writer names at issuance but accepts ordinary shared prefixes", async () => {
+			const { parent, attempt, attemptId, root } = await fixture(managed);
+			const staged = attempt();
+			const name = `.gjc-publish-${process.pid}-${crypto.randomUUID()}`;
+			await expect(staged.replaceNamed(name, "x")).rejects.toThrow("unsafe_staged_artifact");
+			await expect(staged.replaceNamedBytes(name, Buffer.from("x"))).rejects.toThrow("unsafe_staged_artifact");
+			await expect(staged.publishNamedNoReplace(name, Buffer.from("x"))).rejects.toThrow("unsafe_staged_artifact");
+			await staged.replaceNamed(".gjc-publish-report", "report");
+			await parent.commitAttemptStaging(staged, attemptId);
+			expect(await Bun.file(path.join(root, ".gjc-publish-report")).text()).toBe("report");
+		});
+
 		for (const suffix of ["replacement", "staging"]) {
 			it(`refuses a displaced writer's private ${suffix} before remapping`, async () => {
 				const { parent, attempt, attemptId, root } = await fixture(managed);

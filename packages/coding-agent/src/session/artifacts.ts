@@ -49,14 +49,13 @@ function sha256(bytes: Uint8Array): string {
 
 // A displaced writer can still be between creating its private file and
 // checking the final publication fence. Such files are never attempt payloads.
+function assertAttemptFilename(name: string): void {
+	if (/^\..+\.[0-9a-f-]{36}\.(?:replacement|staging)$/.test(name) || /^\.gjc-publish-\d+-[0-9a-f-]{36}$/.test(name))
+		throw new Error("unsafe_staged_artifact");
+}
+
 function assertNoPendingAttemptWrites(tree: NativeDirectoryTreeSnapshot): void {
-	for (const { relativePath } of tree.entries) {
-		if (
-			/^\..+\.[0-9a-f-]{36}\.(?:replacement|staging)$/.test(relativePath) ||
-			relativePath.startsWith(".gjc-publish-")
-		)
-			throw new Error("unsafe_staged_artifact");
-	}
+	for (const { relativePath } of tree.entries) assertAttemptFilename(relativePath);
 }
 
 function isSafeFilename(filename: string): boolean {
@@ -352,7 +351,8 @@ export class ArtifactManager {
 	}
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
-		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
+		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
+		if (this.#stagingParent) assertAttemptFilename(filename);
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
@@ -361,7 +361,8 @@ export class ArtifactManager {
 	}
 
 	async replaceNamedBytes(filename: string, bytes: Uint8Array): Promise<void> {
-		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
+		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
+		if (this.#stagingParent) assertAttemptFilename(filename);
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, bytes);
@@ -378,6 +379,7 @@ export class ArtifactManager {
 		if (!isSafeFilename(selectorFilename) || !isSafeFilename(outputFilenamePrefix)) {
 			throw new Error("Unsafe managed output generation");
 		}
+		if (this.#stagingParent) assertAttemptFilename(selectorFilename);
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
@@ -436,7 +438,8 @@ export class ArtifactManager {
 		}
 	}
 	async publishNamedNoReplace(filename: string, bytes: Uint8Array): Promise<void> {
-		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
+		if (!isSafeFilename(filename)) throw new Error("Unsafe named artifact");
+		if (this.#stagingParent) assertAttemptFilename(filename);
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		await this.#publishBytes(bytes, filename);
