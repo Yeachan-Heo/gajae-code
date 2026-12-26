@@ -153,8 +153,7 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		);
 	}
 
-	async function seedRalplanReview(): Promise<void> {
-		const runId = "review-run";
+	async function seedRalplanReview(runId = "review-run"): Promise<void> {
 		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
 		const plan = `Plan the durable recovery contract.\n\n## Accepted Scope\n- recovery projection\n\n## Non-Goals\n- unrelated UI changes\n\n## Acceptance Criteria\n- forced compaction resumes plan review\n`;
 		const artifactPath = path.join(runDir, "stage-01-planner.md");
@@ -284,6 +283,182 @@ describe("AgentSession workflow recovery continuation (#4560)", () => {
 		expect(text).toContain("reconcile-intent");
 		expect(text).not.toContain("run-plan-review");
 		expect(text).toContain("recovery projection");
+	});
+
+	it("recovers a stale Critic receipt after compaction without a retained skill prompt", async () => {
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview();
+		const root = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`);
+		const runDir = path.join(root, "plans", "ralplan", "review-run");
+		const artifactPath = path.join(runDir, "stage-06-critic.md");
+		const artifact = "## Verdict\n**OKAY**\n";
+		await Bun.write(artifactPath, artifact);
+		fs.appendFileSync(
+			path.join(runDir, "index.jsonl"),
+			`${JSON.stringify({ stage: "critic", stage_n: 6, path: artifactPath, sha256: crypto.createHash("sha256").update(artifact).digest("hex") })}\n`,
+		);
+		await Bun.write(
+			path.join(root, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: "review-run",
+				current_phase: "critic",
+				active: true,
+				last_review_verdict: "ITERATE",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 4,
+			}),
+		);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("SKILL.md");
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		expect(text).toContain("workflow-recovery");
+		expect(text).toContain("before any fresh lane spawn");
+		expect(text).toContain("verify its path and SHA-256");
+		expect(text).toContain("--lane-verdict");
+		expect(text).toContain("same run, session, stage and stage_n");
+		expect(text).toContain("stop and report a recovery blocker");
+	});
+
+	async function compactOrphan(runId: string): Promise<{ text: string; artifactPath: string; artifact: string }> {
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview(runId);
+		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
+		const artifactPath = path.join(runDir, "stage-02-critic.md");
+		const artifact = "## Verdict\n**OKAY**\n";
+		await Bun.write(artifactPath, artifact);
+		fs.appendFileSync(path.join(runDir, "index.jsonl"), `${JSON.stringify({ stage: "architect", stage_n: 2 })}\n`);
+		expect(JSON.stringify(session.agent.state.messages)).not.toContain("SKILL.md");
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		return { text: JSON.stringify(promptSpy.mock.calls.at(-1)), artifactPath, artifact };
+	}
+
+	it.each([
+		"review-run",
+		"review's-run",
+		"review&run",
+		"a".repeat(90),
+	])("preserves complete orphan Critic replay for %s", async runId => {
+		const { text, artifactPath, artifact } = await compactOrphan(runId);
+		expect(text).toContain("Recover the unindexed Critic receipt");
+		expect(text).toContain(`GJC_RALPLAN_ARTIFACT set to the exact artifact bytes`);
+		expect(text).not.toContain("GJC_RALPLAN_RUN_ID");
+		expect(text).not.toContain("GJC_SESSION_ID set to");
+		expect(text).toContain(`session ${session.sessionId} and run ${runId}`);
+		expect(text).toContain(crypto.createHash("sha256").update(artifact).digest("hex"));
+		expect(text).toContain("--stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict OKAY --json");
+		expect(text).not.toContain("'\\''");
+		expect(text).not.toContain(`--artifact ${artifactPath}`);
+		expect(text).toContain("Require the returned lane_verdict and reload durable state");
+		expect(text).toContain("stop and report a recovery blocker; do not start a fresh review.");
+	});
+
+	it("blocks rather than clipping replay when XML escaping exceeds the projection limit", async () => {
+		const { text } = await compactOrphan("&".repeat(90));
+		expect(text).toContain("procedure exceeds the safe projection limit");
+		expect(text).not.toContain("gjc ralplan --write");
+	});
+
+	it("preserves complete orphan Architect replay on the default post-compaction path", async () => {
+		const runId = "critic-okay-orphan-architect";
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview(runId);
+		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const criticPath = path.join(runDir, "stage-02-critic.md");
+		await Bun.write(criticPath, criticArtifact);
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		await Bun.write(path.join(runDir, "stage-02-architect.md"), architectArtifact);
+		fs.appendFileSync(
+			path.join(runDir, "index.jsonl"),
+			`${JSON.stringify({
+				stage: "critic",
+				stage_n: 2,
+				path: criticPath,
+				sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+			})}\n`,
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				current_phase: "critic",
+				active: true,
+				last_review_verdict: "OKAY",
+				last_review_verdict_lane: "critic",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		expect(text).toContain("Recover the unindexed Architect receipt");
+		expect(text).toContain(
+			"--stage architect --stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict CLEAR --json",
+		);
+		expect(text).toContain(crypto.createHash("sha256").update(architectArtifact).digest("hex"));
+		expect(text).not.toContain("Critic OKAY requires a matching Architect receipt");
+	});
+
+	it("projects the completed same-pass join when compaction lands after Architect replay", async () => {
+		const runId = "critic-okay-replayed-architect";
+		await seedActiveSkillState("critic", "ralplan");
+		await seedRalplanReview(runId);
+		const runDir = path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "plans", "ralplan", runId);
+		const criticArtifact = "## Verdict\n**OKAY**\n";
+		const criticPath = path.join(runDir, "stage-02-critic.md");
+		await Bun.write(criticPath, criticArtifact);
+		const architectArtifact = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		const architectPath = path.join(runDir, "stage-02-architect.md");
+		await Bun.write(architectPath, architectArtifact);
+		const plannerRow = JSON.parse(
+			fs.readFileSync(path.join(runDir, "index.jsonl"), "utf8").trim().split("\n")[0] ?? "{}",
+		) as { stage?: string; stage_n?: number; path?: string; sha256?: string };
+		const binding = {
+			stage: plannerRow.stage,
+			stage_n: plannerRow.stage_n,
+			path: plannerRow.path,
+			sha256: plannerRow.sha256,
+		};
+		fs.appendFileSync(
+			path.join(runDir, "index.jsonl"),
+			[
+				{
+					stage: "critic",
+					stage_n: 2,
+					path: criticPath,
+					sha256: crypto.createHash("sha256").update(criticArtifact).digest("hex"),
+					planner_receipt: binding,
+				},
+				{
+					stage: "architect",
+					stage_n: 2,
+					path: architectPath,
+					sha256: crypto.createHash("sha256").update(architectArtifact).digest("hex"),
+					planner_receipt: binding,
+				},
+			]
+				.map(row => `${JSON.stringify(row)}\n`)
+				.join(""),
+		);
+		await Bun.write(
+			path.join(tempDir.path(), ".gjc", `_session-${session.sessionId}`, "state", "ralplan-state.json"),
+			JSON.stringify({
+				run_id: runId,
+				current_phase: "critic",
+				active: true,
+				last_review_verdict: "CLEAR",
+				last_review_verdict_lane: "architect",
+				last_review_verdict_stage_n: 2,
+			}),
+		);
+		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await compact("length");
+		const text = JSON.stringify(promptSpy.mock.calls.at(-1));
+		expect(text).toContain("reconcile-intent");
+		expect(text).not.toContain("run-plan-review");
+		expect(text).not.toContain("Recover the unindexed");
 	});
 
 	it("preserves the joined cohort source identity across repeated compaction", async () => {
