@@ -273,6 +273,10 @@ interface ProviderPreset {
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	/** Input modalities for seeded models that have no bundled reference (e.g. image-capable ids). */
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	/** Context windows for seeded models whose gateway limit differs from the bundled reference. */
+	modelContextWindow?: Readonly<Record<string, number>>;
+	/** Output-token caps for seeded models whose gateway limit differs from the bundled reference. */
+	modelMaxTokens?: Readonly<Record<string, number>>;
 	/** Fallback effort map for seeded models when live discovery is unavailable. */
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	compat?: ProviderCompatConfig;
@@ -630,6 +634,8 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	models: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelContextWindow?: Readonly<Record<string, number>>;
+	modelMaxTokens?: Readonly<Record<string, number>>;
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
@@ -696,6 +702,8 @@ function resolvePresetInput(input: ProviderSetupInput): {
 		models: input.models && input.models.length > 0 ? input.models : (preset?.models ?? []),
 		modelApi: preset?.modelApi,
 		modelInput: preset?.modelInput,
+		modelContextWindow: preset?.modelContextWindow,
+		modelMaxTokens: preset?.modelMaxTokens,
 		modelReasoningEfforts: preset?.modelReasoningEfforts,
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
@@ -722,6 +730,44 @@ export function validateModelInput(
 		) {
 			throw new Error(
 				`Provider preset '${presetId}' declares invalid modelInput value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
+}
+
+export function validateModelContextWindow(
+	modelContextWindow: Readonly<Record<string, number>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelContextWindow) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelContextWindow)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelContextWindow for unknown model '${key}'.`);
+		}
+		if (!Number.isSafeInteger(value) || value <= 0) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelContextWindow value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
+}
+
+export function validateModelMaxTokens(
+	modelMaxTokens: Readonly<Record<string, number>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelMaxTokens) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelMaxTokens)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelMaxTokens for unknown model '${key}'.`);
+		}
+		if (!Number.isSafeInteger(value) || value <= 0) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelMaxTokens value '${String(value)}' for model '${key}'.`,
 			);
 		}
 	}
@@ -789,6 +835,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 	compat?: ProviderCompatConfig;
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelContextWindow?: Readonly<Record<string, number>>;
+	modelMaxTokens?: Readonly<Record<string, number>>;
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
 	discovery?: ProviderDiscovery;
 	preset?: ProviderPreset;
@@ -839,6 +887,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 		throw new Error("At least one model id or model discovery is required. Use --model <id> or --discover.");
 	validateModelApi(resolved.modelApi, models, resolved.preset?.id ?? resolved.providerId);
 	validateModelInput(resolved.modelInput, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelContextWindow(resolved.modelContextWindow, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelMaxTokens(resolved.modelMaxTokens, models, resolved.preset?.id ?? resolved.providerId);
 	validateModelReasoningEfforts(resolved.modelReasoningEfforts, models, resolved.preset?.id ?? resolved.providerId);
 
 	return {
@@ -852,6 +902,8 @@ function validateSetupInput(input: ProviderSetupInput): {
 		api: resolved.api,
 		modelApi: resolved.modelApi,
 		modelInput: resolved.modelInput,
+		modelContextWindow: resolved.modelContextWindow,
+		modelMaxTokens: resolved.modelMaxTokens,
 		modelReasoningEfforts: resolved.modelReasoningEfforts,
 		compat: resolved.compat,
 		discovery,
@@ -1114,11 +1166,15 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					models: validated.models.map(id => {
 						const api = validated.modelApi?.[id];
 						const modelInput = validated.modelInput?.[id];
+						const contextWindow = validated.modelContextWindow?.[id];
+						const maxTokens = validated.modelMaxTokens?.[id];
 						const reasoningEfforts = validated.modelReasoningEfforts?.[id];
 						return {
 							id,
 							...(api ? { api } : {}),
 							...(modelInput ? { input: [...modelInput] } : {}),
+							...(contextWindow ? { contextWindow } : {}),
+							...(maxTokens ? { maxTokens } : {}),
 							...(reasoningEfforts
 								? { reasoning: true, compat: { reasoningEffortMap: { ...reasoningEfforts } } }
 								: {}),
