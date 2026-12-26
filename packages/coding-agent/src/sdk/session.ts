@@ -6660,13 +6660,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				let reboundSelector = restoredSavedSelector;
 				let selectedModelRemoved = false;
 				let selectedModelApiChanged = false;
-				const markAuthenticatedUnlistedAsRemoved = async (candidate: Model | undefined): Promise<void> => {
-					if (selectedModelRemoved || selectedModelApiChanged) return;
+				const isSelectedModelRemoved = async (candidate?: Model): Promise<boolean> => {
+					if (selectedModelApiChanged) return false;
 					const catalogModel = candidate ?? modelRegistry.find(provider, id, credentialSessionId);
-					if (catalogModel && catalogModel.api !== api) {
-						selectedModelApiChanged = true;
-						return;
-					}
+					if (catalogModel && catalogModel.api !== api) return false;
 					if (!catalogModel) {
 						// A changed endpoint evicts old dynamic rows before discovery can succeed.
 						// Only an unregistered source or a confirmed exclusion proves removal.
@@ -6674,36 +6671,35 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							!modelRegistry.getRefreshableProviders().includes(provider) &&
 							!modelRegistry.getConfiguredProviderIds().includes(provider) &&
 							!modelRegistry.isRuntimeRegisteredProvider(provider);
-						selectedModelRemoved =
+						return (
 							unregistered ||
-							(await modelRegistry.isModelExcludedByCurrentEndpoint(selected, credentialSessionId));
-						return;
+							(await modelRegistry.isModelExcludedByCurrentEndpoint(selected, credentialSessionId))
+						);
 					}
 					// Missing current-endpoint evidence is not removal: only a successful current listing
 					// that excluded the model may unlock a saved-chain successor.
-					if (
+					return (
 						isAuthenticatedOrKeyless(await modelRegistry.getApiKey(catalogModel, credentialSessionId)) &&
 						(await modelRegistry.isModelExcludedByCurrentEndpoint(catalogModel, credentialSessionId))
-					)
-						selectedModelRemoved = true;
+					);
 				};
 				try {
 					if (!isCredentialPinBlocking(provider)) {
 						rebound = findRebound();
 						if (rebound && rebound.api !== api) selectedModelApiChanged = true;
-						if (!rebound) await markAuthenticatedUnlistedAsRemoved(undefined);
+						if (!rebound) selectedModelRemoved = await isSelectedModelRemoved();
 						// A discovered row may be a previous endpoint's cache entry: list the current endpoint first.
 						if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
 							if (!savedModelProviderMutationAllowed || savedModelCommitPending()) {
-								await markAuthenticatedUnlistedAsRemoved(rebound);
+								selectedModelRemoved = await isSelectedModelRemoved(rebound);
 								rebound = undefined;
 							} else {
 								await modelRegistry.refreshProvider(provider, "online", credentialSessionId);
 								rebound = findRebound();
 								if (rebound && rebound.api !== api) selectedModelApiChanged = true;
-								if (!rebound) await markAuthenticatedUnlistedAsRemoved(undefined);
+								if (!rebound) selectedModelRemoved = await isSelectedModelRemoved();
 								else if (!(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
-									await markAuthenticatedUnlistedAsRemoved(rebound);
+									selectedModelRemoved = await isSelectedModelRemoved(rebound);
 									rebound = undefined;
 								}
 							}
@@ -6748,6 +6744,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 				}
 				// Tool metadata uses the model selector, and even same-API models can differ on intent.
+				let reboundPrompt = systemPrompt;
 				if (
 					rebound.provider !== provider ||
 					rebound.id !== id ||
@@ -6756,8 +6753,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const rebuilt = await rebuildSystemPrompt(initialToolNames, toolRegistry, rebound);
 					// A commit during prompt construction must retry from the original chain position.
 					if (commitSinceSelection()) continue;
-					systemPrompt = rebuilt.systemPrompt;
+					reboundPrompt = rebuilt.systemPrompt;
 				}
+				// An ordinary provider refresh does not advance the saved commit generation.
+				// It may restore the primary or invalidate exclusion while the successor is prepared.
+				if (selectedModelRemoved && !(await isSelectedModelRemoved())) {
+					selectionInterrupted = true;
+					continue;
+				}
+				if (commitSinceSelection()) continue;
+				systemPrompt = reboundPrompt;
 				restoredSavedSelector = reboundSelector;
 				model = rebound;
 				modelSelectedApi = rebound.api;

@@ -3094,6 +3094,63 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}
 			});
 
+		for (const result of ["restored", "503"] as const)
+			test(`an ordinary primary refresh during successor authentication ${result === "restored" ? "restores primary priority" : "fails closed on 503"}`, async () => {
+				const primary = "fixture-commit-a";
+				const successor = "fixture-commit-b";
+				const kept = "kept.commit.example.test";
+				await seedProviders({ [primary]: OLD, [successor]: kept });
+				let excluded = false;
+				let refreshing = false;
+				let servedRefresh = false;
+				using _hook = hookFetch(input => {
+					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+					if (host === OLD || host === kept) return Response.json({ data: [{ id: commitModel }] });
+					if (host !== NEW) throw new Error(`Unexpected catalog host: ${host}`);
+					if (!refreshing) return Response.json({ data: [{ id: "other-model" }] });
+					servedRefresh = true;
+					if (result === "503") return new Response("unavailable", { status: 503 });
+					return Response.json({ data: [{ id: commitModel }] });
+				});
+				await modelRegistry.refreshProvider(primary, "online", commitScope);
+				await modelRegistry.refreshProvider(successor, "online", commitScope);
+				const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+				using _key = vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, scope, options) => {
+					if (excluded && !refreshing && model.provider === successor && scope === commitScope) {
+						refreshing = true;
+						// Another caller refreshes the shared catalog without committing configuration.
+						await modelRegistry.refreshProvider(primary, "online", commitScope);
+					}
+					return getApiKey(model, scope, options);
+				});
+				const options = {
+					...sharedRegistrySessionOptions(
+						commitSession(`${primary}/${commitModel}`, `${successor}/${commitModel}`),
+					),
+					extensions: [
+						async () => {
+							await queueCommit({ [primary]: NEW, [successor]: kept });
+							await modelRegistry.refreshProvider(primary, "online", commitScope);
+							expect(modelRegistry.find(primary, commitModel, commitScope)).toBeUndefined();
+							excluded = true;
+						},
+					],
+				};
+				if (result === "503") {
+					const error = await startupError(options);
+					expect(error.message).toContain(`Model ${primary}/${commitModel} is no longer available`);
+				} else {
+					const { session } = await createAgentSession(options);
+					try {
+						expect(session.model).toMatchObject({ provider: primary, id: commitModel });
+						expect(session.model?.baseUrl).toContain(NEW);
+					} finally {
+						await session.dispose();
+					}
+				}
+				expect(servedRefresh).toBe(true);
+			});
+
 		test("a failed changed-endpoint listing cannot turn cache eviction into proof of removal", async () => {
 			const KEPT = "kept.commit.example.test";
 			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT }, { pin: false, keyless: false });
