@@ -1,3 +1,3 @@
 ### Changed
 
-- Compaction summary and update-summary prompts now include a `## Verified findings` section recording `path:lines ->` what was checked (including `checked, no problem`) and tell the resumed agent not to re-read verified lines unless it must quote them, so compaction keeps prior verification instead of losing it (#8784).
+- Compaction summary and update-summary prompts now include a `## Verified findings` section recording `path:lines ->` source-backed findings (including `checked, no problem`) as unverified notes to re-check, so compaction keeps prior checks without treating carried-forward claims as proof; generated-summary output clipping also preserves Verified findings or fails explicitly instead of dropping them (#8784).

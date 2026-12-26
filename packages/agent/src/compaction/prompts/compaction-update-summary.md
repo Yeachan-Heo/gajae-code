@@ -5,7 +5,7 @@ RULES:
 - MUST update Progress: move items from "In Progress" to "Done" when completed
 - MUST update "Next Steps" based on what was accomplished
 - MUST preserve exact file paths, function names, and error messages
-- MUST preserve all previous Verified findings and add newly verified path:lines entries
+- MUST carry forward previous Verified findings as unverified notes to re-check, and add new path:lines entries only when their source evidence appears in the new messages
 - You MAY remove anything no longer relevant
 
 IMPORTANT: If new messages end with unanswered question or request to user, you MUST add it to Critical Context (replacing any previous pending question if answered).
@@ -34,9 +34,9 @@ You MUST use this format (omit sections if not applicable):
 - **[Decision]**: [Brief rationale] (preserve all previous, add new)
 
 ## Verified findings
-- [Preserve previous entries; add new path:lines -> what it shows, including "checked, no problem"]
+- [Preserve previous entries as unverified notes; add new path:lines -> what the source shows, including "checked, no problem"]
 
-Do NOT re-read lines listed under Verified findings unless you must quote them.
+Record an entry only when its source evidence appears in this conversation. Entries are unverified notes, not proof: re-check a listed line range before relying on a "checked, no problem" entry, and do not skip re-reading solely because an entry exists.
 
 ## Next Steps
 1. [Update based on current state]
@@ -49,4 +49,4 @@ Do NOT re-read lines listed under Verified findings unless you must quote them.
 
 You MUST output only the structured summary; you NEVER include extra text.
 
-Sections MUST be kept concise. You MUST preserve relevant tool outputs/command results. Keep Verified findings current so the resumed agent does not re-read verified lines unless it must quote them. You MUST include repository state changes (branch, uncommitted changes) if mentioned.
+Sections MUST be kept concise. You MUST preserve relevant tool outputs/command results. Keep Verified findings current and source-backed so the resumed agent knows which lines were checked and must revalidate any "checked, no problem" claim before relying on it. You MUST include repository state changes (branch, uncommitted changes) if mentioned.

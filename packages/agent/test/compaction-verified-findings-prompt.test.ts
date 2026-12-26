@@ -69,7 +69,9 @@ describe("compaction summary prompts record verified findings", () => {
 		expect(prompt).toContain("## Verified findings");
 		expect(prompt).toContain("path:lines ->");
 		expect(prompt).toContain("checked, no problem");
-		expect(prompt).toMatch(/do not re-read.*verified findings.*unless.*quote/is);
+		expect(prompt).toContain("Record an entry only when its source evidence appears in this conversation");
+		expect(prompt).toMatch(/unverified notes.*re-check.*checked, no problem/is);
+		expect(prompt).not.toMatch(/Do NOT re-read lines listed under Verified findings/i);
 	});
 
 	it("asks the update summary to preserve and extend Verified findings", async () => {
@@ -82,7 +84,9 @@ describe("compaction summary prompts record verified findings", () => {
 		expect(prompt).toContain("## Verified findings");
 		expect(prompt).toContain("path:lines ->");
 		expect(prompt).toContain("checked, no problem");
-		expect(prompt).toContain("MUST preserve all previous Verified findings");
-		expect(prompt).toMatch(/do not re-read.*verified findings.*unless.*quote/is);
+		expect(prompt).toContain("MUST carry forward previous Verified findings as unverified notes to re-check");
+		expect(prompt).toContain("Record an entry only when its source evidence appears in this conversation");
+		expect(prompt).toMatch(/unverified notes.*re-check.*checked, no problem/is);
+		expect(prompt).not.toMatch(/Do NOT re-read lines listed under Verified findings/i);
 	});
 });

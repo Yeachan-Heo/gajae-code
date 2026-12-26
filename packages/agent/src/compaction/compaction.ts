@@ -1521,8 +1521,11 @@ function boundSummaryPreservingRequiredContentToTokens(
 	tokenBudget: number,
 	what: string,
 	purpose: string,
-	options?: { preserveVerifiedFindings?: boolean },
+	options?: { preserveVerifiedFindings?: boolean; verifiedFindingsOverflowMessage?: string },
 ): string {
+	const verifiedFindingsOverflowMessage =
+		options?.verifiedFindingsOverflowMessage ??
+		"Summarization failed: model context window cannot fit the previous summary Verified findings";
 	const bounded = boundTextToTokens(summary, tokenBudget, what, purpose);
 	if (bounded === summary) return summary;
 	const recorded = findRecordedUserLanguage(summary);
@@ -1535,7 +1538,7 @@ function boundSummaryPreservingRequiredContentToTokens(
 	const findingsText = verifiedSections.join("\n\n");
 	const findingsTokens = findingsText ? estimateTextTokensHeuristic(findingsText) : 0;
 	if (findingsTokens > tokenBudget) {
-		throw new Error("Summarization failed: model context window cannot fit the previous summary Verified findings");
+		throw new Error(verifiedFindingsOverflowMessage);
 	}
 	// A persisted summary line is unbounded text. Give it at most half the summary budget and truncate
 	// it when needed so preserving it cannot defeat the bound or crowd out the rest.
@@ -1556,9 +1559,7 @@ function boundSummaryPreservingRequiredContentToTokens(
 	}
 	if (estimateTextTokensHeuristic(mandatory) > tokenBudget) {
 		if (findingsText) {
-			throw new Error(
-				"Summarization failed: model context window cannot fit the previous summary Verified findings",
-			);
+			throw new Error(verifiedFindingsOverflowMessage);
 		}
 		return truncateTextToTokens(mandatory, tokenBudget);
 	}
@@ -1584,7 +1585,8 @@ function boundPreviousSummaryToTokens(summary: string, inputBudgetTokens: number
 /**
  * Bound a generated summary to the model output budget. Both local and generic remote endpoints can
  * return more than requested (and preserving a persisted language line can add an unbounded value),
- * so the final summary is clipped instead of persisted over budget or failing compaction.
+ * so the final summary is clipped instead of persisted over budget. Verified findings are preserved
+ * too; a summary whose findings cannot fit fails explicitly instead of silently dropping them.
  */
 function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, what: string): string {
 	const bounded = boundSummaryPreservingRequiredContentToTokens(
@@ -1592,6 +1594,10 @@ function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, 
 		maxTokens,
 		what,
 		"to fit within the model output budget",
+		{
+			preserveVerifiedFindings: true,
+			verifiedFindingsOverflowMessage: `Summarization failed: model output budget cannot fit the Verified findings in ${what}`,
+		},
 	);
 	if (bounded) return bounded;
 	return truncateTextToTokens(summary, maxTokens);
