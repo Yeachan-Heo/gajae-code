@@ -352,7 +352,7 @@ describe("state terminal text", () => {
 			expect(missing.stdout).toContain("create-goals");
 			const hold = humanCancellationPath(cwd, SESSION);
 			await fs.mkdir(path.dirname(hold), { recursive: true });
-			await fs.writeFile(hold, JSON.stringify(await createHumanCancellationMarker(cwd, SESSION)));
+			await Bun.write(hold, JSON.stringify(await createHumanCancellationMarker(cwd, SESSION)));
 			const held = await runNativeUltragoalCommand(["status"], cwd);
 			expect(held.status).toBe(0);
 			expect(held.stdout).toContain("- status: held");

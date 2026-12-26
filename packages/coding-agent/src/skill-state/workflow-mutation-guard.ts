@@ -4070,6 +4070,10 @@ async function collectPatchApplicationWrites(
 			});
 			continue;
 		}
+		if (subcommand === "stash") {
+			const action = words.slice(index).find(word => !word.startsWith("-"));
+			if (action === "list" || action === "show") continue;
+		}
 		if (subcommand !== "clean" && !GIT_MUTATING_SUBCOMMANDS.has(subcommand ?? "")) continue;
 		targets.explicitMutation = true;
 		// A worktree override or a subcommand whose pathspecs we cannot model

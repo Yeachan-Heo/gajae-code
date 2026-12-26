@@ -3820,6 +3820,11 @@ interface GoalStopIdentity {
 	runId: string;
 }
 
+interface UnsettledHumanStopScope {
+	identity: GoalStopIdentity;
+	turnScope?: { lineageIdHash: string; attemptEpoch: number };
+}
+
 interface HumanGoalStopRecord extends GoalStopIdentity {
 	cwd: string;
 	eventId: string;
@@ -4953,7 +4958,7 @@ export class AgentSession {
 		| undefined;
 	#independentPostStopTurnLineages = new Set<string>();
 	/** Sessions whose human force-drop left owned work unsettled; a same-session turn must not overlap it. */
-	#unsettledHumanStopOwnedWork = new Map<string, GoalStopIdentity>();
+	#unsettledHumanStopOwnedWork = new Map<string, UnsettledHumanStopScope>();
 	#committingGoalStops = new Set<string>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
@@ -10355,9 +10360,12 @@ export class AgentSession {
 	 */
 	async #assertOwnedWorkSettledForNewTurn(): Promise<void> {
 		const sessionId = this.sessionManager.getSessionId();
-		const identity = this.#unsettledHumanStopOwnedWork.get(sessionId);
-		if (!identity) return;
-		if ((await this.#settleEndpointOwnedWork(identity)) === "stopped") {
+		const pending = this.#unsettledHumanStopOwnedWork.get(sessionId);
+		if (!pending) return;
+		const exactTurnJobs = pending.turnScope
+			? findOwnedRegistrationsForTurn(pending.turnScope.lineageIdHash, pending.turnScope.attemptEpoch)
+			: [];
+		if ((await this.#settleGoalStopOwnedWork(pending.identity, exactTurnJobs)) === "stopped") {
 			this.#unsettledHumanStopOwnedWork.delete(sessionId);
 			return;
 		}
@@ -20028,6 +20036,12 @@ export class AgentSession {
 		this.#deferredAutoContinueDuringTransition = undefined;
 		const abortOwned = this.#humanGoalStopAbort;
 		const generation = this.#promptGeneration;
+		const stopTurnLineageIdHash = this.#turnLineageIdHash;
+		const stopTurnAttemptEpoch = this.getTerminalTurnEpoch();
+		const stopTurnScope =
+			stopTurnLineageIdHash !== undefined && stopTurnAttemptEpoch !== undefined
+				? { lineageIdHash: stopTurnLineageIdHash, attemptEpoch: stopTurnAttemptEpoch }
+				: undefined;
 		const sameSession = () =>
 			this.sessionManager.getSessionId() === sessionId && this.sessionManager.getCwd() === cwd;
 		const abortStopped = (result: unknown): boolean =>
@@ -20070,8 +20084,8 @@ export class AgentSession {
 			// Bind every fallback and job settlement to the turn captured before the
 			// hosted await; a successor prompt may start in that window.
 			const originalTurnHandle = confirmation.turnHandle;
-			const lineageIdHash = this.#turnLineageIdHash;
-			const attemptEpoch = this.getTerminalTurnEpoch();
+			const lineageIdHash = stopTurnScope?.lineageIdHash;
+			const attemptEpoch = stopTurnScope?.attemptEpoch;
 			const activeTurnChanged = () => !sameSession() || generation !== this.#promptGeneration;
 			const finishLocally = async (primary?: unknown) => {
 				const result = await abortLocally(primary, { turnHandle: originalTurnHandle, expectedEpoch: attemptEpoch });
@@ -20190,7 +20204,7 @@ export class AgentSession {
 				? execution.ownedWork
 				: "uncertain";
 		if (ownedWork === "stopped") this.#unsettledHumanStopOwnedWork.delete(sessionId);
-		else this.#unsettledHumanStopOwnedWork.set(sessionId, identity);
+		else this.#unsettledHumanStopOwnedWork.set(sessionId, { identity, turnScope: stopTurnScope });
 		this.#committingGoalStops.delete(sessionId);
 		const stopScope = confirmation.scope ?? (durable ? "durable" : "inline");
 		durable = stopScope === "durable";
