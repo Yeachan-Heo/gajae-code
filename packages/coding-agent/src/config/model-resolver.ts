@@ -1056,6 +1056,7 @@ export function resolveModelOverride(
 			matchPreferences,
 			modelRegistry,
 			sessionId,
+			credentialSessionId,
 			aliasIntent,
 		});
 		if (model) {
@@ -1412,6 +1413,7 @@ export function resolveRoleSelection(
 	settings: Settings,
 	availableModels: Model<Api>[],
 	modelRegistry?: CanonicalModelRegistry,
+	credentialSessionId?: string,
 ): { model: Model<Api>; thinkingLevel?: ThinkingLevel } | undefined {
 	const matchPreferences = { usageOrder: settings.getStorage()?.getModelUsageOrder() };
 	for (const role of roles) {
@@ -1419,6 +1421,7 @@ export function resolveRoleSelection(
 			settings,
 			matchPreferences,
 			modelRegistry,
+			credentialSessionId,
 		});
 		if (resolved.model && (role === "image" || !isImageOnlyModel(resolved.model))) {
 			return { model: resolved.model, thinkingLevel: resolved.thinkingLevel };
@@ -1431,6 +1434,7 @@ function resolveExactCanonicalScopePattern(
 	pattern: string,
 	modelRegistry: Pick<ModelRegistry, "getCanonicalVariants">,
 	availableModels: Model<Api>[],
+	credentialSessionId?: string,
 ): { models: Model<Api>[]; thinkingLevel?: ThinkingLevel; explicitThinkingLevel: boolean } | undefined {
 	// Exact concrete selectors must win before a suffix is interpreted as thinking.
 	// This preserves canonical/OpenRouter model IDs that themselves contain colons.
@@ -1447,7 +1451,7 @@ function resolveExactCanonicalScopePattern(
 	const explicitThinkingLevel = thinkingLevel !== undefined;
 
 	const variants = modelRegistry
-		.getCanonicalVariants(canonicalId, { availableOnly: true, candidates: availableModels })
+		.getCanonicalVariants(canonicalId, { availableOnly: true, candidates: availableModels, credentialSessionId })
 		.map(variant => variant.model);
 	if (variants.length === 0) {
 		return undefined;
@@ -1518,7 +1522,12 @@ function resolveModelScopeSync(
 			continue;
 		}
 
-		const exactCanonical = resolveExactCanonicalScopePattern(pattern, modelRegistry, availableModels);
+		const exactCanonical = resolveExactCanonicalScopePattern(
+			pattern,
+			modelRegistry,
+			availableModels,
+			credentialSessionId,
+		);
 		if (exactCanonical) {
 			for (const model of exactCanonical.models) {
 				addScopedModel({
@@ -1536,6 +1545,7 @@ function resolveModelScopeSync(
 		const { model, thinkingLevel, warning, explicitThinkingLevel } = resolveSelector(pattern, availableModels, {
 			modelRegistry,
 			preferences,
+			credentialSessionId,
 		});
 
 		if (warning) {
