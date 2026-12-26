@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as native from "@gajae-code/natives";
@@ -48,6 +48,35 @@ async function replaceWithCopy(final: string) {
 	await rename(`${final}.next`, final);
 	return bytes;
 }
+
+it("keeps only the collision error when the unpublished staging name is already absent", async () => {
+	const { manager, final, payload } = await candidate(false);
+	const staged = manager.getSessionFile();
+	if (!staged) throw new Error("Missing staging path");
+	await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+	const publish = native.renameNoReplacePathAsync;
+	let collision: string | undefined;
+	const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+		const receipt = await publish(...args);
+		if (!receipt.ok && args[1] === final) {
+			collision = receipt.code;
+			await unlink(staged);
+		}
+		return receipt;
+	});
+	try {
+		const error = await manager.commitStaged(deferred).catch((cause: unknown) => cause);
+		expect(collision).toBeDefined();
+		expect(error).toBeInstanceOf(Error);
+		expect((error as Error).message).toBe(collision!);
+	} finally {
+		hook.mockRestore();
+	}
+	await manager.discardStaged();
+	await manager.discardStaged();
+	expect(await readFile(final, "utf8")).toBe("other");
+	expect(await payload()).toBeUndefined();
+});
 
 for (const managed of [false, true]) {
 	describe(managed ? "managed staged transcript" : "path staged transcript", () => {

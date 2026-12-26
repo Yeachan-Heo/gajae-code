@@ -26449,7 +26449,17 @@ export class SessionManager {
 				await fs.promises.rm(staged.stagedSessionFile, { force: true });
 			}
 		} catch (error) {
-			captureCleanupError(error);
+			// An already absent source completes a failed move's cleanup, but a
+			// missing parent or any other generation/authority error does not.
+			const failure = error as NodeJS.ErrnoException;
+			if (
+				staged.managedParentStore ||
+				!staged.moveSource ||
+				failure?.code !== "ENOENT" ||
+				failure.syscall !== "lstat" ||
+				failure.path !== staged.stagedSessionFile
+			)
+				captureCleanupError(error);
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
