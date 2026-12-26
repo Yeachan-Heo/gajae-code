@@ -41,6 +41,7 @@ import type { AgentSessionEvent } from "../../session/agent-session";
 import { type CustomMessage, isSilentAbort, readPendingDisplayTag } from "../../session/messages";
 import { transferSessionMessageIdentity } from "../../session/session-manager";
 import type { ResolveToolDetails } from "../../tools/resolve";
+import { hostCommandCwd } from "../../tools/workspace-confine";
 import { computeIrcSplitWidths, getIrcSidebarSemanticToken } from "../components/irc-sidebar";
 import type { IrcObservationLifetime } from "../irc-observation-ledger";
 import { interruptHint } from "../shared";
@@ -49,7 +50,6 @@ import { emitHostStatus } from "../utils/host-status";
 import { consumeInjectedOptimisticSignature } from "../utils/injected-user-submission";
 import { parseIrcMessage } from "../utils/irc-message";
 import { ringTerminalBell } from "../utils/terminal-bell";
-
 import { addChatChild, argsWithPartialJson } from "../utils/ui-helpers";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
@@ -1425,7 +1425,7 @@ export class EventController {
 
 		try {
 			const proc = Bun.spawn(completionNotifyShellCommand(command), {
-				cwd: payload.cwd,
+				cwd: hostCommandCwd(payload.cwd),
 				env: {
 					...projectSafeSpawnEnv(),
 					...buildCompletionNotifyEnv(payload),
