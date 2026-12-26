@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { TUI } from "@gajae-code/tui";
+import { Container, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
@@ -12,6 +12,7 @@ describe("rewind admission", () => {
 		"two-row header change",
 		"second-line header change",
 		"shared separator",
+		"unanchored body edit",
 		"header and body change",
 	]) {
 		it(`admits rebuilt rows exactly once after a ${mode}`, async () => {
@@ -29,7 +30,16 @@ describe("rewind admission", () => {
 			let settled = true;
 			let reply: string[] = [];
 			const pinned = { render: () => ["status", "editor"], invalidate() {} };
-			tui.addChild({ render: () => transcript, invalidate() {} });
+			if (sameBody || mixed) {
+				// Match InteractiveMode: a header followed by the anchored transcript.
+				tui.addChild({ render: () => transcript.slice(0, headerSize), invalidate() {} });
+				const body = new Container();
+				body.addChild({ render: () => transcript.slice(headerSize), invalidate() {} });
+				tui.addChild(body);
+				tui.setViewportAnchorComponent(body);
+			} else {
+				tui.addChild({ render: () => transcript, invalidate() {} });
+			}
 			tui.addChild({ render: () => output, isTranscriptSettled: () => settled, invalidate() {} });
 			tui.addChild({ render: () => reply, invalidate() {} });
 			tui.addChild(pinned);
@@ -51,6 +61,10 @@ describe("rewind admission", () => {
 					transcript[48] = "new-0";
 					transcript[49] = "";
 				} else if (separator) transcript = [...rows("old", 48), "new-0", "", "new-1"];
+				if (mode === "unanchored body edit") {
+					transcript = rows("old", 60);
+					transcript[48] = "new-0";
+				}
 				await paint(mode === "forced redraw");
 				if (mode === "manual history") expect(tui.followLiveViewport()).toBe(true);
 				settled = false;
@@ -62,6 +76,10 @@ describe("rewind admission", () => {
 				reply = rows("reply", 24);
 				await paint();
 				const all = term.getScrollBuffer().map(line => line.trimEnd());
+				if (mode === "unanchored body edit") {
+					expect(all.filter(line => /^(new|live|done|reply)-/.test(line))).toEqual(["new-0", ...output, ...reply]);
+					return;
+				}
 				expect(all.filter(line => /^(old|new|live|done|reply)-/.test(line))).toEqual([
 					...(mixed
 						? [...rows("old", 49), "new-0", ...transcript.slice(50)]

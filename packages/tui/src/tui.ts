@@ -5180,25 +5180,12 @@ export class TUI extends Container {
 	): void {
 		const previous = this.#liveTailActive ? this.#liveAdmissionRows : this.#durableRawLines;
 		const limit = Math.min(prefix, boundary);
-		const matches = (row: number) => previous[row] === rows[leading + row];
 		// Direct children above the registered transcript are chrome. Rebuilding
 		// them does not invalidate the body already recorded at the same offset.
 		let shared = Math.min(bodyStart ?? 0, limit);
-		while (shared < limit && matches(shared)) shared++;
-		// Without an anchor, only recognize an in-place prefix edit if the
-		// unchanged run that follows it contains body text, not just padding.
-		// Stop at the next change, even if the end of the frame matches again.
-		if (bodyStart === undefined && shared < limit && prefix > boundary && previous.length === rows.length) {
-			let start = shared;
-			while (start < limit && !matches(start)) start++;
-			let end = start;
-			let hasText = false;
-			while (end < limit && matches(end)) {
-				hasText ||= Bun.stripANSI(previous[end]!).trim().length > 0;
-				end++;
-			}
-			if (hasText && (end < limit || matches(boundary))) shared = end;
-		}
+		// Without an anchor no row is known to be chrome. A matching suffix
+		// after the first changed row must not cause new content to be skipped.
+		while (shared < limit && previous[shared] === rows[leading + shared]) shared++;
 		if (shared === boundary) return;
 		this.#durableLineCount = shared;
 		this.#nativeScrollbackViewportTop = shared;
