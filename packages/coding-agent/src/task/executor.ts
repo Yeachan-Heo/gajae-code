@@ -60,7 +60,7 @@ import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md
 import { AgentRegistry } from "../registry/agent-registry";
 import { discoverAuthStorage } from "../sdk";
 import type { AgentSession, AgentSessionEvent, ForkContextSeed } from "../session/agent-session";
-import { ArtifactManager } from "../session/artifacts";
+import type { ArtifactManager } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import type { ClientBridge } from "../session/client-bridge";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
@@ -531,9 +531,8 @@ export class ManagedTaskPersistence {
 			attemptId,
 			filesystemScope,
 			cwd,
+			this.#artifacts,
 		);
-		const stagedArtifacts = this.#artifacts.createAttemptStaging(attemptId);
-		session.adoptArtifactManager(stagedArtifacts, this.#artifacts);
 		this.#artifacts.assertManagedBinding();
 		return session;
 	}
@@ -2139,6 +2138,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 										options.autoroutingAttemptId ?? id,
 										options.parentFilesystemRoot ? "cwd" : undefined,
 										childCwd,
+										options.parentArtifactManager,
 									),
 								)
 							: SessionManager.inMemory(worktree ?? cwd)
@@ -2185,19 +2185,18 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			}
 			if (options.parentArtifactManager && !options.preflightProbe && !options.preflightDurable) {
 				sessionManager.adoptArtifactManager(options.parentArtifactManager);
-			} else if (options.preflightDurable && !options.managedPersistence) {
-				// Only the unmanaged durable preflight adopts its attempt staging here. With
-				// managedPersistence the session came from openStagedSession(), which already
-				// adopted exactly one task-scoped attempt root; adopting a second instance over
-				// the same root would leave the first unreachable from commit/discard.
-				const attemptId = options.autoroutingAttemptId ?? id;
-				const parentArtifacts =
-					options.parentArtifactManager ??
-					(sessionFile
-						? new ArtifactManager(sessionFile.endsWith(".jsonl") ? sessionFile.slice(0, -6) : sessionFile)
-						: undefined);
-				if (parentArtifacts)
-					sessionManager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
+			} else if (
+				options.preflightDurable &&
+				!options.managedPersistence &&
+				!sessionFile &&
+				options.parentArtifactManager
+			) {
+				// Only an in-memory session did not go through a staged session factory.
+				const parent = options.parentArtifactManager;
+				sessionManager.adoptArtifactManager(
+					parent.createAttemptStaging(options.autoroutingAttemptId ?? id),
+					parent,
+				);
 			}
 
 			// Subagents do not inherit or discover MCP runtime tools in the GJC surface.

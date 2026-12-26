@@ -144,20 +144,51 @@ it("rejects a foreign issuer even when the parent directory and attempt ID match
 	expect(await parent.exists("0")).toBe(false);
 });
 
-it("allows only one same-ID manager to publish when both opened an empty root", async () => {
-	const { parent } = await fixture();
-	const first = parent.createAttemptStaging("empty");
-	const second = parent.createAttemptStaging("empty");
-	stores.push(first.getManagedStore()!, second.getManagedStore()!);
-	await first.save("first", "bash");
-	const publishing = parent.commitAttemptStaging(first, "empty");
-	await expect(parent.commitAttemptStaging(second, "empty")).rejects.toThrow("artifact_attempt_already_claimed");
-	await publishing;
-	await parent.rollbackLastAttemptCommit(second);
-	expect(await parent.readRange("0")).toBe("first");
-	await parent.rollbackLastAttemptCommit(first);
-	expect(await parent.exists("0")).toBe(false);
-});
+// A path-backed native detach can leave its exact quarantine name busy. Model
+// recovery taking custody before testing a second generation under the same ID.
+async function transferPendingCleanup(parent: ArtifactManager, first: ArtifactManager) {
+	const pending = `${first.dir}.removing`;
+	if (!(await fs.readdir(path.dirname(pending))).includes(path.basename(pending))) return;
+	expect(() => parent.createAttemptStaging(first.getAttemptId()!)).toThrow("artifact_attempt_cleanup_pending");
+	await fs.rename(pending, `${pending}.recovered`);
+}
+
+for (const managed of [true, false]) {
+	it(`issues an empty root once and isolates a rejected successor (${managed ? "managed" : "path"})`, async () => {
+		const { parent, manager } = await fixture();
+		const root = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
+		const peer = managed ? manager() : new ArtifactManager(root.dir);
+		const first = root.createAttemptStaging("empty");
+		if (managed) stores.push(first.getManagedStore()!);
+		expect(() => root.createAttemptStaging("empty")).toThrow("unmapped_staged_artifact");
+		expect(() => peer.createAttemptStaging("empty")).toThrow("unmapped_staged_artifact");
+		await first.replaceNamed("worker.md", "owner");
+		await first.save("first", "bash");
+		const publishing = root.commitAttemptStaging(first, "empty");
+		await expect(first.discardAttemptStaging()).rejects.toThrow("artifact_attempt_already_claimed");
+		await publishing;
+		if (managed) await transferPendingCleanup(root, first);
+		const second = root.createAttemptStaging("empty");
+		if (managed) stores.push(second.getManagedStore()!);
+		await second.replaceNamed("worker.md", "successor");
+		await expect(root.commitAttemptStaging(second, "empty")).rejects.toThrow("artifact_attempt_already_claimed");
+		await expect(root.commitAttemptStaging(first, "empty")).rejects.toThrow("artifact_attempt_already_claimed");
+		const discard = async (attempt: ArtifactManager) =>
+			attempt.discardAttemptStaging().catch(error => {
+				if (!managed || !(error instanceof Error) || error.message !== "cleanup_pending") throw error;
+			});
+		await discard(first);
+		expect(await Bun.file(path.join(second.dir, "worker.md")).text()).toBe("successor");
+		await root.rollbackLastAttemptCommit(second);
+		await discard(second);
+		expect(await fs.lstat(second.dir).catch(error => error.code)).toBe("ENOENT");
+		expect(await Bun.file(path.join(root.dir, "worker.md")).text()).toBe("owner");
+		expect(await root.readRange("0")).toBe("first");
+		await root.rollbackLastAttemptCommit(first);
+		expect(await root.exists("0")).toBe(false);
+		expect(await Bun.file(path.join(root.dir, "worker.md")).exists()).toBe(false);
+	});
+}
 
 it("excludes reentrant and repeated commits before another mapping can be issued", async () => {
 	const { parent, staged, beforePublish } = await fixture();
@@ -183,6 +214,7 @@ it("excludes reentrant and repeated commits before another mapping can be issued
 it("never releases a deferred publication on a failed same-ID attempt's rollback or finalize", async () => {
 	const { parent, staged, beforePublish } = await fixture();
 	await parent.commitAttemptStaging(staged, "candidate");
+	await transferPendingCleanup(parent, staged);
 	const other = parent.createAttemptStaging("candidate");
 	stores.push(other.getManagedStore()!);
 	await other.save("second", "tool");
