@@ -379,27 +379,31 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(opened.model?.id).toBe(oldHead.id);
 	});
 
-	it("rebinds receipt recovery to a reconciled extension model registration", async () => {
-		const oldHead = model("old-head");
-		const newHead = model("new-head");
-		const oldChain = [selector(oldHead)];
-		const newChain = [selector(newHead)];
-		const settings = recoverySettings();
-		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
-		const reconciledBaseUrl = "http://127.0.0.1:10/v1";
-		const opened = await createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
-			extensions: [
-				api => {
-					api.registerProvider(PROVIDER, testProviderConfig(reconciledBaseUrl));
-				},
-			],
-		});
-		sessions.push(opened);
+	for (const resumeModelBehavior of [undefined, "useCurrentDefault"] as const) {
+		it(`rebinds receipt recovery to a reconciled extension model registration (${resumeModelBehavior ?? "keepSessionModel"})`, async () => {
+			const oldHead = model("old-head");
+			const newHead = model("new-head");
+			const oldChain = [selector(oldHead)];
+			const newChain = [selector(newHead)];
+			const settings = recoverySettings(
+				resumeModelBehavior ? { "session.resumeModelBehavior": resumeModelBehavior } : {},
+			);
+			const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+			const reconciledBaseUrl = "http://127.0.0.1:10/v1";
+			const opened = await createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
+				extensions: [
+					api => {
+						api.registerProvider(PROVIDER, testProviderConfig(reconciledBaseUrl));
+					},
+				],
+			});
+			sessions.push(opened);
 
-		expect(opened.model?.id).toBe(newHead.id);
-		expect(opened.model?.baseUrl).toBe(reconciledBaseUrl);
-		expect(opened.getConfiguredModelChain("default")).toEqual(newChain);
-	});
+			expect(opened.model?.id).toBe(newHead.id);
+			expect(opened.model?.baseUrl).toBe(reconciledBaseUrl);
+			expect(opened.getConfiguredModelChain("default")).toEqual(newChain);
+		});
+	}
 
 	it("does not revive a completed recovery when a branch returns to its exact predecessor", async () => {
 		const oldHead = model("old-head");

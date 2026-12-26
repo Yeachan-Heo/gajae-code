@@ -72,13 +72,15 @@ import {
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
+import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
-	modelProfileMaterializationTranscriptIdentity,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
-	withMaterializationEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
@@ -5502,13 +5504,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			interruptedMaterialization &&
 			!savedDefaultWasUnresolved &&
 			recoveredMaterializationDefaultChain &&
-			model &&
-			defaultModelEntries.length > 0
+			recoveredMaterializationDefaultChain.entries.length > 0 &&
+			model
 		) {
 			// Extension reconciliation can replace the provider/model instance resolved
-			// before extensions loaded. Re-resolve the receipt chain against the
+			// before extensions loaded. Re-resolve the recovered receipt chain against the
 			// reconciled catalog so Agent construction binds the current registration,
 			// and fail closed when the recovered chain is no longer available.
+			const recoveryEntries = recoveredMaterializationDefaultChain.entries;
 			const reconciledAllowedModels = await resolveAllowedModels(
 				modelRegistry,
 				settings,
@@ -5516,12 +5519,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				credentialSessionId,
 			);
 			const reconciled = await resolveModelChainWithAuth(
-				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
+				savedHeadPinBlocked() ? recoveryEntries.slice(0, 1) : recoveryEntries,
 				allowedModelChainRegistry(modelRegistry, reconciledAllowedModels),
 				settings,
 				credentialSessionId,
 				{
-					managedFallback: defaultModelEntries.length > 1,
+					managedFallback: recoveryEntries.length > 1,
 					canonicalSessionId: providerSessionId,
 					isCredentialUnavailable: isCredentialPinBlocking,
 					chatRoleFilter: "chat",
@@ -5543,14 +5546,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					);
 				}
 				throw new Error(
-					`Recovered session model ${defaultModelEntries.join(" -> ")} is no longer available after extension provider reconciliation.`,
+					`Recovered session model ${recoveryEntries.join(" -> ")} is no longer available after extension provider reconciliation.`,
 				);
 			}
 			model = reconciled.model;
-			restoredSavedSelector = defaultModelEntries[reconciled.activeIndex];
+			restoredSavedSelector = recoveryEntries[reconciled.activeIndex];
 			restoredSavedAllowedModels = reconciledAllowedModels;
 			recoveredMaterializationDefaultChain = {
-				entries: [...defaultModelEntries],
+				entries: [...recoveryEntries],
 				activeIndex: reconciled.activeIndex,
 				skips: [...reconciled.skips],
 			};

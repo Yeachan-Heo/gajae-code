@@ -25,6 +25,8 @@ import {
 
 export { resolveModelProfileName } from "./model-profile-contract";
 
+import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
+
 import {
 	buildDurableModelProfileRoleWritePatch,
 	type ConfiguredModelChainEntryLike,
@@ -34,7 +36,6 @@ import {
 	ModelProfileApplyCommittedError,
 	ModelProfileOwnershipConflictError,
 	type ModelProfileRoleWriteSettingsPath,
-	modelProfileMaterializationTranscriptIdentity,
 	modelProfileRoleWriteKey,
 	readConfiguredModelChainEntryId,
 	readDurableModelProfileOwnership,

@@ -309,6 +309,10 @@ import {
 	validateModelProfileName,
 } from "../config/model-profile-contract";
 import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
+import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
@@ -320,7 +324,6 @@ import {
 	ModelProfileApplyCommittedError,
 	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
-	modelProfileMaterializationTranscriptIdentity,
 	modelProfileRoleWriteRolesForPatches,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
@@ -329,7 +332,6 @@ import {
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
-	withMaterializationEvidence,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";

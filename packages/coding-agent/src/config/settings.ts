@@ -2477,6 +2477,12 @@ export class Settings implements NotificationSettingsReader {
 		return roles[role];
 	}
 
+	/** Whether the loaded project layer explicitly declares a model role, independently of runtime overrides. */
+	hasProjectModelRole(role: ModelRole | string): boolean {
+		const roles = (this.#project as { modelRoles?: unknown }).modelRoles;
+		return roles !== null && typeof roles === "object" && Object.hasOwn(roles, role);
+	}
+
 	/**
 	 * Get all model roles (helper for modelRoles record).
 	 */
