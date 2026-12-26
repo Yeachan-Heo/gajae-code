@@ -13,7 +13,9 @@ import { isDeepStrictEqual } from "node:util";
 import {
 	exactUnlink,
 	exactUnlinkDirect,
+	type NativeDirectoryTreeEntry,
 	type NativeDirectoryTreeSnapshot,
+	renameNoReplacePath,
 	snapshotDirectoryTree,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
@@ -32,6 +34,7 @@ import {
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
+	replaceManagedFileSync,
 } from "./internal/managed-session-storage";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -47,6 +50,18 @@ export interface ManagedOutputGeneration {
 
 function sha256(bytes: Uint8Array): string {
 	return createHash("sha256").update(bytes).digest("hex");
+}
+
+// A displaced writer can still be between creating its private file and
+// checking the final publication fence. Such files are never attempt payloads.
+function assertNoPendingAttemptWrites(tree: NativeDirectoryTreeSnapshot): void {
+	for (const { relativePath } of tree.entries) {
+		if (
+			/^\..+\.[0-9a-f-]{36}\.(?:replacement|staging)$/.test(relativePath) ||
+			relativePath.startsWith(".gjc-publish-")
+		)
+			throw new Error("unsafe_staged_artifact");
+	}
 }
 
 function isSafeFilename(filename: string): boolean {
@@ -330,16 +345,24 @@ export class ArtifactManager {
 		filename: string,
 		onPublished?: (identity: ManagedFileSnapshot["identity"]) => void,
 	): Promise<void> {
-		if (this.#store) await this.#store.publishNoReplace(filename, bytes, onPublished);
-		else
-			await publishManagedFileNoReplace(
-				path.join(this.#dir, filename),
-				bytes,
-				undefined,
-				undefined,
-				undefined,
-				onPublished,
-			);
+		if (this.#store) return this.#store.publishNoReplace(filename, bytes, onPublished);
+		this.#assertPathRoot();
+		await publishManagedFileNoReplace(
+			path.join(this.#dir, filename),
+			bytes,
+			this.#issuedPathRoot ? () => this.#assertPathRoot() : undefined,
+			this.#issuedPathRoot ? managedDirectoryRoot(this.#dir) : undefined,
+			undefined,
+			onPublished,
+		);
+	}
+
+	#replaceAttemptBytes(filename: string, bytes: Uint8Array): void {
+		this.#assertPathRoot();
+		// Stage within the issued root; do not truncate an occupant of a reused name.
+		replaceManagedFileSync(path.join(this.#dir, filename), bytes, managedDirectoryRoot(this.#dir), "default", () =>
+			this.#assertPathRoot(),
+		);
 	}
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
@@ -347,7 +370,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
-		// Named files, including draft.txt, are created here.
+		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
 		else writeExplicitOwnerOnlyTextSync(path.join(this.#dir, filename), content);
 	}
 
@@ -356,6 +379,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, bytes);
+		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
 		else await Bun.write(path.join(this.#dir, filename), bytes);
 	}
 
@@ -429,8 +453,7 @@ export class ArtifactManager {
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
-		if (this.#store) await this.#store.publishNoReplace(filename, bytes);
-		else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
+		await this.#publishBytes(bytes, filename);
 	}
 
 	/**
@@ -743,6 +766,7 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		const files = await staging.listFiles();
 		const inventory = staging.#inventory();
+		assertNoPendingAttemptWrites(inventory);
 		const names = new Set(inventory.entries.map(entry => entry.relativePath));
 		names.delete("");
 		if (files.length !== names.size || files.some(name => !names.has(name)))
@@ -878,6 +902,7 @@ export class ArtifactManager {
 			const cleanupStore = this.#stagingParentStore;
 			try {
 				const snapshot = cleanupStore.captureTree(this.#stagingRelativePath);
+				assertNoPendingAttemptWrites(snapshot);
 				const issuedRoot = this.#store.subtreeRootAuthority;
 				if (
 					issuedRoot.canonicalPath !== path.resolve(this.#dir) ||
@@ -903,11 +928,13 @@ export class ArtifactManager {
 			}
 		} else {
 			const expected = this.#inventory();
+			assertNoPendingAttemptWrites(expected);
 			if (inventory && !isDeepStrictEqual(expected, inventory))
 				throw new Error("artifact_staging_inventory_changed");
 			const root = expected.entries.find(entry => entry.relativePath === "");
 			if (!root) throw new Error("unsafe_staged_artifact");
 			const parent = fsSync.lstatSync(path.dirname(this.#dir), { bigint: true });
+			const quarantineName = `.retiring-${randomUUID()}`;
 			const result = exactUnlink(this.#dir, {
 				directory: true,
 				dev: BigInt(root.dev),
@@ -916,9 +943,35 @@ export class ArtifactManager {
 				mtimeNs: BigInt(root.mtimeNs),
 				parentDev: parent.dev,
 				parentIno: parent.ino,
-				quarantineName: `.retiring-${randomUUID()}`,
+				quarantineName,
 			});
-			if (!result.ok || !result.detachedPath) throw new Error(result.code ?? "artifact_staging_root_changed");
+			if (!result.ok || !result.detachedPath) {
+				// A successor can arrive inside the native exchange. Restore that
+				// directory only to a vacant name, never over a third generation.
+				let recovery = result.detachedPath;
+				if (
+					result.code === "identity_mismatch" &&
+					recovery === path.join(path.dirname(this.#dir), quarantineName)
+				) {
+					const current = fsSync.lstatSync(recovery, { bigint: true, throwIfNoEntry: false });
+					if (
+						current?.isDirectory() &&
+						(String(current.dev) !== root.dev || String(current.ino) !== root.ino) &&
+						renameNoReplacePath(recovery, this.#dir).ok
+					)
+						recovery = undefined;
+				}
+				const retained = [
+					recovery,
+					result.retainedUnknownPath,
+					result.retainedPlaceholderPath,
+					result.retainedSuccessorPath,
+				].filter(Boolean);
+				throw new Error(
+					`${result.code ?? "artifact_staging_root_changed"}${retained.length ? `; retained: ${retained.join(", ")}` : ""}`,
+					{ cause: result },
+				);
+			}
 			const detached = result.detachedPath;
 			const files = expected.entries.filter(entry => entry.relativePath);
 			// Directory rename changes its ctime; every child must still be the exact generation captured above.
@@ -932,31 +985,72 @@ export class ArtifactManager {
 			// Once detached and validated, debris cleanup cannot revoke publication.
 			// Never delete a changed child by name or recursively consume a late file.
 			try {
-				for (const file of files) {
-					const pathname = path.join(detached, file.relativePath);
-					// The direct primitive checks its input both before and after its own
-					// quarantine rename. That rename changes ctime, so check it here only.
-					if (fsSync.lstatSync(pathname, { bigint: true }).ctimeNs !== BigInt(file.ctimeNs))
-						throw new Error("artifact_staging_inventory_changed");
-					const removed = exactUnlinkDirect(pathname, {
-						dev: BigInt(file.dev),
-						ino: BigInt(file.ino),
-						nlink: 1n,
-						size: BigInt(file.size),
-						parentDev: BigInt(root.dev),
-						parentIno: BigInt(root.ino),
-						mtimeNs: BigInt(file.mtimeNs),
-						sha256: file.sha256,
-						quarantineName: `.removing-${randomUUID()}`,
-					});
-					if (!removed.ok) throw new Error(removed.code ?? "artifact_staging_cleanup_failed");
-				}
+				for (const file of files) await this.#removeDetachedFile(detached, root, file);
 				await fs.rmdir(detached);
 			} catch (error) {
+				if (!inventory) throw new Error(`Artifact discard failed; retained: ${detached}`, { cause: error });
 				logger.warn("Detached artifact attempt retained for cleanup", { detached, error: String(error) });
 			}
 		}
 		this.#dirCreated = false;
+	}
+
+	async #removeDetachedFile(
+		detached: string,
+		root: NativeDirectoryTreeEntry,
+		file: NativeDirectoryTreeEntry,
+	): Promise<void> {
+		const pathname = path.join(detached, file.relativePath);
+		// The direct primitive checks its input both before and after its own
+		// quarantine rename. That rename changes ctime, so check it here only.
+		if (fsSync.lstatSync(pathname, { bigint: true }).ctimeNs !== BigInt(file.ctimeNs))
+			throw new Error("artifact_staging_inventory_changed");
+		// On Unix, an independent process can write through an already-open fd
+		// even during exactUnlinkDirect's final check/unlink interval. Retain
+		// a reader across unlink to recover bytes from that interval. Windows
+		// denies concurrent writers while deleting via the verified handle.
+		const fd =
+			process.platform === "win32"
+				? undefined
+				: fsSync.openSync(
+						pathname,
+						fsSync.constants.O_RDONLY | fsSync.constants.O_NOFOLLOW | fsSync.constants.O_NONBLOCK,
+					);
+		try {
+			if (fd !== undefined) {
+				const held = fsSync.fstatSync(fd, { bigint: true });
+				if (!held.isFile() || held.dev !== BigInt(file.dev) || held.ino !== BigInt(file.ino))
+					throw new Error("artifact_staging_inventory_changed");
+			}
+			const removed = exactUnlinkDirect(pathname, {
+				dev: BigInt(file.dev),
+				ino: BigInt(file.ino),
+				nlink: 1n,
+				size: BigInt(file.size),
+				parentDev: BigInt(root.dev),
+				parentIno: BigInt(root.ino),
+				mtimeNs: BigInt(file.mtimeNs),
+				sha256: file.sha256,
+				quarantineName: `.removing-${randomUUID()}`,
+			});
+			if (!removed.ok) throw new Error(removed.code ?? "artifact_staging_cleanup_failed");
+			if (fd !== undefined) {
+				const after = fsSync.fstatSync(fd, { bigint: true });
+				if (after.size !== BigInt(file.size) || after.mtimeNs !== BigInt(file.mtimeNs)) {
+					const recovery = fsSync.openSync(pathname, "wx", 0o600);
+					try {
+						const written = await Bun.write(Bun.file(recovery), Bun.file(fd).slice(0, Number(after.size)));
+						if (BigInt(written) !== after.size) throw new Error("artifact_staging_recovery_short_write");
+						fsSync.fsyncSync(recovery);
+					} finally {
+						fsSync.closeSync(recovery);
+					}
+					throw new Error("artifact_staging_inventory_changed");
+				}
+			}
+		} finally {
+			if (fd !== undefined) fsSync.closeSync(fd);
+		}
 	}
 
 	/** Persist exact UTF-8 text for heap-eviction rehydration. */
