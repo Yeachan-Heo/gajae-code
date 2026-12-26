@@ -15,6 +15,7 @@ import {
 	exactUnlinkDirect,
 	type NativeDirectoryTreeEntry,
 	type NativeDirectoryTreeSnapshot,
+	renameDirectoryNoReplacePath,
 	renameNoReplacePath,
 	snapshotDirectoryTree,
 } from "@gajae-code/natives";
@@ -31,7 +32,7 @@ import {
 	publishManagedFileNoReplaceSync,
 	replaceManagedFileSync,
 } from "./internal/managed-session-storage";
-import { classifyNativePublishOutcome } from "./internal/native-publish-outcome";
+import { classifyNativePublishOutcome, mayCleanCurrentStaging } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 
@@ -703,7 +704,21 @@ export class ArtifactManager {
 			const temporary = fsSync.mkdtempSync(path.join(parent, ".issuing-"));
 			pathRoot = fsSync.lstatSync(temporary, { bigint: true });
 			if (!pathRoot.isDirectory()) throw new Error("unsafe_staged_artifact");
-			const outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, attemptDir));
+			let outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, attemptDir));
+			// Linux mounts can reject RENAME_NOREPLACE with ENOSYS or EINVAL.
+			// Do not retry collisions, missing sources, or uncertain publication.
+			if (
+				process.platform === "linux" &&
+				outcome.primitive === "renameat2_noreplace" &&
+				mayCleanCurrentStaging(outcome) &&
+				outcome.code === outcome.reason &&
+				(outcome.reason === "atomic_unavailable" || outcome.reason === "invalid_request")
+			) {
+				const current = fsSync.lstatSync(temporary, { bigint: true });
+				if (!current.isDirectory() || current.dev !== pathRoot.dev || current.ino !== pathRoot.ino)
+					throw new Error("artifact_staging_root_changed");
+				outcome = classifyNativePublishOutcome(renameDirectoryNoReplacePath(temporary, attemptDir));
+			}
 			if (!outcome.ok)
 				throw new Error(outcome.reason === "destination_exists" ? "destination_conflict" : outcome.reason, {
 					cause: { temporary, outcome },

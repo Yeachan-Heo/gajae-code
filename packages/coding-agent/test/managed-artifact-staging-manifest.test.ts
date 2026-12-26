@@ -255,6 +255,40 @@ for (const managed of [true, false]) {
 	});
 }
 
+describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting rename flags", () => {
+	for (const code of ["invalid_request", "atomic_unavailable", "not_found", "io_error"]) {
+		it(`handles ${code} without retrying an uncertain move or missing source`, async () => {
+			const { attempt } = await fixture(false);
+			const unknown = code === "io_error";
+			const fallback = vi.spyOn(native, "renameDirectoryNoReplacePath");
+			const hook = vi.spyOn(native, "renameNoReplacePath").mockReturnValueOnce({
+				ok: false,
+				code,
+				primitive: "renameat2_noreplace",
+				mutationState: unknown ? "unknown" : "not_committed",
+				durabilityState: unknown ? "not_provable" : "not_attempted",
+				reason: unknown ? "unknown" : code === "not_found" ? "invalid_request" : code,
+				phase: code === "invalid_request" || code === "not_found" ? "preflight" : "rename",
+				diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+			});
+			try {
+				if (unknown || code === "not_found") {
+					expect(attempt).toThrow(unknown ? "unknown" : "invalid_request");
+					expect(fallback).not.toHaveBeenCalled();
+				} else {
+					const staging = attempt();
+					expect(fallback).toHaveBeenCalledTimes(1);
+					await staging.replaceNamed("winner.md", "candidate");
+					expect(await Bun.file(path.join(staging.dir, "winner.md")).text()).toBe("candidate");
+				}
+			} finally {
+				hook.mockRestore();
+				fallback.mockRestore();
+			}
+		});
+	}
+});
+
 it("does not overwrite an empty managed winner during path issuance", async () => {
 	const { attempt, root, attemptId } = await fixture(true);
 	const peer = new ArtifactManager(root);
