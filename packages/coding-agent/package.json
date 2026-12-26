@@ -487,6 +487,7 @@
 		"./modes/shared/agent-wire/*": null,
 		"./modes/components/model-role-editor": null,
 		"./modes/components/role-model-picker": null,
+		"./modes/components/sessions-dashboard": null,
 		"./modes": {
 			"types": "./src/modes/index.ts",
 			"import": "./src/modes/index.ts"
