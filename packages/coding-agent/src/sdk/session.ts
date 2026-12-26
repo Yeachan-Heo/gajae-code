@@ -2785,6 +2785,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
 			sessionId: sessionManager.getSessionId(),
 			transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
+			legacyTranscriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 			persistedChain: persistedDefaultChain,
 			persistedChainEntryId,
 			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
@@ -7117,6 +7118,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							settings,
 							sessionId: sessionManager.getSessionId(),
 							transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
+							legacyTranscriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 							persistedChain: session.getConfiguredModelChainState("default"),
 							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
 							currentDefaultEntries,
@@ -7900,6 +7902,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					await session.awaitDisposeCompletion();
 				}
 			});
+			if (asyncJobManagerAdmitted && asyncJobManager) {
+				const failedAsyncJobManager = asyncJobManager;
+				await attemptCleanup(() => {
+					// Disposing this failed session cleared the process-global manager it owned.
+					// Restore the previously live session's manager unless a newer session
+					// installed one while disposal awaited.
+					const current = AsyncJobManager.instance();
+					if (current === undefined || current === failedAsyncJobManager)
+						AsyncJobManager.setInstance(priorAsyncJobManager);
+				});
+			}
 			await attemptCleanup(() => startupPythonCleanup);
 		} else {
 			if (hasRegistered)

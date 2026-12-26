@@ -35552,9 +35552,11 @@ export class AgentSession {
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
 			const ownership = readDurableModelProfileOwnership(this.settings);
 			const transcriptIdentity = modelProfileMaterializationTranscriptIdentity(this.sessionManager.getSessionFile());
+			const legacyTranscriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 			const validationKey = JSON.stringify([
 				this.sessionManager.getSessionId(),
 				transcriptIdentity ?? null,
+				legacyTranscriptIdentity ?? null,
 				this.sessionManager.getBranchGeneration(),
 				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
 				materializationReceiptDigest.digest,
@@ -35579,6 +35581,7 @@ export class AgentSession {
 				const evidence = {
 					sessionId: this.sessionManager.getSessionId(),
 					transcriptIdentity,
+					legacyTranscriptIdentity,
 					persistedChain: configuredChain,
 					ownership,
 					receiptDigest: materializationReceiptDigest,
@@ -39659,6 +39662,8 @@ export class AgentSession {
 				const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
 					this.sessionManager.getSessionFile(),
 				);
+				const materializationLegacyTranscriptIdentity =
+					this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
@@ -39666,6 +39671,7 @@ export class AgentSession {
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
 					transcriptIdentity: materializationTranscriptIdentity,
+					legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
 					ownership:
@@ -39681,6 +39687,7 @@ export class AgentSession {
 					persistedChainIsStale = isInterruptedModelProfileMaterialization({
 						sessionId: this.sessionManager.getSessionId(),
 						transcriptIdentity: materializationTranscriptIdentity,
+						legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
 						ownership:
@@ -39947,6 +39954,8 @@ export class AgentSession {
 								transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
 									this.sessionManager.getSessionFile(),
 								),
+								legacyTranscriptIdentity:
+									this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 								persistedChain: this.getConfiguredModelChainState("default"),
 								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
 								currentDefaultEntries,

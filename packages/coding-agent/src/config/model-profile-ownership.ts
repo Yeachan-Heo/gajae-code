@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
+import * as path from "node:path";
 import * as util from "node:util";
 import { resolveModelProfileName } from "./model-profile-contract";
 import { normalizeModelSelectorValue } from "./model-selector-value";
@@ -285,6 +286,14 @@ function normalizeMaterializationChainEntryId(value: string | undefined): string
 	return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
+function normalizeMaterializationTranscriptPath(value: string): string {
+	try {
+		return fsSync.realpathSync(path.resolve(value));
+	} catch {
+		return path.resolve(value);
+	}
+}
+
 type ModelProfileMaterializationReceiptDigestVersion = "v1" | "v2";
 
 function modelProfileMaterializationReceiptDigest(
@@ -376,6 +385,7 @@ export function withModelProfileMaterializationReceiptDigest(
 export function isInterruptedModelProfileMaterialization(input: {
 	sessionId: string | undefined;
 	transcriptIdentity?: string;
+	legacyTranscriptIdentity?: string;
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
 	ownership: DurableModelProfileOwnership | undefined;
@@ -390,7 +400,8 @@ export function isInterruptedModelProfileMaterialization(input: {
 	const currentDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
 	if (currentDefaultEntries.length === 0) return false;
 	const persisted = normalizeMaterializationChain(input.persistedChain);
-	if (input.receiptDigest === undefined) return false;
+	const receiptDigest = input.receiptDigest;
+	if (receiptDigest === undefined) return false;
 	const digestInput = {
 		sessionId: input.sessionId,
 		transcriptIdentity: input.transcriptIdentity,
@@ -399,15 +410,29 @@ export function isInterruptedModelProfileMaterialization(input: {
 		committedDefaultEntries: currentDefaultEntries,
 		ownershipVersion: ownership.version,
 	};
+	const matchesDigest = (version: ModelProfileMaterializationReceiptDigestVersion, transcriptIdentity: string) =>
+		bindModelProfileMaterializationReceiptDigest(
+			modelProfileMaterializationReceiptDigest({ ...digestInput, transcriptIdentity }, version),
+			receiptDigest.defaultRoleGeneration,
+		) === receiptDigest.digest;
 	// The v2 digest canonicalizes the transcript path and adds its own domain
-	// prefix. Keep recognizing valid receipts written by the v1 implementation
-	// so an interrupted materialization spanning an upgrade still recovers.
-	for (const version of ["v2", "v1"] as const) {
-		const expectedDigest = bindModelProfileMaterializationReceiptDigest(
-			modelProfileMaterializationReceiptDigest(digestInput, version),
-			input.receiptDigest.defaultRoleGeneration,
-		);
-		if (expectedDigest === input.receiptDigest.digest) return true;
+	// prefix.
+	if (matchesDigest("v2", input.transcriptIdentity)) return true;
+	// Legacy v1 receipts bound the caller-spelled transcript path because the old
+	// producer did not resolve the final basename. Accept that original spelling
+	// and the canonical identity, but only when both resolve to this same file so
+	// a copied transcript cannot reuse the receipt.
+	const v1TranscriptIdentities = new Set<string>([input.transcriptIdentity]);
+	if (
+		typeof input.legacyTranscriptIdentity === "string" &&
+		input.legacyTranscriptIdentity.trim() !== "" &&
+		normalizeMaterializationTranscriptPath(input.legacyTranscriptIdentity) ===
+			normalizeMaterializationTranscriptPath(input.transcriptIdentity)
+	) {
+		v1TranscriptIdentities.add(input.legacyTranscriptIdentity);
+	}
+	for (const transcriptIdentity of v1TranscriptIdentities) {
+		if (matchesDigest("v1", transcriptIdentity)) return true;
 	}
 	return false;
 }
@@ -432,6 +457,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 	durableSnapshot: Readonly<Record<string, unknown>> | undefined;
 	sessionId: string | undefined;
 	transcriptIdentity: string | undefined;
+	legacyTranscriptIdentity?: string;
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
 	currentDefaultEntries: readonly string[];
@@ -461,6 +487,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 		return isInterruptedModelProfileMaterialization({
 			sessionId: input.sessionId,
 			transcriptIdentity: input.transcriptIdentity,
+			legacyTranscriptIdentity: input.legacyTranscriptIdentity,
 			persistedChain: input.persistedChain,
 			persistedChainEntryId: input.persistedChainEntryId,
 			ownership,
@@ -474,6 +501,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 	return isInterruptedModelProfileMaterialization({
 		sessionId: input.sessionId,
 		transcriptIdentity: input.transcriptIdentity,
+		legacyTranscriptIdentity: input.legacyTranscriptIdentity,
 		persistedChain: input.persistedChain,
 		persistedChainEntryId: input.persistedChainEntryId,
 		ownership: readDurableModelProfileOwnership(settings),

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
@@ -7,6 +8,7 @@ import { type Api, type AssistantMessage, Effort, type Model } from "@gajae-code
 import { unregisterCustomApis } from "@gajae-code/ai/api-registry";
 import type { AuthCredentialSelector } from "@gajae-code/ai/core";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { acquireFileLock, FileLockTestHooks } from "@gajae-code/coding-agent/config/file-lock";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
@@ -17,6 +19,8 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { type ConfiguredModelChain, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
+import { normalizeModelSelectorValue } from "../src/config/model-selector-value";
 import type { ExtensionFactory } from "../src/extensibility/extensions/types";
 import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/redaction";
 
@@ -213,6 +217,94 @@ async function createInterruptedTarget(input: {
 	return { file, sessionId: target.sessionManager.getSessionId(), target };
 }
 
+function createTranscriptPathAlias(file: string): { file: string; restoreRealpath: () => void } {
+	const directory = path.dirname(file);
+	const basename = path.basename(file);
+	const variantBasename = basename === basename.toLowerCase() ? basename.toUpperCase() : basename.toLowerCase();
+	const variant = path.join(directory, variantBasename);
+	if (variant === file) throw new Error("Expected a case-variant transcript path");
+	try {
+		if (fs.realpathSync(variant) === fs.realpathSync(file)) {
+			return { file: variant, restoreRealpath: () => {} };
+		}
+	} catch {}
+	// Case-sensitive hosts hard-link the same transcript under the variant spelling and
+	// make realpath resolve it to the canonical spelling as a case-insensitive host does.
+	fs.linkSync(file, variant);
+	const canonicalFile = fs.realpathSync(file);
+	const originalRealpathSync = fs.realpathSync.bind(fs);
+	const realpathSpy = vi.spyOn(fs, "realpathSync").mockImplementation(((target: fs.PathLike, options?: unknown) => {
+		if (typeof target === "string" && path.resolve(target) === path.resolve(variant)) return canonicalFile;
+		return options === undefined ? originalRealpathSync(target) : originalRealpathSync(target, options as never);
+	}) as unknown as typeof fs.realpathSync);
+	return { file: variant, restoreRealpath: () => realpathSpy.mockRestore() };
+}
+
+function legacyV1MaterializationReceiptDigest(input: {
+	sessionId: string;
+	transcriptIdentity: string;
+	previousChainEntryId: string | undefined;
+	previousChain: {
+		entries: readonly string[];
+		origin: string;
+		identity?: string;
+		explicitHead: boolean;
+	};
+	committedDefaultEntries: readonly string[];
+	ownershipVersion: number;
+}): number {
+	const payload = JSON.stringify([
+		"gjc.model-profile.materialization-receipt.v1",
+		input.sessionId,
+		input.transcriptIdentity,
+		input.previousChainEntryId ?? null,
+		"default",
+		[...input.previousChain.entries],
+		input.previousChain.origin,
+		input.previousChain.identity ?? null,
+		input.previousChain.explicitHead,
+		false,
+		normalizeModelSelectorValue(input.committedDefaultEntries),
+		input.ownershipVersion,
+	]);
+	return Number.parseInt(createHash("sha256").update(payload).digest("hex").slice(0, 13), 16);
+}
+
+function bindLegacyV1MaterializationReceiptDigest(digest: number, defaultRoleGeneration: number): number {
+	const payload = JSON.stringify([
+		"gjc.model-profile.materialization-receipt-generation.v1",
+		digest,
+		defaultRoleGeneration,
+	]);
+	return Number.parseInt(createHash("sha256").update(payload).digest("hex").slice(0, 13), 16);
+}
+
+function installLegacyV1MaterializationReceipt(input: {
+	settings: Settings;
+	target: AgentSession;
+	transcriptIdentity: string;
+}): void {
+	const roleWrites = input.settings.getGlobal("modelProfile.roleWrites") as unknown as
+		| { schemaVersion: 1; generations: Record<string, number> }
+		| undefined;
+	if (!roleWrites) throw new Error("Expected durable role-write ledger");
+	const generations = { ...roleWrites.generations };
+	const defaultRoleGeneration = generations.$materializationReceiptGeneration;
+	if (typeof defaultRoleGeneration !== "number") throw new Error("Expected receipt generation");
+	const previousChain = input.target.getConfiguredModelChainState("default");
+	if (!previousChain) throw new Error("Expected previous configured default chain");
+	const legacyDigest = legacyV1MaterializationReceiptDigest({
+		sessionId: input.target.sessionManager.getSessionId(),
+		transcriptIdentity: input.transcriptIdentity,
+		previousChainEntryId: input.target.sessionManager.getModelProfileMaterializationKey(),
+		previousChain,
+		committedDefaultEntries: normalizeModelSelectorValue(input.settings.getGlobal("modelRoles")?.default),
+		ownershipVersion: readDurableModelProfileOwnership(input.settings).version,
+	});
+	generations.$materializationReceipt = bindLegacyV1MaterializationReceiptDigest(legacyDigest, defaultRoleGeneration);
+	input.settings.set("modelProfile.roleWrites", { schemaVersion: 1, generations } as never);
+}
+
 async function createSdkSessionWithManager(
 	manager: SessionManager,
 	settings: Settings | undefined,
@@ -379,6 +471,52 @@ describe("SDK model-profile materialization recovery", () => {
 
 		expect(opened.getConfiguredModelChain("default")).toEqual(oldChain);
 		expect(opened.model?.id).toBe(oldHead.id);
+	});
+
+	it("recovers a base-produced v1 receipt through direct resume with a case-variant transcript path", async () => {
+		const oldHead = model("old-head");
+		const oldChain = [selector(oldHead)];
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const newChain = [selector(newHead), selector(newFallback)];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+		const alias = createTranscriptPathAlias(target.file);
+		try {
+			const probe = await SessionManager.open(alias.file);
+			let legacyTranscriptIdentity: string | undefined;
+			try {
+				legacyTranscriptIdentity = probe.getModelProfileMaterializationTranscriptIdentity();
+			} finally {
+				await probe.close();
+			}
+			if (!legacyTranscriptIdentity) throw new Error("Expected legacy transcript identity");
+			installLegacyV1MaterializationReceipt({
+				settings,
+				target: target.target,
+				transcriptIdentity: legacyTranscriptIdentity,
+			});
+
+			const copiedFile = path.join(tempDir.path(), `copied-legacy-${path.basename(target.file)}`);
+			fs.copyFileSync(target.file, copiedFile);
+			const copiedBefore = await Bun.file(copiedFile).text();
+			const copied = await createSdkColdSession(copiedFile, settings);
+			try {
+				expect(copied.model?.id).toBe(oldHead.id);
+				expect(copied.getConfiguredModelChain("default")).toEqual(oldChain);
+				expect(await Bun.file(copiedFile).text()).toBe(copiedBefore);
+			} finally {
+				await copied.dispose();
+			}
+
+			const opened = await createSdkColdSession(alias.file, settings);
+			sessions.push(opened);
+			expect(opened.model?.id).toBe(newHead.id);
+			expect(opened.getConfiguredModelChain("default")).toEqual(newChain);
+			await expectPersistedDefaultChain(target.file, newChain);
+		} finally {
+			alias.restoreRealpath();
+		}
 	});
 
 	for (const resumeModelBehavior of [undefined, "useCurrentDefault"] as const) {
@@ -1633,6 +1771,13 @@ describe("SDK model-profile materialization recovery", () => {
 		} finally {
 			await setupSettings.close();
 		}
+		const liveSession = await createSdkSessionWithManager(
+			SessionManager.create(tempDir.path(), tempDir.path()),
+			recoverySettings(),
+		);
+		sessions.push(liveSession);
+		const liveAsyncJobManager = AsyncJobManager.instance();
+		expect(liveAsyncJobManager).toBeDefined();
 		const targetBefore = await Bun.file(target.file).text();
 		const agentRegistry = new AgentRegistry();
 		const agentId = `cleanup-recovery-${crypto.randomUUID()}`;
@@ -1672,7 +1817,55 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(agentRegistry.get(agentId)).toBeUndefined();
 		expect(loadedScopeSettings.length).toBeGreaterThan(0);
 		expect(loadedScopeSettings[0]?.getStorage()).toBeNull();
+		expect(AsyncJobManager.instance()).toBe(liveAsyncJobManager);
 		expect(await Bun.file(target.file).text()).toBe(targetBefore);
+	});
+
+	it("keeps a newer async job manager installed while a failed startup disposes", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const newChain = [selector(newHead), selector(newFallback)];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+		const manager = await SessionManager.open(target.file);
+		const newerManager = new AsyncJobManager({ onJobComplete: () => {} });
+		let newerInstalled = false;
+		const originalDispose = AgentSession.prototype.dispose;
+		const disposeSpy = vi.spyOn(AgentSession.prototype, "dispose").mockImplementation(async function (
+			this: AgentSession,
+		) {
+			try {
+				await originalDispose.call(this);
+			} finally {
+				if (!newerInstalled) {
+					newerInstalled = true;
+					AsyncJobManager.setInstance(newerManager);
+				}
+			}
+		});
+		try {
+			let raced = false;
+			await expect(
+				createSdkSessionWithManager(manager, settings, {
+					extensions: [
+						async () => {
+							if (raced) return;
+							raced = true;
+							await settings.setGlobalModelRoleAndFlush("default", selector(oldHead));
+						},
+					],
+				}),
+			).rejects.toThrow("invalidated by a newer durable default write");
+			expect(newerInstalled).toBe(true);
+			expect(AsyncJobManager.instance()).toBe(newerManager);
+		} finally {
+			disposeSpy.mockRestore();
+			AsyncJobManager.setInstance(undefined);
+			await newerManager.dispose({ timeoutMs: 100 });
+		}
 	});
 
 	it("rolls back switchSession instead of using a stale receipt-recovered model when a newer default is written", async () => {
