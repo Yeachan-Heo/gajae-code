@@ -2226,12 +2226,21 @@ fn read_with_limit(
 	Ok(RecoveryFsResult::data(before, data))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	static AFTER_DIGEST_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
 #[cfg(target_os = "linux")]
 fn digest_hex(file: &File) -> Result<String, &'static str> {
 	use std::fmt::Write as _;
 	let mut reader = file.try_clone().map_err(|_| "io_error")?;
 	reader.seek(SeekFrom::Start(0)).map_err(|_| "io_error")?;
 	let digest = crate::path_identity::digest_reader(&mut reader).map_err(|_| "io_error")?;
+	#[cfg(test)]
+	if let Some(hook) = AFTER_DIGEST_READ.with(|slot| slot.take()) {
+		hook();
+	}
 	let mut encoded = String::with_capacity(digest.len() * 2);
 	for byte in digest {
 		write!(&mut encoded, "{byte:02x}").map_err(|_| "io_error")?;
@@ -4163,13 +4172,24 @@ fn remove_managed(
 	)? {
 		return Err("identity_mismatch");
 	}
-	let authorized_identity = regular_identity(&authorized)?;
 	let recovery_parent = recovery_directory(root, recovery)?;
 	let quarantine = CString::new(managed_recovery_name(
 		".gjc-managed-remove",
 		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed),
 	)?)
 	.map_err(|_| "io_error")?;
+	// Rename changes ctime. Prove both the descriptor and the name still match
+	// the original receipt after hashing, before losing that generation signal.
+	let authorized_identity = regular_identity(&authorized)?;
+	if authorized_identity.dev != expected_dev
+		|| authorized_identity.ino != expected_ino
+		|| authorized_identity.size != expected_size
+		|| authorized_identity.mtime_ns != expected_mtime_ns
+		|| authorized_identity.ctime_ns != expected_ctime_ns
+		|| !stat_matches_regular_identity(&statat(&source_parent, &name)?, &authorized_identity)
+	{
+		return Err("identity_mismatch");
+	}
 	// The parent is retained, the names are validated, and the quarantine publish
 	// is atomic no-replace: renameat2(RENAME_NOREPLACE) where supported, else a
 	// linkat(2) fallback for filesystems (e.g. NFS) that reject rename flags.
@@ -6787,6 +6807,54 @@ mod tests {
 		assert!(!dir.join("staged").exists(), "staging name removed after publish");
 
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn remove_managed_preserves_source_when_only_ctime_changes_during_digest() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let contents = b"staged";
+		let identity = managed_file(&root, "staged", contents);
+		let source = temporary.0.join("staged");
+		let alias = temporary.0.join("alias");
+		let original_ctime = identity.ctime_ns.clone();
+		AFTER_DIGEST_READ.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move || {
+				// Repeat on coarse clocks until the round trip advances ctime.
+				let start = std::time::Instant::now();
+				let file = File::open(&source).expect("open source");
+				loop {
+					fs::hard_link(&source, &alias).expect("link source");
+					fs::remove_file(&alias).expect("unlink alias");
+					if regular_identity(&file).expect("inspect source").ctime_ns != original_ctime {
+						break;
+					}
+					assert!(start.elapsed().as_secs() < 3, "ctime did not advance");
+				}
+			}));
+		});
+		let result = remove_managed(
+			&root,
+			None,
+			"staged",
+			&identity.dev,
+			&identity.ino,
+			&identity.size,
+			&identity.mtime_ns,
+			&identity.ctime_ns,
+			&file_digest(contents),
+		);
+		assert!(matches!(result, Err("identity_mismatch")));
+		let retained = open_existing(&root, "staged", false).expect("original name retained");
+		let current = regular_identity(&retained).expect("inspect retained source");
+		assert_ne!(current.ctime_ns, identity.ctime_ns);
+		assert_eq!(current.dev, identity.dev);
+		assert_eq!(current.ino, identity.ino);
+		assert_eq!(current.nlink, "1");
+		assert_eq!(current.size, identity.size);
+		assert_eq!(current.mtime_ns, identity.mtime_ns);
+		assert_eq!(digest_hex(&retained).expect("hash retained source"), file_digest(contents));
+		assert_eq!(fs::read_dir(&temporary.0).expect("list root").count(), 1);
 	}
 
 	/// Opt-in companion to the publish case: detaching must survive the same
