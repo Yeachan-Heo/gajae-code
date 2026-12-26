@@ -6391,7 +6391,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		});
 		hasRegistered = true;
 
-		const { systemPrompt } = await logger.time(
+		let { systemPrompt } = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -6657,6 +6657,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						.find(candidate => candidate.provider === provider && candidate.id === id);
 				await prepareSavedModelRebind([`${provider}/${id}`], true);
 				let rebound: Model | undefined;
+				let reboundSelector = restoredSavedSelector;
 				let selectedModelRemoved = false;
 				let selectedModelApiChanged = false;
 				const markAuthenticatedUnlistedAsRemoved = async (candidate: Model | undefined): Promise<void> => {
@@ -6729,7 +6730,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						if (commitSinceSelection()) continue;
 						if (replacement) {
 							rebound = replacement.model;
-							restoredSavedSelector = replacement.selector;
+							reboundSelector = replacement.selector;
 						}
 					}
 				}
@@ -6740,6 +6741,18 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						`Model ${failedModelLabel} is no longer available after its provider configuration changed.`,
 					);
 				}
+				// Tool metadata uses the model selector, and even same-API models can differ on intent.
+				if (
+					rebound.provider !== provider ||
+					rebound.id !== id ||
+					supportsIntentField(rebound) !== supportsIntentField(selected)
+				) {
+					const rebuilt = await rebuildSystemPrompt(initialToolNames, toolRegistry, rebound);
+					// A commit during prompt construction must retry from the original chain position.
+					if (commitSinceSelection()) continue;
+					systemPrompt = rebuilt.systemPrompt;
+				}
+				restoredSavedSelector = reboundSelector;
 				model = rebound;
 				modelSelectedApi = rebound.api;
 				thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);

@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test, vi } 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@gajae-code/agent-core";
+import { Agent, INTENT_FIELD } from "@gajae-code/agent-core";
 import { closeModelCache, DEFAULT_MODEL_PER_PROVIDER, Effort, getBundledModel, type Model } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
@@ -2988,6 +2989,58 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(invalidate).not.toHaveBeenCalled();
 				expect(refresh).not.toHaveBeenCalled();
 				expect(reserve).not.toHaveBeenCalled();
+			} finally {
+				await session.dispose();
+			}
+		});
+
+		test("a late shared-registry successor keeps startup and first-turn intent guidance aligned with the tool schema", async () => {
+			const KEPT = "kept.commit.example.test";
+			const successor = "deepseek-chat";
+			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT });
+			using hosts = recordHosts(host => (host === KEPT ? [successor] : [commitModel]));
+			await modelRegistry.refreshProvider("fixture-commit-a", "online", commitScope);
+			await modelRegistry.refreshProvider("fixture-commit-b", "online", commitScope);
+			hosts.held = true;
+			const field = `\`${INTENT_FIELD}\``;
+			const commits: Promise<void>[] = [];
+			let originalMentionsIntent: boolean | undefined;
+			const { session } = await createAgentSession({
+				...sharedRegistrySessionOptions(
+					commitSession(`fixture-commit-a/${commitModel}`, `fixture-commit-b/${successor}`),
+				),
+				toolNames: ["read"],
+				deferMemoryBackendStartup: true,
+				systemPrompt: prompt => {
+					// Drop the primary after its prompt was built. Interrupt the successor rebuild
+					// once more: retrying must not skip that still-valid saved entry.
+					originalMentionsIntent ??= prompt.some(block => block.includes(field));
+					if (commits.length < 2) commits.push(queueCommit({ "fixture-commit-b": KEPT }));
+					return prompt;
+				},
+			});
+			try {
+				await Promise.all(commits);
+				expect(originalMentionsIntent).toBe(true);
+				expect(session.model).toMatchObject({
+					provider: "fixture-commit-b",
+					id: successor,
+					api: "openai-responses",
+				});
+				expect(session.agent.intentTracing).toBe(true);
+				const startupMentionsIntent = session.systemPrompt.some(block => block.includes(field));
+				const mock = createMockModel({ handler: { content: ["done"] } });
+				session.agent.streamFn = mock.stream;
+				await session.agent.prompt("Hello");
+				const context = mock.calls[0]!.context;
+				const read = context.tools?.find(tool => tool.name === "read");
+				const properties = (read?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
+				expect(properties).toBeDefined();
+				expect(properties).not.toHaveProperty(INTENT_FIELD);
+				expect(startupMentionsIntent).toBe(false);
+				expect(commits).toHaveLength(2);
+				expect(context.systemPrompt?.some(block => block.includes(field))).toBe(false);
+				expect(hosts.afterHold).toEqual([]);
 			} finally {
 				await session.dispose();
 			}
