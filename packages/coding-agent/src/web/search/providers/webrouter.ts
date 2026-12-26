@@ -206,6 +206,8 @@ function spawnWebRouter(uvx: string, args: string[], env: Record<string, string>
 			cwd: path.dirname(uvx),
 			env,
 			signal,
+			// Only diagnostics need the bounded tail; a noisy child must not grow parent memory.
+			stderrRetention: "tail",
 		});
 	} catch {
 		throw new SearchProviderError("webrouter", "WebRouter could not be started", 502);

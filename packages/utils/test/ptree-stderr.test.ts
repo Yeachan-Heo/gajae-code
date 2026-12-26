@@ -15,12 +15,13 @@ process.exit(${exitCode});
 }
 
 describe("ptree stderr retention", () => {
-	it("bounds raw stderr retained for wait({ stderr: 'full' })", async () => {
+	it("returns lossless full stderr for wait({ stderr: 'full' })", async () => {
 		const child = ptree.spawn(noisyStderr(0));
 		const result = await child.wait({ stderr: "full" });
 		expect(result.exitCode).toBe(0);
-		expect(Buffer.byteLength(result.stderr, "utf8")).toBe(ptree.MAX_STDERR_RETAINED_BYTES);
+		expect(Buffer.byteLength(result.stderr, "utf8")).toBe(4 + 32 * 65536 + 9);
 		expect(result.stderr.startsWith("HEAD")).toBe(true);
+		expect(result.stderr.endsWith("TAIL-MARK")).toBe(true);
 	});
 
 	it("keeps a bounded diagnostic tail for a noisy failing child", async () => {
@@ -34,5 +35,20 @@ describe("ptree stderr retention", () => {
 		expect(failure.exitCode).toBe(7);
 		expect(failure.stderr.length).toBeLessThanOrEqual(NonZeroExitError.MAX_TRACE);
 		expect(failure.stderr.endsWith("TAIL-MARK")).toBe(true);
+	});
+
+	it("keeps only the bounded tail when spawn opts into tail retention", async () => {
+		const child = ptree.spawn(noisyStderr(0), { stderrRetention: "tail" });
+		const result = await child.wait();
+		expect(result.exitCode).toBe(0);
+		expect(result.stderr.length).toBeLessThanOrEqual(NonZeroExitError.MAX_TRACE);
+		expect(result.stderr.endsWith("TAIL-MARK")).toBe(true);
+		await child.exited;
+	});
+
+	it("rejects wait({ stderr: 'full' }) when spawn disabled raw retention", async () => {
+		const child = ptree.spawn(noisyStderr(0), { stderrRetention: "tail" });
+		await expect(child.wait({ stderr: "full" })).rejects.toThrow('stderr: "full" was requested');
+		await child.exited;
 	});
 });
