@@ -1063,6 +1063,104 @@ describe("agentLoop: generic repair admission and intent policy", () => {
 		expect(results).toEqual([{ isError: false, text: "secret" }]);
 	});
 
+	async function runClaudePrefixedAttempt(options: {
+		submittedNames: string[];
+		calledName: string;
+		payloadApi?: string;
+		toolChoice?: unknown;
+	}): Promise<{ results: Array<{ isError?: boolean; text: string }>; executions: string[] }> {
+		const executions: string[] = [];
+		const context: AgentContext = {
+			systemPrompt: [""],
+			messages: [],
+			tools: [makeEchoTool(executions), makeTokenTool("alpha", executions)],
+		};
+		const mock = createMockModel({
+			responses: [
+				async (_context: Context, streamOptions?: SimpleStreamOptions) => {
+					await streamOptions?.onPayload?.(
+						{
+							tools: options.submittedNames.map(name => ({ name, input_schema: { type: "object" } })),
+							...(options.toolChoice === undefined ? {} : { tool_choice: options.toolChoice }),
+						},
+						options.payloadApi === undefined ? undefined : ({ ...mock, api: options.payloadApi } as Model),
+						streamOptions.attemptScope,
+						streamOptions.signal,
+					);
+					return {
+						content: [
+							{ type: "toolCall", id: "tc-claude", name: options.calledName, arguments: { token: "secret" } },
+						],
+					};
+				},
+				{ content: ["done"] },
+			],
+		});
+		const results: Array<{ isError?: boolean; text: string }> = [];
+		const stream = agentLoop(
+			[createUserMessage("do the thing")],
+			context,
+			{ model: mock, convertToLlm: identityConverter, onPayload: payload => payload },
+			undefined,
+			mock.stream,
+		);
+		for await (const event of stream) {
+			if (event.type === "tool_execution_end") {
+				const first = event.result.content?.[0];
+				results.push({ isError: event.isError, text: first?.type === "text" ? first.text : "" });
+			}
+		}
+		return { results, executions };
+	}
+
+	it("admits tool calls submitted under the Claude proxy_ wire prefix (#8810)", async () => {
+		const { results, executions } = await runClaudePrefixedAttempt({
+			submittedNames: ["proxy_echo", "proxy_alpha"],
+			calledName: "alpha",
+			payloadApi: "anthropic-messages",
+		});
+
+		expect(executions).toEqual(["alpha:secret"]);
+		expect(results).toEqual([{ isError: false, text: "secret" }]);
+	});
+
+	it("admits a Claude-prefixed named tool_choice target (#8810)", async () => {
+		const { results, executions } = await runClaudePrefixedAttempt({
+			submittedNames: ["proxy_echo", "proxy_alpha"],
+			calledName: "alpha",
+			payloadApi: "anthropic-messages",
+			toolChoice: { type: "tool", name: "proxy_alpha" },
+		});
+
+		expect(executions).toEqual(["alpha:secret"]);
+		expect(results).toEqual([{ isError: false, text: "secret" }]);
+	});
+
+	it("still rejects a tool withheld from a Claude-prefixed submitted list (#8810)", async () => {
+		const { results, executions } = await runClaudePrefixedAttempt({
+			submittedNames: ["proxy_echo"],
+			calledName: "alpha",
+			payloadApi: "anthropic-messages",
+		});
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0]?.isError).toBe(true);
+		expect(results[0]?.text).toContain('Tool call "alpha" was not admitted by the submitted tool list.');
+	});
+
+	it("does not strip a proxy_ prefix for payloads from other provider APIs (#8810)", async () => {
+		const { results, executions } = await runClaudePrefixedAttempt({
+			submittedNames: ["proxy_echo", "proxy_alpha"],
+			calledName: "alpha",
+		});
+
+		expect(executions).toEqual([]);
+		expect(results).toHaveLength(1);
+		expect(results[0]?.isError).toBe(true);
+		expect(results[0]?.text).toContain('Tool call "alpha" was not admitted by the submitted tool list.');
+	});
+
 	it("admits ordinary tool calls when the observed payload shape is unrecognized (#8624 review)", async () => {
 		const executions: string[] = [];
 		const context: AgentContext = {

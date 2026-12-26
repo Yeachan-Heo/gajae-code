@@ -26,6 +26,7 @@ import {
 	validateToolArguments,
 	zodToWireSchema,
 } from "@gajae-code/ai/agent-runtime";
+import { stripClaudeToolPrefix } from "@gajae-code/ai/providers/anthropic";
 import {
 	COMPOSER_BASH_POLICY_RECOVERY_PROMPT,
 	isCurrentComposerBashPolicyBlockedError,
@@ -4830,8 +4831,8 @@ async function runLoopBody(
 			let attemptAdmission: AttemptToolAdmission | undefined;
 			let submittedPayloadTools: SubmittedPayloadTools | undefined;
 			let submittedPayloadToolChoice: unknown;
-			const captureSubmittedPayload = (payload: unknown): void => {
-				submittedPayloadTools = extractSubmittedPayloadTools(payload);
+			const captureSubmittedPayload = (payload: unknown, payloadModel?: { api?: string }): void => {
+				submittedPayloadTools = extractSubmittedPayloadTools(payload, payloadModel?.api ?? config.model.api);
 				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
 			};
 			const attemptTransaction = managedTransaction;
@@ -4879,7 +4880,7 @@ async function runLoopBody(
 								signal?: AbortSignal,
 							) => {
 								const replacement = await configuredOnPayload(payload, model, scope, signal);
-								captureSubmittedPayload(replacement ?? payload);
+								captureSubmittedPayload(replacement ?? payload, model);
 								return replacement;
 							},
 						}
@@ -5775,6 +5776,17 @@ interface AttemptToolAdmission {
 interface SubmittedPayloadTools {
 	names: Set<string>;
 	declarations: SubmittedToolDeclaration[];
+	/** Undoes the submitting provider's wire-name encoding, when it has one. */
+	decodeWireName?: (name: string) => string | undefined;
+}
+
+/**
+ * Anthropic OAuth requests submit tools as `proxy_<name>` and strip the prefix
+ * from the calls that come back, so the declared wire name never equals the
+ * configured tool name. Other APIs submit names as configured.
+ */
+function submittedWireNameDecoder(api: string | undefined): ((name: string) => string | undefined) | undefined {
+	return api === "anthropic-messages" ? name => stripClaudeToolPrefix(name) : undefined;
 }
 
 function payloadRecord(value: unknown): Record<string, unknown> | undefined {
@@ -5820,7 +5832,7 @@ function collectPayloadToolDeclarations(entry: unknown, declarations: SubmittedT
 	}
 }
 
-function extractSubmittedPayloadTools(payload: unknown): SubmittedPayloadTools | undefined {
+function extractSubmittedPayloadTools(payload: unknown, api?: string): SubmittedPayloadTools | undefined {
 	const record = payloadRecord(payload);
 	if (!record) return undefined;
 	const toolConfig = payloadRecord(record.toolConfig);
@@ -5858,7 +5870,8 @@ function extractSubmittedPayloadTools(payload: unknown): SubmittedPayloadTools |
 	for (const declaration of declarations) {
 		for (const name of declaration.names) names.add(name);
 	}
-	return { names, declarations };
+	const decodeWireName = submittedWireNameDecoder(api);
+	return { names, declarations, ...(decodeWireName ? { decodeWireName } : {}) };
 }
 
 function extractSubmittedPayloadToolChoice(payload: unknown): unknown {
@@ -5937,7 +5950,9 @@ function resolveAttemptToolAdmission(options: {
 	let acceptedToolNames: WeakMap<object, readonly string[]> | undefined;
 	let submittedToolByCallName: ReadonlyMap<string, AgentContextTool> | undefined;
 	const resolvedSubmitted = submittedTools
-		? resolveSubmittedToolDeclarations(submittedTools.declarations, tools)
+		? resolveSubmittedToolDeclarations(submittedTools.declarations, tools, {
+				decodeWireName: submittedTools.decodeWireName,
+			})
 		: undefined;
 	if (resolvedSubmitted) {
 		admittedCallNames = new Set<string>();
@@ -6041,7 +6056,7 @@ async function streamAssistantResponse(
 	toolChoiceOverride?: { value: ToolChoice | undefined },
 	managedAttemptTransaction?: ManagedAttemptTransaction,
 	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
-	observeSubmittedPayload?: (payload: unknown) => void,
+	observeSubmittedPayload?: (payload: unknown, model?: { api?: string }) => void,
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;

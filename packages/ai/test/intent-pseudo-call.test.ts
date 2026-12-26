@@ -7,6 +7,7 @@ import {
 	inferToolNameFromArgumentShape,
 	repairAssistantMessageIntentPseudoToolCalls,
 	repairIntentPseudoToolCallList,
+	resolveSubmittedToolDeclarations,
 } from "../src/utils/intent-pseudo-call";
 import { verifyUnicodeEscapeEvidence } from "../src/utils/json-parse";
 import { validateToolArguments } from "../src/utils/validation";
@@ -1965,5 +1966,49 @@ describe("streamed tool name whitespace", () => {
 			{ tools: [bash] },
 		);
 		expect(calls(result).map(call => call.name)).toEqual(["bash"]);
+	});
+});
+
+describe("resolveSubmittedToolDeclarations wire-name decoding (#8810)", () => {
+	const decodeWireName = (name: string) => (name.startsWith("proxy_") ? name.slice("proxy_".length) : name);
+
+	it("maps a provider-prefixed declaration to its configured tool", () => {
+		const bash = { name: "bash" };
+		const read = { name: "read" };
+		const resolved = resolveSubmittedToolDeclarations(
+			[
+				{ kind: "function", names: ["proxy_bash"] },
+				{ kind: "function", names: ["proxy_read"] },
+			],
+			[bash, read],
+			{ decodeWireName },
+		);
+
+		expect(resolved.matched).toEqual([
+			{ tool: bash, acceptedNames: ["proxy_bash", "bash"] },
+			{ tool: read, acceptedNames: ["proxy_read", "read"] },
+		]);
+		expect(resolved.toolByCallName.get("proxy_bash")).toBe(bash);
+	});
+
+	it("keeps the exact identity of a tool whose configured name already carries the prefix", () => {
+		const prefixed = { name: "proxy_bash" };
+		const bash = { name: "bash" };
+		const resolved = resolveSubmittedToolDeclarations(
+			[{ kind: "function", names: ["proxy_bash"] }],
+			[prefixed, bash],
+			{ decodeWireName },
+		);
+
+		expect(resolved.matched).toEqual([{ tool: prefixed, acceptedNames: ["proxy_bash"] }]);
+	});
+
+	it("admits nothing for a prefixed declaration without a decoder", () => {
+		const resolved = resolveSubmittedToolDeclarations(
+			[{ kind: "function", names: ["proxy_bash"] }],
+			[{ name: "bash" }],
+		);
+
+		expect(resolved.matched).toEqual([]);
 	});
 });

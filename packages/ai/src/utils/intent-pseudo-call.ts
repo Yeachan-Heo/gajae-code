@@ -417,7 +417,34 @@ export interface ResolvedSubmittedTools<T extends { name: string; customWireName
 	toolByCallName: ReadonlyMap<string, T>;
 }
 
+export interface ResolveSubmittedToolOptions {
+	/**
+	 * Undo a provider's wire-name encoding (for example the Claude `proxy_` tool
+	 * prefix). Consulted only for a declaration that matches no configured tool
+	 * as spelled, so a real tool whose name already carries the prefix keeps its
+	 * exact identity.
+	 */
+	decodeWireName?: (name: string) => string | undefined;
+}
+
 function declaredCandidates<T extends { name: string; customWireName?: string }>(
+	declaration: SubmittedToolDeclaration,
+	tools: readonly T[],
+	options: ResolveSubmittedToolOptions = {},
+): T[] {
+	const spelled = spelledCandidates(declaration, tools);
+	const decode = options.decodeWireName;
+	if (spelled.length > 0 || !decode || declaration.kind === "exact") return spelled;
+	const decodedNames: string[] = [];
+	for (const name of declaration.names) {
+		const decoded = decode(name);
+		if (decoded !== undefined && decoded.length > 0 && decoded !== name) decodedNames.push(decoded);
+	}
+	if (decodedNames.length === 0) return spelled;
+	return spelledCandidates({ ...declaration, names: decodedNames }, tools);
+}
+
+function spelledCandidates<T extends { name: string; customWireName?: string }>(
 	declaration: SubmittedToolDeclaration,
 	tools: readonly T[],
 ): T[] {
@@ -452,13 +479,14 @@ function declaredCandidates<T extends { name: string; customWireName?: string }>
 export function resolveSubmittedToolDeclarations<T extends { name: string; customWireName?: string }>(
 	declarations: readonly SubmittedToolDeclaration[],
 	tools: readonly T[],
+	options: ResolveSubmittedToolOptions = {},
 ): ResolvedSubmittedTools<T> {
 	const acceptedByTool = new Map<T, Set<string>>();
 	const toolByCallName = new Map<string, T>();
 	const ambiguousCallNames = new Set<string>();
 	for (const declaration of declarations) {
 		if (declaration.names.length === 0) continue;
-		const candidates = declaredCandidates(declaration, tools);
+		const candidates = declaredCandidates(declaration, tools, options);
 		if (candidates.length !== 1) continue;
 		const tool = candidates[0];
 		let accepted = acceptedByTool.get(tool);
