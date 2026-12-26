@@ -37,7 +37,7 @@ for (const managed of [true, false]) {
 	it(`refuses to roll back a byte-identical successor and still removes owned siblings (${managed ? "managed" : "path"})`, async () => {
 		const { parent, staged } = await fixture();
 		const publisher = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
-		const attempt = managed ? staged : publisher.createAttemptStaging("candidate");
+		const attempt = managed ? staged : await publisher.createAttemptStaging("candidate");
 		if (!managed) await attempt.save("candidate", "bash");
 		await attempt.replaceNamed("worker.md", "sibling");
 		await publisher.commitAttemptStaging(attempt, "candidate");
@@ -58,7 +58,7 @@ for (const managed of [true, false]) {
 	it(`refuses in-place replacement before deferred rollback (${managed ? "managed" : "path"})`, async () => {
 		const { parent, staged } = await fixture();
 		const publisher = managed ? parent : new ArtifactManager(path.join(parent.dir, "explicit"));
-		const attempt = managed ? staged : publisher.createAttemptStaging("candidate");
+		const attempt = managed ? staged : await publisher.createAttemptStaging("candidate");
 		if (!managed) await attempt.save("candidate", "bash");
 		await publisher.commitAttemptStaging(attempt, "candidate");
 		const target = path.join(publisher.dir, "0.bash.log");
@@ -85,7 +85,7 @@ for (const replace of [false, true]) {
 		async () => {
 			const { parent } = await fixture();
 			const publisher = new ArtifactManager(path.join(parent.dir, "explicit"));
-			const attempt = publisher.createAttemptStaging("candidate");
+			const attempt = await publisher.createAttemptStaging("candidate");
 			await attempt.replaceNamed("one.md", "one");
 			await attempt.replaceNamed("two.md", "two");
 			const open = fs.open;

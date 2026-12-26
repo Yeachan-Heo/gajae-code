@@ -38,6 +38,7 @@ import {
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
 	replaceManagedFileSync,
+	UnreceiptedPublicationError,
 } from "./internal/managed-session-storage";
 import { classifyNativePublishOutcome, mayCleanCurrentStaging } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
@@ -926,7 +927,12 @@ export class ArtifactManager {
 				await this.#publishBytes(await staging.#readAttemptFile(source), name, identity => {
 					published.push({ filename: name, identity });
 				});
-				if (published.length === count) throw new Error("managed_publish_identity_unavailable");
+				if (published.length === count)
+					throw new UnreceiptedPublicationError(
+						name,
+						"committed",
+						new Error("managed_publish_identity_unavailable"),
+					);
 			}
 			try {
 				await staging.#retireAttempt(inventory);
@@ -944,7 +950,9 @@ export class ArtifactManager {
 			if (unremoved.length > 0)
 				throw new AggregateError(
 					[error, new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`)],
-					"Attempt-staging publication failed and rollback left artifacts behind.",
+					error instanceof UnreceiptedPublicationError
+						? `${error.message}; rollback failed for: ${unremoved.join(", ")}`
+						: "Attempt-staging publication failed and rollback left artifacts behind.",
 				);
 			throw error;
 		}

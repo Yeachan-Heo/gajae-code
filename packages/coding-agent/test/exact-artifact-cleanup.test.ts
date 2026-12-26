@@ -42,13 +42,56 @@ function makeArtifactFixture(): ArtifactFixture {
 }
 
 describe("exact managed artifact cleanup", () => {
+	for (const state of ["committed", "unknown"] as const) {
+		it(`reports an unreceipted ${state} rename and compensates only prior receipts`, async () => {
+			const { root } = makeArtifactFixture();
+			const manager = new ArtifactManager(path.join(root, "explicit"));
+			const attempt = await manager.createAttemptStaging("terminal");
+			await attempt.replaceNamed("one.md", "one");
+			await attempt.replaceNamed("two.md", "two");
+			const rename = native.renameNoReplacePathAsync;
+			const targets: string[] = [];
+			const alias = path.join(root, "alias");
+			const fault = new Error("native result lost");
+			const remove = vi.spyOn(manager, "removeNamedBestEffort");
+			const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+				targets.push(args[1]);
+				if (targets.length === 1) return rename(...args);
+				if (state === "committed" && process.platform !== "win32") fs.linkSync(args[0], alias);
+				const result = await rename(...args);
+				if (state === "unknown") throw fault;
+				// Windows can lose the terminal identity even when rename succeeded.
+				return process.platform === "win32" ? { ...result, identity: undefined } : result;
+			});
+			try {
+				const failure = await manager.commitAttemptStaging(attempt, "terminal").catch((error: unknown) => error);
+				expect(targets).toHaveLength(2);
+				const [first, current] = targets as [string, string];
+				if (!(failure instanceof Error)) throw new Error("Expected publication failure");
+				expect(failure.message).toContain(`${path.basename(current)}: ${state}`);
+				expect(failure.message).toContain("reconciliation required");
+				expect(failure.message).not.toContain(root);
+				if (state === "unknown") expect(failure.cause).toBe(fault);
+				else expect(failure.cause).toMatchObject({ message: "managed_publish_identity_unavailable" });
+				expect(remove.mock.calls.map(([name]) => name)).toEqual([path.basename(first)]);
+				expect(fs.existsSync(first)).toBe(false);
+				expect(fs.existsSync(current)).toBe(true);
+				if (state === "committed" && process.platform !== "win32")
+					expect(fs.statSync(current).ino).toBe(fs.statSync(alias).ino);
+			} finally {
+				hook.mockRestore();
+				remove.mockRestore();
+			}
+		});
+	}
+
 	for (const code of ["invalid_request", "atomic_unavailable"]) {
 		it.skipIf(process.platform !== "linux")(
 			`keeps ordinary link publication but refuses unprovable staged rollback on ${code}`,
 			async () => {
 				const { root } = makeArtifactFixture();
 				const manager = new ArtifactManager(path.join(root, "explicit"));
-				const attempt = manager.createAttemptStaging("terminal");
+				const attempt = await manager.createAttemptStaging("terminal");
 				await attempt.replaceNamed("one.md", "one");
 				await attempt.replaceNamed("two.md", "two");
 				const publish = native.renameNoReplacePathAsync;
@@ -89,7 +132,7 @@ describe("exact managed artifact cleanup", () => {
 	}
 	it.skipIf(process.platform !== "linux")("never refreshes a retained receipt after native publication", async () => {
 		const { manager, root } = makeArtifactFixture();
-		const attempt = manager.createAttemptStaging("terminal");
+		const attempt = await manager.createAttemptStaging("terminal");
 		fixtureStores.push(attempt.getManagedStore()!);
 		await attempt.save("candidate", "tool");
 		const target = path.join(root, "0.tool.log");
@@ -123,7 +166,7 @@ describe("exact managed artifact cleanup", () => {
 		async () => {
 			const { root } = makeArtifactFixture();
 			const manager = new ArtifactManager(path.join(root, "explicit"));
-			const attempt = manager.createAttemptStaging("terminal");
+			const attempt = await manager.createAttemptStaging("terminal");
 			await attempt.save("candidate", "tool");
 			const rename = native.renameNoReplacePathAsync;
 			const target = path.join(manager.dir, "0.tool.log");

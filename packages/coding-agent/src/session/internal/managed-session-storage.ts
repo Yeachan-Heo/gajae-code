@@ -128,6 +128,17 @@ export function isManagedAppendIdentityMismatchNoticed(error: unknown): boolean 
 	return !!error && typeof error === "object" && noticedManagedAppendIdentityMismatches.has(error);
 }
 
+export class UnreceiptedPublicationError extends Error {
+	constructor(
+		readonly filename: string,
+		readonly mutationState: "committed" | "unknown",
+		cause: unknown,
+	) {
+		super(`Publication of ${filename}: ${mutationState} without a receipt; reconciliation required`, { cause });
+		this.name = "UnreceiptedPublicationError";
+	}
+}
+
 export class ManagedPublishError extends Error {
 	readonly classification:
 		| "destination_conflict"
@@ -3234,7 +3245,8 @@ export class ManagedSessionDescendantStore {
 		if (!created.ok) throw new Error(created.code ?? "managed_publish_failed");
 		if (!created.identity) throw new Error("managed_publish_identity_unavailable");
 		let captured: ReturnType<RecoveryFsRoot["readManaged"]> | undefined;
-		let published: unknown;
+		let outcome: NativePublishOutcome | undefined;
+		let renameAttempted = false;
 		try {
 			captured = this.#authority.readManaged(temporary);
 			if (!captured.ok || !captured.identity || !captured.data)
@@ -3260,7 +3272,8 @@ export class ManagedSessionDescendantStore {
 				digest,
 			);
 			if (!synced.ok) throw new Error(synced.code ?? "managed_publish_fsync_failed");
-			published = this.#authority.renameManagedFileNoReplace(
+			renameAttempted = true;
+			const published = this.#authority.renameManagedFileNoReplace(
 				temporary,
 				relative,
 				captured.identity.dev,
@@ -3270,7 +3283,7 @@ export class ManagedSessionDescendantStore {
 				captured.identity.ctimeNs,
 				digest,
 			);
-			const outcome = classifyNativePublishOutcome(published, "retained_file");
+			outcome = classifyNativePublishOutcome(published, "retained_file");
 			if (!outcome.ok) throw publishFailure(outcome);
 			if (!capturePublished) return;
 			return publicationIdentity(outcome, managedFileIdentityFromNative(captured.identity), expectedDigest);
@@ -3278,7 +3291,8 @@ export class ManagedSessionDescendantStore {
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
 			// may clean this operation's still-named staging object.
-			const outcome = captured ? classifyNativePublishOutcome(published, "retained_file") : undefined;
+			if (capturePublished && renameAttempted && outcome?.mutationState !== "not_committed")
+				throw new UnreceiptedPublicationError(path.basename(relative), outcome?.mutationState ?? "unknown", error);
 			if (captured?.ok && captured.identity && captured.data && outcome && mayCleanCurrentStaging(outcome)) {
 				const staged = this.#authority.readManaged(temporary);
 				if (
@@ -4642,6 +4656,7 @@ export async function publishManagedFileNoReplace(
 	let failure: unknown;
 	let outcome: NativePublishOutcome | undefined;
 	let renameAttempted = false;
+	let receiptDelivered = false;
 	let linkPublished = false;
 
 	try {
@@ -4696,7 +4711,10 @@ export async function publishManagedFileNoReplace(
 		const receipt = expectedDigest
 			? publicationIdentity(outcome, identity(stagingIdentity), expectedDigest)
 			: undefined;
-		if (receipt) onPublished?.(receipt);
+		if (receipt && onPublished) {
+			onPublished(receipt);
+			receiptDelivered = true;
+		}
 		const named = await fsp.lstat(destination, { bigint: true });
 		if (
 			!named.isFile() ||
@@ -4713,7 +4731,10 @@ export async function publishManagedFileNoReplace(
 
 		await fsyncDirectoryAsync(parent);
 	} catch (error) {
-		failure = error;
+		failure =
+			onPublished && renameAttempted && !receiptDelivered && outcome?.mutationState !== "not_committed"
+				? new UnreceiptedPublicationError(path.basename(destination), outcome?.mutationState ?? "unknown", error)
+				: error;
 	} finally {
 		if (handle !== undefined) {
 			try {
