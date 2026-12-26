@@ -54,16 +54,26 @@ type JobsOverlayAction = "cancel" | "delete";
 export class JobsOverlayComponent extends Container {
 	readonly #controller: JobsOverlayController;
 	readonly #callbacks: JobsOverlayCallbacks;
+	readonly #embedded: boolean;
+	readonly #includeSessionBacked: boolean;
+	#viewportHeight: number | undefined;
+	#suppressRender = false;
 	#view: JobsOverlayView = "list";
 	#ref: JobRef | undefined;
 	#action: JobsOverlayAction | undefined;
 	#selectList: SelectList | undefined;
 	#listSelection: string | undefined;
 
-	constructor(controller: JobsOverlayController, callbacks: JobsOverlayCallbacks) {
+	constructor(
+		controller: JobsOverlayController,
+		callbacks: JobsOverlayCallbacks,
+		options: { embedded?: boolean; includeSessionBacked?: boolean } = {},
+	) {
 		super();
 		this.#controller = controller;
 		this.#callbacks = callbacks;
+		this.#embedded = options.embedded === true;
+		this.#includeSessionBacked = options.includeSessionBacked !== false;
 		this.#controller.acknowledgeFailures();
 		this.#renderList();
 	}
@@ -80,9 +90,9 @@ export class JobsOverlayComponent extends Container {
 		return this.#view === "detail";
 	}
 	focusJob(id: string): boolean {
-		const items = buildJobsListItems(this.#controller.getSnapshot()).filter(
-			item => parseJobRef(item.value)?.id === id,
-		);
+		const items = buildJobsListItems(this.#controller.getSnapshot(), {
+			includeSessionBacked: this.#includeSessionBacked,
+		}).filter(item => parseJobRef(item.value)?.id === id);
 		if (items.length !== 1) return false;
 		this.getFocus().onSelect?.(items[0]);
 		return true;
@@ -100,6 +110,24 @@ export class JobsOverlayComponent extends Container {
 
 	/** Rebuild the current view without changing its navigation or selected row. */
 	refresh(): void {
+		this.#renderCurrentView();
+	}
+
+	/** Bound an embedded selector's viewport to the host's available body height. */
+	setViewportHeight(height: number): void {
+		if (!this.#embedded) return;
+		const next = Math.max(1, Math.floor(height));
+		if (this.#viewportHeight === next) return;
+		this.#viewportHeight = next;
+		this.#suppressRender = true;
+		try {
+			this.#renderCurrentView();
+		} finally {
+			this.#suppressRender = false;
+		}
+	}
+
+	#renderCurrentView(): void {
 		const selected = this.#selectList?.getSelectedItem();
 		if (this.#view === "confirm" && this.#action) this.#renderConfirm(this.#action, selected?.value);
 		else if (this.#view === "list") this.#renderList();
@@ -129,15 +157,19 @@ export class JobsOverlayComponent extends Container {
 		selectedValue?: string,
 	): void {
 		this.clear();
-		this.addChild(new DynamicBorder());
-		this.#selectList = new SelectList(items, maxVisible, getSelectListTheme());
+		if (!this.#embedded) this.addChild(new DynamicBorder());
+		const visible =
+			this.#embedded && this.#viewportHeight !== undefined
+				? Math.max(1, Math.min(maxVisible, this.#viewportHeight))
+				: maxVisible;
+		this.#selectList = new SelectList(items, visible, getSelectListTheme());
 		this.#selectList.onSelect = onSelect;
 		this.#selectList.onCancel = onCancel;
 		const selectedIndex = items.findIndex(item => item.value === selectedValue);
 		if (selectedIndex >= 0) this.#selectList.setSelectedIndex(selectedIndex);
 		this.addChild(this.#selectList);
-		this.addChild(new DynamicBorder());
-		this.#callbacks.requestRender();
+		if (!this.#embedded) this.addChild(new DynamicBorder());
+		if (!this.#suppressRender) this.#callbacks.requestRender();
 	}
 
 	#renderList(): void {
@@ -146,7 +178,7 @@ export class JobsOverlayComponent extends Container {
 		this.#ref = undefined;
 		this.#action = undefined;
 		const snapshot = this.#controller.getSnapshot();
-		const built = buildJobsListItems(snapshot);
+		const built = buildJobsListItems(snapshot, { includeSessionBacked: this.#includeSessionBacked });
 		const items = built.length > 0 ? built : [{ value: "close", label: "No running or recent jobs" }];
 		if (this.#listSelection && !items.some(item => item.value === this.#listSelection)) {
 			const previous = parseJobRef(this.#listSelection);

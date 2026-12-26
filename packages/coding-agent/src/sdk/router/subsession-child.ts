@@ -327,7 +327,10 @@ class RouterSubsessionChild implements SubsessionChild {
 		this.#assertPin(result(await this.parent.childAuthority(this.sessionId)).pin);
 		this.#assertAttachment();
 	}
-	async #request(frame: Record<string, unknown>, options?: { turn?: boolean }): Promise<Record<string, unknown>> {
+	async #request(
+		frame: Record<string, unknown>,
+		options?: { turn?: boolean; onDispatch?: () => void },
+	): Promise<Record<string, unknown>> {
 		const turn = options?.turn === true;
 		if (turn) this.#assertNotClosing();
 		await this.#authorize();
@@ -337,6 +340,7 @@ class RouterSubsessionChild implements SubsessionChild {
 				this.#assertAttachment();
 				if (turn) this.#assertNotClosing();
 			},
+			...(options?.onDispatch ? { onDispatch: () => options.onDispatch?.() } : {}),
 			...(turn
 				? {
 						dispatchFence: async (dispatch: () => Promise<Record<string, unknown>>) => {
@@ -358,45 +362,69 @@ class RouterSubsessionChild implements SubsessionChild {
 			throw new SubsessionError("not_owned", "This parent did not submit that child turn.");
 		return owned.wireRef;
 	}
-	async #reconcilePrompt(clientRef: string, wireRef: string): Promise<SubsessionTurn | undefined> {
+	async #reconcilePrompt(
+		clientRef: string,
+		reserved: { wireRef: string; turn?: SubsessionTurn; text?: string; dispatched?: boolean },
+	): Promise<SubsessionTurn | undefined> {
 		const response = result(
 			await this.#request({
 				type: "query_request",
 				query: "turn.result",
-				input: { kind: "prompt", clientRef: wireRef },
+				input: { kind: "prompt", clientRef: reserved.wireRef },
 			}),
 		);
 		const status = String(response.status);
 		if (status === "unknown") return undefined;
-		if (!["accepted", "in_flight", "terminal_ok", "failed"].includes(status))
-			throw new SubsessionError("unavailable", "Invalid child prompt reconciliation status.");
-		if (response.clientRef !== undefined && string(response.clientRef) !== wireRef)
-			throw new SubsessionError("unavailable", "Child prompt reconciliation correlation mismatch.");
-		return { clientRef, commandId: string(response.commandId), turnId: string(response.turnId) };
+		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
+			throw new SubsessionError("unavailable", "Invalid child result status.");
+		if (response.clientRef !== undefined && string(response.clientRef) !== reserved.wireRef)
+			throw new SubsessionError("unavailable", "Child result correlation mismatch.");
+		if (status === "admitted")
+			throw new SdkClientError("uncertain_after_send", "Prompt preflight is still pending; retry after it settles.");
+		if (status === "failed" && response.acceptedAt === undefined) {
+			if (this.#turns.get(clientRef) === reserved) this.#turns.delete(clientRef);
+			const failure =
+				response.error && typeof response.error === "object" && !Array.isArray(response.error)
+					? (response.error as { message?: unknown })
+					: undefined;
+			throw new SubsessionError(
+				"prompt_rejected",
+				typeof failure?.message === "string" && failure.message
+					? failure.message
+					: "The child rejected the prompt before it was accepted; submit it again.",
+			);
+		}
+		const turn = {
+			clientRef,
+			commandId: string(response.commandId),
+			turnId: string(response.turnId),
+		};
+		reserved.turn = turn;
+		return turn;
 	}
 	async prompt(text: string, clientRef: string): Promise<SubsessionTurn> {
 		this.#assertNotClosing();
 		await this.#authorize();
 		this.#assertNotClosing();
-		let reserved = this.#turns.get(clientRef);
-		if (reserved && reserved.text !== text)
+		const existing = this.#turns.get(clientRef);
+		if (existing && existing.text !== text)
 			throw new SubsessionError("idempotency_conflict", "Prompt reference already used.");
-		if (reserved?.turn) return reserved.turn;
+		if (existing?.turn) return existing.turn;
+		if (existing) {
+			const reconciled = await this.#reconcilePrompt(clientRef, existing);
+			if (reconciled) return reconciled;
+			if (existing.dispatched)
+				throw new SdkClientError(
+					"uncertain_after_send",
+					"Prompt delivery is unconfirmed; the host no longer retains a result for this reference.",
+				);
+		}
+		let reserved = existing;
 		if (!reserved) {
 			const prepared = result(await this.parent.prepareTurn(this.sessionId, clientRef));
 			this.#assertPin(prepared.pin);
 			reserved = { wireRef: string(prepared.clientRef), text };
 			this.#turns.set(clientRef, reserved);
-		}
-		if (reserved.dispatched) {
-			const reconciled = await this.#reconcilePrompt(clientRef, reserved.wireRef);
-			if (!reconciled)
-				throw new SubsessionError(
-					"uncertain",
-					"The child prompt outcome is unknown; reconcile through turn.result before starting another prompt.",
-				);
-			reserved.turn = reconciled;
-			return reconciled;
 		}
 		let response: Record<string, unknown>;
 		try {
@@ -407,24 +435,32 @@ class RouterSubsessionChild implements SubsessionChild {
 						operation: "turn.prompt",
 						input: { text, clientRef: reserved.wireRef },
 					},
-					{ turn: true },
+					{
+						turn: true,
+						onDispatch: () => {
+							reserved.dispatched = true;
+						},
+					},
 				),
 			);
 		} catch (error) {
+			if (error instanceof SdkClientError && error.code === "client_ref_conflict") {
+				const reconciled = await this.#reconcilePrompt(clientRef, reserved);
+				if (reconciled) return reconciled;
+				throw error;
+			}
 			if (
 				!(error instanceof SdkPreparedDispatchError) &&
 				((error instanceof SdkClientError && error.code === "uncertain_after_send") ||
 					(error instanceof SessionRouterError && error.phase === "ambiguous"))
 			) {
 				reserved.dispatched = true;
-				const reconciled = await this.#reconcilePrompt(clientRef, reserved.wireRef);
-				if (!reconciled)
-					throw new SubsessionError(
-						"uncertain",
-						"The child prompt outcome is unknown; reconcile through turn.result before starting another prompt.",
-					);
-				reserved.turn = reconciled;
-				return reconciled;
+				const reconciled = await this.#reconcilePrompt(clientRef, reserved);
+				if (reconciled) return reconciled;
+				throw new SdkClientError(
+					"uncertain_after_send",
+					"Prompt delivery is unconfirmed; the host no longer retains a result for this reference.",
+				);
 			}
 			throw error;
 		}
