@@ -97,3 +97,130 @@ describe("rewind admission", () => {
 		});
 	}
 });
+
+describe("rewind admission review cases", () => {
+	it("admits old-0 once after preparing a rebuild in the done frame", async () => {
+		const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		tui.setClearOnShrink(false);
+		let transcript = rows("old", 60);
+		let output: string[] = [];
+		let settled = true;
+		let reply: string[] = [];
+		const pinned = { render: () => ["status", "editor"], invalidate() {} };
+		tui.addChild({ render: () => transcript, invalidate() {} });
+		tui.addChild({ render: () => output, isTranscriptSettled: () => settled, invalidate() {} });
+		tui.addChild({ render: () => reply, invalidate() {} });
+		tui.addChild(pinned);
+		tui.setBottomPinnedComponent(pinned);
+		const paint = async () => {
+			tui.requestRender();
+			await term.waitForRender();
+		};
+		try {
+			tui.start();
+			await term.waitForRender();
+			tui.prepareViewportAnchorForTranscriptRebuild();
+			transcript = ["old-0"];
+			settled = false;
+			output = ["running-0"];
+			await paint();
+			settled = true;
+			output = ["done-0"];
+			await paint();
+			tui.prepareViewportAnchorForTranscriptRebuild();
+			await paint();
+			reply = rows("reply", 24);
+			await paint();
+			const all = term.getScrollBuffer().map(line => line.trimEnd());
+			expect(all.filter(line => line === "old-0")).toEqual(["old-0"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("follows live with a single flush after preparing from manual history", async () => {
+		const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		tui.setClearOnShrink(false);
+		let transcript = rows("old", 60);
+		let output: string[] = [];
+		let settled = true;
+		const pinned = { render: () => ["status", "editor"], invalidate() {} };
+		tui.addChild({ render: () => transcript, invalidate() {} });
+		tui.addChild({ render: () => output, isTranscriptSettled: () => settled, invalidate() {} });
+		tui.addChild(pinned);
+		tui.setBottomPinnedComponent(pinned);
+		const paint = async () => {
+			tui.requestRender();
+			await term.waitForRender();
+		};
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			tui.prepareViewportAnchorForTranscriptRebuild();
+			transcript = ["new"];
+			settled = false;
+			output = ["running"];
+			await paint();
+			expect(tui.followLiveViewport()).toBe(true);
+			await term.flush();
+			expect(
+				term
+					.getViewport()
+					.map(line => line.trimEnd())
+					.slice(-4),
+			).toEqual(["new", "running", "status", "editor"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	for (const anchored of [false, true]) {
+		it(`keeps all 60 body rows once when the header grows (anchored=${anchored})`, async () => {
+			const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+			const tui = new TUI(term);
+			tui.setClearOnShrink(false);
+			let header = ["header-0"];
+			const bodyRows = rows("body", 60);
+			let output: string[] = [];
+			let settled = true;
+			let reply: string[] = [];
+			const pinned = { render: () => ["status", "editor"], invalidate() {} };
+			tui.addChild({ render: () => header, invalidate() {} });
+			const body = new Container();
+			body.addChild({ render: () => bodyRows, invalidate() {} });
+			tui.addChild(body);
+			if (anchored) tui.setViewportAnchorComponent(body);
+			tui.addChild({ render: () => output, isTranscriptSettled: () => settled, invalidate() {} });
+			tui.addChild({ render: () => reply, invalidate() {} });
+			tui.addChild(pinned);
+			tui.setBottomPinnedComponent(pinned);
+			const paint = async () => {
+				tui.requestRender();
+				await term.waitForRender();
+			};
+			try {
+				tui.start();
+				await term.waitForRender();
+				tui.prepareViewportAnchorForTranscriptRebuild();
+				header = ["header-0", "header-1"];
+				await paint();
+				settled = false;
+				output = rows("live", 2);
+				await paint();
+				settled = true;
+				output = rows("done", 2);
+				await paint();
+				reply = rows("reply", 24);
+				await paint();
+				const all = term.getScrollBuffer().map(line => line.trimEnd());
+				expect(all.filter(line => line.startsWith("body-"))).toEqual(bodyRows);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+});

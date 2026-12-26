@@ -1300,6 +1300,7 @@ export class TUI extends Container {
 	#latestRenderedFrontierSpacerLineCount = 0;
 	// Physical offset only. Blank rows above a short tool never enter native history.
 	#leadingToolRows = 0;
+	#latestBodyStart = 0;
 	#latestRenderedPlacementOwners = new Map<string, KittyPlacementOwner>();
 	#kittyPlacementSpans: KittyPlacementSpan[] = [];
 	#latestRaw: string[] = [];
@@ -1976,6 +1977,7 @@ export class TUI extends Container {
 		this.#foldedHistory = undefined;
 		this.#manualResumeViewportTop = undefined;
 		this.#leadingToolRows = 0;
+		this.#latestBodyStart = 0;
 		this.#transcriptIdentityResetPending = true;
 		this.#manualOutputNotice = false;
 		this.#paintedManualOutputNotice = false;
@@ -2251,7 +2253,8 @@ export class TUI extends Container {
 		const width = this.terminal.columns;
 		// Manual rendering can drop transient padding from the latest frame; restore the
 		// frontier captured when manual history began before rebuilding the live viewport.
-		const committedFrontier = this.#manualResumeViewportTop;
+		const committedFrontier =
+			this.#latestHasLiveTail || this.#leadingToolRows ? undefined : this.#manualResumeViewportTop;
 		const paddedLiveLines = this.#padBeforeBottomPinnedComponent(
 			this.#latestRenderedLines,
 			committedFrontier === undefined ? height : Math.max(height, committedFrontier + height),
@@ -3406,6 +3409,7 @@ export class TUI extends Container {
 		this.#transcriptRebuildPending = false;
 		this.#latestRenderedFrontierSpacerLineCount = 0;
 		this.#leadingToolRows = 0;
+		this.#latestBodyStart = 0;
 		this.#manualFrontierSpacerLineCount = 0;
 		this.#resizeRenderQueued = false;
 		this.#resizeRenderMutationQueued = false;
@@ -5171,22 +5175,7 @@ export class TUI extends Container {
 		return Math.max(0, height - suffixLineCount - noticeRows);
 	}
 
-	#reconcileHistoryBoundary(
-		rows: string[],
-		leading: number,
-		prefix: number,
-		boundary: number,
-		bodyStart: number | undefined,
-	): void {
-		const previous = this.#liveTailActive ? this.#liveAdmissionRows : this.#durableRawLines;
-		const limit = Math.min(prefix, boundary);
-		// Direct children above the registered transcript are chrome. Rebuilding
-		// them does not invalidate the body already recorded at the same offset.
-		let shared = Math.min(bodyStart ?? 0, limit);
-		// Without an anchor no row is known to be chrome. A matching suffix
-		// after the first changed row must not cause new content to be skipped.
-		while (shared < limit && previous[shared] === rows[leading + shared]) shared++;
-		if (shared === boundary) return;
+	#resetAdmissionBoundary(shared: number): void {
 		this.#durableLineCount = shared;
 		this.#nativeScrollbackViewportTop = shared;
 		this.#scrollbackResumeViewportTop = shared;
@@ -5712,7 +5701,10 @@ export class TUI extends Container {
 		let renderedLines: string[] = [];
 		const renderedChildren = new Map<Component, string[]>();
 		let anchorFrame: ViewportAnchorFrame | null = null;
-		let bodyStart: number | undefined;
+		let bodyStart = 0;
+		let oldBodyStart = this.#latestBodyStart;
+		let previousChildStart = 0;
+		const previousLeading = this.#leadingToolRows;
 		let reusedAnchor: { start: number; lines: string[] } | null = null;
 		const layoutPrefixEligible =
 			renderScope === "layout" &&
@@ -5762,6 +5754,26 @@ export class TUI extends Container {
 			const rendered = reuseCached
 				? cached.rendered
 				: (preparedChild ?? safeRenderComponentWithViewportAnchors(child, width, "tui-child"));
+			// Without a registered anchor, a retained direct child can still move
+			// with its header. Only map that child when it straddles the old
+			// frontier and its own rows are unchanged. Read before sanitizing,
+			// since sanitization replaces the previous child's snapshot.
+			if (transcriptRebuildPending && !this.#viewportAnchorComponent && childIndex < pinnedChildIndex) {
+				const previous = this.#childSafeLinesCache.get(child)?.raw;
+				const boundary = this.#nativeScrollbackViewportTop;
+				if (
+					previous &&
+					previousChildStart < boundary &&
+					previousChildStart + previous.length > boundary &&
+					previousChildStart !== renderedLines.length &&
+					previous.length === rendered.lines.length &&
+					previous.every((line, i) => line === rendered.lines[i])
+				) {
+					oldBodyStart = previousChildStart;
+					bodyStart = renderedLines.length;
+				}
+				previousChildStart += previous?.length ?? 0;
+			}
 			const safeLines = reuseCached ? cached.safeLines : this.#sanitizeChildLines(child, rendered.lines);
 			const kittyPlacements = reuseCached
 				? cached.kittyPlacements
@@ -6169,7 +6181,11 @@ export class TUI extends Container {
 					}
 				}
 			}
-			if (hasStickySuffix && height > 0 && this.#manualViewportTop === undefined) {
+			// Manual history also caches the next live frame. Apply short-card
+			// alignment before recording its cursor, anchors and selection so the
+			// first followLiveViewport paint uses the same geometry as the next tick.
+			const shortTool = newLines.length < height && (alignTail || liveTailPresent || settlingLiveTail);
+			if (hasStickySuffix && height > 0 && (this.#manualViewportTop === undefined || shortTool)) {
 				// Rebuilds start at their new transcript frontier. Forced redraws use the
 				// captured rendered dimensions rather than their -1 invalidation sentinels.
 				// clearOnShrink replays the whole frame on contraction instead; spacer rows
@@ -6216,13 +6232,15 @@ export class TUI extends Container {
 				// limits admission, not the rows available to the painter.
 				const minimumLineCount =
 					preserveLiveFrontier && !strandedContraction && !alignTail ? prevViewportTop + height : height;
-				if (newLines.length < height && (alignTail || liveTailPresent || settlingLiveTail)) {
+				if (shortTool) {
 					// A short tool belongs next to the composer, not at the top of an empty screen.
 					leading = height - newLines.length;
 					newLines = [...Array<string>(leading).fill(""), ...newLines];
 					sourceTranscriptLineCount += leading;
-					if (anchorFrame)
-						this.#viewportAnchorFrame = { ...anchorFrame, startRow: anchorFrame.startRow + leading };
+					if (anchorFrame) {
+						anchorFrame = { ...anchorFrame, startRow: anchorFrame.startRow + leading };
+						this.#viewportAnchorFrame = anchorFrame;
+					}
 				}
 				const padded = this.#padBeforeBottomPinnedComponent(
 					newLines,
@@ -6354,9 +6372,22 @@ export class TUI extends Container {
 					prefix < boundary &&
 					(previousTranscriptLineCount <= boundary || contentEnd <= boundary))
 			) {
-				this.#reconcileHistoryBoundary(rawLines, leading, prefix, boundary, bodyStart);
+				// Implicit rewinds can precede the first live frame. In that case
+				// compare with the last admitted snapshot, not the interim repaint.
+				const admitted = wasLiveTailActive ? this.#liveAdmissionRows : this.#durableRawLines;
+				const previous = transcriptRebuildPending ? previousLogicalFrame : admitted;
+				const current = transcriptRebuildPending ? newLines : rawLines;
+				// The frontier counts logical rows. Display padding is frame-specific,
+				// and a changing header can move the body independently of padding.
+				const previousOffset = oldBodyStart + (transcriptRebuildPending ? previousLeading : 0);
+				const limit = Math.min(prefix, bodyStart + Math.max(0, boundary - oldBodyStart));
+				let shared = Math.min(bodyStart, limit);
+				while (shared < limit && previous[previousOffset + shared - bodyStart] === current[leading + shared])
+					shared++;
+				if (shared !== boundary) this.#resetAdmissionBoundary(shared);
 			}
 		}
+		this.#latestBodyStart = this.#viewportAnchorComponent ? bodyStart : 0;
 
 		if (this.#manualViewportTop !== undefined) {
 			const committedManualViewportTop = this.#manualViewportTop;
