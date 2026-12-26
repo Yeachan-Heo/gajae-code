@@ -21,7 +21,8 @@ import { getActiveSkills } from "../extensibility/skills";
 
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
-import type { InternalUrl } from "../internal-urls/types";
+import { authorizedArtifactsDirsFromContext } from "../internal-urls/registry-helpers";
+import type { InternalUrl, ResolveContext } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -76,10 +77,13 @@ import {
 	stripOutputNotice,
 } from "./output-meta";
 import {
+	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
 	expandPath,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
+	hasNonLocalFileUrlAuthority,
+	isNetworkSharePath,
 	openFileInsideActiveWorkspace,
 	peekFileInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
@@ -1490,7 +1494,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	async #resolveArchiveReadPath(readPath: string, signal?: AbortSignal): Promise<ResolvedArchiveReadPath | null> {
 		const candidates = parseArchivePathCandidates(readPath);
+		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		for (const candidate of candidates) {
+			await assertLocalOnlyReadPathsResolved([candidate.archivePath], this.session.cwd, fetchEnabled);
 			let absolutePath = resolveReadPath(candidate.archivePath, this.session.cwd);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
@@ -1510,6 +1516,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
+					await assertLocalOnlyReadPathsResolved([suffixMatch.absolutePath], this.session.cwd, fetchEnabled);
 					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 					if (retryStat.isDirectory) continue;
@@ -1534,7 +1541,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	async #resolveSqliteReadPath(readPath: string, signal?: AbortSignal): Promise<ResolvedSqliteReadPath | null> {
 		const candidates = parseSqlitePathCandidates(readPath);
+		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		for (const candidate of candidates) {
+			await assertLocalOnlyReadPathsResolved([candidate.sqlitePath], this.session.cwd, fetchEnabled);
 			let absolutePath = resolveReadPath(candidate.sqlitePath, this.session.cwd);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
@@ -1563,6 +1572,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
+					await assertLocalOnlyReadPathsResolved([suffixMatch.absolutePath], this.session.cwd, fetchEnabled);
 					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 					if (retryStat.isDirectory) continue;
@@ -2611,8 +2621,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		let { path: readPath } = params;
+		const urlReadsDisabled = !this.session.settings.get("fetch.enabled");
+		if (urlReadsDisabled && (hasNonLocalFileUrlAuthority(readPath) || isNetworkSharePath(readPath))) {
+			throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+		}
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
+			if (urlReadsDisabled && isNetworkSharePath(readPath)) {
+				throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+			}
 		}
 
 		const conflictUri = parseConflictUri(readPath);
@@ -2719,6 +2736,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const localReadPath = localTarget.path;
 		const parsed = parseSel(localTarget.sel);
 
+		await assertLocalOnlyReadPathsResolved([localReadPath], this.session.cwd, !urlReadsDisabled);
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);
 		await assertRealpathInsideActiveWorkspace(absolutePath);
 		let suffixResolution: { from: string; to: string } | undefined;
@@ -2744,6 +2762,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const suffixMatch = await this.#findUniqueSuffixMatch(localReadPath, signal);
 					if (suffixMatch) {
 						try {
+							await assertLocalOnlyReadPathsResolved(
+								[suffixMatch.absolutePath],
+								this.session.cwd,
+								!urlReadsDisabled,
+							);
 							await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 							const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 							absolutePath = suffixMatch.absolutePath;
@@ -3434,6 +3457,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError(e instanceof Error ? e.message : String(e));
 		}
 		const scheme = urlMeta.protocol.replace(/:$/, "").toLowerCase();
+		const handler = internalRouter.getHandler(scheme);
+		if (handler?.remoteBacked && !this.session.settings.get("fetch.enabled")) {
+			throw new ToolError("URL reads are disabled by settings.");
+		}
 		let hasExtraction = false;
 		if (scheme === "agent") {
 			const hasPathExtraction = urlMeta.pathname && urlMeta.pathname !== "/" && urlMeta.pathname !== "";
@@ -3447,15 +3474,52 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError("Cannot combine query extraction with line selectors");
 		}
 
-		// Resolve the internal URL
-		const resource = await internalRouter.resolve(url, {
+		// Do not expose the session's writable manager to protocol handlers.
+		let managedArtifactReader: ResolveContext["managedArtifactReader"];
+		let snapshotRoot: string | null = null;
+		if (scheme === "artifact" && this.session.getArtifactManager) {
+			const manager = this.session.getArtifactManager();
+			if (!manager) {
+				snapshotRoot = this.session.getSnapshotArtifactsDir?.() ?? null;
+				if (!snapshotRoot || this.session.getArtifactsDir?.() !== snapshotRoot)
+					throw new ToolError("Session artifact read is not authorized");
+			} else if (manager.getManagedStore()) {
+				managedArtifactReader = {
+					root: manager.dir,
+					capture: manager.captureManagedRead.bind(manager),
+					assertAuthorized: () => {
+						if (
+							this.session.getArtifactManager?.() !== manager ||
+							!this.session.isArtifactManagerAuthorized?.(manager)
+						)
+							throw new ToolError("Session artifact read is not authorized");
+					},
+				};
+			}
+		}
+		const context: ResolveContext = {
 			cwd: this.session.cwd,
-			getArtifactsDir: this.session.getArtifactsDir,
-			getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+			getArtifactsDir: () => snapshotRoot ?? this.session.getArtifactsDir?.() ?? null,
+			getAuthorizedArtifactsDirs: () => (snapshotRoot ? [] : (this.session.getAuthorizedArtifactsDirs?.() ?? [])),
+			...(managedArtifactReader && { managedArtifactReader }),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
-		});
+		};
+		const resource = await internalRouter.resolve(url, context);
+		// The session may have released its manager or root while the router was returning the bytes.
+		if (
+			snapshotRoot &&
+			(this.session.getArtifactManager?.() !== null ||
+				this.session.getSnapshotArtifactsDir?.() !== snapshotRoot ||
+				this.session.getArtifactsDir?.() !== snapshotRoot)
+		)
+			throw new ToolError("Session artifact read is not authorized");
+		if (managedArtifactReader) {
+			if (!authorizedArtifactsDirsFromContext(context).includes(path.resolve(managedArtifactReader.root)))
+				throw new ToolError("Session artifact read is not authorized");
+			managedArtifactReader.assertAuthorized();
+		}
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
 		// by their protocol handler and wrapped after selection/truncation below.
