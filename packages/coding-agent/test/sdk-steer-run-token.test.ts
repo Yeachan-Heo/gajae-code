@@ -56,6 +56,7 @@ async function withHost(
 		atRunStart: boolean[];
 		atTurnStart: boolean[];
 		terminal: (commandId: string) => SdkFrame | undefined;
+		toolEnds: (commandId: string) => number;
 	}) => Promise<void>,
 	extensions: ExtensionFactory[] = [],
 ): Promise<void> {
@@ -132,7 +133,11 @@ async function withHost(
 					frame =>
 						(frame?.type === "agent_end" || frame?.type === "agent_failed") && frame.commandId === commandId,
 				);
-		await body({ client, session, mock, atRunStart, atTurnStart, terminal });
+		const toolEnds = (commandId: string) =>
+			frames.filter(
+				frame => frame.type === "event" && frame.kind === "tool_execution_end" && frame.commandId === commandId,
+			).length;
+		await body({ client, session, mock, atRunStart, atTurnStart, terminal, toolEnds });
 	} catch (error) {
 		failures.push(error);
 	} finally {
@@ -239,7 +244,7 @@ for (const scenario of ["below", "no input", "SDK continue", "SDK steer", "Stop"
 				},
 				{ content: ["Done"], usage: { input: 1200, totalTokens: 1200 } },
 			],
-			async ({ client, session, mock, terminal, atRunStart }) => {
+			async ({ client, session, mock, terminal, atRunStart, toolEnds }) => {
 				const seed = (await client.control("turn.prompt", { text: "Earlier question" })) as Accepted;
 				await waitFor(() => !!terminal(seed.result.commandId), "seed");
 				await session.waitForIdle();
@@ -267,6 +272,8 @@ for (const scenario of ["below", "no input", "SDK continue", "SDK steer", "Stop"
 						expect(terminal(commandId)).toBeUndefined();
 						expect(mock.calls).toHaveLength(2);
 						if (scenario === "SDK continue" || scenario === "SDK steer") {
+							// The in-process hook can fire before the client has received the tool batch.
+							await waitFor(() => toolEnds(commandId) === 5, "five original tool results before input");
 							const response =
 								scenario === "SDK continue"
 									? client.control("turn.prompt", { text: marker })
@@ -275,6 +282,7 @@ for (const scenario of ["below", "no input", "SDK continue", "SDK steer", "Stop"
 											expectedSdkRunToken: `${commandId}:${turnId}`,
 										});
 							await expect(response).rejects.toMatchObject({ code: "busy", admitted: false, transport: false });
+							expect(terminal(commandId)).toBeUndefined();
 							expect(mock.calls).toHaveLength(2);
 						}
 						if (scenario === "Stop") {
