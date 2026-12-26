@@ -154,7 +154,7 @@ export type ChatDaemonAction = "stop" | "reload";
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
 	discord: 98,
-	slack: 104,
+	slack: 105,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

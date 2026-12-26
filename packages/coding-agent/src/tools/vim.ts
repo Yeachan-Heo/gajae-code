@@ -808,14 +808,11 @@ export const vimToolRenderer = {
 			const modified = details.modified ? " [+]" : "";
 			const position = `L${details.cursor.line}:${details.cursor.col}`;
 			const padWidth = String(details.viewport.end).length;
-			const viewportLines = details.viewportLines;
+			const viewportLines = details.viewportLines.slice(0, VIM_DEFAULT_VIEWPORT_LINES);
 			const highlightedLines = highlightCode(viewportLines.map(line => line.text).join("\n"), lang);
 			const renderedLines = viewportLines.map((line, index) =>
 				renderViewportLine(line, highlightedLines[index] ?? line.text, padWidth, uiTheme),
 			);
-			if (details.statusMessage) {
-				renderedLines.push(uiTheme.fg("dim", details.statusMessage));
-			}
 
 			const outputBlock = new CachedOutputBlock();
 			let cached: { key: string; result: string[] } | undefined;
