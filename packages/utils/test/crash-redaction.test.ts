@@ -531,6 +531,22 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("keeps literal openers after punctuation and diff-prefixed contractions", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const prefix of ["+", "-"]) {
+				for (const lead of ["it's", "wait—it's", "we'd've", "O'Brien", "o'clock"]) {
+					for (const quote of ["'", "\\'"]) {
+						const input = `${prefix}password=\n${prefix}  [\n${prefix}${lead.replaceAll("'", quote)} private, b${quote}alpha]\n${prefix}Error: secondCanary`;
+						expect(redact(input)).not.toContain("secondCanary");
+						const closed = redact(`${input}${quote}\n${prefix}  ]\nError: keep`);
+						expect(closed).not.toContain("secondCanary");
+						expect(closed).toEndWith("Error: keep");
+					}
+				}
+			}
+		}
+	});
+
 	it("keeps literal openers after chained contractions inside folded credentials", () => {
 		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
