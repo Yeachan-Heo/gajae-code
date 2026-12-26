@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 251 at serving epoch 88", () => {
+test("publishes exact durable authority generation 252 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -849,7 +849,7 @@ test("publishes exact durable authority generation 251 at serving epoch 88", () 
 	// Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
 	// Generation 246 reclaims scrubbed append lock files after release on Unix.
 	// Generation 247 negotiates provider human-reply provenance for human-blocked asks.
-	expect(DAEMON_GENERATION).toBe(251);
+	expect(DAEMON_GENERATION).toBe(252);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {
