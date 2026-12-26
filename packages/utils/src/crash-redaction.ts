@@ -1592,7 +1592,6 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 			rules.emptyCamelAssignment.test(assignment)
 		);
 	};
-	const lineScan = createLineEndScan();
 	const lastApostrophe = text.lastIndexOf("'");
 	const lines: FoldedHeaderLine[] = [];
 	let position = 0;
@@ -1605,6 +1604,22 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 		if (newline < 0) break;
 		position = next;
 	}
+	// The two readings can consume different subsequent headers. Collect whole
+	// passes independently; the shared range merger protects their union.
+	collectFoldedLines(text, lines, isEmptyAssignment, rules, out, lastApostrophe, false);
+	if (lastApostrophe >= 0) collectFoldedLines(text, lines, isEmptyAssignment, rules, out, lastApostrophe, true);
+}
+
+function collectFoldedLines(
+	text: string,
+	lines: readonly FoldedHeaderLine[],
+	isEmptyAssignment: (header: string) => boolean,
+	rules: CredentialRedactionRules,
+	out: RedactionRange[],
+	lastApostrophe: number,
+	elisions: boolean,
+): void {
+	const lineScan = createLineEndScan();
 	let i = 0;
 	while (i < lines.length) {
 		const line = lines[i].content;
@@ -1650,24 +1665,15 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						if (openBracket === "[" || openBracket === "{") {
 							const closeBracket = openBracket === "[" ? "]" : "}";
 							const start = current.start + continuationLine.indexOf(openBracket);
-							// An apostrophe after prose can start a string or an elision. Either
-							// interpretation can hide the real closing bracket. Mask the union;
-							// two forward scans avoid backtracking over individual apostrophes.
-							const scan = (elisions: boolean) =>
-								findCredentialContainerEnd(
-									text,
-									start,
-									text.length - start,
-									lineScan,
-									"folded",
-									lastApostrophe,
-									elisions,
-								).value;
-							const quotedEnd = scan(false);
-							const end =
-								lastApostrophe > start && quotedEnd <= text.length
-									? Math.max(quotedEnd, scan(true))
-									: quotedEnd;
+							const end = findCredentialContainerEnd(
+								text,
+								start,
+								text.length - start,
+								lineScan,
+								"folded",
+								lastApostrophe,
+								elisions,
+							).value;
 							if (content.trim() !== openBracket) {
 								out.push({ start, end: current.end, label: "«redacted»" });
 							}

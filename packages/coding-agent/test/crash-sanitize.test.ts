@@ -170,6 +170,10 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 				const diff = `+password:\n+  [\n+    ${row.replaceAll("'", quote)}\n+Error: secondCanary${close}\n+  ]\nError: keep`;
 				expect(sanitized(diff)).not.toContain("secondCanary");
 			}
+			for (const first of [`users' favorite '90s "playlist"]`, `users' favorite '90s archive, b'alpha'\n+  ]`]) {
+				const pair = `+password:\n+  [\n+    ${first.replaceAll("'", quote)}\n+password:\n+  [\n+    ${quote}beta]\n+Error: secondCanary${quote}\n+  ]\nError: keep`;
+				expect(sanitized(pair)).not.toMatch(/secondCanary|playlist|alpha|beta/);
+			}
 			const input = `password:\n  [\n    users${quote} [${quote}alpha]\nError: secondCanary`;
 			expect(sanitized(input)).not.toContain("secondCanary");
 			const output = sanitized(`${input}${quote}]\n  ]\nError: keep\n    at main (app.ts:2:3)`);
