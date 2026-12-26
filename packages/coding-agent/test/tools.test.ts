@@ -9,6 +9,7 @@ import { getBundledModel } from "@gajae-code/ai";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { DEFAULT_BASH_INTERCEPTOR_RULES, Settings } from "@gajae-code/coding-agent/config/settings";
 import { EditTool } from "@gajae-code/coding-agent/edit";
+import * as bashExecutor from "@gajae-code/coding-agent/exec/bash-executor";
 import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { saveAgentBashOriginalArtifact } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -2277,6 +2278,86 @@ function b() {
 						// A late rejection must still be handled by the manager's progress wrapper.
 						if (updates.length) observer.reject(new Error("observer disconnected"));
 						else observer.resolve();
+						await manager.dispose();
+					}
+				});
+			}
+		}
+
+		for (const winner of ["chord", "timer", "completion", "abort"] as const) {
+			for (const exitCode of [0, 7]) {
+				it(`delivers exactly once when ${winner} wins the managed bash race (exit ${exitCode})`, async () => {
+					const deliveries: string[] = [];
+					const manager = new AsyncJobManager({
+						onJobComplete: (_id, text) => {
+							deliveries.push(text);
+						},
+					});
+					const controller = new AbortController();
+					const registered = Promise.withResolvers<FoldAdapter>();
+					const timerRequested = Promise.withResolvers<void>();
+					const timerResponse = Promise.withResolvers<boolean>();
+					const command = Promise.withResolvers<bashExecutor.BashResult>();
+					const started = Promise.withResolvers<void>();
+					const spy = vi.spyOn(bashExecutor, "executeBash").mockImplementation(() => {
+						started.resolve();
+						return command.promise;
+					});
+					try {
+						const tool = new BashTool(
+							createTestToolSession(
+								testDir,
+								Settings.isolated({
+									"bash.autoBackground.enabled": winner === "timer",
+									"bash.autoBackground.thresholdMs": 10,
+								}),
+								{
+									getAsyncJobManager: () => manager,
+									registerForegroundFoldParticipant: adapter => {
+										registered.resolve(adapter);
+										return () => {};
+									},
+									requestForegroundBashBackground: () => {
+										timerRequested.resolve();
+										return timerResponse.promise;
+									},
+								},
+							),
+						);
+						const execution = tool.execute("fold-race", { command: "true" }, controller.signal);
+						const adapter = await registered.promise;
+						await started.promise;
+						// Queue the winning callback immediately before the executor continuation,
+						// with no yield for a derived promise or the foreground waiter to resume.
+						if (winner === "timer") {
+							await timerRequested.promise;
+							timerResponse.resolve(false);
+						} else if (winner === "chord") queueMicrotask(() => foldViaAdapter(adapter));
+						else if (winner === "abort") queueMicrotask(() => controller.abort());
+						command.resolve({
+							output: "",
+							exitCode,
+							cancelled: false,
+							truncated: false,
+							totalBytes: 0,
+							totalLines: 0,
+							outputBytes: 0,
+							outputLines: 0,
+						});
+						if (winner === "completion" || winner === "abort") queueMicrotask(() => foldViaAdapter(adapter));
+						const expected = exitCode ? "Command exited with code 7" : "(no output)";
+						const folded = winner === "chord" || winner === "timer";
+						if (folded) expect((await execution).details?.async?.state).toBe("running");
+						else if (winner === "abort") await expect(execution).rejects.toThrow(/abort/i);
+						else if (exitCode) await expect(execution).rejects.toThrow(expected);
+						else expect(getTextOutput(await execution)).toContain(expected);
+						const job = manager.getJob(adapter.jobId);
+						if (!job) throw new Error("expected managed job");
+						await job.promise;
+						await manager.drainDeliveries({ timeoutMs: 1000 });
+						expect(deliveries).toEqual(folded ? [expect.stringContaining(expected)] : []);
+					} finally {
+						spy.mockRestore();
 						await manager.dispose();
 					}
 				});
