@@ -48,8 +48,11 @@ function extractTextFromContent(content: Message["content"]): string {
 }
 
 export const SESSION_LIST_PREFIX_BYTES = 4096;
-/** Explicit bound for completing a single oversized session header line. */
-export const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
+/**
+ * Longest header line the listing reads in full when the list prefix cuts it off (a long
+ * cwd or title). A longer one keeps only what the prefix shows, and no cwd.
+ */
+const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
 // Reverse-scan chunk for trailing header patches. Sized independently of the
 // 4 KiB prefix buffer: the scan walks back to BOF whenever a field stays
 // unresolved (#3633), which is the common case because most transcripts carry
@@ -67,19 +70,13 @@ export async function readSessionListPrefix(
 	buffer: Buffer,
 ): Promise<string> {
 	if (!(storage instanceof FileSessionReader)) {
-		const prefix = await storage.readTextPrefix(file, buffer.byteLength);
-		if (prefix.includes("\n")) return prefix;
-		return await storage.readTextPrefix(file, SESSION_LIST_HEADER_MAX_BYTES);
+		return storage.readTextPrefix(file, buffer.byteLength);
 	}
 
 	const handle = await fs.open(file, "r");
 	try {
 		const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, 0);
-		const prefix = buffer.subarray(0, bytesRead);
-		if (prefix.includes(0x0a) || bytesRead < buffer.byteLength) return sessionListPrefixDecoder.decode(prefix);
-		const headerBuffer = Buffer.allocUnsafe(SESSION_LIST_HEADER_MAX_BYTES);
-		const headerRead = await handle.read(headerBuffer, 0, SESSION_LIST_HEADER_MAX_BYTES, 0);
-		return sessionListPrefixDecoder.decode(headerBuffer.subarray(0, headerRead.bytesRead));
+		return sessionListPrefixDecoder.decode(buffer.subarray(0, bytesRead));
 	} finally {
 		await handle.close();
 	}
