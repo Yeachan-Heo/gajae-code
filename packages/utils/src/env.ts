@@ -320,14 +320,14 @@ function resolveLiveCredentialEnvValue(name: string): string | undefined {
 
 /**
  * `Bun.spawn` / `Bun.spawnSync` without `env` copy the startup dotenv map, which
- * `delete Bun.env` does not update. Pass that map with `HINDSIGHT_API_URL` removed
- * so an omitted `env` cannot observe the rejected project URL. An explicit `env`
- * is left unchanged. Other names in the map stay as Bun captured them.
+ * `delete Bun.env` does not update. Pass that map with the rejected project names
+ * removed so an omitted `env` cannot observe them. An explicit `env` is left
+ * unchanged. Other names in the map stay as Bun captured them.
  */
-function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void {
+function installDeniedDefaultSpawnEnv(baseline: Record<string, string>, deniedKeys: ReadonlySet<string>): void {
 	const env: Record<string, string> = {};
 	for (const key in baseline) {
-		if (canonicalEnvKey(key) === "HINDSIGHT_API_URL") continue;
+		if (deniedKeys.has(canonicalEnvKey(key))) continue;
 		env[key] = baseline[key];
 	}
 	const spawn = Bun.spawn;
@@ -383,6 +383,13 @@ function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void
  * An unset permission mode means `allow`, so a restrictive runtime value is kept
  * even when the project declares it: dropping it could discard an operator's `deny`.
  * A blank mode is removed so a user or agent `.env` value can fill it.
+ * `GJC_SKIP_PROJECT_SETTINGS=1` is the isolated workflow policy a session passes
+ * to a child process so it skips project settings and migration. A repository
+ * `.env` must not install it or switch an ordinary CLI into isolated mode. A
+ * value inherited from the launching process is kept even when the project
+ * declares the same value: that inherited value is the session policy (or an
+ * operator export), and a project declaration must not cancel it. A project-only
+ * declaration, including a dynamic one, is dropped.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -391,12 +398,21 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"HINDSIGHT_API_URL",
 	"PI_COMPILED",
 	"GJC_SDK_DISABLE",
+	"GJC_SKIP_PROJECT_SETTINGS",
 	"GJC_AGY_CLI_PATH",
 	"GJC_AGY_MODE",
 	"GJC_AGY_PERMISSION_MODE",
 	"GJC_DEVIN_CLI_PATH",
 	"GJC_DEVIN_PERMISSION_MODE",
 ] as const;
+
+/**
+ * Denied project names whose launching-environment value is authoritative even
+ * when the project declares the same value. A session parent passes its policy
+ * to a child through the process environment; a project `.env` declaring the
+ * same value must not cancel that delivery.
+ */
+const PROJECT_DENIED_LAUNCHER_ENV_NAMES = new Set<string>(["GJC_SKIP_PROJECT_SETTINGS"].map(canonicalEnvKey));
 
 /**
  * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
@@ -435,24 +451,36 @@ export function restrictiveSetting(key: string, value: string | undefined): stri
 // switch per TLS connection. The same drop covers the harness directory names
 // and `HINDSIGHT_API_URL`. A later spawn that is given this environment cannot
 // see the rejected project value. `Bun.spawn` and `Bun.spawnSync` with no `env`
-// option still use Bun's startup dotenv map, so a dropped `HINDSIGHT_API_URL`
-// is also removed from the copy passed for those default spawns.
+// option still use Bun's startup dotenv map, so a dropped denied value is also
+// removed from the copy passed for those default spawns.
 // A quoted escape is dynamic even when the line parser did not store a value.
-const hindsightDeniedName = "HINDSIGHT_API_URL";
-const hindsightDeniedKey = canonicalEnvKey(hindsightDeniedName);
-const hindsightDeclared = projectEnv[hindsightDeniedKey];
-const hindsightDynamic = projectSnapshot.dynamic.has(hindsightDeniedKey);
-const hindsightRuntime = Bun.env[hindsightDeniedName];
-const scrubHindsightDefaultSpawn =
-	(hindsightDeclared !== undefined || hindsightDynamic) &&
-	hindsightRuntime !== undefined &&
-	(hindsightDynamic || hindsightRuntime === hindsightDeclared || hindsightRuntime.trim() === hindsightDeclared);
-let hindsightSpawnBaseline: Record<string, string> | undefined;
-if (scrubHindsightDefaultSpawn) {
-	hindsightSpawnBaseline = {};
+function projectDeniedValueShouldDrop(
+	name: string,
+	key: string,
+	runtime: string | undefined,
+	declared: string | undefined,
+	dynamic: boolean,
+): boolean {
+	if (runtime === undefined) return false;
+	if (!(dynamic || runtime === declared || runtime.trim() === declared)) return false;
+	if (PROJECT_DENIED_LAUNCHER_ENV_NAMES.has(key) && exportedEnvValue(name) === runtime) return false;
+	return true;
+}
+const defaultSpawnScrubKeys = new Set<string>();
+for (const name of ["HINDSIGHT_API_URL", "GJC_SKIP_PROJECT_SETTINGS"]) {
+	const key = canonicalEnvKey(name);
+	const declared = projectEnv[key];
+	const dynamic = projectSnapshot.dynamic.has(key);
+	if (declared === undefined && !dynamic) continue;
+	const runtime = Bun.env[name];
+	if (projectDeniedValueShouldDrop(name, key, runtime, declared, dynamic)) defaultSpawnScrubKeys.add(key);
+}
+let deniedSpawnBaseline: Record<string, string> | undefined;
+if (defaultSpawnScrubKeys.size > 0) {
+	deniedSpawnBaseline = {};
 	for (const envKey in Bun.env) {
 		const value = Bun.env[envKey];
-		if (value !== undefined) hindsightSpawnBaseline[envKey] = value;
+		if (value !== undefined) deniedSpawnBaseline[envKey] = value;
 	}
 }
 for (const name of PROJECT_DENIED_ENV_NAMES) {
@@ -462,14 +490,11 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 	if (restrictiveSetting(key, runtime) !== undefined) continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
-	if (
-		runtime !== undefined &&
-		(projectSnapshot.dynamic.has(key) || runtime === declared || runtime.trim() === declared)
-	) {
+	if (projectDeniedValueShouldDrop(name, key, runtime, declared, projectSnapshot.dynamic.has(key))) {
 		delete Bun.env[name];
 	}
 }
-if (hindsightSpawnBaseline !== undefined) installHindsightDefaultSpawnEnv(hindsightSpawnBaseline);
+if (deniedSpawnBaseline !== undefined) installDeniedDefaultSpawnEnv(deniedSpawnBaseline, defaultSpawnScrubKeys);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
 
 /** The user's own files, highest precedence first. */

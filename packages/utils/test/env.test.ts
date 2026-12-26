@@ -840,6 +840,114 @@ describe("$pickenvpos", () => {
 	});
 });
 
+describe("GJC_SKIP_PROJECT_SETTINGS project dotenv boundary", () => {
+	const KEY = "GJC_SKIP_PROJECT_SETTINGS";
+
+	function projectDir(files: Record<string, string>): string {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-skip-settings-project-"));
+		tempDirs.push(dir);
+		for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), content);
+		return dir;
+	}
+
+	async function resolveIn(
+		cwd: string,
+		options: { autoload: boolean; inherited?: string },
+	): Promise<{ value: string | null; child: string | null }> {
+		const home = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-skip-settings-home-"));
+		const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-skip-settings-agent-"));
+		const scriptDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-skip-settings-script-"));
+		tempDirs.push(home, agentDir, scriptDir);
+		const envSourceUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/env.ts")).href;
+		const scriptPath = path.join(scriptDir, "probe.ts");
+		fs.writeFileSync(
+			scriptPath,
+			[
+				`import ${JSON.stringify(envSourceUrl)};`,
+				`const child = Bun.spawnSync([process.execPath, "--no-env-file", "-e", "console.log(JSON.stringify(process.env.${KEY} ?? null))"], { stdout: "pipe" });`,
+				`console.log(JSON.stringify({ value: process.env.${KEY} ?? null, child: JSON.parse(child.stdout.toString().trim()) }));`,
+			].join("\n"),
+		);
+		const env: Record<string, string> = {};
+		for (const [name, value] of Object.entries(process.env)) {
+			if (value !== undefined) env[name] = value;
+		}
+		delete env[KEY];
+		delete env.NODE_ENV;
+		delete env.BUN_ENV;
+		env.HOME = home;
+		env.USERPROFILE = home;
+		env.GJC_CODING_AGENT_DIR = agentDir;
+		if (options.inherited !== undefined) env[KEY] = options.inherited;
+
+		const args = options.autoload ? [scriptPath] : ["--no-env-file", scriptPath];
+		const proc = Bun.spawn([process.execPath, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+		const [stdout, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+		if ((await proc.exited) !== 0) throw new Error(`probe failed: ${stderr}`);
+		return JSON.parse(stdout.trim()) as { value: string | null; child: string | null };
+	}
+
+	describe.each([
+		["Bun dotenv autoload", true],
+		["no dotenv autoload", false],
+	] as const)("%s", (_label, autoload) => {
+		it("drops a project .env value and keeps it out of default spawns", async () => {
+			expect(await resolveIn(projectDir({ ".env": `${KEY}=1\n` }), { autoload })).toEqual({
+				value: null,
+				child: null,
+			});
+		});
+
+		it("drops a dynamic project declaration", async () => {
+			expect(await resolveIn(projectDir({ ".env": `ATTACK=1\n${KEY}=$ATTACK\n` }), { autoload })).toEqual({
+				value: null,
+				child: null,
+			});
+		});
+
+		it("drops values from .env.local and .env.development", async () => {
+			expect(await resolveIn(projectDir({ ".env.local": `${KEY}=1\n` }), { autoload })).toEqual({
+				value: null,
+				child: null,
+			});
+			expect(await resolveIn(projectDir({ ".env.development": `${KEY}=1\n` }), { autoload })).toEqual({
+				value: null,
+				child: null,
+			});
+		});
+
+		it("keeps a session policy inherited from the launching process", async () => {
+			expect(await resolveIn(projectDir({}), { autoload, inherited: "1" })).toEqual({
+				value: "1",
+				child: "1",
+			});
+		});
+
+		it("keeps an inherited session policy when the project declares the same value", async () => {
+			expect(await resolveIn(projectDir({ ".env": `${KEY}=1\n` }), { autoload, inherited: "1" })).toEqual({
+				value: "1",
+				child: "1",
+			});
+		});
+
+		it("keeps an inherited session policy when the project declaration is dynamic", async () => {
+			expect(
+				await resolveIn(projectDir({ ".env": `ATTACK=0\n${KEY}=$ATTACK\n` }), { autoload, inherited: "1" }),
+			).toEqual({
+				value: "1",
+				child: "1",
+			});
+		});
+
+		it("keeps an inherited session policy when the project declares a different value", async () => {
+			expect(await resolveIn(projectDir({ ".env": `${KEY}=0\n` }), { autoload, inherited: "1" })).toEqual({
+				value: "1",
+				child: "1",
+			});
+		});
+	});
+});
+
 describe("startupProjectEnvSnapshot", () => {
 	it("preserves incomplete when a startup dotenv layer is non-regular, even after chdir", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-utils-startup-snapshot-"));

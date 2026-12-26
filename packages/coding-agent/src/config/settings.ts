@@ -309,12 +309,29 @@ export interface SettingsOptions {
 	 */
 	readonly?: boolean;
 	/**
+	 * Skip project-scope settings discovery and legacy project workflow migration.
+	 * Global config.yml settings, agent DB initialization, and agent-directory
+	 * legacy migrations still run normally; config-root and project workflow
+	 * migrations are skipped because config-root collision detection inspects the
+	 * project settings path. Loading rejects before initialization when the resolved
+	 * `agentDir` path equals `<cwd>/.gjc`. Callers must avoid filesystem aliases
+	 * (including symlinks and case variants) of the project settings directory:
+	 * the selected agent profile is still read and may be migrated.
+	 * Equivalent to `projectSettings: false`.
+	 */
+	skipProjectSettings?: boolean;
+	/**
 	 * Load the project layer (every settings provider at level `project`) and run the
 	 * project workflow migration. `false` keeps the instance and every clone or
 	 * snapshot of it on global settings only: a confined root is model-writable, so
 	 * its files must not configure the unsandboxed host. Default: true.
+	 * Equivalent to `skipProjectSettings: true`.
 	 */
 	projectSettings?: boolean;
+}
+
+function blocksProjectSettings(options: SettingsOptions | null): boolean {
+	return options?.skipProjectSettings === true || options?.projectSettings === false;
 }
 
 function summarizeSettingsOptions(options: SettingsOptions | null): {
@@ -343,6 +360,21 @@ export interface SettingsPathResolution {
 export interface IsolatedSettingsOptions {
 	/** Initial runtime overrides. Notification paths are rejected. */
 	overrides?: Partial<Record<SettingPath, unknown>>;
+}
+
+class ProjectSettingsDirectoryConflictError extends Error {
+	constructor(cwd: string, agentDir: string) {
+		super(
+			`skipProjectSettings cannot use the project settings directory (${path.resolve(cwd, ".gjc")}) as agentDir (${path.resolve(agentDir)}).`,
+		);
+		this.name = "ProjectSettingsDirectoryConflictError";
+	}
+}
+
+function assertProjectSettingsDirectoryIsNotAgentDir(cwd: string, agentDir: string): void {
+	if (path.resolve(agentDir) === path.resolve(cwd, ".gjc")) {
+		throw new ProjectSettingsDirectoryConflictError(cwd, agentDir);
+	}
 }
 
 /** Raised when an ephemeral override attempts to change global-only notification settings. */
@@ -905,16 +937,20 @@ export class Settings implements NotificationSettingsReader {
 	#persist: boolean;
 	/** Read-only inspection mode: config.yml is read but never written/migrated. */
 	#readonly: boolean;
-	/** Whether the project layer is ever read; see {@link SettingsOptions.projectSettings}. */
-	#projectSettings: boolean;
+	/** Project-scope discovery and migration are disabled for this scope. */
+	#skipProjectSettings: boolean;
 
 	private constructor(options: SettingsOptions = {}, isolatedStorage = false) {
-		this.#cwd = path.normalize(options.cwd ?? getProjectDir());
-		this.#agentDir = path.normalize(options.agentDir ?? getAgentDir());
+		const cwd = path.normalize(options.cwd ?? getProjectDir());
+		const agentDir = path.normalize(options.agentDir ?? getAgentDir());
+		const skipProjectSettings = blocksProjectSettings(options);
+		if (skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, agentDir);
+		this.#cwd = cwd;
+		this.#agentDir = agentDir;
 		this.#configPath = options.inMemory ? null : path.resolve(this.#agentDir, "config.yml");
 		this.#persist = !options.inMemory && !options.readonly;
 		this.#readonly = options.readonly === true;
-		this.#projectSettings = options.projectSettings !== false;
+		this.#skipProjectSettings = skipProjectSettings;
 		this.#isolatedStorage = isolatedStorage;
 
 		if (options.overrides) {
@@ -937,7 +973,7 @@ export class Settings implements NotificationSettingsReader {
 	static init(options: SettingsOptions = {}): Promise<Settings> {
 		if (globalInstancePromise) {
 			// Reusing a singleton that already read the project layer would silently undo the request.
-			if (options.projectSettings === false && globalInitOptions?.projectSettings !== false) {
+			if (blocksProjectSettings(options) && !blocksProjectSettings(globalInitOptions)) {
 				return Promise.reject(
 					new Error("Settings were already initialized with project settings; cannot drop the project layer."),
 				);
@@ -948,11 +984,24 @@ export class Settings implements NotificationSettingsReader {
 					requestedOptions: summarizeSettingsOptions(options),
 				});
 			}
+			if (blocksProjectSettings(options)) {
+				const cwd = options.cwd ?? getProjectDir();
+				return globalInstancePromise.then(instance => {
+					assertProjectSettingsDirectoryIsNotAgentDir(cwd, instance.#agentDir);
+					return instance;
+				});
+			}
 			return globalInstancePromise;
 		}
 
+		let instance: Settings;
+		try {
+			instance = new Settings(options);
+		} catch (error) {
+			if (error instanceof ProjectSettingsDirectoryConflictError) return Promise.reject(error);
+			throw error;
+		}
 		globalInitOptions = structuredClone(options);
-		const instance = new Settings(options);
 		instance.#ownsPresentation = true;
 		const promise = instance.#load();
 		globalInstancePromise = promise;
@@ -974,7 +1023,12 @@ export class Settings implements NotificationSettingsReader {
 	 * Load settings for an explicit workspace without changing the global singleton.
 	 * Managed-session policy resolution must be bound to the workspace being opened.
 	 */
-	static loadForScope(options: { cwd: string; agentDir?: string; projectSettings?: boolean }): Promise<Settings> {
+	static async loadForScope(options: {
+		cwd: string;
+		agentDir?: string;
+		skipProjectSettings?: boolean;
+		projectSettings?: boolean;
+	}): Promise<Settings> {
 		const instance = new Settings(options, true);
 		return instance.#load();
 	}
@@ -2154,7 +2208,7 @@ export class Settings implements NotificationSettingsReader {
 			cwd: this.#cwd,
 			agentDir: this.#agentDir,
 			inMemory: true,
-			projectSettings: this.#projectSettings,
+			skipProjectSettings: this.#skipProjectSettings,
 		});
 		cloned.#global = structuredClone(this.#global);
 		cloned.#project = structuredClone(this.#project);
@@ -2177,18 +2231,20 @@ export class Settings implements NotificationSettingsReader {
 
 	/** Resolve a retained execution's project layer without persistence or global hooks. */
 	async snapshotForCwd(cwd: string): Promise<Settings> {
+		if (this.#skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, this.#agentDir);
 		const cloned = this.snapshot();
 		if (path.resolve(cwd) === path.resolve(this.#cwd)) return cloned;
 		cloned.#cwd = path.resolve(cwd);
 		cloned.#readonly = true;
 		cloned.#project = {};
 		cloned.#rebuildMerged();
-		cloned.#project = await cloned.#loadProjectSettings(true);
+		if (!cloned.#skipProjectSettings) cloned.#project = await cloned.#loadProjectSettings(true);
 		await cloned.#normalizeAfterLoad(false);
 		return cloned;
 	}
 
 	async cloneForCwd(cwd: string): Promise<Settings> {
+		if (this.#skipProjectSettings) assertProjectSettingsDirectoryIsNotAgentDir(cwd, this.#agentDir);
 		// A clone shares the same config queue. Settle an already-reserved local
 		// debounce before the clone can enqueue a durable selector, preventing it
 		// from waiting behind a slot only this instance can open.
@@ -2197,7 +2253,7 @@ export class Settings implements NotificationSettingsReader {
 			cwd,
 			agentDir: this.#agentDir,
 			inMemory: !this.#persist,
-			projectSettings: this.#projectSettings,
+			skipProjectSettings: this.#skipProjectSettings,
 		});
 		cloned.#storage = this.#storage;
 		cloned.#schemaReport = structuredClone(this.#schemaReport);
@@ -2215,7 +2271,10 @@ export class Settings implements NotificationSettingsReader {
 		cloned.#rawNotificationConfig = structuredClone(this.#rawNotificationConfig);
 		cloned.#durableRawNotificationConfig = structuredClone(this.#durableRawNotificationConfig);
 		cloned.#durableNotificationFingerprint = this.#durableNotificationFingerprint;
-		cloned.#project = this.#persist ? await cloned.#loadProjectSettings() : structuredClone(this.#project);
+		cloned.#project =
+			this.#persist && !this.#skipProjectSettings
+				? await cloned.#loadProjectSettings()
+				: structuredClone(this.#project);
 		cloned.#overrides = structuredClone(this.#overrides);
 		if (cloned.#hasRecoveredConfigSyntax) {
 			cloned.#sanitizeModelSelectorRecords();
@@ -2228,6 +2287,11 @@ export class Settings implements NotificationSettingsReader {
 	// ─────────────────────────────────────────────────────────────────────────
 	// Accessors
 	// ─────────────────────────────────────────────────────────────────────────
+
+	/** Whether project-scope settings discovery and migration are disabled. */
+	get skipsProjectSettings(): boolean {
+		return this.#skipProjectSettings;
+	}
 
 	getStorage(): AgentStorage | null {
 		return this.#storage;
@@ -2539,9 +2603,13 @@ export class Settings implements NotificationSettingsReader {
 				// workflow keys from the retained .gjc/settings.json, so on a first
 				// load the migrated config.yml value must already exist when the
 				// project layer is scanned - otherwise settings.get()/gjc config
-				// get/list return the schema default for one cycle.
-				await this.#migrateConfigRootWorkflowSettings();
-				if (this.#projectSettings) await this.#migrateProjectWorkflowSettings();
+				// get/list return the schema default for one cycle. Project-isolated
+				// scopes skip both: config-root collision detection inspects the
+				// workspace's .gjc/settings.json, which this scope must not touch.
+				if (!this.#skipProjectSettings) {
+					await this.#migrateConfigRootWorkflowSettings();
+					await this.#migrateProjectWorkflowSettings();
+				}
 				if (!this.#storage) {
 					// The database was unavailable during the merge: re-open it now
 					// (an unavailable/corrupt database still fails the full load, as
@@ -2722,7 +2790,7 @@ export class Settings implements NotificationSettingsReader {
 	}
 
 	async #loadProjectSettings(bypassCache = false): Promise<RawSettings> {
-		if (!this.#projectSettings) return {};
+		if (this.#skipProjectSettings) return {};
 		try {
 			const result = await loadCapability(settingsCapability.id, {
 				cwd: this.#cwd,

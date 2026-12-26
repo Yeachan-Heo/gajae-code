@@ -121,6 +121,38 @@ cannot be overtaken. A caller that holds an active YAML lease cannot flush that 
 gets `Cannot flush Settings for busy atomic YAML file`; `flush()` resolves after a failed
 background save while `flushOrThrow()` rejects.
 
+### Project-isolated settings scope
+
+`skipProjectSettings: true` is a `SettingsOptions` flag.
+`Settings.loadForScope({ cwd, agentDir, skipProjectSettings: true })` loads the
+global profile (`config.yml`, agent DB initialization and agent-directory legacy
+migrations) but skips project-scope discovery and both the config-root and
+project workflow migrations. `settings.skipsProjectSettings` reports the scope,
+and `snapshot()`, `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` preserve it.
+
+```ts
+const settings = await Settings.loadForScope({
+  cwd,
+  agentDir,
+  skipProjectSettings: true,
+});
+await settings.close();
+```
+
+- Project settings discovery and project workflow migrations are skipped.
+  The selected agent profile is still read and its legacy settings may be migrated.
+- Config-root workflow migration is skipped because its collision check inspects
+  `<cwd>/.gjc/settings.json`; a config-root source that collides with the
+  workspace is left untouched.
+- `skipProjectSettings: true` rejects before opening the agent database or
+  reading either profile when `agentDir` resolves to `<cwd>/.gjc`, the project
+  settings directory. `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` enforce the
+  same boundary for their target `cwd`. The check compares resolved paths
+  without filesystem access. Callers must supply a distinct agent profile:
+  symlinks and case aliases can still point to the same physical files.
+- Omitting `skipProjectSettings` keeps normal project discovery and migration,
+  including when `agentDir` resolves to the project settings directory.
+
 ### Required vs optional inputs
 
 Typically you must provide only what you want to control:

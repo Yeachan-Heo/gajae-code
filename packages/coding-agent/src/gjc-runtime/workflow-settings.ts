@@ -80,6 +80,13 @@ export interface ResolveWorkflowSettingOptions<T> {
 	 * migrated, instead of inheriting an unrelated default-profile value.
 	 */
 	agentDir?: string;
+	/**
+	 * Skip project-scope settings discovery: no project config.yml, legacy
+	 * settings.json, migration marker, or retained strict-invalid evidence is
+	 * stat'ed or read. Agent-layer resolution (`options.agentDir` or
+	 * `getAgentDir()`) and defaults keep their precedence.
+	 */
+	skipProjectSettings?: boolean;
 }
 
 export interface WorkflowSettingResolution<T> {
@@ -300,6 +307,7 @@ export async function resolveWorkflowSetting<T>(
 	options: ResolveWorkflowSettingOptions<T>,
 ): Promise<WorkflowSettingResolution<T>> {
 	const invalidPolicy = options.invalidPolicy ?? "continue";
+	const skipProjectSettings = options.skipProjectSettings === true;
 	const diagnostics: WorkflowSettingDiagnostic[] = [];
 
 	const invalid = (
@@ -331,7 +339,7 @@ export async function resolveWorkflowSetting<T>(
 	const projectSettingsJson = path.resolve(gjcRoot(cwd), "settings.json");
 	const agentSettingsJson = path.resolve(getConfigRootDir(), "settings.json");
 	const legacyCandidates: ResolverCandidate[] = [];
-	if (await legacySourceExists(projectSettingsJson)) {
+	if (!skipProjectSettings && (await legacySourceExists(projectSettingsJson))) {
 		legacyCandidates.push({
 			layer: "project-config",
 			format: "json",
@@ -345,15 +353,20 @@ export async function resolveWorkflowSetting<T>(
 	// config root itself, or a symlink/hardlink to it), a project-owned key must
 	// not resurrect through the agent slot either after `gjc config unset`
 	// removed it from config.yml.
-	const configRootAliasesProject = await filesAreSamePhysicalFile(projectSettingsJson, agentSettingsJson);
+	const configRootAliasesProject = skipProjectSettings
+		? false
+		: await filesAreSamePhysicalFile(projectSettingsJson, agentSettingsJson);
 	// The machine-global config-root legacy belongs ONLY to the environment-
 	// selected global agent profile: an isolated SDK/tenant profile
 	// (`options.agentDir` differing from `getAgentDir()`) must not inherit the
 	// host's legacy override - the migration deliberately refuses to consume
 	// the machine-global source for custom scopes, so it stays present and
 	// would defeat profile isolation if applied here.
+	// The orphan config-root file can alias project settings. An isolated lookup
+	// cannot prove otherwise without probing the project, so only use profile YAML.
 	const agentLayerIsGlobal =
-		options.agentDir === undefined || path.resolve(options.agentDir) === path.resolve(getAgentDir());
+		!skipProjectSettings &&
+		(options.agentDir === undefined || path.resolve(options.agentDir) === path.resolve(getAgentDir()));
 	if (agentLayerIsGlobal && (await legacySourceExists(agentSettingsJson))) {
 		legacyCandidates.push({
 			layer: "agent-config",
@@ -373,9 +386,11 @@ export async function resolveWorkflowSetting<T>(
 		buildPath: () => path.resolve(options.agentDir ?? getAgentDir(), "config.yml"),
 	};
 	const candidates = [
-		LAYER_CANDIDATES[0]!,
+		...(skipProjectSettings ? [] : [LAYER_CANDIDATES[0]!]),
 		...legacyCandidates.filter(candidate => candidate.layer === "project-config"),
-		agentCandidate,
+		...(!skipProjectSettings || path.resolve(options.agentDir ?? getAgentDir()) !== path.resolve(gjcRoot(cwd))
+			? [agentCandidate]
+			: []),
 		...legacyCandidates.filter(candidate => candidate.layer === "agent-config"),
 	];
 	for (const candidate of candidates) {
@@ -386,7 +401,12 @@ export async function resolveWorkflowSetting<T>(
 		// config.yml value already returned above, so it still wins. An OWNED
 		// project key (deliberately unset) is exempt: its strict error is
 		// irrelevant and must not exit 2.
-		if (candidate.layer === "agent-config" && invalidPolicy === "throw" && !(await projectKeyMigrated(cwd, key))) {
+		if (
+			!skipProjectSettings &&
+			candidate.layer === "agent-config" &&
+			invalidPolicy === "throw" &&
+			!(await projectKeyMigrated(cwd, key))
+		) {
 			const retained = await readRetainedStrictEvidence(
 				path.join(gjcRoot(cwd), "state", STRICT_INVALID_EVIDENCE_FILENAME),
 				key,

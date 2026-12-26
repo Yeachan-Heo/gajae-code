@@ -1305,7 +1305,11 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 	): Promise<AgentToolResult<AskToolDetails>> {
 		const admission = await assertUltragoalAskAllowed(
 			this.session.cwd,
-			{ sessionId: this.session.getSessionId?.() ?? null },
+			{
+				sessionId: this.session.getSessionId?.() ?? null,
+				skipProjectSettings:
+					this.session.settings?.skipsProjectSettings === true || this.session.filesystemRoot !== undefined,
+			},
 			this.session.getSessionAgentDir?.() ?? this.session.settings.getAgentDir(),
 			params,
 		);

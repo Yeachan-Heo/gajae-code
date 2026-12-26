@@ -484,6 +484,7 @@ async function resolveStrictRalplanSetting<T>(
 	parse: (value: unknown) => WorkflowSettingParseResult<T>,
 	defaultValue: T,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<{ value: T; source: string }> {
 	try {
 		const resolution = await resolveWorkflowSetting(cwd, key, {
@@ -494,6 +495,7 @@ async function resolveStrictRalplanSetting<T>(
 			// `createAgentSession({ agentDir })` resolves against that directory
 			// instead of the process-global default.
 			agentDir: agentDir ?? (isSettingsInitialized() ? Settings.instance.getAgentDir() : undefined),
+			skipProjectSettings,
 		});
 		return { value: resolution.value, source: resolution.source };
 	} catch (error) {
@@ -511,6 +513,7 @@ async function resolveStrictRalplanSetting<T>(
 export async function resolveRalplanMaxIterations(
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<{ maxIterations: number; source: string }> {
 	const { value, source } = await resolveStrictRalplanSetting(
 		cwd,
@@ -521,6 +524,7 @@ export async function resolveRalplanMaxIterations(
 		),
 		RALPLAN_DEFAULT_MAX_ITERATIONS,
 		agentDir,
+		skipProjectSettings,
 	);
 	return { maxIterations: value, source };
 }
@@ -537,6 +541,8 @@ type RalplanAutoHandoffOptions = {
 	executionBoundary?: RalplanExecutionBoundary;
 	/** The session's effective agent directory (see resolveWorkflowSetting). */
 	agentDir?: string;
+	/** Skip project-scope settings discovery (see resolveWorkflowSetting). */
+	skipProjectSettings?: boolean;
 };
 
 function parsePresentRalplanAutoHandoff(value: unknown): WorkflowSettingParseResult<RalplanAutoHandoffTarget> {
@@ -556,6 +562,7 @@ export async function resolveRalplanAutoHandoff(
 		parsePresentRalplanAutoHandoff,
 		"off",
 		options.agentDir,
+		options.skipProjectSettings,
 	);
 	return resolveRalplanAutoHandoffTarget(value, source, options);
 }
@@ -594,6 +601,7 @@ function parseMaxReviewPassesPerLaneValue(value: unknown): number | null {
 export async function resolveRalplanMaxReviewPassesPerLane(
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<{ maxReviewPassesPerLane: number; source: string }> {
 	const { value, source } = await resolveStrictRalplanSetting(
 		cwd,
@@ -604,6 +612,7 @@ export async function resolveRalplanMaxReviewPassesPerLane(
 		),
 		RALPLAN_DEFAULT_MAX_REVIEW_PASSES_PER_LANE,
 		agentDir,
+		skipProjectSettings,
 	);
 	return { maxReviewPassesPerLane: value, source };
 }
@@ -2712,6 +2721,7 @@ async function handleArtifactWrite(
 	args: readonly string[],
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<RalplanCommandResult> {
 	// #4693: explicit --worktree-root binds every persistence root to the selected
 	// canonical worktree; the invocation cwd survives only for --artifact input
@@ -2736,7 +2746,7 @@ async function handleArtifactWrite(
 	}
 	return withWorkflowStateLock(
 		ralplanStatePath(persistCwd, resolved.sessionId),
-		() => writeResolvedArtifact(args, cwd, target, resolved, agentDir),
+		() => writeResolvedArtifact(args, cwd, target, resolved, agentDir, skipProjectSettings),
 		{ cwd: persistCwd },
 	);
 }
@@ -2748,6 +2758,7 @@ async function writeResolvedArtifact(
 	target: RalplanTargetRoot,
 	resolved: ResolvedArtifactArgs,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<RalplanCommandResult> {
 	const persistCwd = target.root;
 	const mode = await readArtifactRunState(persistCwd, resolved.sessionId);
@@ -2922,8 +2933,8 @@ async function writeResolvedArtifact(
 	const [onDiskOpeners, onDiskLaneArtifacts, iterationLimit, laneLimit] = await Promise.all([
 		countRalplanOnDiskOpeners(persistCwd, resolved.sessionId, resolved.runId),
 		countRalplanOnDiskLaneArtifacts(persistCwd, resolved.sessionId, resolved.runId),
-		resolveRalplanMaxIterations(persistCwd, agentDir),
-		resolveRalplanMaxReviewPassesPerLane(persistCwd, agentDir),
+		resolveRalplanMaxIterations(persistCwd, agentDir, skipProjectSettings),
+		resolveRalplanMaxReviewPassesPerLane(persistCwd, agentDir, skipProjectSettings),
 	]);
 	const capDecision = evaluateRalplanIterationCap({
 		rows: indexLoad.rows,
@@ -2968,6 +2979,7 @@ async function writeResolvedArtifact(
 		// retries; state is only a current-session projection.
 		autoHandoff = await resolveRalplanAutoHandoff(persistCwd, {
 			agentDir,
+			skipProjectSettings,
 			planningStuck: await readRalplanPlanningStuck(persistCwd, resolved.sessionId, resolved.runId),
 			executionBoundary: await readRalplanExecutionBoundary(persistCwd, resolved.sessionId, resolved.runId),
 		});
@@ -3363,7 +3375,7 @@ async function handleDoctor(args: readonly string[], cwd: string): Promise<Ralpl
 export async function runNativeRalplanCommand(
 	args: string[],
 	cwd = process.cwd(),
-	options: { agentDir?: string } = {},
+	options: { agentDir?: string; skipProjectSettings?: boolean } = {},
 ): Promise<RalplanCommandResult> {
 	try {
 		if (isRalplanDoctorInvocation(args)) return await handleDoctor(args, cwd);
@@ -3371,7 +3383,7 @@ export async function runNativeRalplanCommand(
 			if (hasFlag(args, "--execution-boundary")) {
 				throw new RalplanCommandError(2, "--execution-boundary is only supported when seeding a Ralplan run.");
 			}
-			return await handleArtifactWrite(args, cwd, options.agentDir);
+			return await handleArtifactWrite(args, cwd, options.agentDir, options.skipProjectSettings === true);
 		}
 		return await handleConsensusHandoff(args, cwd);
 	} catch (error) {

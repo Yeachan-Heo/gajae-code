@@ -3788,6 +3788,12 @@ export class AgentSession {
 	getSessionAgentDir(): string {
 		return this.#requestedAgentDir ?? this.settings.getAgentDir();
 	}
+
+	#skipWorkflowProjectSettings(): boolean {
+		// Caller-provided settings cannot lift a session's filesystem confinement.
+		return this.sessionManager.isFilesystemConfined() || this.settings.skipsProjectSettings;
+	}
+
 	readonly memoryBackend: LazyService<MemoryBackend>;
 	readonly notificationSessionController: NotificationSessionController | undefined;
 	readonly taskDepth: number;
@@ -17795,7 +17801,10 @@ export class AgentSession {
 						guardToolForUltragoalAsk(
 							innerTool,
 							() => this.sessionManager.getCwd(),
-							() => ({ sessionId: this.sessionManager.getSessionId() }),
+							() => ({
+								sessionId: this.sessionManager.getSessionId(),
+								skipProjectSettings: this.#skipWorkflowProjectSettings(),
+							}),
 							() => this.getSessionAgentDir(),
 						),
 					),
@@ -21430,6 +21439,7 @@ export class AgentSession {
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 			confirmedInterview =
 				skill === "deep-interview" &&
@@ -21521,6 +21531,7 @@ export class AgentSession {
 				activeSubskills: activations.length ? activations.map(toActiveSubskillEntry) : undefined,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 		} catch {
 			return undefined;
@@ -37727,11 +37738,15 @@ export class AgentSession {
 				sandboxRoot,
 				confineNetworkMode,
 				timeout: clampTimeout("bash") * 1000,
-				env: buildGjcRuntimeSessionEnv({
-					sessionFile: null,
-					sessionId,
-					cwd,
-				}),
+				env: {
+					...buildGjcRuntimeSessionEnv({
+						sessionFile: null,
+						sessionId,
+						cwd,
+						skipProjectSettings: this.#skipWorkflowProjectSettings(),
+					}),
+					GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
+				},
 				onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
 			});
 

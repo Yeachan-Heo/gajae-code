@@ -1,6 +1,7 @@
 import { Command } from "@gajae-code/utils/cli";
 import { ensureWorkflowSettingsMigrated } from "../config/settings";
 import { isAutoresearchHelpInvocation, runNativeAutoresearchCommand } from "../gjc-runtime/autoresearch-runtime";
+import { GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 
 export default class Autoresearch extends Command {
 	static description = "Run native GJC Autoresearch workflow commands";
@@ -30,7 +31,8 @@ export default class Autoresearch extends Command {
 			process.exitCode = help.status;
 			return;
 		}
-		await ensureWorkflowSettingsMigrated(process.cwd());
+		const skipProjectSettings = process.env[GJC_SKIP_PROJECT_SETTINGS_ENV] === "1";
+		if (!skipProjectSettings) await ensureWorkflowSettingsMigrated(process.cwd());
 		const result = await runNativeAutoresearchCommand(this.argv, process.cwd());
 		if (result.stdout) process.stdout.write(result.stdout);
 		if (result.stderr) process.stderr.write(result.stderr);

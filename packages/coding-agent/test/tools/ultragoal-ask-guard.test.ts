@@ -9,6 +9,7 @@ import {
 	auditPath,
 	modeStatePath,
 	sessionActivityPath,
+	sessionPlansDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { isUltragoalAskBlocked, isUltragoalPauseBlocked } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-guard";
 import {
@@ -107,6 +108,43 @@ async function writeActiveDeepInterviewState(cwd: string, sessionId: string): Pr
 		modeStatePath(cwd, sessionId, "deep-interview"),
 		`${JSON.stringify({ active: true, current_phase: "interviewing", session_id: sessionId }, null, 2)}\n`,
 	);
+}
+
+function sha256(content: string): string {
+	return new Bun.CryptoHasher("sha256").update(content).digest("hex");
+}
+
+async function writeReviewedRalplanFinal(cwd: string, sessionId: string): Promise<void> {
+	const runId = "2026-01-01-0000-abcd";
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	await fs.mkdir(runDir, { recursive: true });
+	const statePath = modeStatePath(cwd, sessionId, "ralplan");
+	await fs.mkdir(path.dirname(statePath), { recursive: true });
+	await Bun.write(
+		statePath,
+		`${JSON.stringify({ run_id: runId, skill: "ralplan", active: true, current_phase: "final" })}\n`,
+	);
+	const stages = [
+		{ stage: "planner", stageN: 1, body: "plan\n" },
+		{ stage: "architect", stageN: 2, body: "architect pass\n" },
+		{ stage: "critic", stageN: 3, body: "critic pass\n" },
+		{ stage: "final", stageN: 4, body: "final\n" },
+	];
+	const rows: string[] = [];
+	for (const stage of stages) {
+		const filePath = path.join(runDir, `stage-${String(stage.stageN).padStart(2, "0")}-${stage.stage}.md`);
+		await Bun.write(filePath, stage.body);
+		rows.push(
+			JSON.stringify({
+				stage: stage.stage,
+				stage_n: stage.stageN,
+				path: filePath,
+				created_at: "2026-01-01T00:00:00.000Z",
+				sha256: sha256(stage.body),
+			}),
+		);
+	}
+	await Bun.write(path.join(runDir, "index.jsonl"), `${rows.join("\n")}\n`);
 }
 
 function stubAskTool(execute: () => Promise<void>): AgentTool {
@@ -1480,6 +1518,55 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		expect(select).toHaveBeenCalledTimes(1);
 		expect(await answeredAskRows(cwd)).toBe(1);
 		expect((await isUltragoalPauseBlocked(cwd, { sessionId: TEST_SESSION_ID })).askSpent).toBe(true);
+	});
+});
+
+const RALPLAN_APPROVAL_ASK = {
+	questions: [
+		{
+			id: "gate",
+			question: "Approve this final for execution?",
+			options: [{ label: "Approve" }],
+			workflowGate: { stage: "ralplan", kind: "approval" },
+		},
+	],
+};
+
+describe("ultragoal ask guard ralplan approval isolation", () => {
+	it("admits a valid final from the isolated profile when project autoHandoff conflicts", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the repair", sessionId: TEST_SESSION_ID });
+		await writeReviewedRalplanFinal(cwd, TEST_SESSION_ID);
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await Bun.write(path.join(cwd, ".gjc", "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: ultragoal\n");
+		const profileDir = path.join(cwd, ".agent-profile");
+		await fs.mkdir(profileDir, { recursive: true });
+		await Bun.write(path.join(profileDir, "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: off\n");
+
+		const execute = vi.fn(async () => {});
+		const guarded = guardToolForUltragoalAsk(
+			stubAskTool(execute),
+			() => cwd,
+			() => ({ sessionId: TEST_SESSION_ID, skipProjectSettings: true }),
+			() => profileDir,
+		);
+
+		await guarded.execute("call-1", RALPLAN_APPROVAL_ASK, undefined, undefined, undefined as never);
+		expect(execute).toHaveBeenCalledTimes(1);
+
+		// Without isolation the project setting still wins and the approval is refused.
+		const unisolatedExecute = vi.fn(async () => {});
+		const unisolated = guardToolForUltragoalAsk(
+			stubAskTool(unisolatedExecute),
+			() => cwd,
+			() => ({ sessionId: TEST_SESSION_ID }),
+			() => profileDir,
+		);
+		await expect(
+			unisolated.execute("call-2", RALPLAN_APPROVAL_ASK, undefined, undefined, undefined as never),
+		).rejects.toThrow(/ralplan autoHandoff is "ultragoal"/);
+		expect(unisolatedExecute).not.toHaveBeenCalled();
 	});
 });
 
