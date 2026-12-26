@@ -3248,21 +3248,7 @@ export class ManagedSessionDescendantStore {
 			const outcome = classifyNativePublishOutcome(published, "retained_file");
 			if (!outcome.ok) throw publishFailure(outcome);
 			if (!capturePublished) return;
-			const final = this.#authority.readManaged(relative);
-			if (!final.ok || !final.identity || !final.data)
-				throw new Error(final.code ?? "managed_publish_identity_unavailable");
-			const current = managedFileIdentityFromNative(final.identity);
-			if (
-				final.identity.dev !== captured.identity.dev ||
-				final.identity.ino !== captured.identity.ino ||
-				final.identity.size !== captured.identity.size ||
-				final.identity.mtimeNs !== captured.identity.mtimeNs ||
-				current.nlink !== 1n ||
-				(current.sha256 !== undefined && current.sha256 !== expectedDigest) ||
-				createHash("sha256").update(final.data).digest("hex") !== expectedDigest
-			)
-				throw new Error("managed_publish_identity_mismatch");
-			return { ...current, sha256: expectedDigest };
+			return publicationIdentity(outcome, managedFileIdentityFromNative(captured.identity), expectedDigest);
 		} catch (error) {
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
@@ -4435,6 +4421,26 @@ function captureManagedFileIdentityStreamingNoFollow(pathname: string): ManagedF
 	}
 }
 
+/** Only the terminal native generation can authorize a later rollback. */
+function publicationIdentity(
+	outcome: NativePublishOutcome,
+	staged: ManagedFileIdentity,
+	digest: string,
+): ManagedFileSnapshot["identity"] {
+	const terminal = outcome.identity;
+	if (terminal?.nlink !== "1") throw new Error("managed_publish_identity_unavailable");
+	const final = managedFileIdentityFromNative({ ...terminal, nlink: terminal.nlink });
+	if (
+		final.dev !== staged.dev ||
+		final.ino !== staged.ino ||
+		final.size !== staged.size ||
+		final.mtimeNs !== staged.mtimeNs ||
+		(final.sha256 !== undefined && final.sha256 !== digest)
+	)
+		throw new Error("managed_publish_identity_mismatch");
+	return { ...final, sha256: digest };
+}
+
 export function removePublishedFileExpected(pathname: string, expected: ManagedFileSnapshot["identity"]): void {
 	const parent = fs.statSync(path.dirname(pathname), { bigint: true });
 	const named = fs.lstatSync(pathname, { bigint: true });
@@ -4482,7 +4488,7 @@ export async function publishManagedFileNoReplace(
 	const expectedDigest = onPublished ? createHash("sha256").update(bytes).digest("hex") : undefined;
 	let handle: fsp.FileHandle | undefined;
 	let stagingIdentity: fs.BigIntStats | undefined;
-	let publishedGeneration: fs.BigIntStats | undefined;
+	let receipt: ManagedFileSnapshot["identity"] | undefined;
 	let failure: unknown;
 	let outcome: NativePublishOutcome | undefined;
 	let renameAttempted = false;
@@ -4516,9 +4522,11 @@ export async function publishManagedFileNoReplace(
 
 		renameAttempted = true;
 		outcome = classifyNativePublishOutcome(
-			await nativeSessionStorage().renameNoReplacePathAsync(staging, destination),
+			await nativeSessionStorage().renameNoReplacePathAsync(staging, destination, !!onPublished),
 		);
-		if (renameFlagsUnsupported(outcome)) {
+		// Dropping a staging link changes ctime after the native call. Without
+		// proof of the final generation a link cannot authorize compensation.
+		if (!onPublished && renameFlagsUnsupported(outcome)) {
 			// See publishManagedFileNoReplaceSync: the staging link outlives this
 			// publication and is removed only after the secured descriptor is closed.
 			outcome = classifyNativePublishOutcome(
@@ -4538,7 +4546,10 @@ export async function publishManagedFileNoReplace(
 		) {
 			throw new Error("destination_identity_changed");
 		}
-		publishedGeneration = named;
+		if (expectedDigest) {
+			receipt = publicationIdentity(outcome, identity(stagingIdentity), expectedDigest);
+			if (!sameIdentity(receipt, identity(named))) throw new Error("managed_publish_identity_mismatch");
+		}
 		secureFileDescriptor(destination, handle.fd, "verify");
 		await handle.close();
 		handle = undefined;
@@ -4572,23 +4583,7 @@ export async function publishManagedFileNoReplace(
 		}
 	}
 	if (failure !== undefined) throw failure;
-	if (onPublished) {
-		if (!outcome?.ok || !stagingIdentity || !publishedGeneration)
-			throw new Error("managed_publish_identity_unavailable");
-		// Dropping the staging link changes ctime and nlink, but never mtime or the file object.
-		const current = captureManagedFileIdentityStreamingNoFollow(destination);
-		if (
-			current.dev !== canonicalFileId(stagingIdentity.dev) ||
-			current.ino !== canonicalFileId(stagingIdentity.ino) ||
-			current.size !== Number(stagingIdentity.size) ||
-			current.mtimeNs !== stagingIdentity.mtimeNs ||
-			current.nlink !== 1n ||
-			(!linkPublished && !sameIdentity(current, identity(publishedGeneration))) ||
-			current.sha256 !== expectedDigest
-		)
-			throw new Error("managed_publish_identity_mismatch");
-		onPublished(current);
-	}
+	if (receipt) onPublished?.(receipt);
 }
 
 export function publishManagedFileNoReplaceSync(

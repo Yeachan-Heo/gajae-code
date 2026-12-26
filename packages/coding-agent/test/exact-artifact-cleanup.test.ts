@@ -41,6 +41,68 @@ function makeArtifactFixture(): ArtifactFixture {
 }
 
 describe("exact managed artifact cleanup", () => {
+	it.skipIf(process.platform !== "linux")("never refreshes a retained receipt after native publication", async () => {
+		const { manager, root } = makeArtifactFixture();
+		const attempt = manager.createAttemptStaging("terminal");
+		fixtureStores.push(attempt.getManagedStore()!);
+		await attempt.save("candidate", "tool");
+		const target = path.join(root, "0.tool.log");
+		const rename = native.RecoveryFsRoot.prototype.renameManagedFileNoReplace;
+		let changed = false;
+		const hook = vi.spyOn(native.RecoveryFsRoot.prototype, "renameManagedFileNoReplace").mockImplementation(function (
+			this: native.RecoveryFsRoot,
+			...args
+		) {
+			const result = rename.apply(this, args);
+			if (result.ok && args[1] === "0.tool.log") {
+				Bun.sleepSync(10);
+				fs.linkSync(target, `${target}.alias`);
+				fs.unlinkSync(`${target}.alias`);
+				changed = fs.statSync(target, { bigint: true }).ctimeNs.toString() !== result.identity!.ctimeNs;
+			}
+			return result;
+		});
+		try {
+			await manager.commitAttemptStaging(attempt, "terminal");
+			expect(changed).toBe(true);
+			await expect(manager.rollbackLastAttemptCommit(attempt)).rejects.toThrow("0.tool.log");
+			expect(await Bun.file(target).text()).toBe("candidate");
+		} finally {
+			hook.mockRestore();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"rejects a path generation changed between rename and receipt delivery",
+		async () => {
+			const { root } = makeArtifactFixture();
+			const manager = new ArtifactManager(path.join(root, "explicit"));
+			const attempt = manager.createAttemptStaging("terminal");
+			await attempt.save("candidate", "tool");
+			const rename = native.renameNoReplacePathAsync;
+			const target = path.join(manager.dir, "0.tool.log");
+			const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+				const result = await rename(...args);
+				if (result.ok && args[1] === target) {
+					await Bun.sleep(10);
+					fs.linkSync(target, `${target}.alias`);
+					fs.unlinkSync(`${target}.alias`);
+					expect(fs.statSync(target, { bigint: true }).ctimeNs.toString()).not.toBe(result.identity!.ctimeNs);
+				}
+				return result;
+			});
+			try {
+				await expect(manager.commitAttemptStaging(attempt, "terminal")).rejects.toThrow(
+					"managed_publish_identity_mismatch",
+				);
+				await manager.rollbackLastAttemptCommit(attempt);
+				expect(await Bun.file(target).text()).toBe("candidate");
+			} finally {
+				hook.mockRestore();
+			}
+		},
+	);
+
 	it("removes only the requested named artifact and preserves concurrent native-looking residue", async () => {
 		const fixture = makeArtifactFixture();
 		const filename = "7.bash.log";

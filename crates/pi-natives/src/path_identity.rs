@@ -21,7 +21,7 @@ use napi_derive::napi;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 
-use crate::task;
+use crate::{recovery_fs::RecoveryFsIdentity, task};
 
 #[cfg(any(windows, test))]
 #[repr(align(4))]
@@ -705,6 +705,7 @@ pub struct NativePublishDiagnostic {
 #[napi(object)]
 pub struct NativeNoReplaceResult {
 	pub ok:               bool,
+	pub identity:         Option<RecoveryFsIdentity>,
 	pub code:             Option<String>,
 	pub mutation_state:   String,
 	pub durability_state: String,
@@ -760,6 +761,7 @@ impl NativeNoReplaceResult {
 		};
 		Self {
 			ok:               result.ok,
+			identity:         None,
 			code:             result.code,
 			mutation_state:   mutation_state.to_owned(),
 			durability_state: durability_state.to_owned(),
@@ -2493,15 +2495,33 @@ pub fn rename_no_replace_path(
 	source_path: String,
 	destination_path: String,
 ) -> NativeNoReplaceResult {
+	rename_with_receipt(&source_path, &destination_path, false)
+}
+
+fn rename_with_receipt(
+	source_path: &str,
+	destination_path: &str,
+	capture_identity: bool,
+) -> NativeNoReplaceResult {
 	if source_path.contains('\0') || destination_path.contains('\0') {
 		return NativeNoReplaceResult::from_exact(NativeExactUnlinkResult::failure(
 			"invalid_request",
 		));
 	}
-	NativeNoReplaceResult::from_exact(platform::rename_path_no_replace(
-		Path::new(&source_path),
-		Path::new(&destination_path),
-	))
+	let mut identity = None;
+	let result = platform::rename_path_no_replace(
+		Path::new(source_path),
+		Path::new(destination_path),
+		capture_identity.then_some(&mut identity),
+	);
+	if result.ok && capture_identity && identity.is_none() {
+		return NativeNoReplaceResult::from_exact(NativeExactUnlinkResult::failure(
+			"destination_identity_changed",
+		));
+	}
+	let mut receipt = NativeNoReplaceResult::from_exact(result);
+	receipt.identity = identity;
+	receipt
 }
 
 /// Publish a staged directory under a destination name that must not already
@@ -2567,13 +2587,16 @@ pub fn link_no_replace_path(
 /// pool thread instead of the agent's event loop: await timeouts, sibling
 /// subagents, and watchdogs keep running, and a hung publication degrades to
 /// one unresolved receipt rather than a frozen process.
+/// When requested, success requires a terminal single-link regular file
+/// identity.
 #[napi]
 pub fn rename_no_replace_path_async(
 	source_path: String,
 	destination_path: String,
+	capture_identity: Option<bool>,
 ) -> task::Promise<NativeNoReplaceResult> {
 	task::blocking("rename_no_replace_path", (), move |_| {
-		Ok(rename_no_replace_path(source_path, destination_path))
+		Ok(rename_with_receipt(&source_path, &destination_path, capture_identity == Some(true)))
 	})
 }
 
@@ -6604,6 +6627,9 @@ pub(crate) mod platform {
 			|| named.st_ino as u64 != identity.ino
 			|| named.st_size as u64 != identity.size
 			|| stat_mtime_ns(&named) != i128::from(identity.mtime_ns)
+			// The exchange itself can advance ctime, so compare the named generation here.
+			|| (!identity.directory
+				&& identity.ctime_ns.is_some_and(|ns| stat_ctime_ns(&named) != i128::from(ns)))
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
@@ -6991,18 +7017,30 @@ pub(crate) mod platform {
 		reason = "the retained parent descriptor and writable stat buffer remain live for the full \
 		          probe"
 	)]
+	fn published_source_stat(
+		parent_fd: libc::c_int,
+		name: &CString,
+		source: &libc::stat,
+	) -> Option<libc::stat> {
+		let mut current: libc::stat = unsafe { std::mem::zeroed() };
+		if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut current, libc::AT_SYMLINK_NOFOLLOW) }
+			!= 0 || current.st_mode & libc::S_IFMT != libc::S_IFREG
+			|| current.st_dev != source.st_dev
+			|| current.st_ino != source.st_ino
+			|| current.st_size != source.st_size
+			|| stat_mtime_ns(&current) != stat_mtime_ns(source)
+		{
+			return None;
+		}
+		Some(current)
+	}
+
 	fn published_matches_open_source(
 		parent_fd: libc::c_int,
 		name: &CString,
 		source: &libc::stat,
 	) -> bool {
-		let mut current: libc::stat = unsafe { std::mem::zeroed() };
-		(unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut current, libc::AT_SYMLINK_NOFOLLOW) })
-			== 0 && current.st_mode & libc::S_IFMT == libc::S_IFREG
-			&& current.st_dev == source.st_dev
-			&& current.st_ino == source.st_ino
-			&& current.st_size == source.st_size
-			&& stat_mtime_ns(&current) == stat_mtime_ns(source)
+		published_source_stat(parent_fd, name, source).is_some()
 	}
 
 	#[expect(
@@ -7205,6 +7243,7 @@ pub(crate) mod platform {
 	pub(super) fn rename_path_no_replace(
 		source_path: &Path,
 		destination_path: &Path,
+		identity: Option<&mut Option<super::RecoveryFsIdentity>>,
 	) -> NativeExactUnlinkResult {
 		let (source_parent, source_name) = match open_parent_no_follow(source_path) {
 			Ok(value) => value,
@@ -7266,16 +7305,26 @@ pub(crate) mod platform {
 		let result =
 			rename_no_replace(source_parent, destination_parent, &source_name, &destination_name);
 		let outcome = match result {
-			Ok(())
-				if published_matches_open_source(
-					destination_parent,
-					&destination_name,
-					&source_stat,
-				) =>
+			Ok(()) => match published_source_stat(destination_parent, &destination_name, &source_stat)
 			{
-				NativeExactUnlinkResult::success()
+				Some(stat) => {
+					if let Some(output) = identity
+						&& stat.st_nlink == 1
+					{
+						*output = Some(super::RecoveryFsIdentity {
+							dev:      stat.st_dev.to_string(),
+							ino:      stat.st_ino.to_string(),
+							nlink:    stat.st_nlink.to_string(),
+							size:     stat.st_size.to_string(),
+							mtime_ns: stat_mtime_ns(&stat).to_string(),
+							ctime_ns: stat_ctime_ns(&stat).to_string(),
+							sha256:   None,
+						});
+					}
+					NativeExactUnlinkResult::success()
+				},
+				None => NativeExactUnlinkResult::failure("destination_identity_changed"),
 			},
-			Ok(()) => NativeExactUnlinkResult::failure("destination_identity_changed"),
 			Err(code) => NativeExactUnlinkResult::failure(code),
 		};
 		unsafe {
@@ -8360,6 +8409,7 @@ pub(crate) mod platform {
 			let mut source_cleanup_identity = expected_source.clone();
 			source_cleanup_identity.nlink = None;
 			source_cleanup_identity.allow_hard_link = true;
+			source_cleanup_identity.ctime_ns = None;
 			source_cleanup_identity.quarantine_name = Some(format!(
 				".gjc-exact-replace-retained-source-cleanup-{:x}-{:x}",
 				expected_source.ino,
@@ -13271,9 +13321,14 @@ mod platform {
 	/// replacement must not publish a stale copied security descriptor over
 	/// them.
 	fn handle_metadata_change_time_matches(handle: HANDLE, identity: &ExactFileIdentity) -> bool {
-		let Some(expected_ctime_ns) = identity.ctime_ns else {
-			return true;
-		};
+		identity.ctime_ns.is_none_or(|ns| {
+			handle_basic_info(handle).is_some_and(|basic| {
+				i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128 == i128::from(ns)
+			})
+		})
+	}
+
+	fn handle_basic_info(handle: HANDLE) -> Option<FILE_BASIC_INFO> {
 		let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
 		// SAFETY: handle is live and basic is a writable FILE_BASIC_INFO output.
 		if unsafe {
@@ -13285,10 +13340,9 @@ mod platform {
 			)
 		} == 0
 		{
-			return false;
+			return None;
 		}
-		let change_ns = i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128;
-		change_ns == i128::from(expected_ctime_ns)
+		Some(basic)
 	}
 
 	fn handles_same_object_checked(left: HANDLE, right: HANDLE) -> Result<bool, &'static str> {
@@ -14383,6 +14437,7 @@ mod platform {
 	pub(super) fn rename_path_no_replace(
 		source_path: &Path,
 		destination_path: &Path,
+		identity: Option<&mut Option<super::RecoveryFsIdentity>>,
 	) -> NativeExactUnlinkResult {
 		let source_path = match lexical_absolute_path(source_path) {
 			Ok(path) => path,
@@ -14423,10 +14478,44 @@ mod platform {
 		};
 		let destination_name: Vec<u16> = destination_name.encode_wide().collect();
 		match rename_handle(source.target, destination_parent.target, &destination_name, false) {
-			Ok(()) => NativeExactUnlinkResult::success(),
+			Ok(()) => {
+				if let Some(output) = identity {
+					*output = published_identity(&destination_path, source.target);
+				}
+				NativeExactUnlinkResult::success()
+			},
 			Err(code) => NativeExactUnlinkResult::failure(code),
 		}
 	}
+
+	fn published_identity(path: &Path, source: HANDLE) -> Option<super::RecoveryFsIdentity> {
+		let destination = open_exact(path, "file", FILE_READ_ATTRIBUTES).ok()?;
+		if !handles_same_object(source, destination.target) {
+			return None;
+		}
+		// SAFETY: zero initializes the writable output for the live destination handle.
+		let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+		// SAFETY: destination remains open and info is writable throughout the call.
+		if unsafe { GetFileInformationByHandle(destination.target, &mut info) } == 0
+			|| info.nNumberOfLinks != 1
+		{
+			return None;
+		}
+		let basic = handle_basic_info(destination.target)?;
+		let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+		let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+		let unix_ns = |time: i64| i128::from(time) * 100 - 11_644_473_600_000_000_000i128;
+		Some(super::RecoveryFsIdentity {
+			dev:      info.dwVolumeSerialNumber.to_string(),
+			ino:      ino.to_string(),
+			nlink:    info.nNumberOfLinks.to_string(),
+			size:     size.to_string(),
+			mtime_ns: unix_ns(basic.LastWriteTime).to_string(),
+			ctime_ns: unix_ns(basic.ChangeTime).to_string(),
+			sha256:   None,
+		})
+	}
+
 	pub(super) fn exact_unlink(
 		path: &Path,
 		identity: &ExactFileIdentity,
@@ -16577,7 +16666,11 @@ mod platform {
 	) -> NativeCanonicalDirectoryIdentity {
 		NativeCanonicalDirectoryIdentity::failure("identity_unavailable")
 	}
-	pub(super) fn rename_path_no_replace(_: &Path, _: &Path) -> NativeExactUnlinkResult {
+	pub(super) fn rename_path_no_replace(
+		_: &Path,
+		_: &Path,
+		_: Option<&mut Option<super::RecoveryFsIdentity>>,
+	) -> NativeExactUnlinkResult {
 		NativeExactUnlinkResult::failure("atomic_unavailable")
 	}
 	pub(super) fn flush_directory_entry_path(_: &Path) -> NativeExactUnlinkResult {

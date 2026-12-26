@@ -1,6 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { Dirent } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { FallbackTriggerClass } from "@gajae-code/ai/utils/fallback-transport";
@@ -948,7 +948,8 @@ describe("autorouting preflight contract", () => {
 		);
 		expect(scrubbed.length).toBeLessThanOrEqual(1);
 		for (const name of scrubbed) {
-			const file = await stat(path.join(rename.artifactRoot, name), { bigint: true });
+			const file = await lstat(path.join(rename.artifactRoot, name), { bigint: true });
+			expect(file.isFile()).toBe(true);
 			expect(file).toMatchObject({ dev: retired!.dev, ino: retired!.ino, size: 0n, nlink: 1n });
 			entries.push(`${name}\0`);
 		}
