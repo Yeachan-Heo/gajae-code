@@ -57,7 +57,6 @@ interface AppKeybindings {
 	"app.session.fork": true;
 	"app.session.resume": true;
 	"app.session.observe": true;
-	"app.session.dashboard": true;
 	"app.jobs.open": true;
 	"app.session.togglePath": true;
 	"app.session.toggleSort": true;
@@ -214,11 +213,6 @@ export const KEYBINDINGS = {
 		defaultKeys: "ctrl+s",
 		description: "Observe subagent sessions",
 	},
-	"app.session.dashboard": {
-		defaultKeys: [],
-		description: "Show all persisted sessions dashboard",
-	},
-
 	"app.jobs.open": {
 		defaultKeys: "alt+j",
 		description: "Open monitor/cron jobs overlay",
