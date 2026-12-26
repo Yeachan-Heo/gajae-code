@@ -1025,6 +1025,7 @@ async function spillLargeResultToArtifact(
 	result: AgentToolResult,
 	toolName: string,
 	context: AgentToolContext | undefined,
+	plainSecrets: readonly string[] | undefined,
 ): Promise<AgentToolResult> {
 	if (toolName === "read" && (result.details as { spillEligible?: boolean } | undefined)?.spillEligible !== true) {
 		return result;
@@ -1042,7 +1043,7 @@ async function spillLargeResultToArtifact(
 
 	// Skip if tool already saved an artifact
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
-	if (existingMeta?.truncation?.artifactId) return result;
+	if (existingMeta?.truncation?.artifactId || existingMeta?.truncation?.artifactFailureDiagnostic) return result;
 
 	// Measure total text content
 	const textParts: string[] = [];
@@ -1058,7 +1059,12 @@ async function spillLargeResultToArtifact(
 	if (totalBytes <= effectiveThreshold) return result;
 
 	// Save full output as artifact
-	const artifactId = await artifactCapability.saveArtifact(fullText, toolName);
+	let artifactId: string | undefined;
+	try {
+		artifactId = await artifactCapability.saveArtifact(fullText, toolName);
+	} catch {
+		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+	}
 	if (!artifactId) return result;
 
 	// Truncate: middle elision when a head budget is configured, otherwise tail-only.
@@ -1174,10 +1180,10 @@ async function enforceInlineResultBackstop(
 	result: AgentToolResult,
 	toolName: string,
 	context: AgentToolContext | undefined,
+	plainSecrets: readonly string[] | undefined,
 ): Promise<AgentToolResult> {
-	const { maxInlineBytes, tailLines } = getSpillConfig(context?.settings);
+	const { maxInlineBytes } = getSpillConfig(context?.settings);
 	if (maxInlineBytes <= 0) return result;
-	const { headBytes, tailBytes } = resolveInlineExcerptBudgets(result, context?.settings);
 
 	const textParts: string[] = [];
 	for (const block of result.content) {
@@ -1197,12 +1203,109 @@ async function enforceInlineResultBackstop(
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	let artifactId = existingMeta?.truncation?.artifactId;
 	const artifactCapability = artifactCapabilityForContext(context);
+	if (!artifactId && existingMeta?.truncation?.artifactFailureDiagnostic) {
+		return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+	}
 	if (!artifactId && artifactCapability) {
-		artifactId = (await artifactCapability.saveArtifact(fullText, toolName)) ?? undefined;
+		try {
+			artifactId = await artifactCapability.saveArtifact(fullText, toolName);
+		} catch {
+			return inlineExcerpt(result, fullText, context?.settings, undefined, plainSecrets);
+		}
 	}
 	// Without an artifact the elided text would be unrecoverable (e.g. standalone
 	// `gjc read` has no session store), so an uncapped result beats silent loss.
 	if (!artifactId) return result;
+
+	return inlineExcerpt(result, fullText, context?.settings, artifactId);
+}
+
+class ExcerptSecretNode {
+	readonly next = new Map<string, ExcerptSecretNode>();
+	failure: ExcerptSecretNode = this;
+	longest = 0;
+
+	advance(unit: string): ExcerptSecretNode {
+		let node: ExcerptSecretNode = this;
+		while (node.failure !== node && !node.next.has(unit)) node = node.failure;
+		return node.next.get(unit) ?? node;
+	}
+}
+
+/** Aho-Corasick: shorter matches ending at the same position are wholly covered by the longest. */
+function maskExcerptSecrets(text: string, secrets: readonly string[]): string {
+	const root = new ExcerptSecretNode();
+	for (const secret of secrets) {
+		if (secret.length > text.length) continue;
+		let node = root;
+		// Use UTF-16 offsets throughout, matching string.slice even for non-BMP secrets.
+		for (let i = 0; i < secret.length; i++) {
+			let child = node.next.get(secret[i]);
+			if (!child) {
+				child = new ExcerptSecretNode();
+				node.next.set(secret[i], child);
+			}
+			node = child;
+		}
+		node.longest = secret.length;
+	}
+	if (!root.next.size) return text;
+	const queue = [...root.next.values()];
+	for (const child of queue) child.failure = root;
+	for (let i = 0; i < queue.length; i++) {
+		const node = queue[i];
+		for (const [unit, child] of node.next) {
+			child.failure = node.failure.advance(unit);
+			child.longest = Math.max(child.longest, child.failure.longest);
+			queue.push(child);
+		}
+	}
+
+	const ranges: { start: number; end: number }[] = [];
+	let state = root;
+	for (let i = 0; i < text.length; i++) {
+		state = state.advance(text[i]);
+		if (!state.longest) continue;
+		const start = i + 1 - state.longest;
+		const last = ranges.at(-1);
+		if (!last || last.end <= start) {
+			ranges.push({ start, end: i + 1 });
+			continue;
+		}
+		// A later, longer match may bridge several ranges. Keep adjacent matches separate.
+		while (ranges.length > 1 && ranges[ranges.length - 2].end > start) ranges.pop();
+		const merged = ranges[ranges.length - 1];
+		merged.start = Math.min(merged.start, start);
+		merged.end = i + 1;
+	}
+	let masked = "";
+	let end = 0;
+	for (const range of ranges) {
+		masked += `${text.slice(end, range.start)}[REDACTED]`;
+		end = range.end;
+	}
+	return end === 0 ? text : masked + text.slice(end);
+}
+
+// A missing ID here means the save threw, not that persistence was unavailable.
+function inlineExcerpt(
+	result: AgentToolResult,
+	text: string,
+	settings: Settings | undefined,
+	artifactId: string | undefined,
+	plainSecrets?: readonly string[],
+): AgentToolResult {
+	const existingMeta: OutputMeta | undefined = result.details?.meta;
+	const { maxInlineBytes: cap, tailLines } = getSpillConfig(settings);
+	const { headBytes, tailBytes } = resolveInlineExcerptBudgets(result, settings);
+	let fullText = text;
+	let maxInlineBytes = cap;
+	if (!artifactId) {
+		// Mask before cutting so a partial secret cannot bypass downstream redaction.
+		if (plainSecrets) fullText = maskExcerptSecrets(text, plainSecrets);
+		// Include the failure notice in the budget, even for a tail-only excerpt.
+		maxInlineBytes = Math.max(0, Math.min(cap || Infinity, headBytes + tailBytes) - 256);
+	}
 
 	// Budget head+tail below the cap, reserving room for the elision marker so the
 	// composed `<head>\n<marker>\n<tail>` view never exceeds the configured cap.
@@ -1213,7 +1316,7 @@ async function enforceInlineResultBackstop(
 	const headBudget = Math.max(0, Math.min(headBytes, Math.floor(budget / 2)));
 	const tailBudget = Math.max(0, Math.min(tailBytes, budget - headBudget));
 	const tailOnlyBytes = Math.min(maxInlineBytes, tailBytes);
-	const useMiddle = headBudget > 0;
+	const useMiddle = headBudget > 0 && (artifactId !== undefined || !fullText.includes(UNTRUSTED_FENCE_OPEN));
 	let truncated = useMiddle
 		? truncateMiddle(fullText, {
 				maxBytes: headBudget + tailBudget,
@@ -1302,6 +1405,7 @@ async function enforceInlineResultBackstop(
 					...nextOffsetProp,
 				};
 
+	if (!artifactId) truncationMeta.artifactFailureDiagnostic = "no artifact reference is available";
 	const newMeta: OutputMeta = { ...(existingMeta ?? {}), truncation: truncationMeta };
 	const newDetails = { ...(result.details ?? {}), meta: newMeta };
 	return { ...result, content: newContent, details: newDetails };
@@ -1345,11 +1449,11 @@ async function wrappedExecute(
 		let result = plainSecrets ? await runWithOutputRedaction(plainSecrets, run) : await run();
 
 		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(result, this.name, context);
+		result = await spillLargeResultToArtifact(result, this.name, context, plainSecrets);
 
 		// Absolute inline-size backstop: catches oversized text the threshold spill
 		// skipped (read exemption, tools with pre-existing partial artifact meta).
-		result = await enforceInlineResultBackstop(result, this.name, context);
+		result = await enforceInlineResultBackstop(result, this.name, context, plainSecrets);
 
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;

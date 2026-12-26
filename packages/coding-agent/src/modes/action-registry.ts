@@ -55,7 +55,6 @@ export const APP_ACTION_METADATA: readonly ActionMetadata[] = [
 	action("app.session.fork", "Branch from message", "Session", ["composer"]),
 	action("app.session.resume", "Resume session", "Session", ["composer"]),
 	action("app.session.observe", "Open Agent Hub: Sessions", "Session", ["composer"]),
-	action("app.session.dashboard", "Show sessions dashboard", "Session", ["composer"]),
 	action("app.session.togglePath", "Toggle session path", "Session", ["selector"]),
 	action("app.session.toggleSort", "Toggle session sort", "Session", ["selector"]),
 	action("app.session.rename", "Rename session", "Session", ["selector"]),

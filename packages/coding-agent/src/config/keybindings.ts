@@ -57,7 +57,6 @@ interface AppKeybindings {
 	"app.session.fork": true;
 	"app.session.resume": true;
 	"app.session.observe": true;
-	"app.session.dashboard": true;
 	"app.session.togglePath": true;
 	"app.session.toggleSort": true;
 	"app.session.rename": true;
@@ -213,11 +212,6 @@ export const KEYBINDINGS = {
 		defaultKeys: "ctrl+s",
 		description: "Open Agent Hub: Sessions",
 	},
-	"app.session.dashboard": {
-		defaultKeys: [],
-		description: "Show all persisted sessions dashboard",
-	},
-
 	"app.session.togglePath": {
 		defaultKeys: "ctrl+p",
 		description: "Toggle session path display",

@@ -1,6 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDbPath } from "@gajae-code/utils";
+import { getAuthBrokerTokenFilePath } from "../session/startup-auth-config";
 
 function normalizeBoundaryPath(target: string): string {
 	const resolved = path.resolve(target);
@@ -8,9 +9,10 @@ function normalizeBoundaryPath(target: string): string {
 }
 
 /**
- * Filesystem boundary protecting the host's shared credential database from a
+ * Filesystem boundary protecting the host's shared credential sources from a
  * hosted child's filesystem tools. A hosted child uses a row-scoped credential
- * store, so its tools must not read the shared SQLite file (or its sidecars)
+ * store, so its tools must not read the shared SQLite file (or its sidecars),
+ * the startup config that may carry a broker bearer, or the broker token file
  * directly.
  */
 interface ProtectedCredentialIdentity {
@@ -69,5 +71,9 @@ export class CredentialBoundary {
 }
 
 export function createHostedChildCredentialBoundary(agentDir: string): CredentialBoundary {
-	return new CredentialBoundary([getAgentDbPath(agentDir)]);
+	return new CredentialBoundary([
+		getAgentDbPath(agentDir),
+		path.join(agentDir, "config.yml"),
+		getAuthBrokerTokenFilePath(),
+	]);
 }

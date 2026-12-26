@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -240,6 +240,42 @@ describe("AgentSession pre-admission artifact spill", () => {
 		expect(persisted.message).toEqual(toolResult);
 		expect(JSON.stringify(persisted.message)).not.toContain("artifact://");
 	});
+	it("does not label a failed spill excerpt as the full output during admission", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic model");
+		const agent = new Agent({ initialState: { model: { ...model, contextWindow: 32_768 } } });
+		const sessionManager = SessionManager.inMemory();
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "tools.preAdmissionArtifactSpill": true }),
+			modelRegistry: { withConsumerLease: async <T>(body: () => Promise<T>) => await body() } as never,
+		});
+		const save = vi.spyOn(sessionManager, "saveArtifact").mockResolvedValue("100");
+		const excerpt = "x".repeat(12 * 1024);
+		const message: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "failed-spill",
+			toolName: "probe",
+			timestamp: Date.now(),
+			isError: false,
+			content: [{ type: "text", text: excerpt }],
+			details: { meta: { truncation: { artifactFailureDiagnostic: "storage full", totalBytes: 100_000 } } },
+		};
+		try {
+			agent.emitExternalEvent({ type: "message_end", message });
+			await session.awaitPendingContextTransformations();
+			expect(save).not.toHaveBeenCalled();
+			expect(message.content).toEqual([{ type: "text", text: excerpt }]);
+			expect(message.details?.meta.truncation).toEqual({
+				artifactFailureDiagnostic: "storage full",
+				totalBytes: 100_000,
+			});
+		} finally {
+			save.mockRestore();
+		}
+	});
+
 	it("keeps canonical admission live when the same message_end event object is emitted twice", async () => {
 		tempDir = TempDir.createSync("@gjc-pre-admission-spill-duplicate-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));

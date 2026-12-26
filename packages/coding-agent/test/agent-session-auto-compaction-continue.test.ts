@@ -565,7 +565,8 @@ describe("AgentSession auto-compaction continuation", () => {
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 		const continueQueuedMessagesSpy = vi
 			.spyOn(session.agent, "continueQueuedMessages")
-			.mockImplementation(async () => {
+			.mockImplementation(async options => {
+				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 				session.agent.clearFollowUpQueue();
 			});
 		const events: Array<Extract<AgentSessionEvent, { type: "auto_compaction_end" }>> = [];
@@ -612,7 +613,8 @@ describe("AgentSession auto-compaction continuation", () => {
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 		const continueQueuedMessagesSpy = vi
 			.spyOn(session.agent, "continueQueuedMessages")
-			.mockImplementation(async () => {
+			.mockImplementation(async options => {
+				options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 				session.agent.clearSteeringQueue();
 			});
 

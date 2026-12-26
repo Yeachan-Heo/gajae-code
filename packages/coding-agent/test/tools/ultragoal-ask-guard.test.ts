@@ -23,8 +23,9 @@ import {
 	recordUltragoalHumanBlockedAskReserved,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
-import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import type { AskAnswerRequest, AskAnswerSourceResult, ToolSession } from "@gajae-code/coding-agent/tools";
 import { AskTool, isBuiltinAskTool } from "@gajae-code/coding-agent/tools/ask";
+import { getAskAnswerSource, registerAskAnswerSource } from "@gajae-code/coding-agent/tools/ask-answer-registry";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool } from "@gajae-code/coding-agent/tools/descriptors";
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import { listPendingAsks } from "@gajae-code/coding-agent/tools/pending-asks";
@@ -33,6 +34,7 @@ import {
 	guardToolForUltragoalAsk,
 	isHumanBlockedAskReceiptCurrent,
 } from "@gajae-code/coding-agent/tools/ultragoal-ask-guard";
+import { attestHostAskAnswerSource } from "../../src/session/internal/ask-source-attestation";
 
 const TEST_SESSION_ID = "ultragoal-ask-guard-test-session";
 const ORIGINAL_GJC_SESSION_ID = process.env.GJC_SESSION_ID;
@@ -1413,6 +1415,167 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		expect(publishedWhileOpen).toEqual([0, 0]);
 		expect(awaitAnswer).not.toHaveBeenCalled();
 		expect(await answeredAskRows(cwd)).toBe(1);
+	});
+
+	it("rejects a caller-labeled interactive source for a human-blocked ask and keeps the attended UI authoritative", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const awaitAnswer = vi.fn(async () => "Vault");
+		const dispose = registerAskAnswerSource(TEST_SESSION_ID, { awaitAnswer });
+		let localSelectCalled = false;
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async () => {
+					localSelectCalled = true;
+					return "Vault";
+				},
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+
+		try {
+			const result = await tool.execute("call-1", QUESTION, undefined, undefined, context);
+			expect(awaitAnswer).not.toHaveBeenCalled();
+			expect(localSelectCalled).toBe(true);
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+			expect(await answeredAskRows(cwd)).toBe(1);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("keeps protocol sources out of a human-blocked ask", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const protocol = { awaitAnswer: vi.fn(async () => "Vault") };
+		const dispose = registerAskAnswerSource(TEST_SESSION_ID, protocol, "protocol");
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const select = vi.fn(async () => "Vault");
+
+		try {
+			const result = await tool.execute("call-1", QUESTION, undefined, undefined, createContext(select));
+			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
+			expect(select).toHaveBeenCalledTimes(1);
+			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("ignores both caller-labeled interactive and protocol sources for a human-blocked ask", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const awaitAnswer = vi.fn(async () => "Vault");
+		const protocol = { awaitAnswer: vi.fn(async () => "Vault") };
+		const disposeInteractive = registerAskAnswerSource(TEST_SESSION_ID, { awaitAnswer }, "interactive");
+		const disposeProtocol = registerAskAnswerSource(TEST_SESSION_ID, protocol, "protocol");
+		let localSelectCalled = false;
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async () => {
+					localSelectCalled = true;
+					return "Vault";
+				},
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+
+		try {
+			const result = await tool.execute("call-1", QUESTION, undefined, undefined, context);
+			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
+			expect(awaitAnswer).not.toHaveBeenCalled();
+			expect(localSelectCalled).toBe(true);
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+		} finally {
+			disposeProtocol();
+			disposeInteractive();
+		}
+	});
+
+	it("replaces a human-blocked interactive selector on inline editor entry without publishing a pending ask", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const calls: Array<{
+			request: AskAnswerRequest;
+			signal?: AbortSignal;
+			resolve: (result: AskAnswerSourceResult) => void;
+		}> = [];
+		let changeMode: ((mode: "selector" | "custom_editor" | "clarification_editor") => void) | undefined;
+		const ready = Promise.withResolvers<void>();
+		const source = attestHostAskAnswerSource({
+			awaitAnswer: vi.fn(async () => undefined),
+			awaitAnswerRequest: vi.fn((request: AskAnswerRequest, signal?: AbortSignal) => {
+				return new Promise<AskAnswerSourceResult>(resolve => {
+					calls.push({ request, signal, resolve });
+					signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					if (changeMode) ready.resolve();
+				});
+			}),
+		});
+		const dispose = registerAskAnswerSource(TEST_SESSION_ID, source, "interactive");
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async (
+					_prompt: string,
+					_options: string[],
+					dialogOptions?: {
+						signal?: AbortSignal;
+						onInputModeChange?: (mode: "selector" | "custom_editor" | "clarification_editor") => void;
+					},
+				) => {
+					changeMode = dialogOptions?.onInputModeChange;
+					if (calls.length > 0) ready.resolve();
+					return await new Promise<string | undefined>(resolve => {
+						dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					});
+				},
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+		const execution = tool.execute("call-1", QUESTION, undefined, undefined, context);
+
+		try {
+			await ready.promise;
+			expect(calls).toHaveLength(1);
+			expect(calls[0]!.request).toMatchObject({ interaction: "selector", humanBlocked: true });
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+
+			changeMode!("custom_editor");
+			expect(calls).toHaveLength(2);
+			expect(calls[0]!.signal?.aborted).toBe(true);
+			expect(calls[1]!.request).toMatchObject({
+				interaction: "custom_editor",
+				options: [],
+				humanBlocked: true,
+				editor: { title: "Enter your response:", prefill: "" },
+			});
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+
+			calls[1]!.resolve("The staging vault");
+			const result = await execution;
+			expect(result.content).toEqual([{ type: "text", text: "User provided custom input: The staging vault" }]);
+		} finally {
+			dispose();
+		}
 	});
 
 	it("reports a timeout as no answer and records no interview round for it", async () => {

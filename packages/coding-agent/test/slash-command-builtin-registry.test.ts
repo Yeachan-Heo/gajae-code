@@ -99,6 +99,14 @@ describe("removed /sessions slash command", () => {
 			expect(commands.map(command => command.name)).not.toContain("sessions");
 		}
 	});
+
+	it("keeps /session and /resume registered and advertised", () => {
+		expect(lookupBuiltinSlashCommand("session")?.name).toBe("session");
+		expect(lookupBuiltinSlashCommand("resume")?.name).toBe("resume");
+		const advertised = BUILTIN_SLASH_COMMAND_DEFS.map(command => command.name);
+		expect(advertised).toContain("session");
+		expect(advertised).toContain("resume");
+	});
 });
 
 describe("isSessionResetSlashCommand", () => {

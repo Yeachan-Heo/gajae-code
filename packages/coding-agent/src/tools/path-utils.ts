@@ -5,6 +5,7 @@ import * as path from "node:path";
 import * as url from "node:url";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { peekFile } from "@gajae-code/utils/peek-file";
+import type { Settings } from "../config/settings";
 import { InternalUrlRouter } from "../internal-urls";
 import type { MCPManager } from "../runtime-mcp/manager";
 import type { CredentialBoundary } from "./credential-boundary";
@@ -426,6 +427,163 @@ function stripFileUrl(filePath: string): string {
 		return url.fileURLToPath(filePath);
 	} catch {
 		return filePath;
+	}
+}
+
+/** Whether a `file:` URL names a non-local authority (anything except empty or localhost). */
+export function hasNonLocalFileUrlAuthority(filePath: string): boolean {
+	if (!/^file:/i.test(filePath)) return false;
+	try {
+		const parsed = new URL(filePath);
+		if (parsed.protocol !== "file:") return false;
+		const host = parsed.hostname.toLowerCase();
+		return host.length > 0 && host !== "localhost";
+	} catch {
+		// An unparseable file URL cannot be proven local; reject it under a local-only policy.
+		return true;
+	}
+}
+
+/** Whether a path names a UNC/network-share target (including extended and `@`-shorthand forms). */
+export function isNetworkSharePath(filePath: string): boolean {
+	const stripped = filePath.startsWith("@") ? filePath.slice(1) : filePath;
+	// Extended namespaces are recognized with either separator style on every
+	// platform: `\\?\\UNC\...` and `//?/UNC/...` are network shares, while
+	// `\\?\\X:\...` / `//?/X:/...` address a local drive.
+	const extended = stripped.replace(/\//g, "\\");
+	if (/^(?:\\\\\?|\\\?\?)\\UNC\\/i.test(extended)) return true;
+	if (/^(?:\\\\\?|\\\?\?)\\[A-Za-z]:/.test(extended)) return false;
+	// `\\?\Volume{GUID}\...` addresses a local volume, not a UNC share.
+	if (/^(?:\\\\\?|\\\?\?)\\Volume\{[^}\\]+\}(?:\\|$)/i.test(extended)) return false;
+	if (/^\\Device\\Mup\\/i.test(extended)) return true;
+	// Backslash-prefixed UNC syntax is never a local POSIX path, so keep rejecting
+	// it across platforms (Windows terminals can still receive it verbatim).
+	if (stripped.startsWith("\\\\")) return true;
+	// POSIX treats a leading `//` as an ordinary local path; only Windows maps it
+	// to a UNC network share.
+	return process.platform === "win32" && stripped.startsWith("//");
+}
+
+/** Whether a raw tool-input path must be refused under a local-only (fetch-disabled) policy. */
+export function isLocalOnlyReadBlockedPath(rawPath: string): boolean {
+	const normalized = normalizePathLikeInput(rawPath);
+	if (normalized.length === 0) return false;
+	if (hasNonLocalFileUrlAuthority(normalized) || isNetworkSharePath(normalized)) return true;
+	// Tools such as find normalize Windows separators to `/`; check that admitted
+	// form too so `\\server\share` cannot slip through as `//server/share` on Windows.
+	return isNetworkSharePath(normalized.replace(/\\/g, "/"));
+}
+
+/** Reject network-share/remote file inputs when URL reads are disabled (local-only policy). */
+export function assertLocalOnlyReadPaths(rawPaths: readonly string[], fetchEnabled: boolean): void {
+	if (fetchEnabled) return;
+	for (const rawPath of rawPaths) {
+		if (isLocalOnlyReadBlockedPath(rawPath)) {
+			throw localOnlyReadError();
+		}
+	}
+}
+
+const MAX_LOCAL_ONLY_TARGET_LINK_HOPS = 40;
+
+type LocalOnlyTargetResolution = "local" | "remote" | "missing";
+
+function localOnlyReadError(): ToolError {
+	return new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+}
+
+function isMissingLookupError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+const PATH_COMPONENT_SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+
+function localOnlyReadInspectionPath(rawPath: string, cwd: string): string {
+	const expanded = expandPath(normalizeLocalScheme(rawPath));
+	if (/^\/+$/.test(expanded)) return path.resolve(cwd);
+	if (path.isAbsolute(expanded)) return expanded;
+	const base = path.resolve(cwd);
+	return base.endsWith(path.sep) ? `${base}${expanded}` : `${base}${path.sep}${expanded}`;
+}
+
+/**
+ * Resolve a target component by component without lexical `..` folding, reading
+ * symlink/junction targets with readlink so an unreachable UNC target is still
+ * seen and refused without opening it.
+ */
+async function resolveLocalOnlyTarget(absolutePath: string): Promise<LocalOnlyTargetResolution> {
+	if (!path.isAbsolute(absolutePath)) return "remote";
+	const parsed = path.parse(absolutePath);
+	if (parsed.root.length === 0 || isLocalOnlyReadBlockedPath(parsed.root)) return "remote";
+	let current = path.resolve(parsed.root);
+	let components = absolutePath.slice(parsed.root.length).split(PATH_COMPONENT_SEPARATORS).filter(Boolean);
+	let hops = 0;
+	while (components.length > 0) {
+		const component = components.shift() as string;
+		if (component === ".") continue;
+		if (component === "..") {
+			current = path.dirname(current);
+			continue;
+		}
+		const next = path.join(current, component);
+		if (isLocalOnlyReadBlockedPath(next)) return "remote";
+		let stats: fs.Stats;
+		try {
+			stats = await fs.promises.lstat(next);
+		} catch (error) {
+			if (!isMissingLookupError(error)) return "remote";
+			return components.includes("..") ? "remote" : "missing";
+		}
+		if (!stats.isSymbolicLink()) {
+			current = next;
+			continue;
+		}
+		if (++hops > MAX_LOCAL_ONLY_TARGET_LINK_HOPS) return "remote";
+		let linkTarget: string;
+		try {
+			linkTarget = await fs.promises.readlink(next);
+		} catch {
+			return "remote";
+		}
+		if (isLocalOnlyReadBlockedPath(linkTarget)) return "remote";
+		const linkRoot = path.parse(linkTarget).root;
+		if (linkRoot.length > 0) {
+			if (!path.isAbsolute(linkTarget)) return "remote";
+			if (isLocalOnlyReadBlockedPath(linkRoot)) return "remote";
+			current = path.resolve(linkRoot);
+		}
+		const linkComponents = linkTarget.slice(linkRoot.length).split(PATH_COMPONENT_SEPARATORS).filter(Boolean);
+		components = [...linkComponents, ...components];
+	}
+	if (isLocalOnlyReadBlockedPath(current)) return "remote";
+	try {
+		const canonical = await fs.promises.realpath(current);
+		return isLocalOnlyReadBlockedPath(canonical) ? "remote" : "local";
+	} catch (error) {
+		return isMissingLookupError(error) ? "missing" : "remote";
+	}
+}
+
+/**
+ * Reject network-share/remote resolved targets when URL reads are disabled.
+ * Checks each component before probing the target so a local-looking symlink or
+ * Windows junction cannot route a read to a UNC share.
+ */
+export async function assertLocalOnlyReadPathsResolved(
+	rawPaths: readonly string[],
+	cwd: string,
+	fetchEnabled: boolean,
+): Promise<void> {
+	if (fetchEnabled) return;
+	for (const rawPath of rawPaths) {
+		if (isInternalUrlPath(rawPath)) continue;
+		if (isLocalOnlyReadBlockedPath(rawPath)) throw localOnlyReadError();
+		const absolutePath = resolveToCwd(rawPath, cwd);
+		if (isLocalOnlyReadBlockedPath(absolutePath)) throw localOnlyReadError();
+		const inspectionPath = localOnlyReadInspectionPath(rawPath, cwd);
+		if (isLocalOnlyReadBlockedPath(inspectionPath)) throw localOnlyReadError();
+		if ((await resolveLocalOnlyTarget(inspectionPath)) === "remote") throw localOnlyReadError();
 	}
 }
 
@@ -1038,6 +1196,7 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 export interface ToolScopeOptions {
 	rawPaths: string[];
 	cwd: string;
+	settings?: Settings;
 	mcpManager?: MCPManager;
 	getArtifactsDir?: () => string | null;
 	getAuthorizedArtifactsDirs?: () => readonly string[];
@@ -1075,6 +1234,8 @@ export interface ToolScopeResolution {
 export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<ToolScopeResolution> {
 	const { rawPaths: inputs, cwd, internalUrlAction, getArtifactsDir, getAuthorizedArtifactsDirs } = opts;
 	opts.signal?.throwIfAborted();
+	const fetchEnabled = opts.settings?.get("fetch.enabled") ?? true;
+	assertLocalOnlyReadPaths(inputs, fetchEnabled);
 	const rawPaths = inputs.map(normalizePathLikeInput);
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("`paths` must contain non-empty paths or globs");
@@ -1093,6 +1254,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		}
 		const resource = await internalRouter.resolve(rawPath, {
 			cwd,
+			settings: opts.settings,
 			getArtifactsDir,
 			getAuthorizedArtifactsDirs,
 			mcpManager: opts.mcpManager,
@@ -1107,6 +1269,8 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		}
 		resolvedPathInputs.push(resource.sourcePath);
 	}
+	assertLocalOnlyReadPaths(resolvedPathInputs, fetchEnabled);
+	await assertLocalOnlyReadPathsResolved(resolvedPathInputs, cwd, fetchEnabled);
 
 	let missingPaths: string[] = [];
 	let effectivePaths = resolvedPathInputs;
@@ -1153,7 +1317,10 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		...(exactFilePaths ?? []),
 		...(multiTargets?.map(target => target.basePath) ?? []),
 	];
-	for (const target of confinedTargets) await assertRealpathInsideActiveWorkspace(target);
+	for (const target of confinedTargets) {
+		await assertRealpathInsideActiveWorkspace(target);
+		await assertLocalOnlyReadPathsResolved([target], cwd, fetchEnabled);
+	}
 
 	let isDirectory: boolean;
 	try {
