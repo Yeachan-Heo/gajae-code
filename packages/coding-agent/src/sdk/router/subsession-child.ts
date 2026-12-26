@@ -424,8 +424,9 @@ class RouterSubsessionChild implements SubsessionChild {
 		reserved.turn = turn;
 		return turn;
 	}
-	async prompt(text: string, clientRef: string): Promise<SubsessionTurn> {
+	async prompt(text: string, clientRef: string, expected?: SubsessionTurn | null): Promise<SubsessionTurn> {
 		this.#assertNotClosing();
+		if (expected !== undefined && expected !== null) this.#owned(expected);
 		await this.#authorize();
 		this.#assertNotClosing();
 		const existing = this.#turns.get(clientRef);
@@ -455,7 +456,16 @@ class RouterSubsessionChild implements SubsessionChild {
 					{
 						type: "control_request",
 						operation: "turn.prompt",
-						input: { text, clientRef: reserved.wireRef },
+						input: {
+							text,
+							clientRef: reserved.wireRef,
+							...(expected === undefined
+								? {}
+								: {
+										expectedSdkRunToken:
+											expected === null ? null : `${expected.commandId}:${expected.turnId}`,
+									}),
+						},
 					},
 					{
 						turn: true,

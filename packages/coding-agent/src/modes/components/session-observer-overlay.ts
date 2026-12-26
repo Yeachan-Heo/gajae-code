@@ -549,7 +549,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 							: `Steer acknowledged for ${target.sessionId}.`;
 				} else {
 					this.#assertPromptable(recipient);
-					const turn = await recipient.prompt(text);
+					const turn = await recipient.prompt(text, null);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
 					refreshAfter = true;
 				}

@@ -3317,7 +3317,7 @@ function createControlSurface(
 	type InternalSendOptions = NonNullable<Parameters<ExtensionAPI["sendUserMessage"]>[1]> & {
 		holdAwaitedJobs?: boolean;
 		sdkRunCapability?: SdkRunCapability;
-		expectedSdkRunToken?: string;
+		expectedSdkRunToken?: string | null;
 		/** undefined: unbounded; string: exact captured run; null: no active run, reject. */
 		expectedPromptHandle?: string | null;
 		onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -5044,9 +5044,11 @@ function createControlSurface(
 		}
 	};
 	return {
-		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs) => {
+		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs, expectedSdkRunToken) => {
 			const invalid = validateRequiredPromptText("turn.prompt", { text, images, stagedImages });
 			if (invalid) throw Object.assign(new Error(invalid.message), { code: invalid.code });
+			if (expectedSdkRunToken === null && ctx.isIdle?.() === false)
+				throw Object.assign(new Error("Session is not idle."), { code: "busy" });
 			if (stagedImages !== undefined && images !== undefined)
 				throw Object.assign(new Error("Direct and staged images cannot be mixed."), { code: "invalid_input" });
 			if (stagedImages !== undefined && !imageUploads)
@@ -5076,6 +5078,7 @@ function createControlSurface(
 								sdkRunCapability,
 								holdAwaitedJobs,
 								...(queuedAtDispatch ? { queuedAtDispatch: true } : {}),
+								...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 							},
 						);
 					},

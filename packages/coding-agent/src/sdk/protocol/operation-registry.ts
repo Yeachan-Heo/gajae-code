@@ -488,6 +488,7 @@ function controlErrors(id: string): string[] {
 			"model_not_selected",
 			"image_upload_unavailable",
 			"live_session",
+			"turn_not_active",
 			"delivery_uncertain",
 		],
 		C02: [

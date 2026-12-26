@@ -423,13 +423,114 @@ async function clearLaunchRecoveryForProof(stateRoot: string | undefined, proof:
 		.catch(() => undefined);
 }
 
-async function readHeadlessState(file: string): Promise<HeadlessState | null> {
+type HeadlessIdentity = {
+	pid: number;
+	processIncarnation: string;
+	providerIdentity: string;
+	childSessionId: string;
+};
+
+const LIFECYCLE_READY_SUFFIX = ".lifecycle.ready.json";
+const LIFECYCLE_COMMITTED_SUFFIX = ".lifecycle.committed";
+const LIFECYCLE_FAILURE_INFIX = ".lifecycle.failure.";
+
+function lifecycleProviderIdentity(pid: number, incarnation: string): string {
+	return `lifecycle:${pid}:${incarnation}`;
+}
+
+function readLifecycleMarkerIdentity(parsed: unknown, file: string): HeadlessIdentity | null {
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+	const record = parsed as Record<string, unknown>;
+	const basename = path.basename(file);
+	let childSessionId: string;
+	let expectedMarker: string | undefined;
+	if (basename.endsWith(LIFECYCLE_READY_SUFFIX)) {
+		childSessionId = basename.slice(0, -LIFECYCLE_READY_SUFFIX.length);
+		if (!childSessionId || Object.keys(record).length !== 3) return null;
+		if (!["pid", "incarnation", "effectMarker"].every(key => Object.hasOwn(record, key))) return null;
+	} else if (basename.endsWith(LIFECYCLE_COMMITTED_SUFFIX)) {
+		childSessionId = basename.slice(0, -LIFECYCLE_COMMITTED_SUFFIX.length);
+		if (!childSessionId || Object.keys(record).length !== 3) return null;
+		if (!["pid", "incarnation", "effectMarkerSha256"].every(key => Object.hasOwn(record, key))) return null;
+		if (typeof record.effectMarkerSha256 !== "string" || !/^[a-f0-9]{64}$/.test(record.effectMarkerSha256))
+			return null;
+	} else {
+		const markerIndex = basename.indexOf(LIFECYCLE_FAILURE_INFIX);
+		if (markerIndex <= 0 || !basename.endsWith(".json")) return null;
+		childSessionId = basename.slice(0, markerIndex);
+		expectedMarker = basename.slice(markerIndex + LIFECYCLE_FAILURE_INFIX.length, -".json".length);
+		if (!childSessionId || !expectedMarker) return null;
+		if (Object.keys(record).length > 32) return null;
+		if (!["pid", "incarnation", "effectMarker"].every(key => Object.hasOwn(record, key))) return null;
+		if (
+			typeof record.phase !== "string" ||
+			typeof record.reason !== "string" ||
+			typeof record.message !== "string" ||
+			!record.rollback ||
+			typeof record.rollback !== "object" ||
+			Array.isArray(record.rollback)
+		)
+			return null;
+		if (record.effectMarker !== expectedMarker) return null;
+	}
+	const pid = record.pid;
+	const incarnation = record.incarnation;
+	if (!isPositiveInteger(pid) || !isNonEmptyString(incarnation) || incarnation.length > 480) return null;
+	const providerIdentity = lifecycleProviderIdentity(pid, incarnation);
+	if (!isNonEmptyString(providerIdentity)) return null;
+	return { pid, processIncarnation: incarnation, providerIdentity, childSessionId };
+}
+
+async function readHeadlessIdentity(file: string): Promise<HeadlessIdentity | null> {
 	try {
 		const parsed: unknown = JSON.parse(await fs.readFile(file, "utf8"));
-		return isHeadlessState(parsed) ? parsed : null;
+		if (isHeadlessState(parsed)) {
+			return {
+				pid: parsed.pid,
+				processIncarnation: parsed.processIncarnation,
+				providerIdentity: parsed.providerIdentity,
+				childSessionId: parsed.childSessionId,
+			};
+		}
+		return readLifecycleMarkerIdentity(parsed, file);
 	} catch {
 		return null;
 	}
+}
+
+async function readLifecycleLaunchProofs(
+	locator: SpawnLaunchLocator,
+): Promise<{ kind: "found"; proofs: SpawnSubstrateProof[] } | { kind: "uncertain" }> {
+	const directory = path.join(path.resolve(locator.cwd), ".gjc", "state", "sdk");
+	let names: string[];
+	try {
+		names = (await fs.readdir(directory)).sort();
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "found", proofs: [] };
+		return { kind: "uncertain" };
+	}
+	const byIdentity = new Map<string, SpawnSubstrateProof>();
+	const failurePrefix = `${locator.childSessionId}${LIFECYCLE_FAILURE_INFIX}`;
+	for (const name of names) {
+		const isLifecycleMarker =
+			name === `${locator.childSessionId}${LIFECYCLE_READY_SUFFIX}` ||
+			name === `${locator.childSessionId}${LIFECYCLE_COMMITTED_SUFFIX}` ||
+			(name.startsWith(failurePrefix) && name.endsWith(".json"));
+		if (!isLifecycleMarker) continue;
+		const stateFile = path.join(directory, name);
+		const identity = await readHeadlessIdentity(stateFile);
+		if (!identity || identity.childSessionId !== locator.childSessionId) return { kind: "uncertain" };
+		if (!byIdentity.has(identity.providerIdentity)) {
+			byIdentity.set(identity.providerIdentity, {
+				substrateKind: "headless",
+				providerIdentity: identity.providerIdentity,
+				pid: identity.pid,
+				processIncarnation: identity.processIncarnation,
+				stateFileProof: { stateFile, childSessionId: locator.childSessionId },
+			});
+		}
+	}
+	return { kind: "found", proofs: [...byIdentity.values()] };
 }
 
 function commandAvailable(command: string): boolean {
@@ -576,7 +677,7 @@ function managedProofFrom(proof: SpawnSubstrateProof): ManagedTmuxLaunchProof | 
 	};
 }
 
-function headlessProofMatches(proof: SpawnSubstrateProof, state: HeadlessState): boolean {
+function headlessProofMatches(proof: SpawnSubstrateProof, state: HeadlessIdentity): boolean {
 	const stateProof = readStateProof(proof);
 	return (
 		proof.substrateKind === "headless" &&
@@ -929,7 +1030,7 @@ export function createSpawnSubstrateProvider(
 				for (const name of headlessNames) {
 					if (!name.endsWith(".json")) continue;
 					const stateFile = path.join(headlessDirectory, name);
-					const state = await readHeadlessState(stateFile);
+					const state = await readHeadlessIdentity(stateFile);
 					if (!state || state.childSessionId !== locator.childSessionId) return { kind: "uncertain" };
 					proofs.push({
 						substrateKind: "headless",
@@ -958,6 +1059,11 @@ export function createSpawnSubstrateProvider(
 					} catch {
 						return { kind: "uncertain" };
 					}
+					if (proofs.length === 0) {
+						const lifecycle = await readLifecycleLaunchProofs(locator);
+						if (lifecycle.kind === "uncertain") return { kind: "uncertain" };
+						proofs.push(...lifecycle.proofs);
+					}
 				}
 				if (proofs.length > 1) return { kind: "uncertain" };
 				if (proofs.length === 1) return { kind: "found", proof: proofs[0]! };
@@ -978,7 +1084,7 @@ export function createSpawnSubstrateProvider(
 			if (proof.substrateKind !== "headless") return "mismatch";
 			const stateProof = readStateProof(proof);
 			if (!stateProof) return "mismatch";
-			const state = await readHeadlessState(stateProof.stateFile);
+			const state = await readHeadlessIdentity(stateProof.stateFile);
 			if (!state || !headlessProofMatches(proof, state)) return "mismatch";
 			const incarnation = proof.pid === undefined ? undefined : readIncarnation(proof.pid);
 			if (!incarnation) return proof.pid !== undefined && isGone(proof.pid) ? "gone" : "mismatch";
