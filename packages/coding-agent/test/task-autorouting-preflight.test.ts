@@ -538,6 +538,79 @@ describe("autorouting preflight contract", () => {
 		await expect(stat(finalPath)).rejects.toThrow();
 	});
 
+	for (const memory of [true, false]) {
+		it(`retires a late issuance after cancellation without blocking the caller (memory=${memory})`, async () => {
+			const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-cancel-open-"));
+			const parent = new ArtifactManager(path.join(root, "artifacts"));
+			const controller = new AbortController();
+			const release = Promise.withResolvers<void>();
+			const retired = Promise.withResolvers<void>();
+			const rename = native.renameNoReplacePathAsync;
+			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (from, to) => {
+				if (path.basename(to) === "cancel-issue") {
+					controller.abort();
+					await release.promise;
+				}
+				return rename(from, to);
+			});
+			const discard = ArtifactManager.prototype.discardAttemptStaging;
+			const cleanup = spyOn(ArtifactManager.prototype, "discardAttemptStaging").mockImplementation(async function (
+				this: ArtifactManager,
+			) {
+				await discard.call(this);
+				if (memory) retired.resolve();
+			});
+			const close = SessionManager.prototype.close;
+			const closing = spyOn(SessionManager.prototype, "close").mockImplementation(async function (
+				this: SessionManager,
+				...args
+			) {
+				const result = await close.apply(this, args);
+				if (!memory) retired.resolve();
+				return result;
+			});
+			try {
+				const model = {
+					provider: "test",
+					id: "model",
+					name: "model",
+					api: "openai-completions",
+					contextWindow: 128_000,
+					maxTokens: 4096,
+					input: [],
+				};
+				const result = await runSubprocessOnce({
+					cwd: root,
+					agent,
+					task: "cancel",
+					assignment: "cancel",
+					index: 0,
+					id: "cancel",
+					modelOverride: ["test/model"],
+					settings: Settings.isolated(),
+					modelRegistry: { authStorage: {}, getAvailable: () => [model], getApiKey: async () => "key" } as never,
+					preflightDurable: true,
+					autoroutingAttemptId: "cancel-issue",
+					signal: controller.signal,
+					parentArtifactManager: parent,
+					sessionFile: memory ? undefined : path.join(root, "candidate.jsonl"),
+				});
+				expect(result.aborted, result.error).toBe(true);
+				expect(cleanup).not.toHaveBeenCalled();
+				release.resolve();
+				await retired.promise;
+				expect(cleanup).toHaveBeenCalledTimes(1);
+				expect(await readdir(path.join(parent.dir, ".staging"))).toEqual([]);
+				if (!memory) expect(await readdir(path.join(root, ".staging"))).toEqual([]);
+			} finally {
+				release.resolve();
+				closing.mockRestore();
+				cleanup.mockRestore();
+				hook.mockRestore();
+			}
+		});
+	}
+
 	it("fails closed to terminal when the pre-fence discard cleanup itself fails", async () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-real-preflight-discard-"));
 		const finalPath = path.join(root, "candidate.jsonl");
