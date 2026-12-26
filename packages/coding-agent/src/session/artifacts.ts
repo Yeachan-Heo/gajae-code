@@ -29,6 +29,7 @@ import {
 	managedDirectoryRoot,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
+	replaceManagedFileSync,
 } from "./internal/managed-session-storage";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -319,7 +320,23 @@ export class ArtifactManager {
 
 	async #publishBytes(bytes: Uint8Array, filename: string): Promise<void> {
 		if (this.#store) await this.#store.publishNoReplace(filename, bytes);
-		else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
+		else if (this.#issuedPathRoot) {
+			this.#assertPathRoot();
+			await publishManagedFileNoReplace(
+				path.join(this.#dir, filename),
+				bytes,
+				() => this.#assertPathRoot(),
+				managedDirectoryRoot(this.#dir),
+			);
+		} else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
+	}
+
+	#replaceAttemptBytes(filename: string, bytes: Uint8Array): void {
+		this.#assertPathRoot();
+		// Stage within the issued root; do not truncate an occupant of a reused name.
+		replaceManagedFileSync(path.join(this.#dir, filename), bytes, managedDirectoryRoot(this.#dir), "default", () =>
+			this.#assertPathRoot(),
+		);
 	}
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
@@ -327,7 +344,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
-		// Named files, including draft.txt, are created here.
+		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, Buffer.from(content, "utf8"));
 		else writeExplicitOwnerOnlyTextSync(path.join(this.#dir, filename), content);
 	}
 
@@ -336,6 +353,7 @@ export class ArtifactManager {
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, bytes);
+		else if (this.#issuedPathRoot) this.#replaceAttemptBytes(filename, bytes);
 		else await Bun.write(path.join(this.#dir, filename), bytes);
 	}
 
@@ -409,8 +427,7 @@ export class ArtifactManager {
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
-		if (this.#store) await this.#store.publishNoReplace(filename, bytes);
-		else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
+		await this.#publishBytes(bytes, filename);
 	}
 
 	/**
@@ -979,7 +996,7 @@ export class ArtifactManager {
 				if (after.size !== BigInt(file.size) || after.mtimeNs !== BigInt(file.mtimeNs)) {
 					const recovery = fsSync.openSync(pathname, "wx", 0o600);
 					try {
-						const written = await Bun.write(recovery, Bun.file(fd).slice(0, Number(after.size)));
+						const written = await Bun.write(Bun.file(recovery), Bun.file(fd).slice(0, Number(after.size)));
 						if (BigInt(written) !== after.size) throw new Error("artifact_staging_recovery_short_write");
 						fsSync.fsyncSync(recovery);
 					} finally {

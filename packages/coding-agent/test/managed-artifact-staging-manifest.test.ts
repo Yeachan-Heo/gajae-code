@@ -296,15 +296,28 @@ for (const collision of [false, true]) {
 		const staged = attempt();
 		await staged.save("first", "bash");
 		let retained = "";
+		let writes: Promise<PromiseSettledResult<unknown>[]> | undefined;
+		const peerFile = `${staged.dir}.third`;
+		if (collision) await fs.writeFile(peerFile, "third", { mode: 0o600 });
 		const race = vi.spyOn(native, "exactUnlink").mockImplementationOnce((from, expected) => {
 			// Reproduce the native identity_mismatch result after an exchange
 			// raced a successful issuance and removed its placeholder.
 			fsSync.renameSync(from, `${from}.first`);
-			attempt();
+			const second = attempt();
+			if (collision)
+				writes = Promise.allSettled([
+					second.replaceNamed("worker.md", "second"),
+					second.replaceNamedBytes("raw.bin", Buffer.from("second")),
+					second.publishNamedNoReplace("extra.md", Buffer.from("second")),
+					second.save("second", "read"),
+				]);
 			retained = path.join(path.dirname(from), expected.quarantineName!);
 			fsSync.mkdirSync(path.join(from, "peer"));
 			fsSync.renameSync(from, retained);
-			if (collision) attempt();
+			if (collision) {
+				attempt();
+				fsSync.renameSync(peerFile, path.join(from, "worker.md"));
+			}
 			return { ok: false, code: "identity_mismatch", detachedPath: retained };
 		});
 		try {
@@ -313,7 +326,12 @@ for (const collision of [false, true]) {
 				(error: Error) => error,
 			);
 			expect(failure?.message).toBe(collision ? `identity_mismatch; retained: ${retained}` : "identity_mismatch");
-			expect(await fs.readdir(staged.dir)).toEqual(collision ? [] : ["peer"]);
+			if (collision) {
+				const settled = await writes;
+				expect(settled?.map(write => write.status)).toEqual(Array(4).fill("rejected"));
+				expect(await Bun.file(path.join(staged.dir, "worker.md")).text()).toBe("third");
+			}
+			expect(await fs.readdir(staged.dir)).toEqual(collision ? ["worker.md"] : ["peer"]);
 			if (collision) expect(await fs.readdir(retained)).toEqual(["peer"]);
 			expect(await parent.exists("0")).toBe(false);
 		} finally {
