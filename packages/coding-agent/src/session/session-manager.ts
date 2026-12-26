@@ -9214,7 +9214,11 @@ export class SessionManager {
 				moveSource?: ManagedFileSnapshot;
 				withdrawalStarted?: boolean;
 				publishedFinalSnapshot?: ManagedFileSnapshot;
-				pendingInit?: { line: Buffer; receipt: ManagedFileIdentity | SessionStorageStat | undefined };
+				pendingInit?: {
+					line: Buffer;
+					receipt: ManagedFileIdentity | SessionStorageStat | undefined;
+					predecessor?: ManagedFileIdentity;
+				};
 				deferArtifactFinalize?: boolean;
 				/**
 				 * An unproven publication, refresh or withdrawal. The transcript may
@@ -21923,6 +21927,7 @@ export class SessionManager {
 			const relativePath = path.basename(sessionFile);
 			const bytes = Buffer.from(`${records.map(record => JSON.stringify(record)).join("\n")}\n`, "utf8");
 			let receipt: ManagedAppendReceipt;
+			const predecessor = this.#managedPersistExpectedIdentity;
 			try {
 				if (this.#managedPersistExpectedIdentity) {
 					try {
@@ -21958,7 +21963,7 @@ export class SessionManager {
 				records.length === 1 &&
 				records[0]?.type === "session_init"
 			)
-				staged.pendingInit = { line: bytes, receipt: receipt.identity };
+				staged.pendingInit = { line: bytes, receipt: receipt.identity, predecessor };
 			this.#publishSessionCommitMarkerSync(receipt.descriptor);
 		});
 	}
@@ -26369,12 +26374,15 @@ export class SessionManager {
 				return;
 			}
 			// Match the synchronous append receipt as well as the exact predecessor and serialized suffix.
-			const { receipt, line } = staged.pendingInit;
+			const { receipt, line, predecessor } = staged.pendingInit;
 			const { identity, bytes } = current;
 			if (
 				!receipt ||
 				identity.dev !== previous.identity.dev ||
-				identity.ino !== previous.identity.ino ||
+				// Path-backed managed append replaces the inode. Accept its new inode only
+				// if the exact append was bound to our original publication snapshot.
+				(identity.ino !== previous.identity.ino &&
+					(!staged.managedParentStore || predecessor !== previous.identity)) ||
 				identity.dev !== receipt.dev ||
 				identity.ino !== receipt.ino ||
 				identity.nlink !== 1n ||
