@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
@@ -82,8 +84,11 @@ for (const managed of [true, false]) {
 			const stale = await fs.readFile(path.join(prior.dir, "0.read.log"));
 			await prior.discardAttemptStaging().catch(async error => {
 				if (!managed || !(error instanceof Error) || error.message !== "cleanup_pending") throw error;
-				expect(attempt).toThrow("artifact_attempt_cleanup_pending");
-				await fs.rename(`${prior.dir}.removing`, `${prior.dir}.recovered`);
+				// Retained Linux cleanup uses its own recovery directory, not a busy sibling.
+				if ((await fs.readdir(path.dirname(prior.dir))).includes(`${attemptId}.removing`)) {
+					expect(attempt).toThrow("artifact_attempt_cleanup_pending");
+					await fs.rename(`${prior.dir}.removing`, `${prior.dir}.recovered`);
+				}
 			});
 			const staged = attempt();
 			// Simulate a stale file appearing after exclusive issuance, before ID allocation.
@@ -215,6 +220,111 @@ for (const managed of [true, false]) {
 		});
 	});
 }
+
+it("cannot adopt a path issuer that wins between managed probing and creation", async () => {
+	const { parent, attempt, attemptId, root } = await fixture(true);
+	const store = parent.getManagedStore()!;
+	const publish = store.moveTreeNoReplace.bind(store);
+	const peer = new ArtifactManager(root);
+	let winner: ArtifactManager | undefined;
+	const race = vi.spyOn(store, "moveTreeNoReplace").mockImplementationOnce((...args) => {
+		winner = peer.createAttemptStaging(attemptId);
+		return publish(...args);
+	});
+	try {
+		expect(attempt).toThrow("destination_conflict");
+		if (!winner) throw new Error("path issuer did not run");
+		await winner.replaceNamed("worker.md", "winner");
+		await peer.commitAttemptStaging(winner, attemptId);
+		expect(await Bun.file(path.join(root, "worker.md")).text()).toBe("winner");
+	} finally {
+		race.mockRestore();
+	}
+});
+
+it("preserves an allocated file written between inventory validation and detachment", async () => {
+	const { parent, attempt, attemptId } = await fixture(false);
+	const staged = attempt();
+	const allocated = await staged.allocatePath("read");
+	expect(allocated.path).toBeUndefined();
+	const late = `${staged.dir}.late`;
+	await fs.writeFile(late, "late", { mode: 0o600 });
+	const detach = native.exactUnlink;
+	let detached = "";
+	const race = vi.spyOn(native, "exactUnlink").mockImplementationOnce((from, expected) => {
+		const result = detach(from, expected);
+		detached = result.detachedPath!;
+		fsSync.renameSync(late, path.join(detached, `${allocated.id}.read.log`));
+		return result;
+	});
+	try {
+		await expect(parent.commitAttemptStaging(staged, attemptId)).rejects.toThrow(
+			"artifact_staging_inventory_changed",
+		);
+		expect(await Bun.file(path.join(detached, `${allocated.id}.read.log`)).text()).toBe("late");
+		expect(await parent.exists(allocated.id)).toBe(false);
+	} finally {
+		race.mockRestore();
+	}
+});
+
+it("does not detach a successor that replaces the issued directory at the native boundary", async () => {
+	const { parent, attempt, attemptId } = await fixture(false);
+	const staged = attempt();
+	await staged.save("first", "bash");
+	const peer = `${staged.dir}.peer`;
+	await fs.writeFile(peer, "peer", { mode: 0o600 });
+	const detach = native.exactUnlink;
+	const race = vi.spyOn(native, "exactUnlink").mockImplementationOnce((from, expected) => {
+		fsSync.renameSync(from, `${from}.first`);
+		attempt();
+		fsSync.renameSync(peer, path.join(from, "worker.md"));
+		return detach(from, expected);
+	});
+	try {
+		await expect(parent.commitAttemptStaging(staged, attemptId)).rejects.toThrow("identity_mismatch");
+		expect(await Bun.file(path.join(staged.dir, "worker.md")).text()).toBe("peer");
+		expect(await parent.exists("0")).toBe(false);
+	} finally {
+		race.mockRestore();
+	}
+});
+
+it("preserves late descriptor writes while cleaning detached files", async () => {
+	const { parent, attempt, attemptId } = await fixture(false);
+	const staged = attempt();
+	await staged.save("original", "bash");
+	const descriptor = fsSync.openSync(path.join(staged.dir, "0.bash.log"), "a");
+	const remove = native.exactUnlinkDirect;
+	let detached = "";
+	const race = vi.spyOn(native, "exactUnlinkDirect").mockImplementationOnce((file, expected) => {
+		detached = path.dirname(file);
+		fsSync.writeSync(descriptor, "-late");
+		return remove(file, expected);
+	});
+	try {
+		await parent.commitAttemptStaging(staged, attemptId);
+		expect(await Bun.file(path.join(detached, "0.bash.log")).text()).toBe("original-late");
+		expect(await parent.readRange("0")).toBe("original");
+	} finally {
+		fsSync.closeSync(descriptor);
+		race.mockRestore();
+	}
+});
+
+it("keeps publication when final empty directory cleanup fails", async () => {
+	const { parent, attempt, attemptId } = await fixture(false);
+	const staged = attempt();
+	await staged.save("candidate", "bash");
+	const cleanup = vi.spyOn(fs, "rmdir").mockRejectedValueOnce(new Error("busy"));
+	try {
+		await parent.commitAttemptStaging(staged, attemptId);
+		expect(cleanup).toHaveBeenCalledTimes(1);
+		expect(await parent.readRange("0")).toBe("candidate");
+	} finally {
+		cleanup.mockRestore();
+	}
+});
 
 it("publishes one managed file before reading the next and rolls it back on read failure", async () => {
 	const { parent, attempt, attemptId, root } = await fixture(true);
