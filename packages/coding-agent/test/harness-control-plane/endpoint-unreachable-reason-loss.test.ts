@@ -6,6 +6,7 @@ import * as path from "node:path";
 import {
 	appendEvent,
 	controlSocketPath,
+	readReceiptIndex,
 	readSessionState,
 	sessionPaths,
 	writeSessionState,
@@ -47,6 +48,17 @@ function runHarness(args: string[]) {
 		// assertion surfaces raw output
 	}
 	return { code: proc.exitCode ?? 0, json: json as Record<string, any>, raw };
+}
+
+function gitInit(dir: string): void {
+	const run = (args: string[]): void => {
+		const result = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "ignore", stderr: "ignore" });
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed`);
+	};
+	run(["init"]);
+	run(["config", "user.email", "test@example.com"]);
+	run(["config", "user.name", "Test"]);
+	run(["commit", "--allow-empty", "-m", "init"]);
 }
 
 async function seedObservingActivity(sessionId: string): Promise<void> {
@@ -176,6 +188,40 @@ describe("endpoint-unreachable reason propagation", () => {
 			const persisted = await readSessionState(root, sessionId);
 			expect(persisted?.lifecycle).toBe("observing");
 			expect(persisted?.blockers.filter(blocker => blocker.startsWith("owner-vanished:"))).toEqual([]);
+		} finally {
+			await fs.chmod(socketPath, 0o600).catch(() => undefined);
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
+	});
+
+	it("recover refuses a live endpoint-unreachable owner without persisting a vanish receipt", async () => {
+		gitInit(workspace);
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		expect(started.code).toBe(0);
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		await seedObservingActivity(sessionId);
+		const before = await readSessionState(root, sessionId);
+		const socketPath = controlSocketPath(root, sessionId);
+		const server = await listenPermissionDeniedSocket(socketPath);
+		try {
+			await writeLiveLease(sessionId, socketPath);
+
+			const res = runHarness(["recover", "--session", sessionId]);
+			expect(res.code).toBe(1);
+			expect(res.json.ok).toBe(false);
+			expect(res.json.evidence.reason).toBe("owner-socket-permission-denied");
+			expect(res.json.evidence.pending).toBe(false);
+			expect(res.json.evidence.ownerExit.terminal).toBe(false);
+			expect(res.json.evidence.restoredOwner).toBeUndefined();
+			expect(res.json.evidence.restoreAttempt).toBeUndefined();
+			expect(res.json.evidence.vanishReceiptId).toBeUndefined();
+			expect(res.json.state.lifecycle).toBe("observing");
+			expect(res.json.state.blockers).toEqual([]);
+
+			const persisted = await readSessionState(root, sessionId);
+			expect(persisted?.lifecycle).toBe("observing");
+			expect(persisted?.updatedAt).toBe(before?.updatedAt);
+			expect(await readReceiptIndex(root, sessionId)).toEqual([]);
 		} finally {
 			await fs.chmod(socketPath, 0o600).catch(() => undefined);
 			await new Promise<void>(resolve => server.close(() => resolve()));

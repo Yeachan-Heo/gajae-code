@@ -868,8 +868,7 @@ export default class Harness extends Command {
 			? await this.#tryOwnerRoute(root, sessionId, verb, { ...input, sessionId })
 			: "not-routed";
 		if (ownerRoute === "routed") return;
-		if (verb === "recover" && sessionId)
-			return this.#recoverWithoutOwner(root, sessionId, input, ownerRoute === "lease-read-failed");
+		if (verb === "recover" && sessionId) return this.#recoverWithoutOwner(root, sessionId, input, ownerRoute);
 		return this.#pending(root, verb, input, flagSession);
 	}
 
@@ -1779,22 +1778,29 @@ export default class Harness extends Command {
 		root: string,
 		sessionId: string,
 		input: Record<string, unknown>,
-		routeLeaseReadFailed: boolean,
+		ownerRoute: OwnerRouteResult,
 	): Promise<void> {
 		const budget = resolveRetryBudget(input);
 		let state = await loadState(root, sessionId);
 		const beforeExit = await buildOwnerExitEvidence(root, state);
 		const { observation, completedTerminalEvent } = await buildObservation(root, state, false);
-		if (routeLeaseReadFailed || beforeExit.leaseStatus === "unreadable") {
+		const routeLeaseReadFailed = ownerRoute === "lease-read-failed";
+		const endpointFailure = endpointUnreachableRoute(ownerRoute);
+		if (
+			routeLeaseReadFailed ||
+			beforeExit.leaseStatus === "unreadable" ||
+			(endpointFailure !== null && !beforeExit.terminal)
+		) {
 			// Do not change lifecycle state, write vanish receipts, preserve/stash the
-			// worktree, or spawn a replacement while current ownership is unknown.
+			// worktree, or spawn a replacement while current ownership is unknown or the
+			// owner is still live but its endpoint did not route.
 			writeJson(
 				buildResponse(
 					state,
 					false,
 					{
 						pending: false,
-						reason: beforeExit.leaseStatus === "unreadable" ? beforeExit.reason : "owner-lease-read-failed",
+						reason: ownerFailureReason(beforeExit, ownerRoute),
 						observation: { ...observation, lifecycle: state.lifecycle },
 						ownerExit: beforeExit,
 						guidance: beforeExit.recoveryGuidance,
