@@ -246,8 +246,11 @@ test("has nothing to show for excessive blank lines or record counts", async () 
 	await Bun.write(blanks, `${JSON.stringify(header)}\n${"\n".repeat(STRICT_SESSION_MAX_EMPTY_LINES + 1)}`);
 	expect(await readEmbeddedTranscriptHistory(blanks)).toBeUndefined();
 	const records = path.join(directory, "records.jsonl");
-	const lines = [JSON.stringify(header), ...Array.from({ length: STRICT_SESSION_MAX_RECORDS }, () => "{}")];
-	await Bun.write(records, `${lines.join("\n")}\n`);
+	const patch = `${JSON.stringify({ type: "header_patch", patch: { title: "bounded" } })}\n`;
+	const atLimit = `${JSON.stringify(header)}\n${patch.repeat(STRICT_SESSION_MAX_RECORDS - 1)}`;
+	await Bun.write(records, atLimit);
+	expect(await readEmbeddedTranscriptHistory(records)).toBeDefined();
+	await Bun.write(records, atLimit + patch);
 	expect(await readEmbeddedTranscriptHistory(records)).toBeUndefined();
 });
 

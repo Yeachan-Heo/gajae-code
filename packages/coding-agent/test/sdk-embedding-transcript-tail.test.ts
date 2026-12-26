@@ -286,8 +286,11 @@ test("has no tail for excessive blank lines or record counts", async () => {
 	await Bun.write(blanks, `${JSON.stringify(header)}\n${"\n".repeat(STRICT_SESSION_MAX_EMPTY_LINES + 1)}`);
 	expect(await readEmbeddedTranscriptTail(tailForFile(blanks, sessionId))).toBeUndefined();
 	const records = path.join(directory, "bounded-records.jsonl");
-	const lines = [JSON.stringify(header), ...Array.from({ length: STRICT_SESSION_MAX_RECORDS }, () => "{}")];
-	await Bun.write(records, `${lines.join("\n")}\n`);
+	const patch = `${JSON.stringify({ type: "header_patch", patch: { title: "bounded" } })}\n`;
+	const atLimit = `${JSON.stringify(header)}\n${patch.repeat(STRICT_SESSION_MAX_RECORDS - 1)}`;
+	await Bun.write(records, atLimit);
+	expect(await readEmbeddedTranscriptTail(tailForFile(records, sessionId))).toBeDefined();
+	await Bun.write(records, atLimit + patch);
 	expect(await readEmbeddedTranscriptTail(tailForFile(records, sessionId))).toBeUndefined();
 });
 
