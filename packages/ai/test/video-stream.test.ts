@@ -109,6 +109,7 @@ describe("Responses stream: native video_read calls", () => {
 		const frames = { fps: 2, crop: { x: 0, y: 0, width: 100, height: 80 }, size: { width: 320, height: 180 } };
 		const item = {
 			type: "video_read_call",
+			status: "completed",
 			id: "vr_1",
 			call_id: "call_vr",
 			execution: "client",
@@ -238,6 +239,7 @@ describe("Responses stream: native video_read calls", () => {
 		const { emitted, stream } = makeCapture();
 		const item = {
 			type: "video_read_call",
+			status: "completed",
 			id: "vr_done",
 			call_id: "call_done",
 			execution: "client",
@@ -282,6 +284,36 @@ describe("Responses stream: native video_read calls", () => {
 			arguments: { action: "read", video_id: "vid_1" },
 		});
 		expect(output.stopReason).toBe("toolUse");
+	});
+
+	test("normalizes implicit client reads only for submitted ids and completed items", async () => {
+		const read = { type: "video_read_call", id: "vrc_1", call_id: "call_1", video_id: "clip", status: "completed" };
+		for (const item of [
+			read,
+			{ ...read, video_id: "unknown" },
+			{ ...read, file_id: "foreign" },
+			{ ...read, execution: "server" },
+			{ ...read, status: "in_progress" },
+			{ ...read, execution: "client", status: "incomplete" },
+		]) {
+			const output = createResponsesOutput();
+			const { emitted, stream } = makeCapture();
+			const recorded: unknown[] = [];
+			await processResponsesStream(
+				makeStream([
+					{ type: "response.output_item.added", output_index: 0, item },
+					{ type: "response.output_item.done", output_index: 0, item },
+					completed,
+				]),
+				output,
+				stream,
+				makeModel(),
+				{ videoReadOffered: true, videoIds: new Set(["clip"]), onOutputItemDone: wire => recorded.push(wire) },
+			);
+			expect(toolCallEnds(emitted)).toHaveLength(item === read ? 1 : 0);
+			expect(toolBlocks(output)).toHaveLength(item === read ? 1 : 0);
+			expect(recorded).toEqual(item === read ? [{ ...read, execution: "client" }] : []);
+		}
 	});
 
 	test("only completed native items can authorize a video read", async () => {

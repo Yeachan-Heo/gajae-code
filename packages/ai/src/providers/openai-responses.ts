@@ -65,7 +65,12 @@ import {
 } from "../utils/idle-iterator";
 import { resolveProviderFetch } from "../utils/loopback-transport";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
-import { finalizeVideoInput, hasResponsesVideoItems, videoInputParts } from "../utils/openai-responses-video";
+import {
+	finalizeVideoInput,
+	hasResponsesVideoItems,
+	submittedVideoIds,
+	videoInputParts,
+} from "../utils/openai-responses-video";
 import { isLoopbackHostname } from "../utils/parse-bind";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { callWithCopilotModelRetry } from "../utils/retry";
@@ -486,6 +491,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 				model,
 				{
 					videoReadOffered,
+					videoIds: videoReadOffered && Array.isArray(params.input) ? submittedVideoIds(params.input) : undefined,
 					onFirstToken: () => {
 						if (!firstTokenTime) firstTokenTime = Date.now();
 					},

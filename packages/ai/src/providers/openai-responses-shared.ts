@@ -527,6 +527,8 @@ function getResponsesServiceTierCostMultiplier(serviceTier: ServiceTier | undefi
 export interface ProcessResponsesStreamOptions {
 	/** False when the actual request did not offer the native client tool. */
 	videoReadOffered?: boolean;
+	/** References in the submitted payload, required to infer omitted read execution. */
+	videoIds?: ReadonlySet<string>;
 	onFirstToken?: () => void;
 	onOutputItemDone?: (item: ResponseOutputItem | ResponsesVideoCallItem) => void;
 	serviceTier?: ServiceTier;
@@ -582,6 +584,7 @@ interface ResponseVideoMetadataCall {
 
 interface ResponseVideoReadCall {
 	type: "video_read_call";
+	status?: string;
 	id: string;
 	call_id: string;
 	execution?: "client" | "server";
@@ -596,15 +599,22 @@ interface ResponseVideoReadCall {
 
 type ResponsesVideoCallItem = ResponseVideoMetadataCall | ResponseVideoReadCall;
 
-function isClientVideoCall(item: ResponsesVideoCallItem): boolean {
-	return item.execution === "client" && !item.file_id && !!item.call_id && !!item.id;
+function isClientVideoCall(item: ResponsesVideoCallItem, videoIds?: ReadonlySet<string>): boolean {
+	if (item.file_id != null || !item.call_id || !item.id) return false;
+	// OpenAI permits omitted execution only for a read, never a metadata call.
+	return (
+		item.execution === "client" ||
+		(item.type === "video_read_call" &&
+			item.execution == null &&
+			!!item.video_id &&
+			videoIds?.has(item.video_id) === true)
+	);
 }
 
 function videoMetadataToolArgs(item: ResponseVideoMetadataCall): Record<string, unknown> {
 	return {
 		action: "metadata",
 		...(item.video_id ? { video_id: item.video_id } : {}),
-		...(item.file_id ? { file_id: item.file_id } : {}),
 	};
 }
 
@@ -612,7 +622,6 @@ function videoReadToolArgs(item: ResponseVideoReadCall): Record<string, unknown>
 	return {
 		action: "read",
 		...(item.video_id ? { video_id: item.video_id } : {}),
-		...(item.file_id ? { file_id: item.file_id } : {}),
 		...(item.start_seconds !== undefined ? { start_seconds: item.start_seconds } : {}),
 		...(item.end_seconds !== undefined ? { end_seconds: item.end_seconds } : {}),
 		...(item.modalities !== undefined ? { modalities: [...item.modalities] } : {}),
@@ -866,7 +875,7 @@ export async function processResponsesStream<TApi extends Api>(
 				const entry = registerEntry(item, block, outputIndex);
 				stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
 			} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
-				if (supportsVideoRead && isClientVideoCall(item)) {
+				if (supportsVideoRead && isClientVideoCall(item, options?.videoIds)) {
 					const block = videoCallStreamingBlock(item);
 					pendingVideo.add(block);
 					const entry = registerEntry(item, block, outputIndex);
@@ -1225,7 +1234,9 @@ export async function processResponsesStream<TApi extends Api>(
 				dropEntry(item.id, event.output_index, item.call_id);
 				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
 			} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
-				if (!supportsVideoRead || !isClientVideoCall(item)) continue;
+				if (!supportsVideoRead || !isClientVideoCall(item, options?.videoIds)) continue;
+				if (item.type === "video_read_call" && item.status !== "completed") continue;
+				item.execution = "client"; // Replay always requires explicit execution.
 				const identityKeys = [
 					...(item.id ? [idKey(item.id)] : []),
 					...(item.call_id ? [callKey(item.call_id)] : []),

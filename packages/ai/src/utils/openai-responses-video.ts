@@ -62,6 +62,24 @@ export function hasResponsesVideoItems(input: readonly unknown[]): boolean {
 	});
 }
 
+export function submittedVideoIds(input: readonly unknown[]): Set<string> {
+	const ids = new Set<string>();
+	for (const value of input) {
+		const { content } = value as Item;
+		if (!Array.isArray(content)) continue;
+		for (const part of content) {
+			if (
+				part?.type === "input_video_reference" &&
+				part.execution === "client" &&
+				part.file_id == null &&
+				typeof part.video_id === "string"
+			)
+				ids.add(part.video_id);
+		}
+	}
+	return ids;
+}
+
 function summary(item: Item): Item {
 	const kind = isVideoCall(item.type) ? "call" : "result";
 	let detail = "";
@@ -79,7 +97,7 @@ function summary(item: Item): Item {
 
 function adaptPart(part: Item, budget: VideoMediaBudget, enabled: boolean): Item {
 	if (part.type === "input_video_reference") {
-		if (enabled && part.execution === "client" && !part.file_id && typeof part.video_id === "string")
+		if (enabled && part.execution === "client" && part.file_id == null && typeof part.video_id === "string")
 			return { type: part.type, execution: "client", video_id: part.video_id };
 		return { type: "input_text", text: "[Video attachment omitted]" };
 	}
@@ -116,7 +134,14 @@ export function finalizeVideoInput<T>(items: T[], enabled: boolean): T[] {
 		const item = value as Item;
 		const id = typeof item.call_id === "string" ? item.call_id : "";
 		if (isVideoCall(item.type)) {
-			if (!enabled || !id || item.execution !== "client" || item.file_id || typeof item.video_id !== "string") {
+			if (
+				!enabled ||
+				!id ||
+				item.execution !== "client" ||
+				item.file_id != null ||
+				(item.type === "video_read_call" && item.status !== "completed") ||
+				typeof item.video_id !== "string"
+			) {
 				degraded.add(id);
 				summaries.push(summary(item));
 			} else {

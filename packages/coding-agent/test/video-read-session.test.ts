@@ -57,7 +57,6 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 											type: "video_read_call",
 											id: "vrc_2",
 											call_id: "call_2",
-											execution: "client",
 											status: "completed",
 											video_id,
 											start_seconds: 0,
@@ -90,6 +89,9 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			expect(requests[0]).toContain("input_video_reference");
 			expect(requests[0]).not.toContain(file);
 			expect(requests[1]).toContain('"width":96');
+			expect(JSON.parse(requests[2]).input).toContainEqual(
+				expect.objectContaining({ type: "video_read_call", execution: "client" }),
+			);
 			expect(requests[2]).toContain("data:image/jpeg;base64,");
 			expect(requests[2]).toContain("data:audio/wav;base64,");
 			await session.setModelTemporary(getBundledModel("openai", "gpt-5-mini")!, undefined, {
