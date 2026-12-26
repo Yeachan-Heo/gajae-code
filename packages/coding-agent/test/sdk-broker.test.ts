@@ -4319,6 +4319,201 @@ describe("SDK broker identity and discovery", () => {
 		}
 	});
 
+	it("keeps transcript authority when a previous quarantine plan is reoccupied during ledger reconciliation", async () => {
+		const dir = await temp();
+		const cwd = path.join(dir, "workspace");
+		const stateRoot = path.join(cwd, ".gjc", "state");
+		const sessionId = "previous-plan-reoccupied";
+		const sessionPath = await managedSessionPath(dir, cwd, sessionId);
+		const artifactsDir = sessionPath.slice(0, -6);
+		const broker = new Broker({ agentDir: dir });
+		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
+		const transition = broker.ledger.transition.bind(broker.ledger);
+		let calls = 0;
+		let previousPlan: string | undefined;
+		let replacementAlias: string | undefined;
+		let injected = false;
+		await fs.mkdir(path.dirname(sessionPath), { recursive: true });
+		await fs.writeFile(sessionPath, `${JSON.stringify({ type: "session", id: sessionId, cwd })}\n`);
+		await fs.mkdir(artifactsDir);
+		await broker.start();
+		FileSessionStorage.prototype.deleteSessionVerified = async target => {
+			calls++;
+			if (!target.plannedArtifactsPath || !target.expectedArtifactsIdentity)
+				throw new Error("Expected preauthorized artifact quarantine");
+			const plan = target.plannedArtifactsPath;
+			previousPlan = plan;
+			await fs.rename(artifactsDir, plan);
+			const tree = native.snapshotDirectoryTree(plan);
+			if (!tree.ok || !tree.snapshot) throw new Error("Expected retained artifact tree snapshot");
+			return {
+				kind: "cleanup_pending" as const,
+				phase: "artifacts" as const,
+				error: new Error("retained artifact root"),
+				artifactsIdentity: target.expectedArtifactsIdentity,
+				artifactsTree: tree.snapshot,
+				detachedArtifactsPath: plan,
+				transcriptIdentity: target.transcriptIdentity,
+			};
+		};
+		try {
+			await broker.index.append({
+				type: "host_registered",
+				sessionId,
+				locator: { cwd: cwd, worktreeRoot: null, stateRoot },
+				endpointGeneration: 1,
+				pid: 999_999_999,
+			});
+			const pending = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd },
+				"previous-plan-key",
+			);
+			expect(pending).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { phase: "artifacts", sessionId } },
+			});
+			if (!previousPlan) throw new Error("Expected previous artifact quarantine plan");
+			const plan = previousPlan;
+			if (!pending.ok) expect(pending.error.cleanup?.plannedArtifactsPath).toBe(plan);
+			FileSessionStorage.prototype.deleteSessionVerified = originalDelete;
+			const transitionSpy = vi.spyOn(broker.ledger, "transition").mockImplementation(async (...args) => {
+				const result = await transition(...args);
+				if (!injected && JSON.stringify(args[2]?.response).includes("artifacts are removed")) {
+					injected = true;
+					replacementAlias = `${plan}.removing`;
+					await fs.mkdir(replacementAlias, { recursive: true });
+					await fs.writeFile(path.join(replacementAlias, ".replacement"), "replacement");
+				}
+				return result;
+			});
+			const retried = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd },
+				"previous-plan-key",
+			);
+			expect(retried).toMatchObject({
+				ok: false,
+				error: {
+					code: "cleanup_pending",
+					cleanup: { phase: "transcript", sessionId, artifactsRemoved: true },
+				},
+			});
+			if (!retried.ok) {
+				expect(retried.error.message).toContain("canonical artifact path reappeared");
+				expect(retried.error.cleanup?.plannedArtifactsPath).not.toBe(plan);
+				expect(retried.error.cleanup?.artifactTree?.plannedPath).toBe(plan);
+			}
+			expect(calls).toBe(1);
+			expect(await fs.readFile(sessionPath, "utf8")).toContain(sessionId);
+			if (!replacementAlias) throw new Error("Expected occupied previous quarantine alias");
+			expect(await fs.readFile(path.join(replacementAlias, ".replacement"), "utf8")).toBe("replacement");
+			transitionSpy.mockRestore();
+		} finally {
+			vi.restoreAllMocks();
+			FileSessionStorage.prototype.deleteSessionVerified = originalDelete;
+			await broker.stop();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("rechecks authorized quarantine aliases at the storage transcript boundary after broker precheck", async () => {
+		const dir = await temp();
+		const cwd = path.join(dir, "workspace");
+		const stateRoot = path.join(cwd, ".gjc", "state");
+		const sessionId = "boundary-reoccupied";
+		const sessionPath = await managedSessionPath(dir, cwd, sessionId);
+		const artifactsDir = sessionPath.slice(0, -6);
+		const broker = new Broker({ agentDir: dir });
+		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
+		let calls = 0;
+		let previousPlan: string | undefined;
+		let boundaryAlias: string | undefined;
+		await fs.mkdir(path.dirname(sessionPath), { recursive: true });
+		await fs.writeFile(sessionPath, `${JSON.stringify({ type: "session", id: sessionId, cwd })}\n`);
+		await fs.mkdir(artifactsDir);
+		await broker.start();
+		FileSessionStorage.prototype.deleteSessionVerified = async function (
+			this: FileSessionStorage,
+			target: VerifiedSessionDeleteTarget,
+			inspectProtocol?: Parameters<FileSessionStorage["deleteSessionVerified"]>[1],
+			verifyTranscriptDeletionAuthority?: Parameters<FileSessionStorage["deleteSessionVerified"]>[2],
+			isScrubbedNamespace?: Parameters<FileSessionStorage["deleteSessionVerified"]>[3],
+		) {
+			calls++;
+			if (calls === 1) {
+				if (!target.plannedArtifactsPath || !target.expectedArtifactsIdentity)
+					throw new Error("Expected preauthorized artifact quarantine");
+				const plan = target.plannedArtifactsPath;
+				previousPlan = plan;
+				await fs.rename(artifactsDir, plan);
+				const tree = native.snapshotDirectoryTree(plan);
+				if (!tree.ok || !tree.snapshot) throw new Error("Expected retained artifact tree snapshot");
+				return {
+					kind: "cleanup_pending" as const,
+					phase: "artifacts" as const,
+					error: new Error("retained artifact root"),
+					artifactsIdentity: target.expectedArtifactsIdentity,
+					artifactsTree: tree.snapshot,
+					detachedArtifactsPath: plan,
+					transcriptIdentity: target.transcriptIdentity,
+				};
+			}
+			if (target.artifactsRemoved === true && previousPlan) {
+				boundaryAlias = `${previousPlan}.removing`;
+				await fs.mkdir(boundaryAlias, { recursive: true });
+				await fs.writeFile(path.join(boundaryAlias, ".occupant"), "occupant");
+			}
+			return originalDelete.call(
+				this,
+				target,
+				inspectProtocol,
+				verifyTranscriptDeletionAuthority,
+				isScrubbedNamespace,
+			);
+		};
+		try {
+			await broker.index.append({
+				type: "host_registered",
+				sessionId,
+				locator: { cwd: cwd, worktreeRoot: null, stateRoot },
+				endpointGeneration: 1,
+				pid: 999_999_999,
+			});
+			const pending = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd },
+				"boundary-reoccupied-key",
+			);
+			expect(pending).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { phase: "artifacts", sessionId } },
+			});
+			if (!previousPlan) throw new Error("Expected previous artifact quarantine plan");
+			const retried = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd },
+				"boundary-reoccupied-key",
+			);
+			expect(retried).toMatchObject({
+				ok: false,
+				error: {
+					code: "cleanup_pending",
+					cleanup: { phase: "transcript", sessionId, artifactsRemoved: true },
+				},
+			});
+			expect(calls).toBe(3);
+			expect(await fs.readFile(sessionPath, "utf8")).toContain(sessionId);
+			if (!boundaryAlias) throw new Error("Expected occupied boundary quarantine alias");
+			expect(await fs.readFile(path.join(boundaryAlias, ".occupant"), "utf8")).toBe("occupant");
+		} finally {
+			vi.restoreAllMocks();
+			FileSessionStorage.prototype.deleteSessionVerified = originalDelete;
+			await broker.stop();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("keeps transcript completion pending through canonical artifact reappearance", async () => {
 		const dir = await temp();
 		const cwd = path.join(dir, "workspace");
