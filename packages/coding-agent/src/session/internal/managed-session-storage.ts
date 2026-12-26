@@ -4657,7 +4657,12 @@ export async function publishManagedFileNoReplace(
 		);
 		// Dropping a staging link changes ctime after the native call. Without
 		// proof of the final generation a link cannot authorize compensation.
-		if (!onPublished && renameFlagsUnsupported(outcome)) {
+		if (renameFlagsUnsupported(outcome)) {
+			if (onPublished) {
+				if (outcome.code === outcome.reason)
+					throw new Error("artifact_staging_requires_atomic_file_rename", { cause: outcome });
+				throw publishFailure(outcome);
+			}
 			// See publishManagedFileNoReplaceSync: the staging link outlives this
 			// publication and is removed only after the secured descriptor is closed.
 			outcome = classifyNativePublishOutcome(

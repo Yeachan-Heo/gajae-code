@@ -255,6 +255,47 @@ for (const managed of [true, false]) {
 	});
 }
 
+describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting rename flags", () => {
+	for (const code of ["invalid_request", "atomic_unavailable", "not_found", "io_error"]) {
+		it(`rejects ${code} without replacing an empty successor`, async () => {
+			const { attempt, root, attemptId } = await fixture(false);
+			const destination = path.join(root, ".staging", attemptId);
+			let winner: ArtifactManager | undefined;
+			const unknown = code === "io_error";
+			const fallback = vi.spyOn(native, "renameDirectoryNoReplacePath");
+			const hook = vi.spyOn(native, "renameNoReplacePath").mockImplementationOnce(() => {
+				winner = new ArtifactManager(root).createAttemptStaging(attemptId);
+				return {
+					ok: false,
+					code,
+					primitive: "renameat2_noreplace",
+					mutationState: unknown ? "unknown" : "not_committed",
+					durabilityState: unknown ? "not_provable" : "not_attempted",
+					reason: unknown ? "unknown" : code === "not_found" ? "invalid_request" : code,
+					phase: code === "invalid_request" || code === "not_found" ? "preflight" : "rename",
+					diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+				};
+			});
+			try {
+				expect(attempt).toThrow(
+					unknown
+						? "unknown"
+						: code === "not_found"
+							? "invalid_request"
+							: "artifact_staging_requires_atomic_directory_rename",
+				);
+				expect(fallback).not.toHaveBeenCalled();
+				if (!winner) throw new Error("successor was not issued");
+				await winner.replaceNamed("winner.md", "candidate");
+				expect(await Bun.file(path.join(destination, "winner.md")).text()).toBe("candidate");
+			} finally {
+				hook.mockRestore();
+				fallback.mockRestore();
+			}
+		});
+	}
+});
+
 it("does not overwrite an empty managed winner during path issuance", async () => {
 	const { attempt, root, attemptId } = await fixture(true);
 	const peer = new ArtifactManager(root);

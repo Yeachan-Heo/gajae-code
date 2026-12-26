@@ -7,6 +7,7 @@ import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
+	publishManagedFileNoReplace,
 } from "../src/session/internal/managed-session-storage";
 import { expectedDirectoryRoot } from "./helpers/managed-directory-root";
 
@@ -41,6 +42,51 @@ function makeArtifactFixture(): ArtifactFixture {
 }
 
 describe("exact managed artifact cleanup", () => {
+	for (const code of ["invalid_request", "atomic_unavailable"]) {
+		it.skipIf(process.platform !== "linux")(
+			`keeps ordinary link publication but refuses unprovable staged rollback on ${code}`,
+			async () => {
+				const { root } = makeArtifactFixture();
+				const manager = new ArtifactManager(path.join(root, "explicit"));
+				const attempt = manager.createAttemptStaging("terminal");
+				await attempt.replaceNamed("one.md", "one");
+				await attempt.replaceNamed("two.md", "two");
+				const publish = native.renameNoReplacePathAsync;
+				const link = vi.spyOn(native, "linkNoReplacePathAsync");
+				const targets: string[] = [];
+				const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+					targets.push(args[1]);
+					if (targets.length === 1) return publish(...args);
+					return {
+						ok: false,
+						code,
+						reason: code,
+						primitive: "renameat2_noreplace",
+						mutationState: "not_committed",
+						durabilityState: "not_attempted",
+						phase: code === "invalid_request" ? "preflight" : "rename",
+						diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+					};
+				});
+				try {
+					await expect(manager.commitAttemptStaging(attempt, "terminal")).rejects.toThrow(
+						"artifact_staging_requires_atomic_file_rename",
+					);
+					expect(targets).toHaveLength(2);
+					expect(link).not.toHaveBeenCalled();
+					for (const target of targets) expect(fs.existsSync(target)).toBe(false);
+					const ordinary = path.join(manager.dir, "ordinary.md");
+					await publishManagedFileNoReplace(ordinary, Buffer.from("ordinary"));
+					expect(link).toHaveBeenCalledTimes(1);
+					expect(await Bun.file(ordinary).text()).toBe("ordinary");
+					expect(fs.statSync(ordinary).nlink).toBe(1);
+				} finally {
+					hook.mockRestore();
+					link.mockRestore();
+				}
+			},
+		);
+	}
 	it.skipIf(process.platform !== "linux")("never refreshes a retained receipt after native publication", async () => {
 		const { manager, root } = makeArtifactFixture();
 		const attempt = manager.createAttemptStaging("terminal");
