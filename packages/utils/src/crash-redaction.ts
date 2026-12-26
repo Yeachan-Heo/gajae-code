@@ -1614,6 +1614,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 	}
 	// Each header owns its own quote interpretation. A prior quoted value can
 	// span another credential header, so do not skip that header during discovery.
+	const lineScan = createLineEndScan();
 	let remaining = 6 * text.length;
 	for (let header = 0; header < lines.length; header++) {
 		const line = lines[header].content;
@@ -1622,7 +1623,6 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 			const trimmedHeader = headerKey(headerLine);
 			if (isHeader(headerLine, trimmedHeader)) {
 				const cookie = /cookies?$/i.test(trimmedHeader);
-				const lineScan = createLineEndScan();
 				let i = header + 1;
 				let sourceLabel = false;
 				let awaitingValue = cookie || headerLine.endsWith("=");
@@ -2977,7 +2977,10 @@ function findCredentialContainerEnd(
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
 	// caller's scan position strictly advances.
-	const unclosedEnd = Math.max(Math.min(currentLineEnd(text, start, lineScan), limit), start + 1);
+	// Folded values span physical lines. Searching for a missing CR from each
+	// independent header would repeatedly scan the remaining document.
+	const unclosedEnd =
+		mode === "folded" ? limit + 1 : Math.max(Math.min(currentLineEnd(text, start, lineScan), limit), start + 1);
 	// Folded input may mix raw and serialized literals. Track each opening delimiter
 	// independently rather than inferring a serialization layer for the whole value.
 	const delimiterScan = mode === "folded" ? undefined : findEscapedQuoteDelimiter(text, start, limit);
@@ -3097,7 +3100,7 @@ function findCredentialContainerEnd(
 				mode === "folded" && character === "'" && isWordApostrophe(text, index, index) ? closing.length : 0;
 		}
 	}
-	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: preScanned + (limit - start) };
+	return { value: unclosedEnd, scanned: preScanned + (limit - start) };
 }
 
 function hasLiteralPrefix(text: string, index: number): boolean {
