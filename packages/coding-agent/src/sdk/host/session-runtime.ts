@@ -7434,15 +7434,18 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			return;
 		}
 		if (event.type === "notice") {
-			if (event.source !== "awaited-jobs-wait" && event.source !== "awaited-jobs-resume") return;
-			if (current === active && activePromptOwnerHolder.turnId !== undefined)
-				activePromptOwnerHolder.awaitedHoldGeneration = (activePromptOwnerHolder.awaitedHoldGeneration ?? 0) + 1;
-			for (const invocation of invocations) {
-				if (invocation.kind === "prompt")
-					current.deadlineManager.setAwaitedJobsWaiting(
-						invocation.correlation,
-						event.source === "awaited-jobs-wait",
-					);
+			if (event.source === "awaited-jobs-wait" || event.source === "awaited-jobs-resume") {
+				if (current === active && activePromptOwnerHolder.turnId !== undefined)
+					activePromptOwnerHolder.awaitedHoldGeneration = (activePromptOwnerHolder.awaitedHoldGeneration ?? 0) + 1;
+				for (const invocation of invocations) {
+					if (invocation.kind === "prompt")
+						current.deadlineManager.setAwaitedJobsWaiting(
+							invocation.correlation,
+							event.source === "awaited-jobs-wait",
+						);
+				}
+			} else if (event.source !== "session-persistence") {
+				return;
 			}
 		}
 		// emitLifecycle("agent_start") awaits durable persistence before it

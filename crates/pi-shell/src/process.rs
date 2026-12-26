@@ -641,10 +641,28 @@ mod platform {
 		start_tvusec: u64,
 	}
 
+	fn cached_own_start_time(pid: i32) -> Option<(u64, u64)> {
+		static OWN_START: std::sync::OnceLock<(i32, u64, u64)> = std::sync::OnceLock::new();
+		// SAFETY: `getpid` is always safe and has no preconditions.
+		let current_pid = unsafe { libc::getpid() };
+		if pid != current_pid {
+			return None;
+		}
+		if let Some(&(cached_pid, tvsec, tvusec)) = OWN_START.get() {
+			return (cached_pid == current_pid).then_some((tvsec, tvusec));
+		}
+		let info = read_bsdinfo(current_pid)?;
+		let _ = OWN_START.set((current_pid, info.start_tvsec, info.start_tvusec));
+		Some((info.start_tvsec, info.start_tvusec))
+	}
+
 	impl Process {
 		pub fn from_pid(pid: i32) -> Option<Self> {
 			if pid <= 0 {
 				return None;
+			}
+			if let Some((start_tvsec, start_tvusec)) = cached_own_start_time(pid) {
+				return Some(Self { pid, start_tvsec, start_tvusec });
 			}
 			let info = read_bsdinfo(pid)?;
 			Some(Self { pid, start_tvsec: info.start_tvsec, start_tvusec: info.start_tvusec })
@@ -873,6 +891,20 @@ mod platform {
 		// SAFETY: `kill` takes integer identifiers by value and does not access
 		// caller-owned memory. A negative PID is the POSIX process-group form.
 		unsafe { libc::kill(-pgid, signal) == 0 }
+	}
+
+	/// Kernel-reported UTC process start timestamp in whole seconds from
+	/// `sysctl(KERN_PROC_PID)` (`kp_proc.p_un.__p_starttime.tv_sec`), matching
+	/// the exact value macOS `ps -o lstart=` renders.
+	pub fn start_time_utc_secs(pid: i32) -> Option<i64> {
+		if pid <= 0 {
+			return None;
+		}
+		if let Some((start_tvsec, _)) = cached_own_start_time(pid) {
+			return i64::try_from(start_tvsec).ok();
+		}
+		let info = read_bsdinfo(pid)?;
+		i64::try_from(info.start_tvsec).ok()
 	}
 
 	/// Read-only observation of whether `pid` currently names a verifiable
@@ -2030,6 +2062,39 @@ mod platform {
 	}
 }
 
+/// Format a Unix timestamp in seconds as the exact `LC_ALL=C TZ=UTC`
+/// `ps -o lstart=` (`asctime`/`ctime`) string: `"Www Mmm dd hh:mm:ss yyyy"`
+/// with a space-padded single-digit day of month.
+pub fn format_utc_lstart(epoch_secs: i64) -> Option<String> {
+	const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+	const MONTHS: [&str; 12] =
+		["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+	let days_since_epoch = epoch_secs.div_euclid(86_400);
+	let sec_of_day = epoch_secs.rem_euclid(86_400);
+	let hour = sec_of_day / 3_600;
+	let minute = (sec_of_day % 3_600) / 60;
+	let second = sec_of_day % 60;
+	// 1970-01-01 was a Thursday (index 4 in Sun=0..Sat=6).
+	let weekday = usize::try_from((days_since_epoch + 4).rem_euclid(7)).ok()?;
+	// Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian
+	// calendar).
+	let z = days_since_epoch.checked_add(719_468)?;
+	let era = z.div_euclid(146_097);
+	let doe = z.rem_euclid(146_097);
+	let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+	let y = yoe + era * 400;
+	let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+	let mp = (5 * doy + 2) / 153;
+	let day = doy - (153 * mp + 2) / 5 + 1;
+	let month = if mp < 10 { mp + 3 } else { mp - 9 };
+	let year = y + i64::from(month <= 2);
+	let month_idx = usize::try_from(month - 1).ok()?;
+	Some(format!(
+		"{} {} {:2} {:02}:{:02}:{:02} {:04}",
+		DAYS[weekday], MONTHS[month_idx], day, hour, minute, second, year,
+	))
+}
+
 /// Stable process reference.
 #[derive(Clone)]
 pub struct Process {
@@ -2040,6 +2105,45 @@ impl Process {
 	/// Open a stable process reference from a PID.
 	pub fn from_pid(pid: i32) -> Option<Self> {
 		platform::Process::from_pid(pid).map(Self::from_inner)
+	}
+
+	/// Kernel-reported UTC process start timestamp in milliseconds (whole-second
+	/// resolution) on platforms whose kernel exposes an authoritative UTC start
+	/// epoch matching `TZ=UTC LC_ALL=C ps -o lstart=` (currently macOS).
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(clippy::missing_const_for_fn, reason = "macOS performs a live sysctl lookup")
+	)]
+	pub fn start_time_utc_ms(pid: i32) -> Option<f64> {
+		#[cfg(target_os = "macos")]
+		{
+			let secs = platform::start_time_utc_secs(pid)?;
+			(secs >= 0).then_some((secs as f64) * 1000.0)
+		}
+		#[cfg(not(target_os = "macos"))]
+		{
+			let _ = pid;
+			None
+		}
+	}
+
+	/// Kernel-reported UTC process start timestamp formatted identically to
+	/// `TZ=UTC LC_ALL=C ps -o lstart= -p <pid>` on platforms whose kernel
+	/// exposes the exact same epoch seconds (currently macOS).
+	#[cfg_attr(
+		not(target_os = "macos"),
+		allow(clippy::missing_const_for_fn, reason = "macOS performs a live sysctl lookup")
+	)]
+	pub fn start_time_utc_lstart(pid: i32) -> Option<String> {
+		#[cfg(target_os = "macos")]
+		{
+			format_utc_lstart(platform::start_time_utc_secs(pid)?)
+		}
+		#[cfg(not(target_os = "macos"))]
+		{
+			let _ = pid;
+			None
+		}
 	}
 
 	/// Read-only observation of whether `pid` currently names a verifiable
@@ -3123,5 +3227,45 @@ mod tests {
 
 		const IMPLAUSIBLE_PID: i32 = i32::MAX - 1000;
 		assert_eq!(posix_existence_probe(IMPLAUSIBLE_PID), PosixExistenceProbe::ConfirmedAbsent);
+	}
+
+	#[test]
+	fn format_utc_lstart_matches_ctime_calendar_cases() {
+		assert_eq!(format_utc_lstart(0).as_deref(), Some("Thu Jan  1 00:00:00 1970"));
+		assert_eq!(format_utc_lstart(951_782_400).as_deref(), Some("Tue Feb 29 00:00:00 2000"));
+		assert_eq!(format_utc_lstart(1_709_251_199).as_deref(), Some("Thu Feb 29 23:59:59 2024"));
+		assert_eq!(format_utc_lstart(1_798_264_692).as_deref(), Some("Sat Dec 26 05:58:12 2026"));
+		assert_eq!(format_utc_lstart(1_736_215_323).as_deref(), Some("Tue Jan  7 02:02:03 2025"));
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn start_time_utc_matches_macos_ps_lstart_byte_for_byte() {
+		use std::process::Command;
+
+		let self_pid = i32::try_from(std::process::id()).expect("self pid fits in i32");
+		let native_lstart =
+			Process::start_time_utc_lstart(self_pid).expect("native start_time_utc_lstart for self");
+		let native_ms =
+			Process::start_time_utc_ms(self_pid).expect("native start_time_utc_ms for self");
+
+		let output = Command::new("ps")
+			.args(["-o", "lstart=", "-p", &self_pid.to_string()])
+			.env("LC_ALL", "C")
+			.env("LANG", "C")
+			.env("TZ", "UTC")
+			.output()
+			.expect("run ps -o lstart=");
+		assert!(output.status.success());
+		let ps_lstart = String::from_utf8(output.stdout).expect("utf8 ps output");
+		assert_eq!(native_lstart, ps_lstart.trim());
+		assert!(native_ms > 0.0 && native_ms.fract() == 0.0);
+
+		const IMPLAUSIBLE_PID: i32 = i32::MAX - 1000;
+		assert_eq!(Process::start_time_utc_lstart(0), None);
+		assert_eq!(Process::start_time_utc_lstart(-1), None);
+		assert_eq!(Process::start_time_utc_lstart(IMPLAUSIBLE_PID), None);
+		assert_eq!(Process::start_time_utc_ms(0), None);
+		assert_eq!(Process::start_time_utc_ms(IMPLAUSIBLE_PID), None);
 	}
 }

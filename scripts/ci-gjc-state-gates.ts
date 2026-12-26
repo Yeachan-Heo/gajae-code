@@ -50,12 +50,22 @@ export async function changedFiles(cwd = repoRoot, env: NodeJS.ProcessEnv = proc
 	}
 	// Reject refs/options: CI must compare the immutable event base to the exact head.
 	if (!/^[a-f0-9]{40}$/i.test(base)) throw new Error("gjc-state-gates: invalid base SHA");
-	const present = await $`git cat-file -e ${`${base}^{commit}`}`.cwd(cwd).quiet().nothrow();
-	if (present.exitCode !== 0) await $`git fetch --no-tags --depth=1 origin ${base}`.cwd(cwd).quiet();
-	// Disable rename detection so moving a relevant source into an unrelated
-	// package still includes its removed path. NUL delimiters preserve filenames.
-	const result = await $`git diff --no-renames --name-only -z ${base} HEAD`.cwd(cwd).quiet();
-	return result.stdout.toString().split("\0").filter(Boolean);
+	const targetBase = env.CI_DEV_TARGET_BASE_SHA?.trim();
+	const bases = [base];
+	if (targetBase && !/^0+$/.test(targetBase)) {
+		if (!/^[a-f0-9]{40}$/i.test(targetBase)) throw new Error("gjc-state-gates: invalid target base SHA");
+		if (targetBase !== base) bases.push(targetBase);
+	}
+	const files = new Set<string>();
+	for (const baseSha of bases) {
+		const present = await $`git cat-file -e ${`${baseSha}^{commit}`}`.cwd(cwd).quiet().nothrow();
+		if (present.exitCode !== 0) await $`git fetch --no-tags --depth=1 origin ${baseSha}`.cwd(cwd).quiet();
+		// Disable rename detection so moving a relevant source into an unrelated
+		// package still includes its removed path. NUL delimiters preserve filenames.
+		const result = await $`git diff --no-renames --name-only -z ${baseSha} HEAD`.cwd(cwd).quiet();
+		for (const file of result.stdout.toString().split("\0").filter(Boolean)) files.add(file);
+	}
+	return [...files];
 }
 
 async function main(): Promise<void> {
