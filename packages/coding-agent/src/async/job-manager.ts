@@ -2901,6 +2901,11 @@ export class AsyncJobManager {
 		};
 	}
 
+	/** Whether this manager is still live enough to own the process-global slot. */
+	isLive(): boolean {
+		return !this.#disposed && !this.#registrationClosed && this.#disposePromise === undefined;
+	}
+
 	/** Whether a new running job can be admitted without starting side effects. */
 	hasCapacity(filter?: AsyncJobFilter): boolean {
 		if (this.#registrationClosed || this.#disposed) return false;

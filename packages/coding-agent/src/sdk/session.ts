@@ -312,6 +312,31 @@ export type { AutomationToolName, AutomationTools } from "../tools";
 
 const MAX_STARTUP_CREDENTIAL_DISABLED_EVENT_BUFFER = 32;
 const startupCredentialDisabledEventsByAuthStorage = new WeakMap<AuthStorage, CredentialDisabledEvent[]>();
+const asyncJobManagerPredecessors = new WeakMap<AsyncJobManager, readonly WeakRef<AsyncJobManager>[]>();
+
+function recordLiveAsyncJobManagerPredecessors(manager: AsyncJobManager, prior: AsyncJobManager): void {
+	const livePredecessors: AsyncJobManager[] = [];
+	if (prior.isLive()) livePredecessors.push(prior);
+	for (const ref of asyncJobManagerPredecessors.get(prior) ?? []) {
+		const candidate = ref.deref();
+		if (candidate?.isLive()) livePredecessors.push(candidate);
+	}
+	if (livePredecessors.length > 0)
+		asyncJobManagerPredecessors.set(
+			manager,
+			livePredecessors.map(candidate => new WeakRef(candidate)),
+		);
+}
+
+function resolveLiveAsyncJobManager(candidate: AsyncJobManager | undefined): AsyncJobManager | undefined {
+	if (candidate === undefined) return undefined;
+	if (candidate.isLive()) return candidate;
+	for (const ref of asyncJobManagerPredecessors.get(candidate) ?? []) {
+		const predecessor = ref.deref();
+		if (predecessor?.isLive()) return predecessor;
+	}
+	return undefined;
+}
 
 type AsyncResultEntry = {
 	jobId: string;
@@ -4293,6 +4318,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 				asyncJobManagerAdmitted = true;
 				priorAsyncJobManager = AsyncJobManager.instance();
+				if (priorAsyncJobManager) recordLiveAsyncJobManagerPredecessors(asyncJobManager, priorAsyncJobManager);
 				AsyncJobManager.setInstance(asyncJobManager);
 			}
 		}
@@ -7953,11 +7979,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const failedAsyncJobManager = asyncJobManager;
 				await attemptCleanup(() => {
 					// Disposing this failed session cleared the process-global manager it owned.
-					// Restore the previously live session's manager unless a newer session
-					// installed one while disposal awaited.
+					// Restore the most recent still-live previous owner unless a newer session
+					// installed one while disposal awaited; terminated predecessors are skipped.
 					const current = AsyncJobManager.instance();
 					if (current === undefined || current === failedAsyncJobManager)
-						AsyncJobManager.setInstance(priorAsyncJobManager);
+						AsyncJobManager.setInstance(resolveLiveAsyncJobManager(priorAsyncJobManager));
 				});
 			}
 			await attemptCleanup(() => startupPythonCleanup);
@@ -7974,7 +8000,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (asyncJobManagerAdmitted)
 					await attemptCleanup(() => {
 						if (AsyncJobManager.instance() === ownedAsyncJobManager)
-							AsyncJobManager.setInstance(priorAsyncJobManager);
+							AsyncJobManager.setInstance(resolveLiveAsyncJobManager(priorAsyncJobManager));
 					});
 				await attemptCleanup(async () => {
 					await ownedAsyncJobManager.dispose({ timeoutMs: 100 });

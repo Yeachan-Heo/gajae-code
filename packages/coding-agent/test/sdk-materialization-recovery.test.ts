@@ -1868,6 +1868,116 @@ describe("SDK model-profile materialization recovery", () => {
 		}
 	});
 
+	it("does not restore a terminated previous async job manager after a failed startup", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const newChain = [selector(newHead), selector(newFallback)];
+		const settings = recoverySettings();
+		const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
+		const liveSession = await createSdkSessionWithManager(
+			SessionManager.create(tempDir.path(), tempDir.path()),
+			recoverySettings(),
+		);
+		const liveAsyncJobManager = AsyncJobManager.instance();
+		expect(liveAsyncJobManager).toBeDefined();
+		let liveDisposed = false;
+		try {
+			const manager = await SessionManager.open(target.file);
+			let raced = false;
+			await expect(
+				createSdkSessionWithManager(manager, settings, {
+					extensions: [
+						async () => {
+							if (raced) return;
+							raced = true;
+							await liveSession.dispose();
+							liveDisposed = true;
+							await settings.setGlobalModelRoleAndFlush("default", selector(oldHead));
+						},
+					],
+				}),
+			).rejects.toThrow("invalidated by a newer durable default write");
+			expect(liveDisposed).toBe(true);
+			expect(liveAsyncJobManager?.isLive()).toBe(false);
+			expect(AsyncJobManager.instance()).toBeUndefined();
+		} finally {
+			if (!liveDisposed) await liveSession.dispose();
+		}
+	});
+
+	it("restores the original live async job manager after sequential nested startup failures", async () => {
+		const oldHead = model("old-head");
+		const oldFallback = model("old-fallback");
+		const newHead = model("new-head");
+		const newFallback = model("new-fallback");
+		const oldChain = [selector(oldHead), selector(oldFallback)];
+		const newChain = [selector(newHead), selector(newFallback)];
+		const liveSession = await createSdkSessionWithManager(
+			SessionManager.create(tempDir.path(), tempDir.path()),
+			recoverySettings(),
+		);
+		sessions.push(liveSession);
+		const liveAsyncJobManager = AsyncJobManager.instance();
+		expect(liveAsyncJobManager).toBeDefined();
+
+		const bSettings = recoverySettings();
+		const bTarget = await createInterruptedTarget({ settings: bSettings, oldModel: oldHead, oldChain, newChain });
+		const cSettings = recoverySettings();
+		const cTarget = await createInterruptedTarget({ settings: cSettings, oldModel: oldHead, oldChain, newChain });
+		const bReached = Promise.withResolvers<void>();
+		const bRelease = Promise.withResolvers<void>();
+		const cReached = Promise.withResolvers<void>();
+		const cRelease = Promise.withResolvers<void>();
+		let bRaced = false;
+		let cRaced = false;
+		let bPromise: Promise<AgentSession> | undefined;
+		let cPromise: Promise<AgentSession> | undefined;
+		try {
+			bPromise = createSdkSessionWithManager(await SessionManager.open(bTarget.file), bSettings, {
+				extensions: [
+					async () => {
+						if (bRaced) return;
+						bRaced = true;
+						bReached.resolve();
+						await bRelease.promise;
+						await bSettings.setGlobalModelRoleAndFlush("default", selector(oldHead));
+					},
+				],
+			});
+			await bReached.promise;
+			const bAsyncJobManager = AsyncJobManager.instance();
+			expect(bAsyncJobManager).not.toBe(liveAsyncJobManager);
+
+			cPromise = createSdkSessionWithManager(await SessionManager.open(cTarget.file), cSettings, {
+				extensions: [
+					async () => {
+						if (cRaced) return;
+						cRaced = true;
+						cReached.resolve();
+						await cRelease.promise;
+						await cSettings.setGlobalModelRoleAndFlush("default", selector(oldHead));
+					},
+				],
+			});
+			await cReached.promise;
+			expect(AsyncJobManager.instance()).not.toBe(bAsyncJobManager);
+
+			bRelease.resolve();
+			await expect(bPromise).rejects.toThrow("invalidated by a newer durable default write");
+			expect(bAsyncJobManager?.isLive()).toBe(false);
+			cRelease.resolve();
+			await expect(cPromise).rejects.toThrow("invalidated by a newer durable default write");
+			expect(AsyncJobManager.instance()).toBe(liveAsyncJobManager);
+		} finally {
+			bRelease.resolve();
+			cRelease.resolve();
+			await Promise.allSettled([bPromise, cPromise]);
+		}
+	});
+
 	it("rolls back switchSession instead of using a stale receipt-recovered model when a newer default is written", async () => {
 		const oldHead = model("old-head");
 		const oldFallback = model("old-fallback");
