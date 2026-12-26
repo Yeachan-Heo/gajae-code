@@ -287,6 +287,14 @@ function refreshModelThinkingInternal<TApi extends Api>(
 	if (!model.reasoning) {
 		return clearModelThinking(model);
 	}
+	// Explicitly advertised capability metadata carries authoritative levels and
+	// off-support; keep it instead of widening/narrowing from provider defaults.
+	if (model.thinking?.supportsOff !== undefined && modelSupportsReasoningControl(model)) {
+		const advertisedThinking = sanitizeThinkingConfigForModel(model, model.thinking);
+		if (advertisedThinking) {
+			return thinkingsEqual(model.thinking, advertisedThinking) ? model : { ...model, thinking: advertisedThinking };
+		}
+	}
 	let openAIReasoningControl: OpenAIReasoningControl | undefined;
 	if (model.api === "openai-completions") {
 		const miniMaxMode = getMiniMaxThinkingMode(model);
@@ -1258,7 +1266,8 @@ function thinkingsEqual(left: ThinkingConfig | undefined, right: ThinkingConfig 
 		left.mode !== right.mode ||
 		left.minLevel !== right.minLevel ||
 		left.maxLevel !== right.maxLevel ||
-		left.defaultLevel !== right.defaultLevel
+		left.defaultLevel !== right.defaultLevel ||
+		left.supportsOff !== right.supportsOff
 	)
 		return false;
 	const leftLevels = left.levels;
