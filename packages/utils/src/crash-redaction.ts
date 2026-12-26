@@ -510,14 +510,8 @@ function createCredentialRedactionRules(
 		camelAssignmentPrefix,
 		emptyAssignment: new RegExp(`^${assignmentPrefix}$`, "i"),
 		emptyCamelAssignment: new RegExp(`^${camelAssignmentPrefix}$`),
-		assignmentCandidatePattern: new RegExp(
-			String.raw`(?<![A-Za-z0-9_.-])(?:${keyPattern})(?:\\*["'\x60]?\s*[=:]\s*)`,
-			"i",
-		),
-		containerCandidatePattern: new RegExp(
-			String.raw`(?<![A-Za-z0-9_.-])(?:${keyPattern})(?:\\*["'\x60]?\s*[=:]\s*[\[{])`,
-			"i",
-		),
+		assignmentCandidatePattern: new RegExp(assignmentPrefix, "i"),
+		containerCandidatePattern: new RegExp(String.raw`${assignmentPrefix}(?=[\[{])`, "i"),
 		containerAssignmentPattern: new RegExp(String.raw`${assignmentPrefix}(?=[\[{])`, "gi"),
 		camelContainerAssignmentPattern: new RegExp(String.raw`${camelAssignmentPrefix}(?=[\[{])`, "g"),
 		camelAssignmentCandidatePattern: new RegExp(

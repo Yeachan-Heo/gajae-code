@@ -11,6 +11,20 @@ const REFERENCE_BARE_AWS_SECRET_KEY_PATTERN =
 	/(?<![A-Za-z0-9/+])(?=[A-Za-z0-9/+]{0,39}[/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])/g;
 
 describe("redactCrashSecrets precheck boundaries and parity", () => {
+	it("does not skip standalone option-shaped assignments or containers", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const input of [
+				"--password=sample-value",
+				'-password="sample-value"',
+				'--password={"entry":"sample-value"}',
+			]) {
+				const output = redact(input);
+				expect(output).not.toContain("sample-value");
+				expect(output).toContain("«redacted»");
+			}
+		}
+	});
+
 	it("retains source statements but removes opaque Authorization literals", () => {
 		const secret = "GHIJKLMNOPQRSTUVWXYZGHIJKLMNOPGH";
 		expect(redactCrashSecrets(`Authorization:\n  return "${secret}";`)).toBe(
