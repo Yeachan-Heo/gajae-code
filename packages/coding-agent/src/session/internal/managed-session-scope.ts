@@ -65,26 +65,6 @@ type NativeManagedScope = Pick<
 	| "verifyOwnerOnlyPathSecurityExpected"
 >;
 
-let realApplyOwnerOnlyPathSecurity: unknown;
-let realVerifyOwnerOnlyPathSecurity: unknown;
-
-function isUnmockedNativeFn(fn: unknown): boolean {
-	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
-}
-
-function applyIncludesVerifyOnPosix(native: NativeManagedScope): boolean {
-	if (process.platform !== "darwin" && process.platform !== "linux") return false;
-	const applyFn = native.applyOwnerOnlyPathSecurity;
-	const verifyFn = native.verifyOwnerOnlyPathSecurity;
-	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
-	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
-		realApplyOwnerOnlyPathSecurity = applyFn;
-		realVerifyOwnerOnlyPathSecurity = verifyFn;
-		return true;
-	}
-	return false;
-}
-
 function nativeScope(): NativeManagedScope {
 	return require("@gajae-code/natives") as NativeManagedScope;
 }
@@ -902,7 +882,6 @@ function assertOwnerOnlyApplied(pathname: string, kind: "directory" | "file"): v
 				: "mode_mismatch";
 		throw new Error(code);
 	}
-	if (applyIncludesVerifyOnPosix(native)) return;
 	const verified = native.verifyOwnerOnlyPathSecurity(pathname, kind);
 	if (!verified || typeof verified !== "object" || (verified as { ok?: unknown }).ok !== true) {
 		const code =
@@ -5245,12 +5224,20 @@ function parseCleanupReceiptRecord(
 		target.expectedArtifactsTree !== undefined;
 	if (
 		targetHasArtifactAuthorization &&
-		((artifactsAbsentAtAuthorization === true) !== (target.artifactsAbsentAtAuthorization === true) ||
-			(latest === undefined &&
-				(!deepSame(expectedArtifactsIdentity, target.expectedArtifactsIdentity) ||
-					!deepSame(expectedArtifactsTree, target.expectedArtifactsTree))))
+		(artifactsAbsentAtAuthorization === true) !== (target.artifactsAbsentAtAuthorization === true)
 	)
 		throw new Error("durability_failed");
+	if (target.expectedArtifactsIdentity !== undefined || target.expectedArtifactsTree !== undefined) {
+		if (
+			!expectedArtifactsIdentity ||
+			!expectedArtifactsTree ||
+			!target.expectedArtifactsIdentity ||
+			!target.expectedArtifactsTree ||
+			!deepSame(expectedArtifactsIdentity, target.expectedArtifactsIdentity) ||
+			!artifactTreeReplayCompatible(expectedArtifactsTree, target.expectedArtifactsTree)
+		)
+			throw new Error("durability_failed");
+	}
 
 	if (
 		latest &&
@@ -7221,6 +7208,18 @@ async function deleteManagedSessionCandidateInternal(
 		message,
 		transcriptUnlinked,
 	});
+	const finish = async (result: ManagedDeleteCandidateResult): Promise<ManagedDeleteCandidateResult> => {
+		try {
+			await releaseManagedFences(destinationFence, lock);
+		} catch (error) {
+			if (!transcriptUnlinked) throw error;
+			return cleanupPending(
+				"transcript",
+				error instanceof Error ? error.message : "Managed deletion release failed.",
+			);
+		}
+		return result;
+	};
 	try {
 		lock = await acquireManagedLock(
 			path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
@@ -7250,7 +7249,7 @@ async function deleteManagedSessionCandidateInternal(
 		if (current && pendingMigrationForDestination(scope, current)) throw new Error("migration_busy");
 		const initialTargets = targets ?? (current ? [current, ...(paired ? [paired] : [])] : []);
 		if (initialTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target)))
-			return cleanupPending("artifacts", "task_artifact_owner_legacy_scope_unsupported");
+			return finish(cleanupPending("artifacts", "task_artifact_owner_legacy_scope_unsupported"));
 		if (!targets) {
 			if (!current) throw new Error("source_changed");
 			const preparedTargets = await prepareManagedGcOwnerTargets(
@@ -7335,7 +7334,7 @@ async function deleteManagedSessionCandidateInternal(
 				if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 					if (!observedPending && target.taskArtifactOwnerDeletionEvidence) {
 						if (!pending?.taskArtifactOwnerTranscriptDeleted)
-							return cleanupPending("artifacts", "task_artifact_owner_transcript_deletion_unverified");
+							return finish(cleanupPending("artifacts", "task_artifact_owner_transcript_deletion_unverified"));
 						const artifactsEvidence = cleanupArtifactsRemovedEvidence(
 							scope,
 							tombstone,
@@ -7346,12 +7345,11 @@ async function deleteManagedSessionCandidateInternal(
 							!artifactsEvidence ||
 							!cleanupRootsAbsent(tombstone, target, pending, artifactsEvidence.retainedArtifactsRootPath)
 						)
-							return cleanupPending("artifacts", "task_artifact_owner_retirement_pending");
+							return finish(cleanupPending("artifacts", "task_artifact_owner_retirement_pending"));
 						const ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
 						if (ownerProgress.state === "pending" || ownerProgress.state === "payload_retired")
-							return cleanupPending(
-								"artifacts",
-								ownerProgress.message ?? "task_artifact_owner_retirement_pending",
+							return finish(
+								cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
 							);
 						fsyncManagedParent(target.path);
 						await publishCleanupCompleted(scope, tombstone, target, lock);
@@ -7371,16 +7369,15 @@ async function deleteManagedSessionCandidateInternal(
 					) {
 						const ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
 						if (ownerProgress.state === "pending" || ownerProgress.state === "payload_retired")
-							return cleanupPending(
-								"artifacts",
-								ownerProgress.message ?? "task_artifact_owner_retirement_pending",
+							return finish(
+								cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
 							);
 						fsyncManagedParent(target.path);
 						await publishCleanupCompleted(scope, tombstone, target, lock);
 						continue;
 					}
 					if (target.taskArtifactOwnerDeletionEvidence && !observedPending.detachedTranscriptPath)
-						return cleanupPending("artifacts", "task_artifact_owner_transcript_deletion_unverified");
+						return finish(cleanupPending("artifacts", "task_artifact_owner_transcript_deletion_unverified"));
 				} else throw error;
 			}
 			if (!expected && (await cleanupCompleted(scope, tombstone, target))) continue;
@@ -7427,7 +7424,9 @@ async function deleteManagedSessionCandidateInternal(
 				lock,
 			);
 			if (ownerProgress.state === "pending")
-				return cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending");
+				return finish(
+					cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
+				);
 			let deletion = await deleteSessionVerifiedWithFence(
 				"direct",
 				"initial",
@@ -7480,7 +7479,9 @@ async function deleteManagedSessionCandidateInternal(
 				await publishCleanupArtifactsRemoved(scope, tombstone, active, lock);
 				ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
 				if (ownerProgress.state === "pending")
-					return cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending");
+					return finish(
+						cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
+					);
 				active = { ...active, artifactsRemovedAttempt: active.attempt };
 				const refreshedTarget = validateCandidateForScope(scope, target);
 				if (!refreshedTarget) throw new Error("source_changed");
@@ -7515,7 +7516,7 @@ async function deleteManagedSessionCandidateInternal(
 			if (deletion.kind === "cleanup_pending") {
 				if (deletion.phase === "task_artifact_owner") {
 					ownerProgress = await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
-					return cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message);
+					return finish(cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message));
 				}
 				assertAuthorizedCleanupPending(target, active, deletion);
 				const retry = nextCleanupReceipt(target, active);
@@ -7545,15 +7546,19 @@ async function deleteManagedSessionCandidateInternal(
 						(deletion.artifactsPayloadDurable !== true ||
 							!retainedArtifactPayloadAbsent(deletion.detachedArtifactsPath))
 					)
-						return cleanupPending(
-							deletion.phase,
-							"Exact cleanup remains pending because descriptor-bound final deletion is unavailable.",
+						return finish(
+							cleanupPending(
+								deletion.phase,
+								"Exact cleanup remains pending because descriptor-bound final deletion is unavailable.",
+							),
 						);
 					await publishManagedGcArtifactsRemoved(scope, target, lock);
 					await publishCleanupArtifactsRemoved(scope, tombstone, pendingEvidence, lock);
 					ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
 					if (ownerProgress.state === "pending")
-						return cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending");
+						return finish(
+							cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
+						);
 					pendingEvidence = { ...pendingEvidence, artifactsRemovedAttempt: pendingEvidence.attempt };
 					const retainedProof = cleanupArtifactsRemovedReceipt(
 						tombstone,
@@ -7609,7 +7614,7 @@ async function deleteManagedSessionCandidateInternal(
 					if (deletion.kind === "deleted") transcriptUnlinked = true;
 					if (deletion.kind === "cleanup_pending" && deletion.phase === "task_artifact_owner") {
 						ownerProgress = await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
-						return cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message);
+						return finish(cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message));
 					}
 					if (deletion.kind === "cleanup_pending") {
 						if (
@@ -7638,11 +7643,13 @@ async function deleteManagedSessionCandidateInternal(
 								: undefined,
 						))
 				)
-					return cleanupPending(
-						ownerProgress.state === "payload_retired" ? "artifacts" : deletion.phase,
-						ownerProgress.state === "payload_retired"
-							? "task_artifact_owner_namespace_cleanup_pending"
-							: deletion.error.message,
+					return finish(
+						cleanupPending(
+							ownerProgress.state === "payload_retired" ? "artifacts" : deletion.phase,
+							ownerProgress.state === "payload_retired"
+								? "task_artifact_owner_namespace_cleanup_pending"
+								: deletion.error.message,
+						),
 					);
 				// A retained transcript quarantine proves canonical absence and remains
 				// identity-bound in the durable pending receipt.
@@ -7651,25 +7658,23 @@ async function deleteManagedSessionCandidateInternal(
 				await persistManagedOwnerTranscriptDeletion(scope, tombstone, target, active, lock, deletion);
 			const ownerDisposition = await taskArtifactOwnerTranscriptResult(scope, target, lock);
 			if (ownerDisposition === "payload_retired")
-				return cleanupPending("artifacts", "task_artifact_owner_namespace_cleanup_pending");
+				return finish(cleanupPending("artifacts", "task_artifact_owner_namespace_cleanup_pending"));
 			if (target.taskArtifactOwnerDeletionEvidence && ownerDisposition !== "retired")
-				return cleanupPending("artifacts", "task_artifact_owner_retirement_pending");
+				return finish(cleanupPending("artifacts", "task_artifact_owner_retirement_pending"));
 			if (
 				target.taskArtifactOwnerDeletionEvidence &&
 				!pendingCleanupReceipt(scope, tombstone, target)?.taskArtifactOwnerTranscriptDeleted
 			)
-				return cleanupPending("transcript", "task_artifact_owner_transcript_deletion_unverified");
+				return finish(cleanupPending("transcript", "task_artifact_owner_transcript_deletion_unverified"));
 			fsyncManagedParent(target.path);
 			await publishCleanupCompleted(scope, tombstone, target, lock);
 		}
-		return { kind: deletedAny ? "deleted" : "already_deleted", tombstonePath: tombstone };
+		return finish({ kind: deletedAny ? "deleted" : "already_deleted", tombstonePath: tombstone });
 	} catch (error) {
 		const message = error instanceof Error ? error.message : "Managed deletion failed.";
-		if (transcriptUnlinked) return cleanupPending("transcript", message);
+		if (transcriptUnlinked) return finish(cleanupPending("transcript", message));
 		const code = expectedFailure(error);
-		return { kind: "error", code, message };
-	} finally {
-		await releaseManagedFences(destinationFence, lock);
+		return finish({ kind: "error", code, message });
 	}
 }
 
