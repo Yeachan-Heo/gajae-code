@@ -436,14 +436,40 @@ keeps its queue slot during this window and runs once the restore releases. A re
 that sees such a commit releases, waits for the reload, and repeats cleanup and
 discovery against the committed config. If the latest commit's reload failed or left a
 models.yml config error, the restore fails startup instead of using the previous configuration,
-until a later commit or full reload succeeds without one. If any commit was pending when the
-restore started, was queued after the model was selected, or interrupted its
-selection (including a settings fallback or a late recovery after extensions load), the SDK rebinds the exact
-selected provider/model to the committed catalog before building the agent. It never
-reselects another model there. A discovered model must also be listed by the provider's
-current endpoint; if it was not, the SDK fetches that provider's catalog once. Startup
-fails if the model is missing, has no current-endpoint listing, is no longer
-authenticated, or changed API.
+until a later commit or full reload succeeds without one. A commit pending when the
+restore is acquired, or queued after its cleanup and discovery but before a model is
+selected, is treated as an interrupted saved-chain selection: only a model resolved from
+the saved chain may survive, and the SDK rebinds that exact provider/model to the
+committed catalog before building the agent. A fallback chosen outside the saved chain
+after such a commit (settings fallback, recovery, or first-available fallback) fails
+startup instead. If no model is selected at all, such as when an unavailable saved
+credential pin leaves the session model-less with its re-pin diagnostic, startup still
+returns that model-less session instead of failing. A commit queued after the model was
+already selected — for example during extension loading after a settings fallback —
+rebinds the exact selected provider/model to the committed catalog, and if that model
+came from the saved chain and the commit removed it, may use a still-valid persisted
+successor from that chain. A successor must match its saved selector, keep an available
+credential pin, authenticate, and keep the selected model's API. Static catalog entries
+need no endpoint listing. Discovered successors require a current listing for the
+session's credential. The SDK rebuilds model-dependent prompt guidance before the
+first turn when the model selector or intent-field support changes.
+
+A provider configuration change may evict cached models before discovery finishes.
+For a still-registered provider, even an absent row does not prove
+removal: a current listing must exclude the selected model. A failed or missing listing
+blocks startup instead of authorizing a successor. On a caller-owned registry
+without `refreshSavedModelProviders: true`, saved-model restore and its commit checks
+never trigger cleanup, discovery, provider refresh, or a restore reservation themselves;
+a provider-setup control sharing that registry may still perform its own post-commit
+refresh. The SDK still waits for the pending commit reload to
+finish and rejects a failed reload before considering the catalog; only a saved-chain
+model or a removed saved model's valid successor already listed there is kept. A
+discovered model must also be listed by the provider's current endpoint; if it was not,
+the SDK fetches that provider's catalog once only when mutation is allowed. Startup fails
+if no eligible candidate remains, including when a discovered model lacks a required
+listing, authentication is lost, or the selected model changes API. A late recovery
+that re-resolves the same provider/id with a different API also fails instead of
+masking the change.
 Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
 same-scope refresh queued after a commit while they hold it: the commit waits for the
 holder and the refresh waits for the commit.

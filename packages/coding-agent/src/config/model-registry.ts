@@ -4069,6 +4069,25 @@ export class ModelRegistry {
 		return this.#savedModelCommit?.pending === true;
 	}
 
+	/**
+	 * @internal Wait for the latest queued commit reload to settle, then reject if it failed or left
+	 * a models.yml config error. This is read-only synchronization: it takes no restore reservation
+	 * and does not mutate, clean up, discover, or refresh the catalog.
+	 */
+	async waitForSavedModelCommit(): Promise<void> {
+		for (;;) {
+			if (this.#disposed) throw new Error("Model registry is disposed");
+			const commit = this.#savedModelCommit;
+			if (commit?.pending) {
+				await this.#untilDisposed(commit.settled);
+				continue;
+			}
+			if (commit?.failed)
+				throw new Error("Provider configuration changed but could not be reloaded; saved model was not restored.");
+			return;
+		}
+	}
+
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
 		// Each credential context has an isolated discovery catalog. Coalescing every
 		// request behind one global promise discarded B's refresh when A was pending.
@@ -4301,6 +4320,47 @@ export class ModelRegistry {
 			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
 			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "") &&
 			evidence.modelIds.has(model.id)
+		);
+	}
+
+	/**
+	 * @internal Whether a successful current-endpoint response for this scope's credential
+	 * actually excluded `model`. Missing or stale evidence, including a failed provider listing,
+	 * never counts as exclusion.
+	 */
+	async isModelExcludedByCurrentEndpoint(
+		model: Model<Api>,
+		credentialSessionId: string | undefined,
+	): Promise<boolean> {
+		const provider = model.provider;
+		if (this.#providerActivity.get(provider)?.staticModelIds.has(model.id)) return false;
+		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
+		const baseUrl = configured
+			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
+			: this.#getProviderBaseUrlForDiscovery(provider);
+		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
+		const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
+		if (configured) {
+			const evidence = this.#configuredDiscoveryEvidence.get(provider);
+			const state = this.#discoveryManager.getState(provider);
+			return (
+				state !== undefined &&
+				state.error === undefined &&
+				!state.stale &&
+				evidence !== undefined &&
+				evidence.authGeneration === expectedAuthGeneration &&
+				evidence.endpoint === expectedEndpoint &&
+				!evidence.modelIds.has(model.id)
+			);
+		}
+		const descriptor = this.#descriptorDiscoveryEvidence.get(provider);
+		return (
+			descriptor !== undefined &&
+			descriptor.fresh &&
+			descriptor.authGeneration === expectedAuthGeneration &&
+			descriptor.endpoint === expectedEndpoint &&
+			!descriptor.modelIds.has(model.id)
 		);
 	}
 
