@@ -50,7 +50,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesPublishOutcomeV2: () => undefined,
 			renameNoReplacePath: () => undefined,
 		};
 		expect(() =>
@@ -66,7 +66,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesPublishOutcomeV2: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 		};
@@ -83,7 +83,7 @@ describe("probeWindowsJobMemory", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
-			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesPublishOutcomeV2: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 			currentExecutablePath: () => undefined,
