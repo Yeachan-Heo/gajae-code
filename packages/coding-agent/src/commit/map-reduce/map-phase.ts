@@ -6,7 +6,7 @@ import fileObserverSystemPrompt from "../../commit/prompts/file-observer-system.
 import fileObserverUserPrompt from "../../commit/prompts/file-observer-user.md" with { type: "text" };
 import type { FileDiff, FileObservation } from "../../commit/types";
 import { isExcludedFile } from "../../commit/utils/exclusions";
-import { toReasoningEffort } from "../../thinking";
+import { toReasoningOptions } from "../../thinking";
 import { truncateToTokenLimit } from "./utils";
 
 const MAX_FILE_TOKENS = 50_000;
@@ -71,7 +71,7 @@ export async function runMapPhase({
 				completeSimple(model, request, {
 					apiKey,
 					maxTokens: 400,
-					reasoning: toReasoningEffort(thinkingLevel),
+					...toReasoningOptions(thinkingLevel),
 					signal: AbortSignal.timeout(timeoutMs),
 				}),
 			maxRetries,

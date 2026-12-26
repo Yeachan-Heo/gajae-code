@@ -700,6 +700,67 @@ describe("vim renderer", () => {
 		expect(rendered).toContain("insert: replacement text");
 	});
 
+	it("keeps the footer adjacent after settling same-file vim navigation", async () => {
+		const previewDir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "vim-settle-footer-"));
+		const filePath = path.join(previewDir, "long.txt");
+		await Bun.write(filePath, Array.from({ length: 100 }, (_, index) => `line ${index + 1}`).join("\n"));
+		const tool = new VimTool(createSession(previewDir));
+		const theme = await loadTestTheme();
+		expect(theme).toBeDefined();
+		await themeModule.initTheme(false, undefined, undefined, "red-claw", "blue-crab");
+		const terminal = new VirtualTerminal(100, 24, { isProcessTerminal: false });
+		const tui = new TUI(terminal);
+		const history = Array.from({ length: 36 }, (_, index) => `history-${index}`);
+		tui.addChild({ render: () => history, invalidate() {} });
+		await tool.execute("open", { file: "long.txt" });
+		const component = new ToolExecutionComponent(
+			"edit",
+			{ file: "long.txt", steps: [step(["j"])] },
+			{},
+			undefined,
+			tui,
+			previewDir,
+		);
+		const footer = { render: () => ["editor", "footer"], invalidate() {} };
+		tui.addChild(component);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			component.updateResult(
+				{
+					content: [],
+					details: {
+						file: "long.txt",
+						mode: "NORMAL",
+						cursor: { line: 2, col: 1 },
+						totalLines: 100,
+						modified: false,
+						viewport: { start: 2, end: 11 },
+						viewportLines: Array.from({ length: 10 }, (_, index) => ({
+							line: index + 2,
+							text: `line ${index + 2}`,
+							isCursor: index === 0,
+							isSelected: false,
+						})),
+					},
+				},
+				false,
+			);
+			tui.requestRender();
+			await terminal.waitForRender();
+			const scrollBuffer = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
+			const viewport = terminal.getViewport().map(line => Bun.stripANSI(line).trimEnd());
+			expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+			expect(viewport.at(-3)).toContain(theme!.boxSharp.bottomLeft);
+		} finally {
+			component.dispose();
+			tui.stop();
+		}
+	});
+
 	it("keeps seeded vim pending floor across setArgsComplete before first partial", async () => {
 		const previewDir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "vim-set-args-floor-"));
 		const filePath = path.join(previewDir, "long.txt");

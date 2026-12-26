@@ -327,8 +327,14 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
  * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 247 negotiates the provider human-reply capability so human-blocked
+ * asks only accept provider-verified chat replies.
+ * Generation 248 attests provider credential provenance bound to the exact
+ * connection, replacing owners that only declare a client capability.
+ * Generation 251 keeps Telegram notification subscriptions attached across slow
+ * frames and lets an idle host re-attach without displacing a live attachment.
  */
-export const DAEMON_GENERATION = 249;
+export const DAEMON_GENERATION = 251;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

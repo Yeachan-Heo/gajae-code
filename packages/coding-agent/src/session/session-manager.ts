@@ -149,7 +149,11 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { confinedRootRefusal, confinedStoragePlacementRefusal } from "../tools/workspace-confine";
+import {
+	confinedHostEnvironmentRefusal,
+	confinedRootRefusal,
+	confinedStoragePlacementRefusal,
+} from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -9099,6 +9103,11 @@ export class SessionManager {
 	#persistError: Error | undefined;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
+	/** Observer for persistence errors; returning false declines the error so the notice latch stays open. */
+	#persistErrorObserver: ((error: Error) => boolean | undefined) | undefined;
+	/** One-shot latch so the operator hears about the first lost-transcript cause per transcript. */
+	#persistenceLossNotified = false;
+	#persistenceLossNotifiedSessionFile: string | undefined;
 	/**
 	 * A prepared publication abandoned because the logical session changed under it. It is
 	 * deliberately not `#persistError`: the successor session stays writable, but close()
@@ -14564,6 +14573,52 @@ export class SessionManager {
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
 	}
+
+	/**
+	 * Observe the first persistence error of this manager so the owning session can
+	 * warn the operator instead of silently running without a transcript. Return
+	 * false when the observer did not report the error, leaving the notice latch
+	 * open for a later report. Replacing the observer detaches the previous one.
+	 * The owner must call the returned disposer after its in-flight persistence and
+	 * close have settled.
+	 */
+	setPersistErrorObserver(observer: ((error: Error) => boolean | undefined) | undefined): () => void {
+		this.#persistErrorObserver = observer;
+		return () => {
+			if (this.#persistErrorObserver === observer) this.#persistErrorObserver = undefined;
+		};
+	}
+	/**
+	 * The transcript can no longer take writes. The first reported problem of each
+	 * manager transcript is reported exactly once, whether it arrived as a recorded
+	 * persistence error or as a pre-write ownership loss (which leaves the
+	 * transcript untouched and is therefore not stored as `#persistError`). An
+	 * absent observer, or one that declines the error by returning false, leaves
+	 * the latch open, so an ignored generic failure cannot suppress later
+	 * ownership-loss guidance.
+	 */
+	#notifyPersistErrorObserver(error: Error): void {
+		if (this.#persistenceLossNotified && this.#persistenceLossNotifiedSessionFile === this.#sessionFile) return;
+		// Reserve the latch before invoking the observer so synchronous re-entry from
+		// a subscriber cannot notify a second time before this call returns.
+		const previousNotified = this.#persistenceLossNotified;
+		const previousSessionFile = this.#persistenceLossNotifiedSessionFile;
+		this.#persistenceLossNotified = true;
+		this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
+		let reported = false;
+		try {
+			const observer = this.#persistErrorObserver;
+			if (observer && observer(error) !== false) reported = true;
+		} catch (observerError) {
+			logger.warn("Session persistence error observer failed", {
+				error: observerError instanceof Error ? observerError.message : String(observerError),
+			});
+		}
+		if (!reported) {
+			this.#persistenceLossNotified = previousNotified;
+			this.#persistenceLossNotifiedSessionFile = previousSessionFile;
+		}
+	}
 	/** Validate a restored plain repair fence against the transcript it names. */
 	#assertPlainRepairSnapshotCurrent(
 		sessionFile: string | undefined,
@@ -14759,6 +14814,7 @@ export class SessionManager {
 				error: normalized.message,
 				stack: normalized.stack,
 			});
+			this.#notifyPersistErrorObserver(normalized);
 		}
 		return normalized;
 	}
@@ -21060,7 +21116,15 @@ export class SessionManager {
 		return { manager, handle: validation.handle };
 	}
 
-	async #verifyEvictedToolOutputDigest(manager: ArtifactManager, handle: EvictedToolOutputHandle): Promise<void> {
+	async #readVerifiedEvictedRange(
+		manager: ArtifactManager,
+		handle: EvictedToolOutputHandle,
+		start: number,
+		endExclusive: number,
+	): Promise<string> {
+		// Never allocate from an unverified handle size or reopen the path after hashing.
+		const decoder = new TextDecoder();
+		let text = "";
 		const stream = await manager.openReadStream(handle.artifactId);
 		const reader = stream.getReader();
 		const digest = crypto.createHash("sha256");
@@ -21074,8 +21138,12 @@ export class SessionManager {
 						"invalid_artifact_stream",
 						"eviction artifact stream is invalid",
 					);
-				bytes += next.value.byteLength;
-				digest.update(next.value);
+				const chunk = next.value;
+				digest.update(chunk);
+				const from = Math.max(0, start - bytes);
+				const to = Math.min(chunk.byteLength, endExclusive - bytes);
+				if (from < to) text += decoder.decode(chunk.subarray(from, to), { stream: true });
+				bytes += chunk.byteLength;
 			}
 		} finally {
 			reader.releaseLock();
@@ -21088,6 +21156,7 @@ export class SessionManager {
 		}
 		if (digest.digest("hex") !== handle.sha256)
 			throw new EvictedArtifactValidationError("sha256_mismatch", "evicted artifact sha256 mismatch");
+		return text + decoder.decode();
 	}
 
 	async #readValidatedEvictedToolOutput(
@@ -21113,23 +21182,19 @@ export class SessionManager {
 		handle: unknown,
 		range?: { start?: number; endExclusive?: number },
 	): Promise<{ outcome: "saved" | "unavailable" | "failed"; text?: string; diagnostic?: string }> {
-		if (
-			range &&
-			((range.start !== undefined && (!Number.isSafeInteger(range.start) || range.start < 0)) ||
-				(range.endExclusive !== undefined &&
-					(!Number.isSafeInteger(range.endExclusive) || range.endExclusive < 0)) ||
-				(range.start !== undefined && range.endExclusive !== undefined && range.start > range.endExclusive))
-		) {
+		const { start = 0, endExclusive = range ? Number.MAX_SAFE_INTEGER : 16 * 1024 * 1024 } = range ?? {};
+		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endExclusive) || start > endExclusive) {
 			return { outcome: "unavailable", diagnostic: "invalid artifact byte range" };
 		}
 		try {
 			const validated = await this.#validatedEvictedToolOutputHandle(handle);
-			await this.#verifyEvictedToolOutputDigest(validated.manager, validated.handle);
-			const boundedRange = range ?? {
-				start: 0,
-				endExclusive: Math.min(validated.handle.bytes, 16 * 1024 * 1024),
-			};
-			const text = await validated.manager.readRange(validated.handle.artifactId, boundedRange);
+			const size = validated.handle.bytes;
+			const text = await this.#readVerifiedEvictedRange(
+				validated.manager,
+				validated.handle,
+				Math.min(size, start),
+				Math.min(size, endExclusive),
+			);
 			return { outcome: "saved", text };
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -22304,7 +22369,10 @@ export class SessionManager {
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain
 			// append. Preserve its type after rolling back the rejected entry.
-			if (error instanceof ManagedAppendIdentityMismatchError) throw error;
+			if (error instanceof ManagedAppendIdentityMismatchError) {
+				this.#notifyPersistErrorObserver(error);
+				throw error;
+			}
 			// So is enforce's write gate: another process holds the session, or its claim failed
 			// (nothing was written).
 			if (isOwnershipWriteRefusal(error)) throw error;
@@ -26049,18 +26117,9 @@ export class SessionManager {
 		let published = false;
 		try {
 			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				const stagedArtifactFiles = await stagedManager.listFiles();
-				if (stagedArtifactFiles.length > 0 || stagedManager.getAllocatedIds().length > 0) {
-					await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-						beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-					});
-				} else {
-					try {
-						await stagedManager.discardAttemptStaging();
-					} catch (error) {
-						if (!isAuthorizedPendingCleanup(toError(error))) throw error;
-					}
-				}
+				await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+					beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+				});
 			}
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
@@ -26234,14 +26293,6 @@ export class SessionManager {
 		}
 		const currentTranscript = staged.managedStagingStore?.readExpected(stagedName);
 		if (currentTranscript) this.#assertDiscardTranscriptAllowed(currentTranscript.bytes);
-		let managedStagingBefore: ReturnType<ManagedSessionDescendantStore["captureTree"]> | undefined;
-		if (staged.managedParentStore) {
-			try {
-				managedStagingBefore = staged.managedParentStore.captureTree(SESSION_STAGING_DIRNAME);
-			} catch (error) {
-				captureCleanupError(error);
-			}
-		}
 
 		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
 		if (stagedManager?.getAttemptId() === staged.attemptId) {
@@ -26262,31 +26313,8 @@ export class SessionManager {
 			} catch (error) {
 				captureCleanupError(error);
 			}
-			if (managedStagingBefore) {
-				try {
-					const after = staged.managedParentStore.captureTree(SESSION_STAGING_DIRNAME);
-					const beforePaths = new Set(managedStagingBefore.entries.map(entry => entry.relativePath));
-					for (const entry of after.entries) {
-						if (
-							entry.relativePath.length === 0 ||
-							beforePaths.has(entry.relativePath) ||
-							(!/^\.gjc-/u.test(path.posix.basename(entry.relativePath)) &&
-								!/\.removing$/u.test(path.posix.basename(entry.relativePath)))
-						)
-							continue;
-						try {
-							await fs.promises.rm(
-								path.join(staged.managedParentStore.dir, SESSION_STAGING_DIRNAME, entry.relativePath),
-								{ recursive: entry.kind === "directory", force: true },
-							);
-						} catch (error) {
-							captureCleanupError(error);
-						}
-					}
-				} catch (error) {
-					captureCleanupError(error);
-				}
-			}
+			// The directory is shared by concurrent attempts. Neither a new name nor a
+			// protocol-looking suffix grants authority to remove a sibling's recovery files.
 		} else {
 			try {
 				await fs.promises.rm(staged.stagedSessionFile, { force: true });
@@ -26326,6 +26354,10 @@ export class SessionManager {
 				growing: true,
 			});
 			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+			if (header.ok && header.inspection.cwd !== undefined) {
+				const environmentRefusal = confinedHostEnvironmentRefusal(header.inspection.cwd);
+				if (environmentRefusal) throw new Error(environmentRefusal);
+			}
 			if (header.ok && expectedConfinedRoot !== undefined) {
 				const refusal = confinedTranscriptRootRefusal(
 					{ confined: header.inspection.confined, cwd: header.inspection.cwd },

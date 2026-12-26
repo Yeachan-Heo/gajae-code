@@ -353,6 +353,8 @@ export interface SessionRouterOptions {
 	 * ordinary SDK observers keep both public surfaces.
 	 */
 	positionedNotificationEffects?: boolean;
+	/** Provider credential used to attest attached SDK connections for human-blocked replies. */
+	providerHumanReplyCredential?: string;
 	deps?: SessionRouterDeps;
 	/** Runtime-specific identity validation; Router supplies a conservative fallback. */
 	correlateFrame?: SessionRouterFrameCorrelator;
@@ -684,6 +686,7 @@ export class SessionRouter {
 	readonly #turnStream: boolean;
 	readonly #compactTurnStream: boolean;
 	readonly #positionedNotificationEffects: boolean;
+	readonly #providerHumanReplyCredential?: string;
 	readonly #deps: SessionRouterDeps;
 	readonly #correlateFrame: SessionRouterFrameCorrelator;
 	readonly #index: SessionIndex;
@@ -736,6 +739,7 @@ export class SessionRouter {
 		this.#turnStream = options.turnStream === true;
 		this.#compactTurnStream = options.compactTurnStream === true;
 		this.#positionedNotificationEffects = options.positionedNotificationEffects === true;
+		this.#providerHumanReplyCredential = options.providerHumanReplyCredential;
 		this.#deps = options.deps ?? {};
 		this.#correlateFrame = options.correlateFrame ?? fallbackCorrelation;
 		this.#index = this.#deps.createIndex?.(options.agentDir) ?? new DefaultSessionIndex(options.agentDir);
@@ -1755,6 +1759,9 @@ export class SessionRouter {
 			const defaultClient = new SdkClient(endpoint.url, endpoint.token, {
 				...ACP_SESSION_RECONNECT,
 				...negotiation,
+				...(this.#providerHumanReplyCredential === undefined
+					? {}
+					: { providerHumanReplyCredential: this.#providerHumanReplyCredential }),
 			});
 			transport = defaultClient;
 			connection = defaultClient.connect().then(() => defaultClient);
