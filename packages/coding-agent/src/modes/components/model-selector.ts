@@ -386,8 +386,8 @@ function formatProviderTabLabel(providerId: string): string {
 	return providerId.replace(/[-_]+/g, " ").toUpperCase();
 }
 
-function createProviderTab(providerId: string): ProviderTabState {
-	return { id: providerId, label: formatProviderTabLabel(providerId), providerId };
+function createProviderTab(providerId: string, label = formatProviderTabLabel(providerId)): ProviderTabState {
+	return { id: providerId, label, providerId };
 }
 
 type ModelSelectorViewMode = "presets" | "models" | "smart-routing";
@@ -1369,6 +1369,14 @@ export class ModelSelectorComponent extends Container {
 		}
 	}
 
+	#providerTabLabel(providerId: string): string {
+		return this.#modelRegistry.getProviderDisplayName?.(providerId) ?? formatProviderTabLabel(providerId);
+	}
+
+	#providerRowPrefix(providerId: string): string {
+		return this.#modelRegistry.getProviderDisplayName?.(providerId) ?? providerId;
+	}
+
 	#buildProviderTabs(models: readonly ModelItem[] = this.#allModels): void {
 		const activeTabId = this.#getActiveTab().id;
 		const providerSet = new Set<string>();
@@ -1383,23 +1391,27 @@ export class ModelSelectorComponent extends Container {
 		for (const provider of providerSet) {
 			providerAuthStateById.set(provider, this.#resolveProviderAuthState(provider));
 		}
+		const providerLabels = new Map(Array.from(providerSet, provider => [provider, this.#providerTabLabel(provider)]));
 		const sortedProviderIds = Array.from(providerSet).sort(
 			(left, right) =>
 				Number(available.has(right)) - Number(available.has(left)) ||
 				compareRankedProviders(
 					{
 						id: left,
-						label: formatProviderTabLabel(left),
+						label: providerLabels.get(left) ?? formatProviderTabLabel(left),
 						authState: providerAuthStateById.get(left) ?? "none",
 					},
 					{
 						id: right,
-						label: formatProviderTabLabel(right),
+						label: providerLabels.get(right) ?? formatProviderTabLabel(right),
 						authState: providerAuthStateById.get(right) ?? "none",
 					},
 				),
 		);
-		this.#providers = [...STATIC_PROVIDER_TABS, ...sortedProviderIds.map(createProviderTab)];
+		this.#providers = [
+			...STATIC_PROVIDER_TABS,
+			...sortedProviderIds.map(provider => createProviderTab(provider, providerLabels.get(provider))),
+		];
 		if (!this.#temporaryOnly) {
 			this.#providers[0] = { id: ALL_TAB, label: "All models" };
 			this.#providers.unshift({ id: ROLES_TAB, label: "Roles" });
@@ -3983,7 +3995,7 @@ export class ModelSelectorComponent extends Container {
 				let content = isCanonicalTab
 					? `${item.id} [${canonicalItem?.variantCount ?? 0}] -> ${item.model.provider}/${item.model.id}${badgeText}`
 					: showProvider
-						? `${providerItem?.provider ?? ""}/${providerItem?.id ?? item.id}${badgeText}`
+						? `${this.#providerRowPrefix(providerItem?.provider ?? "")}/${providerItem?.id ?? item.id}${badgeText}`
 						: `${item.id}${badgeText}`;
 				if (this.#currentModel && modelsAreEqual(this.#currentModel, item.model)) content += " · current";
 				if (this.#pinnedCompare && modelsAreEqual(this.#pinnedCompare, item.model)) content += " · pinned";
@@ -3996,7 +4008,7 @@ export class ModelSelectorComponent extends Container {
 					const backing = theme.fg("dim", ` -> ${item.model.provider}/${item.model.id}`);
 					line = `${prefix}${theme.fg("accent", item.id)}${variants}${backing}${badgeText}`;
 				} else if (showProvider) {
-					const providerPrefix = theme.fg("dim", `${providerItem?.provider ?? ""}/`);
+					const providerPrefix = theme.fg("dim", `${this.#providerRowPrefix(providerItem?.provider ?? "")}/`);
 					line = `${prefix}${providerPrefix}${theme.fg("accent", providerItem?.id ?? item.id)}${badgeText}`;
 				} else {
 					line = `${prefix}${theme.fg("accent", item.id)}${badgeText}`;
@@ -4008,7 +4020,7 @@ export class ModelSelectorComponent extends Container {
 					const backing = theme.fg("dim", ` -> ${item.model.provider}/${item.model.id}`);
 					line = `${prefix}${item.id}${variants}${backing}${badgeText}`;
 				} else if (showProvider) {
-					const providerPrefix = theme.fg("dim", `${providerItem?.provider ?? ""}/`);
+					const providerPrefix = theme.fg("dim", `${this.#providerRowPrefix(providerItem?.provider ?? "")}/`);
 					line = `${prefix}${providerPrefix}${providerItem?.id ?? item.id}${badgeText}`;
 				} else {
 					line = `${prefix}${item.id}${badgeText}`;

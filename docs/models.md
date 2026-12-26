@@ -515,6 +515,7 @@ translation protocol that GJC does not implement, so they are deliberately not b
 
 ### Allowed auth/discovery values
 
+- `displayName`: optional 1–120 character provider label shown in provider status and TUI pickers; stored on the `models.yml` provider entry. `provider.custom.add` writes it when supplied.
 - `auth`: `apiKey` (default), `none`, or `oauth`; for `models.yml` custom models, `oauth` is accepted by schema but does not waive the `apiKey` requirement
 - `models.yml` is strict: unknown provider/model keys fail validation before provider dispatch, so stale keys such as `requestTransform` or `wireModelId` only work where this document lists them.
 - `discovery.type`: `ollama`, `llama.cpp`, `lm-studio`, `omlx`, `rapid-mlx`, `vllm`, `sglang`, `openai-models-list`, or `models-dev`; `models-dev` may select a different catalog entry with `modelsDevProvider`
@@ -526,6 +527,8 @@ translation protocol that GJC does not implement, so they are deliberately not b
 
 OpenAI-compatible proxy providers should use schema-supported provider keys first:
 The first-class way to add a proxy provider is `gjc setup provider --preset litellm --base-url <url>` (LiteLLM) or `gjc setup provider --preset openai-compatible-proxy --base-url <url>` (any OpenAI-compatible gateway); both presets require `--base-url` and configure live model discovery. For a fully custom id, `gjc setup provider --compat openai --provider <id> --base-url <url> --api-key-env <ENV> --discover [--model <id>]` (or `/provider add` with `--discover`) persists the same live discovery without requiring manual model ids. The Add-custom-provider wizard automatically probes after OpenAI-compatible URL and credentials are supplied, offers the discovered catalog, and retains retry and manual entry when discovery fails or returns no models. Anthropic-compatible setup keeps manual entry. Leaving discovery cancels its preview; cancellation before the atomic configuration commit prevents saving the provider, and credential-restoration failures are reported without secret material. Proxy providers can also be used to route built-in model-preset selectors — see [Routing built-in presets through a proxy](#routing-built-in-presets-through-a-proxy-modelprofileproxyprovider). The YAML below shows the equivalent hand-written provider config: `--models-path` accepts only `.yml`/`.yaml` because setup writes YAML and verifies the result through the runtime loader; `.json`/`.jsonc` configs remain readable only by programmatic `ModelRegistry` users, not by setup.
+
+For the `litellm` provider, once live `/models` discovery has reported a catalog, only the gateway's reported models are shown (plus explicit configured/runtime/registry models); the bundled LiteLLM catalog remains the fallback while discovery is unavailable or has not succeeded.
 
 ```yaml
 providers:
