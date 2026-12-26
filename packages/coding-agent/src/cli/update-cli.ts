@@ -2559,28 +2559,3 @@ async function refreshInstalledDefaultSkills(): Promise<void> {
 		console.error(chalk.yellow(`Warning: failed to refresh local default workflow skills: ${err}`));
 	}
 }
-
-/**
- * Print update command help.
- */
-export function printUpdateHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} update`)} - Check for and install updates
-
-${chalk.bold("Usage:")}
-  ${APP_NAME} update [options]
-
-${chalk.bold("Options:")}
-  -c, --check               Check for updates without installing
-  -f, --force               Force reinstall even if up to date
-  --channel <stable|nightly>  Release channel to update from (default: stable or startup.updateChannel setting)
-
-${chalk.bold("After a verified update:")}
-  When a complete managed notification provider is configured, GJC serially stops the daemon with --force, restarts it, then runs notify recovery. Globally disabled delivery still receives this lock recovery.
-
-${chalk.bold("Examples:")}
-  ${APP_NAME} update                    Update to latest version
-  ${APP_NAME} update --check            Check if updates are available
-  ${APP_NAME} update --force            Force reinstall
-  ${APP_NAME} update --channel nightly  Update to the latest nightly prerelease
-`);
-}

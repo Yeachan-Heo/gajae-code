@@ -335,8 +335,10 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 249 fences notification-adapter controls while local opt-out consent
  * is revoked and retires opt-out-blind daemons before replacement.
  * Generation 250 keeps router delivery fenced across same-ID transcript switches.
+ * Generation 251 retires daemons across both the opt-out lifecycle lineage and
+ * the #8819 native process/resident-cache hot-path port.
  */
-export const DAEMON_GENERATION = 250;
+export const DAEMON_GENERATION = 251;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

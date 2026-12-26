@@ -67,6 +67,7 @@ export * from "./image-input";
 export * from "./job-observation";
 export * as lifecycle from "./lifecycle";
 export * as mcp from "./mcp";
+export * from "./model-selector-preflight";
 export type {
 	Q10CurrentThinkingLevel,
 	Q10Model,

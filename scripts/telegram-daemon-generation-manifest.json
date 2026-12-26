@@ -545,7 +545,7 @@
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-cli.ts:ownerPidFromOwnerId": "46691373b2bee01f28f3817a6aa6a7efffe880c2cea337c89155582c98d952bf",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-cli.ts:runDaemonInternal": "e64fd26e6d94e40c4002cd187bf0bf70ae7afe092e8d15be3e4e90735e400cd5",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-cli.ts:runDaemonSmoke": "6f085a667aa5c83de46d2d8945fb845c355fcbb43c46872342a44489203a5830",
-    "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-contract.ts:DAEMON_GENERATION": "f4d30786625d19ebac386c3e9233a68da431289b71527bc4b70fcb3dea4576bb",
+    "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-contract.ts:DAEMON_GENERATION": "3b7be3752b7b9783317d6bf0c0bd3a808de4d45036f0bcc8dc7e08f3ad3294f9",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-contract.ts:NOTIFICATION_PROTOCOL_VERSION": "b99289f651fedcf020d28dbaf6f07dd37e7e4a5f6dc1f5118b872112325f1e81",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-control.ts:DaemonProcessReference": "c3d13e3670a6245a1250c4ebfcd80a36dd8fc96c67ab64d9f979182bd117bc4e",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon-control.ts:TelegramDaemonController": "7b7b02bc82dac2b302d4acd5c4824ffe3662b2ed5f280699875348b383b826f5",
@@ -650,11 +650,11 @@
   },
   "nativeAuthoritySha256": {
     "crates/pi-natives/src/path_identity.rs": "4a00089d4232d60ddb6fe75ae69e7416105c9534c85415f17a63cc094c00f049",
-    "crates/pi-natives/src/ps.rs": "d7b38b5155bbabeebbe9593075670194bdd936b8e164611869d33edab1a322b9",
-    "crates/pi-shell/src/process.rs": "ab675fd5ec69392bb516a417a69e2f9335cba56cce1e3c560142752f5d7dd258",
+    "crates/pi-natives/src/ps.rs": "790d1dcba3d642d5228d41aa83c0ca847182cc66000709ed85ee6a2e73d61688",
+    "crates/pi-shell/src/process.rs": "72e12cb66de5927cb57bb4f1a7433e059f8fc9bb7506322182b748b17aded966",
     "crates/pi-shell/src/shell.rs": "47ed16dfe7e87c10be1a1b1849b3a310a79e0e81f7d5fba7912e6d22caeeb97d",
     "crates/brush-core-vendored/src/commands.rs": "8458ea77edd13c8e6ff6bf5ab8d306ca9ee811d6d8a6038ef56ae64f902698c3",
-    "packages/natives/native/index.d.ts": "94a43e36f3b70753e18c4eea868d36cb7042f6b0acfae77f314108e1d3cda83c",
-    "packages/coding-agent/src/sdk/broker/process-incarnation.ts": "67afa98673d077baf64fee9bf7c8d59937bdd9891a0a061f4d37d1420710db23"
+    "packages/natives/native/index.d.ts": "6c5c0f4e2a50d7c9179dc1bd5a7101bf373c82d53297d241922c7387f0f93c91",
+    "packages/coding-agent/src/sdk/broker/process-incarnation.ts": "747080522fd785f509af918506f0d4e04d0484a277f853d590aead1c8ba71b76"
   }
 }
