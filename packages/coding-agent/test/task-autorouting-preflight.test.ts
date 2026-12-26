@@ -107,6 +107,7 @@ type HarnessContext = {
 	stagingRoot: string;
 	parentArtifacts: ArtifactManager;
 	parentManager?: SessionManager;
+	discardedTranscripts?: Set<string>;
 	managed: boolean;
 };
 
@@ -133,7 +134,7 @@ function retryCode(failure: AutoroutingPreflightFailure): AutoroutingAttemptCode
 	return "unclassified_terminal";
 }
 
-async function snapshotTree(root: string, skipStaging = false): Promise<string> {
+async function snapshotTree(root: string, skipStaging = false, staging?: HarnessContext): Promise<string> {
 	const entries: string[] = [];
 	const walk = async (directory: string, relative: string): Promise<void> => {
 		let children: Dirent[];
@@ -147,6 +148,21 @@ async function snapshotTree(root: string, skipStaging = false): Promise<string> 
 			if (skipStaging && child.isDirectory() && child.name === ".staging") continue;
 			const childPath = path.join(directory, child.name);
 			const childRelative = path.join(relative, child.name);
+			// Native exact unlink can leave the scrubbed transcript at its quarantine name.
+			// Exclude only that same inode, never a peer's similarly named file.
+			if (
+				directory === staging?.stagingRoot &&
+				staging.discardedTranscripts &&
+				child.isFile() &&
+				child.name.startsWith(`.gjc-remove-${process.pid}-`)
+			) {
+				const file = await stat(childPath, { bigint: true });
+				if (staging.discardedTranscripts.has(`${file.dev}:${file.ino}`)) {
+					expect(file.size).toBe(0n);
+					expect(file.nlink).toBe(1n);
+					continue;
+				}
+			}
 			if (child.isDirectory()) {
 				await walk(childPath, childRelative);
 				continue;
@@ -241,7 +257,7 @@ async function residueSnapshot(ctx: HarnessContext): Promise<ResidueSnapshot> {
 		finalBytes: await bytesOrNull(ctx.finalPath),
 		breadcrumbBytes: await breadcrumbBytes(),
 		listing: await listContext(ctx),
-		artifactTree: await snapshotTree(ctx.artifactRoot),
+		artifactTree: await snapshotTree(ctx.artifactRoot, false, ctx),
 		allocatedIds: ctx.parentArtifacts.getAllocatedIds(),
 		agentUris: await enumerateAgentUris(ctx.artifactRoot),
 		resumeVisible: resume !== undefined,
@@ -315,8 +331,15 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			if (stagedId !== undefined)
 				manager.appendMessage({ role: "user", content: `artifact://${stagedId}`, timestamp: Date.now() });
 		}
-		if (ctx.managed && durable.kind === "rename_failure") {
+		if (ctx.managed && (durable.kind === "rename_failure" || durable.kind === "failure")) {
 			await manager.flush();
+			const transcript = manager.getSessionFile();
+			if (!transcript) throw new Error("missing staged transcript");
+			const file = await stat(transcript, { bigint: true });
+			ctx.discardedTranscripts ??= new Set();
+			ctx.discardedTranscripts.add(`${file.dev}:${file.ino}`);
+		}
+		if (ctx.managed && durable.kind === "rename_failure") {
 			await manager.discardStaged();
 			await manager.discardStaged();
 			attempts.push({ selector: script.selector, phase: "durable", code: "post_acceptance_failure" });
@@ -365,7 +388,7 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			break;
 		}
 		if (durable.kind === "failure") {
-			await manager.flush();
+			if (!ctx.managed) await manager.flush();
 			await manager.discardStaged();
 			await manager.discardStaged();
 			const code = retryCode(durable.failure);
@@ -439,8 +462,8 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 		stagingRoot: ctx.stagingRoot,
 		finalExists: finalText !== null,
 		finalText: decodedFinalText,
-		artifactTree: await snapshotTree(ctx.artifactRoot),
-		stagingTree: await snapshotTree(ctx.stagingRoot),
+		artifactTree: await snapshotTree(ctx.artifactRoot, false, ctx),
+		stagingTree: await snapshotTree(ctx.stagingRoot, false, ctx),
 		listing: parentListing,
 		parentListing,
 		allocatedIds: ctx.parentArtifacts.getAllocatedIds(),
@@ -1252,6 +1275,33 @@ describe("managed staged publication certainty", () => {
 		const artifactTree = await snapshotTree(ctx.artifactRoot);
 		expect(stagedArtifactId).toBeDefined();
 		expect(artifactTree).toContain(Buffer.from("candidate-owned-artifact").toString("base64"));
+	});
+
+	it("does not sweep concurrent recovery files in the shared staging directory", async () => {
+		const ctx = await createHarnessContext(true);
+		const manager = await openStagedCandidate(ctx, "discard-owned");
+		const staging = manager.getArtifactManager();
+		if (!staging) throw new Error("missing staging manager");
+		const peer = path.join(ctx.stagingRoot, "peer.removing");
+		const evidence = path.join(ctx.stagingRoot, ".gjc-remove-peer");
+		const discard = staging.discardAttemptStaging.bind(staging);
+		const spy = spyOn(staging, "discardAttemptStaging").mockImplementation(async () => {
+			await mkdir(peer, { mode: 0o700 });
+			await writeFile(path.join(peer, "log"), "foreign payload", { mode: 0o600 });
+			await writeFile(evidence, "foreign receipt", { mode: 0o600 });
+			return discard();
+		});
+		try {
+			await manager.discardStaged();
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(await readFile(evidence, "utf8")).toBe("foreign receipt");
+			expect(await readFile(path.join(peer, "log"), "utf8")).toBe("foreign payload");
+			expect(await readdir(ctx.stagingRoot)).not.toContain("discard-owned.jsonl");
+		} finally {
+			spy.mockRestore();
+			await manager.close();
+			await ctx.parentManager?.close();
+		}
 	});
 
 	it("fails closed when a second attempt root is adopted over the staged publication", async () => {
