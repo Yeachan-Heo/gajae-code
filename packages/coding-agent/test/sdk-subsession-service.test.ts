@@ -93,7 +93,7 @@ const seed = { requestKey: "tool-call-1", prompt: "Investigate." };
 class SubsessionService extends Service {
 	constructor(
 		authority: SubsessionParentAuthority,
-		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren"> = {
+		options: Pick<CreateAgentSessionOptions, "sessionManager" | "allowPersistedChildren" | "agentDir"> = {
 			allowPersistedChildren: true,
 		},
 	) {
@@ -1018,6 +1018,25 @@ describe("hosted tool registration and control", () => {
 		expect(JSON.stringify(error)).not.toContain("private-endpoint-token");
 		await service.dispose();
 	});
+
+	test("spawn attach command carries the parent agent-directory scope", async () => {
+		const fixture = childFixture("scoped");
+		const service = new SubsessionService(
+			{ spawn: async () => fixture.child },
+			{ allowPersistedChildren: true, agentDir: "/tmp/custom agent dir" },
+		);
+		const tool = new SubsessionTool(() => service);
+		const result = await tool.execute("seed", { action: "spawn", prompt: "start" });
+		expect(result.details?.attachCommand).toBe("gjc attach scoped --agent-dir '/tmp/custom agent dir'");
+		await service.dispose();
+
+		const unscopedFixture = childFixture("unscoped");
+		const unscoped = new SubsessionService({ spawn: async () => unscopedFixture.child });
+		const unscopedTool = new SubsessionTool(() => unscoped);
+		const unscopedResult = await unscopedTool.execute("seed", { action: "spawn", prompt: "start" });
+		expect(unscopedResult.details?.attachCommand).toBe("gjc attach unscoped");
+		await unscoped.dispose();
+	});
 });
 
 describe("SubsessionService ownership and observation", () => {
@@ -1456,13 +1475,16 @@ describe("SubsessionService ownership and observation", () => {
 	test("uncertain spawn returns an opaque reference and reconcile retries the original key only", async () => {
 		const fixture = childFixture("one");
 		const keys: string[] = [];
-		const service = new SubsessionService({
-			spawn: async input => {
-				keys.push(input.requestKey);
-				if (keys.length === 1) throw new SubsessionError("uncertain", "private backend detail");
-				return fixture.child;
+		const service = new SubsessionService(
+			{
+				spawn: async input => {
+					keys.push(input.requestKey);
+					if (keys.length === 1) throw new SubsessionError("uncertain", "private backend detail");
+					return fixture.child;
+				},
 			},
-		});
+			{ allowPersistedChildren: true, agentDir: "/tmp/custom agent dir" },
+		);
 		const tool = new SubsessionTool(() => service);
 		try {
 			const failed = await tool.execute("call-one", { action: "spawn", prompt: "start" });
@@ -1473,6 +1495,7 @@ describe("SubsessionService ownership and observation", () => {
 			expect(JSON.stringify(failed)).not.toContain("private backend detail");
 			const reconciled = await tool.execute("call-two", { action: "reconcile", reference });
 			expect(reconciled.details?.sessionId).toBe("one");
+			expect(reconciled.details?.attachCommand).toBe("gjc attach one --agent-dir '/tmp/custom agent dir'");
 			expect(keys).toEqual([reference, reference]);
 			const foreign = await tool.execute("call-three", { action: "reconcile", reference: "x".repeat(64) });
 			expect(foreign.details?.error).toMatchObject({ code: "not_owned" });

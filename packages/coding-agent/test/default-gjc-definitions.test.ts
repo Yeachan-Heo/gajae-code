@@ -594,13 +594,14 @@ Project executor override body.
 		// Isolation-off branch: plain git worktree, never a refusal.
 		expect(routing).toContain("create or select a dedicated git worktree with `git worktree add`");
 		expect(routing).toContain("NEVER refuse worktree work over that missing parameter");
+		expect(routing).toContain("use `{{toolRefs.subsession}}` instead of launching `gjc` or `gjc -p` through bash");
 		expect(routing).toContain("read the full skill text and follow it exactly");
 		expect(routing).toContain("Before explicit execution approval or a valid non-off ralplan final runtime receipt");
 		expect(routing).toContain(
 			"reconciliation must persist its final receipt before choosing approval or an admitted handoff",
 		);
-		// 15 = 13 unconditional lines + both worktree-routing branches.
-		expect(routing.split("\n").filter(line => line.startsWith("-"))).toHaveLength(15);
+		// 16 = 13 unconditional lines + both worktree-routing branches + subsession guidance branch.
+		expect(routing.split("\n").filter(line => line.startsWith("-"))).toHaveLength(16);
 		expect(decomposition).toMatch(/skip it for one-step or obvious two-step fixes/i);
 	});
 

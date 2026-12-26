@@ -1,7 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { getAgentDir } from "@gajae-code/utils";
 import { getExtraHelpText } from "../src/cli/fast-help";
 import { getPublicCommand } from "../src/cli/public-command-registry";
 import { commands, routeRootArgv } from "../src/cli-main";
+import { resolveAttachAgentDir } from "../src/commands/attach";
 
 describe("CLI command registry", () => {
 	it("registers the model preset registry control command", async () => {
@@ -113,5 +116,13 @@ describe("CLI command registry", () => {
 		expect(getPublicCommand(["attach"])?.flags["agent-dir"]).toBeDefined();
 		expect(typeof cmd?.prototype?.run).toBe("function");
 		expect(getExtraHelpText()).toContain("attach <sessionId>");
+	});
+
+	it("resolves attach --agent-dir to the parent-scoped broker directory", () => {
+		expect(resolveAttachAgentDir("/tmp/custom agent dir")).toBe(path.resolve("/tmp/custom agent dir"));
+		expect(resolveAttachAgentDir("/tmp/custom agent dir ")).toBe(path.resolve("/tmp/custom agent dir "));
+		expect(resolveAttachAgentDir(" ")).toBe(path.resolve(" "));
+		expect(resolveAttachAgentDir("")).toBe(getAgentDir());
+		expect(resolveAttachAgentDir(undefined)).toBe(getAgentDir());
 	});
 });

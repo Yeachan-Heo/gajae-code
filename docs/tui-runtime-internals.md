@@ -7,7 +7,7 @@ This document maps the non-theme runtime path from terminal input to rendered ou
 - **`packages/tui` engine**: terminal lifecycle, stdin normalization, focus routing, render scheduling, differential painting, overlay composition, hardware cursor placement.
 - **`packages/coding-agent` interactive mode**: builds component tree, binds editor callbacks and keymaps, reacts to agent/session events, and translates domain state (streaming, tool execution, retries, plan mode) into UI components.
 
-Boundary rule: the TUI engine is message-agnostic. In addition to rendering, input, focus, overlays, and viewport anchors, it consumes optional transcript lifecycle hooks. `isTranscriptSettled()` identifies stable content, `renderTranscriptStatus(width, rendered)` supplies component-owned preview rows (a string or row array, never TUI-synthesized status text), and `deferTranscriptResult(append)` lets a component keep a start marker in place and append its result after intervening content. Coding-agent components and controllers own message and tool semantics, including when a call completes.
+Boundary rule: the TUI engine is message-agnostic. In addition to rendering, input, focus, overlays, and viewport anchors, it consumes optional transcript lifecycle hooks. `isTranscriptSettled()` identifies stable content, `renderTranscriptStatus(width, rendered)` supplies a compact preview, and `deferTranscriptResult(append)` lets a component keep a start marker in place and append its result after intervening content. Coding-agent components and controllers own message and tool semantics, including when a call completes.
 
 ## Implementation files
 

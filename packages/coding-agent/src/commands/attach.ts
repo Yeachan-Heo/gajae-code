@@ -5,6 +5,10 @@ import { runAttachedSessionTerminal } from "../modes/attached-session-mode";
 import { initTheme } from "../modes/theme/theme";
 import { AttachedSession, describeAttachedError } from "../sdk/attached-session";
 
+export function resolveAttachAgentDir(value: unknown): string {
+	return typeof value === "string" && value.length > 0 ? path.resolve(value) : getAgentDir();
+}
+
 export function formatAttachTerminalError(error: unknown): string {
 	return sanitizeDisplayLine(describeAttachedError(error)).replace(/\t/g, " ");
 }
@@ -37,6 +41,7 @@ export default class Attach extends Command {
 		`$ gjc attach ses_abc123`,
 		`$ gjc attach --session ses_abc123`,
 		`$ gjc attach ses_abc123 --read-only`,
+		`$ gjc attach ses_abc123 --agent-dir /custom/gjc-agent`,
 	];
 
 	async run(): Promise<void> {
@@ -59,12 +64,8 @@ export default class Attach extends Command {
 			process.exitCode = 2;
 			return;
 		}
-		const agentDir =
-			typeof flags["agent-dir"] === "string" && flags["agent-dir"].length > 0
-				? path.resolve(flags["agent-dir"])
-				: getAgentDir();
 		const attached = new AttachedSession({
-			agentDir,
+			agentDir: resolveAttachAgentDir(flags["agent-dir"]),
 			sessionId,
 			controlMode: false,
 		});

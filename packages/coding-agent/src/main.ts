@@ -3375,8 +3375,10 @@ export async function runRootCommand(
 	};
 	sessionOptions.hasUI = isInteractive;
 	sessionOptions.notificationHostModeSupported = isInteractive;
-	// Print parents also need a private SDK host endpoint for authenticated
-	// parent-owner enrollment; ACP itself is broker-backed and builds no local session.
+	// Non-ACP print sessions keep the ordinary SDK host endpoint regardless of
+	// their tool allowlist or persistence mode. Parent-child enrollment is gated
+	// separately by the parent grant's subsession allowlist and eligibility
+	// checks; ACP itself is broker-backed and builds no local session.
 	sessionOptions.sdkHostModeSupported = isInteractive || mode !== "acp";
 	setPrimaryControlSurface(sessionOptions, "cli");
 	sessionOptions.settings = settingsInstance;

@@ -6444,6 +6444,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				reasoningLanguage: settings.get("reasoningLanguage"),
 				intentField: resolveIntentFieldForModel(intentTracingEnabled, activeModel),
 				toolDiscoveryActive: effectiveDiscoveryMode === "all" || mcpDiscoveryEnabled,
+				subsessionDiscoverable:
+					parentCapabilityGrant !== undefined &&
+					(options.discoverableToolAllowedNames === undefined ||
+						options.discoverableToolAllowedNames.some(name => name.toLowerCase() === "subsession")) &&
+					toolRegistry.has("subsession") &&
+					!toolNames.includes("subsession"),
 				eagerTasks: resolveEagerTasks(),
 				secretsEnabled,
 				taskIsolationEnabled: settings.get("task.isolation.mode") !== "none",

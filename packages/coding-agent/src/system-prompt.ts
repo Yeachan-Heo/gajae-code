@@ -370,6 +370,8 @@ export interface BuildSystemPromptOptions {
 	intentField?: string;
 	/** Whether built-in tool discovery is active; enables the tool-discovery prompt block. */
 	toolDiscoveryActive?: boolean;
+	/** Whether an eligible subsession tool exists but is hidden behind discovery. */
+	subsessionDiscoverable?: boolean;
 	/** Encourage the agent to delegate via tasks unless changes are trivial. */
 	eagerTasks?: boolean;
 	/** Rules with alwaysApply=true — their full content is injected into the prompt. */
@@ -544,6 +546,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		alwaysApplyRules,
 		intentField,
 		toolDiscoveryActive = false,
+		subsessionDiscoverable = false,
 		eagerTasks = false,
 		secretsEnabled = false,
 		taskIsolationEnabled = false,
@@ -762,6 +765,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		intentField: intentField ?? "",
 		intentOwnedToolNames: intentOwnedToolNames.join(", "),
 		toolDiscoveryActive: toolDiscoveryActive && hasHiddenToolDiscoveryTool,
+		subsessionDiscoverable: subsessionDiscoverable && toolDiscoveryActive && hasHiddenToolDiscoveryTool,
 		eagerTasks,
 		secretsEnabled,
 		taskIsolationEnabled,

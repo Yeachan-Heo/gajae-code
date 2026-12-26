@@ -29,7 +29,7 @@ const INTERNAL_ROOT_FLAG_TOKENS = new Set([
 	"-v",
 	"--session",
 	"--provider-session-id",
-	// Hidden until production subsession bootstrap is wired.
+	// Invocation-only persisted-child consent flag, documented with subsessions.
 	"--allow-persisted-children",
 ]);
 

@@ -65,6 +65,7 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 	if (services.has(session)) throw new Error("Session already owns a subsession service.");
 	const service = createSubsessionService(options);
 	const bound = Object.freeze({
+		agentDir: service.agentDir,
 		spawn: service.spawn.bind(service),
 		reconcile: service.reconcile.bind(service),
 		prompt: service.prompt.bind(service),

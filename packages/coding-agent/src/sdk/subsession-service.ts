@@ -208,6 +208,11 @@ export class SubsessionService {
 	#disposed = false;
 	#disposal: Promise<readonly SubsessionReceipt[]> | undefined;
 
+	/** Parent agent-directory scope; the generated attach command must select this broker. */
+	get agentDir(): string | undefined {
+		return this.#agentDir;
+	}
+
 	constructor(
 		authority: SubsessionParentAuthority,
 		connection: SubsessionParentConnection,

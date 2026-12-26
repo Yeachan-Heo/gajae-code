@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@gajae-code/agent-core";
 import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { shellQuoteArgument } from "../modes/attach-command";
 import subsessionDescription from "../prompts/tools/subsession.md" with { type: "text" };
 import { SdkClientError } from "../sdk/client/client";
 import { SubsessionError, type SubsessionService } from "../sdk/subsession-service";
@@ -95,6 +97,11 @@ function requestKey(toolCallId: string): string {
 	return createHash("sha256").update(toolCallId).digest("hex");
 }
 
+function attachCommand(sessionId: string, agentDir: string | undefined): string {
+	const scope = agentDir?.trim() ? ` --agent-dir ${shellQuoteArgument(path.resolve(agentDir))}` : "";
+	return `gjc attach ${sessionId}${scope}`;
+}
+
 function receipt(details: Receipt, isError = false): AgentToolResult<Receipt> {
 	// Transcript entries and turn content share the text field. Frame only the
 	// model view, leaving exact references, status and SDK details intact.
@@ -175,11 +182,19 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 						}
 						throw new SubsessionError("aborted", errorMessages.aborted);
 					}
-					return receipt({ action: input.action, ...spawned });
+					return receipt({
+						action: input.action,
+						...spawned,
+						attachCommand: attachCommand(spawned.sessionId, service.agentDir),
+					});
 				}
 				case "reconcile": {
 					const reconciled = await service.reconcile(required(input.reference), signal);
-					return receipt({ action: input.action, ...reconciled });
+					return receipt({
+						action: input.action,
+						...reconciled,
+						attachCommand: attachCommand(reconciled.sessionId, service.agentDir),
+					});
 				}
 				case "prompt":
 					return receipt({

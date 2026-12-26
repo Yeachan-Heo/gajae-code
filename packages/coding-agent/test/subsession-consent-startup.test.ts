@@ -22,7 +22,7 @@ import { EventBus } from "../src/utils/event-bus";
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 if (!model) throw new Error("Expected bundled test model");
 
-async function captureOptions(dir: string, flags: string[]): Promise<CreateAgentSessionOptions> {
+async function captureOptionsForArgs(dir: string, argv: string[]): Promise<CreateAgentSessionOptions> {
 	const previous = getProjectDir();
 	setProjectDir(dir);
 	const auth = await AuthStorage.create(path.join(dir, "auth.db"));
@@ -32,41 +32,49 @@ async function captureOptions(dir: string, flags: string[]): Promise<CreateAgent
 	let captured: CreateAgentSessionOptions | undefined;
 	try {
 		// Print captures trusted CLI options without starting an interactive host.
-		await runRootCommand(
-			parseArgs(["--print", "--no-session", "--no-tools", "--no-lsp", "--no-skills", "--no-rules", ...flags]),
-			[],
-			{
-				createAgentSession: async options => {
-					captured = options;
-					return {
-						session: {
-							sessionId: "consent-startup",
-							getBackgroundActivity: () => undefined,
-							model,
-							dispose: async () => {},
-							subscribe: () => () => {},
-						} as unknown as AgentSession,
-						extensionsResult: {},
-						setToolUIContext: () => {},
-						eventBus: new EventBus(),
-					} as unknown as CreateAgentSessionResult;
-				},
-				discoverAuthStorage: async () => auth,
-				settings,
-				suppressProcessExit: true,
-				initTheme: async () => {},
-				readPipedInput: async () => undefined,
-				runStartupCredentialAutoImportIfNeeded: async () => undefined,
-				getChangelogForDisplay: async () => undefined,
-				runPrintMode: async () => {},
+		await runRootCommand(parseArgs(argv), [], {
+			createAgentSession: async options => {
+				captured = options;
+				return {
+					session: {
+						sessionId: "consent-startup",
+						getBackgroundActivity: () => undefined,
+						model,
+						dispose: async () => {},
+						subscribe: () => () => {},
+					} as unknown as AgentSession,
+					extensionsResult: {},
+					setToolUIContext: () => {},
+					eventBus: new EventBus(),
+				} as unknown as CreateAgentSessionResult;
 			},
-		);
+			discoverAuthStorage: async () => auth,
+			settings,
+			suppressProcessExit: true,
+			initTheme: async () => {},
+			readPipedInput: async () => undefined,
+			runStartupCredentialAutoImportIfNeeded: async () => undefined,
+			getChangelogForDisplay: async () => undefined,
+			runPrintMode: async () => {},
+		});
 	} finally {
 		auth.close();
 		setProjectDir(previous);
 	}
 	if (!captured) throw new Error("Session options were not captured");
 	return captured;
+}
+
+async function captureOptions(dir: string, flags: string[]): Promise<CreateAgentSessionOptions> {
+	return captureOptionsForArgs(dir, [
+		"--print",
+		"--no-session",
+		"--no-tools",
+		"--no-lsp",
+		"--no-skills",
+		"--no-rules",
+		...flags,
+	]);
 }
 
 function admission(options: CreateAgentSessionOptions) {
@@ -207,6 +215,26 @@ describe("trusted persisted-child consent startup", () => {
 		const denied = admission(await captureOptions(temp.path(), []));
 		expect(() => denied.service.spawn({ requestKey: "two", prompt: "hello" })).toThrow("--allow-persisted-children");
 		expect(denied.attempts).toEqual([]);
+	});
+
+	test("saved print sessions with a non-subsession tool allowlist keep the ordinary SDK host", async () => {
+		using temp = TempDir.createSync("@gjc-print-sdk-host-");
+		const options = await captureOptionsForArgs(temp.path(), [
+			"--print",
+			"--tools",
+			"read",
+			"--no-lsp",
+			"--no-skills",
+			"--no-rules",
+		]);
+		expect(options.sdkHostModeSupported).toBe(true);
+		expect(options.toolNames).toEqual(["read"]);
+	});
+
+	test("one-shot print sessions without tools or persistence keep the ordinary SDK host", async () => {
+		using temp = TempDir.createSync("@gjc-print-sdk-host-oneshot-");
+		const options = await captureOptions(temp.path(), []);
+		expect(options.sdkHostModeSupported).toBe(true);
 	});
 
 	test("environment and project settings cannot supply consent", async () => {
