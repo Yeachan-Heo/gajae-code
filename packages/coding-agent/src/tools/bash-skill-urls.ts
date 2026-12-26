@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { getAgentDir, getTrustedHomeDir, isEnoent } from "@gajae-code/utils";
 import { findRepoRoot } from "../capability/fs";
 import type { Rule } from "../capability/rule";
+import type { Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
 import {
 	initializeLocalRoot,
@@ -41,6 +42,8 @@ export interface InternalUrlExpansionOptions {
 	sessionCwd?: string;
 	/** Agent directory for this session. User rules use it. */
 	sessionAgentDir?: string;
+	/** Session settings that gate remote-backed internal URL schemes. */
+	settings?: Settings;
 	/**
 	 * Rules loaded for this session. `rule://` resolves only against this list;
 	 * an absent list resolves no rule rather than falling back to the
@@ -1205,6 +1208,7 @@ async function resolveInternalUrlToPath(
 	enclosedInQuote = false,
 	sessionRules?: readonly Rule[],
 	reparsedByShell = false,
+	settings?: Settings,
 ): Promise<string> {
 	const url = normalizeLocalScheme(rawUrl);
 	const scheme = extractScheme(url);
@@ -1277,7 +1281,10 @@ async function resolveInternalUrlToPath(
 		// `rule://` resolves against the requesting session's rules. An absent list
 		// becomes an empty scope, so the lookup reports the rule unknown instead of
 		// reading the process-global snapshot another session installed.
-		resource = await internalRouter.resolve(url, scheme === "rule" ? { rules: sessionRules ?? [] } : undefined);
+		resource = await internalRouter.resolve(url, {
+			...(scheme === "rule" ? { rules: sessionRules ?? [] } : {}),
+			...(settings ? { settings } : {}),
+		});
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		throw new ToolError(
@@ -1443,6 +1450,7 @@ export async function expandInternalUrls(command: string, options: InternalUrlEx
 			shellContext && (enclosingQuote(command, index) !== undefined || unsafeExpansionPrefix(command, index)),
 			options.rules,
 			reparsedRuleContext,
+			options.settings,
 		);
 		let replacement: string;
 		if (shellContext) {

@@ -76,10 +76,13 @@ import {
 	stripOutputNotice,
 } from "./output-meta";
 import {
+	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
 	expandPath,
 	formatPathRelativeToCwd,
 	getActiveWorkspaceConfinement,
+	hasNonLocalFileUrlAuthority,
+	isNetworkSharePath,
 	openFileInsideActiveWorkspace,
 	peekFileInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
@@ -1490,7 +1493,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	async #resolveArchiveReadPath(readPath: string, signal?: AbortSignal): Promise<ResolvedArchiveReadPath | null> {
 		const candidates = parseArchivePathCandidates(readPath);
+		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		for (const candidate of candidates) {
+			await assertLocalOnlyReadPathsResolved([candidate.archivePath], this.session.cwd, fetchEnabled);
 			let absolutePath = resolveReadPath(candidate.archivePath, this.session.cwd);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
@@ -1510,6 +1515,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
+					await assertLocalOnlyReadPathsResolved([suffixMatch.absolutePath], this.session.cwd, fetchEnabled);
 					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 					if (retryStat.isDirectory) continue;
@@ -1534,7 +1540,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	async #resolveSqliteReadPath(readPath: string, signal?: AbortSignal): Promise<ResolvedSqliteReadPath | null> {
 		const candidates = parseSqlitePathCandidates(readPath);
+		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		for (const candidate of candidates) {
+			await assertLocalOnlyReadPathsResolved([candidate.sqlitePath], this.session.cwd, fetchEnabled);
 			let absolutePath = resolveReadPath(candidate.sqlitePath, this.session.cwd);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
@@ -1563,6 +1571,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
+					await assertLocalOnlyReadPathsResolved([suffixMatch.absolutePath], this.session.cwd, fetchEnabled);
 					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 					if (retryStat.isDirectory) continue;
@@ -2611,8 +2620,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		let { path: readPath } = params;
+		const urlReadsDisabled = !this.session.settings.get("fetch.enabled");
+		if (urlReadsDisabled && (hasNonLocalFileUrlAuthority(readPath) || isNetworkSharePath(readPath))) {
+			throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+		}
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
+			if (urlReadsDisabled && isNetworkSharePath(readPath)) {
+				throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+			}
 		}
 
 		const conflictUri = parseConflictUri(readPath);
@@ -2719,6 +2735,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const localReadPath = localTarget.path;
 		const parsed = parseSel(localTarget.sel);
 
+		await assertLocalOnlyReadPathsResolved([localReadPath], this.session.cwd, !urlReadsDisabled);
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);
 		await assertRealpathInsideActiveWorkspace(absolutePath);
 		let suffixResolution: { from: string; to: string } | undefined;
@@ -2744,6 +2761,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const suffixMatch = await this.#findUniqueSuffixMatch(localReadPath, signal);
 					if (suffixMatch) {
 						try {
+							await assertLocalOnlyReadPathsResolved(
+								[suffixMatch.absolutePath],
+								this.session.cwd,
+								!urlReadsDisabled,
+							);
 							await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 							const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 							absolutePath = suffixMatch.absolutePath;
@@ -3434,6 +3456,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError(e instanceof Error ? e.message : String(e));
 		}
 		const scheme = urlMeta.protocol.replace(/:$/, "").toLowerCase();
+		const handler = internalRouter.getHandler(scheme);
+		if (handler?.remoteBacked && !this.session.settings.get("fetch.enabled")) {
+			throw new ToolError("URL reads are disabled by settings.");
+		}
 		let hasExtraction = false;
 		if (scheme === "agent") {
 			const hasPathExtraction = urlMeta.pathname && urlMeta.pathname !== "/" && urlMeta.pathname !== "";
