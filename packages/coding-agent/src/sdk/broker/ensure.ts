@@ -5,7 +5,8 @@ import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
-import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
+import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV } from "@gajae-code/utils/env";
+import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import {
 	gjcChildInheritedEnv,
@@ -24,6 +25,13 @@ import {
 	withFileLock,
 } from "../../config/file-lock";
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
+import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	hostSessionStorageModuleSpecifiersMatch,
+	normalizeHostSessionStorageModuleSpecifier,
+	resolveConfiguredHostSessionStorageModule,
+	setBrokerLaunchHostSessionStorageEnvironment,
+} from "../../session/host-session-storage";
 import { SdkClient, SdkClientError } from "../client/client";
 import { type BrokerStartupExitRecord, clearBrokerStartupExitRecord, readBrokerStartupExitRecord } from "./broker-exit";
 import {
@@ -745,6 +753,25 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
 	return discovery.packageGeneration === resolveExpectedBrokerGeneration();
 }
 
+/** Host storage configuration a caller requires the reused broker to have been launched with. */
+export interface BrokerHostSessionStorageExpectation {
+	specifier?: string;
+	rejected: boolean;
+}
+
+function brokerMatchesHostStorageExpectation(
+	discovery: BrokerDiscovery,
+	expected: BrokerHostSessionStorageExpectation | undefined,
+): boolean {
+	if (!expected) return true;
+	if (expected.rejected)
+		return discovery.hostSessionStorageRejected === 1 || discovery.hostSessionStorageModule !== undefined;
+	if (expected.specifier === undefined)
+		return discovery.hostSessionStorageModule === undefined && discovery.hostSessionStorageRejected !== 1;
+	if (discovery.hostSessionStorageModule === undefined || discovery.hostSessionStorageRejected === 1) return false;
+	return hostSessionStorageModuleSpecifiersMatch(discovery.hostSessionStorageModule, expected.specifier);
+}
+
 /**
  * A live incumbent stops being reusable once the runtime image it launches
  * internal processes with is provably gone. A broker outlives its own executable
@@ -755,9 +782,17 @@ export function isBrokerGenerationCompatible(discovery: BrokerDiscovery | null):
  * creation. Absent runtime evidence -- a record predating the field, or a
  * publisher that could not classify its own runtime at all -- and evidence this
  * caller merely cannot inspect both keep the incumbent reusable.
+ *
+ * A caller that configures host session storage must not reuse a broker published
+ * without that same configuration: the broker carries the setting process-locally
+ * and hands it to every session host it launches.
  */
-export async function isBrokerReusable(discovery: BrokerDiscovery | null): Promise<boolean> {
+export async function isBrokerReusable(
+	discovery: BrokerDiscovery | null,
+	expectedHostStorage?: BrokerHostSessionStorageExpectation,
+): Promise<boolean> {
 	if (!isBrokerGenerationCompatible(discovery)) return false;
+	if (!brokerMatchesHostStorageExpectation(discovery!, expectedHostStorage)) return false;
 	const runtime = discovery?.runtime;
 	return runtime === undefined || (await isSdkInternalRuntimeImagePresent(runtime));
 }
@@ -772,6 +807,12 @@ export interface EnsureBrokerSettings {
 	 * broker and the child that attaches to it share one owned root.
 	 */
 	env?: NodeJS.ProcessEnv;
+	/**
+	 * Host session storage module already verified by the broker that launched this
+	 * session host. The lifecycle request carries it instead of the host environment,
+	 * so reuse must compare the incumbent broker against this provider.
+	 */
+	verifiedHostSessionStorageModule?: string;
 }
 
 const BROKER_PUBLICATION_TIMEOUT_MS = 15_000;
@@ -865,6 +906,123 @@ function trustedBrokerTestSignalDirectory(
 		accepted = trusted;
 	}
 	return accepted;
+}
+
+/**
+ * The host session storage module path from operator configuration only. A value a project
+ * dotenv supplied is rejected; an incomplete snapshot cannot prove provenance, so starting
+ * the broker with a configured module fails instead of silently dropping it and falling back
+ * to plaintext file storage. Provenance is checked under the original key spelling (POSIX
+ * environment names are case-sensitive) before the accepted value is normalized.
+ */
+function hasConfiguredHostSessionStorageModule(environment: NodeJS.ProcessEnv): boolean {
+	for (const name of Object.keys(environment)) {
+		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		if (environment[name]) return true;
+	}
+	return false;
+}
+
+function hostSessionStorageModuleRejectionMarkers(environment: NodeJS.ProcessEnv): string[] {
+	const markers: string[] = [];
+	for (const name of Object.keys(environment)) {
+		if (canonicalEnvKey(name) === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV && environment[name]) markers.push(name);
+	}
+	return markers;
+}
+
+function hasTrustedHostSessionStorageModuleRejection(
+	environment: NodeJS.ProcessEnv,
+	snapshots: readonly ProjectEnvSnapshot[],
+	markers: readonly string[],
+): boolean {
+	for (const marker of markers) {
+		let trustedValue: string | undefined;
+		let rejected = false;
+		for (const snapshot of snapshots) {
+			const trusted = trustedCoordinatorEnv(marker, environment, snapshot);
+			if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) {
+				rejected = true;
+				break;
+			}
+			trustedValue = trusted;
+		}
+		if (!rejected && trustedValue !== undefined) return true;
+	}
+	return false;
+}
+
+function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
+	specifier?: string;
+	rejected: boolean;
+} {
+	let snapshots: readonly ProjectEnvSnapshot[] | undefined;
+	const getSnapshots = (): readonly ProjectEnvSnapshot[] => {
+		snapshots ??= brokerSignalSnapshots();
+		if (snapshots.some(snapshot => snapshot.incomplete))
+			throw new Error("Host session storage module provenance is incomplete; refusing to start the SDK broker.");
+		return snapshots;
+	};
+	// process.env is sanitized by the startup env module: any canonical marker there came from
+	// the launcher or from scrubbing a rejected operator module. Other launch environments must
+	// prove the marker was not supplied by a project dotenv.
+	if (hostSessionStorageModuleRejectionMarkers(process.env).length > 0) return { rejected: true };
+	const environmentMarkers = hostSessionStorageModuleRejectionMarkers(environment);
+	if (
+		environmentMarkers.length > 0 &&
+		hasTrustedHostSessionStorageModuleRejection(environment, getSnapshots(), environmentMarkers)
+	)
+		return { rejected: true };
+	const candidates: Array<{ name: string; value: string }> = [];
+	for (const name of Object.keys(environment)) {
+		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		const value = environment[name];
+		if (value) candidates.push({ name, value });
+	}
+	if (candidates.length === 0) return { rejected: false };
+	const trustedValues = new Set<string>();
+	for (const candidate of candidates) {
+		let trustedValue: string | undefined;
+		let rejected = false;
+		for (const snapshot of getSnapshots()) {
+			const trusted = trustedCoordinatorEnv(candidate.name, environment, snapshot);
+			if (trusted === undefined || (trustedValue !== undefined && trustedValue !== trusted)) {
+				rejected = true;
+				break;
+			}
+			trustedValue = trusted;
+		}
+		if (!rejected && trustedValue !== undefined)
+			trustedValues.add(normalizeHostSessionStorageModuleSpecifier(trustedValue));
+	}
+	if (trustedValues.size === 0) return { rejected: true };
+	if (trustedValues.size > 1)
+		throw new Error("Host session storage module configuration is ambiguous; refusing to start the SDK broker.");
+	return { specifier: [...trustedValues][0], rejected: false };
+}
+
+function brokerSpawnBaseEnvironment(command: SdkInternalSpawnCommand, override?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const named = override ?? defaultBrokerLaunchEnvironment?.environment;
+	return sdkInternalEnvironment(
+		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
+		command.kind === "bun-source",
+	);
+}
+
+function hostSessionStorageExpectation(settings: EnsureBrokerSettings): BrokerHostSessionStorageExpectation {
+	if (settings.verifiedHostSessionStorageModule !== undefined)
+		return { specifier: settings.verifiedHostSessionStorageModule, rejected: false };
+	if (settings.env === undefined) {
+		// In-process readers resolve the store through `brokerLaunchEnvironment` first, so a
+		// launch environment set by the application demands the same store from a reused broker
+		// even when the broker spawn filter later drops the module.
+		const configured = resolveConfiguredHostSessionStorageModule();
+		if (configured.kind === "trusted") return { specifier: configured.specifier, rejected: false };
+		if (configured.kind === "rejected") return { rejected: true };
+		if (configured.kind === "unset") return { rejected: false };
+	}
+	const command = resolveSdkInternalSpawnCommand("broker-internal");
+	return hostSessionStorageModuleLaunchState(brokerSpawnBaseEnvironment(command, settings.env));
 }
 
 /** Drop a project-dotenv signal directory. Keep a trusted directory as the value that was accepted. */
@@ -1430,9 +1588,13 @@ function registerBrokerOwner(
 	owners.set(agentDir, owner);
 	return owner;
 }
-interface BrokerLaunchEnvironmentConfig {
+interface BrokerSpawnLaunchEnvironment {
 	environment: NodeJS.ProcessEnv;
 	provenance: ProjectEnvLaunchProvenance;
+}
+
+interface BrokerLaunchEnvironmentConfig extends BrokerSpawnLaunchEnvironment {
+	hostStorageModuleRejected: boolean;
 }
 
 /** The environment a broker this process launches starts from, when the caller passes none. */
@@ -1449,25 +1611,31 @@ let defaultBrokerLaunchEnvironment: BrokerLaunchEnvironmentConfig | undefined;
 export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
 	if (environment === undefined) {
 		defaultBrokerLaunchEnvironment = undefined;
+		setBrokerLaunchHostSessionStorageEnvironment(undefined);
 		return;
 	}
 	const provenance = projectEnvLaunchProvenance(environment, "startup");
-	defaultBrokerLaunchEnvironment = {
-		environment: withoutProjectEnv(
-			environment,
-			process.platform,
-			"startup",
-			environment,
-			provenance.kind === "filtered"
-				? {
-						dirs: provenance.dirs,
-						skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
-						declarations: provenance.declarations,
-					}
-				: undefined,
-		),
-		provenance,
-	};
+	const filtered = withoutProjectEnv(
+		environment,
+		process.platform,
+		"startup",
+		environment,
+		provenance.kind === "filtered"
+			? {
+					dirs: provenance.dirs,
+					skippedAutoloadMode: provenance.skippedAutoloadMode ?? null,
+					declarations: provenance.declarations,
+				}
+			: undefined,
+	);
+	// A nonempty host-store module the embedding snapshot configured must not silently
+	// disappear when project dotenv filtering removes it; preserve it as a trusted rejection
+	// so the broker and session hosts fail closed instead of falling back to file storage.
+	const hostStorageModuleRejected =
+		hasConfiguredHostSessionStorageModule(environment) && !hasConfiguredHostSessionStorageModule(filtered);
+	if (hostStorageModuleRejected) filtered[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
+	defaultBrokerLaunchEnvironment = { environment: filtered, provenance, hostStorageModuleRejected };
+	setBrokerLaunchHostSessionStorageEnvironment(filtered, { rejected: hostStorageModuleRejected });
 }
 
 /**
@@ -1498,16 +1666,13 @@ export function brokerWorkingDirectory(command: SdkInternalSpawnCommand, agentDi
 function brokerSpawnLaunch(
 	command: SdkInternalSpawnCommand,
 	override?: NodeJS.ProcessEnv,
-): BrokerLaunchEnvironmentConfig {
-	const named = override ?? defaultBrokerLaunchEnvironment?.environment;
+	verifiedHostSessionStorageModule?: string,
+): BrokerSpawnLaunchEnvironment {
 	const provenance: ProjectEnvLaunchProvenance =
-		override !== undefined
+		override !== undefined || verifiedHostSessionStorageModule !== undefined
 			? { kind: "trusted" }
 			: (defaultBrokerLaunchEnvironment?.provenance ?? projectEnvLaunchProvenance(command.env, "live"));
-	const environment = sdkInternalEnvironment(
-		named ? withAbsoluteAgentDir(named) : gjcChildInheritedEnv(command.env),
-		command.kind === "bun-source",
-	);
+	const environment = brokerSpawnBaseEnvironment(command, override);
 	// Master capability and owner-session markers are matched by the normalized
 	// identity-name set below, including differently-cased Windows environment keys.
 	// The broker outlives the TUI session that happened to start it. Never let
@@ -1515,8 +1680,24 @@ function brokerSpawnLaunch(
 	// the broker's process.env into unrelated session hosts. Keep user tmux
 	// configuration (for example GJC_TMUX_SESSION, GJC_TMUX_COMMAND, GJC_MOUSE,
 	// and GJC_TMUX_PROFILE) intact. Windows environment names are case-insensitive.
+	// The process-wide host storage module is preserved only from trusted operator
+	// configuration, never from a project dotenv. A configured-but-rejected module keeps
+	// explicit rejection state instead of becoming indistinguishable from unset.
+	const hostStorageModule =
+		verifiedHostSessionStorageModule !== undefined
+			? { specifier: verifiedHostSessionStorageModule, rejected: false }
+			: override === undefined && defaultBrokerLaunchEnvironment?.hostStorageModuleRejected
+				? { rejected: true }
+				: hostSessionStorageModuleLaunchState(environment);
 	for (const name of Object.keys(environment)) {
 		const normalizedName = name.toUpperCase();
+		if (
+			normalizedName === HOST_SESSION_STORAGE_MODULE_ENV ||
+			normalizedName === HOST_SESSION_STORAGE_MODULE_REJECTED_ENV
+		) {
+			delete environment[name];
+			continue;
+		}
 		if (BROKER_SESSION_ENV_PRESERVED_NAMES.has(normalizedName)) continue;
 		if (
 			BROKER_SESSION_ENV_NAMES.has(normalizedName) ||
@@ -1524,6 +1705,9 @@ function brokerSpawnLaunch(
 		)
 			delete environment[name];
 	}
+	if (hostStorageModule.specifier !== undefined)
+		environment[HOST_SESSION_STORAGE_MODULE_ENV] = hostStorageModule.specifier;
+	if (hostStorageModule.rejected) environment[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
 	scrubUntrustedBrokerTestSignalDirectory(environment);
 	return { environment, provenance };
 }
@@ -1677,9 +1861,10 @@ export async function reconcileBrokerGenerationForStartup(
 	settings: EnsureBrokerSettings,
 	deadline = Number.POSITIVE_INFINITY,
 ): Promise<BrokerDiscovery | undefined> {
+	const expectedHostStorage = hostSessionStorageExpectation(settings);
 	const current = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 	if (!current) return undefined;
-	if (await isBrokerReusable(current)) return current;
+	if (await isBrokerReusable(current, expectedHostStorage)) return current;
 	await assertNoActiveRestart(settings.agentDir);
 	await retireUnusableBroker(current, settings, deadline);
 	// Legacy doctors can publish during shutdown without taking this fence.
@@ -1687,7 +1872,7 @@ export async function reconcileBrokerGenerationForStartup(
 	await assertNoActiveRestart(settings.agentDir);
 	await emitBrokerStartupTestSignal("retirement-finished");
 	const replacement = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
-	return replacement && (await isBrokerReusable(replacement)) ? replacement : undefined;
+	return replacement && (await isBrokerReusable(replacement, expectedHostStorage)) ? replacement : undefined;
 }
 function createFixtureLeaseFromChild(child: ChildProcess, terminate: () => Promise<void>): ExactFixtureBrokerLease {
 	let termination: Promise<void> | undefined;
@@ -1752,10 +1937,11 @@ async function ensureBrokerOnce(
 	)
 		throw new Error("broker_restart_in_progress");
 	if (initiator === "fixture-lease" && (priorOwner || existing)) throw fixtureLeaseUnavailable();
+	const expectedHostStorage = hostSessionStorageExpectation(settings);
 	if (priorOwner) {
 		// A retained cleanup failure fences every discovery record. Only a ready
 		// record bound to this exact child incarnation may be reused.
-		if (priorOwner.canReuse(existing) && (await isBrokerReusable(existing)))
+		if (priorOwner.canReuse(existing) && (await isBrokerReusable(existing, expectedHostStorage)))
 			return { kind: "prior-local-owner", discovery: existing!, owner: priorOwner };
 		await priorOwner.stop();
 		const discoveredAfterCleanup = await readBrokerDiscoveryBeforeDeadline(
@@ -1763,11 +1949,12 @@ async function ensureBrokerOnce(
 			settings.heartbeatTtlMs,
 			initialDiscoveryDeadline,
 		);
-		if (discoveredAfterCleanup && (await isBrokerReusable(discoveredAfterCleanup)))
+		if (discoveredAfterCleanup && (await isBrokerReusable(discoveredAfterCleanup, expectedHostStorage)))
 			return { kind: "external-discovery", discovery: discoveredAfterCleanup };
 		// Unusable-incumbent retirement is serialized under the spawn lock below.
 	} else if (existing) {
-		if (await isBrokerReusable(existing)) return { kind: "external-discovery", discovery: existing };
+		if (await isBrokerReusable(existing, expectedHostStorage))
+			return { kind: "external-discovery", discovery: existing };
 		// Unusable-incumbent retirement is serialized under the spawn lock below.
 	}
 
@@ -1793,7 +1980,7 @@ async function ensureBrokerOnce(
 		// that finished between our first read and the lock acquisition.
 		const observed = await readBrokerDiscoveryBeforeDeadline(settings.agentDir, settings.heartbeatTtlMs, deadline);
 		const discoveredUnderLock =
-			observed && !(await isBrokerReusable(observed))
+			observed && !(await isBrokerReusable(observed, expectedHostStorage))
 				? await withBrokerStartupLock(
 						settings.agentDir,
 						fenceDeadline => reconcileBrokerGenerationForStartup(settings, fenceDeadline),
@@ -1813,7 +2000,7 @@ async function ensureBrokerOnce(
 		// Generate a nonce to bind refusal records to this specific spawn attempt,
 		// preventing false attribution from foreign brokers with colliding PIDs.
 		const spawnAttemptNonce = (await import("node:crypto")).randomUUID();
-		const launch = brokerSpawnLaunch(command, settings.env);
+		const launch = brokerSpawnLaunch(command, settings.env, settings.verifiedHostSessionStorageModule);
 		const brokerArgs = [...command.args, "--agent-dir", settings.agentDir, BROKER_LAUNCH_ENV_PROVENANCE_STDIN_FLAG];
 		const env = launch.environment;
 		const cwd = brokerWorkingDirectory(command, settings.agentDir);
@@ -1896,7 +2083,7 @@ async function ensureBrokerOnce(
 					settings.heartbeatTtlMs,
 					deadline,
 				);
-				if (!discovered || !(await isBrokerReusable(discovered))) return undefined;
+				if (!discovered || !(await isBrokerReusable(discovered, expectedHostStorage))) return undefined;
 				if (
 					childIncarnation === undefined &&
 					realBrokerPid !== undefined &&
@@ -2047,7 +2234,7 @@ async function ensureBrokerOnce(
 						settings.heartbeatTtlMs,
 						recoveryDeadline,
 					);
-					if (incumbent && (await isBrokerReusable(incumbent))) {
+					if (incumbent && (await isBrokerReusable(incumbent, expectedHostStorage))) {
 						await owner.stop();
 						return { kind: "external-discovery", discovery: incumbent };
 					}
@@ -2158,8 +2345,9 @@ export function isBrokerAttachOnly(env: NodeJS.ProcessEnv = process.env): boolea
 }
 
 async function attachExistingBroker(settings: EnsureBrokerSettings): Promise<BrokerDiscovery> {
+	const expectedHostStorage = hostSessionStorageExpectation(settings);
 	const discovery = await readBrokerDiscovery(settings.agentDir, settings.heartbeatTtlMs);
-	if (discovery && (await isBrokerReusable(discovery))) return discovery;
+	if (discovery && (await isBrokerReusable(discovery, expectedHostStorage))) return discovery;
 	throw new SdkClientError(
 		"broker_unavailable",
 		`SDK broker is not running and ${SDK_BROKER_AUTOSTART_ENV}=0 forbids starting one.`,

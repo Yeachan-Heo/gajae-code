@@ -1,0 +1,836 @@
+/**
+ * A real broker `session.resume` of a transcript that exists only in a host-supplied session
+ * store. The broker must admit the saved session through that store (the filesystem inventory
+ * cannot see it), launch a real session host that resumes from it, and refuse when the
+ * configured store cannot load. No transcript exists under the managed sessions directory.
+ */
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { Broker } from "../src/sdk/broker/broker";
+import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { ensureBroker, isBrokerReusable, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
+import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
+import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
+import { runTail } from "../src/sdk/cli/session-cli";
+import { SdkClient } from "../src/sdk/client";
+import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
+import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "../src/session/session-storage";
+import { createSessionStorage } from "./fixtures/host-session-vault-module";
+
+const cleanups: Array<() => Promise<void>> = [];
+
+async function waitUntil(check: () => Promise<boolean>, timeoutMs = 60_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await check()) return;
+		await Bun.sleep(100);
+	}
+	throw new Error("Timed out waiting for the prompt turn");
+}
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+const ENV = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+const cli = path.resolve(import.meta.dir, "../src/cli.ts");
+const ABSENT_ID = "00000000-0000-4000-8000-000000000000";
+
+async function fixture(moduleFile: string) {
+	const created = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-"));
+	const root = await fs.realpath(created);
+	const agentDir = path.join(root, "agent");
+	const vault = path.join(root, "vault");
+	await fs.mkdir(vault, { recursive: true });
+	const previous = Object.fromEntries(ENV.map(name => [name, process.env[name]]));
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = moduleFile;
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = path.join(agentDir, "sessions");
+	const broker = new Broker({ agentDir });
+	await broker.start();
+	cleanups.push(async () => {
+		setLifecycleCommandResolverForTest(broker, undefined);
+		await broker.stop();
+		for (const name of ENV) {
+			if (previous[name] === undefined) delete process.env[name];
+			else process.env[name] = previous[name];
+		}
+		// Windows keeps the dir busy briefly while a stopped host process exits.
+		await fs.rm(created, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+	});
+	return { root, agentDir, vault, broker };
+}
+
+async function saveWithStorage(root: string, agentDir: string, text: string, storage: SessionStorage) {
+	const saved = SessionManager.create(
+		root,
+		SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+		storage,
+	);
+	saved.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+	saved.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: `reply to ${text}` }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+	await saved.ensureOnDisk();
+	await saved.flush();
+	const sessionId = saved.getSessionId();
+	const sessionPath = saved.getSessionFile();
+	await saved.close();
+	if (!sessionPath) throw new Error("Expected a session path");
+	return { storage, sessionId, sessionPath };
+}
+
+/** Write one saved session through the vault store, as the application that owns the store does. */
+async function saveThroughStore(root: string, agentDir: string, text: string) {
+	return saveWithStorage(root, agentDir, text, createSessionStorage());
+}
+
+describe("broker session.resume with a host-supplied session store", () => {
+	it("admits and resumes a transcript that exists only in the store", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "vaulted hello");
+
+		// Nothing sits at the managed path or anywhere else in the workspace; the vault holds it.
+		await expect(fs.stat(sessionPath)).rejects.toThrow();
+		const files = (await fs.readdir(root, { recursive: true }))
+			.map(file => file.replaceAll("\\", "/"))
+			.filter(file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"));
+		expect(files.every(file => file.startsWith("vault/"))).toBe(true);
+		const stored = files.filter(file => file.startsWith("vault/"));
+		expect(stored.length).toBe(1);
+		expect(await fs.readFile(path.join(root, stored[0]!), "utf8")).toContain("vaulted hello");
+		expect(vault).toBe(path.join(root, "vault"));
+
+		// Cold discovery: session.list resolves the store-only transcript by id, with no plaintext mirror.
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		expect(listed).toMatchObject({ ok: true, result: { savedSession: { id: sessionId, path: sessionPath } } });
+		const unknown = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: ABSENT_ID });
+		expect(unknown).toMatchObject({ ok: true, result: { savedSessionOmission: { reason: "candidate_not_found" } } });
+		const foreign = await broker.handleRequest("session.list", {
+			cwd: path.join(root, "other"),
+			resolveSessionId: sessionId,
+		});
+		expect(foreign).toMatchObject({ ok: true, result: { savedSessionOmission: { reason: "candidate_not_found" } } });
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"vault-resume",
+		);
+		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+		// The saved messages still read back through the store after a real host opened it.
+		expect(storage.readTextSync(sessionPath)).toContain("vaulted hello");
+		// Stop the resumed host so Windows releases its handles on the workspace before cleanup.
+		expect((await broker.handleRequest("session.close", { sessionId }, "vault-resume-close")).ok).toBe(true);
+	}, 90_000);
+
+	it("refuses a host-store resume whose confined transcript metadata cannot be read", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "confined sealed");
+		storage.writeTextSync(
+			sessionPath,
+			`${JSON.stringify({
+				type: "session",
+				version: 6,
+				id: sessionId,
+				timestamp: new Date().toISOString(),
+				cwd: root,
+				filesystemScope: "cwd",
+			})}\n`,
+		);
+		const previousDeny = process.env.GJC_TEST_VAULT_DENY_METADATA_READ;
+		process.env.GJC_TEST_VAULT_DENY_METADATA_READ = "1";
+		const resolver = vi.fn(() => {
+			throw new Error("synthetic spawn stop");
+		});
+		setLifecycleCommandResolverForTest(broker, resolver);
+		try {
+			const response = await broker.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath },
+				"confined-metadata-failure-resume",
+			);
+			expect(response).toEqual({
+				ok: false,
+				error: { code: "confined_host_refused", message: CONFINE_LIFECYCLE_HOST_ERROR },
+			});
+			expect(resolver).not.toHaveBeenCalled();
+		} finally {
+			if (previousDeny === undefined) delete process.env.GJC_TEST_VAULT_DENY_METADATA_READ;
+			else process.env.GJC_TEST_VAULT_DENY_METADATA_READ = previousDeny;
+		}
+	}, 15_000);
+
+	it("admits a host-store resume when a stale confined file shares the transcript path", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "host transcript wins");
+		await fs.mkdir(path.dirname(sessionPath), { recursive: true });
+		await fs.writeFile(
+			sessionPath,
+			`${JSON.stringify({
+				type: "session",
+				version: 6,
+				id: "stale-confined",
+				timestamp: new Date().toISOString(),
+				cwd: root,
+				filesystemScope: "cwd",
+			})}\n`,
+		);
+		expect(await SessionManager.isConfinedTranscriptHeader(sessionPath)).toBe(true);
+		expect(await SessionManager.isConfinedTranscriptHeader(sessionPath, createSessionStorage())).toBe(false);
+		const resolver = vi.fn(() => {
+			throw new Error("synthetic spawn stop");
+		});
+		setLifecycleCommandResolverForTest(broker, resolver);
+		const response = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath },
+			"stale-confined-file-resume",
+		);
+		expect(response).toMatchObject({ ok: false, error: { code: "spawn_failed" } });
+		expect(resolver).toHaveBeenCalled();
+	}, 15_000);
+
+	it("keeps a broker-verified store when the target project's dotenv declares the same or dynamic module", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		for (const [index, declaration] of [
+			`${HOST_SESSION_STORAGE_MODULE_ENV}=${vaultModule}`,
+			`${HOST_SESSION_STORAGE_MODULE_ENV}=$GJC_TEST_VAULT_MODULE`,
+		].entries()) {
+			await fs.writeFile(path.join(root, ".env"), `${declaration}\n`);
+			const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, `dotenv ${index}`);
+			const resumed = await broker.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+				`dotenv-resume-${index}`,
+			);
+			expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+			expect((await broker.handleRequest("session.close", { sessionId }, `dotenv-close-${index}`)).ok).toBe(true);
+		}
+	}, 120_000);
+
+	it("loads a store from the broker launch environment for host launch and offline tail", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const launchEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+		// Bun's test runner sets NODE_ENV after launch, so it cannot be part of an
+		// accounted startup snapshot; the module stays live only while it is captured.
+		delete launchEnv.NODE_ENV;
+		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+		setBrokerLaunchEnvironment(launchEnv);
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		cleanups.push(async () => {
+			setBrokerLaunchEnvironment(undefined);
+		});
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "launch env only");
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"launch-env-resume",
+		);
+		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+		expect((await broker.handleRequest("session.close", { sessionId }, "launch-env-close")).ok).toBe(true);
+		const tailPrevious = process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT;
+		process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT = "1";
+		try {
+			const tail = await runTail(root, agentDir, sessionId, {});
+			expect(tail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
+			expect(JSON.stringify(tail)).toContain("launch env only");
+		} finally {
+			if (tailPrevious === undefined) delete process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT;
+			else process.env.GJC_TEST_VAULT_DENY_TAIL_SNAPSHOT = tailPrevious;
+		}
+		const noRangePrevious = process.env.GJC_TEST_VAULT_NO_RANGE_READ;
+		process.env.GJC_TEST_VAULT_NO_RANGE_READ = "1";
+		try {
+			const fallbackTail = await runTail(root, agentDir, sessionId, {});
+			expect(fallbackTail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
+			expect(JSON.stringify(fallbackTail)).toContain("launch env only");
+		} finally {
+			if (noRangePrevious === undefined) delete process.env.GJC_TEST_VAULT_NO_RANGE_READ;
+			else process.env.GJC_TEST_VAULT_NO_RANGE_READ = noRangePrevious;
+		}
+	}, 120_000);
+
+	it("deletes a host-store transcript through session.delete with durable cleanup replay", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "delete me");
+		const marker = path.join(root, "fail-delete-once");
+		await fs.writeFile(marker, "1");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+		try {
+			const pending = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				"vault-delete-replay",
+			);
+			expect(pending).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+			});
+			expect(storage.existsSync(sessionPath)).toBe(true);
+			const completed = await broker.handleRequest("session.delete", { sessionId }, "vault-delete-replay");
+			expect(completed).toMatchObject({ ok: true, result: { sessionId } });
+			expect(storage.existsSync(sessionPath)).toBe(false);
+			expect(await broker.handleRequest("session.delete", { sessionId }, "vault-delete-replay")).toMatchObject({
+				ok: true,
+				result: { sessionId },
+			});
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		expect(listed).toMatchObject({ ok: true, result: { savedSessionOmission: { reason: "candidate_not_found" } } });
+		const onDisk = (await fs.readdir(root, { recursive: true }))
+			.map(file => file.replaceAll("\\", "/"))
+			.filter(file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"));
+		expect(onDisk).toEqual([]);
+	});
+
+	it("deletes a host-store artifact tree with its transcript", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "delete artifacts");
+		const logicalRoot = path.join(agentDir, "sessions");
+		const physicalTranscript = path.join(vault, path.relative(logicalRoot, sessionPath));
+		const physicalArtifacts = physicalTranscript.slice(0, -6);
+		await fs.mkdir(physicalArtifacts, { recursive: true });
+		await fs.writeFile(path.join(physicalArtifacts, "artifact.txt"), "vault artifact payload");
+		const key = "vault-delete-artifacts";
+		let completed = false;
+		let lastResponse: unknown;
+		for (let attempt = 0; attempt < 4; attempt++) {
+			const response = await broker.handleRequest(
+				"session.delete",
+				attempt === 0 ? { sessionId, sessionPath, cwd: root, target: { path: root } } : { sessionId },
+				key,
+			);
+			lastResponse = response;
+			if (response.ok) {
+				completed = true;
+				break;
+			}
+			expect(response).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+			});
+		}
+		if (!completed) throw new Error(`did not converge: ${JSON.stringify(lastResponse)}`);
+		expect(storage.existsSync(sessionPath)).toBe(false);
+		expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+		expect(await fs.stat(physicalArtifacts).catch(() => null)).toBeNull();
+		expect(await fs.stat(`${physicalArtifacts}.removing`).catch(() => null)).toBeNull();
+	});
+
+	it("replays host-store artifact-tree authority after a detach-before-removal crash", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "crash detach artifacts");
+		const logicalRoot = path.join(agentDir, "sessions");
+		const physicalTranscript = path.join(vault, path.relative(logicalRoot, sessionPath));
+		const physicalArtifacts = physicalTranscript.slice(0, -6);
+		await fs.mkdir(physicalArtifacts, { recursive: true });
+		await fs.writeFile(path.join(physicalArtifacts, "artifact.txt"), "vault crash payload");
+		const marker = path.join(root, "fail-after-artifact-detach");
+		await fs.writeFile(marker, "1");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER;
+		process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER = marker;
+		const key = "vault-delete-artifact-detach-crash";
+		try {
+			const crashed = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				key,
+			);
+			expect(crashed).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+			});
+			expect(storage.existsSync(sessionPath)).toBe(true);
+			expect(await fs.stat(physicalArtifacts).catch(() => null)).toBeNull();
+			let completed = false;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				const response = await broker.handleRequest("session.delete", { sessionId }, key);
+				if (response.ok) {
+					completed = true;
+					break;
+				}
+				expect(response).toMatchObject({
+					ok: false,
+					error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+				});
+			}
+			expect(completed).toBe(true);
+			expect(storage.existsSync(sessionPath)).toBe(false);
+			expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+			expect(await fs.stat(`${physicalArtifacts}.removing`).catch(() => null)).toBeNull();
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER = previousMarker;
+		}
+	});
+
+	it("replays an exchange-crash quarantine under durable host-store transcript identity", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const marker = path.join(root, "fail-delete-exchange-crash");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		const logicalRoot = path.join(agentDir, "sessions");
+		const toPhysical = (value: string) => path.join(vault, path.relative(logicalRoot, value));
+		try {
+			for (const scrubbed of [false, true]) {
+				const { storage, sessionId, sessionPath } = await saveThroughStore(
+					root,
+					agentDir,
+					`exchange crash ${scrubbed}`,
+				);
+				await fs.writeFile(marker, "1");
+				process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+				const key = `vault-delete-exchange-crash-${scrubbed}`;
+				const pending = (await broker.handleRequest(
+					"session.delete",
+					{ sessionId, sessionPath, cwd: root, target: { path: root } },
+					key,
+				)) as {
+					ok: false;
+					error: { code: string; cleanup?: { hostStorage?: boolean; plannedTranscriptPath?: string } };
+				};
+				expect(pending).toMatchObject({
+					ok: false,
+					error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+				});
+				const plannedTranscriptPath = pending.error.cleanup?.plannedTranscriptPath;
+				if (!plannedTranscriptPath) throw new Error("Expected a persisted planned transcript quarantine");
+				const physicalTranscript = toPhysical(sessionPath);
+				const physicalPlanned = toPhysical(plannedTranscriptPath);
+				await fs.rename(physicalTranscript, physicalPlanned);
+				await fs.writeFile(physicalTranscript, "", { mode: 0o600 });
+				if (scrubbed) await fs.truncate(physicalPlanned, 0);
+				const completed = await broker.handleRequest("session.delete", { sessionId }, key);
+				expect(completed).toMatchObject({ ok: true, result: { sessionId } });
+				expect(storage.existsSync(sessionPath)).toBe(false);
+				expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+				expect(await fs.stat(physicalPlanned).catch(() => null)).toBeNull();
+			}
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+	});
+
+	it("keeps a possible successor pending during exchange-crash host-store replay", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const marker = path.join(root, "fail-delete-exchange-successor");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		const logicalRoot = path.join(agentDir, "sessions");
+		const toPhysical = (value: string) => path.join(vault, path.relative(logicalRoot, value));
+		try {
+			const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "exchange successor");
+			await fs.writeFile(marker, "1");
+			process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+			const key = "vault-delete-exchange-successor";
+			const pending = (await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				key,
+			)) as {
+				ok: false;
+				error: { code: string; cleanup?: { plannedTranscriptPath?: string } };
+			};
+			const plannedTranscriptPath = pending.error.cleanup?.plannedTranscriptPath;
+			if (!plannedTranscriptPath) throw new Error("Expected a persisted planned transcript quarantine");
+			const physicalTranscript = toPhysical(sessionPath);
+			const physicalPlanned = toPhysical(plannedTranscriptPath);
+			await fs.rename(physicalTranscript, physicalPlanned);
+			await fs.writeFile(physicalTranscript, "live successor", { mode: 0o600 });
+			const retried = await broker.handleRequest("session.delete", { sessionId }, key);
+			expect(retried).toMatchObject({
+				ok: false,
+				error: { code: "cleanup_pending", cleanup: { retainedTranscriptSuccessorPath: sessionPath } },
+			});
+			expect(storage.readTextSync(sessionPath)).toBe("live successor");
+			expect(await fs.stat(physicalPlanned).catch(() => null)).toBeNull();
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+	});
+
+	it("refuses host-store deletion when the store lacks verified deletion", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "not deletable");
+		const previous = process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE;
+		process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE = "1";
+		try {
+			const response = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				"vault-delete-unsupported",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(storage.existsSync(sessionPath)).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE;
+			else process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE = previous;
+		}
+	});
+
+	it("rejects a broker resume identity with matching digest but changed inode", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "identity bound");
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		const identity = (listed as { result?: { savedSession?: { identity?: Record<string, unknown> } } }).result
+			?.savedSession?.identity;
+		if (!identity) throw new Error("Expected saved session identity");
+		const tampered = { ...identity, ino: (BigInt(String(identity.ino)) + 1n).toString() };
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, sessionIdentity: tampered },
+			"tampered-identity",
+		);
+		expect(resumed).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	});
+
+	it("admits a host-store transcript through a symlink alias of the workspace", async () => {
+		if (process.platform === "win32") return;
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const alias = path.join(root, "workspace-alias");
+		await fs.symlink(root, alias, "dir");
+		const { sessionId, sessionPath } = await saveThroughStore(alias, agentDir, "alias hello");
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		expect(listed).toMatchObject({ ok: true, result: { savedSession: { id: sessionId, path: sessionPath } } });
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"alias-resume",
+		);
+		expect(resumed).toMatchObject({ ok: true, result: { sessionId } });
+		expect((await broker.handleRequest("session.close", { sessionId }, "alias-close")).ok).toBe(true);
+	}, 90_000);
+
+	it("persists a broker-created host session through the store and resumes it by id", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const answer = "vault provider answer";
+		const provider = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				const { pathname } = new URL(request.url);
+				if (request.method === "GET" && pathname === "/v1/models")
+					return Response.json({ data: [{ id: "fixture-model" }] });
+				if (request.method !== "POST" || pathname !== "/v1/chat/completions")
+					return new Response("Not found", { status: 404 });
+				const chunk = (delta: Record<string, unknown>, finish: string | null) =>
+					`data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 1, model: "fixture-model", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+				return new Response(
+					`${chunk({ role: "assistant", content: answer }, null)}${chunk({}, "stop")}data: [DONE]\n\n`,
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		});
+		cleanups.push(async () => {
+			await provider.stop(true);
+		});
+		await fs.mkdir(agentDir, { recursive: true });
+		await fs.writeFile(
+			path.join(agentDir, "models.yml"),
+			`providers:\n  fixture:\n    baseUrl: http://127.0.0.1:${provider.port}/v1\n    apiKey: fixture-key\n    api: openai-completions\n    models:\n      - id: fixture-model\n        name: Fixture Model\n        contextWindow: 32768\n        maxTokens: 4096\n`,
+		);
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		const created = await broker.handleRequest(
+			"session.create",
+			{ cwd: root, modelId: "fixture/fixture-model", readinessTimeoutMs: 60_000 },
+			"vault-create",
+		);
+		if (!created.ok) throw new Error(created.error.message);
+		const { sessionId, endpoint } = created.result as { sessionId: string; endpoint: { url: string; token: string } };
+		const first = await SdkClient.connect(endpoint.url, endpoint.token, { timeoutMs: 30_000, reconnectAttempts: 0 });
+		try {
+			await first.control("turn.prompt", { text: "vault write probe", clientRef: "vault-probe" });
+			await waitUntil(async () => {
+				const r = (await first.query("turn.result", { kind: "prompt", clientRef: "vault-probe" })) as {
+					result?: { status?: string };
+				};
+				return r.result?.status === "terminal_ok";
+			});
+		} finally {
+			await first.close();
+		}
+		expect((await broker.handleRequest("session.close", { sessionId }, "vault-close")).ok).toBe(true);
+
+		// The host wrote through the vault; no plaintext transcript sits under the managed path.
+		// Broker bookkeeping lives under agent/sdk and is not a session transcript.
+		const transcripts = (await fs.readdir(root, { recursive: true }))
+			.map(file => file.replaceAll("\\", "/"))
+			.filter(file => file.endsWith(".jsonl") && !file.startsWith("agent/sdk/"));
+		expect(transcripts.length).toBeGreaterThan(0);
+		expect(transcripts.every(file => file.startsWith("vault/"))).toBe(true);
+		expect(vault).toBe(path.join(root, "vault"));
+
+		const listed = await broker.handleRequest("session.list", { cwd: root, resolveSessionId: sessionId });
+		const saved = (listed as { result?: { savedSession?: { path?: string; identity?: unknown } } }).result
+			?.savedSession;
+		const savedPath = saved?.path;
+		if (!savedPath) throw new Error(`session.list did not resolve the saved session: ${JSON.stringify(listed)}`);
+		const resumed = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath: savedPath, readinessTimeoutMs: 60_000 },
+			"vault-resume-created",
+		);
+		if (!resumed.ok) throw new Error(resumed.error.message);
+		const reattached = await broker.handleRequest(
+			"session.resume",
+			{
+				cwd: root,
+				sessionId,
+				sessionPath: savedPath,
+				...(saved.identity === undefined ? {} : { sessionIdentity: saved.identity }),
+				readinessTimeoutMs: 60_000,
+			},
+			"vault-resume-reattach",
+		);
+		expect(reattached).toMatchObject({ ok: true, result: { sessionId, reused: true } });
+		const reopenedEndpoint = (resumed.result as { endpoint: { url: string; token: string } }).endpoint;
+		const second = await SdkClient.connect(reopenedEndpoint.url, reopenedEndpoint.token, {
+			timeoutMs: 30_000,
+			reconnectAttempts: 0,
+		});
+		try {
+			const transcript = JSON.stringify(await second.query("transcript.list"));
+			expect(transcript).toContain("vault write probe");
+			expect(transcript).toContain(answer);
+		} finally {
+			await second.close();
+			expect((await broker.handleRequest("session.close", { sessionId }, "vault-reopened-close")).ok).toBe(true);
+		}
+		const tail = await runTail(root, agentDir, sessionId, {});
+		expect(tail).toMatchObject({ ok: true, result: { source: "offline", terminal: true } });
+		const tailText = JSON.stringify(tail);
+		expect(tailText).toContain("vault write probe");
+		expect(tailText).toContain(answer);
+	}, 180_000);
+
+	it("refuses a path outside the store scope, a foreign session id and another workspace", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "scope");
+		expect(
+			await broker.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath: path.join(root, "x.jsonl") },
+				"outside",
+			),
+		).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+		expect(
+			await broker.handleRequest("session.resume", { cwd: root, sessionId: ABSENT_ID, sessionPath }, "wrong-id"),
+		).toMatchObject({ ok: false });
+		expect(
+			await broker.handleRequest(
+				"session.resume",
+				{ cwd: path.join(root, "other"), sessionId, sessionPath },
+				"other-cwd",
+			),
+		).toMatchObject({ ok: false });
+	});
+
+	it("fails closed when the configured store cannot load", async () => {
+		const { root, agentDir, broker } = await fixture(path.join(import.meta.dir, "fixtures", "does-not-exist.ts"));
+		// A valid transcript at the managed path would satisfy the file-backed fallback, so the
+		// configured store's load failure must be reported before any fallback validation/launch.
+		const { sessionId, sessionPath } = await saveWithStorage(
+			root,
+			agentDir,
+			"file fallback transcript",
+			new FileSessionStorage(),
+		);
+		const launch = vi.fn(() => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		setLifecycleCommandResolverForTest(broker, launch);
+		const response = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath },
+			"unloadable",
+		);
+		expect(response).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid_input",
+				message: "The configured host session storage could not be loaded.",
+			},
+		});
+		expect(launch).not.toHaveBeenCalled();
+	});
+});
+
+async function shutdownPublishedBroker(agentDir: string): Promise<void> {
+	const discovery = await readBrokerDiscovery(agentDir);
+	if (!discovery) return;
+	const client = await SdkClient.connect(discovery.url, discovery.token, { timeoutMs: 2_000 });
+	try {
+		await client.global("broker.shutdown", {});
+	} finally {
+		await client.close().catch(() => undefined);
+	}
+	const deadline = Date.now() + 5_000;
+	while (Date.now() < deadline) {
+		if (discovery.pid === process.pid) {
+			const current = await readBrokerDiscovery(agentDir);
+			if (!current || current.ownerId !== discovery.ownerId) return;
+		} else {
+			const observation = observeProcessIncarnation(discovery.pid);
+			if (
+				observation.status === "absent" ||
+				(observation.status === "present" && observation.incarnation !== discovery.incarnation)
+			)
+				return;
+		}
+		await Bun.sleep(20);
+	}
+	throw new Error(`Broker ${discovery.pid} did not exit after authenticated test cleanup.`);
+}
+
+describe("broker host session storage configuration reuse", () => {
+	it("replaces a compatible broker launched without the caller's configured module", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-reuse-"));
+		const agentDir = path.join(root, "agent");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const incumbent = new Broker({ agentDir });
+		try {
+			const old = await incumbent.start();
+			expect(old.hostSessionStorageModule).toBeUndefined();
+			expect(old.hostSessionStorageRejected).toBeUndefined();
+			const env: NodeJS.ProcessEnv = {
+				...process.env,
+				[HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule,
+			};
+			delete env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const fresh = await ensureBroker({ agentDir, env });
+			expect(fresh.ownerId).not.toBe(old.ownerId);
+			expect(fresh.hostSessionStorageModule).toBe(vaultModule);
+			expect(fresh.hostSessionStorageRejected).toBeUndefined();
+			const reused = await ensureBroker({ agentDir, env });
+			expect(reused.ownerId).toBe(fresh.ownerId);
+			expect(reused.pid).toBe(fresh.pid);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
+			expect(await isBrokerReusable(fresh, { specifier: `${vaultModule}.other`, rejected: false })).toBe(false);
+			expect(await isBrokerReusable(old, { rejected: true })).toBe(false);
+			// An unset caller has no store to read a host-stored transcript with, so it must not
+			// attach to a broker launched with one; an unconfigured incumbent stays reusable.
+			expect(await isBrokerReusable(fresh, { rejected: false })).toBe(false);
+			expect(await isBrokerReusable(old, { rejected: false })).toBe(true);
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
+
+	it("reuses a broker across equivalent file URL and absolute path host-store spellings", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-spelling-"));
+		const agentDir = path.join(root, "agent");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const incumbent = new Broker({ agentDir });
+		try {
+			const old = await incumbent.start();
+			const fileUrl = pathToFileURL(vaultModule).href;
+			const byUrl: NodeJS.ProcessEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: fileUrl };
+			delete byUrl.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const fresh = await ensureBroker({ agentDir, env: byUrl });
+			expect(fresh.ownerId).not.toBe(old.ownerId);
+			expect(fresh.hostSessionStorageModule).toBe(vaultModule);
+			const byPath: NodeJS.ProcessEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+			delete byPath.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const reused = await ensureBroker({ agentDir, env: byPath });
+			expect(reused.ownerId).toBe(fresh.ownerId);
+			expect(reused.pid).toBe(fresh.pid);
+			expect(await isBrokerReusable(fresh, { specifier: fileUrl, rejected: false })).toBe(true);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, rejected: false })).toBe(true);
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
+
+	it("does not reuse a rejected broker from an unset caller", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-rejected-"));
+		const agentDir = path.join(root, "agent");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		setBrokerLaunchEnvironment(undefined);
+		process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+		const incumbent = new Broker({ agentDir });
+		try {
+			const rejected = await incumbent.start();
+			expect(rejected.hostSessionStorageModule).toBeUndefined();
+			expect(rejected.hostSessionStorageRejected).toBe(1);
+			delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			expect(await isBrokerReusable(rejected, { rejected: false })).toBe(false);
+			const fresh = await ensureBroker({ agentDir });
+			expect(fresh.ownerId).not.toBe(rejected.ownerId);
+			expect(fresh.hostSessionStorageModule).toBeUndefined();
+			expect(fresh.hostSessionStorageRejected).toBeUndefined();
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
+});

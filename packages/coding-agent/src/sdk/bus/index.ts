@@ -10319,7 +10319,12 @@ export function createNotificationsExtension(
 
 			if (agentDir) {
 				try {
-					await ensureBroker({ agentDir });
+					await ensureBroker({
+						agentDir,
+						...(lifecycleStartupCapability?.hostSessionStorageModule
+							? { verifiedHostSessionStorageModule: lifecycleStartupCapability.hostSessionStorageModule }
+							: {}),
+					});
 					throwIfLifecycleStopped();
 					const index = await new SessionIndex(agentDir).open();
 					throwIfLifecycleStopped();

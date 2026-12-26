@@ -45,6 +45,17 @@ function extractTextFromContent(content: Message["content"]): string {
 }
 
 export const SESSION_LIST_PREFIX_BYTES = 4096;
+
+/**
+ * True when a `readSessionListPrefix` result already reached EOF: fewer bytes came back
+ * than the reader budget allowed, so no transcript bytes (and no trailing header patch)
+ * can exist beyond it. UTF-8 decoding only widens a byte sequence, never narrows it, so a
+ * short result cannot be a truncated multibyte prefix.
+ */
+export function sessionListPrefixCoversFile(prefix: string, maxBytes = SESSION_LIST_PREFIX_BYTES): boolean {
+	return Buffer.byteLength(prefix) < maxBytes;
+}
+
 /**
  * Longest header line the listing reads in full when the list prefix cuts it off (a long
  * cwd or title). A longer one keeps only what the prefix shows, and no cwd.
@@ -59,6 +70,19 @@ const SESSION_LIST_HEADER_MAX_BYTES = 64 * 1024;
 const SESSION_LIST_TRAILING_PATCH_BYTES = 64 * 1024;
 const SESSION_LIST_PARALLEL_THRESHOLD = 64;
 const SESSION_LIST_MAX_WORKERS = 16;
+/**
+ * Whether storage reads the same paths through the filesystem class directly. A host store can
+ * extend FileSessionReader for the filesystem backend while overloading its methods for another
+ * namespace; method identity keeps those overloads authoritative instead of bypassing them.
+ */
+function usesFilesystemDirectReads(storage: SessionStorageReader): boolean {
+	return (
+		storage instanceof FileSessionReader &&
+		storage.readTextPrefix === FileSessionReader.prototype.readTextPrefix &&
+		storage.statSync === FileSessionReader.prototype.statSync
+	);
+}
+
 const sessionListPrefixDecoder = new TextDecoder("utf-8", { fatal: false });
 
 export async function readSessionListPrefix(
@@ -66,7 +90,7 @@ export async function readSessionListPrefix(
 	storage: SessionStorageReader,
 	buffer: Buffer,
 ): Promise<string> {
-	if (!(storage instanceof FileSessionReader)) {
+	if (!usesFilesystemDirectReads(storage)) {
 		return storage.readTextPrefix(file, buffer.byteLength);
 	}
 
@@ -79,22 +103,11 @@ export async function readSessionListPrefix(
 	}
 }
 
-export async function readSessionListTrailingPatches(
-	file: string,
-	storage: SessionStorageReader,
+async function scanSessionListTrailingPatches(
+	size: number,
 	includeStarred: boolean,
+	readChunk: (start: number, length: number) => Promise<Uint8Array>,
 ): Promise<HeaderPatchRecord["patch"][]> {
-	if (!(storage instanceof FileSessionReader)) {
-		const content = await storage.readText(file);
-		const entries = parseStoredSessionEntries(content);
-		const header = entries[0] as SessionListHeader | undefined;
-		return header?.type === "session"
-			? [{ cwd: header.cwd, title: header.title, ...(includeStarred ? { starred: header.starred } : {}) }]
-			: [];
-	}
-
-	const size = storage.statSync(file).size;
-	if (size <= SESSION_LIST_PREFIX_BYTES) return [];
 	const latest: HeaderPatchRecord["patch"] = {};
 	let position = size;
 	// Reverse-scan from EOF in fixed chunks. Stop once every requested mutable list field
@@ -109,54 +122,102 @@ export async function readSessionListTrailingPatches(
 	// read syscalls a resume costs per transcript byte.
 	let trailingFragment = Buffer.alloc(0);
 	const chunkSize = Math.min(size, SESSION_LIST_TRAILING_PATCH_BYTES);
-	const buffer = Buffer.allocUnsafe(chunkSize);
 	const headerPatchMarker = Buffer.from("header_patch");
-	const handle = await fs.open(file, "r");
-	try {
-		while (
-			position > 0 &&
-			(latest.cwd === undefined || latest.title === undefined || (includeStarred && latest.starred === undefined))
-		) {
-			const start = Math.max(0, position - chunkSize);
-			const length = position - start;
-			const { bytesRead } = await handle.read(buffer, 0, length, start);
-			const chunk = buffer.subarray(0, bytesRead);
-			// The carried fragment directly follows `chunk` in the file and never holds a
-			// newline, so the first newline of chunk + fragment is always the chunk's own.
-			const firstNewline = start > 0 ? chunk.indexOf(0x0a) : -1;
-			if (start > 0 && firstNewline === -1) {
-				trailingFragment = Buffer.concat([chunk, trailingFragment]);
-				position = start;
-				continue;
-			}
-			// Test chunk + fragment for the marker without joining them: most chunks hold
-			// none, and joining every chunk made the walk copy each transcript once more.
-			// The seam check catches a marker split between the chunk and the fragment.
-			// As before, a marker in the discarded partial first line also opens the gate.
-			if (adjacentBytesInclude(chunk, trailingFragment, headerPatchMarker)) {
-				const complete = Buffer.concat([chunk.subarray(firstNewline + 1), trailingFragment]);
-				const lines = complete.toString("utf8").split("\n");
-				for (let index = lines.length - 1; index >= 0; index--) {
-					const line = lines[index];
-					if (!line?.includes("header_patch")) continue;
-					try {
-						const record = JSON.parse(line) as StoredSessionPatchRecord;
-						if (!isHeaderPatchRecord(record)) continue;
-						if (latest.cwd === undefined && typeof record.patch.cwd === "string") latest.cwd = record.patch.cwd;
-						if (latest.title === undefined && typeof record.patch.title === "string")
-							latest.title = record.patch.title;
-						if (includeStarred && latest.starred === undefined && typeof record.patch.starred === "boolean")
-							latest.starred = record.patch.starred;
-					} catch {
-						// Ignore malformed or partial records exactly as the canonical loader does.
-					}
+	while (
+		position > 0 &&
+		(latest.cwd === undefined || latest.title === undefined || (includeStarred && latest.starred === undefined))
+	) {
+		const start = Math.max(0, position - chunkSize);
+		const length = position - start;
+		const raw = await readChunk(start, length);
+		const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+		// The carried fragment directly follows `chunk` in the file and never holds a
+		// newline, so the first newline of chunk + fragment is always the chunk's own.
+		const firstNewline = start > 0 ? chunk.indexOf(0x0a) : -1;
+		if (start > 0 && firstNewline === -1) {
+			trailingFragment = Buffer.concat([chunk, trailingFragment]);
+			position = start;
+			continue;
+		}
+		// Test chunk + fragment for the marker without joining them: most chunks hold
+		// none, and joining every chunk made the walk copy each transcript once more.
+		// The seam check catches a marker split between the chunk and the fragment.
+		// As before, a marker in the discarded partial first line also opens the gate.
+		if (adjacentBytesInclude(chunk, trailingFragment, headerPatchMarker)) {
+			const complete = Buffer.concat([chunk.subarray(firstNewline + 1), trailingFragment]);
+			const lines = complete.toString("utf8").split("\n");
+			for (let index = lines.length - 1; index >= 0; index--) {
+				const line = lines[index];
+				if (!line?.includes("header_patch")) continue;
+				try {
+					const record = JSON.parse(line) as StoredSessionPatchRecord;
+					if (!isHeaderPatchRecord(record)) continue;
+					if (latest.cwd === undefined && typeof record.patch.cwd === "string") latest.cwd = record.patch.cwd;
+					if (latest.title === undefined && typeof record.patch.title === "string")
+						latest.title = record.patch.title;
+					if (includeStarred && latest.starred === undefined && typeof record.patch.starred === "boolean")
+						latest.starred = record.patch.starred;
+				} catch {
+					// Ignore malformed or partial records exactly as the canonical loader does.
 				}
 			}
-			// Copy the partial first line out: `buffer` is overwritten by the next read.
-			if (start > 0) trailingFragment = Buffer.from(chunk.subarray(0, firstNewline));
-			position = start;
 		}
-		return latest.cwd === undefined && latest.title === undefined && latest.starred === undefined ? [] : [latest];
+		// Copy the partial first line out: `buffer` is overwritten by the next read.
+		if (start > 0) trailingFragment = Buffer.from(chunk.subarray(0, firstNewline));
+		position = start;
+	}
+	return latest.cwd === undefined && latest.title === undefined && latest.starred === undefined ? [] : [latest];
+}
+
+export async function readSessionListTrailingPatches(
+	file: string,
+	storage: SessionStorageReader,
+	includeStarred: boolean,
+): Promise<HeaderPatchRecord["patch"][]> {
+	if (!usesFilesystemDirectReads(storage)) {
+		const size = storage.statSync(file).size;
+		if (size <= SESSION_LIST_PREFIX_BYTES) return [];
+		const readRangeSync = storage.readRangeSync?.bind(storage);
+		const readRange = storage.readRange?.bind(storage);
+		if (!readRangeSync && !readRange) {
+			// Preserve header_patch parsing for valid stores that expose no optional
+			// bounded range reads. The prefix reader only sees the first 4 KiB, so
+			// fall back to the canonical full-text parser for tail metadata.
+			const content = await storage.readText(file);
+			const entries = parseStoredSessionEntries(content);
+			const header = entries[0] as SessionListHeader | undefined;
+			return header?.type === "session"
+				? [
+						{
+							cwd: header.cwd,
+							title: header.title,
+							...(includeStarred ? { starred: header.starred } : {}),
+						},
+					]
+				: [];
+		}
+		return await scanSessionListTrailingPatches(size, includeStarred, async (start, length) => {
+			if (readRangeSync) {
+				try {
+					return readRangeSync(file, start, length).bytes;
+				} catch {
+					if (!readRange) throw new Error("range_read_failed");
+				}
+			}
+			return (await readRange!(file, start, length)).bytes;
+		});
+	}
+
+	const size = storage.statSync(file).size;
+	if (size <= SESSION_LIST_PREFIX_BYTES) return [];
+	const chunkSize = Math.min(size, SESSION_LIST_TRAILING_PATCH_BYTES);
+	const buffer = Buffer.allocUnsafe(chunkSize);
+	const handle = await fs.open(file, "r");
+	try {
+		return await scanSessionListTrailingPatches(size, includeStarred, async (start, length) => {
+			const { bytesRead } = await handle.read(buffer, 0, length, start);
+			return buffer.subarray(0, bytesRead);
+		});
 	} finally {
 		await handle.close();
 	}
@@ -439,6 +500,7 @@ async function collectSessionFromFile(
 	storage: SessionStorageReader,
 	buffer: Buffer,
 	enrich?: SessionMetadataEnricher,
+	throwOnReadError = false,
 ): Promise<SessionMetadata | undefined> {
 	try {
 		const content = await readSessionListPrefix(file, storage, buffer);
@@ -452,7 +514,12 @@ async function collectSessionFromFile(
 			: parseSessionListHeader(content, entries);
 		if (!header) return undefined;
 		if (header.starredPatchVersion !== 1) header.starred = undefined;
-		if (typeof header.version === "number" && header.version >= 4 && header.version <= CONFINED_SESSION_VERSION) {
+		if (
+			!sessionListPrefixCoversFile(content, buffer.byteLength) &&
+			typeof header.version === "number" &&
+			header.version >= 4 &&
+			header.version <= CONFINED_SESSION_VERSION
+		) {
 			for (const patch of await readSessionListTrailingPatches(file, storage, header.starredPatchVersion === 1))
 				applySessionListHeaderPatch(header, patch);
 		}
@@ -495,7 +562,8 @@ async function collectSessionFromFile(
 		};
 		if (enrich) await enrich(session, stats);
 		return session;
-	} catch {
+	} catch (error) {
+		if (throwOnReadError) throw error;
 		return undefined;
 	}
 }
@@ -506,30 +574,37 @@ async function collectSessionsFromFileStride(
 	startIndex: number,
 	stride: number,
 	enrich?: SessionMetadataEnricher,
+	throwOnReadError = false,
 ): Promise<SessionMetadata[]> {
 	const sessions: SessionMetadata[] = [];
 	const buffer = Buffer.allocUnsafe(SESSION_LIST_PREFIX_BYTES);
 	for (let i = startIndex; i < files.length; i += stride) {
-		const session = await collectSessionFromFile(files[i], storage, buffer, enrich);
+		const session = await collectSessionFromFile(files[i], storage, buffer, enrich, throwOnReadError);
 		if (session) sessions.push(session);
 	}
 	return sessions;
 }
 
-/** Inspect already-selected transcript paths without persistence, repair, locking, or native manager construction. */
+/**
+ * Inspect already-selected transcript paths without persistence, repair, locking, or native manager construction.
+ * With `throwOnReadError`, a storage read error rejects instead of omitting that transcript, so security
+ * preflights can fail closed instead of treating an unreadable header as unconfined.
+ */
 export async function readSessionMetadata(
 	files: readonly string[],
 	storage: SessionStorageReader = new FileSessionReader(),
 	enrich?: SessionMetadataEnricher,
+	options: { throwOnReadError?: boolean } = {},
 ): Promise<SessionMetadata[]> {
 	const workerCount = getSessionListWorkerCount(files.length);
+	const throwOnReadError = options.throwOnReadError === true;
 	const sessions =
 		workerCount === 1
-			? await collectSessionsFromFileStride(files, storage, 0, 1, enrich)
+			? await collectSessionsFromFileStride(files, storage, 0, 1, enrich, throwOnReadError)
 			: (
 					await Promise.all(
 						Array.from({ length: workerCount }, (_, workerIndex) =>
-							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, enrich),
+							collectSessionsFromFileStride(files, storage, workerIndex, workerCount, enrich, throwOnReadError),
 						),
 					)
 				).flat();

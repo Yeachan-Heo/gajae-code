@@ -101,6 +101,11 @@ import {
 import { runSdkServe, SdkServeError } from "../sdk/transport/serve-cli";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
 import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	loadHostSessionStorage,
+	setBrokerLaunchHostSessionStorageEnvironment,
+} from "../session/host-session-storage";
+import {
 	type CapturedSessionTranscriptSnapshot,
 	CONFINE_LIFECYCLE_HOST_ERROR,
 	SessionManager,
@@ -505,14 +510,44 @@ export async function openLifecycleSessionManager(
 ): Promise<{ parsed: ParsedArgs; sessionManager: SessionManager | undefined }> {
 	if ("body" in request && request.body !== undefined)
 		throw new Error("Lifecycle launch body is unsupported; use session.revise for prompt edits.");
+	const loadHostStorage = async () => {
+		const loading = loadHostSessionStorage(undefined, {
+			...(request.hostSessionStorageModule ? { brokerVerifiedModule: request.hostSessionStorageModule } : {}),
+			failOnRejected: true,
+		});
+		return loading ? await loading : undefined;
+	};
+	// Pure request validation runs before the confinement preflight so an invalid request is
+	// reported as such rather than as a confined or unreadable transcript.
+	if (
+		(request.operation === "session.resume" || request.operation === "session.fork") &&
+		request.ephemeral !== undefined
+	) {
+		throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
+	}
 	// Refused here, before lifecycleArgs or Settings.loadForScope read anything the confined
 	// root's project files (`.env`, project settings) could shape: a bounded, read-only peek
 	// at the transcript header is the only cost of catching a confined resume/fork target
-	// this early. The post-open backstop below stays as the authoritative check.
+	// this early. A host-store resume checks that store's authoritative transcript rather
+	// than a stale filesystem file that may share the path. The post-open backstop below
+	// stays as the authoritative check.
+	const hostStorageForPreflight =
+		request.operation === "session.resume" || request.operation === "session.fork"
+			? await loadHostStorage()
+			: undefined;
+	if (hostStorageForPreflight && request.operation === "session.fork")
+		throw new Error("A host-supplied session store supports create and resume, not fork.");
 	if (request.operation === "session.resume" || request.operation === "session.fork") {
 		const transcriptPath = request.operation === "session.resume" ? request.sessionPath : request.sourceSessionPath;
-		if (transcriptPath && (await SessionManager.isConfinedTranscriptHeader(transcriptPath)))
-			throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+		if (transcriptPath) {
+			const hostStorage = request.operation === "session.resume" ? hostStorageForPreflight : undefined;
+			// A header read failure must refuse here as well: falling through would load
+			// project settings and `.env` from the confined root before the open check.
+			const confined = await SessionManager.isConfinedTranscriptHeader(transcriptPath, hostStorage).catch(
+				() => true,
+			);
+			if (confined) throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+		}
 	}
 	const parsed = await lifecycleArgs(request, cwd, agentDir);
 	const lifecycleSettings = await Settings.loadForScope({ cwd, agentDir });
@@ -527,51 +562,79 @@ export async function openLifecycleSessionManager(
 	try {
 		const migrationPolicy =
 			lifecycleSettings.get("session.directoryMigration") === "disabled" ? "disabled" : "copy-retain";
-		// Reject ephemeral flag on non-create operations
-		if (
-			(request.operation === "session.resume" || request.operation === "session.fork") &&
-			request.ephemeral !== undefined
-		) {
-			throw new Error(`Ephemeral sessions cannot be created via ${request.operation} operations.`);
-		}
 		if (request.operation === "session.create") {
 			if (request.ephemeral === true) {
 				// Ephemeral sessions keep transcripts in memory only
 				sessionManager = SessionManager.inMemory(cwd);
 			} else {
-				sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				const hostStorage = await loadHostStorage();
+				if (hostStorage) {
+					sessionManager = SessionManager.create(
+						cwd,
+						SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+						hostStorage,
+						ownership,
+					);
+				} else {
+					sessionManager = await createSessionManager(parsed, cwd, lifecycleSettings, ownership.surface);
+				}
 			}
 		} else {
-			const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
-			// Refused before the open or fork claims, migrates, or copies the transcript.
-			if (SessionManager.inspectCapturedTranscriptScope(snapshot)?.confined)
-				throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
-			if (request.operation === "session.resume") {
+			const hostStorage = await loadHostStorage();
+			if (hostStorage) {
+				// The host-owned store is not a managed directory on disk, so the filesystem inventory
+				// and native capture do not apply: the store itself is the authority for the transcript.
+				if (request.operation !== "session.resume")
+					throw new Error("A host-supplied session store supports create and resume, not fork.");
+				const source = lifecycleTranscriptSource(request, cwd);
+				const inspected = await SessionManager.inspectSessionTailReadOnly(source.path, hostStorage);
+				if (inspected.kind === "error" || inspected.identity.sessionId !== source.id)
+					throw new Error("The host-supplied session store has no resumable transcript for this session.");
+				if (!source.identity || !sameTranscriptIdentity(inspected.identity, source.identity))
+					throw new Error("Lifecycle saved session authority changed before the session host consumed it.");
 				const opened = await SessionManager.openExistingStrict(
-					snapshot.identity,
-					SessionManager.managedDestination(cwd, agentDir),
-					undefined,
+					inspected.identity,
+					SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+					hostStorage,
 					migrationPolicy,
 					lifecycleSettings.get("sessionMemory.mode"),
 					ownership,
 				);
 				if (opened.kind === "error")
-					throw new Error("Lifecycle saved session authority changed while the session host opened it.");
+					throw new Error("The host-supplied session store changed while the session host opened it.");
 				sessionManager = opened.manager;
-				await revalidateLifecycleTranscript(snapshot.identity);
 			} else {
-				const forked = await SessionManager.forkFromCaptured(
-					snapshot,
-					cwd,
-					SessionManager.managedDestination(cwd, agentDir),
-					migrationPolicy,
-					lifecycleSettings.get("sessionMemory.mode"),
-					request.sourceEntryId,
-					ownership,
-				);
-				if (forked.kind === "error")
-					throw new Error("Lifecycle saved session authority changed while the session host forked it.");
-				sessionManager = forked.manager;
+				const snapshot = await captureLifecycleTranscript(request, cwd, agentDir, migrationPolicy);
+				// Refused before the open or fork claims, migrates, or copies the transcript.
+				if (SessionManager.inspectCapturedTranscriptScope(snapshot)?.confined)
+					throw new Error(CONFINE_LIFECYCLE_HOST_ERROR);
+				if (request.operation === "session.resume") {
+					const opened = await SessionManager.openExistingStrict(
+						snapshot.identity,
+						SessionManager.managedDestination(cwd, agentDir),
+						undefined,
+						migrationPolicy,
+						lifecycleSettings.get("sessionMemory.mode"),
+						ownership,
+					);
+					if (opened.kind === "error")
+						throw new Error("Lifecycle saved session authority changed while the session host opened it.");
+					sessionManager = opened.manager;
+					await revalidateLifecycleTranscript(snapshot.identity);
+				} else {
+					const forked = await SessionManager.forkFromCaptured(
+						snapshot,
+						cwd,
+						SessionManager.managedDestination(cwd, agentDir),
+						migrationPolicy,
+						lifecycleSettings.get("sessionMemory.mode"),
+						request.sourceEntryId,
+						ownership,
+					);
+					if (forked.kind === "error")
+						throw new Error("Lifecycle saved session authority changed while the session host forked it.");
+					sessionManager = forked.manager;
+				}
 			}
 		}
 		// Backstop for the header check above: the opened manager is authoritative.
@@ -735,6 +798,14 @@ export async function runSessionHost(
 		throw new Error("Lifecycle effect marker does not match the broker-issued request.");
 	if (!request.effectMarker) throw new Error("Lifecycle effect marker is required.");
 	const effectMarker = request.effectMarker;
+	if (request.hostSessionStorageModule !== undefined) {
+		// The broker verified this module for the host launch. In-process readers and broker
+		// reuse checks resolve storage through the launch environment, so carry the verified
+		// module there instead of the sanitized child environment.
+		setBrokerLaunchHostSessionStorageEnvironment({
+			[HOST_SESSION_STORAGE_MODULE_ENV]: request.hostSessionStorageModule,
+		});
+	}
 	const markerPath = path.join(request.stateRoot, "sdk", `${request.sessionId}.lifecycle.json`);
 	let marker: { pid?: unknown; effectMarker?: unknown; incarnation?: unknown } | undefined;
 	do {
@@ -803,7 +874,12 @@ export async function runSessionHost(
 	}
 
 	const rollback = new SdkStartupRollbackTracker();
-	const capability = new SdkStartupCapability(rollback, request.readiness ?? "immediate", effectMarker);
+	const capability = new SdkStartupCapability(
+		rollback,
+		request.readiness ?? "immediate",
+		effectMarker,
+		request.hostSessionStorageModule,
+	);
 	const startupOwner: SdkLifecycleStartupOwner = { capability, rollback };
 	let startupComplete = false;
 	let readinessPublicationCleanupComplete = true;

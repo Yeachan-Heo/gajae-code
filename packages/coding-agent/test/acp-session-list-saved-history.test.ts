@@ -13,14 +13,17 @@ import packageJson from "../package.json" with { type: "json" };
 import { registerDirectSession } from "../src/main";
 import { AcpAgent } from "../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
-import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
-import { brokerOwnerForTest } from "../src/sdk/broker/ensure";
+import { brokerDiscoveryPath, writeBrokerDiscovery } from "../src/sdk/broker/discovery";
+import { brokerOwnerForTest, setBrokerLaunchEnvironment } from "../src/sdk/broker/ensure";
 import {
 	canonicalSessionCwd,
 	DEFAULT_SESSION_RETENTION_MAX_AGE_MS,
 	SessionIndex,
 } from "../src/sdk/broker/session-index";
+import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { createSessionStorage as createHostStorage } from "./fixtures/host-session-storage-module";
+import { createSessionStorage } from "./fixtures/host-session-vault-module";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const directories: string[] = [];
@@ -156,7 +159,11 @@ test("session/list lists a transcript older than index retention and session/loa
 type FakeBroker = { agentDir: string; requests: Array<Record<string, unknown>>; sessions: unknown[] };
 
 /** A broker that serves a fixed index; transcripts stay real files under `agentDir`. */
-async function fakeIndexBroker(agentDir: string, sessions: unknown[]): Promise<FakeBroker> {
+async function fakeIndexBroker(
+	agentDir: string,
+	sessions: unknown[],
+	options: { hostSessionStorageModule?: string } = {},
+): Promise<FakeBroker> {
 	const token = "acp-history-token";
 	const fixture: FakeBroker = { agentDir, requests: [], sessions };
 	let server!: { port: number | undefined; upgrade(request: Request): boolean; stop(closeActive?: boolean): void };
@@ -193,6 +200,7 @@ async function fakeIndexBroker(agentDir: string, sessions: unknown[]): Promise<F
 		packageGeneration: packageJson.version,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
+		...(options.hostSessionStorageModule ? { hostSessionStorageModule: options.hostSessionStorageModule } : {}),
 		exitReceipts: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
@@ -205,6 +213,266 @@ async function fakeIndexBroker(agentDir: string, sessions: unknown[]): Promise<F
 	});
 	return fixture;
 }
+
+test("session/list includes validated host-store transcripts for their workspace", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-host-store-");
+	const other = path.join(root, "other");
+	await fs.mkdir(other, { recursive: true });
+	const vault = path.join(root, "vault");
+	const logicalRoot = path.join(agentDir, "sessions");
+	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+	const envNames = [
+		HOST_SESSION_STORAGE_MODULE_ENV,
+		"GJC_TEST_VAULT_DIR",
+		"GJC_TEST_VAULT_LOGICAL_ROOT",
+		"GJC_TEST_VAULT_DENY_READ_SNAPSHOT",
+	] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
+	restoreEnv.push(() => {
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	const storage = createSessionStorage();
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+	manager.appendMessage({ role: "user", content: "vaulted saved history", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const sessionId = manager.getSessionId();
+	const sessionPath = manager.getSessionFile();
+	await manager.close();
+	if (!sessionPath) throw new Error("Expected a host-store transcript path");
+	await expect(fs.stat(sessionPath)).rejects.toThrow();
+	const managed = await saveTranscript(cwd, agentDir, { prompt: "managed plaintext", mtimeMs: Date.now() });
+	const oversizedId = "oversized-host-header";
+	await storage.writeTextSync(
+		path.join(logicalRoot, `${oversizedId}.jsonl`),
+		`${JSON.stringify({ type: "session", id: oversizedId, cwd, padding: "x".repeat(70 * 1024) })}\n`,
+	);
+	process.env.GJC_TEST_VAULT_DENY_READ_SNAPSHOT = "1";
+	await fakeIndexBroker(agentDir, [], { hostSessionStorageModule: vaultModule });
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const canonicalCwd = await canonicalSessionCwd(cwd);
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+	expect(listed.sessions.some(session => session.sessionId === managed.sessionId)).toBe(false);
+	expect(listed.sessions[0]?.cwd).toBe(canonicalCwd);
+	const foreign = await acp.listSessions({ cwd: other });
+	expect(foreign.sessions.some(session => session.sessionId === sessionId)).toBe(false);
+	const global = await acp.listSessions({});
+	expect(global.sessions.some(session => session.sessionId === sessionId)).toBe(true);
+	expect(global.sessions.some(session => session.sessionId === oversizedId)).toBe(false);
+});
+
+test("session/list loads a host store configured only in the broker launch environment", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-launch-env-");
+	const vault = path.join(root, "vault");
+	const logicalRoot = path.join(agentDir, "sessions");
+	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+	const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
+	restoreEnv.push(() => {
+		setBrokerLaunchEnvironment(undefined);
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	// The launch snapshot must be accounted for as an operator export. Keep the
+	// module live while it is captured, then leave it only in the launch environment.
+	const launchEnvironment = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+	delete launchEnvironment.NODE_ENV;
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+	setBrokerLaunchEnvironment(launchEnvironment);
+	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+	const storage = createSessionStorage();
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+	manager.appendMessage({ role: "user", content: "launch env saved history", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const sessionId = manager.getSessionId();
+	await manager.close();
+	await fakeIndexBroker(agentDir, [], { hostSessionStorageModule: vaultModule });
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+});
+
+test("session/list reads the broker-verified host store when local configuration is rejected", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-broker-verified-");
+	const vault = path.join(root, "vault");
+	const logicalRoot = path.join(agentDir, "sessions");
+	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+	const envNames = [
+		HOST_SESSION_STORAGE_MODULE_ENV,
+		"GJC_SESSION_STORAGE_MODULE_REJECTED",
+		"GJC_TEST_VAULT_DIR",
+		"GJC_TEST_VAULT_LOGICAL_ROOT",
+	] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+	process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
+	restoreEnv.push(() => {
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	const storage = createSessionStorage();
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+	manager.appendMessage({ role: "user", content: "broker verified saved history", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const sessionId = manager.getSessionId();
+	await manager.close();
+	await fakeIndexBroker(agentDir, [], { hostSessionStorageModule: vaultModule });
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(session => session.sessionId)).toEqual([sessionId]);
+});
+
+test("session/list omits terminal broker-index rows the configured host store cannot resolve", async () => {
+	const { root, agentDir, cwd } = await tempRoot("gjc-acp-history-host-terminal-");
+	const vault = path.join(root, "vault");
+	const logicalRoot = path.join(agentDir, "sessions");
+	const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+	const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+	process.env.GJC_TEST_VAULT_DIR = vault;
+	process.env.GJC_TEST_VAULT_LOGICAL_ROOT = logicalRoot;
+	restoreEnv.push(() => {
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	const storage = createSessionStorage();
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+	manager.appendMessage({ role: "user", content: "host stored terminal history", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const sessionId = manager.getSessionId();
+	await manager.close();
+	const canonicalCwd = await canonicalSessionCwd(cwd);
+	const locator = (at: string) => ({ cwd: at, worktreeRoot: null, stateRoot: path.join(at, ".gjc", "state") });
+	const now = Date.now();
+	await fakeIndexBroker(
+		agentDir,
+		[
+			{
+				sessionId: "terminal-unresolved",
+				locator: locator(canonicalCwd),
+				live: false,
+				terminal: true,
+				endpointMtimeMs: now + 2_000,
+			},
+			{
+				sessionId: "live-unresolved",
+				locator: locator(canonicalCwd),
+				live: true,
+				terminal: false,
+				endpointMtimeMs: now + 1_000,
+			},
+			{
+				sessionId,
+				locator: locator(canonicalCwd),
+				live: false,
+				terminal: true,
+				endpointMtimeMs: now - 1_000,
+			},
+		],
+		{ hostSessionStorageModule: vaultModule },
+	);
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const listed = await acp.listSessions({ cwd });
+	expect(listed.sessions.map(session => session.sessionId)).toEqual(["live-unresolved", sessionId]);
+	const global = await acp.listSessions({});
+	expect(global.sessions.map(session => session.sessionId)).toEqual(["live-unresolved", sessionId]);
+});
+
+test("session/list cursor continuation survives broker loss and keeps the verified host store", async () => {
+	const { agentDir, cwd } = await tempRoot("gjc-acp-history-cursor-offline-");
+	const logicalRoot = path.join(agentDir, "sessions");
+	const hostModule = path.join(import.meta.dir, "fixtures", "host-session-storage-module.ts");
+	const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_SESSION_STORAGE_MODULE_REJECTED"] as const;
+	const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+	const previousAutostart = process.env.GJC_SDK_BROKER_AUTOSTART;
+	delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+	process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+	restoreEnv.push(() => {
+		for (const name of envNames) {
+			const value = previous[name];
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		if (previousAutostart === undefined) delete process.env.GJC_SDK_BROKER_AUTOSTART;
+		else process.env.GJC_SDK_BROKER_AUTOSTART = previousAutostart;
+		resetHostSessionStorageForTests();
+	});
+	resetHostSessionStorageForTests();
+	const storage = createHostStorage();
+	const transcripts: Array<{ sessionId: string; title: string }> = [];
+	for (let index = 0; index < 9; index++) {
+		const manager = SessionManager.create(cwd, SessionManager.explicitDestination(logicalRoot), storage);
+		const title = `host page title ${index}`;
+		manager.appendMessage({ role: "user", content: title, timestamp: Date.now() });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const sessionId = manager.getSessionId();
+		await manager.close();
+		transcripts.push({ sessionId, title });
+	}
+	const canonicalCwd = await canonicalSessionCwd(cwd);
+	const locator = (at: string) => ({ cwd: at, worktreeRoot: null, stateRoot: path.join(at, ".gjc", "state") });
+	const base = Date.now() + 60 * 60 * 1_000;
+	const indexRows = Array.from({ length: 51 }, (_, index) => ({
+		sessionId: `indexed-${String(index).padStart(2, "0")}`,
+		locator: locator(canonicalCwd),
+		live: true,
+		terminal: false,
+		endpointMtimeMs: base + index * 1_000,
+	}));
+	const broker = await fakeIndexBroker(agentDir, indexRows, { hostSessionStorageModule: hostModule });
+	const acp = new AcpAgent(connection([]), { agentDir });
+	const first = await acp.listSessions({ cwd });
+	expect(first.sessions).toHaveLength(50);
+	expect(first.nextCursor).toBeString();
+	const brokerReadsAfterFirstPage = broker.requests.length;
+
+	// The broker disappears after the first page; attach-only mode forbids starting another.
+	await fs.rm(brokerDiscoveryPath(agentDir));
+	process.env.GJC_SDK_BROKER_AUTOSTART = "0";
+	const second = await acp.listSessions({ cwd, cursor: first.nextCursor });
+	expect(second.nextCursor).toBeUndefined();
+	expect(second.sessions.some(session => session.sessionId === "indexed-00")).toBe(true);
+	for (const transcript of transcripts) {
+		const row = second.sessions.find(session => session.sessionId === transcript.sessionId);
+		expect(row?.title).toBe(transcript.title);
+	}
+	expect(broker.requests.length).toBe(brokerReadsAfterFirstPage);
+});
 
 test("session/list pages one consistent snapshot of mixed index and transcript rows", async () => {
 	const { agentDir, cwd } = await tempRoot("gjc-acp-history-pages-");
