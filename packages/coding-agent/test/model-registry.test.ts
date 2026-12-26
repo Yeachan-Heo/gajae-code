@@ -5162,6 +5162,36 @@ describe("ModelRegistry", () => {
 			expect(model ? getSupportedEfforts(model) : []).toContain(Effort.High);
 		});
 
+		test("filters unsafe models.dev identifiers and replaces unsafe display names", async () => {
+			const provider = "models-dev-safe";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://proxy.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "models-dev", modelsDevProvider: "openai" },
+				},
+			});
+			const unsafe = "bad\x1b]0;title\x07";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe("https://models.dev/api.json");
+				return Response.json({
+					openai: {
+						models: {
+							explicit: { id: unsafe, tool_call: true },
+							[`${unsafe}-key`]: { tool_call: true },
+							safe: { name: unsafe, tool_call: true },
+						},
+					},
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refresh();
+			expect(registry.find(provider, unsafe)).toBeUndefined();
+			expect(registry.find(provider, `${unsafe}-key`)).toBeUndefined();
+			expect(registry.find(provider, "safe")?.name).toBe("safe");
+		});
+
 		test("preserves explicit reasoning effort opt-in through models.dev discovery", async () => {
 			writeRawModelsJson({
 				"models-dev-reasoning": {

@@ -548,6 +548,21 @@ describe("AgentSession active model rebind after a provider configuration change
 		expect(session.sessionManager.getEntries()).toHaveLength(before);
 	});
 
+	it("refuses a removed model with terminal escapes using only fixed recovery text", async () => {
+		const initialId = "custom-\x1b[2Jmodel";
+		const { session, requests, reconfigure } = await setup(
+			[{ id: provider, baseUrl: endpointA, models: [JSON.stringify(initialId)] }],
+			{ initialId },
+		);
+		await reconfigure([{ id: provider, baseUrl: endpointB, models: ["other-model"] }]);
+
+		await expect(session.prompt("hello")).rejects.toMatchObject({
+			code: MODEL_UNAVAILABLE_CODE,
+			message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+		});
+		expect(requests).toEqual([]);
+	});
+
 	it("fails closed without a request when the provider's API changed", async () => {
 		const { session, requests, reconfigure } = await setup([{ id: provider, baseUrl: endpointA }]);
 		await reconfigure([{ id: provider, baseUrl: endpointB, api: "openai-responses" }]);

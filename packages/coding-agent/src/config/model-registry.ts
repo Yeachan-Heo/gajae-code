@@ -7397,6 +7397,7 @@ export class ModelRegistry {
 		for (const [catalogId, value] of Object.entries(catalogProvider.models)) {
 			if (!isRecord(value) || value.tool_call !== true || value.status === "deprecated") continue;
 			const id = typeof value.id === "string" && value.id.trim() ? value.id : catalogId;
+			if (!isSafeCatalogModelId(id)) continue;
 			const limit = isRecord(value.limit) ? value.limit : {};
 			const cost = isRecord(value.cost) ? value.cost : {};
 			const modalities = isRecord(value.modalities) ? value.modalities : {};
@@ -7405,7 +7406,7 @@ export class ModelRegistry {
 			discovered.push(
 				enrichModelThinking({
 					id,
-					name: typeof value.name === "string" && value.name.trim() ? value.name : id,
+					name: isSafeCatalogModelId(value.name) ? value.name : id,
 					api: this.#resolveDiscoveredModelApi(providerConfig, id),
 					provider: providerConfig.provider,
 					baseUrl,
