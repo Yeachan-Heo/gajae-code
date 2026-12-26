@@ -3452,6 +3452,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			cwd: this.session.cwd,
 			getArtifactsDir: this.session.getArtifactsDir,
 			getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+			getArtifactManager: this.session.getArtifactManager,
+			isArtifactManagerAuthorized: this.session.isArtifactManagerAuthorized,
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),

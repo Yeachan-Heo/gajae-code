@@ -5,6 +5,7 @@
  * providing access to agent outputs and server resources without exposing filesystem paths.
  */
 import type { Rule } from "../capability/rule";
+import type { ArtifactManager } from "../session/artifacts";
 
 /**
  * Raw resource payload returned by protocol handlers. The `immutable` flag is
@@ -66,6 +67,9 @@ export interface ResolveContext {
 	getArtifactsDir?: () => string | null;
 	/** Additional artifacts directories explicitly authorized for this caller (for parent/child agent trees). */
 	getAuthorizedArtifactsDirs?: () => readonly string[];
+	/** Managed reads require live manager authority in addition to directory scope. */
+	getArtifactManager?: () => ArtifactManager | null;
+	isArtifactManagerAuthorized?: (manager: ArtifactManager) => boolean;
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
 	/** Scope-held MCP facade used for mcp:// resolution; never inferred from process-global state. */
