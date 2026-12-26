@@ -5258,20 +5258,24 @@ export class TUI extends Container {
 	// Reflow precedes the resize callback. Keep the part of the last row
 	// already displaced, as the new wrapping may split a single logical row.
 	#displacedViewportRows(
-		lines: string[],
+		oldWidth: number,
 		width: number,
 		oldHeight: number,
 		height: number,
 	): { row: number; prefix?: string } {
+		const lines = this.#latestRenderedLines;
 		const top = this.#viewportTopRow;
 		const physical: { row: number; column: number }[] = [];
 		for (let row = top; row < Math.min(lines.length, top + oldHeight); row++) {
 			physical.push({ row, column: 0 });
 			if (row < this.#liveOverlapEnd || TERMINAL.isImageLine(lines[row])) continue;
-			const line = this.#unpaddedRow(lines[row]);
-			const cells = Bun.stringWidth(line);
+			// A previous split may have already admitted the start of this row.
+			// Only the suffix actually painted can wrap on the next split.
+			const line = lines[row];
+			const visible = this.#uncommittedRow(line, row - this.#leadingToolRows, oldWidth);
+			const cells = Bun.stringWidth(this.#unpaddedRow(line));
+			let column = visible === line ? 0 : Bun.stringWidth(line) - Bun.stringWidth(visible);
 			// A double-width glyph at the right edge starts on the next row.
-			let column = 0;
 			while (column + width < cells) {
 				const part = sliceWithWidth(line, column, width, true);
 				if (!part.width) break;
@@ -6134,12 +6138,7 @@ export class TUI extends Container {
 				!reviewingHistory &&
 				!transcriptRebuildPending
 			) {
-				const displaced = this.#displacedViewportRows(
-					this.#latestRenderedLines,
-					width,
-					frontierPreviousHeight,
-					height,
-				);
+				const displaced = this.#displacedViewportRows(frontierPreviousWidth, width, frontierPreviousHeight, height);
 				const limit = this.#livePreviewStart ?? oldBodyStart + this.#latestBodyRows;
 				const row = Math.min(limit, displaced.row - previousLeading);
 				if (

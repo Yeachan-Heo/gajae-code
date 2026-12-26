@@ -209,10 +209,13 @@ describe("anchored conversation during normal CLI interaction", () => {
 					await term.waitForRender();
 					expect(all()).toBe(["prior-shell", ...text, "status", "editor"].join(""));
 				}
-				term.resize(158, 12);
-				await term.waitForRender();
-				await Bun.sleep(50);
-				expect(all()).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+				// A second split can be wider or narrower than the already admitted fragment.
+				for (const width of [158, 89, 158, 50, 158]) {
+					term.resize(width, 12);
+					await term.waitForRender();
+					await Bun.sleep(50);
+					expect(all()).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+				}
 				text.push(...rows("next", 24));
 				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 				await term.waitForRender();
