@@ -1866,6 +1866,9 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	// Capture the surface before the trustedPromptOnly clone: the WeakMap lookup is keyed by
+	// object identity and the shallow clone would otherwise lose the CLI tag.
+	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const trustedPromptOnly = options.trustedPromptOnly === true;
 	const trustedSystemPrompt = trustedPromptOnly ? options.systemPrompt : undefined;
 	if (trustedPromptOnly) {
@@ -1891,7 +1894,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 	}
 	const automationTools = validateAutomationTools(options);
-	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const masterModeContext = options.masterModeContext;
 	const lifecycleStartupCapability = (
 		options as CreateAgentSessionOptions & { [lifecycleStartupCapabilityOption]?: SdkStartupCapability }
