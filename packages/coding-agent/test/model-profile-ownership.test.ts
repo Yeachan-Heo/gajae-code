@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Effort } from "@gajae-code/ai/model-thinking";
@@ -751,6 +752,51 @@ describe("model-profile materialization receipt evidence", () => {
 				transcriptIdentity: "/tmp/session-a.jsonl",
 			}),
 		).toBe(true);
+		expect(
+			isInterruptedModelProfileMaterialization({
+				...evidence,
+				transcriptIdentity: "/tmp/session-b.jsonl",
+			}),
+		).toBe(false);
+	});
+
+	it("recognizes a legacy v1 receipt bound to the same transcript identity", () => {
+		const committedDefaultEntries = ["test/new-head", "test/new-fallback"];
+		const transcriptIdentity = "/tmp/session-a.jsonl";
+		const legacyDigest = Number.parseInt(
+			createHash("sha256")
+				.update(
+					JSON.stringify([
+						"gjc.model-profile.materialization-receipt.v1",
+						"session-a",
+						transcriptIdentity,
+						"entry-1",
+						"default",
+						["test/old-head"],
+						"modelRoles",
+						null,
+						true,
+						false,
+						committedDefaultEntries,
+						clearedOwnership.version,
+					]),
+				)
+				.digest("hex")
+				.slice(0, 13),
+			16,
+		);
+		const written = ledgerValue(receiptPatch({ [defaultKey]: 0 }, legacyDigest));
+		const receiptDigest = readDurableModelProfileMaterializationReceipt(written);
+		expect(receiptDigest).toBeDefined();
+		const evidence = {
+			sessionId: "session-a",
+			persistedChain: savedChain,
+			persistedChainEntryId: "entry-1",
+			ownership: clearedOwnership,
+			receiptDigest,
+			currentDefaultEntries: committedDefaultEntries,
+		};
+		expect(isInterruptedModelProfileMaterialization({ ...evidence, transcriptIdentity })).toBe(true);
 		expect(
 			isInterruptedModelProfileMaterialization({
 				...evidence,

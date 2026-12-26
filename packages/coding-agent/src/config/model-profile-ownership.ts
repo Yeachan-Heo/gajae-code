@@ -297,17 +297,22 @@ export function modelProfileMaterializationTranscriptIdentity(sessionFile: strin
 	return resolveEquivalentPath(sessionFile);
 }
 
-function modelProfileMaterializationReceiptDigest(input: {
-	sessionId: string;
-	transcriptIdentity: string;
-	previousChainEntryId: string | undefined;
-	previousChain: ModelProfileMaterializationChainSnapshot;
-	committedDefaultEntries: readonly string[];
-	ownershipVersion: number;
-}): number {
+type ModelProfileMaterializationReceiptDigestVersion = "v1" | "v2";
+
+function modelProfileMaterializationReceiptDigest(
+	input: {
+		sessionId: string;
+		transcriptIdentity: string;
+		previousChainEntryId: string | undefined;
+		previousChain: ModelProfileMaterializationChainSnapshot;
+		committedDefaultEntries: readonly string[];
+		ownershipVersion: number;
+	},
+	version: ModelProfileMaterializationReceiptDigestVersion = "v2",
+): number {
 	const chain = normalizeMaterializationChain(input.previousChain);
 	const payload = JSON.stringify([
-		"gjc.model-profile.materialization-receipt.v2",
+		`gjc.model-profile.materialization-receipt.${version}`,
 		input.sessionId,
 		input.transcriptIdentity,
 		input.previousChainEntryId ?? null,
@@ -398,18 +403,25 @@ export function isInterruptedModelProfileMaterialization(input: {
 	if (currentDefaultEntries.length === 0) return false;
 	const persisted = normalizeMaterializationChain(input.persistedChain);
 	if (input.receiptDigest === undefined) return false;
-	const expectedDigest = bindModelProfileMaterializationReceiptDigest(
-		modelProfileMaterializationReceiptDigest({
-			sessionId: input.sessionId,
-			transcriptIdentity: input.transcriptIdentity,
-			previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
-			previousChain: persisted,
-			committedDefaultEntries: currentDefaultEntries,
-			ownershipVersion: ownership.version,
-		}),
-		input.receiptDigest.defaultRoleGeneration,
-	);
-	return expectedDigest === input.receiptDigest.digest;
+	const digestInput = {
+		sessionId: input.sessionId,
+		transcriptIdentity: input.transcriptIdentity,
+		previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
+		previousChain: persisted,
+		committedDefaultEntries: currentDefaultEntries,
+		ownershipVersion: ownership.version,
+	};
+	// The v2 digest canonicalizes the transcript path and adds its own domain
+	// prefix. Keep recognizing valid receipts written by the v1 implementation
+	// so an interrupted materialization spanning an upgrade still recovers.
+	for (const version of ["v2", "v1"] as const) {
+		const expectedDigest = bindModelProfileMaterializationReceiptDigest(
+			modelProfileMaterializationReceiptDigest(digestInput, version),
+			input.receiptDigest.defaultRoleGeneration,
+		);
+		if (expectedDigest === input.receiptDigest.digest) return true;
+	}
+	return false;
 }
 
 function readDurableModelProfileDefaultEntriesFromRaw(raw: Readonly<Record<string, unknown>>): string[] {
