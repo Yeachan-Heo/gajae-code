@@ -38,6 +38,7 @@ import {
 	removeOwnedLaunchWorktree,
 	WorktreePreparationTimeoutError,
 } from "../../gjc-runtime/launch-worktree";
+import { type LaunchWorktreeReservation, reserveLaunchWorktree } from "../../gjc-runtime/launch-worktree-reservation";
 import { probeLinuxProcPidSync } from "../../gjc-runtime/linux-proc";
 import {
 	GJC_COORDINATOR_SESSION_BRANCH_ENV,
@@ -7738,6 +7739,7 @@ async function executeLifecycleResponse(
 				"incarnation_unavailable",
 				"OS process incarnation authority is unavailable; refusing to spawn a lifecycle session.",
 			);
+		let worktreeReservation: LaunchWorktreeReservation | undefined;
 		if (launch.worktreePlan) {
 			const occupant = worktreeOccupant(broker.index.listSessions().sessions, launch.worktreePlan.worktreePath);
 			if (occupant && occupant !== launch.id)
@@ -7745,364 +7747,370 @@ async function executeLifecycleResponse(
 					"worktree_in_use",
 					`The requested worktree is already held by session ${occupant}. Choose another worktree name or stop that session.`,
 				);
-		}
-		const effectMarker = randomUUID();
-		const plannedWorktreeIntent = worktreeIntent(launch.worktreePlan);
-		const effectIntent: LifecycleEffectIntentWithDeadline = {
-			sessionId: launch.id,
-			stateRoot: launch.root,
-			childOwnershipEstablished: false,
-			lifecycleCleanupDeadlineAt:
-				outerCleanupDeadlineAt ?? (childDeadlines as LifecycleDeadlines).lifecycleCleanupDeadlineAt,
-			...(brokerAdmission
-				? { admissionCleanupDeadlineAt: (childDeadlines as LifecycleDeadlines).lifecycleCleanupDeadlineAt }
-				: {}),
-			...(plannedWorktreeIntent ? { worktree: plannedWorktreeIntent } : {}),
-		};
-
-		await broker.ledger.transition(identity, "effect_started", {
-			intendedSessionId: launch.id,
-			effectMarker,
-			effectIntent,
-		});
-		if (!hasProcessIncarnationAuthority())
-			return fail(
-				"incarnation_unavailable",
-				"OS process incarnation authority is unavailable; refusing to prepare a lifecycle worktree.",
-			);
-		let worktreeReceipt: SessionLifecycleWorktreeReceipt | undefined;
-		try {
-			if (launch.worktreePlan) {
-				const prepTimeouts = readPreparationTimeouts(input);
-				if (!prepTimeouts.ok) return fail("invalid_input", PREPARATION_TIMEOUT_INVALID_MESSAGE);
-				const admittedAt =
-					typeof input.admittedAt === "number" && Number.isSafeInteger(input.admittedAt)
-						? input.admittedAt
-						: timing.now();
-				const requestedReadinessTimeoutMs =
-					typeof input.requestedReadinessTimeoutMs === "number" &&
-					isValidReadinessTimeoutMs(input.requestedReadinessTimeoutMs)
-						? input.requestedReadinessTimeoutMs
-						: readinessTimeout(input);
-				if (typeof requestedReadinessTimeoutMs !== "number") return requestedReadinessTimeoutMs;
-				const outer = deriveLifecycleOuterDeadlines({
-					admittedAt,
-					worktreePrepTimeoutMs: prepTimeouts.worktreePrepTimeoutMs,
-					dependencyPrepTimeoutMs: prepTimeouts.dependencyPrepTimeoutMs,
-					requestedReadinessTimeoutMs,
-				});
-				const controller = new AbortController();
-				const worktreeStartedAt = timing.now();
-				const worktreeWatch = abortWhenDue(controller, outer.worktreePreparationDeadlineAt, () => timing.now());
-				try {
-					worktreeReceipt = await preparePlannedWorktree(launch.worktreePlan, {
-						signal: controller.signal,
-						deadlineAt: outer.worktreePreparationDeadlineAt,
-						now: () => timing.now(),
-					});
-				} finally {
-					clearInterval(worktreeWatch);
-				}
-				const worktreeDoneAt = timing.now();
-				const worktreePreparationMs = Math.max(0, worktreeDoneAt - worktreeStartedAt);
-				await broker.ledger.transition(identity, "effect_started", {
-					durableEffects: durableWorktreeEffects(worktreeReceipt, { worktreePreparationMs }),
-				});
-				const remainingDepBudget = Math.min(
-					prepTimeouts.dependencyPrepTimeoutMs,
-					Math.max(0, outer.lifecycleCleanupDeadlineAt - worktreeDoneAt - requestedReadinessTimeoutMs),
+			try {
+				worktreeReservation =
+					(await reserveLaunchWorktree(broker.settings.agentDir, launch.worktreePlan.worktreePath)) ?? undefined;
+			} catch (error) {
+				return fail(
+					"spawn_failed",
+					`Unable to reserve lifecycle worktree: ${error instanceof Error ? error.message : String(error)}`,
 				);
-				const dependencyDeadlineAt = worktreeDoneAt + remainingDepBudget;
-				if (timing.now() >= dependencyDeadlineAt) throw new DependencyPreparationTimeoutError();
-				const depWatch = abortWhenDue(controller, dependencyDeadlineAt, () => timing.now());
-				const depHook = ensureReusableNodeModulesForTest;
-				const dependencyStartedAt = timing.now();
-				try {
-					if (depHook) {
-						await depHook(launch.worktreePlan.repoRoot, launch.worktreePlan.worktreePath, {
+			}
+			if (!worktreeReservation)
+				return fail(
+					"worktree_in_use",
+					"The requested worktree is already held by another launch. Choose another worktree name or stop that session.",
+				);
+		}
+		try {
+			const effectMarker = randomUUID();
+			const plannedWorktreeIntent = worktreeIntent(launch.worktreePlan);
+			const effectIntent: LifecycleEffectIntentWithDeadline = {
+				sessionId: launch.id,
+				stateRoot: launch.root,
+				childOwnershipEstablished: false,
+				lifecycleCleanupDeadlineAt:
+					outerCleanupDeadlineAt ?? (childDeadlines as LifecycleDeadlines).lifecycleCleanupDeadlineAt,
+				...(brokerAdmission
+					? { admissionCleanupDeadlineAt: (childDeadlines as LifecycleDeadlines).lifecycleCleanupDeadlineAt }
+					: {}),
+				...(plannedWorktreeIntent ? { worktree: plannedWorktreeIntent } : {}),
+			};
+
+			await broker.ledger.transition(identity, "effect_started", {
+				intendedSessionId: launch.id,
+				effectMarker,
+				effectIntent,
+			});
+			if (!hasProcessIncarnationAuthority())
+				return fail(
+					"incarnation_unavailable",
+					"OS process incarnation authority is unavailable; refusing to prepare a lifecycle worktree.",
+				);
+			let worktreeReceipt: SessionLifecycleWorktreeReceipt | undefined;
+			try {
+				if (launch.worktreePlan) {
+					const prepTimeouts = readPreparationTimeouts(input);
+					if (!prepTimeouts.ok) return fail("invalid_input", PREPARATION_TIMEOUT_INVALID_MESSAGE);
+					const admittedAt =
+						typeof input.admittedAt === "number" && Number.isSafeInteger(input.admittedAt)
+							? input.admittedAt
+							: timing.now();
+					const requestedReadinessTimeoutMs =
+						typeof input.requestedReadinessTimeoutMs === "number" &&
+						isValidReadinessTimeoutMs(input.requestedReadinessTimeoutMs)
+							? input.requestedReadinessTimeoutMs
+							: readinessTimeout(input);
+					if (typeof requestedReadinessTimeoutMs !== "number") return requestedReadinessTimeoutMs;
+					const outer = deriveLifecycleOuterDeadlines({
+						admittedAt,
+						worktreePrepTimeoutMs: prepTimeouts.worktreePrepTimeoutMs,
+						dependencyPrepTimeoutMs: prepTimeouts.dependencyPrepTimeoutMs,
+						requestedReadinessTimeoutMs,
+					});
+					const controller = new AbortController();
+					const worktreeStartedAt = timing.now();
+					const worktreeWatch = abortWhenDue(controller, outer.worktreePreparationDeadlineAt, () => timing.now());
+					try {
+						worktreeReceipt = await preparePlannedWorktree(launch.worktreePlan, {
 							signal: controller.signal,
-							deadlineAt: dependencyDeadlineAt,
+							deadlineAt: outer.worktreePreparationDeadlineAt,
+							now: () => timing.now(),
 						});
-					} else {
-						await ensureReusableNodeModulesCancellable(
-							launch.worktreePlan.repoRoot,
-							launch.worktreePlan.worktreePath,
-							{
+					} finally {
+						clearInterval(worktreeWatch);
+					}
+					const worktreeDoneAt = timing.now();
+					const worktreePreparationMs = Math.max(0, worktreeDoneAt - worktreeStartedAt);
+					await broker.ledger.transition(identity, "effect_started", {
+						durableEffects: durableWorktreeEffects(worktreeReceipt, { worktreePreparationMs }),
+					});
+					const remainingDepBudget = Math.min(
+						prepTimeouts.dependencyPrepTimeoutMs,
+						Math.max(0, outer.lifecycleCleanupDeadlineAt - worktreeDoneAt - requestedReadinessTimeoutMs),
+					);
+					const dependencyDeadlineAt = worktreeDoneAt + remainingDepBudget;
+					if (timing.now() >= dependencyDeadlineAt) throw new DependencyPreparationTimeoutError();
+					const depWatch = abortWhenDue(controller, dependencyDeadlineAt, () => timing.now());
+					const depHook = ensureReusableNodeModulesForTest;
+					const dependencyStartedAt = timing.now();
+					try {
+						if (depHook) {
+							await depHook(launch.worktreePlan.repoRoot, launch.worktreePlan.worktreePath, {
 								signal: controller.signal,
 								deadlineAt: dependencyDeadlineAt,
-								now: () => timing.now(),
-							},
-						);
+							});
+						} else {
+							await ensureReusableNodeModulesCancellable(
+								launch.worktreePlan.repoRoot,
+								launch.worktreePlan.worktreePath,
+								{
+									signal: controller.signal,
+									deadlineAt: dependencyDeadlineAt,
+									now: () => timing.now(),
+								},
+							);
+						}
+					} finally {
+						clearInterval(depWatch);
 					}
-				} finally {
-					clearInterval(depWatch);
+					const dependencyPreparationMs = Math.max(0, timing.now() - dependencyStartedAt);
+					await broker.ledger.transition(identity, "effect_started", {
+						durableEffects: durableWorktreeEffects(worktreeReceipt, {
+							worktreePreparationMs,
+							dependencyPreparationMs,
+							spawnAuthorizedAtOffsetMs: Math.max(0, timing.now() - admittedAt),
+						}),
+					});
+					const prepSucceededAt = timing.now();
+					childDeadlines = deriveLifecycleDeadlines(prepSucceededAt, requestedReadinessTimeoutMs);
+					readinessDeadline = childDeadlines.semanticReadyDeadlineAt;
+					terminationStartDeadline = childDeadlines.terminationStartDeadlineAt;
+					lifecycleDeadline = childDeadlines.lifecycleCleanupDeadlineAt;
 				}
-				const dependencyPreparationMs = Math.max(0, timing.now() - dependencyStartedAt);
-				await broker.ledger.transition(identity, "effect_started", {
-					durableEffects: durableWorktreeEffects(worktreeReceipt, {
-						worktreePreparationMs,
-						dependencyPreparationMs,
-						spawnAuthorizedAtOffsetMs: Math.max(0, timing.now() - admittedAt),
-					}),
-				});
-				const prepSucceededAt = timing.now();
-				childDeadlines = deriveLifecycleDeadlines(prepSucceededAt, requestedReadinessTimeoutMs);
+				await retireExitedLifecycleMarkerPair(launch.root, launch.id);
+				await reapDeadLifecycleMarkers(launch.root);
+			} catch (error) {
+				if (launch.worktreePlan && worktreeReceipt?.created && !worktreeReceipt.reused) {
+					removeOwnedLaunchWorktree(launch.worktreePlan, worktreeReceipt);
+				}
+				return mapPreparationFailure(error);
+			}
+			if (preSpawnDeadlineAt !== undefined && brokerAdmission !== undefined) {
+				const prepFinishedAt = timing.now();
+				if (prepFinishedAt >= preSpawnDeadlineAt)
+					return fail(
+						"readiness_timeout",
+						`Broker pre-spawn preparation exceeded its ${Math.max(0, preSpawnDeadlineAt - brokerAdmission.admittedAt)} ms allowance after ${Math.max(0, prepFinishedAt - brokerAdmission.admittedAt)} ms.`,
+					);
+				// Only broker-derived tuples restart here; exact caller deadlines remain unchanged.
+				childDeadlines = deriveLifecycleDeadlines(
+					prepFinishedAt,
+					(childDeadlines as LifecycleDeadlines).requestedReadinessTimeoutMs,
+				);
 				readinessDeadline = childDeadlines.semanticReadyDeadlineAt;
 				terminationStartDeadline = childDeadlines.terminationStartDeadlineAt;
 				lifecycleDeadline = childDeadlines.lifecycleCleanupDeadlineAt;
-			}
-			await retireExitedLifecycleMarkerPair(launch.root, launch.id);
-			await reapDeadLifecycleMarkers(launch.root);
-		} catch (error) {
-			if (launch.worktreePlan && worktreeReceipt?.created && !worktreeReceipt.reused) {
-				removeOwnedLaunchWorktree(launch.worktreePlan, worktreeReceipt);
-			}
-			return mapPreparationFailure(error);
-		}
-		if (preSpawnDeadlineAt !== undefined && brokerAdmission !== undefined) {
-			const prepFinishedAt = timing.now();
-			if (prepFinishedAt >= preSpawnDeadlineAt)
+			} else if (!launch.worktreePlan && timing.now() >= readinessDeadline)
 				return fail(
 					"readiness_timeout",
-					`Broker pre-spawn preparation exceeded its ${Math.max(0, preSpawnDeadlineAt - brokerAdmission.admittedAt)} ms allowance after ${Math.max(0, prepFinishedAt - brokerAdmission.admittedAt)} ms.`,
+					"Lifecycle preparation exhausted the semantic readiness deadline before spawning.",
 				);
-			// Only broker-derived tuples restart here; exact caller deadlines remain unchanged.
-			childDeadlines = deriveLifecycleDeadlines(
-				prepFinishedAt,
-				(childDeadlines as LifecycleDeadlines).requestedReadinessTimeoutMs,
-			);
-			readinessDeadline = childDeadlines.semanticReadyDeadlineAt;
-			terminationStartDeadline = childDeadlines.terminationStartDeadlineAt;
-			lifecycleDeadline = childDeadlines.lifecycleCleanupDeadlineAt;
-		} else if (!launch.worktreePlan && timing.now() >= readinessDeadline)
-			return fail(
-				"readiness_timeout",
-				"Lifecycle preparation exhausted the semantic readiness deadline before spawning.",
-			);
-		if (launch.worktreePlan && !childDeadlines)
-			return fail(
-				worktreeReceipt ? "dependency_preparation_timeout" : "worktree_preparation_timeout",
-				worktreeReceipt
-					? "Dependency preparation exceeded its deadline before the session host was spawned."
-					: "Worktree preparation exceeded its deadline before the session host was spawned.",
-			);
-		if (!hasProcessIncarnationAuthority())
-			return fail(
-				"incarnation_unavailable",
-				"OS process incarnation authority is unavailable; refusing to spawn a lifecycle session.",
-			);
-		const deadlines = childDeadlines as LifecycleDeadlines;
-
-		const coordinatorSidecarTarget =
-			typeof launch.coordinatorStateDir === "string" && typeof launch.coordinatorSidecarKeyId === "string"
-				? {
-						coordinatorStateDir: launch.coordinatorStateDir,
-						coordinatorSidecarKeyId: launch.coordinatorSidecarKeyId,
-					}
-				: {};
-		const request: SessionLifecycleLaunchRequest = {
-			operation,
-			sessionId: launch.id,
-			cwd: launch.cwd,
-			stateRoot: launch.root,
-			effectMarker,
-			receivedAt: deadlines.receivedAt,
-			requestedReadinessTimeoutMs: deadlines.requestedReadinessTimeoutMs,
-			semanticReadyDeadlineAt: deadlines.semanticReadyDeadlineAt,
-			terminationStartDeadlineAt: deadlines.terminationStartDeadlineAt,
-			lifecycleCleanupDeadlineAt: deadlines.lifecycleCleanupDeadlineAt,
-			...(launch.ephemeral === true ? { ephemeral: true } : {}),
-			...(launch.sourceSessionId ? { sourceSessionId: launch.sourceSessionId } : {}),
-			...(launch.sourceSessionPath ? { sourceSessionPath: launch.sourceSessionPath } : {}),
-			...(launch.sourceSessionIdentity ? { sourceSessionIdentity: launch.sourceSessionIdentity } : {}),
-			...(launch.sourceEntryId !== undefined ? { sourceEntryId: launch.sourceEntryId } : {}),
-			...(launch.sourceCwd ? { sourceCwd: launch.sourceCwd } : {}),
-			...(launch.sessionPath ? { sessionPath: launch.sessionPath } : {}),
-			...(launch.sessionIdentity ? { sessionIdentity: launch.sessionIdentity } : {}),
-			...(launch.modelPreset ? { modelPreset: launch.modelPreset } : {}),
-			...(launch.modelId ? { modelId: launch.modelId } : {}),
-			...(launch.mcpServers ? { mcpServers: launch.mcpServers } : {}),
-			...(launch.worktree ? { worktree: launch.worktree } : {}),
-			...(launch.readiness ? { readiness: launch.readiness } : {}),
-			...coordinatorSidecarTarget,
-			...(launch.coordinatorSessionId ? { coordinatorSessionId: launch.coordinatorSessionId } : {}),
-			...(launch.coordinatorSessionBranch ? { coordinatorSessionBranch: launch.coordinatorSessionBranch } : {}),
-		};
-		let child: ChildProcess | undefined;
-		let childStderr: ChildStderrCapture | undefined;
-		let spawnedAuthority: EffectMarker | undefined;
-		let childSpawned = false;
-		const knownSecrets = lifecycleLaunchKnownSecrets(launch);
-		const childStderrSink = openChildStderrSink(broker.settings.agentDir);
-		// Runs once every diagnostic that reads the stderr tail has been composed.
-		const cleanupChildStderr = async (): Promise<void> => {
-			if (childStderr) await childStderr.cleanup();
-			else await abortChildStderrSink(childStderrSink);
-		};
-		try {
-			const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
-				const cmd = command(broker, launch.ephemeral === true);
-				validateLifecycleExecutable(cmd.file);
-				// hiddenConsole suppresses the console windows on Windows: the host owns
-				// a real hidden console (CREATE_NEW_CONSOLE + SW_HIDE) that its shell
-				// children and their console descendants inherit, whereas a detached host
-				// has none and allocates a visible one. The native Windows spawn runs
-				// outside Bun's kill-on-close job, so the host still survives a broker
-				// crash or restart.
-				return spawnDetachedChild(cmd.file, cmd.args, {
-					cwd: launch.cwd,
-					hiddenConsole: true,
-					// The detached drainer owns the read side, so the host's stderr remains
-					// usable after this broker exits while the artifact stays bounded.
-					stdio: ["ignore", "ignore", childStderrSink?.drainer.stdin ?? "ignore"],
-					env: {
-						// Master capability is process-local to direct Bash children and must
-						// never cross a broker lifecycle launch boundary. Per-session env
-						// (#6735) is layered here, below the broker-issued GJC_* keys.
-						...lifecycleSessionHostBaseEnv(sessionHostInheritedEnv(broker, cmd), launch),
-						GJC_AGENT_DIR: broker.settings.agentDir,
-						GJC_CODING_AGENT_DIR: broker.settings.agentDir,
-						GJC_SESSION_ID: launch.id,
-						GJC_STATE_ROOT: launch.root,
-						GJC_LIFECYCLE_REQUEST_ID: effectMarker,
-						GJC_SDK_LIFECYCLE_REQUEST: JSON.stringify(request),
-						// Coordinator-correlation env scoped to this designated launch only (#2549).
-						// The runtime sidecar reads these to write terminal state to the
-						// coordinator-shared file instead of an unread session-local fallback.
-						// The broker computes the file path from coordinatorStateDir + launch.id
-						// because the session ID is generated at spawn time.
-						...(launch.coordinatorStateDir
-							? {
-									[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]: path.join(
-										launch.coordinatorStateDir,
-										"session-states",
-										`${launch.id}.json`,
-									),
-								}
-							: {}),
-						...(launch.coordinatorSessionId
-							? { [GJC_COORDINATOR_SESSION_ID_ENV]: launch.coordinatorSessionId }
-							: {}),
-						...(launch.coordinatorSessionBranch
-							? { [GJC_COORDINATOR_SESSION_BRANCH_ENV]: launch.coordinatorSessionBranch }
-							: {}),
-						...(launch.coordinatorSidecarSigningKey
-							? {
-									[GJC_COORDINATOR_SIDECAR_SIGNATURE_REQUIRED_ENV]: "true",
-									[GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV]: launch.coordinatorSidecarSigningKey,
-									[GJC_COORDINATOR_SIDECAR_KEY_ID_ENV]: launch.coordinatorSidecarKeyId,
-								}
-							: {}),
-					},
-				});
-			});
-			if (!authorizedSpawn.authorized) {
-				await cleanupChildStderr();
+			if (launch.worktreePlan && !childDeadlines)
 				return fail(
-					"startup_admission_refused",
-					"SDK host startup was refused because the broker no longer owns the session root.",
+					worktreeReceipt ? "dependency_preparation_timeout" : "worktree_preparation_timeout",
+					worktreeReceipt
+						? "Dependency preparation exceeded its deadline before the session host was spawned."
+						: "Worktree preparation exceeded its deadline before the session host was spawned.",
 				);
-			}
-			const spawned = authorizedSpawn.value;
-			child = spawned;
-			childStderr = captureChildStderr(spawned, childStderrSink);
-			closeChildStderrSink(childStderrSink);
-			await waitForChildSpawn(spawned);
-			childSpawned = true;
-			const pid = spawned.pid;
-			if (!pid) throw new Error("spawned session has no pid");
-			const incarnation = processIncarnationForBroker(broker, pid);
-			if (!incarnation) throw new Error("spawned session has no readable OS incarnation");
-			spawnedAuthority = { pid, effectMarker, incarnation };
-			await broker.ledger.transition(identity, "effect_started", {
-				effectIntent: { ...effectIntent, childOwnershipEstablished: true },
-			});
-			await writeEffectMarker(launch.root, launch.id, spawnedAuthority);
-			spawned.unref();
-		} catch (error) {
-			closeChildStderrSink(childStderrSink);
-			const terminated =
-				child && childSpawned
-					? await terminateSpawnedChild(
-							child,
-							broker,
-							launch.id,
-							launch.root,
-							lifecycleDeadline,
-							terminationStartDeadline,
-							spawnedAuthority,
-							timing,
-							launch.ephemeral === true,
-						)
-					: true;
+			if (!hasProcessIncarnationAuthority())
+				return fail(
+					"incarnation_unavailable",
+					"OS process incarnation authority is unavailable; refusing to spawn a lifecycle session.",
+				);
+			const deadlines = childDeadlines as LifecycleDeadlines;
 
-			const response = terminated
-				? fail(
-						error instanceof EphemeralHostUnsupportedError ? error.code : "spawn_failed",
-						lifecycleFailureMessage(
-							`Unable to spawn session: ${sanitizeSdkStartupMessage(error, knownSecrets)}`,
-							child,
-						),
-					)
-				: fail(
-						"terminal_uncertain",
-						lifecycleFailureMessage(
-							`Unable to establish spawned-session ownership and could not prove the child dead: ${sanitizeSdkStartupMessage(error, knownSecrets)}`,
-							child,
-						),
+			const coordinatorSidecarTarget =
+				typeof launch.coordinatorStateDir === "string" && typeof launch.coordinatorSidecarKeyId === "string"
+					? {
+							coordinatorStateDir: launch.coordinatorStateDir,
+							coordinatorSidecarKeyId: launch.coordinatorSidecarKeyId,
+						}
+					: {};
+			const request: SessionLifecycleLaunchRequest = {
+				operation,
+				sessionId: launch.id,
+				cwd: launch.cwd,
+				stateRoot: launch.root,
+				effectMarker,
+				receivedAt: deadlines.receivedAt,
+				requestedReadinessTimeoutMs: deadlines.requestedReadinessTimeoutMs,
+				semanticReadyDeadlineAt: deadlines.semanticReadyDeadlineAt,
+				terminationStartDeadlineAt: deadlines.terminationStartDeadlineAt,
+				lifecycleCleanupDeadlineAt: deadlines.lifecycleCleanupDeadlineAt,
+				...(launch.ephemeral === true ? { ephemeral: true } : {}),
+				...(launch.sourceSessionId ? { sourceSessionId: launch.sourceSessionId } : {}),
+				...(launch.sourceSessionPath ? { sourceSessionPath: launch.sourceSessionPath } : {}),
+				...(launch.sourceSessionIdentity ? { sourceSessionIdentity: launch.sourceSessionIdentity } : {}),
+				...(launch.sourceEntryId !== undefined ? { sourceEntryId: launch.sourceEntryId } : {}),
+				...(launch.sourceCwd ? { sourceCwd: launch.sourceCwd } : {}),
+				...(launch.sessionPath ? { sessionPath: launch.sessionPath } : {}),
+				...(launch.sessionIdentity ? { sessionIdentity: launch.sessionIdentity } : {}),
+				...(launch.modelPreset ? { modelPreset: launch.modelPreset } : {}),
+				...(launch.modelId ? { modelId: launch.modelId } : {}),
+				...(launch.mcpServers ? { mcpServers: launch.mcpServers } : {}),
+				...(launch.worktree ? { worktree: launch.worktree } : {}),
+				...(launch.readiness ? { readiness: launch.readiness } : {}),
+				...coordinatorSidecarTarget,
+				...(launch.coordinatorSessionId ? { coordinatorSessionId: launch.coordinatorSessionId } : {}),
+				...(launch.coordinatorSessionBranch ? { coordinatorSessionBranch: launch.coordinatorSessionBranch } : {}),
+			};
+			let child: ChildProcess | undefined;
+			let childStderr: ChildStderrCapture | undefined;
+			let spawnedAuthority: EffectMarker | undefined;
+			let childSpawned = false;
+			const knownSecrets = lifecycleLaunchKnownSecrets(launch);
+			const childStderrSink = openChildStderrSink(broker.settings.agentDir);
+			// Runs once every diagnostic that reads the stderr tail has been composed.
+			const cleanupChildStderr = async (): Promise<void> => {
+				if (childStderr) await childStderr.cleanup();
+				else await abortChildStderrSink(childStderrSink);
+			};
+			try {
+				const authorizedSpawn = broker.runSynchronousEffectWithFreshPublicationAuthority(() => {
+					const cmd = command(broker, launch.ephemeral === true);
+					validateLifecycleExecutable(cmd.file);
+					// hiddenConsole suppresses the console windows on Windows: the host owns
+					// a real hidden console (CREATE_NEW_CONSOLE + SW_HIDE) that its shell
+					// children and their console descendants inherit, whereas a detached host
+					// has none and allocates a visible one. The native Windows spawn runs
+					// outside Bun's kill-on-close job, so the host still survives a broker
+					// crash or restart.
+					return spawnDetachedChild(cmd.file, cmd.args, {
+						cwd: launch.cwd,
+						hiddenConsole: true,
+						// The detached drainer owns the read side, so the host's stderr remains
+						// usable after this broker exits while the artifact stays bounded.
+						stdio: ["ignore", "ignore", childStderrSink?.drainer.stdin ?? "ignore"],
+						env: {
+							// Master capability is process-local to direct Bash children and must
+							// never cross a broker lifecycle launch boundary. Per-session env
+							// (#6735) is layered here, below the broker-issued GJC_* keys.
+							...lifecycleSessionHostBaseEnv(sessionHostInheritedEnv(broker, cmd), launch),
+							GJC_AGENT_DIR: broker.settings.agentDir,
+							GJC_CODING_AGENT_DIR: broker.settings.agentDir,
+							GJC_SESSION_ID: launch.id,
+							GJC_STATE_ROOT: launch.root,
+							GJC_LIFECYCLE_REQUEST_ID: effectMarker,
+							GJC_SDK_LIFECYCLE_REQUEST: JSON.stringify(request),
+							// Coordinator-correlation env scoped to this designated launch only (#2549).
+							// The runtime sidecar reads these to write terminal state to the
+							// coordinator-shared file instead of an unread session-local fallback.
+							// The broker computes the file path from coordinatorStateDir + launch.id
+							// because the session ID is generated at spawn time.
+							...(launch.coordinatorStateDir
+								? {
+										[GJC_COORDINATOR_SESSION_STATE_FILE_ENV]: path.join(
+											launch.coordinatorStateDir,
+											"session-states",
+											`${launch.id}.json`,
+										),
+									}
+								: {}),
+							...(launch.coordinatorSessionId
+								? { [GJC_COORDINATOR_SESSION_ID_ENV]: launch.coordinatorSessionId }
+								: {}),
+							...(launch.coordinatorSessionBranch
+								? { [GJC_COORDINATOR_SESSION_BRANCH_ENV]: launch.coordinatorSessionBranch }
+								: {}),
+							...(launch.coordinatorSidecarSigningKey
+								? {
+										[GJC_COORDINATOR_SIDECAR_SIGNATURE_REQUIRED_ENV]: "true",
+										[GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV]: launch.coordinatorSidecarSigningKey,
+										[GJC_COORDINATOR_SIDECAR_KEY_ID_ENV]: launch.coordinatorSidecarKeyId,
+									}
+								: {}),
+						},
+					});
+				});
+				if (!authorizedSpawn.authorized) {
+					await cleanupChildStderr();
+					return fail(
+						"startup_admission_refused",
+						"SDK host startup was refused because the broker no longer owns the session root.",
 					);
-			await cleanupChildStderr();
-			return response;
-		}
-		try {
-			if (!child || !spawnedAuthority) {
-				return fail("spawn_failed", "Unable to retain the spawned session process identity.");
-			}
-			await broker.ledger.transition(identity, "awaiting_ready", { intendedSessionId: launch.id, effectMarker });
-			const readiness = await waitForReady(
-				broker,
-				launch.id,
-				launch.root,
-				readinessDeadline,
-				spawnedAuthority,
-				timing,
-				child,
-				launch.readiness === "deferred" ? SESSION_PREPARED_EVENT : "session_ready",
-			);
-
-			if (readiness.kind !== "ready") {
-				if (readiness.kind !== "timeout") await settleChildExitObservation(child, childStderr);
-				if (readiness.kind !== "timeout") await childStderr?.flush();
-				const statusAtFailure = childLifecycleStatus(broker, child, spawnedAuthority, childStderr);
-				const diagnostic =
-					readiness.kind === "startup_failed"
-						? lifecycleChildDiagnostic(
-								readiness.failure.phase,
-								"startup completion",
-								statusAtFailure,
-								childStderr,
-								readiness.failure.message,
-								knownSecrets,
+				}
+				const spawned = authorizedSpawn.value;
+				child = spawned;
+				childStderr = captureChildStderr(spawned, childStderrSink);
+				closeChildStderrSink(childStderrSink);
+				await waitForChildSpawn(spawned);
+				childSpawned = true;
+				const pid = spawned.pid;
+				if (!pid) throw new Error("spawned session has no pid");
+				const incarnation = processIncarnationForBroker(broker, pid);
+				if (!incarnation) throw new Error("spawned session has no readable OS incarnation");
+				spawnedAuthority = { pid, effectMarker, incarnation };
+				await broker.ledger.transition(identity, "effect_started", {
+					effectIntent: { ...effectIntent, childOwnershipEstablished: true },
+				});
+				await writeEffectMarker(launch.root, launch.id, spawnedAuthority);
+				spawned.unref();
+			} catch (error) {
+				closeChildStderrSink(childStderrSink);
+				const terminated =
+					child && childSpawned
+						? await terminateSpawnedChild(
+								child,
+								broker,
+								launch.id,
+								launch.root,
+								lifecycleDeadline,
+								terminationStartDeadline,
+								spawnedAuthority,
+								timing,
+								launch.ephemeral === true,
 							)
-						: readiness.kind === "timeout"
+						: true;
+
+				const response = terminated
+					? fail(
+							error instanceof EphemeralHostUnsupportedError ? error.code : "spawn_failed",
+							lifecycleFailureMessage(
+								`Unable to spawn session: ${sanitizeSdkStartupMessage(error, knownSecrets)}`,
+								child,
+							),
+						)
+					: fail(
+							"terminal_uncertain",
+							lifecycleFailureMessage(
+								`Unable to establish spawned-session ownership and could not prove the child dead: ${sanitizeSdkStartupMessage(error, knownSecrets)}`,
+								child,
+							),
+						);
+				await cleanupChildStderr();
+				return response;
+			}
+			try {
+				if (!child || !spawnedAuthority) {
+					return fail("spawn_failed", "Unable to retain the spawned session process identity.");
+				}
+				await broker.ledger.transition(identity, "awaiting_ready", { intendedSessionId: launch.id, effectMarker });
+				const readiness = await waitForReady(
+					broker,
+					launch.id,
+					launch.root,
+					readinessDeadline,
+					spawnedAuthority,
+					timing,
+					child,
+					launch.readiness === "deferred" ? SESSION_PREPARED_EVENT : "session_ready",
+				);
+
+				if (readiness.kind !== "ready") {
+					if (readiness.kind !== "timeout") await settleChildExitObservation(child, childStderr);
+					if (readiness.kind !== "timeout") await childStderr?.flush();
+					const statusAtFailure = childLifecycleStatus(broker, child, spawnedAuthority, childStderr);
+					const diagnostic =
+						readiness.kind === "startup_failed"
 							? lifecycleChildDiagnostic(
-									readiness.stage,
-									readiness.waitingFor,
+									readiness.failure.phase,
+									"startup completion",
 									statusAtFailure,
 									childStderr,
-									undefined,
+									readiness.failure.message,
 									knownSecrets,
 								)
-							: readiness.kind === "ready_probe_failed"
+							: readiness.kind === "timeout"
 								? lifecycleChildDiagnostic(
-										"readiness",
-										"session_ready",
+										readiness.stage,
+										readiness.waitingFor,
 										statusAtFailure,
 										childStderr,
 										undefined,
 										knownSecrets,
 									)
-								: readiness.kind === "child_exited"
+								: readiness.kind === "ready_probe_failed"
 									? lifecycleChildDiagnostic(
 											"readiness",
 											"session_ready",
@@ -8111,129 +8119,17 @@ async function executeLifecycleResponse(
 											undefined,
 											knownSecrets,
 										)
-									: undefined;
-				const terminated = await terminateSpawnedChild(
-					child,
-					broker,
-					launch.id,
-					launch.root,
-					lifecycleDeadline,
-					terminationStartDeadline,
-					spawnedAuthority,
-					timing,
-					launch.ephemeral === true,
-				);
-
-				if (!terminated)
-					return readiness.kind === "ready_probe_failed"
-						? fail(
-								"endpoint_unreadable",
-								`Session ${launch.id} exited, and its readiness could not be determined: ${describeReadyProbeFailure(readiness.probe)}; cleanup could not be proven. ${diagnostic ?? "stage=readiness waiting_for=session_ready child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
-							)
-						: fail(
-								"terminal_uncertain",
-								`Session ${launch.id} did not become ready and its spawned process could not be verified dead. ${diagnostic ?? "stage=readiness waiting_for=session_ready child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
-							);
-				if (readiness.kind === "startup_failed" && readiness.failure.code === SDK_STARTUP_SESSION_HELD_CODE)
-					return { ok: false, error: hostHeldRefusalError(launch.id, readiness.failure) };
-				return readiness.kind === "startup_failed"
-					? fail(
-							readiness.failure.code ?? "spawn_failed",
-							// The child-side normalizer only knows process-scoped secrets; launch-scoped
-							// ones (sidecar key, MCP headers) must be redacted here before the message
-							// leaves the broker.
-							`${sanitizeSdkStartupMessage(readiness.failure.message, knownSecrets)} ${diagnostic ?? "stage=startup waiting_for=startup completion child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
-							undefined,
-							// Only a model-profile failure carries details here; a held one returned above.
-							readiness.failure.details as unknown as Record<string, unknown> | undefined,
-						)
-					: readiness.kind === "ready_then_exited"
-						? readyThenExitedResponse(launch.id, child)
-						: readiness.kind === "ready_probe_failed"
-							? fail(
-									"endpoint_unreadable",
-									`Session ${launch.id} exited, and its readiness could not be determined: ${describeReadyProbeFailure(readiness.probe)} ${diagnostic}.`,
-								)
-							: readiness.kind === "child_exited"
-								? fail(
-										"spawn_failed",
-										`Session ${launch.id} exited before registering readiness. ${diagnostic}.`,
-									)
-								: fail(
-										"readiness_timeout",
-										`Session ${launch.id} did not register an endpoint before the readiness timeout. ${diagnostic}.`,
-									);
-			}
-			await reconcileReadyScope(broker, launch.id, launch.cwd, launch.root, spawnedAuthority);
-			const verified = await currentReadyAuthority(broker, launch.id, launch.root, spawnedAuthority);
-			if (!verified || !sameReadyAuthority(readiness.authority, verified)) {
-				const exited =
-					child.exitCode !== null ||
-					observeProcess(spawnedAuthority.pid, spawnedAuthority.incarnation, value =>
-						processIncarnationForBroker(broker, value),
-					) === "exited";
-				const terminated = await terminateSpawnedChild(
-					child,
-					broker,
-					launch.id,
-					launch.root,
-					lifecycleDeadline,
-					terminationStartDeadline,
-					spawnedAuthority,
-					timing,
-					launch.ephemeral === true,
-				);
-				if (exited && readyThenExitToleranceEnabled())
-					return terminated
-						? readyThenExitedResponse(launch.id, child)
-						: fail(
-								"terminal_uncertain",
-								`Session ${launch.id} ${READY_THEN_EXIT_MESSAGE} and cleanup could not be proven.`,
-							);
-				return terminated
-					? fail("endpoint_stale", "Session endpoint changed while lifecycle readiness was being verified.")
-					: fail(
-							"terminal_uncertain",
-							"Session readiness authority changed and its spawned process could not be verified dead.",
-						);
-			}
-			if (!spawnedAuthority) {
-				return fail("endpoint_stale", "Session endpoint authority is unavailable.");
-			}
-			const replayIncarnation = endpointIncarnation(
-				{
-					endpointGeneration: verified.endpointGeneration,
-					endpointMtimeMs: verified.endpointMtimeMs,
-					pid: spawnedAuthority.pid,
-					...(verified.endpointFileId === undefined ? {} : { endpointFileId: verified.endpointFileId }),
-				},
-				launch.id,
-			);
-			if (!replayIncarnation) {
-				return fail("endpoint_stale", "Session endpoint incarnation is unavailable.");
-			}
-			return {
-				ok: true,
-				result: {
-					sessionId: launch.id,
-					cwd: launch.cwd,
-					endpointGeneration: verified.endpointGeneration,
-					endpointIncarnation: replayIncarnation,
-					pid: verified.endpoint.pid,
-					endpointMtimeMs: verified.endpointMtimeMs,
-					endpoint: verified.endpoint,
-					// Public, ledger-replayable evidence of the bootstrap authority that
-					// reached this runtime. The private key never enters the response.
-					...(launch.coordinatorSidecarKeyId ? { coordinatorSidecarKeyId: launch.coordinatorSidecarKeyId } : {}),
-					...(launch.readiness === "deferred" ? { readiness: "prepared" as const } : {}),
-					...(worktreeReceipt ? { worktree: worktreeReceipt } : {}),
-				},
-			};
-		} catch (error) {
-			let terminated = false;
-			if (child && childSpawned) {
-				try {
-					terminated = await terminateSpawnedChild(
+									: readiness.kind === "child_exited"
+										? lifecycleChildDiagnostic(
+												"readiness",
+												"session_ready",
+												statusAtFailure,
+												childStderr,
+												undefined,
+												knownSecrets,
+											)
+										: undefined;
+					const terminated = await terminateSpawnedChild(
 						child,
 						broker,
 						launch.id,
@@ -8244,21 +8140,153 @@ async function executeLifecycleResponse(
 						timing,
 						launch.ephemeral === true,
 					);
-				} catch {
-					terminated = false;
+
+					if (!terminated)
+						return readiness.kind === "ready_probe_failed"
+							? fail(
+									"endpoint_unreadable",
+									`Session ${launch.id} exited, and its readiness could not be determined: ${describeReadyProbeFailure(readiness.probe)}; cleanup could not be proven. ${diagnostic ?? "stage=readiness waiting_for=session_ready child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
+								)
+							: fail(
+									"terminal_uncertain",
+									`Session ${launch.id} did not become ready and its spawned process could not be verified dead. ${diagnostic ?? "stage=readiness waiting_for=session_ready child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
+								);
+					if (readiness.kind === "startup_failed" && readiness.failure.code === SDK_STARTUP_SESSION_HELD_CODE)
+						return { ok: false, error: hostHeldRefusalError(launch.id, readiness.failure) };
+					return readiness.kind === "startup_failed"
+						? fail(
+								readiness.failure.code ?? "spawn_failed",
+								// The child-side normalizer only knows process-scoped secrets; launch-scoped
+								// ones (sidecar key, MCP headers) must be redacted here before the message
+								// leaves the broker.
+								`${sanitizeSdkStartupMessage(readiness.failure.message, knownSecrets)} ${diagnostic ?? "stage=startup waiting_for=startup completion child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
+								undefined,
+								// Only a model-profile failure carries details here; a held one returned above.
+								readiness.failure.details as unknown as Record<string, unknown> | undefined,
+							)
+						: readiness.kind === "ready_then_exited"
+							? readyThenExitedResponse(launch.id, child)
+							: readiness.kind === "ready_probe_failed"
+								? fail(
+										"endpoint_unreadable",
+										`Session ${launch.id} exited, and its readiness could not be determined: ${describeReadyProbeFailure(readiness.probe)} ${diagnostic}.`,
+									)
+								: readiness.kind === "child_exited"
+									? fail(
+											"spawn_failed",
+											`Session ${launch.id} exited before registering readiness. ${diagnostic}.`,
+										)
+									: fail(
+											"readiness_timeout",
+											`Session ${launch.id} did not register an endpoint before the readiness timeout. ${diagnostic}.`,
+										);
+				}
+				await reconcileReadyScope(broker, launch.id, launch.cwd, launch.root, spawnedAuthority);
+				const verified = await currentReadyAuthority(broker, launch.id, launch.root, spawnedAuthority);
+				if (!verified || !sameReadyAuthority(readiness.authority, verified)) {
+					const exited =
+						child.exitCode !== null ||
+						observeProcess(spawnedAuthority.pid, spawnedAuthority.incarnation, value =>
+							processIncarnationForBroker(broker, value),
+						) === "exited";
+					const terminated = await terminateSpawnedChild(
+						child,
+						broker,
+						launch.id,
+						launch.root,
+						lifecycleDeadline,
+						terminationStartDeadline,
+						spawnedAuthority,
+						timing,
+						launch.ephemeral === true,
+					);
+					if (exited && readyThenExitToleranceEnabled())
+						return terminated
+							? readyThenExitedResponse(launch.id, child)
+							: fail(
+									"terminal_uncertain",
+									`Session ${launch.id} ${READY_THEN_EXIT_MESSAGE} and cleanup could not be proven.`,
+								);
+					return terminated
+						? fail("endpoint_stale", "Session endpoint changed while lifecycle readiness was being verified.")
+						: fail(
+								"terminal_uncertain",
+								"Session readiness authority changed and its spawned process could not be verified dead.",
+							);
+				}
+				if (!spawnedAuthority) {
+					return fail("endpoint_stale", "Session endpoint authority is unavailable.");
+				}
+				const replayIncarnation = endpointIncarnation(
+					{
+						endpointGeneration: verified.endpointGeneration,
+						endpointMtimeMs: verified.endpointMtimeMs,
+						pid: spawnedAuthority.pid,
+						...(verified.endpointFileId === undefined ? {} : { endpointFileId: verified.endpointFileId }),
+					},
+					launch.id,
+				);
+				if (!replayIncarnation) {
+					return fail("endpoint_stale", "Session endpoint incarnation is unavailable.");
+				}
+				return {
+					ok: true,
+					result: {
+						sessionId: launch.id,
+						cwd: launch.cwd,
+						endpointGeneration: verified.endpointGeneration,
+						endpointIncarnation: replayIncarnation,
+						pid: verified.endpoint.pid,
+						endpointMtimeMs: verified.endpointMtimeMs,
+						endpoint: verified.endpoint,
+						// Public, ledger-replayable evidence of the bootstrap authority that
+						// reached this runtime. The private key never enters the response.
+						...(launch.coordinatorSidecarKeyId
+							? { coordinatorSidecarKeyId: launch.coordinatorSidecarKeyId }
+							: {}),
+						...(launch.readiness === "deferred" ? { readiness: "prepared" as const } : {}),
+						...(worktreeReceipt ? { worktree: worktreeReceipt } : {}),
+					},
+				};
+			} catch (error) {
+				let terminated = false;
+				if (child && childSpawned) {
+					try {
+						terminated = await terminateSpawnedChild(
+							child,
+							broker,
+							launch.id,
+							launch.root,
+							lifecycleDeadline,
+							terminationStartDeadline,
+							spawnedAuthority,
+							timing,
+							launch.ephemeral === true,
+						);
+					} catch {
+						terminated = false;
+					}
+				}
+				return terminated
+					? fail(
+							"spawn_failed",
+							`Unable to complete lifecycle startup: ${error instanceof Error ? error.message : String(error)}`,
+						)
+					: fail(
+							"terminal_uncertain",
+							`Unable to complete lifecycle startup and could not prove the child dead: ${error instanceof Error ? error.message : String(error)}`,
+						);
+			} finally {
+				await cleanupChildStderr();
+			}
+		} finally {
+			if (worktreeReservation) {
+				try {
+					await worktreeReservation.release();
+				} catch (error) {
+					logger.warn(`sdk broker: failed to release lifecycle worktree reservation: ${String(error)}`);
 				}
 			}
-			return terminated
-				? fail(
-						"spawn_failed",
-						`Unable to complete lifecycle startup: ${error instanceof Error ? error.message : String(error)}`,
-					)
-				: fail(
-						"terminal_uncertain",
-						`Unable to complete lifecycle startup and could not prove the child dead: ${error instanceof Error ? error.message : String(error)}`,
-					);
-		} finally {
-			await cleanupChildStderr();
 		}
 	}
 
