@@ -43,6 +43,33 @@ async function fixture(managed: boolean) {
 	return { parent, attempt, attemptId, root };
 }
 
+it.skipIf(process.platform === "win32")(
+	"never follows a path-backed attempt link at lookup or after opening a stream",
+	async () => {
+		const { root, attempt } = await fixture(false);
+		const staged = attempt();
+		expect(await staged.exists("0")).toBe(false);
+		const id = await staged.save("candidate", "bash");
+		const file = path.join(staged.dir, `${id}.bash.log`);
+		const foreign = path.join(root, "foreign");
+		await fs.writeFile(foreign, "unrelated", { mode: 0o600 });
+		expect(await staged.readRange(id)).toBe("candidate");
+		const stream = await staged.openReadStream(id);
+		await fs.unlink(file);
+		await fs.symlink(foreign, file);
+		await expect(new Response(stream).text()).rejects.toThrow();
+		await expect(staged.getPath(id)).rejects.toThrow("unsafe_staged_artifact");
+		await expect(staged.readRange(id)).rejects.toThrow("unsafe_staged_artifact");
+		await expect(staged.openReadStream(id)).rejects.toThrow("unsafe_staged_artifact");
+		await fs.unlink(file);
+		await fs.link(foreign, file);
+		await expect(staged.readRange(id)).rejects.toThrow();
+		await fs.rename(staged.dir, `${staged.dir}.old`);
+		await fs.symlink(root, staged.dir);
+		await expect(staged.exists(id)).rejects.toThrow("unsafe_staged_artifact");
+	},
+);
+
 for (const managed of [true, false]) {
 	describe(`${managed ? "managed" : "path-backed"} staging manifest`, () => {
 		it("refuses a prior attempt's 0.read.log instead of aliasing the parent's 0.bash.log", async () => {
