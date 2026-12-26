@@ -399,6 +399,53 @@ for (const phase of ["inventory", "read"]) {
 	});
 }
 
+it("pins a relative parent across cwd changes before commit and rollback", async () => {
+	const first = await fixture(false);
+	const second = await fixture(false);
+	const modulePath = new URL("../src/session/artifacts.ts", import.meta.url).href;
+	const run = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`
+		import { ArtifactManager } from ${JSON.stringify(modulePath)};
+		const parent = new ArtifactManager("out");
+		const attempt = parent.createAttemptStaging("relative");
+		await attempt.save("original", "read");
+		process.chdir(${JSON.stringify(second.root)});
+		await parent.commitAttemptStaging(attempt, "relative");
+		if (await parent.readRange("0") !== "original") throw new Error("wrong parent");
+		await parent.rollbackLastAttemptCommit(attempt);
+	`,
+		],
+		{ cwd: first.root, stdout: "ignore", stderr: "pipe" },
+	);
+	const diagnostic = await new Response(run.stderr).text();
+	expect(await run.exited, diagnostic).toBe(0);
+	expect(await fs.readdir(second.root)).toEqual([]);
+	expect(fsSync.existsSync(path.join(first.root, "out", ".artifact-id-0"))).toBe(true);
+	expect(fsSync.existsSync(path.join(first.root, "out", "0.read.log"))).toBe(false);
+});
+
+it("keeps a republished body when the prior unlink resolves late", async () => {
+	const { attempt, parent, attemptId } = await fixture(false);
+	const staged = attempt();
+	const id = await staged.save("owned", "read");
+	const name = `${id}.read.log`;
+	const unlink = fs.unlink;
+	const hook = vi.spyOn(fs, "unlink").mockImplementationOnce(async pathname => {
+		await unlink(pathname);
+		await staged.publishNamedNoReplace(name, Buffer.from("owned"));
+	});
+	try {
+		expect(await staged.removeNamedBestEffort(name)).toBe(true);
+	} finally {
+		hook.mockRestore();
+	}
+	const mapping = await parent.commitAttemptStaging(staged, attemptId);
+	expect(await parent.readRange(mapping.get(id)!)).toBe("owned");
+});
+
 it("refuses to commit unissued bytes for a matching reservation", async () => {
 	const { attempt, parent, attemptId } = await fixture(false);
 	const successor = attempt();
