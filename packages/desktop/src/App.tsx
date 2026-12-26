@@ -909,7 +909,8 @@ export default function App() {
 		menuTrigger.current = sidebarFocusTarget(trigger);
 		setMenu(next);
 	};
-	const [notice, setNotice] = useState("");
+	const [noticeState, setNotice] = useState<string | { sessionId: string; output: string }>("");
+	const notice = typeof noticeState === "string" ? noticeState : noticeState.output;
 	const [editText, setEditText] = useState("");
 	/** Sidebar rename target; independent of the selected conversation's dialogs. */
 	const [renaming, setRenaming] = useState<{ sessionId: string; title: string } | null>(null);
@@ -1295,7 +1296,14 @@ export default function App() {
 					for (const receipt of event.snapshot.deliveries) await reconcileIndividually(receipt);
 				});
 			}
-			if (event.type === "delivery") enqueueRecovery(() => reconcileReceipt(event.receipt));
+			if (event.type === "delivery") {
+				const { sessionId, disposition } = event.receipt;
+				// Retire transient command output on live admission, not on send, refusal or snapshot replay.
+				if (disposition === "accepted") {
+					setNotice(previous => typeof previous !== "string" && previous.sessionId === sessionId ? "" : previous);
+				}
+				enqueueRecovery(() => reconcileReceipt(event.receipt));
+			}
 			if (event.type === "activity") applyActivityUpdate(event.update);
 			if (event.type === "operator") rememberOperator(event.sessionId, event.event.operation);
 			if (event.type === "gate") {
@@ -2079,7 +2087,7 @@ export default function App() {
 				);
 				if (selectedRef.current === sessionId) {
 					if (result?.queued) setNotice(t("shell.addedToQueue"));
-					else if (result?.output) setNotice(result.output);
+					else if (result?.output) setNotice({ sessionId, output: result.output });
 				}
 			} catch (error) {
 				enqueueRecovery(async () => {
