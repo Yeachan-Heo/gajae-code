@@ -404,13 +404,32 @@ const DERIVED_PREFIXES = ["build-", "dict-", "capture-", "fork-", "overlay-", "p
  * `*.spill.parent-*` (persistent parent→children buckets),
  * `*.spill.metadata-*` (persistent metadata-delta section), and any
  * `*.spill.*.tmp`. Used at every fork/delete/sweep/Memory-parity callsite so
- * ad-hoc filters cannot drift.
+ * ad-hoc filters cannot drift. When the owning transcript path is known, classify
+ * only the suffix after that literal transcript basename so transcript names that
+ * themselves contain `.spill.` remain classifiable.
  */
-export function isDerivedSessionMemoryFile(pathname: string): boolean {
-	const base = pathname.slice(Math.max(pathname.lastIndexOf("/"), pathname.lastIndexOf("\\")) + 1);
-	const idx = base.indexOf(SPILL_SEGMENT);
-	if (idx === -1) return false;
-	const rest = base.slice(idx + SPILL_SEGMENT.length);
+function pathBasename(pathname: string): string {
+	return pathname.slice(Math.max(pathname.lastIndexOf("/"), pathname.lastIndexOf("\\")) + 1);
+}
+
+export function isDerivedSessionMemoryFile(pathname: string, transcriptPath?: string): boolean {
+	const base = pathBasename(pathname);
+	let rest: string;
+	if (transcriptPath !== undefined) {
+		const prefix = `${pathBasename(transcriptPath)}${SPILL_SEGMENT}`;
+		if (!base.startsWith(prefix)) return false;
+		rest = base.slice(prefix.length);
+	} else {
+		const jsonlSegment = `.jsonl${SPILL_SEGMENT}`;
+		const jsonlIdx = base.lastIndexOf(jsonlSegment);
+		if (jsonlIdx !== -1) {
+			rest = base.slice(jsonlIdx + jsonlSegment.length);
+		} else {
+			const idx = base.indexOf(SPILL_SEGMENT);
+			if (idx === -1) return false;
+			rest = base.slice(idx + SPILL_SEGMENT.length);
+		}
+	}
 	if (rest.length === 0) return false;
 	if (DERIVED_SUFFIXES.has(rest)) return true;
 	for (const prefix of DERIVED_PREFIXES) {

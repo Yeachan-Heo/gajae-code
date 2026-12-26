@@ -857,6 +857,15 @@ export interface SessionDerivedFileAuthorization {
 	/** Caller-planned no-replace quarantine destination bound before any mutation. */
 	readonly plannedQuarantinePath: string;
 }
+/** Caller-verified live transcript identity accepted by derived-artifact capture. */
+export interface SessionDerivedTranscriptIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly nlink?: bigint;
+	readonly size: number;
+	readonly mtimeNs?: bigint;
+	readonly sha256?: string;
+}
 export interface SessionDerivedArtifactsAuthorization {
 	readonly transcriptPath: string;
 	readonly parentIdentity: { readonly dev: bigint; readonly ino: bigint };
@@ -1001,6 +1010,135 @@ function sameDerivedFileIdentity(left: SessionStorageFileIdentity, right: Sessio
 		left.mtimeNs === right.mtimeNs &&
 		left.sha256 === right.sha256
 	);
+}
+
+function captureLiveTranscriptIdentity(
+	pathname: string,
+	expected?: SessionDerivedTranscriptIdentity,
+): SessionStorageFileIdentity {
+	let named: fs.BigIntStats;
+	try {
+		named = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		throw new SessionDeleteVerificationError("stat", "Transcript is missing or could not be inspected", {
+			cause: toError(error),
+		});
+	}
+	if (named.isSymbolicLink()) throw new SessionDeleteVerificationError("symlink", "Transcript path is a symlink");
+	if (!named.isFile()) throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
+	if (named.nlink !== 1n)
+		throw new SessionDeleteVerificationError("identity", "Transcript is not a single-link regular file");
+	let fd: number;
+	try {
+		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		throw new SessionDeleteVerificationError(
+			code === "ELOOP" ? "symlink" : "stat",
+			"Transcript could not be opened",
+			{
+				cause: toError(error),
+			},
+		);
+	}
+	try {
+		const before = fs.fstatSync(fd, { bigint: true });
+		if (
+			!before.isFile() ||
+			before.nlink !== 1n ||
+			before.dev !== named.dev ||
+			before.ino !== named.ino ||
+			before.size !== named.size ||
+			before.mtimeNs !== named.mtimeNs
+		)
+			throw new SessionDeleteVerificationError("identity", "Transcript changed before identity capture");
+		let sha256 = "";
+		if (expected?.sha256 !== undefined) {
+			const hash = createHash("sha256");
+			const buffer = Buffer.allocUnsafe(64 * 1024);
+			for (;;) {
+				const count = fs.readSync(fd, buffer, 0, buffer.length, null);
+				if (count === 0) break;
+				hash.update(buffer.subarray(0, count));
+			}
+			const after = fs.fstatSync(fd, { bigint: true });
+			if (
+				after.dev !== before.dev ||
+				after.ino !== before.ino ||
+				after.nlink !== before.nlink ||
+				after.size !== before.size ||
+				after.mtimeNs !== before.mtimeNs ||
+				after.ctimeNs !== before.ctimeNs
+			)
+				throw new SessionDeleteVerificationError("identity", "Transcript changed while hashing");
+			sha256 = hash.digest("hex");
+		}
+		if (expected) {
+			if (
+				expected.dev !== before.dev ||
+				expected.ino !== before.ino ||
+				expected.size !== Number(before.size) ||
+				(expected.nlink !== undefined && expected.nlink !== before.nlink) ||
+				(expected.mtimeNs !== undefined && expected.mtimeNs !== before.mtimeNs) ||
+				(expected.sha256 !== undefined && expected.sha256 !== sha256)
+			)
+				throw new SessionDeleteVerificationError("identity", "Transcript identity does not match authorization");
+		}
+		return {
+			dev: before.dev,
+			ino: before.ino,
+			nlink: before.nlink,
+			size: Number(before.size),
+			mtimeNs: before.mtimeNs,
+			sha256,
+		};
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function assertLiveTranscriptUnchanged(pathname: string, expected: SessionStorageFileIdentity): void {
+	let stat: fs.BigIntStats;
+	try {
+		stat = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		throw new SessionDeleteVerificationError("stat", "Transcript could not be revalidated", {
+			cause: toError(error),
+		});
+	}
+	if (
+		stat.isSymbolicLink() ||
+		!stat.isFile() ||
+		stat.nlink !== expected.nlink ||
+		stat.dev !== expected.dev ||
+		stat.ino !== expected.ino ||
+		Number(stat.size) !== expected.size ||
+		stat.mtimeNs !== expected.mtimeNs
+	)
+		throw new SessionDeleteVerificationError("identity", "Transcript changed during derived-artifact authorization");
+}
+
+const issuedDerivedAuthorizations = new WeakSet<SessionDerivedArtifactsAuthorization>();
+
+function issueDerivedArtifactsAuthorization(
+	authorization: SessionDerivedArtifactsAuthorization,
+): SessionDerivedArtifactsAuthorization {
+	Object.freeze(authorization.parentIdentity);
+	if (authorization.artifacts) {
+		const { identity, tree } = authorization.artifacts;
+		Object.freeze(identity);
+		for (const entry of tree.entries) Object.freeze(entry);
+		Object.freeze(tree.entries);
+		Object.freeze(tree);
+		Object.freeze(authorization.artifacts);
+	}
+	for (const spill of authorization.spillFiles) {
+		Object.freeze(spill.identity);
+		Object.freeze(spill);
+	}
+	Object.freeze(authorization.spillFiles);
+	issuedDerivedAuthorizations.add(authorization);
+	return Object.freeze(authorization);
 }
 
 type DerivedFileState = "payload" | "scrubbed" | "unknown_empty";
@@ -2945,7 +3083,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	listFilesStrictSync(dir: string, pattern: string): string[] {
 		// Strict: never suppress scan/root errors. Authorization inventory depends on
 		// a complete enumeration; a swallowed error here would grant partial authority.
-		return Array.from(new Bun.Glob(pattern).scanSync(dir)).map(name => path.join(dir, name));
+		// Enumerate non-file entries too so symlinks and directories in the derived
+		// spill namespace fail closed instead of disappearing from the inventory.
+		return Array.from(
+			new Bun.Glob(pattern).scanSync({ cwd: dir, onlyFiles: false, dot: pattern.startsWith(".") }),
+		).map(name => path.join(dir, name));
 	}
 
 	async writeText(path: string, content: string): Promise<void> {
@@ -3124,7 +3266,10 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 	}
 	/** Capture parent, artifact tree and spill identities before any transcript mutation. */
-	async captureSessionDerivedArtifacts(transcriptPath: string): Promise<SessionDerivedArtifactsAuthorization> {
+	async captureSessionDerivedArtifacts(
+		transcriptPath: string,
+		expectedTranscriptIdentity?: SessionDerivedTranscriptIdentity,
+	): Promise<SessionDerivedArtifactsAuthorization> {
 		const resolved = path.resolve(transcriptPath);
 		if (!resolved.endsWith(".jsonl"))
 			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
@@ -3139,6 +3284,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		if (parentStat.isSymbolicLink() || !parentStat.isDirectory())
 			throw new SessionDeleteVerificationError("artifacts", "Transcript parent is not a directory");
+		const transcriptIdentity = captureLiveTranscriptIdentity(resolved, expectedTranscriptIdentity);
 		const artifactsDir = resolved.slice(0, -6);
 		let stat: fs.BigIntStats | undefined;
 		try {
@@ -3204,7 +3350,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"containment",
 					"Derived artifact listing escaped the transcript parent",
 				);
-			if (!resolvedCandidate.startsWith(spillPrefix) || !isDerivedSessionMemoryFile(resolvedCandidate)) continue;
+			if (
+				!resolvedCandidate.startsWith(spillPrefix) ||
+				!isDerivedSessionMemoryFile(resolvedCandidate, transcriptBase)
+			)
+				continue;
 			const identity = captureRegularFileIdentity(resolvedCandidate);
 			if (!identity) continue;
 			const plannedQuarantinePath = allocatePlannedQuarantinePath();
@@ -3221,12 +3371,13 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		if (parentAfter.dev !== parentStat.dev || parentAfter.ino !== parentStat.ino)
 			throw new SessionDeleteVerificationError("stat", "Transcript parent changed during authorization");
-		return {
+		assertLiveTranscriptUnchanged(resolved, transcriptIdentity);
+		return issueDerivedArtifactsAuthorization({
 			transcriptPath: resolved,
 			parentIdentity: { dev: parentStat.dev, ino: parentStat.ino },
 			...(artifacts ? { artifacts } : {}),
 			spillFiles,
-		};
+		});
 	}
 
 	/**
@@ -3310,6 +3461,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			);
 		};
 		try {
+			if (!issuedDerivedAuthorizations.has(authorization))
+				throw new SessionDeleteVerificationError(
+					"containment",
+					"Derived artifact authorization was not issued by capture",
+				);
 			if (!resolved.endsWith(".jsonl"))
 				throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
 			if (authorization.transcriptPath !== resolved)
@@ -3350,7 +3506,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					spill.path !== path.resolve(spill.path) ||
 					path.dirname(spill.path) !== directory ||
 					!spill.path.startsWith(spillPrefix) ||
-					!isDerivedSessionMemoryFile(spill.path)
+					!isDerivedSessionMemoryFile(spill.path, resolved)
 				)
 					throw new SessionDeleteVerificationError(
 						"containment",
@@ -3567,6 +3723,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				activeSpill = plan.spill;
 				if (plan.payloadRemoval) {
 					const payload = plan.payloadRemoval;
+					assertTranscriptAbsent();
 					const deletion = nativeExactUnlink(payload.path, {
 						dev: payload.identity.dev,
 						ino: payload.identity.ino,

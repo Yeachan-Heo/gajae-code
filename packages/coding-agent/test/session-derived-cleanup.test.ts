@@ -515,16 +515,18 @@ describe("session derived artifact cleanup", () => {
 			// Model residue-free completion using the actual receipt from the partial run.
 			fs.unlinkSync(first.plannedQuarantinePath);
 			fs.unlinkSync(spillB);
-			const originalInode = first.identity.ino;
-			first.identity.ino += 1n;
+			expect(() => Object.assign(first.identity, { ino: first.identity.ino + 1n })).toThrow(TypeError);
+			const forged = structuredClone(authorization);
+			const forgedSpill = forged.spillFiles.find(spill => spill.path === first.path);
+			if (!forgedSpill) throw new Error("Missing cloned spill");
+			forgedSpill.identity.ino += 1n;
 			const changed = await fixture.storage.deleteSessionDerivedArtifacts(
 				fixture.transcriptPath,
-				authorization,
+				forged,
 				blocked,
 			);
 			expect(expectPending(changed).kind).toBe("containment");
 			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
-			first.identity.ino = originalInode;
 			const resumed = await fixture.storage.deleteSessionDerivedArtifacts(
 				fixture.transcriptPath,
 				authorization,
@@ -974,5 +976,170 @@ describe("session derived artifact cleanup", () => {
 		fs.unlinkSync(retainedPath);
 		const third = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization, second);
 		expect(third).toEqual({ kind: "cleaned" });
+	});
+
+	it("refuses to capture derived artifacts after the transcript is gone", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "index\n");
+		removeTranscript(fixture);
+
+		const failure: unknown = await fixture.storage
+			.captureSessionDerivedArtifacts(fixture.transcriptPath)
+			.catch(error => error);
+
+		expect(failure).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((failure as SessionDeleteVerificationError).kind).toBe("stat");
+		expect(fs.readFileSync(spillPath, "utf8")).toBe("index\n");
+	});
+
+	it("refuses to capture when the transcript path is a symlink or directory", async () => {
+		const symlinkFixture = makeFixture();
+		const symlinkSpill = writeSpill(symlinkFixture, "idx", "index\n");
+		const target = path.join(symlinkFixture.root, "real-transcript.jsonl");
+		fs.renameSync(symlinkFixture.transcriptPath, target);
+		fs.symlinkSync(target, symlinkFixture.transcriptPath);
+
+		const symlinkFailure: unknown = await symlinkFixture.storage
+			.captureSessionDerivedArtifacts(symlinkFixture.transcriptPath)
+			.catch(error => error);
+		expect(symlinkFailure).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((symlinkFailure as SessionDeleteVerificationError).kind).toBe("symlink");
+		expect(fs.readFileSync(symlinkSpill, "utf8")).toBe("index\n");
+		expect(fs.readFileSync(target, "utf8")).toContain('"id":"session-id"');
+
+		const directoryFixture = makeFixture("directory-transcript.jsonl");
+		const directorySpill = writeSpill(directoryFixture, "idx", "index\n");
+		fs.unlinkSync(directoryFixture.transcriptPath);
+		fs.mkdirSync(directoryFixture.transcriptPath);
+
+		const directoryFailure: unknown = await directoryFixture.storage
+			.captureSessionDerivedArtifacts(directoryFixture.transcriptPath)
+			.catch(error => error);
+		expect(directoryFailure).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((directoryFailure as SessionDeleteVerificationError).kind).toBe("identity");
+		expect(fs.lstatSync(directoryFixture.transcriptPath).isDirectory()).toBe(true);
+		expect(fs.readFileSync(directorySpill, "utf8")).toBe("index\n");
+	});
+
+	it("binds capture to the caller-verified transcript identity", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "index\n");
+		const stat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const expected = {
+			dev: stat.dev,
+			ino: stat.ino,
+			nlink: stat.nlink,
+			size: Number(stat.size),
+			mtimeNs: stat.mtimeNs,
+			sha256: sha256File(fixture.transcriptPath),
+		};
+
+		const authorization = await fixture.storage.captureSessionDerivedArtifacts(fixture.transcriptPath, expected);
+		expect(authorization.spillFiles.map(spill => spill.path)).toEqual([spillPath]);
+
+		const mismatch: unknown = await fixture.storage
+			.captureSessionDerivedArtifacts(fixture.transcriptPath, { ...expected, ino: stat.ino + 1n })
+			.catch(error => error);
+		expect(mismatch).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((mismatch as SessionDeleteVerificationError).kind).toBe("identity");
+	});
+
+	it("refuses to authorize a symlink or directory in the derived spill namespace", async () => {
+		const symlinkFixture = makeFixture();
+		const target = path.join(symlinkFixture.sessionsDir, "target.bin");
+		fs.writeFileSync(target, "target\n");
+		const symlinkSpill = `${symlinkFixture.transcriptPath}.spill.idx`;
+		fs.symlinkSync(target, symlinkSpill);
+
+		const symlinkFailure: unknown = await symlinkFixture.storage
+			.captureSessionDerivedArtifacts(symlinkFixture.transcriptPath)
+			.catch(error => error);
+		expect(symlinkFailure).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((symlinkFailure as SessionDeleteVerificationError).kind).toBe("identity");
+		expect(fs.lstatSync(symlinkSpill).isSymbolicLink()).toBe(true);
+		expect(fs.readFileSync(target, "utf8")).toBe("target\n");
+
+		const directoryFixture = makeFixture();
+		const directorySpill = `${directoryFixture.transcriptPath}.spill.idx`;
+		fs.mkdirSync(directorySpill);
+		fs.writeFileSync(path.join(directorySpill, "inner.bin"), "inner\n");
+
+		const directoryFailure: unknown = await directoryFixture.storage
+			.captureSessionDerivedArtifacts(directoryFixture.transcriptPath)
+			.catch(error => error);
+		expect(directoryFailure).toBeInstanceOf(SessionDeleteVerificationError);
+		expect((directoryFailure as SessionDeleteVerificationError).kind).toBe("identity");
+		expect(fs.lstatSync(directorySpill).isDirectory()).toBe(true);
+		expect(fs.readFileSync(path.join(directorySpill, "inner.bin"), "utf8")).toBe("inner\n");
+	});
+
+	it("authorizes and cleans derived spills when the transcript basename contains .spill.", async () => {
+		const fixture = makeFixture("report.spill.old.jsonl");
+		const idxSpill = writeSpill(fixture, "idx", "index\n");
+		const tailSpill = writeSpill(fixture, "tail", "tail\n");
+		const foreignSpill = writeSpill(fixture, "foreign", "foreign\n");
+
+		const authorization = await authorize(fixture, [idxSpill, tailSpill]);
+		removeTranscript(fixture);
+
+		const result = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+		expect(result).toEqual({ kind: "cleaned" });
+		expect(pathExists(idxSpill)).toBe(false);
+		expect(pathExists(tailSpill)).toBe(false);
+		expect(fs.readFileSync(foreignSpill, "utf8")).toBe("foreign\n");
+	});
+
+	it("rechecks transcript absence before each spill removal step", async () => {
+		const fixture = makeFixture();
+		const spillA = writeSpill(fixture, "idx", "index\n");
+		const spillB = writeSpill(fixture, "tail", "tail\n");
+		const contents = new Map([
+			[spillA, "index\n"],
+			[spillB, "tail\n"],
+		]);
+		const transcriptContent = fs.readFileSync(fixture.transcriptPath, "utf8");
+		const authorization = await authorize(fixture, [spillA, spillB]);
+		const first = authorization.spillFiles[0];
+		const second = authorization.spillFiles[1];
+		if (!first || !second) throw new Error("Expected both authorized spill files");
+		removeTranscript(fixture);
+
+		const realLstatSync = fs.lstatSync.bind(fs);
+		let transcriptChecks = 0;
+		vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) => {
+			const value = typeof pathname === "string" ? path.resolve(pathname) : pathname.toString();
+			if (value === fixture.transcriptPath) {
+				transcriptChecks += 1;
+				if (transcriptChecks === 3) fs.writeFileSync(fixture.transcriptPath, transcriptContent);
+			}
+			return realLstatSync(pathname, options as never);
+		}) as typeof fs.lstatSync);
+
+		const result = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization);
+		const error = expectPending(result);
+		expect(error.kind).toBe("identity");
+		expect(error.message).toBe("Transcript path became occupied during derived-artifact cleanup");
+		expect(pathExists(first.path)).toBe(false);
+		expect(fs.readFileSync(second.path, "utf8")).toBe(contents.get(second.path));
+	});
+
+	it("rejects a modified authorization snapshot and preserves a replacement spill", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const authorization = await authorize(fixture, [spillPath]);
+		const authorized = authorization.spillFiles[0];
+		if (!authorized) throw new Error("Expected exactly one authorized spill file");
+		removeTranscript(fixture);
+
+		fs.writeFileSync(`${spillPath}.new`, "replacement-index\n");
+		fs.renameSync(`${spillPath}.new`, spillPath);
+		const replacementIdentity = fileIdentity(spillPath);
+		expect(replacementIdentity.ino).not.toBe(authorized.identity.ino);
+		expect(() => Object.assign(authorized.identity, replacementIdentity)).toThrow(TypeError);
+		const forged = { ...authorization, spillFiles: [{ ...authorized, identity: replacementIdentity }] };
+		const result = await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, forged);
+		expect(expectPending(result).kind).toBe("containment");
+		expectPending(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization));
+		expect(fs.readFileSync(spillPath, "utf8")).toBe("replacement-index\n");
 	});
 });
