@@ -3108,15 +3108,23 @@ function isFoldedContraction(
 	// never interpret a prefix attached to a closing quote as a short word.
 	if (/['"`][a-z]{1,2}$/i.test(before)) return false;
 	// A possessive before a nested value must not consume that value's opener.
-	if (/\p{L}s$/iu.test(before) && /^[\s[{]/.test(after)) return true;
+	const possessive = /\p{L}s$/iu.test(before);
+	if (possessive) {
+		let next = apostrophe + 1;
+		while (text[next] === " " || text[next] === "\t") next++;
+		if (text[next] === "[" || text[next] === "{") return true;
+	}
 	// A name or elision on the final prose line may precede a standalone closer.
 	// Never infer this from a bracket attached to the word, or across a later quote.
 	if (
 		apostrophe === lastApostrophe &&
-		(isWordApostrophe(text, index, apostrophe) || (/\s$/.test(before) && /^tis\b/i.test(after)))
+		(possessive || isWordApostrophe(text, index, apostrophe) || (/\s$/.test(before) && /^tis\b/i.test(after)))
 	) {
-		const tail = text.slice(apostrophe + 1, apostrophe + 257);
-		if (/^[\p{L} \t]+\r?\n[+-]?[ \t]*[\]}][ \t]*\r?\n/u.test(tail)) return true;
+		const tail = text.slice(apostrophe + 1);
+		const closer = /^[\p{L} \t]*\r?\n[+-]?[ \t]*[\]}](?=[ \t]*\r?\n)/u.exec(tail);
+		// A later closer could be the real end of an unterminated value.
+		if (closer && apostrophe + closer[0].length === Math.max(text.lastIndexOf("]"), text.lastIndexOf("}")))
+			return true;
 	}
 	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
 	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;

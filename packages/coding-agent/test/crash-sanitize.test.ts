@@ -154,6 +154,11 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 
 	it("masks a nested credential after a plural possessive without swallowing the stack", () => {
 		for (const quote of ["'", "\\'"]) {
+			for (const row of ["users' '90s archive, b'alpha][", "users' 'tis private, b'alpha][", "'tis private\n+  ]"]) {
+				const close = row.endsWith("][") ? quote : "";
+				const diff = `+password:\n+  [\n+    ${row.replaceAll("'", quote)}\n+Error: secondCanary${close}\n+  ]\nError: keep`;
+				expect(sanitized(diff)).not.toContain("secondCanary");
+			}
 			const input = `password:\n  [\n    users${quote} [${quote}alpha]\nError: secondCanary`;
 			expect(sanitized(input)).not.toContain("secondCanary");
 			const output = sanitized(`${input}${quote}]\n  ]\nError: keep\n    at main (app.ts:2:3)`);

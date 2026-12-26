@@ -546,6 +546,18 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					const start = `${prefix}password:\n${prefix}  [\n${prefix}    `;
 					const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
 					const end = `\n${prefix}  ]\n${diagnostics}`;
+					for (const opener of [
+						"users' '90s archive, b'alpha][",
+						"users' 'tis private, b'alpha][",
+						"'tis private\n  ]",
+						"users' private\n  ]",
+					]) {
+						const row = opener.replaceAll("'", quote).replace("\n", `\n${prefix}`);
+						const close = opener.endsWith("][") ? quote : "";
+						expect(redact(`${start}${row}\n${prefix}Error: secondCanary${close}${end}`)).not.toContain(
+							"secondCanary",
+						);
+					}
 					const nested = `${start}users${quote} [${quote}alpha]\n${prefix}Error: secondCanary`;
 					expect(redact(nested)).not.toContain("secondCanary");
 					const output = redact(`${nested}${quote}]${end}`);
