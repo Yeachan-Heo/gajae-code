@@ -1,0 +1,5 @@
+### Fixed
+
+- Live transcript redraws no longer alternate between blank spacer rows and the transcript tail after rewinding or when a running tool shrinks. The viewport stays stable across repeated frames while native scrollback rows remain unique.
+- Folding completed tool output no longer leaves a large gap above the composer. Returning from older messages preserves output received while scrolling, and changes to the activity indicator no longer repeat the top rows of the conversation.
+- Parallel tool calls keep their own cards when another message finishes first, without leaving an extra “started” line in the conversation.
