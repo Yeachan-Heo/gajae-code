@@ -377,10 +377,9 @@ describe("session derived artifact cleanup", () => {
 	it("propagates spill listing failures instead of authorizing an empty inventory", async () => {
 		const fixture = makeFixture();
 		writeSpill(fixture, "idx", "index\n");
-		const original = fixture.storage.listFilesStrictSync;
-		fixture.storage.listFilesStrictSync = () => {
+		const scan = vi.spyOn(fs, "readdirSync").mockImplementationOnce(() => {
 			throw new Error("scan_failed");
-		};
+		});
 		try {
 			const failure: unknown = await fixture.storage
 				.captureSessionDerivedArtifacts(fixture.transcriptPath)
@@ -389,9 +388,47 @@ describe("session derived artifact cleanup", () => {
 			expect((failure as SessionDeleteVerificationError).kind).toBe("stat");
 			expect((failure as Error).message).toContain("listing failed");
 		} finally {
-			fixture.storage.listFilesStrictSync = original;
+			scan.mockRestore();
 		}
 	});
+
+	it("keeps matching directories out of strict transcript listings but refuses spill directories", async () => {
+		const fixture = makeFixture();
+		fs.mkdirSync(path.join(fixture.sessionsDir, "notes.jsonl"));
+		fs.mkdirSync(`${fixture.transcriptPath}.spill.idx`);
+		expect(fixture.storage.listFilesStrictSync(fixture.sessionsDir, "*.jsonl")).toEqual([fixture.transcriptPath]);
+		await expect(fixture.storage.captureSessionDerivedArtifacts(fixture.transcriptPath)).rejects.toMatchObject({
+			kind: "identity",
+		});
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a spill swapped for a FIFO without waiting for a writer",
+		async () => {
+			const fixture = makeFixture();
+			const spill = writeSpill(fixture, "idx", "index");
+			const fifo = path.join(fixture.root, "fifo");
+			const created = Bun.spawnSync(["mkfifo", fifo]);
+			expect(created.exitCode).toBe(0);
+			const open = fs.openSync.bind(fs);
+			let swapped = false;
+			vi.spyOn(fs, "openSync").mockImplementation(((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+				if (file === spill && !swapped) {
+					// Never let a regression block the test process itself.
+					if (typeof flags !== "number" || !(flags & fs.constants.O_NONBLOCK))
+						throw new Error("Blocking spill open");
+					fs.renameSync(fifo, spill);
+					swapped = true;
+				}
+				return open(file, flags, mode);
+			}) as typeof fs.openSync);
+			await expect(fixture.storage.captureSessionDerivedArtifacts(fixture.transcriptPath)).rejects.toMatchObject({
+				kind: "identity",
+			});
+			expect(swapped).toBe(true);
+			expect(fs.lstatSync(spill).isFIFO()).toBe(true);
+		},
+	);
 
 	it("validates every authorized spill before removing any file", async () => {
 		const fixture = makeFixture();

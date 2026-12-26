@@ -971,7 +971,7 @@ function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentit
 		throw new SessionDeleteVerificationError("identity", "Derived artifact is not a single-link regular file");
 	let fd: number;
 	try {
-		fd = fs.openSync(pathname, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
 	} catch (error) {
 		if (isEnoent(error)) return undefined;
 		throw new SessionDeleteVerificationError(
@@ -3109,11 +3109,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	listFilesStrictSync(dir: string, pattern: string): string[] {
 		// Strict: never suppress scan/root errors. Authorization inventory depends on
 		// a complete enumeration; a swallowed error here would grant partial authority.
-		// Enumerate non-file entries too so symlinks and directories in the derived
-		// spill namespace fail closed instead of disappearing from the inventory.
-		return Array.from(
-			new Bun.Glob(pattern).scanSync({ cwd: dir, onlyFiles: false, dot: pattern.startsWith(".") }),
-		).map(name => path.join(dir, name));
+		return Array.from(new Bun.Glob(pattern).scanSync(dir)).map(name => path.join(dir, name));
 	}
 
 	async writeText(path: string, content: string): Promise<void> {
@@ -3347,12 +3343,12 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		const spillBasePrefix = `${transcriptBase}.spill.`;
 		let listed: string[];
 		try {
-			// Enumerate a fixed wildcard and apply the transcript basename literally so
-			// bracketed or glob-like names cannot hide an authorized spill file.
-			const scanPattern = transcriptBase.startsWith(".") ? ".*" : "*";
-			listed = this.listFilesStrictSync(directory, scanPattern).filter(candidate =>
-				path.basename(candidate).startsWith(spillBasePrefix),
-			);
+			// Unlike transcript inventory, capture must see non-files and hidden names.
+			// Match literally, even when the transcript name contains glob syntax.
+			listed = fs
+				.readdirSync(directory)
+				.filter(name => name.startsWith(spillBasePrefix))
+				.map(name => path.join(directory, name));
 		} catch (error) {
 			throw new SessionDeleteVerificationError("stat", "Derived artifact listing failed", {
 				cause: toError(error),
