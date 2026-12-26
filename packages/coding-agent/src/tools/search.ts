@@ -25,6 +25,8 @@ import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
+	assertLocalOnlyReadPaths,
+	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
 	getActiveCredentialBoundary,
 	getActiveWorkspaceConfinement,
@@ -141,6 +143,7 @@ function containsTopLevelComma(entry: string): boolean {
 async function resolveArchiveSearchPaths(
 	paths: string[],
 	cwd: string,
+	fetchEnabled: boolean,
 	signal?: AbortSignal,
 ): Promise<{
 	resolvedPaths: string[];
@@ -170,6 +173,7 @@ async function resolveArchiveSearchPaths(
 			const member = candidates.find(c => c.subPath !== "" && c.archivePath !== entry);
 			if (!member) continue;
 
+			await assertLocalOnlyReadPathsResolved([member.archivePath], cwd, fetchEnabled);
 			const archiveAbs = resolveReadPath(member.archivePath, cwd);
 			let archive = archiveCache.get(archiveAbs);
 			if (!archive) {
@@ -303,6 +307,9 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 		// Recurring real-world failure mode: models omit `paths` for repo-wide
 		// searches. Default to the working directory instead of failing the call.
 		const paths = params.paths ?? ["."];
+		const fetchEnabled = this.session.settings.get("fetch.enabled");
+		assertLocalOnlyReadPaths(paths, fetchEnabled);
+		await assertLocalOnlyReadPathsResolved(paths, this.session.cwd, fetchEnabled);
 		const requestedTimeoutMs = timeout != null ? Math.round(timeout * 1000) : DEFAULT_SEARCH_TIMEOUT_MS;
 		const timeoutMs = Math.min(MAX_SEARCH_TIMEOUT_MS, Math.max(MIN_SEARCH_TIMEOUT_MS, requestedTimeoutMs));
 		const deadlineAt = Date.now() + timeoutMs;
@@ -337,7 +344,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				displaySet: archiveDisplaySet,
 				unreadable: archiveUnreadable,
 				cleanup: cleanupArchiveScratch,
-			} = await resolveArchiveSearchPaths(paths, this.session.cwd, combinedSignal);
+			} = await resolveArchiveSearchPaths(paths, this.session.cwd, fetchEnabled, combinedSignal);
 			let completedResult: AgentToolResult<SearchToolDetails> | undefined;
 			try {
 				throwIfSearchCancelled();
@@ -364,6 +371,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 				const scope = await resolveToolSearchScope({
 					rawPaths: resolvedPaths,
 					cwd: this.session.cwd,
+					settings: this.session.settings,
 					getArtifactsDir: this.session.getArtifactsDir,
 					mcpManager: this.session.getMcpManager?.(),
 					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,

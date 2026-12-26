@@ -122,6 +122,8 @@ export interface AskAnswerRequest {
 	timeoutMs?: number;
 	/** Number of trailing synthetic transition entries (Other/clarification) appended by the ask tool. */
 	transitionCount?: number;
+	/** Human-blocked workflow ask: only an attended human reply may settle it. */
+	humanBlocked?: boolean;
 }
 
 export type AskRemoteInteraction =

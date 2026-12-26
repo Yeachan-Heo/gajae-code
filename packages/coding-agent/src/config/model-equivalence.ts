@@ -218,11 +218,6 @@ export function compareEquivalentModelVariants(
 		: formatCanonicalVariantSelector(left).localeCompare(formatCanonicalVariantSelector(right));
 }
 
-/** @deprecated Use compareEquivalentModelVariants for total variant ranking. */
-export function compareModelVariantRank(left: Model<Api>, right: Model<Api>): number {
-	return compareEquivalentModelVariants(left, right);
-}
-
 function buildOverrideMap(overrides: Record<string, string> | undefined): Map<string, string> {
 	const result = new Map<string, string>();
 	if (!overrides) {

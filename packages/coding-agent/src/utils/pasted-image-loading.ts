@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ImageContent } from "@gajae-code/ai/core";
 import { formatBytes, parseImageMetadata } from "@gajae-code/utils";
+import { WorkspaceConfinement } from "../tools/workspace-confine";
 import {
 	MAX_IMAGE_INPUT_BYTES,
 	MAX_PASTED_IMAGE_DECODED_BYTES,
@@ -150,6 +151,17 @@ async function hasLinkedPathBelowRoot(root: string, imagePath: string, signal: A
 	return false;
 }
 
+/** In a confined root the model may have replaced a directory on the path with a link, so the pinned walk opens it. */
+async function openImageDescriptor(imagePath: string, canonicalPath: string): Promise<fs.FileHandle> {
+	try {
+		const confinement = WorkspaceConfinement.forUserPath(imagePath);
+		if (confinement) return await confinement.openFile(imagePath);
+	} catch {
+		throw unsafePath(imagePath);
+	}
+	return await fs.open(canonicalPath, PASTED_IMAGE_OPEN_FLAGS);
+}
+
 async function openStablePastedImage(
 	imagePath: string,
 	index: number,
@@ -184,7 +196,7 @@ async function openStablePastedImage(
 	signal.throwIfAborted();
 	if (!sameStableFileState(initialSourceState, initialCanonicalState)) throw unsafePath(imagePath);
 
-	const handle = await fs.open(canonicalPath, PASTED_IMAGE_OPEN_FLAGS);
+	const handle = await openImageDescriptor(imagePath, canonicalPath);
 	try {
 		signal.throwIfAborted();
 		await dependencies.afterDescriptorOpen?.(imagePath, index);

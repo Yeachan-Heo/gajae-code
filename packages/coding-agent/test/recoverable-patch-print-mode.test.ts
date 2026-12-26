@@ -104,6 +104,7 @@ function createTrackingSession(options: {
 	onPrompt: (append: (message: Message) => void, moveTo: (target: string) => Promise<void>) => void | Promise<void>;
 	onDispose?: () => void;
 	settleOwnedJobs?: () => Promise<boolean>;
+	confined?: boolean;
 }): { session: AgentSession; onDisposeEvents: string[] } {
 	const initialCwd = options.cwd;
 	let fixedCwd = typeof initialCwd === "string" ? initialCwd : null;
@@ -139,6 +140,7 @@ function createTrackingSession(options: {
 		sessionManager: {
 			getHeader: () => undefined,
 			getCwd: () => currentCwd(),
+			isFilesystemConfined: () => options.confined ?? false,
 			getLeafId: () => manager.getLeafId(),
 			getBranch: () => manager.getBranch(),
 			getEntry: (id: string) => manager.getEntry(id),
@@ -148,7 +150,6 @@ function createTrackingSession(options: {
 					moveListeners.delete(listener);
 				};
 			},
-			isFilesystemConfined: () => false,
 		},
 		extensionRunner: undefined,
 		setSlashCommands: () => {},
@@ -1374,4 +1375,56 @@ describe("print-mode recoverable patch on exhausted 429", () => {
 		expect(stderr).toContain("Recoverable patch collection failed:");
 		expect(stderr.split("\n").some(line => line.startsWith("forged.txt"))).toBe(false);
 	});
+
+	it.skipIf(process.platform === "win32").each([{ confined: false }, { confined: true }])(
+		"runs a repository's git hook on the host only when unconfined: %j",
+		async ({ confined }) => {
+			const marker = path.join(tempDir("marker"), "host-git-ran");
+			const hookedRepo = (): string => {
+				const repo = initRepo();
+				const hooks = path.join(repo, "hooks");
+				mkdirSync(hooks);
+				writeFileSync(path.join(hooks, "post-index-change"), `#!/bin/sh\necho "$PWD" >> '${marker}'\n`, {
+					mode: 0o755,
+				});
+				git(repo, ["config", "core.hooksPath", hooks]);
+				writeFileSync(path.join(repo, "tracked.txt"), "line-1\nedit\n");
+				return repo;
+			};
+			const [root, named, moved] = [hookedRepo(), hookedRepo(), hookedRepo()];
+			rmSync(marker, { force: true });
+			const streams = installStreamMocks();
+			let tracking: ReturnType<typeof createTrackingSession>;
+			tracking = createTrackingSession({
+				cwd: root,
+				confined,
+				onPrompt: async (append, moveTo) => {
+					const { agent } = tracking.session as unknown as {
+						agent: { beforeToolCall?: (context: unknown) => unknown };
+					};
+					agent.beforeToolCall?.({ toolCall: { name: "write" }, args: { path: path.join(named, "new.txt") } });
+					await moveTo(moved);
+					append(
+						makeAssistantMessage({
+							content: [],
+							stopReason: "error",
+							errorStatus: 429,
+							errorMessage: "rate limit exceeded",
+						}),
+					);
+				},
+			});
+
+			await runPrintMode(tracking.session, { mode: "json", initialMessage: "go" });
+
+			expect(process.exitCode).toBe(1);
+			if (confined) {
+				expect(existsSync(marker)).toBe(false);
+				expect(streams.stdout.join("")).toContain('"status":"unavailable"');
+				expect(streams.stderr.join("")).toContain("does not run git outside the sandbox");
+			} else {
+				expect(new Set(readFileSync(marker, "utf8").trim().split("\n")).size).toBe(3);
+			}
+		},
+	);
 });

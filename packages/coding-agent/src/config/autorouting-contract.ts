@@ -431,9 +431,6 @@ export function buildAutoroutingSettingsBatch(
 	];
 }
 
-/** Convenience aliases for controller intents that all use one atomic batch. */
-export const buildAutoroutingApplyPatches = buildAutoroutingSettingsBatch;
-export const buildAutoroutingRefreshPatches = buildAutoroutingSettingsBatch;
 export const buildAutoroutingClearPatches = () => buildAutoroutingSettingsBatch({ clear: true });
 
 /** Build the separate single-key enabled toggle mutation. */
