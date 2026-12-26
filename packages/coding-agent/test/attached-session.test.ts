@@ -43,6 +43,10 @@ class FakeTransport implements AttachedSessionTransport {
 		options?: { confirm?: boolean; idempotencyKey?: string };
 	}> = [];
 	operatorAborts: Array<"turn" | "owned"> = [];
+	operatorAbortOptions: Array<{
+		scope: "turn" | "owned";
+		options?: { idempotencyKey?: string; expectedSdkRunToken?: string };
+	}> = [];
 	closeCalls = 0;
 	info: Record<string, unknown> = {
 		sessionId: "child-1",
@@ -63,7 +67,10 @@ class FakeTransport implements AttachedSessionTransport {
 	queryHandler?: QueryHandler;
 	controlHandler?: ControlHandler;
 	closeHandler?: () => Promise<Record<string, unknown>> | Record<string, unknown>;
-	operatorAbortHandler?: (scope: "turn" | "owned") => Record<string, unknown>;
+	operatorAbortHandler?: (
+		scope: "turn" | "owned",
+		options?: { idempotencyKey?: string; expectedSdkRunToken?: string },
+	) => Record<string, unknown> | Promise<Record<string, unknown>>;
 
 	async query(query: string, input: Record<string, unknown> = {}, cursor?: string): Promise<Record<string, unknown>> {
 		this.queries.push({ query, input, ...(cursor === undefined ? {} : { cursor }) });
@@ -143,9 +150,13 @@ class FakeTransport implements AttachedSessionTransport {
 		}
 	}
 
-	async operatorAbort(scope: "turn" | "owned"): Promise<Record<string, unknown>> {
+	async operatorAbort(
+		scope: "turn" | "owned",
+		options?: { idempotencyKey?: string; expectedSdkRunToken?: string },
+	): Promise<Record<string, unknown>> {
 		this.operatorAborts.push(scope);
-		if (this.operatorAbortHandler) return this.operatorAbortHandler(scope);
+		this.operatorAbortOptions.push({ scope, ...(options ? { options } : {}) });
+		if (this.operatorAbortHandler) return await this.operatorAbortHandler(scope, options);
 		return { aborted: true, turn: "stopped" };
 	}
 
@@ -232,7 +243,7 @@ async function writeAttachEndpoint(repo: string, sessionId: string): Promise<num
 	return (await fs.stat(file)).mtimeMs;
 }
 
-function attachRouterClient(sessionId: string, repo: string): SessionRouterClient {
+function attachRouterClient(sessionId: string, repo: string, activeSdkRunToken?: string): SessionRouterClient {
 	return {
 		onFrame: () => () => {},
 		request: async frame => {
@@ -240,7 +251,16 @@ function attachRouterClient(sessionId: string, repo: string): SessionRouterClien
 			if (frame.type === "query_request") {
 				switch (frame.query) {
 					case "session.info":
-						return { ok: true, result: { sessionId, name: sessionId, cwd: repo, streaming: false } };
+						return {
+							ok: true,
+							result: {
+								sessionId,
+								name: sessionId,
+								cwd: repo,
+								streaming: activeSdkRunToken !== undefined,
+								...(activeSdkRunToken === undefined ? {} : { run: { state: "running", activeSdkRunToken } }),
+							},
+						};
 					case "session.checkpoint":
 						return {
 							ok: true,
@@ -674,6 +694,7 @@ describe("attached session model", () => {
 			transport: cancelTransport,
 		});
 		await cancelSession.start();
+		await cancelSession.prompt(cancelSession.handle, "run", "prompt-cancel");
 		const cancelled = await cancelSession.cancelActiveTurn("turn");
 		expect(cancelled.aborted).toBe(true);
 		expect(cancelTransport.operatorAborts).toEqual(["turn"]);
@@ -1213,6 +1234,7 @@ describe("attached session model", () => {
 			options?: { idempotencyKey?: string };
 		}> = [];
 		const fakeBrokerClient = {
+			supportsCapability: () => true,
 			global: async (operation: string, input: Record<string, unknown>, options?: { idempotencyKey?: string }) => {
 				globalCalls.push({ operation, input, ...(options ? { options } : {}) });
 				return { ok: true, result: { aborted: true, turn: "stopped" } };
@@ -1227,7 +1249,7 @@ describe("attached session model", () => {
 			controlMode: true,
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
-				createClient: async () => attachRouterClient(sessionId, repo),
+				createClient: async () => attachRouterClient(sessionId, repo, "cmd-long:turn-long"),
 				startupAttachBudgetMs: 250,
 				setInterval: (() => 0) as unknown as typeof setInterval,
 				clearInterval: (() => {}) as unknown as typeof clearInterval,
@@ -1240,13 +1262,154 @@ describe("attached session model", () => {
 			expect(globalCalls).toHaveLength(2);
 			for (const call of globalCalls) {
 				expect(call.operation).toBe("session.control");
-				expect(call.input).toMatchObject({ sessionId, operation: "turn.abort" });
+				expect(call.input).toMatchObject({
+					sessionId,
+					operation: "turn.abort",
+					input: { expectedSdkRunToken: "cmd-long:turn-long" },
+				});
 				const key = call.options?.idempotencyKey;
 				expect(typeof key).toBe("string");
 				expect(new TextEncoder().encode(key ?? "").length).toBeLessThanOrEqual(128);
 				expect(key).not.toContain(sessionId);
 			}
 			expect(globalCalls[0]?.options?.idempotencyKey).not.toBe(globalCalls[1]?.options?.idempotencyKey);
+		} finally {
+			connectSpy.mockRestore();
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("late attach restores an authoritative run identity from session.info for token-bound cancellation", async () => {
+		const transport = new FakeTransport();
+		transport.info = {
+			...transport.info,
+			run: { state: "running", activeSdkRunToken: "cmd-late:turn-late" },
+		};
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		expect(attached.running).toBe(true);
+		const result = await attached.cancelActiveTurn("turn");
+		expect(result).toMatchObject({ aborted: true, turn: "stopped" });
+		expect(transport.operatorAborts).toEqual(["turn"]);
+		expect(transport.operatorAbortOptions[0]?.options?.expectedSdkRunToken).toBe("cmd-late:turn-late");
+		await attached.stop();
+	});
+
+	test("replay eviction without an authoritative run identity fails closed instead of dispatching an unbound abort", async () => {
+		const transport = new FakeTransport();
+		transport.info = { ...transport.info, run: { state: "running" } };
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		expect(attached.running).toBe(true);
+		await expect(attached.cancelActiveTurn("turn")).rejects.toMatchObject({
+			code: "abort_target_unavailable",
+		});
+		expect(transport.operatorAborts).toHaveLength(0);
+		await attached.stop();
+	});
+
+	test("idle attach cancellation returns no_active_turn without dispatching an unbound abort", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		await expect(attached.cancelActiveTurn("turn")).resolves.toEqual({
+			ok: true,
+			aborted: false,
+			turn: "no_active_turn",
+		});
+		expect(transport.operatorAborts).toHaveLength(0);
+		await attached.stop();
+	});
+
+	test("delayed abort admission sends the attached run token so a successor already active at host admission is preserved", async () => {
+		const transport = new FakeTransport();
+		transport.info = {
+			...transport.info,
+			run: { state: "running", activeSdkRunToken: "cmd-original:turn-original" },
+		};
+		transport.operatorAbortHandler = (_scope, options) => {
+			expect(options?.expectedSdkRunToken).toBe("cmd-original:turn-original");
+			return { ok: true, selection: "turn", turn: "no_active_turn", terminal: "terminal_no_effect" };
+		};
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		await expect(attached.cancelActiveTurn("turn")).resolves.toMatchObject({ turn: "no_active_turn" });
+		expect(transport.operatorAborts).toEqual(["turn"]);
+		await attached.stop();
+	});
+
+	test("broker operator abort fails closed when the broker lacks token-bound capability", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-old-broker-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "old-broker-attach";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		await writeBrokerDiscovery(agentDir, {
+			version: 1,
+			protocolVersion: 3,
+			packageGeneration: "test",
+			ownerId: "fixture",
+			pid: process.pid,
+			host: "127.0.0.1",
+			port: 12345,
+			url: "ws://127.0.0.1:12345",
+			token: "broker-token",
+			startedAt: 1,
+			heartbeatAt: Date.now(),
+		});
+		let globalCalls = 0;
+		const fakeBrokerClient = {
+			supportsCapability: () => false,
+			global: async () => {
+				globalCalls += 1;
+				return { ok: true, result: { aborted: true, turn: "stopped" } };
+			},
+			close: async () => {},
+		} as unknown as SdkClient;
+		const connectSpy = spyOn(SdkClient, "connect").mockResolvedValue(fakeBrokerClient);
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			controlMode: true,
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => attachRouterClient(sessionId, repo, "cmd-late:turn-late"),
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			await expect(attached.cancelActiveTurn("turn")).rejects.toMatchObject({
+				code: "operator_control_unsupported",
+			});
+			expect(globalCalls).toBe(0);
 		} finally {
 			connectSpy.mockRestore();
 			await attached.stop().catch(() => {});

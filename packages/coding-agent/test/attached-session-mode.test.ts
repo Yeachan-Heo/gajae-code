@@ -726,6 +726,7 @@ describe("attached session terminal mode", () => {
 		await ctx.dispose();
 
 		const cancelCtx = await setup({ controlMode: true });
+		await cancelCtx.attached.prompt(cancelCtx.attached.handle, "run", "cancel-turn");
 		cancelCtx.keys("x");
 		await waitFor(() => cancelCtx.transport.operatorAborts.length === 1);
 		await waitFor(() => cancelCtx.view().includes("Cancellation requested for the active turn."));

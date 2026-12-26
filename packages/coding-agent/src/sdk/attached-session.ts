@@ -6,6 +6,10 @@ import { readSdkBrokerDiscovery, SdkClient, SdkClientError } from "./client";
 import { createBrokerSessionLifecycleService } from "./lifecycle/broker-client";
 import type { SessionLifecycleService } from "./lifecycle/service";
 import {
+	EXPECTED_SDK_RUN_TOKEN_PATTERN,
+	TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY,
+} from "./protocol/terminal-abort-contract";
+import {
 	type SessionAttachment,
 	SessionRouter,
 	type SessionRouterDeps,
@@ -114,6 +118,14 @@ interface ActiveTurn {
 	clientRef?: string;
 	commandId?: string;
 	turnId?: string;
+	runToken?: string;
+}
+
+function activeTurnExpectedToken(active: ActiveTurn | undefined): string | undefined {
+	if (!active) return undefined;
+	if (active.runToken) return active.runToken;
+	if (active.commandId && active.turnId) return `${active.commandId}:${active.turnId}`;
+	return undefined;
 }
 
 interface BufferedFrame {
@@ -232,17 +244,24 @@ function parseCheckpoint(response: Record<string, unknown>): {
 	};
 }
 
-function parseRunState(info: Record<string, unknown>): { running?: boolean; failed?: boolean } {
+function parseRunState(info: Record<string, unknown>): {
+	running?: boolean;
+	failed?: boolean;
+	activeSdkRunToken?: string;
+} {
 	const run = recordField(info, "run");
 	const status = stringField(info, "status") ?? (run ? stringField(run, "status") : undefined);
 	const runState = run ? stringField(run, "state") : undefined;
 	const streaming = typeof info.streaming === "boolean" ? info.streaming : undefined;
 	const failed = status === "failed" || status === "error" || info.lastError !== undefined;
-	if (streaming === true) return { running: true, failed: false };
+	const token = run ? stringField(run, "activeSdkRunToken") : undefined;
+	const activeSdkRunToken = token !== undefined && EXPECTED_SDK_RUN_TOKEN_PATTERN.test(token) ? token : undefined;
+	const tokenField = activeSdkRunToken === undefined ? {} : { activeSdkRunToken };
+	if (streaming === true) return { running: true, failed: false, ...tokenField };
 	if (runState === "running" || runState === "compacting" || runState === "retrying" || runState === "settling")
-		return { running: true, failed: false };
-	if (runState === "idle" || status === "idle") return { running: false, failed };
-	return { running: undefined, failed };
+		return { running: true, failed: false, ...tokenField };
+	if (runState === "idle" || status === "idle") return { running: false, failed, ...tokenField };
+	return { running: undefined, failed, ...tokenField };
 }
 
 function parseAskInteraction(item: Record<string, unknown>): AttachedAskInteraction | undefined {
@@ -1123,12 +1142,23 @@ export class AttachedSession {
 		if (transport.operatorAbort) {
 			attempt = this.#abortAttempts.get(scope);
 			if (!attempt) {
-				const active = this.#activeTurn;
-				const expectedSdkRunToken =
-					active?.commandId && active.turnId ? `${active.commandId}:${active.turnId}` : undefined;
+				let expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+				if (!expectedSdkRunToken) {
+					await this.#refreshInfo({ throwOnFailure: false });
+					expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+				}
+				if (!expectedSdkRunToken) {
+					if (this.#running) {
+						throw new AttachedSessionError(
+							"abort_target_unavailable",
+							"Cannot cancel the active turn because its authoritative run identity is unavailable.",
+						);
+					}
+					return { ok: true, aborted: false, turn: "no_active_turn" };
+				}
 				attempt = {
 					idempotencyKey: `gjc:attach:turn.abort:${scope}:${randomUUID()}`,
-					...(expectedSdkRunToken ? { expectedSdkRunToken } : {}),
+					expectedSdkRunToken,
 				};
 				this.#abortAttempts.set(scope, attempt);
 			}
@@ -1260,8 +1290,8 @@ export class AttachedSession {
 			throw new AttachedSessionError("session_unavailable", "The attached session is unavailable.");
 		}
 		const input: Record<string, unknown> = { text, clientRef: key };
-		const active = this.#activeTurn;
-		if (active?.commandId && active.turnId) input.expectedSdkRunToken = `${active.commandId}:${active.turnId}`;
+		const expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+		if (expectedSdkRunToken) input.expectedSdkRunToken = expectedSdkRunToken;
 		const result = await this.#control("turn.steer", input, { idempotencyKey: key });
 		if (result.accepted === false) {
 			const reason =
@@ -1340,6 +1370,18 @@ export class AttachedSession {
 			reconnectAttempts: 0,
 		});
 		try {
+			if (
+				options?.expectedSdkRunToken !== undefined &&
+				!client.supportsCapability(TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY)
+			) {
+				return {
+					ok: false,
+					error: {
+						code: "operator_control_unsupported",
+						message: "The session host does not support token-bound cancellation.",
+					},
+				};
+			}
 			const response = await client.global(
 				"session.control",
 				{
@@ -1459,7 +1501,18 @@ export class AttachedSession {
 			const model = stringField(info, "model") ?? stringField(recordField(info, "model") ?? {}, "id");
 			if (model) this.#model = model;
 			const run = parseRunState(info);
-			if (run.running !== undefined && !this.#activeTurn) this.#setRunning(run.running);
+			if (run.activeSdkRunToken) {
+				if (activeTurnExpectedToken(this.#activeTurn) !== run.activeSdkRunToken) {
+					this.#activeTurn = {
+						...(this.#activeTurn?.clientRef ? { clientRef: this.#activeTurn.clientRef } : {}),
+						runToken: run.activeSdkRunToken,
+					};
+				}
+			} else if (this.#activeTurn?.runToken && run.running === false) {
+				this.#activeTurn = undefined;
+			}
+			if (run.running !== undefined && (!this.#activeTurn || this.#activeTurn.runToken !== undefined))
+				this.#setRunning(run.running);
 			if (run.failed === true) this.#lastRunFailed = true;
 			this.#emitChange();
 		} catch (error) {
@@ -1643,6 +1696,8 @@ export class AttachedSession {
 			return;
 		}
 		if (name === "agent_end" || name === "turn_end") {
+			if (this.#activeTurn?.runToken !== undefined && !this.#activeTurn.commandId && !this.#activeTurn.turnId)
+				this.#activeTurn = undefined;
 			this.#setRunning(false);
 			if (event) this.#emitFocus(event);
 			else this.#emitFocus(undefined);

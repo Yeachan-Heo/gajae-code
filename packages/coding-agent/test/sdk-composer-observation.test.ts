@@ -794,6 +794,20 @@ describe("SDK composer and HUD observation", () => {
 		expect(JSON.stringify(info)).not.toContain("private-usage-error");
 	});
 
+	it("exposes only a well-formed authoritative active SDK run token in session.info", () => {
+		let token: string | undefined = "command-a:turn-a";
+		Object.defineProperty(session, "activeSdkRunToken", {
+			configurable: true,
+			get: () => token,
+		});
+		restores.push(() => Reflect.deleteProperty(session, "activeSdkRunToken"));
+		expect(observation.info({}).run.activeSdkRunToken).toBe("command-a:turn-a");
+		token = "not a token";
+		expect(observation.info({}).run.activeSdkRunToken).toBeUndefined();
+		token = undefined;
+		expect(observation.info({}).run.activeSdkRunToken).toBeUndefined();
+	});
+
 	it("uses archived compaction, retry, running and settling precedence", () => {
 		let compacting = true;
 		let retrying = true;

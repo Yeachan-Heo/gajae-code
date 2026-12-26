@@ -41,7 +41,10 @@ import {
 	scopedSeedAbortInput,
 } from "../inherited-context";
 import { normalizeSdkRevisionInput, type SdkRevisionInput } from "../protocol/revision-contracts";
-import { EXPECTED_SDK_RUN_TOKEN_PATTERN } from "../protocol/terminal-abort-contract";
+import {
+	EXPECTED_SDK_RUN_TOKEN_PATTERN,
+	TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY,
+} from "../protocol/terminal-abort-contract";
 import { getSecureLocalAuthority } from "../secure-local-authority";
 import { canonicalServiceRootDigest } from "../service-artifact-paths";
 import {
@@ -7030,6 +7033,11 @@ export class Broker {
 				if (isBrokerResponse(currentAuthority)) return currentAuthority;
 				if (!sameSessionControlAuthority(authority, currentAuthority))
 					return error("endpoint_stale", "session endpoint changed before control dispatch");
+				if (
+					typeof input.expectedSdkRunToken === "string" &&
+					!client.supportsCapability(TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY)
+				)
+					return error("operator_control_unsupported", "session host does not support token-bound terminal abort");
 				const capabilityField =
 					operation === "session.revise"
 						? BROKER_RUNTIME_REVISE_CAPABILITY_FIELD
