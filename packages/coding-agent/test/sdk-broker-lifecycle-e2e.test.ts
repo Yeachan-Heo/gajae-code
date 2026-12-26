@@ -6002,6 +6002,38 @@ test("reaps only lifecycle markers whose exact owner is proven dead", async () =
 	}
 });
 
+test("a zero-byte lifecycle marker does not abort the dead-marker sweep", async () => {
+	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-lifecycle-marker-zero-"));
+	const stateRoot = path.join(root, ".gjc", "state");
+	const sdk = path.join(stateRoot, "sdk");
+	const dead = { pid: 999_999_999, effectMarker: "dead", incarnation: "linux:1" };
+	try {
+		await fs.mkdir(sdk, { recursive: true });
+		const expiredAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		const zeroPrimaryPath = path.join(sdk, "zero-primary.lifecycle.json");
+		const zeroReadyPrimaryPath = path.join(sdk, "zero-ready.lifecycle.json");
+		const zeroReadyPath = path.join(sdk, "zero-ready.lifecycle.ready.json");
+		const validId = "valid-dead";
+		const validMarkerPath = path.join(sdk, `${validId}.lifecycle.json`);
+		const validReadyPath = path.join(sdk, `${validId}.lifecycle.ready.json`);
+		await Bun.write(zeroPrimaryPath, "");
+		await Bun.write(zeroReadyPrimaryPath, JSON.stringify(dead));
+		await Bun.write(zeroReadyPath, "");
+		await Bun.write(validMarkerPath, JSON.stringify(dead));
+		await Bun.write(validReadyPath, JSON.stringify(dead));
+		for (const file of [zeroReadyPrimaryPath, validMarkerPath]) await fs.utimes(file, expiredAt, expiredAt);
+
+		expect(await reapDeadLifecycleMarkers(stateRoot)).toBe(1);
+		await expect(Bun.file(validMarkerPath).exists()).resolves.toBe(false);
+		await expect(Bun.file(validReadyPath).exists()).resolves.toBe(false);
+		await expect(Bun.file(zeroPrimaryPath).exists()).resolves.toBe(true);
+		await expect(Bun.file(zeroReadyPrimaryPath).exists()).resolves.toBe(true);
+		await expect(Bun.file(zeroReadyPath).exists()).resolves.toBe(true);
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+});
+
 test("bounds stale lifecycle marker inspection even when candidates are not reapable", async () => {
 	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-lifecycle-marker-limit-"));
 	const stateRoot = path.join(root, ".gjc", "state");

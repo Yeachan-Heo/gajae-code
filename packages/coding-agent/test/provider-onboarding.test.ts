@@ -872,7 +872,7 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("standard-compute")?.id).toBe("standardcompute");
 	});
 
-	it("adds UberLLM with text-only automatic discovery", async () => {
+	it("adds MartLLM (formerly UberLLM) with text-only automatic discovery", async () => {
 		const modelsPath = await tempModelsPath();
 		const result = await addApiCompatibleProvider({ preset: "uberllm", modelsPath });
 		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
@@ -891,9 +891,9 @@ describe("provider onboarding setup core", () => {
 		const provider = parsed.providers?.uberllm;
 
 		expect(result.providerId).toBe("uberllm");
-		expect(result.presetName).toBe("UberLLM");
+		expect(result.presetName).toBe("MartLLM");
 		expect(provider).toMatchObject({
-			baseUrl: "https://api.uberllm.dev/v1",
+			baseUrl: "https://api.martllm.com/v1",
 			api: "openai-completions",
 			apiKeyEnv: "UBERLLM_API_KEY",
 			discovery: { type: "openai-models-list", outputModalities: ["text"] },
@@ -902,6 +902,7 @@ describe("provider onboarding setup core", () => {
 		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
 		expect(provider?.models).toBeUndefined();
 		expect(findProviderPreset("uberllm-dev")?.id).toBe("uberllm");
+		expect(findProviderPreset("martllm")?.id).toBe("uberllm");
 	});
 
 	it("adds Requesty with a seeded vendor/model list", async () => {
@@ -1477,6 +1478,36 @@ describe("provider onboarding setup core", () => {
 		await expect(addApiCompatibleProvider({ preset: "xindu", models: ["custom"], modelsPath })).rejects.toThrow(
 			"discovers models automatically",
 		);
+	});
+
+	it("adds Flatkey with automatic chat discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "flatkey",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("flatkey");
+		expect(result.presetName).toBe("Flatkey");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(formatProviderSetupResult(result)).toContain("Models: discovered automatically");
+		expect(parsed.providers?.flatkey).toEqual({
+			baseUrl: "https://router.flatkey.ai/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "FLATKEY_API_KEY",
+			discovery: {
+				type: "openai-models-list",
+				apiByModelPrefix: { claude: "openai-completions" },
+			},
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(findProviderPreset("flatkey-ai")?.id).toBe("flatkey");
 	});
 
 	it.each([

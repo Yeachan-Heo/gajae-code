@@ -54,6 +54,15 @@ describe("Q10 model projection", () => {
 		});
 	});
 
+	it("hides Off from validLevels when thinking metadata advertises supportsOff: false", () => {
+		const noOff = model({ thinking: { ...thinking, supportsOff: false } });
+		const withOff = model({ id: "reasoning-off", thinking: { ...thinking, supportsOff: true } });
+
+		const rows = projectQ10Models({ models: [noOff, withOff] });
+		expect(rows[0]?.thinking.validLevels).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+		expect(rows[1]?.thinking.validLevels).toEqual([ThinkingLevel.Off, Effort.Low, Effort.Medium, Effort.High]);
+	});
+
 	it("accepts an opt-in persistent level outside the standard depth bounds", () => {
 		const persistentModel = model({
 			id: "gpt-6.3-astra",

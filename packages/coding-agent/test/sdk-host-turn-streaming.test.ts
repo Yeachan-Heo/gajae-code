@@ -1226,6 +1226,40 @@ describe("SDK host turn streaming", () => {
 		}
 	});
 
+	test("forwards session-persistence notices to the turn stream", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-stream-persistence-"));
+		const harness = await createHostHarness(SESSION_ID, cwd);
+		try {
+			harness.setCapabilities("observer", [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]);
+			const accepted = await harness.control("turn.prompt", { text: "persistence guidance" }, "client");
+			expect(accepted.ok).toBe(true);
+			await harness.emit("agent_start");
+			await waitForStartOnWire(harness);
+			harness.clearFrames();
+
+			const notice = {
+				type: "notice",
+				level: "error",
+				message: "managed transcript ownership was lost; recover the session to continue",
+				source: "session-persistence",
+			} as unknown as AgentSessionEvent;
+			await harness.emit("notice", notice);
+
+			const frames = harness.sent.filter(entry => entry.frame.type === "event" && entry.frame.kind === "notice");
+			expect(frames.map(entry => entry.connectionId)).toEqual(["client", "observer"]);
+			for (const entry of frames) {
+				expect(entry.frame).toMatchObject({
+					type: "event",
+					kind: "notice",
+					payload: { event_type: "notice", event: notice },
+				});
+			}
+		} finally {
+			await harness.stop();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
 	test("does not stream the ephemeral response-language reminder message event", async () => {
 		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-stream-reminder-"));
 		const harness = await createHostHarness(SESSION_ID, cwd);

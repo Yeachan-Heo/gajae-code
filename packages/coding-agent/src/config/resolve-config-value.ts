@@ -6,6 +6,7 @@
 
 import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "@gajae-code/ai/utils/api-key-compat";
 import type { executeShell as executeShellFn } from "@gajae-code/natives";
+import type { hostCommandCwd as hostCommandCwdFn } from "../tools/workspace-confine";
 
 export { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey };
 
@@ -108,8 +109,10 @@ async function executeCommand(commandConfig: string, cacheScope?: string, cwd?: 
 async function runShellCommand(command: string, timeoutMs: number, cwd?: string): Promise<string | undefined> {
 	try {
 		const executeShell = await executeShellNative();
+		// Loaded here for the same reason as the shell: the module loads the native addon.
+		const { hostCommandCwd } = require("../tools/workspace-confine") as { hostCommandCwd: typeof hostCommandCwdFn };
 		let output = "";
-		const result = await executeShell({ command, timeoutMs, ...(cwd === undefined ? {} : { cwd }) }, (err, chunk) => {
+		const result = await executeShell({ command, timeoutMs, cwd: hostCommandCwd(cwd) }, (err, chunk) => {
 			if (!err) {
 				output += chunk;
 			}
@@ -122,23 +125,6 @@ async function runShellCommand(command: string, timeoutMs: number, cwd?: string)
 	} catch {
 		return undefined;
 	}
-}
-
-/**
- * Resolve all header values using the same resolution logic as API keys.
- */
-export async function resolveHeaders(
-	headers: Record<string, string> | undefined,
-): Promise<Record<string, string> | undefined> {
-	if (!headers) return undefined;
-	const resolved: Record<string, string> = {};
-	for (const [key, value] of Object.entries(headers)) {
-		const resolvedValue = await resolveConfigValue(value);
-		if (resolvedValue) {
-			resolved[key] = resolvedValue;
-		}
-	}
-	return Object.keys(resolved).length > 0 ? resolved : undefined;
 }
 
 /** Clear the config value command cache. Exported for testing. */
