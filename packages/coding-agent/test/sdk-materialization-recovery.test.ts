@@ -18,6 +18,7 @@ import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { type ConfiguredModelChain, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
 import type { ExtensionFactory } from "../src/extensibility/extensions/types";
+import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/redaction";
 
 const PROVIDER = "materialization-recovery";
 const API = "materialization-recovery-api" as Api;
@@ -1919,6 +1920,11 @@ describe("SDK model-profile materialization recovery", () => {
 						).rejects.toThrow("enabledModels policy");
 					} else {
 						const switching = await openRecoverySwitchSession(settings, oldHead);
+						const exactGrant = {
+							grantSource: "root-interactive-exact-config" as const,
+							configPath: path.join(tempDir.path(), "exact-mcp.json"),
+						};
+						attachExactMcpControls(switching, exactGrant);
 						const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 						const getApiKeySpy = vi
 							.spyOn(modelRegistry, "getApiKey")
@@ -1936,6 +1942,7 @@ describe("SDK model-profile materialization recovery", () => {
 							getApiKeySpy.mockRestore();
 						}
 						expect(switching.model?.id).toBe(oldHead.id);
+						expect(getExactMcpControls(switching)).toBe(exactGrant);
 					}
 					expect(raced).toBe(true);
 					expect(await Bun.file(target.file).text()).toBe(targetBefore);

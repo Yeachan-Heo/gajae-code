@@ -39907,16 +39907,6 @@ export class AgentSession {
 							throw new Error("Exact MCP control retirement changed before session switch commit");
 						assertStagedAuditSource();
 					}
-					// Conventional predecessor validity was checked before loading. Its
-					// commit checks manager/ledger/override ownership after adoption.
-					if (exactRetirement) {
-						assertStagedAuditTranscript();
-						await exactRetirement.commit();
-					}
-					assertStagedAuditSource();
-					revokeExactMcpControls(this);
-				} else {
-					await conventionalRetirement?.abort();
 				}
 				const persistRecoveredDefaultChain = async (recovered: {
 					entries: readonly string[];
@@ -39998,10 +39988,30 @@ export class AgentSession {
 						);
 					}
 				};
+				// Validate and publish recovered-model evidence before exact MCP control
+				// retirement commits. A rejected recovery must roll back with the
+				// predecessor grant intact.
+				if (pendingRecoveredDefaultChain) {
+					assertStagedAuditTranscript();
+					await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
+				}
+				if (exactOwnershipChanged) {
+					if (!conventionalRetirement && exactRetirement && !exactRetirement.canCommit())
+						throw new Error("Exact MCP control retirement changed before session switch commit");
+					// Conventional predecessor validity was checked before loading. Its
+					// commit checks manager/ledger/override ownership after adoption.
+					if (exactRetirement) {
+						assertStagedAuditTranscript();
+						await exactRetirement.commit();
+					}
+					assertStagedAuditSource();
+					revokeExactMcpControls(this);
+				} else {
+					await conventionalRetirement?.abort();
+				}
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -40088,8 +40098,6 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
-				} else {
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {
