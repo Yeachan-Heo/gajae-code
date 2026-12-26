@@ -9642,9 +9642,7 @@ export class ModelRegistry {
 					? this.#kiroCredentialType(options?.sessionId, options?.credentialSelector, options?.credentialType)
 					: undefined;
 			const baseKiroOrigin =
-				storageProvider === "kiro" && kiroCredentialType === "oauth"
-					? parseKiroOriginBaseUrl(baseUrl)
-					: undefined;
+				storageProvider === "kiro" && kiroCredentialType === "oauth" ? parseKiroOriginBaseUrl(baseUrl) : undefined;
 			for (const model of this.#models) {
 				if (model.provider !== storageProvider) continue;
 				const destination =

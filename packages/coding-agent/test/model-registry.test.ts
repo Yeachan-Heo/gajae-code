@@ -5194,7 +5194,7 @@ describe("ModelRegistry", () => {
 					models: [{ id: "user-copilot-chat", name: "User Copilot Chat", api: "anthropic-messages" }],
 				},
 			});
-			await authStorage.set("github-copilot", account("first"));
+			await authStorage.set("github-copilot", { ...account("first"), origin: "https://api.githubcopilot.com" });
 			const scope = "copilot-explicit-user-model";
 			using _hook = hookFetch(input => {
 				const url = input instanceof Request ? input.url : String(input);
