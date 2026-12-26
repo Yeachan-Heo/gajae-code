@@ -2389,7 +2389,7 @@ export class SessionRouter {
 		};
 		const arm = (): void => {
 			if (finished || timedOut || pauseDepth > 0 || timer !== undefined) return;
-			activeSince = Date.now();
+			activeSince = performance.now();
 			timer = setTimeoutImpl(() => {
 				timer = undefined;
 				if (finished) return;
@@ -2405,7 +2405,7 @@ export class SessionRouter {
 				if (pauseDepth === 1) {
 					clearTimer();
 					if (activeSince !== undefined) {
-						remainingMs = Math.max(0, remainingMs - (Date.now() - activeSince));
+						remainingMs = Math.max(0, remainingMs - (performance.now() - activeSince));
 						activeSince = undefined;
 					}
 				}

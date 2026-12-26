@@ -7818,7 +7818,8 @@ export class TelegramNotificationDaemon {
 				session !== excludedSession &&
 				session.recoveryLease?.state === "pending" &&
 				session.recoveryLease.binding.chatId === binding.chatId &&
-				session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId,
+				(session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId ||
+					session.recoveryLease.logicalSessionId === binding.logicalSessionId),
 		);
 		return competingLiveClaim || competingRecoveryClaim ? { state: "ambiguous" as const } : authority;
 	}
@@ -7832,9 +7833,27 @@ export class TelegramNotificationDaemon {
 				session !== excludedSession &&
 				session.recoveryLease?.state === "pending" &&
 				session.recoveryLease.binding.chatId === binding.chatId &&
-				session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId,
+				(session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId ||
+					session.recoveryLease.logicalSessionId === binding.logicalSessionId),
 		);
 		return competingLiveClaim || competingRecoveryClaim;
+	}
+
+	/** Whether another local attachment already owns or is recovering the candidate logical session. */
+	#hasCompetingCandidateClaim(candidateSessionId: string, excludedSession: AttachmentSession): boolean {
+		const owner = this.#logicalSessionOwners.get(candidateSessionId);
+		if (owner !== undefined && owner !== excludedSession) return true;
+		for (const session of this.sessions.values()) {
+			if (session === excludedSession) continue;
+			if (session.sessionId === candidateSessionId || this.#logicalSessionId(session) === candidateSessionId)
+				return true;
+			if (
+				session.recoveryLease?.state === "pending" &&
+				session.recoveryLease.logicalSessionId === candidateSessionId
+			)
+				return true;
+		}
+		return false;
 	}
 
 	#disconnectedResumeAuthority(binding: TopicEndpointBinding, excludedSession: AttachmentSession) {
@@ -7925,6 +7944,7 @@ export class TelegramNotificationDaemon {
 				let retiredTopicState: TopicRegistryState | undefined;
 				const outcome = await this.#persistTopicMutation(
 					() => {
+						if (this.#hasCompetingCandidateClaim(candidateSessionId, session)) return "rejected";
 						if (!topicIsExclusive()) return "rejected";
 
 						if (
@@ -8025,6 +8045,16 @@ export class TelegramNotificationDaemon {
 				const previousSessionId = this.#logicalSessionId(session);
 				if (previousSessionId !== candidateSessionId) await this.#terminalizeBtwTurnsForSession(session, true);
 				if (!this.#ownsLiveOpenEndpoint(session, binding)) {
+					if (session.recoveryLease?.token === pendingToken)
+						session.recoveryLease = {
+							state: "rejected",
+							logicalSessionId: candidateSessionId,
+							binding,
+							token: pendingToken,
+						};
+					return undefined;
+				}
+				if (this.#hasCompetingCandidateClaim(candidateSessionId, session)) {
 					if (session.recoveryLease?.token === pendingToken)
 						session.recoveryLease = {
 							state: "rejected",

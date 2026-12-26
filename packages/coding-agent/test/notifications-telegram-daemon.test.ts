@@ -3578,3 +3578,152 @@ test.each([
 		await fs.promises.rm(agentDir, { recursive: true, force: true });
 	}
 });
+
+test("identity replay proof refuses to displace another live attachment for the proved session", async () => {
+	const agentDir = tempAgentDir();
+	const sessionA = "identity-replay-displace-a";
+	const sessionB = "identity-replay-displace-b";
+	const { bot: firstBot } = topicAdmissionBot();
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: firstBot,
+		installationHostId: "provider-owner",
+	});
+	try {
+		await first.loadTopics();
+		const routing = first.attachmentRoutingHarnessForTest();
+		const base = notificationSubscription(sessionA, 1, "router:identity-displace-seed");
+		const subscription = { ...base, send: () => undefined };
+		routing.attach(subscription);
+		const session = first.sessions.get(sessionA);
+		if (!session) throw new Error("Expected a routed Telegram attachment session.");
+		await routing.ready(subscription);
+		await first.handleSessionMessage(session, {
+			type: "event_replay_result",
+			id: session.replayId,
+			ok: true,
+			generation: 1,
+			lastSeq: 1,
+			events: [{ seq: 1, payload: { type: "identity_header", sessionId: sessionA, telegramTopicsEnabled: true } }],
+		});
+		expect(session.replayPending).toBe(false);
+		const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
+		const state = (await Bun.file(statePath).json()) as {
+			topics: Record<string, Record<string, unknown>>;
+		};
+		const source = state.topics[sessionA];
+		if (!source) throw new Error("Expected a seeded durable topic for session A.");
+		const topicB: Record<string, unknown> = {
+			...structuredClone(source),
+			topicId: "556",
+			sessionUuid: crypto.randomUUID(),
+			name: "second topic",
+		};
+		delete topicB.replayGeneration;
+		delete topicB.replaySeq;
+		state.topics[sessionB] = topicB;
+		source.authorityState = "disconnect_grace";
+		source.orphanedAt = 1;
+		source.disconnectGraceExpiresAt = 1;
+		delete source.replayGeneration;
+		delete source.replaySeq;
+		const now = Date.now();
+		for (const record of [source, topicB]) {
+			record.leaseOwner = "provider-owner";
+			record.leaseHeartbeatAt = now;
+			record.leaseExpiresAt = now + 600_000;
+		}
+		await Bun.write(statePath, `${JSON.stringify(state)}\n`);
+	} finally {
+		first.requestStop();
+	}
+	const secondBot = topicAdmissionBot();
+	const second = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: secondBot.bot,
+		installationHostId: "provider-owner",
+	});
+	try {
+		await second.loadTopics();
+		const routing = second.attachmentRoutingHarnessForTest();
+		const sentA: Record<string, unknown>[] = [];
+		const cancelledA: Array<string | undefined> = [];
+		const baseA = notificationSubscription(sessionA, 1, "router:identity-displace-a");
+		const subA = {
+			...baseA,
+			send: (frame: Record<string, unknown>) => {
+				sentA.push(frame);
+			},
+			cancel: (reason?: string) => {
+				cancelledA.push(reason);
+				baseA.cancel();
+			},
+		};
+		routing.attach(subA);
+		const sessionA2 = second.sessions.get(sessionA);
+		if (!sessionA2) throw new Error("Expected a routed Telegram attachment session for A.");
+		await routing.ready(subA);
+		const initialReplay = sentA.find(frame => frame.type === "event_replay");
+		if (!initialReplay) throw new Error("Expected an initial replay request for A.");
+		await second.handleSessionMessage(sessionA2, {
+			type: "event_replay_result",
+			id: initialReplay.id,
+			ok: true,
+			generation: 1,
+			lastSeq: 0,
+			events: [],
+		});
+		const replayRequestsA = sentA.filter(frame => frame.type === "event_replay");
+		expect(replayRequestsA).toHaveLength(2);
+		expect(replayRequestsA[1]).toMatchObject({ sinceSeq: 0 });
+		const identityReplayId = replayRequestsA[1]?.id as string;
+
+		const sentB: Record<string, unknown>[] = [];
+		const baseB = notificationSubscription(sessionB, 1, "router:identity-displace-b");
+		const subB = {
+			...baseB,
+			send: (frame: Record<string, unknown>) => {
+				sentB.push(frame);
+			},
+		};
+		routing.attach(subB);
+		const sessionB2 = second.sessions.get(sessionB);
+		if (!sessionB2) throw new Error("Expected a routed Telegram attachment session for B.");
+		await routing.ready(subB);
+		const initialReplayB = sentB.find(frame => frame.type === "event_replay");
+		if (!initialReplayB) throw new Error("Expected an initial replay request for B.");
+		await second.handleSessionMessage(sessionB2, {
+			type: "event_replay_result",
+			id: initialReplayB.id,
+			ok: true,
+			generation: 1,
+			lastSeq: 0,
+			events: [{ payload: { type: "identity_header", sessionId: sessionB, telegramTopicsEnabled: true } }],
+		});
+		expect(sessionB2.replayPending).toBe(false);
+		expect(routing.ownsLogicalSession(sessionB)).toBe(true);
+
+		await second.handleSessionMessage(sessionA2, {
+			type: "event_replay_result",
+			id: identityReplayId,
+			ok: true,
+			generation: 1,
+			lastSeq: 0,
+			events: [{ payload: { type: "identity_header", sessionId: sessionB, telegramTopicsEnabled: true } }],
+		});
+		expect(cancelledA).toContain("recovery_rejected");
+		expect(second.sessions.has(sessionA)).toBe(false);
+		expect(routing.ownsLogicalSession(sessionB)).toBe(true);
+		expect(sessionB2.recoveryLease?.state).toBe("authorized");
+		expect(sessionB2.logicalSessionId).toBe(sessionB);
+	} finally {
+		second.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});

@@ -997,6 +997,91 @@ describe("SessionRouter dispatch authority", () => {
 		}
 	});
 
+	test("wall-clock forward adjustment does not consume a paused notification timeout budget", async () => {
+		const delivered: string[] = [];
+		const removals: string[] = [];
+		const warnings: string[] = [];
+		const warnSpy = spyOn(logger, "warn").mockImplementation(message => {
+			warnings.push(String(message));
+		});
+		const fixture = await routerFixture({
+			notificationWorkTimeoutMs: 80,
+			onNotificationSubscriptionRemoved: (_subscription, reason) => {
+				removals.push(String(reason));
+			},
+			onNotificationFrame: async (_subscription, frame, control) => {
+				delivered.push(String(frame.name));
+				if (frame.name !== "forward-jump") return;
+				const realNow = Date.now;
+				const nowSpy = spyOn(Date, "now").mockImplementation(() => realNow() + 86_400_000);
+				let resume: (() => void) | undefined;
+				try {
+					resume = control.pauseTimeout();
+				} finally {
+					nowSpy.mockRestore();
+				}
+				try {
+					await Bun.sleep(30);
+				} finally {
+					resume?.();
+				}
+				// Local work after the paused provider wait still needs its remaining budget.
+				await Bun.sleep(5);
+			},
+		});
+		try {
+			fixture.clients[0]?.emit({ type: "forward-jump", sessionId: fixture.sessionId });
+			await waitFor(() => delivered.includes("forward-jump"), "The frame was not dispatched.");
+			await Bun.sleep(60);
+			fixture.clients[0]?.emit({ type: "after-forward-jump", sessionId: fixture.sessionId });
+			await waitFor(
+				() => delivered.includes("after-forward-jump"),
+				"The next frame was not delivered after a forward wall-clock step.",
+			);
+			expect(removals).toEqual([]);
+			expect(warnings.filter(message => message.includes("timed out"))).toEqual([]);
+		} finally {
+			warnSpy.mockRestore();
+			await fixture.router.stop();
+		}
+	});
+
+	test("wall-clock backward adjustment does not extend the notification timeout budget", async () => {
+		const delivered: string[] = [];
+		const warnings: string[] = [];
+		const warnSpy = spyOn(logger, "warn").mockImplementation(message => {
+			warnings.push(String(message));
+		});
+		const fixture = await routerFixture({
+			notificationWorkTimeoutMs: 50,
+			onNotificationFrame: async (_subscription, frame, control) => {
+				delivered.push(String(frame.name));
+				if (frame.name !== "backward-jump") return;
+				const realNow = Date.now;
+				const nowSpy = spyOn(Date, "now").mockImplementation(() => realNow() - 86_400_000);
+				let resume: (() => void) | undefined;
+				try {
+					resume = control.pauseTimeout();
+				} finally {
+					nowSpy.mockRestore();
+				}
+				resume?.();
+				await Bun.sleep(120);
+			},
+		});
+		try {
+			fixture.clients[0]?.emit({ type: "backward-jump", sessionId: fixture.sessionId });
+			await waitFor(() => delivered.includes("backward-jump"), "The frame was not dispatched.");
+			await waitFor(
+				() => warnings.some(message => message.includes("timed out")),
+				"The wall-clock backward step extended the local notification timeout budget.",
+			);
+		} finally {
+			warnSpy.mockRestore();
+			await fixture.router.stop();
+		}
+	});
+
 	test("every cancelled notification subscription logs one line with session id and reason", async () => {
 		const warnings: string[] = [];
 		const warnSpy = spyOn(logger, "warn").mockImplementation(message => {
