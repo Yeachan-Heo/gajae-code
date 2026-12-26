@@ -9,7 +9,7 @@ import {
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
 } from "../src/session/internal/managed-session-storage";
-import { SessionManager } from "../src/session/session-manager";
+import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { SESSION_STAGING_DIRNAME } from "../src/session/session-staging-paths";
 import { expectedDirectoryRoot } from "./helpers/managed-directory-root";
 
@@ -48,13 +48,68 @@ async function fixture(managed: boolean) {
 }
 
 for (const managed of [false, true]) {
+	async function openCandidate(parent: ArtifactManager, root: string, attemptId: string) {
+		const final = path.join(root, "final.jsonl");
+		const store = parent.getManagedStore();
+		return store
+			? SessionManager.stagedNestedManaged(
+					final,
+					SessionManager.nestedManagedDestination(store, root),
+					store,
+					undefined,
+					attemptId,
+					undefined,
+					root,
+					parent,
+				)
+			: SessionManager.openStaged(final, undefined, attemptId, undefined, root, parent);
+	}
+
+	it(`refuses a concurrent transcript at exclusive creation (managed=${managed})`, async () => {
+		const { parent, root } = await fixture(managed);
+		const attempt = "exclusive";
+		const transcript = path.join(root, SESSION_STAGING_DIRNAME, `${attempt}.jsonl`);
+		const previous = SessionManagerTestHooks.beforeStrictMissingCheck;
+		SessionManagerTestHooks.beforeStrictMissingCheck = file => {
+			if (file === transcript) fsSync.writeFileSync(file, "other writer\n", { flag: "wx", mode: 0o600 });
+		};
+		try {
+			await expect(openCandidate(parent, root, attempt)).rejects.toThrow(/destination_conflict|already_exists/);
+			expect(await fs.readFile(transcript, "utf8")).toBe("other writer\n");
+			expect(fsSync.existsSync(path.join(root, SESSION_STAGING_DIRNAME, attempt))).toBe(false);
+		} finally {
+			SessionManagerTestHooks.beforeStrictMissingCheck = previous;
+		}
+	});
+
+	it(`preserves an identical replacement during attempt discard (managed=${managed})`, async () => {
+		const { parent, root } = await fixture(managed);
+		const candidate = await openCandidate(parent, root, "replacement");
+		const file = candidate.getSessionFile()!;
+		const original = await fs.readFile(file);
+		const attempt = candidate.getArtifactManager()!;
+		const discard = attempt.discardAttemptStaging.bind(attempt);
+		const hook = vi.spyOn(attempt, "discardAttemptStaging").mockImplementation(async () => {
+			await fs.rename(file, `${file}.original`);
+			await fs.writeFile(file, original, { flag: "wx", mode: 0o600 });
+			await discard();
+		});
+		try {
+			const failure = await candidate.discardStaged().catch(error => error);
+			expect(failure).toBeInstanceOf(AggregateError);
+			expect(failure.errors.map((error: Error) => error.message)).toContain("staged_session_identity_changed");
+			expect(await fs.readFile(file)).toEqual(original);
+		} finally {
+			hook.mockRestore();
+			await candidate.close();
+		}
+	});
+
 	for (const issue of [false, true]) {
 		it(`keeps a late transcript (managed=${managed}, issued=${issue})`, async () => {
 			const { parent, root } = await fixture(managed);
 			const attemptId = "late-transcript";
 			const transcript = path.join(root, SESSION_STAGING_DIRNAME, `${attemptId}.jsonl`);
-			const final = path.join(root, "final.jsonl");
-			const store = parent.getManagedStore();
 			const create = parent.createAttemptStaging.bind(parent);
 			let issuedRoot: string | undefined;
 			const spy = vi.spyOn(parent, "createAttemptStaging").mockImplementation(async id => {
@@ -67,18 +122,7 @@ for (const managed of [false, true]) {
 				return attempt;
 			});
 			try {
-				const opening = store
-					? SessionManager.stagedNestedManaged(
-							final,
-							SessionManager.nestedManagedDestination(store, root),
-							store,
-							undefined,
-							attemptId,
-							undefined,
-							root,
-							parent,
-						)
-					: SessionManager.openStaged(final, undefined, attemptId, undefined, root, parent);
+				const opening = openCandidate(parent, root, attemptId);
 				const refusal = issue ? "Staged session attempt already exists" : "issuance refused";
 				await expect(opening).rejects.toThrow(refusal);
 				expect(await fs.readFile(transcript, "utf8")).toBe("other writer\n");

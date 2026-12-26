@@ -138,7 +138,11 @@ function retryCode(failure: AutoroutingPreflightFailure): AutoroutingAttemptCode
 	return "unclassified_terminal";
 }
 
-async function snapshotTree(root: string, skipStaging = false, staging?: HarnessContext): Promise<string> {
+async function snapshotTree(
+	root: string,
+	skipStaging = false,
+	staging?: Pick<HarnessContext, "stagingRoot" | "discardedTranscripts">,
+): Promise<string> {
 	const entries: string[] = [];
 	const walk = async (directory: string, relative: string): Promise<void> => {
 		let children: Dirent[];
@@ -335,7 +339,11 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			if (stagedId !== undefined)
 				manager.appendMessage({ role: "user", content: `artifact://${stagedId}`, timestamp: Date.now() });
 		}
-		if (ctx.managed && (durable.kind === "rename_failure" || durable.kind === "failure")) {
+		if (
+			durable.kind === "failure" ||
+			durable.kind === "reservation_failure" ||
+			(ctx.managed && durable.kind === "rename_failure")
+		) {
 			await manager.flush();
 			const transcript = manager.getSessionFile();
 			if (!transcript) throw new Error("missing staged transcript");
@@ -394,7 +402,6 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			break;
 		}
 		if (durable.kind === "failure") {
-			if (!ctx.managed) await manager.flush();
 			await manager.discardStaged();
 			await manager.discardStaged();
 			const code = retryCode(durable.failure);
@@ -732,6 +739,8 @@ describe("autorouting preflight contract", () => {
 			const controller = new AbortController();
 			const release = Promise.withResolvers<void>();
 			const jobs = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: async () => {} });
+			const stagingRoot = path.join(root, ".staging");
+			const discardedTranscripts = new Set<string>();
 			const retiring = Promise.withResolvers<void>();
 			const finish = Promise.withResolvers<void>();
 			const rename = native.renameNoReplacePathAsync;
@@ -749,6 +758,9 @@ describe("autorouting preflight contract", () => {
 				if (memory) {
 					retiring.resolve();
 					await finish.promise;
+				} else {
+					const file = await stat(path.join(stagingRoot, "cancel-issue.jsonl"), { bigint: true });
+					discardedTranscripts.add(`${file.dev}:${file.ino}`);
 				}
 				await discard.call(this);
 			});
@@ -802,7 +814,10 @@ describe("autorouting preflight contract", () => {
 				await completion;
 				expect(cleanup).toHaveBeenCalledTimes(1);
 				expect(await readdir(path.join(parent.dir, ".staging"))).toEqual([]);
-				if (!memory) expect(await readdir(path.join(root, ".staging"))).toEqual([]);
+				if (!memory) {
+					expect(discardedTranscripts.size).toBe(1);
+					expect(await snapshotTree(stagingRoot, false, { stagingRoot, discardedTranscripts })).toBe("[]");
+				}
 			} finally {
 				release.resolve();
 				finish.resolve();

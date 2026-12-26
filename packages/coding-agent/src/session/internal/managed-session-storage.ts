@@ -2839,16 +2839,22 @@ export class ManagedSessionDescendantStore {
 	}
 
 	publishNoReplaceSync(relativePath: string, bytes: Uint8Array): void {
+		this.publishNewFileSync(relativePath, bytes);
+	}
+
+	/** The source descriptor identifies the created file, not its post-rename ctime. */
+	publishNewFileSync(relativePath: string, bytes: Uint8Array): ManagedFileIdentity {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
-			publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
+			const created = publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
 			this.#assertBound();
-			return;
+			return created;
 		}
 		this.#assertBound();
-		this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
+		const created = this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
 		this.#assertBound();
+		return created;
 	}
 	/**
 	 * Atomically publishes an already-written managed staging file without
@@ -3236,7 +3242,7 @@ export class ManagedSessionDescendantStore {
 		relative: string,
 		bytes: Uint8Array,
 		capturePublished = false,
-	): ManagedFileSnapshot["identity"] | undefined {
+	): ManagedFileSnapshot["identity"] {
 		if (!this.#authority) throw new Error("Managed descendant authority is unavailable");
 		const separator = relative.lastIndexOf("/");
 		const parent = separator < 0 ? "" : relative.slice(0, separator);
@@ -3286,8 +3292,10 @@ export class ManagedSessionDescendantStore {
 			);
 			outcome = classifyNativePublishOutcome(published, "retained_file");
 			if (!outcome.ok) throw publishFailure(outcome);
-			if (!capturePublished) return;
-			return publicationIdentity(outcome, managedFileIdentityFromNative(captured.identity), expectedDigest);
+			const source = managedFileIdentityFromNative(captured.identity);
+			return capturePublished
+				? publicationIdentity(outcome, source, expectedDigest)
+				: { ...source, sha256: expectedDigest };
 		} catch (error) {
 			// A committed or unknown native outcome is evidence, not authorization to
 			// probe or remove the destination. Only a validated pre-mutation result
@@ -4616,7 +4624,6 @@ export function publicationIdentity(
 		throw new Error("managed_publish_identity_mismatch");
 	return { ...final, sha256: digest };
 }
-
 export function removePublishedFileExpected(pathname: string, expected: ManagedFileSnapshot["identity"]): void {
 	const parent = fs.statSync(path.dirname(pathname), { bigint: true });
 	const named = fs.lstatSync(pathname, { bigint: true });
