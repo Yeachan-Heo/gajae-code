@@ -1,10 +1,13 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Agent, type AgentOptions } from "@gajae-code/agent-core";
+import { Agent, type AgentOptions, type AgentTool } from "@gajae-code/agent-core";
 import type { Model, ServiceTier } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { streamOpenAICodexResponses } from "@gajae-code/ai/providers/openai-codex-responses";
+import * as z from "zod/v4";
+import { MockWebSocket, type WsHeaders } from "../../ai/test/helpers/codex-mock-websocket";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
 import { StatusLineComponent } from "../src/modes/components/tool-status-header";
@@ -19,10 +22,20 @@ const sessions: AgentSession[] = [];
 const managers: SessionManager[] = [];
 const registries: ModelRegistry[] = [];
 const authStores: AuthStorage[] = [];
+const ORIGINAL_WEBSOCKET = globalThis.WebSocket;
 
 const user = (text: string) => ({ role: "user" as const, content: text, timestamp: 1 });
 
+function codexTestToken(accountId = "acc_test"): string {
+	const payload = Buffer.from(
+		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
+		"utf8",
+	).toBase64();
+	return `aaa.${payload}.bbb`;
+}
+
 afterEach(async () => {
+	globalThis.WebSocket = ORIGINAL_WEBSOCKET;
 	for (const session of sessions.splice(0)) await session.dispose();
 	for (const registry of registries.splice(0)) await registry.dispose();
 	for (const manager of managers.splice(0)) await manager.closeStrict();
@@ -51,6 +64,8 @@ async function fixture(options?: {
 	model?: Model;
 	streamFn?: AgentOptions["streamFn"];
 	settings?: Record<string, unknown>;
+	preferWebsockets?: boolean;
+	tools?: NonNullable<AgentOptions["initialState"]>["tools"];
 }): Promise<{
 	session: AgentSession;
 	manager: SessionManager;
@@ -75,6 +90,7 @@ async function fixture(options?: {
 	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 	authStores.push(authStorage);
 	authStorage.setRuntimeApiKey("openai", "test-key");
+	authStorage.setRuntimeApiKey("openai-codex", codexTestToken());
 	const modelRegistry = new ModelRegistry(authStorage);
 	registries.push(modelRegistry);
 	const model = options?.model ?? openaiModel();
@@ -93,10 +109,11 @@ async function fixture(options?: {
 		initialState: {
 			model,
 			systemPrompt: ["Test"],
-			tools: [],
+			tools: options?.tools ?? [],
 			messages: manager.buildSessionContext().messages,
 		},
 		serviceTier: initialServiceTier,
+		preferWebsockets: options?.preferWebsockets,
 		streamFn:
 			options?.streamFn ??
 			(() => {
@@ -285,6 +302,51 @@ describe("live Service Tier setting in the TUI /settings", () => {
 		expect(seenTiers[1]).toBe("ultrafast");
 	});
 
+	it("applies a mid-turn change on the next turn, not the next request of the active turn", async () => {
+		const firstRequest = Promise.withResolvers<void>();
+		const releaseResponse = Promise.withResolvers<void>();
+		const seenTiers: Array<ServiceTier | undefined> = [];
+		const mock = createMockModel({
+			provider: "openai",
+			responses: (async function* () {
+				firstRequest.resolve();
+				await releaseResponse.promise;
+				yield { content: [{ type: "toolCall", name: "probe", arguments: {} }] };
+				yield { content: ["done"] };
+			})(),
+		});
+		const probeTool: AgentTool = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe tool",
+			parameters: z.object({}),
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		};
+		const f = await fixture({
+			initialTier: "none",
+			model: mock,
+			tools: [probeTool],
+			streamFn: (model, context, options) => {
+				seenTiers.push(options?.serviceTier);
+				return mock.stream(model, context, options);
+			},
+		});
+		const harness = selectorHarness(f.session);
+
+		const turn = f.session.prompt("use the probe");
+		await firstRequest.promise;
+		f.settings.set("serviceTier", "ultrafast");
+		await harness.controller.handleSettingChange("serviceTier", "ultrafast");
+		releaseResponse.resolve();
+		await turn;
+		await f.session.waitForIdle();
+
+		expect(seenTiers).toEqual([undefined, undefined]);
+		await f.session.prompt("next turn");
+		await f.session.waitForIdle();
+		expect(seenTiers.at(-1)).toBe("ultrafast");
+	});
+
 	it("inherits the live tier for task.serviceTier inherit subagents", async () => {
 		const f = await fixture({ initialTier: "none", settings: { "task.serviceTier": "inherit" } });
 		const harness = selectorHarness(f.session);
@@ -294,5 +356,82 @@ describe("live Service Tier setting in the TUI /settings", () => {
 
 		expect(f.session.isUltrafastForSubagentProvider("openai", true)).toBe(true);
 		expect(f.session.isUltrafastForSubagentProvider("anthropic", false)).toBe(false);
+	});
+
+	it("reconnects the Codex websocket in both directions after a /settings tier change", async () => {
+		const sockets: MockWebSocket[] = [];
+		const requests: Array<{ socketIndex: number; body: Record<string, unknown> }> = [];
+		class RecordingCodexWebSocket extends MockWebSocket {
+			readonly routingHint: string | undefined;
+
+			constructor(url: string, options?: { headers?: WsHeaders }) {
+				super(url, options);
+				sockets.push(this);
+				this.routingHint = options?.headers?.["x-codex-routing-hint"];
+				this.scheduleOpen();
+			}
+
+			send(data: string): void {
+				const body = JSON.parse(data) as Record<string, unknown>;
+				requests.push({ socketIndex: sockets.indexOf(this), body });
+				this.emitCodexResponse({
+					messageId: `msg_${requests.length}`,
+					responseId: `resp_${requests.length}`,
+					text: `reply ${requests.length}`,
+				});
+			}
+		}
+		globalThis.WebSocket = RecordingCodexWebSocket as unknown as typeof WebSocket;
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected SSE fallback"));
+		const catalogModel = getBundledModel("openai-codex", "gpt-6.2-sol");
+		if (!catalogModel) throw new Error("Expected bundled Codex model");
+		const model: Model = {
+			...catalogModel,
+			baseUrl: "https://chatgpt.com/backend-api",
+			preferWebsockets: true,
+		};
+		const f = await fixture({
+			initialTier: "none",
+			model,
+			preferWebsockets: true,
+			streamFn: (requestModel, context, options) =>
+				streamOpenAICodexResponses(requestModel as Model<"openai-codex-responses">, context, {
+					...options,
+					apiKey: codexTestToken(),
+				}),
+		});
+		const harness = selectorHarness(f.session);
+
+		await f.session.prompt("first");
+		await f.session.waitForIdle();
+		expect(sockets).toHaveLength(1);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.body.service_tier).toBeUndefined();
+		expect(requests[0]?.body.previous_response_id).toBeUndefined();
+		expect((sockets[0] as RecordingCodexWebSocket).routingHint).toBe("model=gpt-6.2-sol");
+
+		f.settings.set("serviceTier", "ultrafast");
+		await harness.controller.handleSettingChange("serviceTier", "ultrafast");
+		await f.session.prompt("second");
+		await f.session.waitForIdle();
+		expect(sockets).toHaveLength(2);
+		expect(sockets[0]?.readyState).toBe(MockWebSocket.CLOSED);
+		expect((sockets[1] as RecordingCodexWebSocket).routingHint).toBe("model=gpt-6.2-sol;tier=ultrafast");
+		expect(requests).toHaveLength(2);
+		expect(requests[1]).toMatchObject({ socketIndex: 1, body: { service_tier: "ultrafast" } });
+		expect(requests[1]?.body.previous_response_id).toBeUndefined();
+
+		f.settings.set("serviceTier", "none");
+		await harness.controller.handleSettingChange("serviceTier", "none");
+		await f.session.prompt("third");
+		await f.session.waitForIdle();
+		expect(sockets).toHaveLength(3);
+		expect(sockets[1]?.readyState).toBe(MockWebSocket.CLOSED);
+		expect((sockets[2] as RecordingCodexWebSocket).routingHint).toBe("model=gpt-6.2-sol");
+		expect(requests).toHaveLength(3);
+		expect(requests[2]?.socketIndex).toBe(2);
+		expect(requests[2]?.body.service_tier).toBeUndefined();
+		expect(requests[2]?.body.previous_response_id).toBeUndefined();
+		expect(fetchSpy).not.toHaveBeenCalled();
 	});
 });
