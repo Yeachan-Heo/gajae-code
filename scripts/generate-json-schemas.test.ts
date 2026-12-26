@@ -214,3 +214,31 @@ describe("generated JSON Schemas", () => {
 		}
 	});
 });
+
+it("loads the schema generator without evaluating the native addon", async () => {
+	const generator = path.join(import.meta.dir, "generate-json-schemas.ts");
+	const child = Bun.spawn(
+		[
+			process.execPath,
+			"-e",
+			`Bun.plugin({ name: "reject-native-addon", setup(build) {
+				build.onLoad({ filter: /packages[\\/]natives[\\/]native[\\/]index\\.js$/ }, () => {
+					throw new Error("native addon evaluated by schema generator");
+				});
+			} });
+			await import(${JSON.stringify(generator)});
+			console.log("schema generator loaded");`,
+		],
+		{ stdout: "pipe", stderr: "pipe" },
+	);
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect({ exitCode, stdout: stdout.trim(), stderr }).toEqual({
+		exitCode: 0,
+		stdout: "schema generator loaded",
+		stderr: "",
+	});
+});

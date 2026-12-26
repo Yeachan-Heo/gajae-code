@@ -35,7 +35,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import { getAgentDir, logger } from "@gajae-code/utils";
 import packageJson from "../../../package.json" with { type: "json" };
-import { parseModelString } from "../../config/model-resolver";
+import { parseModelString } from "../../config/model-string";
 import { parseSkillInvocations } from "../../extensibility/skill-invocations";
 import { PROJECT_PROGRESS_SNAPSHOT_SCHEMA, type ProjectProgressSnapshot } from "../../progress/progress-contract";
 import { PROGRESS_COMMAND_ACP_DESCRIPTION, renderProgressSnapshot } from "../../progress/render-progress";
