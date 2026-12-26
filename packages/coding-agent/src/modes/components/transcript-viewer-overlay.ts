@@ -171,6 +171,11 @@ export class TranscriptViewerOverlay extends Container {
 			: state.scrollOffset;
 		this.#requestRender();
 	}
+	/** True when the saved selection and scroll anchor are present in the loaded entries. */
+	canRestoreView(state: TranscriptViewState): boolean {
+		const hasEntry = (id: string | undefined) => id === undefined || this.#entries.some(entry => entry.id === id);
+		return hasEntry(state.selectedEntryId) && hasEntry(state.scrollAnchorId);
+	}
 	refresh(identityMap?: ReadonlyMap<string, string>, preserveLayoutCache = false): void {
 		if (__transcriptViewerPerfCounters.enabled) __transcriptViewerPerfCounters.refreshRuns++;
 		// Incremental sources explicitly invalidate same-id payload patches before requesting a

@@ -5,6 +5,7 @@ import { SessionObserverRegistry } from "../src/modes/session-observer-registry"
 import { initTheme } from "../src/modes/theme/theme";
 import {
 	type SubsessionChild,
+	SubsessionError,
 	SubsessionService,
 	type SubsessionTranscriptPage,
 	type SubsessionTurn,
@@ -125,6 +126,24 @@ test("ambiguous delivery retries with the same request identity", async () => {
 	f.children.get("alpha")!.steer = async (_, ref) => {
 		refs.push(ref);
 		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return "acknowledged";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[0]).toBe(refs[1]);
+	expect(f.view()).toContain("Steer acknowledged");
+});
+test("uncertain host steer outcome retains the retry identity", async () => {
+	const f = await fixture();
+	const refs: string[] = [];
+	f.children.get("alpha")!.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1)
+			throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
 		return "acknowledged";
 	};
 	f.keys("i", "retain", "\r");
@@ -313,6 +332,30 @@ test("hosted focus continues beyond 32 pages and follows newly completed output"
 	expect(f.view()).toContain("tail page 41");
 	expect(f.view()).not.toContain("partial transcript");
 	expect(f.listeners.has("alpha")).toBe(true);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
+test("hosted focus restores a saved selection beyond the first 32-page batch", async () => {
+	const f = await fixture();
+	f.children.get("alpha")!.read = async ({ cursor }) => {
+		const index = cursor === undefined ? 0 : Number(cursor);
+		return {
+			entries: [{ id: `page-${index}`, text: JSON.stringify({ role: "assistant", body: `tail page ${index}` }) }],
+			...(index + 1 < 41 ? { cursor: String(index + 1) } : {}),
+			truncated: index + 1 < 41,
+			retentionGap: false,
+		};
+	};
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	const saved = f.overlay.selectedEntryId;
+	expect(saved).toBeDefined();
+	f.keys("]");
+	await flush();
+	f.keys("[");
+	await flush();
+	expect(f.overlay.selectedEntryId).toBe(saved);
 	f.overlay.dispose();
 	await f.service.dispose();
 });

@@ -30,7 +30,13 @@ const DEFINITE_REJECTION_CODES = new Set([
 	"prompt_rejected",
 	"model_not_selected",
 ]);
-const UNCONFIRMED_CODES = new Set(["client_ref_conflict", "uncertain_after_send", "connection_closed", "timeout"]);
+const UNCONFIRMED_CODES = new Set([
+	"client_ref_conflict",
+	"uncertain",
+	"uncertain_after_send",
+	"connection_closed",
+	"timeout",
+]);
 
 function requestWasNotSent(error: Error): boolean {
 	if (!("details" in error)) return false;
@@ -86,6 +92,9 @@ export class HostedFocus {
 	#reading = false;
 	#dirty = false;
 	#continuation?: { cursor: string; partial: boolean };
+	get hasContinuation(): boolean {
+		return this.#continuation !== undefined;
+	}
 	pendingPrompt() {
 		return unconfirmed.get(this.service)?.get(JSON.stringify(["prompt", this.target.handle]));
 	}
