@@ -5,6 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import { waitForCondition } from "../../utils/test/helpers/wait-for";
 import { captureTranscriptDeleteIdentity, deleteSessionTranscript, probeSessionOwners } from "../src/sdk";
 import {
 	bindManagedCandidateDigest,
@@ -1154,6 +1155,63 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
 	});
 
+	it("rejects a first pending receipt that drops tombstone artifact-absence authority before deleting a new tree", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = identityOf(file);
+		const transcriptBytes = await Bun.file(file).text();
+		const artifactsDir = file.slice(0, -6);
+		const scope = managedScopeFor(file, cwd);
+		const operation = operationForManagedFile(scope, file);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const tombstonePath = path.join(tombstones, `${operation}.json`);
+		const pendingPath = path.join(tombstones, `${operation}.${operation}.cleanup-pending-1.json`);
+		await fs.mkdir(tombstones, { recursive: true, mode: 0o700 });
+		await fs.writeFile(
+			tombstonePath,
+			`${JSON.stringify(
+				retiredTombstoneRecord(scope, [
+					{ ...retiredTargetEntry(file, id, cwd, identity), artifactsAbsentAtAuthorization: true },
+				]),
+			)}\n`,
+			{ mode: 0o600 },
+		);
+		const pendingRecord = `${JSON.stringify({
+			schemaVersion: 3,
+			state: "cleanup_pending",
+			scope: scopeDigest(scope.platform, scope.canonicalCwd),
+			tombstone: tombstonePath,
+			attempt: 1,
+			target: {
+				path: file,
+				sessionId: id,
+				cwd,
+				identity: {
+					dev: String(identity.dev),
+					ino: String(identity.ino),
+					size: identity.size,
+					mtimeNs: String(identity.mtimeNs),
+					sha256: identity.sha256,
+				},
+			},
+			plannedArtifactsPath: path.join(path.dirname(file), `.gjc-delete-${operation}-artifacts-1`),
+			plannedTranscriptPath: path.join(path.dirname(file), `.gjc-delete-${operation}-transcript-1`),
+		})}\n`;
+		await fs.writeFile(pendingPath, pendingRecord, { mode: 0o600 });
+		const latePayload = path.join(artifactsDir, "late", "payload.txt");
+		await fs.mkdir(path.join(artifactsDir, "late"), { recursive: true });
+		await Bun.write(latePayload, "late artifact");
+		const artifactRootBefore = snapshotTree(artifactsDir);
+
+		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		expect(recovered).toMatchObject({ kind: "error", code: "durability_failed" });
+		expect(identityOf(file)).toEqual(identity);
+		expect(await Bun.file(file).text()).toBe(transcriptBytes);
+		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
+		expect(await Bun.file(latePayload).text()).toBe("late artifact");
+		expect(await Bun.file(pendingPath).text()).toBe(pendingRecord);
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+	});
+
 	it("keeps an interrupted verified artifact tombstone outside base-version recovery authority", async () => {
 		const { file, id, cwd } = await createManagedSession();
 		const artifactsDir = file.slice(0, -6);
@@ -1541,23 +1599,30 @@ describe("deleteSessionTranscript managed contract", () => {
 			entered.resolve();
 			await releaseOpen.promise;
 		});
-		let recovery: ReturnType<typeof managedSessionScope.prepareManagedSessionScopeForWrite> | undefined;
+		let recovery: Promise<unknown> | undefined;
 		try {
 			await entered.promise;
-			recovery = managedSessionScope.prepareManagedSessionScopeForWrite(scope);
-			let timer: ReturnType<typeof setTimeout> | undefined;
 			let outcome: Awaited<ReturnType<typeof managedSessionScope.prepareManagedSessionScopeForWrite>> | undefined;
-			try {
-				outcome = await Promise.race([
-					recovery,
-					new Promise<undefined>(resolve => {
-						timer = setTimeout(() => resolve(undefined), 1_000);
-					}),
-				]);
-			} finally {
-				if (timer !== undefined) clearTimeout(timer);
-			}
-			if (!outcome) throw new Error("Recovery waited for the open barrier held by another async context");
+			let failure: unknown;
+			let settled = false;
+			let failed = false;
+			recovery = managedSessionScope.prepareManagedSessionScopeForWrite(scope).then(
+				value => {
+					outcome = value;
+					settled = true;
+				},
+				error => {
+					failure = error;
+					failed = true;
+					settled = true;
+				},
+			);
+			await waitForCondition(() => settled, 5_000, {
+				intervalMs: 5,
+				label: "recovery without waiting for the open barrier held by another async context",
+			});
+			if (failed) throw failure;
+			if (!outcome) throw new Error("Recovery settled without an outcome");
 			expect(outcome.kind).toBe("resolved");
 			expect(identityOf(file)).toEqual(identity);
 			expect(await Bun.file(file).text()).toBe(originalBytes);
@@ -1618,6 +1683,44 @@ describe("deleteSessionTranscript managed contract", () => {
 		const recoveredAgain = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
 		expect(recoveredAgain.kind).toBe("resolved");
 		expect(await Bun.file(file).exists()).toBe(false);
+	});
+
+	it("preserves the verified unlink state when completion receipt publication fails", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const artifactsDir = file.slice(0, -6);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		await Bun.write(path.join(artifactsDir, "payload.txt"), "owned artifact");
+		const identity = identityOf(file);
+		const scope = managedScopeFor(file, cwd);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const realPublish = managedSessionStorage.publishManagedTombstone;
+		const publish = vi
+			.spyOn(managedSessionStorage, "publishManagedTombstone")
+			.mockImplementation(async (destination, record, assertOwned) => {
+				if (record.state === "cleanup_completed") throw new Error("interrupted_completion_receipt");
+				return realPublish(destination, record, assertOwned);
+			});
+		let result: DeleteSessionTranscriptResult;
+		try {
+			result = await deleteSessionTranscript(file, managedOptions(id, identity));
+		} finally {
+			publish.mockRestore();
+		}
+		expect(result.kind).toBe("cleanup_pending");
+		if (result.kind !== "cleanup_pending") throw new Error("expected cleanup_pending");
+		expect(result.transcriptCommitted).toBe(true);
+		expect(result.phase).toBe("transcript");
+		expect(result.managedDelete).toMatchObject({
+			kind: "cleanup_pending",
+			phase: "transcript",
+			transcriptUnlinked: true,
+		});
+		expect(await fs.exists(file)).toBe(false);
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
+
+		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		expect(recovered.kind).toBe("resolved");
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(true);
 	});
 
 	it.each([

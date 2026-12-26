@@ -5217,6 +5217,18 @@ function parseCleanupReceiptRecord(
 	const artifactsAbsentAtAuthorization = record.artifactsAbsentAtAuthorization === true ? (true as const) : undefined;
 	if (artifactsAbsentAtAuthorization && (expectedArtifactsIdentity || expectedArtifactsTree))
 		throw new Error("durability_failed");
+	const targetHasArtifactAuthorization =
+		target.artifactsAbsentAtAuthorization === true ||
+		target.expectedArtifactsIdentity !== undefined ||
+		target.expectedArtifactsTree !== undefined;
+	if (
+		targetHasArtifactAuthorization &&
+		((artifactsAbsentAtAuthorization === true) !== (target.artifactsAbsentAtAuthorization === true) ||
+			(latest === undefined &&
+				(!deepSame(expectedArtifactsIdentity, target.expectedArtifactsIdentity) ||
+					!deepSame(expectedArtifactsTree, target.expectedArtifactsTree))))
+	)
+		throw new Error("durability_failed");
 
 	if (
 		latest &&
@@ -5494,7 +5506,13 @@ async function persistManagedOwnerTranscriptDeletion(
 		target,
 		fallback,
 		deletion,
-		readLatest: () => pendingCleanupReceipt(scope, tombstone, target),
+		readLatest: () => {
+			const latest = pendingCleanupReceipt(scope, tombstone, target);
+			if (!latest) return undefined;
+			return latest.artifactsRemovedAttempt === undefined && fallback.artifactsRemovedAttempt !== undefined
+				? { ...latest, artifactsRemovedAttempt: fallback.artifactsRemovedAttempt }
+				: latest;
+		},
 		nextReceipt: latest => nextCleanupReceipt(target, latest),
 		publishPending: receipt => publishCleanupPending(scope, tombstone, receipt, lock),
 	});
@@ -7173,6 +7191,14 @@ async function deleteManagedSessionCandidateInternal(
 	const operation = path.basename(tombstone, ".json");
 	let lock: ManagedStorageLock | undefined;
 	let destinationFence: ManagedStorageLock | undefined;
+	let transcriptUnlinked = false;
+	const cleanupPending = (phase: "artifacts" | "transcript", message: string): ManagedDeleteCandidateResult => ({
+		kind: "cleanup_pending",
+		tombstonePath: tombstone,
+		phase,
+		message,
+		transcriptUnlinked,
+	});
 	try {
 		lock = await acquireManagedLock(
 			path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
@@ -7187,14 +7213,6 @@ async function deleteManagedSessionCandidateInternal(
 			{ waitMs: 0 },
 		);
 		let targets = retiredTargets(scope, tombstone);
-		let transcriptUnlinked = false;
-		const cleanupPending = (phase: "artifacts" | "transcript", message: string): ManagedDeleteCandidateResult => ({
-			kind: "cleanup_pending",
-			tombstonePath: tombstone,
-			phase,
-			message,
-			transcriptUnlinked,
-		});
 		if (expected) {
 			expected.assertNoLiveOwner?.();
 			if (targets !== undefined) throw new Error("source_changed");
@@ -7624,8 +7642,10 @@ async function deleteManagedSessionCandidateInternal(
 		}
 		return { kind: deletedAny ? "deleted" : "already_deleted", tombstonePath: tombstone };
 	} catch (error) {
+		const message = error instanceof Error ? error.message : "Managed deletion failed.";
+		if (transcriptUnlinked) return cleanupPending("transcript", message);
 		const code = expectedFailure(error);
-		return { kind: "error", code, message: error instanceof Error ? error.message : "Managed deletion failed." };
+		return { kind: "error", code, message };
 	} finally {
 		await releaseManagedFences(destinationFence, lock);
 	}
