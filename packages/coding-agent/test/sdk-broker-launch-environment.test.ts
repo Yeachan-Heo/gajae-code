@@ -233,6 +233,48 @@ test("an embedding application's pre-import snapshot drops a project-declared ho
 	}
 });
 
+test("an embedding application's filtered snapshot keeps a removed host-storage module rejected", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-embedding-storage-module-"));
+	try {
+		const modulePath = path.join(cwd, "operator-module.ts");
+		await Bun.write(path.join(cwd, ".env"), `GJC_SESSION_STORAGE_MODULE=${modulePath}\n`);
+		const ensure = import.meta.resolve("../src/sdk/broker/ensure");
+		const hostStorage = import.meta.resolve("../src/session/host-session-storage");
+		const script = `
+			const snapshot = {
+				HOME: process.env.HOME,
+				PATH: process.env.PATH,
+				GJC_SESSION_STORAGE_MODULE: ${JSON.stringify(modulePath)},
+			};
+			const { brokerSpawnEnvironmentForTest, setBrokerLaunchEnvironment } = await import(${JSON.stringify(ensure)});
+			const { resolveConfiguredHostSessionStorageModule } = await import(${JSON.stringify(hostStorage)});
+			setBrokerLaunchEnvironment(snapshot);
+			const broker = brokerSpawnEnvironmentForTest(${JSON.stringify(command)});
+			process.stdout.write(
+				JSON.stringify({
+					snapshotModule: snapshot.GJC_SESSION_STORAGE_MODULE ?? null,
+					brokerModule: broker.GJC_SESSION_STORAGE_MODULE ?? null,
+					brokerRejected: broker.GJC_SESSION_STORAGE_MODULE_REJECTED ?? null,
+					resolution: resolveConfiguredHostSessionStorageModule().kind,
+				}),
+			);
+		`;
+		const result = Bun.spawnSync([process.execPath, "-e", script], {
+			cwd,
+			env: { HOME: cwd, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+		});
+		expect(result.exitCode, result.stderr.toString()).toBe(0);
+		expect(JSON.parse(result.stdout.toString())).toEqual({
+			snapshotModule: modulePath,
+			brokerModule: null,
+			brokerRejected: "1",
+			resolution: "rejected",
+		});
+	} finally {
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("a project dotenv lowercase host-storage rejection marker does not reject launches", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-project-lower-storage-marker-"));
 	try {

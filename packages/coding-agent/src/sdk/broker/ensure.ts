@@ -27,6 +27,7 @@ import {
 import { trustedCoordinatorEnv } from "../../gjc-runtime/sidecar-bootstrap-env";
 import {
 	HOST_SESSION_STORAGE_MODULE_ENV,
+	hostSessionStorageModuleSpecifiersMatch,
 	normalizeHostSessionStorageModuleSpecifier,
 	resolveConfiguredHostSessionStorageModule,
 	setBrokerLaunchHostSessionStorageEnvironment,
@@ -768,10 +769,7 @@ function brokerMatchesHostStorageExpectation(
 	if (expected.specifier === undefined)
 		return discovery.hostSessionStorageModule === undefined && discovery.hostSessionStorageRejected !== 1;
 	if (discovery.hostSessionStorageModule === undefined || discovery.hostSessionStorageRejected === 1) return false;
-	return (
-		normalizeHostSessionStorageModuleSpecifier(discovery.hostSessionStorageModule) ===
-		normalizeHostSessionStorageModuleSpecifier(expected.specifier)
-	);
+	return hostSessionStorageModuleSpecifiersMatch(discovery.hostSessionStorageModule, expected.specifier);
 }
 
 /**
@@ -917,6 +915,14 @@ function trustedBrokerTestSignalDirectory(
  * to plaintext file storage. Provenance is checked under the original key spelling (POSIX
  * environment names are case-sensitive) before the accepted value is normalized.
  */
+function hasConfiguredHostSessionStorageModule(environment: NodeJS.ProcessEnv): boolean {
+	for (const name of Object.keys(environment)) {
+		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		if (environment[name]) return true;
+	}
+	return false;
+}
+
 function hostSessionStorageModuleRejectionMarkers(environment: NodeJS.ProcessEnv): string[] {
 	const markers: string[] = [];
 	for (const name of Object.keys(environment)) {
@@ -1582,9 +1588,13 @@ function registerBrokerOwner(
 	owners.set(agentDir, owner);
 	return owner;
 }
-interface BrokerLaunchEnvironmentConfig {
+interface BrokerSpawnLaunchEnvironment {
 	environment: NodeJS.ProcessEnv;
 	provenance: ProjectEnvLaunchProvenance;
+}
+
+interface BrokerLaunchEnvironmentConfig extends BrokerSpawnLaunchEnvironment {
+	hostStorageModuleRejected: boolean;
 }
 
 /** The environment a broker this process launches starts from, when the caller passes none. */
@@ -1618,8 +1628,14 @@ export function setBrokerLaunchEnvironment(environment: NodeJS.ProcessEnv | unde
 				}
 			: undefined,
 	);
-	defaultBrokerLaunchEnvironment = { environment: filtered, provenance };
-	setBrokerLaunchHostSessionStorageEnvironment(filtered);
+	// A nonempty host-store module the embedding snapshot configured must not silently
+	// disappear when project dotenv filtering removes it; preserve it as a trusted rejection
+	// so the broker and session hosts fail closed instead of falling back to file storage.
+	const hostStorageModuleRejected =
+		hasConfiguredHostSessionStorageModule(environment) && !hasConfiguredHostSessionStorageModule(filtered);
+	if (hostStorageModuleRejected) filtered[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
+	defaultBrokerLaunchEnvironment = { environment: filtered, provenance, hostStorageModuleRejected };
+	setBrokerLaunchHostSessionStorageEnvironment(filtered, { rejected: hostStorageModuleRejected });
 }
 
 /**
@@ -1651,7 +1667,7 @@ function brokerSpawnLaunch(
 	command: SdkInternalSpawnCommand,
 	override?: NodeJS.ProcessEnv,
 	verifiedHostSessionStorageModule?: string,
-): BrokerLaunchEnvironmentConfig {
+): BrokerSpawnLaunchEnvironment {
 	const provenance: ProjectEnvLaunchProvenance =
 		override !== undefined || verifiedHostSessionStorageModule !== undefined
 			? { kind: "trusted" }
@@ -1670,7 +1686,9 @@ function brokerSpawnLaunch(
 	const hostStorageModule =
 		verifiedHostSessionStorageModule !== undefined
 			? { specifier: verifiedHostSessionStorageModule, rejected: false }
-			: hostSessionStorageModuleLaunchState(environment);
+			: override === undefined && defaultBrokerLaunchEnvironment?.hostStorageModuleRejected
+				? { rejected: true }
+				: hostSessionStorageModuleLaunchState(environment);
 	for (const name of Object.keys(environment)) {
 		const normalizedName = name.toUpperCase();
 		if (

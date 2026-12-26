@@ -13,6 +13,7 @@
  * loaded, or that returns something that is not a `HostSessionStorage`, is an error: the host never
  * falls back to plaintext file storage when a store was asked for.
  */
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
@@ -180,6 +181,34 @@ export function normalizeHostSessionStorageModuleSpecifier(specifier: string): s
 	return trimmed;
 }
 
+function existingHostStorageFileIdentity(specifier: string): string | undefined {
+	try {
+		const stats = fs.statSync(specifier, { bigint: true });
+		if (!stats.isFile() || stats.dev === 0n || stats.ino === 0n) return undefined;
+		return `${stats.dev}:${stats.ino}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Whether two module specifiers name the same configured module. Equivalent spellings collapse
+ * through normalization. On Windows, case-only aliases of the same existing module can name
+ * one file on a case-insensitive directory, so existing files compare by filesystem identity;
+ * distinct files in a case-sensitive directory stay distinct, and unknown identity falls back
+ * to conservative normalized-text equality.
+ */
+export function hostSessionStorageModuleSpecifiersMatch(left: string, right: string): boolean {
+	const normalizedLeft = normalizeHostSessionStorageModuleSpecifier(left);
+	const normalizedRight = normalizeHostSessionStorageModuleSpecifier(right);
+	if (normalizedLeft === normalizedRight) return true;
+	if (process.platform !== "win32") return false;
+	if (!path.isAbsolute(normalizedLeft) || !path.isAbsolute(normalizedRight)) return false;
+	const leftIdentity = existingHostStorageFileIdentity(normalizedLeft);
+	const rightIdentity = existingHostStorageFileIdentity(normalizedRight);
+	return leftIdentity !== undefined && rightIdentity !== undefined && leftIdentity === rightIdentity;
+}
+
 export function isValidHostSessionStorageModuleSpecifier(specifier: unknown): specifier is string {
 	if (typeof specifier !== "string" || specifier.length === 0) return false;
 	try {
@@ -205,9 +234,14 @@ function assertHostSessionStorage(value: unknown, specifier: string): HostSessio
  * (ACP history, offline tail) load the same configured store as the broker they configure.
  */
 let brokerLaunchEnvironment: NodeJS.ProcessEnv | undefined;
+let brokerLaunchHostStorageRejected = false;
 
-export function setBrokerLaunchHostSessionStorageEnvironment(environment: NodeJS.ProcessEnv | undefined): void {
+export function setBrokerLaunchHostSessionStorageEnvironment(
+	environment: NodeJS.ProcessEnv | undefined,
+	options: { rejected?: boolean } = {},
+): void {
 	brokerLaunchEnvironment = environment === undefined ? undefined : { ...environment };
+	brokerLaunchHostStorageRejected = environment !== undefined && options.rejected === true;
 }
 
 function hasHostStorageModuleRejection(env: Record<string, string | undefined>): boolean {
@@ -218,7 +252,8 @@ function hasHostStorageModuleRejection(env: Record<string, string | undefined>):
 }
 
 export function resolveConfiguredHostSessionStorageModule(): HostStorageModuleResolution {
-	if (brokerLaunchEnvironment && hasHostStorageModuleRejection(process.env)) return { kind: "rejected" };
+	if (brokerLaunchEnvironment && (brokerLaunchHostStorageRejected || hasHostStorageModuleRejection(process.env)))
+		return { kind: "rejected" };
 	return resolveHostSessionStorageModule(brokerLaunchEnvironment ?? process.env);
 }
 
@@ -264,7 +299,8 @@ export function loadHostSessionStorage(
 	}
 	const resolvedEnv = env ?? brokerLaunchEnvironment ?? process.env;
 	const resolution =
-		resolvedEnv !== process.env && hasHostStorageModuleRejection(process.env)
+		(resolvedEnv === brokerLaunchEnvironment && brokerLaunchHostStorageRejected) ||
+		(resolvedEnv !== process.env && hasHostStorageModuleRejection(process.env))
 			? ({ kind: "rejected" } as const)
 			: resolveHostSessionStorageModule(resolvedEnv);
 	if (resolution.kind === "rejected") {

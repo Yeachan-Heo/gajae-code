@@ -7,8 +7,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { directoryCaseSensitive } from "@gajae-code/natives";
 import { brokerSpawnEnvironmentForTest } from "../src/sdk/broker/ensure";
 import {
+	hostSessionStorageModuleSpecifiersMatch,
 	isValidHostSessionStorageModuleSpecifier,
 	normalizeHostSessionStorageModuleSpecifier,
 } from "../src/session/host-session-storage";
@@ -167,6 +169,60 @@ it("rejects file URL query and fragment specifiers and keeps them distinct from 
 	expect(isValidHostSessionStorageModuleSpecifier(`${base}#sealed`)).toBe(false);
 	expect(normalizeHostSessionStorageModuleSpecifier(`${base}?backend=sealed`)).not.toBe(
 		normalizeHostSessionStorageModuleSpecifier(base),
+	);
+});
+
+describe("host session storage module specifier matching", () => {
+	function withPlatform<T>(platform: NodeJS.Platform, body: () => T): T {
+		const original = process.platform;
+		Object.defineProperty(process, "platform", { value: platform, configurable: true });
+		try {
+			return body();
+		} finally {
+			Object.defineProperty(process, "platform", { value: original, configurable: true });
+		}
+	}
+
+	it("matches equivalent normalized spellings on every platform", async () => {
+		const root = await tempDir();
+		const file = path.join(root, "Store.ts");
+		await fs.writeFile(file, "export default 1;\n");
+		expect(hostSessionStorageModuleSpecifiersMatch(file, pathToFileURL(file).href)).toBe(true);
+		expect(hostSessionStorageModuleSpecifiersMatch(file, file)).toBe(true);
+	});
+
+	it("compares existing Windows module paths by filesystem identity", async () => {
+		const root = await tempDir();
+		const file = path.join(root, "Store.ts");
+		const alias = path.join(root, "alias.ts");
+		const other = path.join(root, "Other.ts");
+		await fs.writeFile(file, "export default 1;\n");
+		await fs.link(file, alias);
+		await fs.writeFile(other, "export default 2;\n");
+		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(alias, file))).toBe(true);
+		expect(withPlatform("win32", () => hostSessionStorageModuleSpecifiersMatch(other, file))).toBe(false);
+		// Unknown identity stays conservative: differing case is not folded into equality.
+		expect(
+			withPlatform("win32", () =>
+				hostSessionStorageModuleSpecifiersMatch(path.join(root, "MISSING.ts"), path.join(root, "missing.ts")),
+			),
+		).toBe(false);
+		// POSIX keeps its existing exact-normalized comparison.
+		expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(false);
+	});
+
+	it.skipIf(process.platform !== "win32")(
+		"uses case-sensitivity-aware identity for existing Windows module paths",
+		async () => {
+			const root = await tempDir();
+			const file = path.join(root, "Store.ts");
+			await fs.writeFile(file, "export default 1;\n");
+			const alias = path.join(path.dirname(root), path.basename(root).toUpperCase(), "store.ts");
+			const sensitivity = directoryCaseSensitive(root);
+			if (sensitivity === false) expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(true);
+			else if (sensitivity === true) expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(false);
+			else expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(false);
+		},
 	);
 });
 

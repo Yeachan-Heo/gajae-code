@@ -18,6 +18,7 @@ import { runTail } from "../src/sdk/cli/session-cli";
 import { SdkClient } from "../src/sdk/client";
 import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 import { CONFINE_LIFECYCLE_HOST_ERROR, SessionManager } from "../src/session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "../src/session/session-storage";
 import { createSessionStorage } from "./fixtures/host-session-vault-module";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -64,9 +65,7 @@ async function fixture(moduleFile: string) {
 	return { root, agentDir, vault, broker };
 }
 
-/** Write one saved session through the vault store, as the application that owns the store does. */
-async function saveThroughStore(root: string, agentDir: string, text: string) {
-	const storage = createSessionStorage();
+async function saveWithStorage(root: string, agentDir: string, text: string, storage: SessionStorage) {
 	const saved = SessionManager.create(
 		root,
 		SessionManager.explicitDestination(path.join(agentDir, "sessions")),
@@ -90,12 +89,18 @@ async function saveThroughStore(root: string, agentDir: string, text: string) {
 		stopReason: "stop",
 		timestamp: Date.now(),
 	});
+	await saved.ensureOnDisk();
 	await saved.flush();
 	const sessionId = saved.getSessionId();
 	const sessionPath = saved.getSessionFile();
 	await saved.close();
 	if (!sessionPath) throw new Error("Expected a session path");
 	return { storage, sessionId, sessionPath };
+}
+
+/** Write one saved session through the vault store, as the application that owns the store does. */
+async function saveThroughStore(root: string, agentDir: string, text: string) {
+	return saveWithStorage(root, agentDir, text, createSessionStorage());
 }
 
 describe("broker session.resume with a host-supplied session store", () => {
@@ -662,17 +667,33 @@ describe("broker session.resume with a host-supplied session store", () => {
 	});
 
 	it("fails closed when the configured store cannot load", async () => {
-		const { root, broker } = await fixture(path.join(import.meta.dir, "fixtures", "does-not-exist.ts"));
+		const { root, agentDir, broker } = await fixture(path.join(import.meta.dir, "fixtures", "does-not-exist.ts"));
+		// A valid transcript at the managed path would satisfy the file-backed fallback, so the
+		// configured store's load failure must be reported before any fallback validation/launch.
+		const { sessionId, sessionPath } = await saveWithStorage(
+			root,
+			agentDir,
+			"file fallback transcript",
+			new FileSessionStorage(),
+		);
+		const launch = vi.fn(() => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		setLifecycleCommandResolverForTest(broker, launch);
 		const response = await broker.handleRequest(
 			"session.resume",
-			{
-				cwd: root,
-				sessionId: ABSENT_ID,
-				sessionPath: path.join(root, "agent", "sessions", "a.jsonl"),
-			},
+			{ cwd: root, sessionId, sessionPath },
 			"unloadable",
 		);
-		expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+		expect(response).toMatchObject({
+			ok: false,
+			error: {
+				code: "invalid_input",
+				message: "The configured host session storage could not be loaded.",
+			},
+		});
+		expect(launch).not.toHaveBeenCalled();
 	});
 });
 
