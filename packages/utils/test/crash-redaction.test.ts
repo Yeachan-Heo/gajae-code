@@ -539,6 +539,24 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(result.endsWith("  ]\nError: keep")).toBe(true);
 	});
 
+	it("continues the enclosing header after a nested header ends at a diagnostic", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const prefix of ["", "-", "+"]) {
+				const text = ["password:", "  [", "    token:", "Error: nested", "  ]", "  secondCanary"]
+					.map(row => prefix + row)
+					.join("\n");
+				const output = redact(`${text}\nError: keep`);
+				expect(output).not.toContain("secondCanary");
+				expect(output).toEndWith("Error: keep");
+			}
+			const overlapping = `${"password:\n  [\n".repeat(256)}${"  ]\n".repeat(256)}  secondCanary`;
+			const output = redact(overlapping);
+			expect(output).not.toContain("secondCanary");
+			if (redact === redactCrashSecretsPreservingLines)
+				expect(output.split("\n")).toHaveLength(overlapping.split("\n").length);
+		}
+	});
+
 	it("distinguishes possessives and names from nested quoted credentials", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			for (const prefix of ["", "+", "-"]) {

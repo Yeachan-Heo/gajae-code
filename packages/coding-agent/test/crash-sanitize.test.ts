@@ -152,6 +152,12 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		}
 	});
 
+	it("keeps an outer credential continuation masked after a nested header", () => {
+		const output = sanitized("+password:\n+  [\n+    token:\n+Error: nested\n+  ]\n+  secondCanary\nError: keep");
+		expect(output).not.toContain("secondCanary");
+		expect(output).toContain("Error: keep");
+	});
+
 	it("masks a nested credential after a plural possessive without swallowing the stack", () => {
 		for (const quote of ["'", "\\'"]) {
 			for (const row of [

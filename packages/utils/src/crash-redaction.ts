@@ -1614,22 +1614,29 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 	}
 	// Each header owns its own quote interpretation. A prior quoted value can
 	// span another credential header, so do not skip that header during discovery.
-	const lineScan = createLineEndScan();
-	let remaining = 4 * text.length;
-	let i = 0;
-	while (i < lines.length) {
-		const line = lines[i].content;
+	let remaining = 6 * text.length;
+	for (let header = 0; header < lines.length; header++) {
+		const line = lines[header].content;
 		const headerLine = line.trimEnd();
 		if (headerLine.endsWith(":") || headerLine.endsWith("=")) {
 			const trimmedHeader = headerKey(headerLine);
 			if (isHeader(headerLine, trimmedHeader)) {
 				const cookie = /cookies?$/i.test(trimmedHeader);
-				i += 1;
+				const lineScan = createLineEndScan();
+				let i = header + 1;
 				let sourceLabel = false;
 				let awaitingValue = cookie || headerLine.endsWith("=");
 				while (i < lines.length) {
 					const current = lines[i];
 					const continuationLine = current.content;
+					remaining -= continuationLine.length + 1;
+					if (remaining < 0) {
+						for (let j = header + 1; j < lines.length; j++) {
+							const row = lines[j];
+							if (row.end > row.start) out.push({ start: row.start, end: row.end, label: "«redacted»" });
+						}
+						return;
+					}
 					if (awaitingValue && /^[+-]?\s*$/.test(continuationLine)) {
 						i += 1;
 						continue;
@@ -1676,14 +1683,8 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 								out.push({ start, end: current.end, label: "«redacted»" });
 							}
 							i++;
-							let nextHeader: number | undefined;
 							while (i < lines.length && lines[i].start < end) {
 								const row = lines[i++];
-								if (nextHeader === undefined) {
-									const label = row.content.trimEnd();
-									if ((label.endsWith(":") || label.endsWith("=")) && isHeader(label, headerKey(label)))
-										nextHeader = i - 1;
-								}
 								const prefix = /^[+-]?[ \t]*/.exec(row.content)?.[0] ?? "";
 								const closing = end <= row.end;
 								if (closing && row.content.slice(prefix.length).trim() === closeBracket) continue;
@@ -1693,11 +1694,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 									label: closing ? "«redacted»" + closeBracket : "«redacted»",
 								});
 							}
-							if (end > text.length) return;
-							if (nextHeader !== undefined) {
-								i = nextHeader;
-								break;
-							}
+							if (end > text.length) break;
 							continue;
 						}
 						if (indent.length >= 1 || !content.trim()) {
@@ -1731,10 +1728,8 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						break;
 					}
 				}
-				continue;
 			}
 		}
-		i += 1;
 	}
 }
 
