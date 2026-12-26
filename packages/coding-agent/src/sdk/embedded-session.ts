@@ -10,9 +10,11 @@ import { initializeLocalRoot } from "../internal-urls";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../modes/runtime-init";
 import { AgentRegistry } from "../registry/agent-registry";
 import { type PrimaryControlSurface, setPrimaryControlSurface } from "../session/primary-control-surface";
+import { assertConfinementSupported } from "../session/session-confinement";
 import { SessionManager } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { type SessionOwnershipMode, sessionOwnershipModeFor } from "../session/session-ownership-mode";
+import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
 import { createSdkPreferenceControls } from "./preference-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
 
@@ -83,12 +85,13 @@ export async function createEmbeddedAgentSession(
 	try {
 		// Adopt a supplied manager before any fallible operation so a settings-load or confinement
 		// failure still closes the transferred writer.
-		if ("manager" in storage) preflightManager = storage.manager;
+		const suppliedManager = "manager" in storage ? storage.manager : undefined;
+		if (suppliedManager) preflightManager = suppliedManager;
 		// A confined root or transcript is model-writable, so its settings layer must not configure
 		// the host (task-isolation guidance, plugins, MCP); match createAgentSession's
 		// supplied-manager safeguard. File-backed confinement is persisted in the transcript header,
 		// so read it before loading project settings or running credential-backed selector refresh.
-		const confinedManager = "manager" in storage && storage.manager.isFilesystemConfined();
+		const confinedManager = suppliedManager?.isFilesystemConfined() === true;
 		const fileTranscriptPath = "manager" in storage || "persist" in storage ? undefined : storage.file;
 		// Sample the explicit transcript before awaiting settings, then bind that exact identity,
 		// cwd, and confinement to the open so a concurrent replacement cannot supply project
@@ -98,6 +101,28 @@ export async function createEmbeddedAgentSession(
 				? SessionManager.inspectTranscriptOpenPreflight(fileTranscriptPath)
 				: undefined;
 		const confinedTranscript = confinedManager || preflightTranscript?.confined === true;
+		if (confinedTranscript) {
+			assertConfinementSupported();
+			const placement =
+				confinedManager && suppliedManager
+					? {
+							root: suppliedManager.getCwd(),
+							sessionDir: suppliedManager.getSessionDir() || undefined,
+							sessionFile: suppliedManager.getSessionFile(),
+						}
+					: {
+							root: preflightTranscript?.cwd ?? options.cwd,
+							sessionDir: typeof destination === "string" ? destination : destination?.directory,
+							sessionFile: fileTranscriptPath,
+						};
+			// Reuse the shared confinement admission before any settings, credential, or manager side effect.
+			const refusal = confinedStoragePlacementRefusal(placement.root, {
+				sessionDir: placement.sessionDir,
+				sessionFile: placement.sessionFile,
+				agentDir: options.agentDir,
+			});
+			if (refusal) throw new Error(refusal);
+		}
 		// Load the scoped settings before opening a persistent manager: its ownership mode decides
 		// whether a held transcript is refused, exactly as createAgentSession derives it.
 		preflightSettings = await Settings.loadForScope({

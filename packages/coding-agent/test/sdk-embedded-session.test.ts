@@ -41,11 +41,20 @@ async function workspace() {
 	return { root, agentDir, cwd };
 }
 
-function stubManager(options: { cwd: string; closeError?: unknown; closeFailures?: number; confined?: boolean }) {
+function stubManager(options: {
+	cwd: string;
+	sessionDir?: string;
+	sessionFile?: string;
+	closeError?: unknown;
+	closeFailures?: number;
+	confined?: boolean;
+}) {
 	let closeCalls = 0;
 	let remainingCloseFailures = options.closeFailures ?? (options.closeError === undefined ? 0 : Infinity);
 	const manager = {
 		getCwd: () => options.cwd,
+		getSessionDir: () => options.sessionDir ?? path.dirname(options.cwd),
+		getSessionFile: () => options.sessionFile,
 		isFilesystemConfined: () => options.confined === true,
 		getArtifactsDir: () => null,
 		isManagedDestination: () => false,
@@ -152,6 +161,33 @@ async function seedTranscript(cwd: string) {
 	await manager.close();
 	if (!file) throw new Error("Missing transcript file");
 	return { directory, file, id };
+}
+
+async function seedConfinedTranscript(cwd: string, directory: string) {
+	await fs.mkdir(directory, { recursive: true });
+	const manager = SessionManager.create(cwd, SessionManager.explicitDestination(directory), undefined, "exempt", true);
+	manager.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+	await manager.ensureOnDisk();
+	await manager.flush();
+	const file = manager.getSessionFile();
+	const id = manager.getSessionId();
+	await manager.close();
+	if (!file) throw new Error("Missing transcript file");
+	return { directory, file, id };
+}
+
+function guardPreflightSideEffects() {
+	const load = vi.spyOn(Settings, "loadForScope").mockImplementation(async () => {
+		throw new Error("Settings loaded before confinement admission");
+	});
+	const refresh = vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+	const refreshProvider = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
+	cleanups.push(async () => {
+		load.mockRestore();
+		refresh.mockRestore();
+		refreshProvider.mockRestore();
+	});
+	return { load, refresh, refreshProvider };
 }
 
 async function configureOwnershipScopes(options: {
@@ -303,6 +339,133 @@ test("a confined manager disables project settings while an unconfined manager k
 		);
 	}
 	expect(observed).toEqual(["none", "apfs"]);
+});
+
+test("a confined manager with an agent directory inside its root is refused before settings or provider side effects and closes", async () => {
+	const { root, cwd } = await workspace();
+	const confinedAgentDir = path.join(cwd, "agent");
+	await fs.mkdir(confinedAgentDir, { recursive: true });
+	const sessionDir = path.join(root, "confined-transcripts");
+	const { manager, closeCalls } = stubManager({
+		cwd,
+		confined: true,
+		sessionDir,
+		sessionFile: path.join(sessionDir, "session.jsonl"),
+	});
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const sideEffects = guardPreflightSideEffects();
+	let constructed = false;
+	await expect(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir: confinedAgentDir,
+			storage: { manager },
+			authStorage,
+			createSession: async () => {
+				constructed = true;
+				throw stopped;
+			},
+		}),
+	).rejects.toThrow("--confine refused: the agent directory");
+	expect(sideEffects.load).not.toHaveBeenCalled();
+	expect(sideEffects.refresh).not.toHaveBeenCalled();
+	expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
+	expect(constructed).toBe(false);
+	expect(closeCalls()).toBe(1);
+});
+
+test("a confined manager rejects a PATH inside its root before settings or provider side effects and closes", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const sessionDir = path.join(root, "confined-transcripts");
+	const { manager, closeCalls } = stubManager({ cwd, confined: true, sessionDir });
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const sideEffects = guardPreflightSideEffects();
+	const previousPath = process.env.PATH;
+	let constructed = false;
+	try {
+		process.env.PATH = `${path.join(cwd, "bin")}${path.delimiter}${previousPath ?? ""}`;
+		await expect(
+			createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { manager },
+				authStorage,
+				createSession: async () => {
+					constructed = true;
+					throw stopped;
+				},
+			}),
+		).rejects.toThrow("--confine refused: the PATH entry");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+	}
+	expect(sideEffects.load).not.toHaveBeenCalled();
+	expect(sideEffects.refresh).not.toHaveBeenCalled();
+	expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
+	expect(constructed).toBe(false);
+	expect(closeCalls()).toBe(1);
+});
+
+test("a confined transcript resume with an agent directory inside its recorded root is refused before settings or provider side effects", async () => {
+	const { root, cwd } = await workspace();
+	const seeded = await seedConfinedTranscript(cwd, path.join(root, "confined-transcripts"));
+	const confinedAgentDir = path.join(cwd, "agent");
+	await fs.mkdir(confinedAgentDir, { recursive: true });
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const sideEffects = guardPreflightSideEffects();
+	let constructed = false;
+	await expect(
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir: confinedAgentDir,
+			storage: { directory: seeded.directory, file: seeded.file },
+			authStorage,
+			createSession: async () => {
+				constructed = true;
+				throw stopped;
+			},
+		}),
+	).rejects.toThrow("--confine refused: the agent directory");
+	expect(sideEffects.load).not.toHaveBeenCalled();
+	expect(sideEffects.refresh).not.toHaveBeenCalled();
+	expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
+	expect(constructed).toBe(false);
+});
+
+test("a confined transcript resume rejects a PATH inside its recorded root before settings or provider side effects", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const seeded = await seedConfinedTranscript(cwd, path.join(root, "confined-transcripts"));
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const sideEffects = guardPreflightSideEffects();
+	const previousPath = process.env.PATH;
+	let constructed = false;
+	try {
+		process.env.PATH = `${path.join(cwd, "bin")}${path.delimiter}${previousPath ?? ""}`;
+		await expect(
+			createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { directory: seeded.directory, file: seeded.file },
+				authStorage,
+				createSession: async () => {
+					constructed = true;
+					throw stopped;
+				},
+			}),
+		).rejects.toThrow("--confine refused: the PATH entry");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+	}
+	expect(sideEffects.load).not.toHaveBeenCalled();
+	expect(sideEffects.refresh).not.toHaveBeenCalled();
+	expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
+	expect(constructed).toBe(false);
 });
 
 test("a failed construction closes the manager and releases settings even when the close fails", async () => {
