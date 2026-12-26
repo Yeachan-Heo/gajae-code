@@ -3065,13 +3065,14 @@ export class ManagedSessionDescendantStore {
 			if (!identityMatches) {
 				throw new ManagedAppendIdentityMismatchError(relativePath);
 			}
-			// mtime/ctime drift on the same file object is harmless. The append
-			// helper performs its own descriptor-bound mutation check.
+			// Carry the checked predecessor through both the streaming copy and the
+			// atomic replacement. Recapturing it could adopt a same-byte successor.
 			const appended = appendManagedFileStreamingSync(
 				this.#resolve(relativePath),
 				bytes,
 				this.#subtreeRoot,
 				this.#policy,
+				current,
 			);
 			this.#assertBound();
 			return managedAppendReceiptFromIdentity(appended);
@@ -5205,8 +5206,8 @@ function appendManagedFileStreamingSync(
 	appendedBytes: Uint8Array,
 	root: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy,
+	predecessor = captureManagedFileIdentityStreamingNoFollow(destination),
 ): ManagedFileSnapshot["identity"] {
-	const predecessor = captureManagedFileIdentityStreamingNoFollow(destination);
 	if (predecessor.size > MANAGED_ARTIFACT_MAX_FILE_BYTES - appendedBytes.byteLength)
 		throw new Error("content_too_large");
 	return replaceManagedFileGeneratedSync(
