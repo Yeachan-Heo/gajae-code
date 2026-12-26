@@ -2774,7 +2774,8 @@
 						"sofya",
 						"contextdev",
 						"tinyfish",
-						"searchapi"
+						"searchapi",
+						"webrouter"
 					],
 					"default": "auto"
 				},
@@ -2805,7 +2806,8 @@
 							"sofya",
 							"contextdev",
 							"tinyfish",
-							"searchapi"
+							"searchapi",
+							"webrouter"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3283,7 +3285,8 @@
 						"sofya",
 						"contextdev",
 						"tinyfish",
-						"searchapi"
+						"searchapi",
+						"webrouter"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

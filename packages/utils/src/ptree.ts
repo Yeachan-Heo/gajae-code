@@ -98,6 +98,7 @@ export class ChildProcess<In extends InMask = InMask> {
 	#nothrow = false;
 	#stderrTail = "";
 	#stderrChunks: Uint8Array[] = [];
+	#retainFullStderr = true;
 	#exitReason?: Exception;
 	#exitReasonPending?: Exception;
 	#stderrDone: Promise<void>;
@@ -107,8 +108,10 @@ export class ChildProcess<In extends InMask = InMask> {
 	constructor(
 		readonly proc: PipedSubprocess<In>,
 		readonly exposeStderr: boolean,
+		retainFullStderr = true,
 	) {
-		// Eagerly drain stderr into a truncated tail string + raw chunks.
+		this.#retainFullStderr = retainFullStderr;
+		// Eagerly drain stderr into a truncated tail string, retaining raw chunks only when requested.
 		const dec = new TextDecoder();
 		const trim = () => {
 			if (this.#stderrTail.length > NonZeroExitError.MAX_TRACE)
@@ -123,7 +126,7 @@ export class ChildProcess<In extends InMask = InMask> {
 		this.#stderrDone = (async () => {
 			try {
 				for await (const chunk of stderrStream) {
-					this.#stderrChunks.push(chunk);
+					if (this.#retainFullStderr) this.#stderrChunks.push(chunk);
 					this.#stderrTail += dec.decode(chunk, { stream: true });
 					trim();
 				}
@@ -255,6 +258,9 @@ export class ChildProcess<In extends InMask = InMask> {
 
 	async wait(opts?: WaitOptions): Promise<ExecResult> {
 		const { allowNonZero = false, allowAbort = false, stderr: stderrMode = "buffer" } = opts ?? {};
+		if (stderrMode === "full" && !this.#retainFullStderr) {
+			throw new Error('stderr: "full" was requested, but raw stderr retention was disabled for this process');
+		}
 
 		const stdoutP = new Response(this.stdout).text();
 		const stderrP =
@@ -325,11 +331,17 @@ type ChildSpawnOptions<In extends InMask = InMask> = Omit<
 	signal?: AbortSignal;
 	detached?: boolean;
 	stderr?: "full" | null;
+	/**
+	 * Raw stderr retention for `wait({ stderr: "full" })`. Defaults to `"full"`,
+	 * which returns every stderr chunk. Use `"tail"` for noisy children that only
+	 * need the bounded diagnostic tail; requesting `"full"` from them throws.
+	 */
+	stderrRetention?: "full" | "tail";
 };
 
 /** Spawn a child process with piped stdout/stderr. */
 export function spawn<In extends InMask = InMask>(cmd: string[], opts?: ChildSpawnOptions<In>): ChildProcess<In> {
-	const { timeout = -1, signal, stderr, ...rest } = opts ?? {};
+	const { timeout = -1, signal, stderr, stderrRetention = "full", ...rest } = opts ?? {};
 	const child = Bun.spawn(cmd, {
 		stdin: "ignore",
 		stdout: "pipe",
@@ -337,7 +349,7 @@ export function spawn<In extends InMask = InMask>(cmd: string[], opts?: ChildSpa
 		windowsHide: true,
 		...rest,
 	});
-	const cp = new ChildProcess(child, stderr === "full");
+	const cp = new ChildProcess(child, stderr === "full", stderrRetention === "full");
 	if (signal) cp.attachSignal(signal);
 	if (timeout > 0) cp.attachTimeout(timeout);
 	return cp;
