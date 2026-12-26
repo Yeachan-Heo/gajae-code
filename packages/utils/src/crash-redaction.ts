@@ -1288,9 +1288,17 @@ function findCredentialContainerEnd(text: string, start: number, unclosedFallbac
 			if (character === quote) quote = undefined;
 			continue;
 		}
-		// An apostrophe inside a word is data, not the start of a quoted value.
-		// A real multiline quote must still protect brackets on their own line.
-		if (character === "'" && /\p{L}/u.test(text[index - 1] ?? "") && /\p{L}/u.test(text[index + 1] ?? "")) continue;
+		// Only folded prose can have an unmatched apostrophe inside a word. A
+		// paired quote (including b'...' across lines) still protects brackets.
+		// Leave historical and inline parsing untouched.
+		if (
+			unclosedFallback !== undefined &&
+			character === "'" &&
+			/\p{L}/u.test(text[index - 1] ?? "") &&
+			/\p{L}/u.test(text[index + 1] ?? "") &&
+			text.indexOf("'", index + 1) < 0
+		)
+			continue;
 		if (character === '"' || character === "'" || character === "`") {
 			quote = character;
 			continue;

@@ -502,6 +502,20 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		expect(result.endsWith("  ]\nError: keep")).toBe(true);
 	});
 
+	it("keeps quoted brackets inside byte strings and leaves the v1 scanner frozen", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			expect(redact("credentials=[b'abc]', b'secondCanary'] note=keep")).not.toContain("secondCanary");
+			const folded = ["password=", "+  [", "+    b'alpha]", "+Error: secondCanary'", "+  ]", "Error: keep"].join(
+				"\n",
+			);
+			const result = redact(folded);
+			expect(result).not.toMatch(/alpha|secondCanary/);
+			expect(result).toEndWith("Error: keep");
+		}
+		const input = "password=[don't] note=keep";
+		expect(redactCrashSecretsV1(input)).toBe(redactCrashSecretsV1Frozen(input));
+	});
+
 	it("preserves carriage returns on masked folded continuation lines", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			expect(redact("password=\r\n  secret\r\nError: keep")).toBe("password=\r\n  «redacted»\r\nError: keep");
