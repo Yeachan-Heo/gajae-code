@@ -14,6 +14,7 @@ import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/en
 import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
+import { isValidProviderDisplayName } from "../config/models-config-schema";
 import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "../config/resolve-config-value";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
@@ -421,6 +422,7 @@ export class ProviderSetupControls {
 				case "provider.custom.add":
 					requireFields(input, [
 						"id",
+						"displayName",
 						"compatibility",
 						"api",
 						"baseUrl",
@@ -890,6 +892,13 @@ export class ProviderSetupControls {
 		const id = text(input.id, 64, "The provider id is malformed.");
 		if (!CUSTOM_ID.test(id))
 			invalid("The provider id may use lowercase letters, digits, dots, dashes and underscores.");
+		let displayName: string | undefined;
+		if (input.displayName !== undefined) {
+			if (typeof input.displayName !== "string" || !isValidProviderDisplayName(input.displayName)) {
+				invalid("The provider display name is malformed.");
+			}
+			displayName = input.displayName;
+		}
 		this.#refuseExtensionProvider(id);
 		const configured = await readModelsConfigProviders(this.#modelsPath());
 		if (
@@ -926,7 +935,7 @@ export class ProviderSetupControls {
 			id,
 			optionalBoolean(input.replace),
 			baseUrl,
-			{ compatibility, api, providerId: id, baseUrl, apiKey, models: models as string[], discover },
+			{ compatibility, api, providerId: id, displayName, baseUrl, apiKey, models: models as string[], discover },
 			optionalBoolean(input.keepStoredKey),
 		);
 	}
