@@ -1,5 +1,5 @@
 import type { AgentEvent } from "@gajae-code/agent-core";
-import type { HostedFocusTarget, SubsessionService } from "../sdk/subsession-service";
+import { type HostedFocusTarget, SubsessionError, type SubsessionService } from "../sdk/subsession-service";
 import type { SessionMessageEntry } from "../session/session-manager";
 import { type ObservableSession, projectLiveEvent } from "./session-observer-registry";
 
@@ -10,6 +10,14 @@ const unconfirmed = new WeakMap<FocusService, Map<string, { text: string; key: s
 
 function pendingKey(target: HostedFocusTarget): string {
 	return JSON.stringify([target.handle, target.turn.clientRef]);
+}
+
+function deliveryUnconfirmed(error: unknown): boolean {
+	return (
+		(error instanceof Error && "phase" in error && error.phase === "ambiguous") ||
+		(error instanceof SubsessionError && error.code === "uncertain") ||
+		(error instanceof Error && error.message.startsWith("Delivery unconfirmed"))
+	);
 }
 
 /** One selected attachment. Subscribe before reading; never install a retired snapshot. */
@@ -45,9 +53,8 @@ export class HostedFocus {
 			pending.delete(run);
 			return status;
 		} catch (error) {
-			if (error instanceof Error && "phase" in error && error.phase === "ambiguous")
-				throw new Error("Delivery unconfirmed; retry the same draft.");
-			if (error instanceof Error && !error.message.startsWith("Delivery unconfirmed")) pending.delete(run);
+			if (deliveryUnconfirmed(error)) throw new Error("Delivery unconfirmed; retry the same draft.");
+			if (error instanceof Error) pending.delete(run);
 			throw error;
 		} finally {
 			clearTimeout(timer);

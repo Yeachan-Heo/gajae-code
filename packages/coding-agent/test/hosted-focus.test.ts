@@ -1,8 +1,10 @@
-import { beforeAll, expect, test } from "bun:test";
+import { beforeAll, expect, spyOn, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
 import { initTheme } from "../src/modes/theme/theme";
+import { SessionRouter } from "../src/sdk/router/session-router";
+import { RouterSubsessionParentAuthority } from "../src/sdk/router/subsession-child";
 import {
 	type SubsessionChild,
 	SubsessionService,
@@ -165,6 +167,111 @@ test("ambiguous delivery retries with the same request identity", async () => {
 	expect(refs).toHaveLength(2);
 	expect(refs[0]).toBe(refs[1]);
 	expect(f.view()).toContain("Steer acknowledged");
+});
+test("uncertain Router steer response retains request identity across UI retry", async () => {
+	const initialTurn = { clientRef: "seed", commandId: "seed-command", turnId: "seed-turn" };
+	const pin = {
+		sessionId: "alpha",
+		endpointGeneration: 1,
+		pid: 123,
+		processIncarnation: "incarnation",
+		cwd: "/repo",
+		stateRoot: "/state",
+	};
+	const forbidden = async (): Promise<never> => {
+		throw new Error("Unexpected transport operation");
+	};
+	const parent = {
+		assertCurrent() {},
+		async spawn() {
+			return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+		},
+		reconcileSpawn: forbidden,
+		async childAuthority() {
+			return { ok: true, result: { pin } };
+		},
+		prepareTurn: forbidden,
+		abortTurn: forbidden,
+		abortSeed: forbidden,
+		async closeChild() {
+			return { ok: true, result: { status: "closed" } };
+		},
+	};
+	const router = new SessionRouter({ agentDir: "/unused-offline" });
+	const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+	const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+		sessionId: pin.sessionId,
+		connectionId: "connection",
+		generation: 1,
+		isCurrent: () => true,
+		send() {},
+	});
+	const wireRefs: string[] = [];
+	const dispatched = new Set<string>();
+	const request = spyOn(router, "request").mockImplementation(async (_sessionId, frame) => {
+		if (frame.type === "control_request" && frame.operation === "turn.steer") {
+			const input = frame.input as { clientRef: string };
+			wireRefs.push(input.clientRef);
+			dispatched.add(input.clientRef);
+			return {
+				ok: true,
+				result: {
+					accepted: false,
+					status: "uncertain",
+					commandId: initialTurn.commandId,
+					turnId: initialTurn.turnId,
+					clientRef: input.clientRef,
+					acceptedAt: 1,
+					error: { code: "delivery_uncertain", message: "Steer delivery is still dispatching or uncertain." },
+				},
+			};
+		}
+		if (frame.query === "turn.result") {
+			return { ok: true, result: { status: "in_flight", ...initialTurn } };
+		}
+		return {
+			ok: true,
+			page: {
+				items: [{ id: "seed-entry", text: JSON.stringify({ role: "assistant", body: "alpha line 0" }) }],
+				complete: true,
+			},
+		};
+	});
+	const service = new SubsessionService(
+		new RouterSubsessionParentAuthority(parent, router, pin.cwd),
+		{ async connect() {}, assertCurrent() {}, async close() {} },
+		{ allowPersistedChildren: true },
+	);
+	let overlay: SessionObserverOverlayComponent | undefined;
+	try {
+		await service.spawn({ requestKey: "alpha", prompt: "seed", label: "Alpha" });
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+			hosted: () => service.focusRoster(),
+			service,
+		});
+		const keys = (...values: string[]) => {
+			for (const value of values) overlay!.handleInput(value);
+		};
+		const view = () => Bun.stripANSI(overlay!.render(80).join("\n"));
+		await flush();
+		keys("i", "retain", "\r");
+		await flush();
+		expect(view()).toContain("Delivery unconfirmed; retry the same draft.");
+		keys("\r");
+		await flush();
+		expect(wireRefs).toHaveLength(2);
+		expect(wireRefs[0]).toBe(wireRefs[1]);
+		expect(dispatched.size).toBe(1);
+		expect(view()).toContain("Delivery unconfirmed; retry the same draft.");
+	} finally {
+		overlay?.dispose();
+		await service.dispose();
+		request.mockRestore();
+		attachment.mockRestore();
+		reconcile.mockRestore();
+	}
 });
 test("reopening hosted focus restores an unconfirmed steer draft", async () => {
 	const f = await fixture();
