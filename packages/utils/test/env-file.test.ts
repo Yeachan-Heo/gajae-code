@@ -866,11 +866,13 @@ describe("startup project dotenv capture", () => {
 	test("marks an unlistable startup directory incomplete and refuses its saved startup filter", async () => {
 		if (process.platform === "win32" || typeof process.getuid !== "function" || process.getuid() === 0) return;
 		const cwd = tempDir("gjc-env-capture-unlistable-");
+		// Darwin can reject realpath itself after read permission is removed.
+		const expectedDirectory = fs.realpathSync(cwd);
 		fs.writeFileSync(path.join(cwd, ".env.production"), "BASH_ENV=/project-hook\n");
 		fs.chmodSync(cwd, 0o111);
 		try {
 			const probe = await capturedEntries(cwd);
-			expect(probe.unlistedDirs).toContain(fs.realpathSync(cwd));
+			expect(probe.unlistedDirs).toContain(expectedDirectory);
 			expect(probe.entries).toEqual({});
 
 			const shellConfig = path.resolve(import.meta.dir, "../src/shell-config.ts");

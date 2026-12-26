@@ -288,6 +288,27 @@ test("a head source broker refuses a value from the user's own .env that the lau
 	expect(await homeEnvLaunchMarker({ PROBE_HOME_VALUE: "from-home-env" })).toBeUndefined();
 }, 60_000);
 
+test.each(["1", "0"])("broker dotenv filtering keeps only restrictive desktop MCP consent (%s)", async value => {
+	const root = await tempRoot("gjc-broker-mcp-consent-");
+	const home = path.join(root, "home");
+	await fs.mkdir(home);
+	await Bun.write(
+		path.join(root, ".env"),
+		`GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN=${value}\nGJC_DISABLE_PROJECT_PLUGINS=${value}\nPROBE_LAUNCH_ENV=project\n`,
+	);
+	const shellConfig = import.meta.resolve("../../utils/src/shell-config.ts");
+	const script = `
+		import { withoutProjectEnv } from ${JSON.stringify(shellConfig)};
+		const snapshot = { ...process.env, GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: ${JSON.stringify(value)}, GJC_DISABLE_PROJECT_PLUGINS: ${JSON.stringify(value)} };
+		const filtered = withoutProjectEnv(snapshot, process.platform, "startup", snapshot);
+		process.stdout.write(JSON.stringify([filtered.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN, filtered.GJC_DISABLE_PROJECT_PLUGINS, filtered.PROBE_LAUNCH_ENV]));
+	`;
+	const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: root, env: cleanCommandEnv(home, {}) });
+	expect(result.exitCode, result.stderr.toString()).toBe(0);
+	const restriction = value === "1" ? "1" : null;
+	expect(JSON.parse(result.stdout.toString())).toEqual([restriction, restriction, null]);
+});
+
 test("a head source launcher filters the saved snapshot and its broker verifies the origin provenance", async () => {
 	if (process.platform === "win32") return;
 	const root = await tempRoot("gjc-broker-head-provenance-");

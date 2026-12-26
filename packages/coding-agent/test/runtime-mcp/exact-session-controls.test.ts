@@ -124,6 +124,20 @@ async function exactSessionFixture(providerSessionId?: string, persistent = fals
 	};
 }
 
+test("project exclusion still admits a tools-only manager's explicit file", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gjc-exact-mcp-exclusion-"));
+	roots.push(root);
+	const configPath = join(root, "explicit.json");
+	await Bun.write(configPath, JSON.stringify({ mcpServers: { exact: { type: "http", url: "http://127.0.0.1:1" } } }));
+	vi.spyOn(mcpClient, "connectToServer").mockResolvedValue(connection("exact", []));
+	vi.spyOn(mcpClient, "listTools").mockResolvedValue([{ name: "lookup", inputSchema: { type: "object" } }]);
+	const manager = new MCPManager(root, null, { toolsOnly: true, excludeProjectScope: true });
+	managers.push(manager);
+	const result = await manager.discoverAndConnect({ configPath });
+	expect(result.errors.size).toBe(0);
+	expect(manager.getConnectedServers()).toEqual(["exact"]);
+});
+
 describe("pool lease request handler", () => {
 	test("keeps the physical roots handler on the lease facade", async () => {
 		const physical = connection("pooled", []);

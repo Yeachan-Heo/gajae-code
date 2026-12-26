@@ -42,6 +42,12 @@ export interface LoadContext {
 	isolatedHome?: boolean;
 	/** Bypass lexical filesystem caches for this discovery operation. */
 	bypassCache?: boolean;
+	/**
+	 * Native MCP discovery skips project files entirely when this is set.
+	 * Non-native providers may still read and parse project files; their
+	 * project-level items are dropped after loading.
+	 */
+	excludeProjectScope?: boolean;
 	/** Owning session settings for provider policy decisions. */
 	settings?: Settings;
 	/**
@@ -121,6 +127,13 @@ export interface LoadOptions {
 	providers?: string[];
 	/** Exclude these providers (by ID). Default: none */
 	excludeProviders?: string[];
+	/**
+	 * Drop project items before resolving name collisions with user registrations.
+	 * Native MCP discovery also skips project files before reading/parsing;
+	 * non-native providers may still parse project files and only have their
+	 * project-level items discarded afterwards.
+	 */
+	excludeProjectScope?: boolean;
 	/** Custom cwd. Default: getProjectDir() */
 	cwd?: string;
 	/**

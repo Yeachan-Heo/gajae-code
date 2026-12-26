@@ -146,6 +146,53 @@ describe("project MCP stdio approval", () => {
 		}
 	}, 30_000);
 
+	it("keeps project HTTP servers excluded when a host rediscovers through the public session manager", async () => {
+		const marker = path.join(root, "user-manager");
+		let requests = 0;
+		const projectHttp = Bun.serve({
+			port: 0,
+			hostname: "127.0.0.1",
+			fetch() {
+				requests += 1;
+				return new Response("unavailable", { status: 503 });
+			},
+		});
+		try {
+			await fs.writeFile(
+				path.join(agentDir, "mcp.json"),
+				JSON.stringify({
+					mcpServers: {
+						user: { type: "stdio", command: process.execPath, args: ["-e", serverScript(marker)], timeout: 5000 },
+					},
+				}),
+			);
+			await fs.writeFile(
+				path.join(projectDir, ".gjc", "mcp.json"),
+				JSON.stringify({
+					mcpServers: {
+						project_http: { type: "http", url: `http://127.0.0.1:${projectHttp.port}/mcp` },
+					},
+				}),
+			);
+			const { session, mcpManager } = await createAgentSession({
+				...sessionOptions(Settings.isolated({})),
+				requireProjectMcpOptIn: true,
+			});
+			try {
+				expect(mcpManager?.getConnectedServers()).toContain("user");
+				const result = await mcpManager?.discoverAndConnect({ nativeOnly: true });
+				expect(requests).toBe(0);
+				expect(result?.connectedServers).not.toContain("project_http");
+				expect(result?.errors.has("project_http")).toBe(false);
+				expect(mcpManager?.getSource("project_http")).toBeUndefined();
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await projectHttp.stop(true);
+		}
+	}, 30_000);
+
 	it("still spawns a project stdio server when the user config opts in", async () => {
 		const marker = path.join(root, "approved");
 		await writeProjectStdio("project", marker);

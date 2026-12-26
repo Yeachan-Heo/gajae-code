@@ -315,7 +315,30 @@ export interface GjcPluginRegistryReadOptions extends GjcPluginScopeOptions {
 	migrate?: boolean;
 }
 
+/**
+ * Project-scope bundles are excluded when the host disables them process-wide
+ * (GJC_DISABLE_PROJECT_PLUGINS=1) or a caller opts out of project scope. Host
+ * policy takes precedence over an explicit includeProject.
+ */
+export function captureEffectiveRegistryRead(cwd: string, options: GjcPluginRegistryReadOptions) {
+	// Pin the cache key and the subsequent registry read to the same host policy.
+	const excludeProjectScope =
+		process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" || isProjectScopeExcluded("project", options);
+	const readOptions = { ...options, excludeProjectScope };
+	return {
+		excludeProjectScope,
+		async load(): Promise<GjcPluginRegistryEntry[]> {
+			const user = await readRegistry("user", cwd, readOptions);
+			if (excludeProjectScope) return sortRegistryEntries(user.plugins);
+			const project = await readRegistry("project", cwd, readOptions);
+			return sortRegistryEntries([...user.plugins, ...project.plugins]);
+		},
+	};
+}
+
 function isProjectScopeExcluded(scope: GjcPluginScope, options: GjcPluginScopeOptions | undefined): boolean {
+	// Management reads feed read-modify-write operations. Runtime policy must not
+	// make an existing registry look empty to an installer or updater.
 	return scope === "project" && (options?.excludeProjectScope === true || options?.includeProject === false);
 }
 
@@ -642,11 +665,7 @@ export async function loadEffectiveGjcPluginRegistry(
 	cwd: string,
 	options: GjcPluginRegistryReadOptions = {},
 ): Promise<GjcPluginRegistryEntry[]> {
-	const readOptions = options.migrate === undefined ? options : { ...options, migrate: options.migrate };
-	const user = await readRegistry("user", cwd, readOptions);
-	if (isProjectScopeExcluded("project", options)) return sortRegistryEntries(user.plugins);
-	const project = await readRegistry("project", cwd, readOptions);
-	return sortRegistryEntries([...user.plugins, ...project.plugins]);
+	return captureEffectiveRegistryRead(cwd, options).load();
 }
 
 export function registryEntryFingerprint(entry: GjcPluginRegistryEntry): string {

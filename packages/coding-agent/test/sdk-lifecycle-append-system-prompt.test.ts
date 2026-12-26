@@ -8,7 +8,13 @@ import { deriveLifecycleDeadlines, type SessionLifecycleLaunchRequest } from "..
 import type { CreateLifecycleAgentSessionOptions } from "../src/sdk/lifecycle-session";
 import type { SessionManager } from "../src/session/session-manager";
 
-const HOST_ENV = ["GJC_AGENT_DIR", "GJC_STATE_ROOT", "GJC_LIFECYCLE_REQUEST_ID", "GJC_SDK_LIFECYCLE_REQUEST"] as const;
+const HOST_ENV = [
+	"GJC_AGENT_DIR",
+	"GJC_STATE_ROOT",
+	"GJC_LIFECYCLE_REQUEST_ID",
+	"GJC_SDK_LIFECYCLE_REQUEST",
+	"GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN",
+] as const;
 const previousEnv = new Map<string, string | undefined>(HOST_ENV.map(name => [name, process.env[name]]));
 const tempDirs: string[] = [];
 
@@ -72,6 +78,13 @@ async function captureLifecycleOptions(appendFile: string | undefined): Promise<
 	if (!captured) throw new Error("lifecycle host did not reach session construction");
 	return captured;
 }
+
+test("lifecycle host forwards the broker's desktop project MCP policy only when enabled", async () => {
+	delete process.env.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN;
+	expect((await captureLifecycleOptions(undefined)).requireProjectMcpOptIn).toBeUndefined();
+	process.env.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN = "1";
+	expect((await captureLifecycleOptions(undefined)).requireProjectMcpOptIn).toBe(true);
+});
 
 test("lifecycle session prompt ends with the user append system prompt file", async () => {
 	const dir = await mkdtemp(path.join(tmpdir(), "gjc-append-file-"));
