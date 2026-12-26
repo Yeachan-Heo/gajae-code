@@ -182,6 +182,7 @@ import {
 import {
 	assertNoManagedSessionDeletionInProgress,
 	hasLiveManagedTranscriptOwner,
+	ManagedSessionDeletionInProgressError,
 	type ManagedSessionLiveOwner,
 	managedSessionDeleteBarrierKey,
 	registerManagedSessionLiveOwner,
@@ -2322,15 +2323,15 @@ export function reconcileUncertainAppend(input: AppendReconciliationInput): Appe
  * Map an append failure to a durability outcome.
  *
  * The persistence layer already distinguishes a pre-write rejection from a write that
- * may have landed, so classification is by error shape, not by "the call threw". Only a
- * foreign-writer identity rejection and a prior-failure phase are provably clean; a
+ * may have landed, so classification is by error shape, not by "the call threw". Only
+ * identity or write gate refusals and a prior-failure phase are provably clean; a
  * retained near-limit entry or a committed-uncertain managed mutation stays resident in
  * the graph and must be reconciled instead of retried.
  */
 function classifyAppendFailure(error: unknown): DurableAppendOutcome {
 	if (error instanceof ManagedAppendIdentityMismatchError) return { kind: "not_committed", error };
-	// Enforce's write gate refuses before writing, and the entry is rolled back.
-	if (isOwnershipWriteRefusal(error)) return { kind: "not_committed", error };
+	// Ownership and deletion gates refuse before writing, and the entry is rolled back.
+	if (isWriteGateRefusal(error)) return { kind: "not_committed", error };
 	if (error instanceof SessionAppendPersistenceError) {
 		if (error.phase === "prior_failure") return { kind: "not_committed", error };
 		return { kind: "unknown", id: error.entryId, error };
@@ -2816,8 +2817,25 @@ function isManagedAppendRepairUnavailable(error: unknown): boolean {
 	return false;
 }
 
-function isOwnershipWriteRefusal(error: unknown): error is SessionHeldError | SessionOwnershipError {
-	return error instanceof SessionHeldError || error instanceof SessionOwnershipError;
+// Only the two transcript write gates prove deletion refused publication. A deletion
+// error from downstream work must still latch like any other uncertain failure.
+class DeletionWriteRefusal extends ManagedSessionDeletionInProgressError {}
+
+function checkManagedWriteBarrier(sessionFile: string): void {
+	try {
+		assertNoManagedSessionDeletionInProgress(managedSessionDeleteBarrierKey(sessionFile));
+	} catch (error) {
+		if (error instanceof ManagedSessionDeletionInProgressError) throw new DeletionWriteRefusal();
+		throw error;
+	}
+}
+
+function isWriteGateRefusal(error: unknown): boolean {
+	return (
+		error instanceof SessionHeldError ||
+		error instanceof SessionOwnershipError ||
+		error instanceof DeletionWriteRefusal
+	);
 }
 
 type HeaderPatchField = keyof HeaderPatchRecord["patch"];
@@ -14958,9 +14976,8 @@ export class SessionManager {
 	}
 	#recordPersistError(err: unknown): Error {
 		const normalized = toError(err);
-		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
-		// so nothing latches and the next write is judged on its own.
-		if (isOwnershipWriteRefusal(normalized)) return normalized;
+		// Neither ownership nor deletion gate refusals wrote anything. The next write checks again.
+		if (isWriteGateRefusal(normalized)) return normalized;
 		// So is a bounded wait for another writer that ran out: nothing was written.
 		if (isTranscriptBusy(normalized)) return normalized;
 		// A managed full-disk append that left no validated predecessor identity cannot be
@@ -19161,8 +19178,7 @@ export class SessionManager {
 		this.#ensureFullHotView();
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) return;
-		if (this.destination.kind === "managed")
-			assertNoManagedSessionDeletionInProgress(managedSessionDeleteBarrierKey(sessionFile));
+		if (this.destination.kind === "managed") checkManagedWriteBarrier(sessionFile);
 		this.#ownershipClaims.checkWrite("rewrite");
 		this.#withSessionPersistenceFenceSync(() => {
 			if (this.destination.kind === "managed") {
@@ -22056,9 +22072,7 @@ export class SessionManager {
 				// the transcript never received this title. Leaving it applied would make the
 				// opener show a title the transcript does not carry.
 				const definitelyNotCommitted =
-					!persistenceStarted ||
-					error instanceof ManagedAppendIdentityMismatchError ||
-					isOwnershipWriteRefusal(error);
+					!persistenceStarted || error instanceof ManagedAppendIdentityMismatchError || isWriteGateRefusal(error);
 				if (
 					definitelyNotCommitted &&
 					this.#titleMutationRevision === revision &&
@@ -22130,11 +22144,11 @@ export class SessionManager {
 				() => this.#markHeaderCommitted(header, patch, fields),
 			);
 		} catch (error) {
-			// An ownership refusal (nothing written), or any failure where the caller asks: put back what
+			// A write gate refusal (nothing written), or any failure where the caller asks: put back what
 			// the transcript holds, so no later full rewrite writes a header the transcript never received.
 			// Only fields no later patch has set since: a later patch's own write or failure settles those.
 			// A failure after the append landed finds this patch's value already committed.
-			if ((isOwnershipWriteRefusal(error) || options?.restoreOnFailure) && this.#fileEntries.includes(header)) {
+			if ((isWriteGateRefusal(error) || options?.restoreOnFailure) && this.#fileEntries.includes(header)) {
 				const owned = fields.filter(field => state.lastApplied.get(group(field)) === token);
 				this.#restoreHeaderFields(
 					header,
@@ -22148,7 +22162,7 @@ export class SessionManager {
 	#appendManagedRecordsSync(records: readonly (FileEntry | SessionPatchRecord)[]): void {
 		this.#refreshManagedTranscriptRelocation();
 		if (!this.#sessionFile) throw new Error("Managed transcript path is unavailable");
-		assertNoManagedSessionDeletionInProgress(managedSessionDeleteBarrierKey(this.#sessionFile));
+		checkManagedWriteBarrier(this.#sessionFile);
 		this.#ownershipClaims.checkWrite("managed append");
 		this.#withSessionPersistenceFenceSync(() => {
 			const sessionFile = this.#sessionFile!;
@@ -22619,7 +22633,7 @@ export class SessionManager {
 			// can rebuild the resident store before it is refused). Any other failure is
 			// reported as a change. Caches built while the entry was resident go either way.
 			const refusedBeforeWrite =
-				isPreWriteIdentityRefusal(error) || isOwnershipWriteRefusal(error) || isTranscriptBusy(error);
+				isPreWriteIdentityRefusal(error) || isWriteGateRefusal(error) || isTranscriptBusy(error);
 			const onlyThisAppendMoved =
 				this.#entryRevision === previousRevisions.entry + 1 &&
 				this.#leafRevision === previousRevisions.leaf + 1 &&
@@ -22642,9 +22656,8 @@ export class SessionManager {
 				this.#notifyPersistErrorObserver(error);
 				throw error;
 			}
-			// So is enforce's write gate: another process holds the session, or its claim failed
-			// (nothing was written).
-			if (isOwnershipWriteRefusal(error)) throw error;
+			// Preserve typed ownership and deletion refusals after rollback.
+			if (isWriteGateRefusal(error)) throw error;
 			// A busy transcript wrote nothing either; the next write tries again.
 			if (isTranscriptBusy(error)) throw error;
 			throw new SessionAppendPersistenceError(

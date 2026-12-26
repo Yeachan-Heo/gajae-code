@@ -533,16 +533,32 @@ describe("deleteSessionTranscript managed contract", () => {
 		const { file, id, manager } = await createLiveManagedSession();
 		try {
 			const identity = captureTranscriptDeleteIdentity(file);
+			const leaf = manager.getLeafId();
+			let refusal: unknown;
+			ManagedSessionScopeTestHooks.beforeManagedLockRelease = async () => {
+				if (refusal) return;
+				try {
+					manager.appendMessage({ role: "user", content: "blocked write", timestamp: Date.now() });
+				} catch (error) {
+					refusal = error;
+				}
+			};
 			const error = await deleteSessionTranscript(file, managedOptions(id, identity)).catch(value => value);
 			expect(error).toBeInstanceOf(SessionDeleteVerificationError);
 			expect((error as Error).message).toContain("live session manager");
-			expect(await Bun.file(file).exists()).toBe(true);
+			expect(refusal).toBeInstanceOf(ManagedSessionDeletionInProgressError);
+			expect(manager.getLeafId()).toBe(leaf);
+			expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+			expect(captureTranscriptDeleteIdentity(file)).toEqual(identity);
 
 			manager.appendMessage({ role: "user", content: "after refused delete", timestamp: Date.now() });
 			await manager.flush();
 			expect(await Bun.file(file).exists()).toBe(true);
-			expect(await Bun.file(file).text()).toContain("after refused delete");
+			const transcript = await Bun.file(file).text();
+			expect(transcript).not.toContain("blocked write");
+			expect(transcript).toContain("after refused delete");
 		} finally {
+			ManagedSessionScopeTestHooks.beforeManagedLockRelease = undefined;
 			await manager.close();
 		}
 	});
@@ -1004,25 +1020,29 @@ describe("deleteSessionTranscript managed contract", () => {
 		}
 	});
 
-	it("refuses managed persistence while verified deletion holds the transcript barrier", async () => {
+	it("rolls back queued title writes during deletion and resumes after barrier release", async () => {
 		const { file, manager } = await createLiveManagedSession();
 		try {
+			const title = manager.getSessionName();
+			const headerTitle = manager.getHeader()?.title;
 			const release = await acquireManagedSessionDeleteBarrier(file);
 			try {
-				let error: unknown;
-				try {
-					manager.appendMessage({ role: "user", content: "blocked write", timestamp: Date.now() });
-					error = await manager.flush().catch(value => value);
-				} catch (thrown) {
-					error = thrown;
-				}
-				expect(error).toBeInstanceOf(Error);
-				expect((error as Error).message).toContain("deletion is in progress");
+				await expect(manager.setSessionName("blocked title")).rejects.toBeInstanceOf(
+					ManagedSessionDeletionInProgressError,
+				);
+				expect(manager.getSessionName()).toBe(title);
+				expect(manager.getHeader()?.title).toBe(headerTitle);
+				expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
 			} finally {
 				release();
 			}
+			expect(await manager.setSessionName("retry title")).toBe(true);
+			await manager.flush();
+			const transcript = await Bun.file(file).text();
+			expect(transcript).not.toContain("blocked title");
+			expect(transcript).toContain("retry title");
 		} finally {
-			await expect(manager.close()).rejects.toBeInstanceOf(ManagedSessionDeletionInProgressError);
+			await manager.close();
 		}
 	});
 
