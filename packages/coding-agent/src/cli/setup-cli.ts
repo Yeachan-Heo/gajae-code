@@ -11,6 +11,7 @@ import { $which, APP_NAME, getAgentDbPath, getPythonEnvDir } from "@gajae-code/u
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { $ } from "bun";
 import chalk from "chalk";
+import { resolveEffectiveAnthropicCredentialBaseUrl } from "../config/model-registry";
 import { installDefaultGjcDefinitions } from "../defaults/gjc-defaults";
 import {
 	getDefaultCodexHooksPath,
@@ -782,11 +783,6 @@ export interface CredentialsSetupDependencies {
 	resolveAnthropicCredentialBaseUrl?: AnthropicCredentialBaseUrlResolver;
 }
 
-async function resolveSetupAnthropicCredentialBaseUrl(): Promise<string | undefined> {
-	const { resolveEffectiveAnthropicCredentialBaseUrl } = await import("../config/model-registry");
-	return resolveEffectiveAnthropicCredentialBaseUrl();
-}
-
 export async function handleCredentialsSetup(
 	flags: {
 		json?: boolean;
@@ -801,7 +797,7 @@ export async function handleCredentialsSetup(
 	const authStorage = deps.createAuthStorage?.(store) ?? new AuthStorage(store);
 	await authStorage.reload();
 	const resolveAnthropicCredentialBaseUrl =
-		deps.resolveAnthropicCredentialBaseUrl ?? resolveSetupAnthropicCredentialBaseUrl;
+		deps.resolveAnthropicCredentialBaseUrl ?? resolveEffectiveAnthropicCredentialBaseUrl;
 	try {
 		const preview = await runExternalCredentialAutoImport({
 			authStorage: {
