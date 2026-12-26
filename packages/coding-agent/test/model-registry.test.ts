@@ -4592,6 +4592,84 @@ describe("ModelRegistry", () => {
 				await registry.dispose();
 			}
 		});
+
+		test("rejects Claude OAuth import when an Anthropic model uses a different origin", async () => {
+			const configuredUrl = "https://api.anthropic.com/v1";
+			const modelUrl = "https://proxy.anthropic.example/v1";
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({
+					providers: {
+						anthropic: {
+							baseUrl: configuredUrl,
+							api: "anthropic-messages",
+							apiKeyEnv: "ANTHROPIC_PROXY_KEY",
+							models: [{ id: "claude-proxy", baseUrl: modelUrl }],
+						},
+					},
+				}),
+			);
+			const importHome = path.join(tempDir, "claude-mismatched-model-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "mismatched-access",
+						refreshToken: "mismatched-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(registry.find("anthropic", "claude-proxy")?.baseUrl).toBe(modelUrl);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBeUndefined();
+				const baseUrl = resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath);
+				expect(baseUrl).toBeUndefined();
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: { homeDir: importHome, env: {}, platform: "linux" },
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => baseUrl,
+				});
+				expect(result.imported).toHaveLength(0);
+				expect(result.discovery?.skipped).toEqual([
+					expect.objectContaining({
+						reason: expect.stringContaining("Anthropic credential endpoint is unavailable or ambiguous"),
+					}),
+				]);
+				expect(authStorage.get("anthropic")).toBeUndefined();
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("keeps the configured Anthropic endpoint when model-level URLs share its origin", async () => {
+			const configuredUrl = "https://proxy.anthropic.example/v1";
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({
+					providers: {
+						anthropic: {
+							baseUrl: configuredUrl,
+							api: "anthropic-messages",
+							apiKeyEnv: "ANTHROPIC_PROXY_KEY",
+							models: [{ id: "claude-proxy", baseUrl: "https://proxy.anthropic.example/beta/v1" }],
+						},
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath)).toBe(configuredUrl);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(configuredUrl);
+			} finally {
+				await registry.dispose();
+			}
+		});
 	});
 
 	describe("Kiro OAuth region alignment", () => {

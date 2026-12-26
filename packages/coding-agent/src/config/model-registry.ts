@@ -1320,6 +1320,8 @@ function parseModelsConfigSnapshot(snapshot: { path: string; text: string | null
 /**
  * Resolve the effective Anthropic credential destination from the models config
  * (explicit provider baseUrl precedence) with the trusted environment and bundled default fallback.
+ * Model-level Anthropic endpoints must share that destination's origin, matching
+ * `ModelRegistry.getCredentialBaseUrl()`; otherwise no provider-wide credential can serve them.
  */
 export function resolveEffectiveAnthropicCredentialBaseUrl(modelsPath?: string): string | undefined {
 	const configFile = ModelsConfigFile.relocate(
@@ -1329,10 +1331,25 @@ export function resolveEffectiveAnthropicCredentialBaseUrl(modelsPath?: string):
 	const loaded = configFile.tryLoad();
 	const anthropicConfig = loaded.status === "ok" ? loaded.value.providers?.anthropic : undefined;
 	const configuredBaseUrl = anthropicConfig?.baseUrl?.trim();
-	if (configuredBaseUrl) return configuredBaseUrl;
 	const compatBaseUrl = anthropicConfig?.openaiCompat?.baseUrl?.trim();
-	if (compatBaseUrl) return normalizeLocalOpenAICompatBaseUrl(compatBaseUrl);
-	return resolveProviderBaseUrlFromEnv("anthropic") ?? "https://api.anthropic.com";
+	const effectiveBaseUrl =
+		configuredBaseUrl ??
+		(compatBaseUrl ? normalizeLocalOpenAICompatBaseUrl(compatBaseUrl) : undefined) ??
+		resolveProviderBaseUrlFromEnv("anthropic") ??
+		"https://api.anthropic.com";
+	if (anthropicConfig?.models?.length) {
+		try {
+			const base = new URL(effectiveBaseUrl);
+			for (const model of anthropicConfig.models) {
+				if (model.baseUrl === undefined) continue;
+				const destination = new URL(model.baseUrl);
+				if (destination.protocol !== base.protocol || destination.origin !== base.origin) return undefined;
+			}
+		} catch {
+			return undefined;
+		}
+	}
+	return effectiveBaseUrl;
 }
 
 /** Provider override config (baseUrl, headers, apiKey, compat, transport) without custom models */

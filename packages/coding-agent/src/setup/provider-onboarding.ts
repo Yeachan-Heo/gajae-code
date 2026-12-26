@@ -47,6 +47,7 @@ interface ModelsConfigFileLike {
 interface ModelRegistryModule {
 	validateModelsConfig(config: ModelsConfig): void;
 	ModelsConfigFile: ModelsConfigFileLike;
+	resolveEffectiveAnthropicCredentialBaseUrl(modelsPath?: string): string | undefined;
 }
 
 interface ConfigValueResolverModule {
@@ -78,6 +79,15 @@ export function createRetryingModuleLoader<T>(load: () => Promise<T>): () => Pro
 const loadModelRegistryModule = createRetryingModuleLoader(
 	() => import("../config/model-registry") as Promise<ModelRegistryModule>,
 );
+
+/**
+ * Resolve the Anthropic credential import endpoint through the same lazy loader
+ * so unrelated `gjc setup <component>` flows keep model-registry out of their eager graph.
+ */
+export async function resolveAnthropicCredentialBaseUrlForSetup(modelsPath?: string): Promise<string | undefined> {
+	const { resolveEffectiveAnthropicCredentialBaseUrl } = await loadModelRegistryModule();
+	return resolveEffectiveAnthropicCredentialBaseUrl(modelsPath);
+}
 
 // Stored credential values may be `!<command>` or env-name references. The
 // runtime resolves them with this module's resolver, and setup must resolve
