@@ -63,7 +63,7 @@ it("preserves the first failed discard instead of reporting success with staging
 	const attempt = new ArtifactManager(path.join(parent.dir, "explicit")).createAttemptStaging("candidate");
 	await attempt.replaceNamed("worker.md", "preserved");
 	const error = Object.assign(new Error("removal denied"), { code: "EACCES" });
-	const remove = vi.spyOn(fs, "rm").mockRejectedValueOnce(error);
+	const remove = vi.spyOn(fs, "rename").mockRejectedValueOnce(error);
 	try {
 		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);
 		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);

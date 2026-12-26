@@ -82,8 +82,11 @@ for (const managed of [true, false]) {
 			const stale = await fs.readFile(path.join(prior.dir, "0.read.log"));
 			await prior.discardAttemptStaging().catch(async error => {
 				if (!managed || !(error instanceof Error) || error.message !== "cleanup_pending") throw error;
-				expect(attempt).toThrow("artifact_attempt_cleanup_pending");
-				await fs.rename(`${prior.dir}.removing`, `${prior.dir}.recovered`);
+				// Retained Linux cleanup uses its own recovery directory, not a busy sibling.
+				if ((await fs.readdir(path.dirname(prior.dir))).includes(`${attemptId}.removing`)) {
+					expect(attempt).toThrow("artifact_attempt_cleanup_pending");
+					await fs.rename(`${prior.dir}.removing`, `${prior.dir}.recovered`);
+				}
 			});
 			const staged = attempt();
 			// Simulate a stale file appearing after exclusive issuance, before ID allocation.
@@ -215,6 +218,49 @@ for (const managed of [true, false]) {
 		});
 	});
 }
+
+it("cannot adopt a path issuer that wins between managed probing and creation", async () => {
+	const { parent, attempt, attemptId, root } = await fixture(true);
+	const store = parent.getManagedStore()!;
+	const publish = store.moveTreeNoReplace.bind(store);
+	const peer = new ArtifactManager(root);
+	let winner: ArtifactManager | undefined;
+	const race = vi.spyOn(store, "moveTreeNoReplace").mockImplementationOnce((...args) => {
+		winner = peer.createAttemptStaging(attemptId);
+		return publish(...args);
+	});
+	try {
+		expect(attempt).toThrow("destination_conflict");
+		if (!winner) throw new Error("path issuer did not run");
+		await winner.replaceNamed("worker.md", "winner");
+		await peer.commitAttemptStaging(winner, attemptId);
+		expect(await Bun.file(path.join(root, "worker.md")).text()).toBe("winner");
+	} finally {
+		race.mockRestore();
+	}
+});
+
+it("preserves an allocated file written between inventory validation and detachment", async () => {
+	const { parent, attempt, attemptId } = await fixture(false);
+	const staged = attempt();
+	const allocated = await staged.allocatePath("read");
+	const rename = fs.rename;
+	let detached = "";
+	const race = vi.spyOn(fs, "rename").mockImplementationOnce(async (from, to) => {
+		detached = String(to);
+		await fs.writeFile(allocated.path!, "late");
+		await rename(from, to);
+	});
+	try {
+		await expect(parent.commitAttemptStaging(staged, attemptId)).rejects.toThrow(
+			"artifact_staging_inventory_changed",
+		);
+		expect(await Bun.file(path.join(detached, path.basename(allocated.path!))).text()).toBe("late");
+		expect(await parent.exists(allocated.id)).toBe(false);
+	} finally {
+		race.mockRestore();
+	}
+});
 
 it("publishes one managed file before reading the next and rolls it back on read failure", async () => {
 	const { parent, attempt, attemptId, root } = await fixture(true);
