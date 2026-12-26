@@ -555,7 +555,7 @@ describe("autorouting preflight contract", () => {
 		await expect(stat(finalPath)).rejects.toThrow();
 	});
 
-	for (const cancelAt of ["move", "visibility"] as const) {
+	for (const cancelAt of ["move", "failed move", "visibility"] as const) {
 		it(`settles managed executor publication before cleanup on abort at ${cancelAt}`, async () => {
 			const ctx = await createHarnessContext(true);
 			const store = ctx.parentArtifacts.getManagedStore();
@@ -567,6 +567,9 @@ describe("autorouting preflight contract", () => {
 			const jobs = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
 			const eventBus = new EventBus();
 			const lifecycle: string[] = [];
+			const receipt = Promise.withResolvers<void>();
+			const disposed = Promise.withResolvers<void>();
+			let disposals = 0;
 			eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, payload => {
 				const { status } = payload as SubagentLifecyclePayload;
 				lifecycle.push(status);
@@ -597,7 +600,10 @@ describe("autorouting preflight contract", () => {
 							seedDefaultFallbackResolution: () => {},
 							subscribe: () => () => {},
 							abort: async () => {},
-							dispose: async () => {},
+							dispose: async () => {
+								disposals++;
+								disposed.resolve();
+							},
 							prompt: async (_task: string, hooks: { onPreflightAcceptCommit(): Promise<void> }) => {
 								await hooks.onPreflightAcceptCommit();
 							},
@@ -607,16 +613,19 @@ describe("autorouting preflight contract", () => {
 			const discard = spyOn(SessionManager.prototype, "discardStaged");
 			const move = store.moveFileNoReplace.bind(store);
 			let successor: Buffer<ArrayBuffer> | undefined;
-			let earlyDiscard = false;
+			const rollback = spyOn(SessionManager.prototype, "rollbackCommittedStaged");
 			const hook = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+				if (cancelAt === "failed move") {
+					controller.abort();
+					await receipt.promise;
+					throw new ManagedTreeMoveOutcomeError("managed_publish_failed", true);
+				}
 				const snapshot = await move(...args);
 				successor = await readFile(final);
 				await writeFile(staged, successor, { flag: "wx", mode: 0o600 });
 				if (cancelAt === "move") {
 					controller.abort();
-					// Let the abort race settle while the move receipt is still withheld.
-					await stat(final);
-					earlyDiscard = discard.mock.calls.length > 0;
+					await receipt.promise;
 				}
 				return snapshot;
 			});
@@ -641,14 +650,31 @@ describe("autorouting preflight contract", () => {
 				});
 				expect(result.aborted).toBe(true);
 				expect(result.preflightFenceCrossed).toBe(cancelAt === "visibility");
-				expect(earlyDiscard).toBe(false);
+				if (cancelAt !== "visibility") {
+					expect(result.preflightCommitFailure).toBe(true);
+					expect(rollback).not.toHaveBeenCalled();
+					expect(discard).not.toHaveBeenCalled();
+					expect(disposals).toBe(0);
+					receipt.resolve();
+					await disposed.promise;
+					expect(rollback).toHaveBeenCalledTimes(1);
+					expect(discard).toHaveBeenCalledTimes(1);
+				}
+				expect(disposals).toBe(1);
 				expect(jobs.getLiveHandle(id)).toBeUndefined();
 				expect(lifecycle).toEqual(cancelAt === "visibility" ? ["started", "aborted"] : []);
+				if (cancelAt === "failed move") {
+					await expect(stat(staged)).rejects.toMatchObject({ code: "ENOENT" });
+					await expect(stat(final)).rejects.toMatchObject({ code: "ENOENT" });
+					return;
+				}
 				if (!successor) throw new Error("Staging name was not reused");
 				expect(await readFile(staged)).toEqual(successor);
 				if (cancelAt === "move") await expect(stat(final)).rejects.toMatchObject({ code: "ENOENT" });
 				else expect(await readFile(final, "utf8")).toContain("fence race");
 			} finally {
+				receipt.resolve();
+				rollback.mockRestore();
 				hook.mockRestore();
 				discard.mockRestore();
 				bootstrap.mockRestore();

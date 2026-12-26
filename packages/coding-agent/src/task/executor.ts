@@ -2910,26 +2910,19 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					setupFailure = createSetupFailureSummary(err instanceof AggregateError ? error : err);
 			}
 		} finally {
-			// The abort race can settle before the prompt's publication callback finishes.
-			if (postFencePublication) {
+			// Cancellation cannot interrupt a native move. The publication callback owns rollback;
+			// keep its manager alive until it settles, without blocking the abort receipt.
+			let deferred = false;
+			if (postFencePublication && !preflightFenceCrossed) {
 				try {
-					await postFencePublication;
+					await awaitAbortable(postFencePublication);
 				} catch (publicationError) {
-					if (publicationError instanceof AggregateError) error ??= formatExecutionError(publicationError);
-				}
-			}
-			if (options.preflightDurable && !preflightFenceCrossed && openedSessionManager) {
-				try {
-					await openedSessionManager.discardStaged();
-				} catch (cleanupError) {
-					const primary = error ?? "Autorouting preflight candidate failed before acceptance.";
-					error = `${primary}\nCleanup failure: ${formatExecutionError(cleanupError)}`;
-					setupFailure ??= createSetupFailureSummary(error);
-					// Fail closed: a failed pre-fence discard may have left candidate-owned staging
-					// residue behind, so the zero-residue guarantee no longer holds for this attempt.
-					// Downgrade any transient classification to terminal so the ledger stops here
-					// instead of advancing to the next candidate over unknown residue.
-					preflightFailure = { kind: "local", op: "preflight_validation", transient: false };
+					if (abortSignal.aborted) {
+						deferred = true;
+						preflightCommitFailure = true;
+					} else if (publicationError instanceof AggregateError) {
+						error ??= formatExecutionError(publicationError);
+					}
 				}
 			}
 			if (abortSignal.aborted) {
@@ -2949,19 +2942,45 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				}
 				unsubscribe = null;
 			}
-			if (activeSession) {
-				const session = activeSession;
-				activeSession = null;
-				try {
-					await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
-				} catch {
-					// Ignore cleanup errors
+			const cleanup = async () => {
+				if (options.preflightDurable && !preflightFenceCrossed && openedSessionManager) {
+					try {
+						await openedSessionManager.discardStaged();
+					} catch (cleanupError) {
+						if (deferred) logger.error("Deferred subagent discard failed", { id, error: cleanupError });
+						const primary = error ?? "Autorouting preflight candidate failed before acceptance.";
+						error = `${primary}\nCleanup failure: ${formatExecutionError(cleanupError)}`;
+						setupFailure ??= createSetupFailureSummary(error);
+						// Never advance to another candidate over unknown staging residue.
+						preflightFailure = { kind: "local", op: "preflight_validation", transient: false };
+					}
 				}
+				if (activeSession) {
+					const session = activeSession;
+					activeSession = null;
+					try {
+						await untilAborted(AbortSignal.timeout(5000), () => session.dispose());
+					} catch (disposeError) {
+						if (deferred) logger.error("Deferred subagent disposal failed", { id, error: disposeError });
+					}
+				}
+				ownedModelRegistry?.dispose();
+				ownedModelRegistry = undefined;
+				ownedAuthStorage?.close();
+				ownedAuthStorage = undefined;
+			};
+			if (deferred && postFencePublication) {
+				void postFencePublication
+					.catch(error => {
+						if (!(error instanceof ToolAbortError)) {
+							logger.error("Deferred subagent publication failed", { id, error });
+						}
+					})
+					.finally(cleanup)
+					.catch(error => logger.error("Deferred subagent cleanup failed", { id, error }));
+			} else {
+				await cleanup();
 			}
-			ownedModelRegistry?.dispose();
-			ownedModelRegistry = undefined;
-			ownedAuthStorage?.close();
-			ownedAuthStorage = undefined;
 		}
 
 		return {
