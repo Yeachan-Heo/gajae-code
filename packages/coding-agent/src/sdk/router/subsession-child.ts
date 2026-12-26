@@ -458,7 +458,11 @@ class RouterSubsessionChild implements SubsessionChild {
 				{ turn: true },
 			),
 		);
-		if (response.accepted !== true) throw new SubsessionError("unavailable", "Child steer was not accepted.");
+		if (response.accepted !== true) {
+			if (response.status === "uncertain")
+				throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
+			throw new SubsessionError("unavailable", "Child steer was not accepted.");
+		}
 		return response.status === "acknowledged" ? "acknowledged" : "queued";
 	}
 	async result(turn: SubsessionTurn): Promise<TurnResultPage> {

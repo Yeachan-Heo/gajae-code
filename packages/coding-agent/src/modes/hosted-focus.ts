@@ -49,7 +49,11 @@ export class HostedFocus {
 			pending.delete(run);
 			return status;
 		} catch (error) {
-			if (error instanceof Error && "phase" in error && error.phase === "ambiguous")
+			if (
+				error instanceof Error &&
+				(("phase" in error && error.phase === "ambiguous") ||
+					("code" in error && (error.code === "uncertain" || error.code === "uncertain_after_send")))
+			)
 				throw new Error("Delivery unconfirmed; retry the same draft.");
 			if (error instanceof Error && !error.message.startsWith("Delivery unconfirmed")) pending.delete(run);
 			throw error;
