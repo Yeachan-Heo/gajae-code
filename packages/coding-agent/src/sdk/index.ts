@@ -33,21 +33,43 @@ export type {
 	SessionAgentModelRole,
 	TrackedSendUserMessageOptions,
 } from "../session/agent-session";
+// Continue here (design §12, §13 L1): take over a session a broker-launched host holds, between turns.
+export {
+	type ResolvedSessionOwnership,
+	resolveSessionOwnership,
+	type SessionOwnershipDecision,
+} from "../session/internal/session-claim-set";
+export { operatorErrorMessage } from "../session/operator-error-message";
+export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
+export {
+	checkSessionHandover,
+	handOverSession,
+	SESSION_HANDOVER_BUSY_MESSAGE,
+	type SessionHandoverCheck,
+	type SessionHandoverOutcome,
+	type SessionHandoverTarget,
+	type SessionHandoverWaitOptions,
+} from "../session/session-handover";
 export { getSessionMessageEntryId } from "../session/session-manager";
 // Session ownership (design §2.6, §3.3): who holds a session for writing, and the refusal enforce raises.
 export {
 	probeSessionOwners,
 	SessionHeldError,
 	type SessionOwnerBaseSurface,
+	type SessionOwnerClaim,
 	type SessionOwnerHolder,
 	type SessionOwnerProbe,
 	type SessionOwnerSurface,
+	SessionOwnershipError,
 	type SessionOwnerUnknownReason,
+	sessionOwnerHolderPhrase,
+	/** Where an embedding shows the once-per-process notice that claims could not lock (design §2.7). */
+	setSessionOwnershipNoticeSink,
 } from "../session/session-ownership";
+export { SessionDeleteVerificationError } from "../session/session-storage";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/types";
 export * from "./activity-controls";
-
 export * from "./authorization-controls";
 export { brokerSupportsOwnerSessionClose, setBrokerLaunchEnvironment } from "./broker/ensure";
 export * as btw from "./btw";
@@ -55,6 +77,7 @@ export * as bus from "./bus";
 export * from "./composer-observation";
 export * from "./diagnostics/observe-broker";
 export * from "./diff-observation";
+export * from "./embedding";
 export * from "./extension-interaction";
 export * as host from "./host";
 export type {
@@ -83,13 +106,13 @@ export * from "./preference-controls";
 export * from "./prompt-status";
 export * from "./protocol/client-control-contracts";
 export * from "./provider-setup-controls";
-
 export type { ActiveProviderConnectionKind, ActiveProviderDescriptor } from "./providers";
 export * from "./revision-controls";
 export * as router from "./router";
 export * from "./routing-settings";
 export * from "./session";
 export * from "./session-directory";
+export { safeManagedCandidateSessionId } from "./session-readonly/scope";
 export * from "./settings-catalog";
 export * from "./side-conversation";
 export * from "./turn-result";

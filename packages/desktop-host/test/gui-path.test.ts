@@ -1,0 +1,183 @@
+import { expect, test } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { resolveGuiPath } from "../src/gui-path";
+
+const root = path.resolve(import.meta.dir, "../../..");
+const environmentEntry = path.join(root, "packages/desktop-host/src/environment.ts");
+
+function pathEntries(value: string | undefined): string[] {
+	return (value ?? "").split(":");
+}
+
+test("Finder PATH keeps the app bundle first and appends login, hidden-home, and Homebrew directories", async () => {
+	await withHomeAsync(async home => {
+		const bundle = "/Applications/Gajae Code.app/Contents/MacOS";
+		const inherited = `${bundle}:/usr/bin:/bin:/usr/sbin:/sbin`;
+		await Bun.write(path.join(home, ".zprofile"), "export PATH=/synthetic/login/bin:/synthetic/login/tools\n");
+		const entries = pathEntries(resolveGuiPath({ inheritedPath: inherited, home, platform: "darwin" }));
+		expect(entries.slice(0, 5)).toEqual([bundle, "/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+		expect(entries).toContain("/synthetic/login/bin");
+		expect(entries).toContain("/synthetic/login/tools");
+		expect(entries).toContain(path.join(home, ".local/bin"));
+		expect(entries).toContain(path.join(home, ".bun/bin"));
+		expect(entries).toContain(path.join(home, ".cargo/bin"));
+		expect(entries).toContain(path.join(home, ".volta/bin"));
+		expect(entries).toContain(path.join(home, ".asdf/shims"));
+		expect(entries).toContain(path.join(home, ".local/share/mise/shims"));
+		expect(entries).toContain("/opt/homebrew/bin");
+		expect(entries).toContain("/usr/local/bin");
+		expect(entries.every(entry => entry.startsWith("/") && !entry.includes("\0"))).toBe(true);
+	});
+});
+
+test("parses static shell PATH assignments without executing shell configuration", async () => {
+	await withHomeAsync(async home => {
+		const marker = path.join(home, "marker");
+		await Bun.write(path.join(home, ".zprofile"), "export PATH=/synthetic/static/bin\n");
+		await Bun.write(
+			path.join(home, ".zshrc"),
+			[
+				`touch ${marker}`,
+				`export PATH="$(touch ${marker}; echo /synthetic/executed/bin):$PATH"`,
+				`export EVIL=\`touch ${marker}\``,
+				`export DYNAMIC="$HOME/.dynamic/bin"`,
+			].join("\n"),
+		);
+		const entries = pathEntries(resolveGuiPath({ inheritedPath: "/usr/bin:/bin", home, platform: "darwin" }));
+		expect(await Bun.file(marker).exists()).toBe(false);
+		expect(entries).toContain("/synthetic/static/bin");
+		expect(
+			entries.some(entry => entry.includes("executed") || entry.includes("$") || entry.includes(".dynamic")),
+		).toBe(false);
+	});
+});
+
+test("never inserts relative or empty PATH entries and ignores an unusable home", async () => {
+	await withHomeAsync(async home => {
+		await Bun.write(path.join(home, ".zshrc"), 'export PATH="relative/bin::~/tools:/absolute/bin:/also/absolute"\n');
+		const entries = pathEntries(
+			resolveGuiPath({
+				inheritedPath: "/usr/bin::./relative:/bin",
+				home,
+				platform: "darwin",
+			}),
+		);
+		expect(entries).toEqual(
+			expect.arrayContaining(["/usr/bin", "/bin", path.join(home, "tools"), "/absolute/bin", "/also/absolute"]),
+		);
+		expect(entries).not.toContain("relative/bin");
+		expect(entries).not.toContain("./relative");
+		expect(entries).not.toContain("");
+		expect(entries.every(entry => entry.length > 0 && entry.startsWith("/"))).toBe(true);
+
+		const relativeEntries = pathEntries(
+			resolveGuiPath({ inheritedPath: "/usr/bin", home: "relative/home", platform: "darwin" }),
+		);
+		expect(relativeEntries).toEqual(expect.arrayContaining(["/usr/bin", "/opt/homebrew/bin"]));
+		expect(relativeEntries.some(entry => entry.includes("relative/home"))).toBe(false);
+		expect(relativeEntries.every(entry => entry.length > 0 && entry.startsWith("/"))).toBe(true);
+	});
+});
+
+test("rejects delimiter-bearing homes and aliases of the project", async () => {
+	await withHomeAsync(async root => {
+		const colon = path.join(root, "a:b");
+		await fs.mkdir(colon);
+		const alias = path.join(root, "checkout");
+		await fs.symlink(process.cwd(), alias, "junction");
+		for (const home of [colon, alias]) {
+			const entries = pathEntries(resolveGuiPath({ inheritedPath: "/usr/bin", home, platform: "darwin" }));
+			expect(entries.every(entry => path.posix.isAbsolute(entry))).toBe(true);
+			expect(entries.some(entry => entry.startsWith(root))).toBe(false);
+		}
+	});
+});
+
+test("preserves existing explicit PATH precedence without duplicating entries", async () => {
+	await withHomeAsync(async home => {
+		const inherited = "/bundle:/opt/homebrew/bin:/custom/bin:/usr/bin";
+		const entries = pathEntries(resolveGuiPath({ inheritedPath: inherited, home, platform: "darwin" }));
+		expect(entries.slice(0, 4)).toEqual(["/bundle", "/opt/homebrew/bin", "/custom/bin", "/usr/bin"]);
+		expect(entries.filter(entry => entry === "/opt/homebrew/bin")).toHaveLength(1);
+		expect(entries.filter(entry => entry === path.join(home, ".local/bin"))).toHaveLength(1);
+	});
+});
+
+test("applies the resolved PATH to both the Host and the broker it launches", async () => {
+	await withHomeAsync(async home => {
+		await Bun.write(path.join(home, ".zprofile"), "export PATH=/synthetic/host/bin\n");
+		const bundle = "/Applications/Gajae Code.app/Contents/MacOS";
+		const basePath = `${bundle}:/usr/bin:/bin`;
+		const result = await probeEnvironment({
+			HOME: home,
+			PATH: basePath,
+			GJC_DESKTOP_DATA_DIR: path.join(home, "data"),
+			GJC_DESKTOP_AGENT_DIR: path.join(home, "explicit"),
+		});
+		if (process.platform !== "darwin") {
+			expect(result).toEqual({ code: 0, stderr: "", hostPath: basePath, brokerPath: basePath });
+			return;
+		}
+		expect(result).toEqual({
+			code: 0,
+			stderr: "",
+			hostPath: expect.stringContaining("/synthetic/host/bin"),
+			brokerPath: result.hostPath,
+		});
+		const entries = pathEntries(result.hostPath ?? undefined);
+		expect(entries.slice(0, 3)).toEqual([bundle, "/usr/bin", "/bin"]);
+		expect(entries).toContain("/opt/homebrew/bin");
+		expect(entries).toContain(path.join(home, ".bun/bin"));
+	});
+});
+
+test("does not change an isolated QA Host's or broker's PATH", async () => {
+	await withHomeAsync(async home => {
+		await Bun.write(path.join(home, ".zprofile"), "export PATH=/synthetic/isolated/bin\n");
+		const basePath = "/Applications/Gajae Code.app/Contents/MacOS:/usr/bin:/bin";
+		const result = await probeEnvironment({
+			HOME: home,
+			PATH: basePath,
+			GJC_DESKTOP_ISOLATED: "1",
+			GJC_DESKTOP_DATA_DIR: path.join(home, "data"),
+		});
+		expect(result).toEqual({ code: 0, stderr: "", hostPath: basePath, brokerPath: basePath });
+	});
+});
+
+async function withHomeAsync<T>(run: (home: string) => Promise<T>): Promise<T> {
+	const home = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-gui-path-"));
+	try {
+		return await run(home);
+	} finally {
+		await fs.rm(home, { recursive: true, force: true });
+	}
+}
+
+async function probeEnvironment(env: Record<string, string>): Promise<{
+	code: number;
+	stderr: string;
+	hostPath: string | null;
+	brokerPath: string | null;
+}> {
+	const script = `import * as loaded from ${JSON.stringify(environmentEntry)};
+import { getAgentDir } from "@gajae-code/utils/dirs";
+if (getAgentDir() !== process.env.GJC_CODING_AGENT_DIR) throw new Error("stale SDK agent root");
+console.log(JSON.stringify({ hostPath: process.env.PATH ?? null, brokerPath: loaded.desktopBrokerEnvironment.PATH ?? null }));`;
+	const child = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
+		cwd: root,
+		env: { ...env, GJC_CODING_AGENT_DIR: path.join(env.HOME!, "unexpected") },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [code, stdout, stderr] = await Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]);
+	if (code !== 0 || stderr !== "") return { code, stderr, hostPath: null, brokerPath: null };
+	const output = JSON.parse(stdout.trim()) as { hostPath: string | null; brokerPath: string | null };
+	return { code, stderr, ...output };
+}

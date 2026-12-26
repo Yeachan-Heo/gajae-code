@@ -1,0 +1,140 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
+import { parseShellEnvFile, projectEnvDirs } from "@gajae-code/utils/env-file";
+
+/**
+ * Login-shell startup files the shared environment loader reads, in the same order. Only static
+ * assignments are interpreted; shell code is never executed to discover PATH.
+ */
+const SHELL_STARTUP_FILES = [".zshenv", ".zprofile", ".zshrc", ".bash_profile", ".bashrc"] as const;
+
+/**
+ * Standard hidden per-user install directories a Finder-launched app does not inherit. Kept to
+ * common package-manager and user-bin locations rather than scanning the home directory.
+ */
+const USER_INSTALL_DIRS = [
+	".local/bin",
+	".bun/bin",
+	".cargo/bin",
+	".volta/bin",
+	".asdf/shims",
+	".local/share/mise/shims",
+	".pyenv/shims",
+	".rbenv/shims",
+	".nodenv/shims",
+] as const;
+
+/** Bounded package-manager and system locations for a GUI launch. */
+const EXPLICIT_GUI_DIRS = [
+	"/opt/homebrew/bin",
+	"/opt/homebrew/sbin",
+	"/usr/local/bin",
+	"/usr/local/sbin",
+	"/opt/local/bin",
+	"/opt/local/sbin",
+	"/usr/bin",
+	"/bin",
+	"/usr/sbin",
+	"/sbin",
+] as const;
+
+export interface GuiPathOptions {
+	/** The PATH the GUI process inherited, including the app bundle directory the native launcher prepends. */
+	inheritedPath?: string | undefined;
+	/** User home for shell startup files and standard install dirs; defaults to the trusted account home. */
+	home?: string | null | undefined;
+	/** Platform to resolve for; defaults to process.platform. Only macOS GUI launches need augmentation. */
+	platform?: NodeJS.Platform;
+}
+
+function usableAbsolutePath(value: string | undefined): value is string {
+	return typeof value === "string" && value.length > 0 && !value.includes("\0") && path.posix.isAbsolute(value);
+}
+
+function usableHome(home: string | undefined): string | undefined {
+	if (!usableAbsolutePath(home) || home.includes(":")) return undefined;
+	const normalized = path.posix.normalize(home);
+	if (normalized === "/") return undefined;
+	// Never derive command locations from the checkout, even through a home alias.
+	try {
+		const account = fs.statSync(normalized, { bigint: true });
+		if (!account.isDirectory() || account.ino === 0n) return undefined;
+		for (const dir of projectEnvDirs(process.cwd())) {
+			const project = fs.statSync(dir, { bigint: true });
+			if (project.ino === 0n || (account.dev === project.dev && account.ino === project.ino)) return undefined;
+		}
+	} catch {
+		return undefined;
+	}
+	return normalized;
+}
+
+function trustedGuiHome(): string | undefined {
+	try {
+		return usableHome(getTrustedHomeDir());
+	} catch {
+		return undefined;
+	}
+}
+
+function expandHome(entry: string, home: string | undefined): string | undefined {
+	if (entry === "~" || entry.startsWith("~/")) {
+		if (home === undefined) return undefined;
+		return entry === "~" ? home : path.posix.join(home, entry.slice(2));
+	}
+	return entry;
+}
+
+function parseShellPathValue(value: string, home: string | undefined): string[] {
+	const entries: string[] = [];
+	for (const raw of value.split(":")) {
+		const expanded = expandHome(raw, home);
+		if (expanded !== undefined && usableAbsolutePath(expanded)) entries.push(expanded);
+	}
+	return entries;
+}
+
+function shellStartupPathEntries(home: string | undefined): string[] {
+	if (home === undefined) return [];
+	let shellPath: string | undefined;
+	for (const filename of SHELL_STARTUP_FILES) {
+		const parsed = parseShellEnvFile(path.posix.join(home, filename));
+		if (parsed.PATH !== undefined) shellPath = parsed.PATH;
+	}
+	return shellPath === undefined ? [] : parseShellPathValue(shellPath, home);
+}
+
+function mergePathEntries(inheritedPath: string | undefined, additions: ReadonlyArray<string>): string {
+	const entries: string[] = [];
+	const seen = new Set<string>();
+	const append = (entry: string): void => {
+		if (!usableAbsolutePath(entry)) return;
+		const key = path.posix.normalize(entry);
+		if (seen.has(key)) return;
+		seen.add(key);
+		entries.push(entry);
+	};
+	if (inheritedPath !== undefined) {
+		for (const entry of inheritedPath.split(":")) append(entry);
+	}
+	for (const entry of additions) append(entry);
+	return entries.join(":");
+}
+
+/**
+ * Resolve a GUI-launched desktop process's PATH. Existing absolute entries, including the app
+ * bundle directory the native launcher prepended, keep their order and precedence; resolved login,
+ * hidden user-home, Homebrew, and system directories are appended only when absent. Empty and
+ * relative entries are never inserted. No shell startup code or external command is executed.
+ */
+export function resolveGuiPath(options: GuiPathOptions = {}): string | undefined {
+	if ((options.platform ?? process.platform) !== "darwin") return undefined;
+	const home = options.home === undefined ? trustedGuiHome() : usableHome(options.home ?? undefined);
+	const homeEntries = home === undefined ? [] : USER_INSTALL_DIRS.map(directory => path.posix.join(home, directory));
+	return mergePathEntries(options.inheritedPath, [
+		...shellStartupPathEntries(home),
+		...homeEntries,
+		...EXPLICIT_GUI_DIRS,
+	]);
+}

@@ -22,6 +22,7 @@ import { gjcPluginInstallRoot, resolveWithinRoot } from "./paths";
 import {
 	type GjcPluginRegistryReadOptions,
 	type GjcPluginScopeOptions,
+	isGjcPluginProjectScopeExcluded,
 	loadEffectiveGjcPluginRegistry,
 	registryPathForScope,
 	registryRootForScope,
@@ -960,10 +961,10 @@ function validatedRegistryCacheKey(cwd: string, excludeProjectScope: boolean): s
 
 async function loadValidatedPluginRegistry(
 	cwd: string,
-	options: { forceRefresh?: boolean; excludeProjectScope?: boolean; includeProject?: boolean } = {},
+	options: { forceRefresh?: boolean } & GjcPluginScopeOptions = {},
 ): Promise<ValidatedPluginRegistry> {
 	const forceRefresh = options.forceRefresh === true;
-	const excludeProjectScope = options.excludeProjectScope === true || options.includeProject === false;
+	const excludeProjectScope = isGjcPluginProjectScopeExcluded(options);
 	const cacheKey = validatedRegistryCacheKey(cwd, excludeProjectScope);
 	const registryFiles = await snapshotRegistryFiles(cwd, excludeProjectScope);
 	const registryKey = snapshotsKey(registryFiles);

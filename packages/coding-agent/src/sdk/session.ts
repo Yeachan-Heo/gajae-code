@@ -668,6 +668,8 @@ export interface CreateAgentSessionOptions {
 	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
+	/** Require explicit user/global opt-in for all native project MCP transports, not just stdio. */
+	requireProjectMcpOptIn?: boolean;
 	/**
 	 * Defer connecting an exact MCP config until the interactive UI is ready.
 	 * @internal CLI-only startup optimization; SDK callers retain synchronous loading by default.
@@ -1835,19 +1837,27 @@ function modelMatchesSavedSelector(
  *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
  *  skips the user's own MCP file too, since no native file is a grant named for this
  *  launch and either server would run, and its tools be called, outside the sandbox.
+ *  With no global value, a host can require opt-in for non-stdio transports too.
+ *  A requiring host that is not opted in excludes the project scope strictly:
+ *  project registrations cannot shadow user ones and project `disabledServers`
+ *  is ignored.
  */
 function nativeProjectMcpAutoload(
 	settings: Settings,
 	confined: boolean,
+	requireOptIn = false,
 ): {
 	enableProjectConfig: boolean;
+	excludeProjectScope: boolean;
 	allowProjectStdio: boolean;
 } {
-	if (confined) return { enableProjectConfig: false, allowProjectStdio: false };
+	if (confined) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
-	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
-	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
-	return { enableProjectConfig: true, allowProjectStdio: false };
+	if (configured === true) return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: true };
+	if (requireOptIn) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
+	if (configured === false)
+		return { enableProjectConfig: false, excludeProjectScope: false, allowProjectStdio: false };
+	return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: false };
 }
 
 function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model<Api>[]): ChainResolutionRegistry {
@@ -3582,7 +3592,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
 				const confinedMcp = session.sessionManager.isFilesystemConfined();
-				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
+				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, options.requireProjectMcpOptIn);
 				try {
 					// `--no-mcp` covers the whole session: a rescope must not autoload the
 					// target's conventional configs after startup skipped them.
@@ -3592,6 +3602,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							: await loadAllMCPConfigs(to, {
 									agentDir,
 									enableProjectConfig: projectMcp.enableProjectConfig,
+									excludeProjectScope: projectMcp.excludeProjectScope,
 									autoloadOnly: true,
 									nativeOnly: true,
 									settings,
@@ -3599,7 +3610,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					const { configs: pluginConfigs } = loadInstalledPlugins
-						? await buildPluginMcpConfigs({ cwd: to, includeProject: includeProjectPlugins })
+						? await buildPluginMcpConfigs({
+								cwd: to,
+								includeProject: includeProjectPlugins,
+								excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+							})
 						: { configs: {} };
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
@@ -4706,7 +4721,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
 			const confinedMcp = sessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
+			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, options.requireProjectMcpOptIn);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (options.enableMcpAutoload !== false) {
@@ -4716,10 +4731,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `gjc mcp add` (user scope) writes; an SDK embedder that runs on
 						// its own agent directory autoloads its own registrations.
 						agentDir,
-						// Non-stdio project MCP stays on unless the user/global layer
-						// sets `mcp.enableProjectConfig` to false. Project files cannot
-						// set that flag. Project stdio also needs it explicitly true.
+						// Project files cannot grant consent. Hosts may require the same
+						// explicit user opt-in for network transports as for stdio.
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
 						autoloadOnly: true,
 						// Runtime authority is GJC's native `.gjc` config in both scopes;
 						// Claude Code/Codex MCP files are explicit import sources into
@@ -4757,7 +4772,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					quarantine,
 					serverProvenance: pluginMcpProvenance,
 				} = loadInstalledPlugins
-					? await buildPluginMcpConfigs({ cwd, includeProject: includeProjectPlugins })
+					? await buildPluginMcpConfigs({
+							cwd,
+							includeProject: includeProjectPlugins,
+							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				for (const q of quarantine) {
 					gjcFindings.add({
@@ -6747,10 +6766,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
 			const currentSessionManager = session?.sessionManager ?? sessionManager;
 			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp);
+			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp, options.requireProjectMcpOptIn);
 			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
+				excludeProjectScope: projectMcp.excludeProjectScope,
 				autoloadOnly: false,
 				includeDisabled: true,
 				nativeOnly: true,

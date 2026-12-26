@@ -267,7 +267,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 
 	const userAgentDir = resolveUserAgentDir(ctx);
 	const paths = [
-		...getProjectConfigDirs().flatMap(projectConfigDir => [
+		...(ctx.excludeProjectScope ? [] : getProjectConfigDirs()).flatMap(projectConfigDir => [
 			{ path: path.join(ctx.cwd, projectConfigDir, "mcp.json"), level: "project" as const },
 			{ path: path.join(ctx.cwd, projectConfigDir, ".mcp.json"), level: "project" as const },
 		]),
