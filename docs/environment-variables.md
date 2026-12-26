@@ -158,6 +158,8 @@ These are consumed via `getEnvApiKey()` (`packages/ai/src/stream.ts`) unless not
 | `KUNAVO_API_KEY`                | Kunavo auth                                      | Using the `kunavo` provider preset                             | Create at https://kunavo.com/app/keys                                                               |
 | `BF16_API_KEY`                  | BF16 auth                                        | Using the `bf16` provider preset                               | Create at https://bf16.ai/dashboard/keys                                                            |
 | `XINDU_API_KEY`                 | Xindu auth                                       | Using the `xindu` provider preset                              | Create at https://xindu.xyz ([docs](https://xindu.xyz/docs))                                        |
+| `DROPROUTER_API_KEY`            | DropRouter auth                                  | Using the `droprouter` provider preset                         | Create at https://droprouter.com/#api-keys                                                          |
+| `FLATKEY_API_KEY`               | Flatkey auth                                     | Using the `flatkey` provider preset                            | Create at https://console.flatkey.ai/keys                                                           |
 | `KILO_API_KEY`                  | Kilo auth                                        | Using Kilo models                                              |                                                                                                     |
 | `OLLAMA_CLOUD_API_KEY`          | Ollama Cloud auth                                | Using `ollama-cloud` provider                                  |                                                                                                     |
 | `GITLAB_TOKEN`                  | GitLab Duo auth                                  | Using `gitlab-duo` provider                                    |                                                                                                     |
@@ -502,6 +504,7 @@ OAuth host chain: `KIMI_CODE_OAUTH_HOST` → `KIMI_OAUTH_HOST` → `https://auth
 | `SOFYA_API_KEY`                                     | Sofya search provider                                         |
 | `CONTEXT_DEV_API_KEY`                               | Context.dev search provider                                   |
 | `TINYFISH_API_KEY`                                  | TinyFish search provider                                      |
+| `SEARCHAPI_API_KEY`                                 | SearchApi search provider                                     |
 | `SEARXNG_ENDPOINT`, `SEARXNG_TOKEN`                 | SearXNG endpoint and optional bearer token                    |
 | `SEARXNG_BASIC_USERNAME`, `SEARXNG_BASIC_PASSWORD`  | SearXNG HTTP Basic Auth credentials                           |
 
