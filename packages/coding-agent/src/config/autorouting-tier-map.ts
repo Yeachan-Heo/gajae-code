@@ -6932,6 +6932,3 @@ export function validateTierMap(
 		);
 	}
 }
-
-export const validateCuratedTierMap = validateTierMap;
-export const assertValidTierMap = validateTierMap;

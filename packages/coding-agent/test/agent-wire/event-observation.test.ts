@@ -113,4 +113,128 @@ describe("agent-wire event observation", () => {
 			expect(code.length).toBeLessThanOrEqual(200);
 		});
 	});
+
+	describe("malformed and adversarial inputs", () => {
+		const SECRET_MARKERS = [
+			"RAW_SECRET_MUST_NOT_LEAK",
+			"sk-live-redteam-secret",
+			"BEGIN_ADVERSARIAL_PAYLOAD",
+			"assistant-private-answer",
+		] as const;
+		const LONG_SECRET = `${SECRET_MARKERS.join("::")}::${"x".repeat(1_000)}`;
+
+		function assertBoundedAndRedacted(observation: unknown): void {
+			const evidence = ((observation as { evidence?: Record<string, unknown> } | null)?.evidence ?? {}) as Record<
+				string,
+				unknown
+			>;
+			const serialized = JSON.stringify(evidence);
+			for (const marker of SECRET_MARKERS) {
+				expect(serialized).not.toContain(marker);
+			}
+			for (const [key, value] of Object.entries(evidence)) {
+				if (key === "code" || key === "message") {
+					expect(typeof value === "string" ? value.length : 0).toBeLessThanOrEqual(200);
+				}
+			}
+		}
+
+		it("handles malformed or partial known events without throwing and returns bounded observations or null", () => {
+			const malformedEvents: Record<string, unknown>[] = [
+				{ type: "message_start" },
+				{
+					type: "message_update",
+					message: null,
+					assistantMessageEvent: { type: "text_delta", delta: LONG_SECRET },
+				},
+				{ type: "message_end", message: "wrong-type" },
+				{ type: "tool_execution_start", toolName: 42, args: null },
+				{ type: "tool_execution_update", partialResult: { status: "running", output: LONG_SECRET } },
+				{ type: "tool_execution_end", toolCallId: null, toolName: {}, result: LONG_SECRET, isError: "yes" },
+				{ type: "auto_retry_start", attempt: "first", errorMessage: LONG_SECRET },
+				{ type: "auto_retry_end", success: "true", attempt: null },
+				{ type: "ttsr_triggered", rules: null },
+				{ type: "notice", level: 17, message: LONG_SECRET, source: { raw: LONG_SECRET } },
+				{ type: "goal_updated", goal: LONG_SECRET },
+				{ type: "irc_message", message: { text: LONG_SECRET } },
+				{ type: "not_a_registered_event", payload: LONG_SECRET },
+			];
+
+			for (const malformed of malformedEvents) {
+				const observation = observeAgentSessionEvent(malformed as never);
+				if (observation !== null) {
+					expect(typeof observation.kind).toBe("string");
+					expect(typeof observation.evidence).toBe("object");
+				}
+				assertBoundedAndRedacted(observation);
+			}
+		});
+
+		it("redacts adversarial payloads from args, results, message deltas, notices, goals, and IRC", () => {
+			const adversarialEvents: Record<string, unknown>[] = [
+				{
+					type: "message_update",
+					message: { id: "m-red", role: "assistant", content: [{ type: "text", text: LONG_SECRET }] },
+					assistantMessageEvent: { type: "text_delta", delta: LONG_SECRET },
+				},
+				{
+					type: "tool_execution_start",
+					toolCallId: "t-red-start",
+					toolName: "bash",
+					args: { command: `echo ${LONG_SECRET}`, nested: { secret: LONG_SECRET } },
+				},
+				{
+					type: "tool_execution_update",
+					toolCallId: "t-red-update",
+					toolName: "bash",
+					args: { command: `bun test ${LONG_SECRET}` },
+					partialResult: { status: "running", output: LONG_SECRET, content: [{ text: LONG_SECRET }] },
+				},
+				{
+					type: "tool_execution_end",
+					toolCallId: "t-red-end",
+					toolName: "bash",
+					result: { status: "failed", output: LONG_SECRET, answer: LONG_SECRET },
+					isError: false,
+				},
+				{ type: "notice", level: "error", message: LONG_SECRET, source: LONG_SECRET },
+				{ type: "goal_updated", goal: { objective: LONG_SECRET, answer: LONG_SECRET } },
+				{ type: "irc_message", message: { from: "peer", text: LONG_SECRET } },
+			];
+
+			for (const value of adversarialEvents) {
+				const observation = observeAgentSessionEvent(value as never);
+				expect(observation).not.toBeNull();
+				assertBoundedAndRedacted(observation);
+			}
+		});
+
+		it("returns null for malformed outbound wire frames and bounds failed object/string response errors", () => {
+			for (const frame of [
+				{},
+				{ type: null },
+				{ type: 123, payload: LONG_SECRET },
+				{ type: "unknown_frame", payload: LONG_SECRET },
+				{ type: "event" },
+				{ type: "event", payload: null },
+				{ type: "event", payload: { event: null } },
+				{ type: "event", payload: { event: LONG_SECRET } },
+				{ type: "ready", payload: LONG_SECRET },
+			]) {
+				expect(observeAgentWireFrame(frame as Record<string, unknown>)).toBeNull();
+			}
+
+			for (const error of [{ code: `scope_denied_${LONG_SECRET}`, message: LONG_SECRET }, LONG_SECRET]) {
+				const observation = observeAgentWireFrame({
+					type: "response",
+					command: `prompt ${LONG_SECRET}`,
+					id: "r-err",
+					success: false,
+					error,
+				});
+				expect(observation?.signal).toBe("error");
+				assertBoundedAndRedacted(observation);
+			}
+		});
+	});
 });

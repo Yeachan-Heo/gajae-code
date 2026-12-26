@@ -60,12 +60,17 @@ import {
 	type StablePrefixSnapshot,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
-import { ESCAPED_NONASCII_RECOVERY_PROMPT, normalizeMessagesForProvider } from "@gajae-code/agent-core/agent-loop";
+import {
+	ESCAPED_NONASCII_RECOVERY_PROMPT,
+	normalizeMessagesForProvider,
+	normalizeTools,
+} from "@gajae-code/agent-core/agent-loop";
 import type { AttemptRunHandle, AttemptScope, AttemptScopeAuthority } from "@gajae-code/agent-core/attempt-scope";
 import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
 	CompactionCancelledError,
 	type CompactionPreparation,
+	type CompactionProviderContext,
 	type CompactionResult,
 	type CompactionSettings,
 	calculateContextTokens,
@@ -633,6 +638,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
+import { markManagedAppendIdentityMismatchNoticed } from "./internal/managed-session-storage";
 import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
@@ -7558,6 +7564,7 @@ export class AgentSession {
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
 		this.sessionManager.bindAgentSession();
+		this.#installPersistErrorObserver();
 		this.#confineNetworkMode = config.confineNetworkMode;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
@@ -10062,6 +10069,33 @@ export class AgentSession {
 			return;
 		}
 		this.#emit({ type: "notice", level, message, source });
+	}
+
+	/**
+	 * Warn the operator when the transcript stops accepting writes. The append
+	 * fence rejects pre-write, so a managed ownership loss otherwise leaves the
+	 * session running with no persisted record and no visible reason.
+	 */
+	#persistErrorObserverDisposers = new WeakMap<SessionManager, () => void>();
+
+	#detachPersistErrorObserver(manager: SessionManager): void {
+		this.#persistErrorObserverDisposers.get(manager)?.();
+		this.#persistErrorObserverDisposers.delete(manager);
+	}
+
+	#installPersistErrorObserver(): void {
+		this.#detachPersistErrorObserver(this.sessionManager);
+		const detach = this.sessionManager.setPersistErrorObserver(error => {
+			// Structural check: this callback can run before the error class binding is
+			// usable in every entry path, and the typed code is the published contract.
+			const rejection = error as { code?: unknown; operatorMessage?: unknown };
+			if (rejection.code !== "managed_append_identity_mismatch") return false;
+			if (typeof rejection.operatorMessage !== "string") return false;
+			this.emitNotice("error", rejection.operatorMessage, "session-persistence");
+			markManagedAppendIdentityMismatchNoticed(error);
+			return true;
+		});
+		this.#persistErrorObserverDisposers.set(this.sessionManager, detach);
 	}
 
 	/**
@@ -15627,6 +15661,8 @@ export class AgentSession {
 			logger.warn("Session manager close failed during dispose; continuing independent cleanup", {
 				error: String(error),
 			});
+		} finally {
+			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
 		const hindsightState = this.getHindsightSessionState();
@@ -26965,6 +27001,7 @@ export class AgentSession {
 						throw new Error("Exact MCP control retirement changed before session adoption");
 					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
+					this.#installPersistErrorObserver();
 					adopted = true;
 					if (!exactRetirement) revokeExactMcpControls(this);
 					await exactRetirement?.commit();
@@ -26976,10 +27013,16 @@ export class AgentSession {
 					try {
 						await exactRetirement?.abort();
 					} catch (abortError) {
-						if (adopted) revokeExactMcpControls(this);
+						if (adopted) {
+							revokeExactMcpControls(this);
+							this.#detachPersistErrorObserver(previousManager);
+						}
 						throw abortError;
 					}
-					if (adopted) this.sessionManager = previousManager;
+					if (adopted) {
+						this.sessionManager = previousManager;
+						this.#installPersistErrorObserver();
+					}
 					const forkedFile = forkedManager.getSessionFile();
 					const cleanupErrors: unknown[] = [];
 					try {
@@ -26990,6 +27033,8 @@ export class AgentSession {
 						logger.warn("Bounded fork successor close failed after initialization failure", {
 							error: closeError instanceof Error ? closeError.message : String(closeError),
 						});
+					} finally {
+						this.#detachPersistErrorObserver(forkedManager);
 					}
 					if (forkedFile) {
 						try {
@@ -27018,6 +27063,8 @@ export class AgentSession {
 					logger.warn("Previous session close failed after bounded fork adoption", {
 						error: error instanceof Error ? error.message : String(error),
 					});
+				} finally {
+					this.#detachPersistErrorObserver(previousManager);
 				}
 				await this.#runToolSessionTransitionCleanups();
 			} else {
@@ -33637,6 +33684,7 @@ export class AgentSession {
 		preferWebsockets: boolean | undefined;
 		remoteCompactionFallbackHealth: RemoteCompactionFallbackHealthHooks;
 		maintenanceCall: boolean;
+		onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	} {
 		const providerSessionId = this.agent.providerSessionId ?? this.agent.sessionId;
 		return {
@@ -33646,6 +33694,7 @@ export class AgentSession {
 			preferWebsockets: this.agent.preferWebsockets,
 			remoteCompactionFallbackHealth: this.#remoteCompactionFallbackHealth,
 			maintenanceCall: true,
+			onPayload: this.#onPayload,
 		};
 	}
 
@@ -33771,11 +33820,104 @@ export class AgentSession {
 		return true;
 	}
 
+	/** Builds the live provider context only when the candidate is the active session model. */
+	#compactionProviderContextForCandidate(
+		candidate: Model,
+	): NonNullable<SummaryOptions["buildProviderContext"]> | undefined {
+		const live = this.agent.state.model;
+		// Credential fallbacks may receive the summary transcript, not live turn context.
+		if (!live || !modelsAreEqual(candidate, live)) return undefined;
+		return (summarized, retained, sig, compactModel, messageEntryIds) =>
+			this.#buildCompactionProviderContext(summarized, retained, sig, compactModel, messageEntryIds);
+	}
+
 	#summaryConvertToLlm(messages: AgentMessage[]): Message[] {
 		const converted = convertToLlm(messages);
 		const obfuscator = this.#obfuscator;
 		if (!obfuscator?.hasSecrets()) return converted;
 		return obfuscateMessages(obfuscator, converted);
+	}
+
+	/** Build the live provider context a normal turn would send for remote compaction. */
+	async #buildCompactionProviderContext(
+		summarized: AgentMessage[],
+		retained: AgentMessage[],
+		signal: AbortSignal | undefined,
+		model: Model,
+		messageEntryIds?: ReadonlyMap<AgentMessage, string>,
+	): Promise<CompactionProviderContext> {
+		const messages = retained.length > 0 ? [...summarized, ...retained] : summarized;
+		const provenanceSymbol = Symbol("gjcCompactionSourceEntryId");
+		const sourceIdByMessage = new Map<AgentMessage, string>();
+		const sourceIdBySignature = new Map<string, string | null>();
+		const sourceIdByTimestamp = new Map<string, string | null>();
+		const timestampKey = (message: AgentMessage): string | undefined => {
+			const timestamp = (message as { timestamp?: unknown }).timestamp;
+			return typeof timestamp === "number" && Number.isFinite(timestamp)
+				? `${message.role}:${timestamp}`
+				: undefined;
+		};
+		const messagesWithProvenance = messages.map(message => {
+			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
+			const key = timestampKey(message);
+			if (key) {
+				const existing = sourceIdByTimestamp.get(key);
+				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			if (!entryId) return message;
+			sourceIdByMessage.set(message, entryId);
+			const signature = JSON.stringify(message);
+			const existing = sourceIdBySignature.get(signature);
+			sourceIdBySignature.set(signature, existing === undefined ? entryId : null);
+			// Carry the source entry id on an enumerable symbol so context handlers that clone
+			// via spread (`{ ...message, content }`) preserve provenance across rewrites.
+			const stamped = { ...message } as AgentMessage;
+			Object.defineProperty(stamped, provenanceSymbol, {
+				value: entryId,
+				enumerable: true,
+				configurable: true,
+				writable: true,
+			});
+			sourceIdByMessage.set(stamped, entryId);
+			associateSessionMessageEntryId(stamped, entryId);
+			return stamped;
+		});
+		const transformedMessages = await this.#transformContext(messagesWithProvenance, signal);
+		const carriedEntryIds = new Map<AgentMessage, string>();
+		for (const message of transformedMessages) {
+			const carried = (message as unknown as Record<symbol, unknown>)[provenanceSymbol];
+			if (typeof carried !== "string") continue;
+			carriedEntryIds.set(message, carried);
+			delete (message as unknown as Record<symbol, unknown>)[provenanceSymbol];
+		}
+		const converted = await this.#convertToLlm(transformedMessages);
+		// Retained Codex history is serialized from these transformed messages, so a context
+		// handler that rewrote or redacted a kept user turn is what later replay restores.
+		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
+		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
+		// Carry source entry identity with the transformed messages: object identity survives
+		// reordering (including the built-in no-op), carried symbols survive spread clones,
+		// unique content matches unchanged clones, and a unique source timestamp covers
+		// security-boundary deep clones (such as function hooks) that drop symbols.
+		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
+		const retainedUserEntryIds = retainedSourceMessages.map(message => {
+			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
+			if (direct) return direct;
+			const signature = JSON.stringify(message);
+			const matched = sourceIdBySignature.get(signature);
+			if (matched !== undefined) return matched ?? undefined;
+			const key = timestampKey(message);
+			return key ? (sourceIdByTimestamp.get(key) ?? undefined) : undefined;
+		});
+		return {
+			context: {
+				systemPrompt: [...this.agent.state.systemPrompt],
+				messages: normalizeMessagesForProvider(converted, model),
+				tools: normalizeTools(this.agent.state.tools, this.agent.intentTracing),
+			},
+			retainedUserMessages,
+			...(retainedUserMessages.length === retainedUserEntryIds.length ? { retainedUserEntryIds } : {}),
+		};
 	}
 
 	async #compactWithFallbackModel(
@@ -33833,10 +33975,14 @@ export class AgentSession {
 
 			attemptedCredentials.push(apiKey);
 			try {
+				const liveProviderContext =
+					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
 					...this.#nativeCompactionRequestOptions(candidate),
+					...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -34419,8 +34565,11 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
+							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
+								...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+								isUserAuthored: isUserAuthoredQueuedMessage,
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),

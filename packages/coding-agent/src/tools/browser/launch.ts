@@ -295,14 +295,6 @@ function resolveSystemChromium(): string | undefined {
 	return found;
 }
 
-export function resolveSystemChromiumForTest(): string | undefined {
-	return resolveSystemChromium();
-}
-
-export function resetSystemChromiumForTest(): void {
-	resolvedChromium = undefined;
-}
-
 export function headlessExecutableForProfileReuse(): string | undefined {
 	return resolveSystemChromium() ?? trustedBrowserEnv("PUPPETEER_EXECUTABLE_PATH");
 }
