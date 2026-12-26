@@ -124,10 +124,3 @@ export function expandCommand(command: WorkflowCommand, input: string): string {
 	// parsed for `$&`, `$$`, `` $` `` or `$'` replacement patterns.
 	return command.instructions.replace(/\$@/g, () => input);
 }
-
-/**
- * Clear the bundled commands cache (for testing).
- */
-export function clearBundledCommandsCache(): void {
-	bundledCommandsCache = null;
-}

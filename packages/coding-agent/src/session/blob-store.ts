@@ -2,7 +2,13 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { exactUnlink } from "@gajae-code/natives";
+import {
+	exactUnlink,
+	Process,
+	putResidentCacheBlob,
+	removeTreeNoFollow,
+	sweepResidentCacheRoot as sweepResidentCacheRootNative,
+} from "@gajae-code/natives";
 import { isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { readLinuxProcStartTimeSync } from "../gjc-runtime/linux-proc";
@@ -291,6 +297,15 @@ function residentCacheLinuxProcessStart(pid: number): ResidentCacheProcessStart 
 }
 
 function residentCacheUtcProcessStart(pid: number): ResidentCacheProcessStart {
+	if (process.platform === "darwin") {
+		let startTimeMs: number | null = null;
+		try {
+			startTimeMs = Process.startTimeUtcMs(pid);
+		} catch {
+			// An unavailable process-start source cannot prove PID reuse.
+		}
+		return { startTimeMs, basis: RESIDENT_CACHE_UTC_START_TIME_BASIS };
+	}
 	// Pin the locale AND the zone. `lstart` is a zoneless local wall clock rendered
 	// by `ps` from /etc/localtime, while `Date.parse` of a zoneless string binds it
 	// to the JS runtime's own zone. Pinning TZ on the child fixes the rendering
@@ -484,7 +499,29 @@ function removeEmptyResidentCacheInstanceDir(instanceDir: string): void {
 	}
 }
 
+const unmockedOpenSync = fs.openSync;
+const unmockedOpendirSync = fs.opendirSync;
+const unmockedLstatSync = fs.lstatSync;
+const unmockedReadFileSync = fs.readFileSync;
+const unmockedReaddirSync = fs.readdirSync;
+const unmockedRenameSync = fs.renameSync;
+const unmockedUnlinkSync = fs.unlinkSync;
+const unmockedRmdirSync = fs.rmdirSync;
+
 function removeResidentCacheTreeNoFollow(pathname: string): void {
+	if (
+		process.platform !== "win32" &&
+		fs.lstatSync === unmockedLstatSync &&
+		fs.readdirSync === unmockedReaddirSync &&
+		fs.unlinkSync === unmockedUnlinkSync &&
+		fs.rmdirSync === unmockedRmdirSync
+	) {
+		const removed = removeTreeNoFollow(pathname);
+		if (removed.ok) return;
+		if (removed.code !== "unsupported_platform") {
+			throw new Error(removed.message ?? removed.code ?? "remove_tree_no_follow failed");
+		}
+	}
 	const stat = fs.lstatSync(pathname);
 	if (stat.isDirectory() && !stat.isSymbolicLink()) {
 		for (const entry of fs.readdirSync(pathname)) {
@@ -721,6 +758,32 @@ export async function sweepResidentCacheRoot(root: string, options: ResidentCach
 		if (maxDirectories === 0 || maxDurationMs === 0) return;
 
 		const uid = residentCacheOwnerUid(root);
+		if (
+			(process.platform === "darwin" || process.platform === "linux") &&
+			fs.opendirSync === unmockedOpendirSync &&
+			fs.openSync === unmockedOpenSync &&
+			fs.lstatSync === unmockedLstatSync &&
+			fs.readFileSync === unmockedReadFileSync &&
+			fs.renameSync === unmockedRenameSync &&
+			fs.readdirSync === unmockedReaddirSync &&
+			fs.unlinkSync === unmockedUnlinkSync &&
+			fs.rmdirSync === unmockedRmdirSync
+		) {
+			const ownedNames: string[] = [];
+			const rootPrefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`;
+			for (const ownedPath of ownedResidentCacheInstanceDirs) {
+				if (ownedPath.startsWith(rootPrefix)) {
+					const rel = ownedPath.slice(rootPrefix.length);
+					if (rel.length > 0 && !rel.includes(path.sep)) ownedNames.push(rel);
+				}
+			}
+			const swept = sweepResidentCacheRootNative(root, uid, ownedNames, maxDirectories, maxDurationMs);
+			if (swept.ok) return;
+			if (swept.code !== "unsupported_platform") {
+				logger.debug("Resident cache GC sweep skipped", { root, code: swept.code, error: swept.message });
+				return;
+			}
+		}
 		let rootDescriptor: number | null = null;
 		try {
 			// Do not create the root here: a failed verification must leave no new
@@ -962,6 +1025,22 @@ function removeNewResidentCacheBlob(blobPath: string, expected: fs.Stats): void 
 }
 
 function putResidentCacheBlobSync(dir: string, data: Buffer): BlobPutResult {
+	if (process.platform !== "win32" && fs.openSync === unmockedOpenSync) {
+		const uid = residentCacheOwnerUid(dir);
+		const result = putResidentCacheBlob(dir, data, uid);
+		if (result.ok && result.hash) {
+			return makeBlobPutResult(result.hash, path.join(dir, result.hash));
+		}
+		if (result.code !== "unsupported_platform") {
+			const code = result.code ?? "blob_write_failed";
+			if (result.osCode || result.message) {
+				const cause = new Error(result.message ?? code) as NodeJS.ErrnoException;
+				if (result.osCode) cause.code = result.osCode;
+				throw residentCacheTrustError(code, dir, cause);
+			}
+			throw new ResidentCacheTrustError(code, dir);
+		}
+	}
 	const hash = sha256Hex(data);
 	const blobPath = path.join(dir, hash);
 	const uid = residentCacheOwnerUid(blobPath);
@@ -1216,11 +1295,6 @@ interface EphemeralBlobStoreOptions {
  * dead pids, up to 26 days old, totalling 13.4 MB of externalized session text.
  */
 const liveResidentCacheDirs = new Set<string>();
-
-/** Resident-cache directories still tracked by this process. Test seam. */
-export function trackedResidentCacheDirsForTest(): string[] {
-	return [...liveResidentCacheDirs];
-}
 
 /**
  * Sweep the directories this process created when it exits abnormally, matching

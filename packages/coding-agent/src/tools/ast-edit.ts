@@ -263,8 +263,15 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 			});
 
 			const { errors: cappedParseErrors, total: parseErrorsTotal } = capParseErrors(result.parseErrors);
-			const formatPath = (filePath: string): string =>
-				formatResultPath(filePath, isDirectory, resolvedSearchPath, this.session.cwd);
+			const formattedPaths = new Map<string, string>();
+			const formatPath = (filePath: string): string => {
+				let formatted = formattedPaths.get(filePath);
+				if (formatted === undefined) {
+					formatted = formatResultPath(filePath, isDirectory, resolvedSearchPath, this.session.cwd);
+					formattedPaths.set(filePath, formatted);
+				}
+				return formatted;
+			};
 
 			const { record: recordFile, list: fileList } = createFileRecorder();
 			const fileReplacementCounts = new Map<string, number>();
@@ -274,13 +281,23 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				recordFile(relativePath);
 				fileReplacementCounts.set(relativePath, (fileReplacementCounts.get(relativePath) ?? 0) + fileChange.count);
 			}
+			let lastRawPath: string | undefined;
+			let lastBucket: AstReplaceChange[] | undefined;
 			for (const change of result.changes) {
-				const relativePath = formatPath(change.path);
-				recordFile(relativePath);
-				if (!changesByFile.has(relativePath)) {
-					changesByFile.set(relativePath, []);
+				if (change.path === lastRawPath && lastBucket !== undefined) {
+					lastBucket.push(change);
+					continue;
 				}
-				changesByFile.get(relativePath)!.push(change);
+				const relativePath = formatPath(change.path);
+				let bucket = changesByFile.get(relativePath);
+				if (bucket === undefined) {
+					recordFile(relativePath);
+					bucket = [];
+					changesByFile.set(relativePath, bucket);
+				}
+				bucket.push(change);
+				lastRawPath = change.path;
+				lastBucket = bucket;
 			}
 
 			const baseDetails: AstEditToolDetails = {
