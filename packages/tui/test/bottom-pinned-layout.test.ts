@@ -1247,6 +1247,44 @@ describe("TUI bottom-pinned layout", () => {
 			else process.env.GJC_TMUX_LAUNCHED = origLaunched;
 		});
 
+		it("keeps live rows when an adjacent unsettled preview has no compact rows", async () => {
+			const term = new VirtualTerminal(40, 8, { isProcessTerminal: false });
+			const tui = new TUI(term);
+			const history = Array.from({ length: 20 }, (_, index) => `history-${index}`);
+			const compacted: Component = {
+				render: () => ["full-first"],
+				renderTranscriptStatus: () => ["compact-first"],
+				isTranscriptSettled: () => false,
+				invalidate() {},
+			};
+			const unbacked: Component = {
+				render: () => ["live-second-1", "live-second-2"],
+				isTranscriptSettled: () => false,
+				invalidate() {},
+			};
+			const footer = new LinesComponent(["status"]);
+			tui.addChild(new LinesComponent(history));
+			tui.addChild(compacted);
+			tui.addChild(unbacked);
+			tui.addChild(footer);
+			tui.setBottomPinnedComponent(footer);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+				tui.requestRender();
+				await term.waitForRender();
+
+				const viewport = term.getViewport().map(line => line.trimEnd());
+				expect(viewport).toContain("full-first");
+				expect(viewport).toContain("live-second-1");
+				expect(viewport).toContain("live-second-2");
+				expect(viewport.join("\n")).not.toContain("compact-first");
+			} finally {
+				tui.stop();
+			}
+		});
+
 		it("keeps the pinned group on the last row after a viewport resize", async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
 			const tui = new TUI(term);
