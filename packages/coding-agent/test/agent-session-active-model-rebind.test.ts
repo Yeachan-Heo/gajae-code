@@ -7,7 +7,7 @@ import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@gaj
 import { Effort, streamSimple } from "@gajae-code/ai";
 import { createMockModel, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
-import { withTimeout } from "@gajae-code/utils";
+import { hookFetch, withTimeout } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -39,6 +39,7 @@ import {
 } from "../src/session/terminal-abort";
 import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
 import { EventBus } from "../src/utils/event-bus";
+import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
 import { providerSse } from "./helpers/managed-empty-stop-harness";
 import {
 	cleanupFixtureRoots,
@@ -1886,6 +1887,47 @@ describe("AgentSession active model rebind after a provider configuration change
 
 		await expect(session.prompt("hello")).rejects.toThrow(unavailableMessage);
 		expect(requests).toEqual([]);
+	});
+
+	describe("Copilot account-scoped revalidation", () => {
+		routeDiscoveryThroughGlobalFetch();
+
+		it("dispatches a switched account's fallback only until its inventory excludes that model", async () => {
+			const copilot = "github-copilot";
+			const { session, registry, requests } = await setup([{ id: provider, baseUrl: endpointA }]);
+			const scope = session.credentialSessionId;
+			const accounts = ["first", "second"].map(name => ({
+				type: "oauth" as const,
+				access: `ghu_${name}_token`,
+				refresh: `ghu_${name}_refresh`,
+				expires: Date.now() + 3_600_000,
+				email: `${name}@example.test`,
+			}));
+			await registry.authStorage.set(copilot, accounts);
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data: [{ id: "gpt-6-luna", supported_endpoints: ["/chat/completions"] }] });
+			});
+			registry.authStorage.switchSessionCredential(copilot, scope, { kind: "email", value: "first@example.test" });
+			await registry.refreshProvider(copilot, "online", scope);
+			const astra = () =>
+				registry.getAvailable(scope).find(row => row.provider === copilot && row.id === "gpt-6-astra");
+			expect(astra()).toBeUndefined();
+			registry.authStorage.switchSessionCredential(copilot, scope, { kind: "email", value: "second@example.test" });
+			const selected = astra();
+			if (!selected) throw new Error("Expected the second account's static fallback");
+			await session.setModel(selected);
+			await session.prompt("allowed before discovery");
+			expect(requests.map(row => row.id)).toEqual([selected.id]);
+
+			await registry.refreshProvider(copilot, "online", scope);
+			expect(astra()).toBeUndefined();
+			await expect(session.prompt("excluded after discovery")).rejects.toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+			});
+			expect(requests).toHaveLength(1);
+		});
 	});
 
 	it("keeps the sign-in error for an unchanged static row that only lacks a credential", async () => {

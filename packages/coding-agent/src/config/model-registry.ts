@@ -2875,6 +2875,7 @@ export class ModelRegistry {
 	}
 	set #models(models: Model<Api>[]) {
 		this.#modelRows = models;
+		this.#copilotFallbackRows = undefined;
 		for (const model of models) this.#publishedModels.add(model);
 	}
 	#catalogChangeListeners: Set<() => void> = new Set();
@@ -2884,6 +2885,7 @@ export class ModelRegistry {
 		| { models: readonly Model<Api>[]; equivalence: ModelEquivalenceConfig | undefined }
 		| undefined;
 	#configuredCopilotModels: Model<Api>[] = [];
+	#copilotFallbackRows: Model<Api>[] | undefined;
 	#availableModelsCache = new Map<
 		string,
 		{
@@ -3182,18 +3184,15 @@ export class ModelRegistry {
 			this.#configuredCopilotModels,
 		];
 		[this.#canonicalIndex, other.#canonicalIndex] = [other.#canonicalIndex, this.#canonicalIndex];
-		[this.#copilotFallbackIndex, other.#copilotFallbackIndex] = [
-			other.#copilotFallbackIndex,
-			this.#copilotFallbackIndex,
-		];
+		// Scoped fallback objects belong to their issuing registry, not the staged reload.
+		this.#copilotFallbackIndex = undefined;
+		other.#copilotFallbackIndex = undefined;
 		[this.#suspendedCanonicalSource, other.#suspendedCanonicalSource] = [
 			other.#suspendedCanonicalSource,
 			this.#suspendedCanonicalSource,
 		];
-		[this.#availableModelsCache, other.#availableModelsCache] = [
-			other.#availableModelsCache,
-			this.#availableModelsCache,
-		];
+		this.#invalidateAvailableModels();
+		other.#invalidateAvailableModels();
 		[this.#googleSessionDiscoveryCatalogs, other.#googleSessionDiscoveryCatalogs] = [
 			other.#googleSessionDiscoveryCatalogs,
 			this.#googleSessionDiscoveryCatalogs,
@@ -8612,6 +8611,16 @@ export class ModelRegistry {
 		);
 	}
 
+	/** Skip only the credential check, not the account's subscription filter. */
+	#rowsWithoutCredential(provider: string, credentialSessionId: string | undefined): Model<Api>[] {
+		if (this.#keylessProviders.has(provider)) return [];
+		if (this.authStorage.hasAuth(provider, credentialSessionId, { owner: this.#authStorageConfigOwner })) return [];
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		return this.#getCredentialScopedCatalog(credentialSessionId, copilotIds).filter(
+			row => row.provider === provider && this.#matchesSubscription(row, copilotIds),
+		);
+	}
+
 	/**
 	 * The row currently published for exactly `provider`/`id` (no alias or reference resolution) when
 	 * it can serve `credentialSessionId`: listed by {@link getAvailable}, with no unavailable session
@@ -8628,7 +8637,9 @@ export class ModelRegistry {
 		const exact = (model: Model<Api>) => model.provider === provider && model.id === id;
 		return (
 			this.getAvailable(credentialSessionId).find(exact) ??
-			(options?.allowMissingCredential ? this.getAll(credentialSessionId).find(exact) : undefined)
+			(options?.allowMissingCredential
+				? this.#rowsWithoutCredential(provider, credentialSessionId).find(exact)
+				: undefined)
 		);
 	}
 
@@ -8646,7 +8657,9 @@ export class ModelRegistry {
 			resolveProviderModelReference(model.provider, model.id, models);
 		return (
 			resolve(this.getAvailable(credentialSessionId)) ??
-			(options?.allowMissingCredential ? resolve(this.getAll(credentialSessionId)) : undefined)
+			(options?.allowMissingCredential
+				? resolve(this.#rowsWithoutCredential(model.provider, credentialSessionId))
+				: undefined)
 		);
 	}
 
@@ -8774,6 +8787,17 @@ export class ModelRegistry {
 		return evidence.subscriptionIds;
 	}
 
+	#matchesSubscription(model: Model<Api>, copilotIds: ReadonlySet<string> | null | undefined): boolean {
+		return !(
+			model.provider === "github-copilot" &&
+			copilotIds !== undefined &&
+			!(copilotIds?.has(model.id) ?? this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id)) &&
+			!this.#registryModelKeys.has(`${model.provider}\u0000${model.id}`) &&
+			!this.#customModelOverlays.some(row => row.provider === model.provider && row.id === model.id) &&
+			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
+		);
+	}
+
 	#isModelAvailable(
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
@@ -8784,15 +8808,7 @@ export class ModelRegistry {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
 		if (disabled.has(model.provider)) return false;
 		if (this.#keylessProviders.has(model.provider)) return true;
-		if (
-			model.provider === "github-copilot" &&
-			copilotIds !== undefined &&
-			!(copilotIds?.has(model.id) ?? this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id)) &&
-			!this.#registryModelKeys.has(`${model.provider}\u0000${model.id}`) &&
-			!this.#customModelOverlays.some(row => row.provider === model.provider && row.id === model.id) &&
-			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
-		)
-			return false;
+		if (!this.#matchesSubscription(model, copilotIds)) return false;
 		const configOverridePresent = passiveEnvironment
 			? this.#passiveConfigOverridePresence(model.provider)
 			: undefined;
@@ -9289,8 +9305,13 @@ export class ModelRegistry {
 			return this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id) === true;
 		});
 		if (copilotIds === null) {
-			const overlays = this.#runtimeModelOverlays.filter(model => model.provider === "github-copilot");
-			commonModels.push(...this.#applyRuntimeModels(this.#configuredCopilotModels, overlays));
+			// Finalization clones rows. Publish one stable set per catalog for selection and dispatch checks.
+			if (!this.#copilotFallbackRows) {
+				const overlays = this.#runtimeModelOverlays.filter(model => model.provider === "github-copilot");
+				this.#copilotFallbackRows = this.#applyRuntimeModels(this.#configuredCopilotModels, overlays);
+				for (const model of this.#copilotFallbackRows) this.#publishedModels.add(model);
+			}
+			commonModels.push(...this.#copilotFallbackRows);
 		}
 		// Commands such as `--list-models` read without a credential session. The
 		// effective (default) credential still has a descriptor identity, so its
