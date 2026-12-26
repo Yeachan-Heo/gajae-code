@@ -627,7 +627,7 @@ describe("video_read decoder", () => {
 				expect(jpegDimensionsFromBase64(cropped.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
 			});
 
-			it("enforces the 12-frame cap, inline budget, frames-only modality, and preview gate", async () => {
+			it("enforces the 12-frame cap, inline budget, frames-only modality, and preview marker", async () => {
 				const prepared = await prepareCodexVideo(video);
 				const request = {
 					startSeconds: 0,
@@ -650,9 +650,27 @@ describe("video_read decoder", () => {
 				await expect(readCodexVideoFrames(video, request)).resolves.toBe(
 					"The video preview is unavailable. Attach the video again.",
 				);
-				await expect(
-					readCodexVideoFrames({ ...prepared, codexPreview: "The preview failed safely." }, request),
-				).resolves.toBe("The preview failed safely.");
+			});
+
+			it("revalidates the original for a short crop after automatic preview failure", async () => {
+				const changedPath = path.join(testDir.path(), "codex-changed.mp4");
+				await fsp.copyFile(video.sourcePath, changedPath);
+				const failedPreview = { ...(await attach(changedPath)), codexPreview: VIDEO_LIMIT_DIAGNOSTIC };
+				const request = {
+					startSeconds: 0.4,
+					endSeconds: 0.5,
+					modalities: ["frames"] as const,
+					frames: { fps: 10, crop: { x: 8, y: 6, width: 32, height: 24 }, size: { width: 16, height: 12 } },
+				};
+				const cropped = await readCodexVideoFrames(failedPreview, request);
+				if (typeof cropped === "string") throw new Error(cropped);
+				expect(cropped.frames?.length).toBe(1);
+				expect(jpegDimensionsFromBase64(cropped.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
+
+				await Bun.write(changedPath, "changed after attachment");
+				await expect(readCodexVideoFrames(failedPreview, request)).resolves.toBe(
+					"The attached video changed or is unavailable. Attach the file again.",
+				);
 			});
 
 			it("handles cancellation and sanitized preview diagnostics", async () => {

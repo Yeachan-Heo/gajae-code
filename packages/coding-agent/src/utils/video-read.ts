@@ -433,9 +433,7 @@ export function readCodexVideoFrames(
 	options?: VideoReadExecutionOptions,
 ): Promise<VideoReadMediaWireOutput | string> {
 	if (options?.signal?.aborted) return Promise.resolve(CANCELLED);
-	const preview = reference.codexPreview;
-	if (preview === undefined) return Promise.resolve(CODEX_PREVIEW_UNAVAILABLE);
-	if (typeof preview === "string") return Promise.resolve(preview);
+	if (reference.codexPreview === undefined) return Promise.resolve(CODEX_PREVIEW_UNAVAILABLE);
 	return withVideo(reference, options?.signal, async (input, info) => {
 		const { startSeconds: start, endSeconds: requestedEnd, modalities, frames } = request;
 		if (!Number.isFinite(start) || !Number.isFinite(requestedEnd))
