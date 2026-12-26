@@ -931,7 +931,10 @@ describe("autorouting preflight contract", () => {
 		expect(rename.stagingTree).toBe("[]");
 		expect(rename.agentUris).toEqual(["agent://0"]);
 
-		expect(rename.failedSnapshots[0]?.after).toEqual(rename.failedSnapshots[0]?.before);
+		const { before: prior, after } = rename.failedSnapshots[0];
+		// A failed transcript rename withdraws the payload but never reissues its reserved ID.
+		const entries: string[] = JSON.parse(prior.artifactTree);
+		expect(after).toEqual({ ...prior, artifactTree: JSON.stringify([...entries, ".artifact-id-1\0"].sort()) });
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-reservation-failure-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");

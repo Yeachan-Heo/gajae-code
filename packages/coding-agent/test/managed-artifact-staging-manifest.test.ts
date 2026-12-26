@@ -98,7 +98,7 @@ for (const managed of [true, false]) {
 			expect(await fs.lstat(staged.dir).catch(error => error.code)).toBe("ENOENT");
 		});
 
-		it("fails if a listed file disappears before publication and releases its ID", async () => {
+		it("fails if a listed file disappears before publication and keeps its ID claimed", async () => {
 			const { parent, attempt, attemptId } = await fixture(managed);
 			const staged = attempt();
 			const id = await staged.save("candidate", "bash");
@@ -107,7 +107,7 @@ for (const managed of [true, false]) {
 					beforePublish: () => fs.unlink(path.join(staged.dir, `${id}.bash.log`)),
 				}),
 			).rejects.toThrow(managed ? "staged_artifact_missing" : "ENOENT");
-			expect(await parent.save("next", "read")).toBe("0");
+			expect(await parent.save("next", "read")).toBe("1");
 		});
 
 		it("preserves named subagent output while remapping numeric logs", async () => {
@@ -146,8 +146,8 @@ it("publishes one managed file before reading the next and rolls it back on read
 		// Native cleanup can retain a private quarantine. Neither published name may remain visible.
 		expect(await Bun.file(path.join(root, "0.bash.log")).exists()).toBe(false);
 		expect(await Bun.file(path.join(root, "1.read.log")).exists()).toBe(false);
-		expect(await parent.save("next", "read")).toBe("0");
-		expect(await parent.readRange("0")).toBe("next");
+		expect(await parent.save("next", "read")).toBe("2");
+		expect(await parent.readRange("2")).toBe("next");
 	} finally {
 		spy.mockRestore();
 	}
