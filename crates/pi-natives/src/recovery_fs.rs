@@ -6854,7 +6854,9 @@ mod tests {
 		assert_eq!(current.size, identity.size);
 		assert_eq!(current.mtime_ns, identity.mtime_ns);
 		assert_eq!(digest_hex(&retained).expect("hash retained source"), file_digest(contents));
-		assert_eq!(fs::read_dir(&temporary.0).expect("list root").count(), 1);
+		let recovery = temporary.0.join(".gjc-recovery");
+		assert_eq!(fs::read_dir(recovery).expect("list recovery").count(), 0);
+		assert_eq!(fs::read_dir(&temporary.0).expect("list root").count(), 2);
 	}
 
 	/// Opt-in companion to the publish case: detaching must survive the same
