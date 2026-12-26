@@ -122,6 +122,8 @@ export interface SdkSelectModelInput {
 	provider: string;
 	modelId: string;
 	scope: SdkPreferenceSelectionScope;
+	/** Keep durable global profile ownership and shared Settings/registry roles while recording a session-local default. */
+	preserveGlobalProfile?: boolean;
 }
 export interface SdkSelectProfileInput {
 	name: string;
@@ -595,10 +597,16 @@ export class SdkPreferenceControls {
 
 	async selectModel(input: SdkSelectModelInput): Promise<SdkSelectModelResult> {
 		const value = record(input);
-		exactKeys(value, ["provider", "modelId", "scope"]);
+		for (const key of Object.keys(value)) {
+			if (key !== "provider" && key !== "modelId" && key !== "scope" && key !== "preserveGlobalProfile") invalid();
+		}
 		const provider = identity(value.provider);
 		const modelId = identity(value.modelId);
 		const scope = selectionScope(value.scope);
+		const rawPreserveGlobalProfile = value.preserveGlobalProfile;
+		if (rawPreserveGlobalProfile !== undefined && typeof rawPreserveGlobalProfile !== "boolean") invalid();
+		if (rawPreserveGlobalProfile !== undefined && scope === "global") invalid();
+		const preserveGlobalProfile = rawPreserveGlobalProfile === true;
 		return this.#mutate(async () => {
 			if (scope === "global") this.#requirePersistence();
 			const revision = this.#session.getUserModelSelectionRevision();
@@ -615,6 +623,7 @@ export class SdkPreferenceControls {
 						await this.#session.setModelTemporary(model, undefined, {
 							persistAsSessionDefault: true,
 							cause: "user-selection",
+							...(preserveGlobalProfile ? { preserveGlobalProfile: true } : {}),
 							shouldMutate: () => {
 								this.#assertRevision(revision);
 								return true;
@@ -628,8 +637,10 @@ export class SdkPreferenceControls {
 				throw error;
 			}
 			const after = readDurableModelProfileOwnership(this.#settings);
+			const durableSelection = scope === "global" || !preserveGlobalProfile;
 			const persisted =
-				scope === "global" || (this.#settings.canPersistDurableConfig() && after.version !== before.version);
+				scope === "global" ||
+				(!preserveGlobalProfile && this.#settings.canPersistDurableConfig() && after.version !== before.version);
 			const applied =
 				this.#sameIdentity() && this.#session.model?.provider === provider && this.#session.model.id === modelId;
 			return {
@@ -639,7 +650,7 @@ export class SdkPreferenceControls {
 				durability: persisted ? "persisted" : "session",
 				applied,
 				application: applied ? "session" : "committed-unapplied",
-				...(after.version !== before.version ? { committedVersion: after.version } : {}),
+				...(durableSelection && after.version !== before.version ? { committedVersion: after.version } : {}),
 			};
 		});
 	}
@@ -658,10 +669,13 @@ export class SdkPreferenceControls {
 		if (error instanceof ModelProfileApplyCommittedError)
 			return {
 				scope,
-				durability: this.#settings.canPersistDurableConfig() ? "persisted" : "session",
+				durability:
+					error.committedVersion !== undefined && this.#settings.canPersistDurableConfig()
+						? "persisted"
+						: "session",
 				applied: false,
 				application: "committed-unapplied",
-				committedVersion: error.committedVersion,
+				...(error.committedVersion !== undefined ? { committedVersion: error.committedVersion } : {}),
 			};
 		if (error instanceof DefaultModelSelectionRecoveryError)
 			return {

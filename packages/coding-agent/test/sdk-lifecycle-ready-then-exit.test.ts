@@ -274,7 +274,10 @@ test("win32 production host exit after ready is ready_then_exited, not spawn_fai
 	setLifecycleHostPlatformForTest("win32");
 	try {
 		await broker.start();
-		const input = { cwd, readinessTimeoutMs: 30_000 };
+		// Windows cold host startup can exceed 30s under scanner/FS load. Keep the
+		// readiness deadline strictly below the outer test timeout so a real cutoff
+		// surfaces as readiness_timeout instead of an anonymous test timeout.
+		const input = { cwd, readinessTimeoutMs: 60_000 };
 		const response = await broker.handleRequest("session.create", input, "host-exit-after-ready");
 		expect(response.ok).toBe(false);
 		if (response.ok) throw new Error("expected failure");
@@ -292,7 +295,7 @@ test("win32 production host exit after ready is ready_then_exited, not spawn_fai
 		await broker.stop();
 		await fs.rm(root, { recursive: true, force: true });
 	}
-}, 30_000);
+}, 90_000);
 test("win32 host that rejects after ready is ready_then_exited, never spawn_failed via a post-ready receipt", async () => {
 	const { root, cwd, agentDir } = await tempRoot("host-reject-after-ready");
 	const broker = new Broker({ agentDir });
@@ -303,7 +306,7 @@ test("win32 host that rejects after ready is ready_then_exited, never spawn_fail
 	setLifecycleHostPlatformForTest("win32");
 	try {
 		await broker.start();
-		const input = { cwd, readinessTimeoutMs: 30_000 };
+		const input = { cwd, readinessTimeoutMs: 60_000 };
 		const response = await broker.handleRequest("session.create", input, "host-reject-after-ready");
 		expect(response.ok).toBe(false);
 		if (response.ok) throw new Error("expected failure");
@@ -324,7 +327,7 @@ test("win32 host that rejects after ready is ready_then_exited, never spawn_fail
 		await broker.stop();
 		await fs.rm(root, { recursive: true, force: true });
 	}
-}, 30_000);
+}, 90_000);
 
 test("win32 corrupt endpoint after ready is endpoint_unreadable, never ready_then_exited or spawn_failed", async () => {
 	const { root, cwd, agentDir } = await tempRoot("corrupt-endpoint");

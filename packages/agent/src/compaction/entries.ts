@@ -130,6 +130,8 @@ export interface ConfiguredModelChainEntry extends SessionEntryBase {
 	explicitHead: boolean;
 	/** Whether this entry removes the configured chain for its role. */
 	cleared?: boolean;
+	/** Effective thinking level committed alongside a staged model selection. */
+	selectionThinkingLevel?: string | null;
 }
 
 export interface CustomCompactionSessionEntries {}

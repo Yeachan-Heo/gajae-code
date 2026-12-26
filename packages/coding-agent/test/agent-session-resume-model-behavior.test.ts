@@ -267,8 +267,131 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(sessionFile)).toBe(true);
 		expect(session.model?.id).toBe(sonnet.id);
 		expect(session.getActiveModelProfile()).toBeUndefined();
-		expect(settings.getOverride("modelRoles")).toEqual({ default: `${sonnet.provider}/${sonnet.id}` });
+		expect(settings.getOverride("modelRoles")).toEqual({});
+		expect(settings.get("modelRoles")).toEqual({ default: `${sonnet.provider}/${sonnet.id}` });
 		expect(settings.getOverride("task.agentModelOverrides")).toEqual({});
+		expect(settings.get("task.agentModelOverrides")?.executor).toBeUndefined();
+
+		// A later durable default change must win instead of being shadowed by the
+		// cleaned-up profile's former runtime value.
+		settings.setGlobalModelRole("default", `${opus.provider}/${opus.id}`);
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.model?.id).toBe(opus.id);
+	});
+
+	it("keeps durable roles and existing durable agent overrides responsive after cross-file profile cleanup", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const sonnetSelector = `${sonnet.provider}/${sonnet.id}`;
+		const opusSelector = `${opus.provider}/${opus.id}`;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"modelProfile.default": "opus-codex",
+			"session.resumeModelBehavior": "useCurrentDefault",
+			modelRoles: { image: sonnetSelector, reviewer: sonnetSelector },
+			"task.agentModelOverrides": { executor: sonnetSelector, critic: sonnetSelector },
+		});
+		const sessionFile = await createPersistedTarget(sonnet, settings);
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		// The profile installs `image` and `executor` over durable baselines, while
+		// `reviewer` and `critic` are durable keys it never installed.
+		settings.override("modelRoles", { default: opusSelector, image: opusSelector });
+		settings.override("task.agentModelOverrides", { executor: opusSelector });
+		session.setActiveModelProfile("codex-medium");
+		session.noteProfileInstalledOverrides(["default", "image"], ["executor"], sonnet);
+
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(settings.getOverride("modelRoles")).toEqual({});
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual({});
+		expect(settings.get("modelRoles").reviewer).toBe(sonnetSelector);
+		expect(settings.get("modelRoles").image).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").executor).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").critic).toBe(sonnetSelector);
+
+		// Later durable edits must not be shadowed by stale profile runtime values.
+		settings.setGlobalModelRole("reviewer", opusSelector);
+		settings.setGlobalModelRole("image", opusSelector);
+		settings.set("task.agentModelOverrides", { executor: opusSelector, critic: opusSelector });
+		expect(settings.get("modelRoles").reviewer).toBe(opusSelector);
+		expect(settings.get("modelRoles").image).toBe(opusSelector);
+		expect(session.resolveRoleModelWithThinking("reviewer").model?.id).toBe(opus.id);
+		expect(settings.get("task.agentModelOverrides").executor).toBe(opusSelector);
+		expect(settings.get("task.agentModelOverrides").critic).toBe(opusSelector);
+		expect(session.getAgentModelOverrides()).toEqual({ executor: opusSelector, critic: opusSelector });
+	});
+
+	it("preserves runtime and registry-owned role layers across cross-file profile cleanup", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const sonnetSelector = `${sonnet.provider}/${sonnet.id}`;
+		const opusSelector = `${opus.provider}/${opus.id}`;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"modelProfile.default": "opus-codex",
+			"session.resumeModelBehavior": "useCurrentDefault",
+			modelRoles: { summarizer: sonnetSelector },
+			"task.agentModelOverrides": { planner: sonnetSelector },
+		});
+		const sessionFile = await createPersistedTarget(sonnet, settings);
+		vi.spyOn(modelRegistry, "getConfiguredModelBindings").mockReturnValue({
+			modelRoles: { image: opusSelector },
+			agentModelOverrides: { architect: opusSelector },
+		});
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		settings.override("modelRoles", {
+			default: opusSelector,
+			designer: opusSelector,
+			image: opusSelector,
+			reviewer: sonnetSelector,
+		});
+		settings.override("task.agentModelOverrides", {
+			executor: opusSelector,
+			architect: opusSelector,
+			critic: sonnetSelector,
+		});
+		session.setActiveModelProfile("codex-medium");
+		session.noteProfileInstalledOverrides(["default", "designer", "image"], ["executor", "architect"], sonnet, {
+			modelRoles: { designer: sonnetSelector },
+			agentModelOverrides: { executor: sonnetSelector },
+		});
+
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(settings.getOverride("modelRoles")).toEqual({
+			designer: sonnetSelector,
+			image: opusSelector,
+			reviewer: sonnetSelector,
+		});
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual({
+			executor: sonnetSelector,
+			architect: opusSelector,
+			critic: sonnetSelector,
+		});
+		expect(settings.get("modelRoles").summarizer).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").planner).toBe(sonnetSelector);
+
+		// Runtime and registry-owned layers stay authoritative, while durable-only
+		// keys continue to follow later durable edits.
+		settings.setGlobalModelRole("summarizer", opusSelector);
+		settings.setGlobalModelRole("designer", opusSelector);
+		settings.set("task.agentModelOverrides", { planner: opusSelector, executor: opusSelector });
+		expect(settings.get("modelRoles").summarizer).toBe(opusSelector);
+		expect(settings.get("modelRoles").designer).toBe(sonnetSelector);
+		expect(settings.get("task.agentModelOverrides").planner).toBe(opusSelector);
+		expect(settings.get("task.agentModelOverrides").executor).toBe(sonnetSelector);
 	});
 
 	it("clears a saved profile marker when its runtime layer is removed during cross-file resume", async () => {
@@ -325,6 +448,44 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		session.noteProfileInstalledOverrides(["default", "planner"], ["executor"], sonnet);
 
 		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.getActiveModelProfile()).toBe("opus-codex");
+		expect(settings.getOverride("modelRoles")).toEqual(modelRoles);
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual(agentModelOverrides);
+	});
+
+	it("retains a matching durable profile's runtime role layer across a preserved-selection cross-file resume", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const sonnetSelector = `${sonnet.provider}/${sonnet.id}`;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"modelProfile.default": "opus-codex",
+			"session.resumeModelBehavior": "keepSessionModel",
+		});
+		const sessionFile = await createPersistedTarget(sonnet, settings);
+		targetSession!.setConfiguredModelChain(
+			"default",
+			[sonnetSelector],
+			"model_selection",
+			"session-local-preserved-global-profile",
+		);
+		await targetSession!.sessionManager.ensureOnDisk();
+		await targetSession!.sessionManager.flush();
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+		const modelRoles = { default: sonnetSelector, planner: `${opus.provider}/${opus.id}` };
+		const agentModelOverrides = { executor: `${opus.provider}/${opus.id}` };
+		settings.override("modelRoles", modelRoles);
+		settings.override("task.agentModelOverrides", agentModelOverrides);
+		session.setActiveModelProfile("opus-codex");
+		session.noteProfileInstalledOverrides(["default", "planner"], ["executor"], sonnet);
+
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.model?.id).toBe(sonnet.id);
 		expect(session.getActiveModelProfile()).toBe("opus-codex");
 		expect(settings.getOverride("modelRoles")).toEqual(modelRoles);
 		expect(settings.getOverride("task.agentModelOverrides")).toEqual(agentModelOverrides);
@@ -771,6 +932,131 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(await session.switchSession(targetFile)).toBe(true);
 		expect(session.model?.id).toBe(opus.id);
 		expect(session.getConfiguredModelChain?.("default")).toEqual([`${opus.provider}/${opus.id}`]);
+	});
+
+	it("restores prior role ownership tokens after a same-valued failed profile rollback and drops session-only roles on the next session", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const sonnetSelector = `${sonnet.provider}/${sonnet.id}`;
+		const opusSelector = `${opus.provider}/${opus.id}`;
+		const ownerProfile: ModelProfileDefinition = {
+			name: "same-value-session-only-role-owner",
+			source: "user",
+			requiredProviders: ["anthropic"],
+			modelMapping: {
+				default: sonnetSelector,
+				executor: sonnetSelector,
+			},
+		};
+		const failingProfile: ModelProfileDefinition = {
+			name: "same-value-failing-refresh-profile",
+			source: "user",
+			requiredProviders: ["anthropic"],
+			modelMapping: {
+				default: opusSelector,
+				executor: sonnetSelector,
+			},
+		};
+		vi.spyOn(modelRegistry, "getModelProfiles").mockReturnValue(
+			new Map([
+				[ownerProfile.name, ownerProfile],
+				[failingProfile.name, failingProfile],
+			]),
+		);
+		vi.spyOn(modelRegistry, "getModelProfile").mockImplementation(name =>
+			name === ownerProfile.name ? ownerProfile : name === failingProfile.name ? failingProfile : undefined,
+		);
+		const settings = Settings.isolated({ "compaction.enabled": false });
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+
+		await session.setDefaultModelProfileForControl(ownerProfile.name, { persistDefault: false });
+		expect(session.getActiveModelProfile()).toBe(ownerProfile.name);
+		const beforeModelRoles = structuredClone(settings.getOverride("modelRoles"));
+		const beforeAgentOverrides = structuredClone(settings.getOverride("task.agentModelOverrides"));
+		expect(session.model?.id).toBe(sonnet.id);
+		expect(beforeAgentOverrides?.executor).toBe(sonnetSelector);
+		const beforeModelRoleEntryRevisions = new Map<string, symbol | undefined>(
+			Object.keys(beforeModelRoles ?? {}).map(
+				role => [role, settings.getOverrideEntryRevision("modelRoles", role)] as const,
+			),
+		);
+		const beforeAgentEntryRevisions = new Map<string, symbol | undefined>(
+			Object.keys(beforeAgentOverrides ?? {}).map(
+				role => [role, settings.getOverrideEntryRevision("task.agentModelOverrides", role)] as const,
+			),
+		);
+
+		vi.spyOn(session, "finishPreparedProfileModelSelection").mockRejectedValueOnce(
+			new Error("strict refresh failed"),
+		);
+		await expect(
+			session.setDefaultModelProfileForControl(failingProfile.name, { persistDefault: false }),
+		).rejects.toThrow("strict refresh failed");
+
+		expect(session.getActiveModelProfile()).toBe(ownerProfile.name);
+		expect(settings.getOverride("modelRoles")).toEqual(beforeModelRoles);
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual(beforeAgentOverrides);
+		for (const [role, revision] of beforeModelRoleEntryRevisions) {
+			expect(settings.getOverrideEntryRevision("modelRoles", role)).toBe(revision);
+		}
+		for (const [role, revision] of beforeAgentEntryRevisions) {
+			expect(settings.getOverrideEntryRevision("task.agentModelOverrides", role)).toBe(revision);
+		}
+
+		expect(await session.newSession()).toBe(true);
+		expect(settings.getOverride("modelRoles")?.default).toBeUndefined();
+		expect(settings.get("modelRoles").default).toBeUndefined();
+		expect(settings.getOverride("task.agentModelOverrides")?.executor).toBeUndefined();
+		expect(settings.get("task.agentModelOverrides").executor).toBeUndefined();
+	});
+
+	it("keeps sibling role entry tokens when cross-file resume cleanup drops a session-only profile", async () => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const sonnetSelector = `${sonnet.provider}/${sonnet.id}`;
+		const opusSelector = `${opus.provider}/${opus.id}`;
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"modelProfile.default": "opus-codex",
+			"session.resumeModelBehavior": "useCurrentDefault",
+		});
+		const sessionFile = await createPersistedTarget(sonnet, settings);
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model: sonnet, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+		});
+		settings.override(
+			"modelRoles",
+			{ default: sonnetSelector, reviewer: opusSelector },
+			Symbol("profile-role-revision"),
+			{ claimedKeys: ["default"] },
+		);
+		settings.override(
+			"task.agentModelOverrides",
+			{ executor: sonnetSelector, planner: opusSelector },
+			Symbol("profile-agent-revision"),
+			{ claimedKeys: ["executor"] },
+		);
+		const reviewerRevision = settings.getOverrideEntryRevision("modelRoles", "reviewer");
+		const plannerRevision = settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+		expect(reviewerRevision).toBeDefined();
+		expect(plannerRevision).toBeDefined();
+		session.setActiveModelProfile("codex-medium");
+		session.noteProfileInstalledOverrides(["default"], ["executor"], sonnet);
+
+		expect(await session.switchSession(sessionFile)).toBe(true);
+		expect(session.getActiveModelProfile()).toBeUndefined();
+		expect(settings.getOverride("modelRoles")).toEqual({ reviewer: opusSelector });
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual({ planner: opusSelector });
+		expect(settings.getOverrideEntryRevision("modelRoles", "reviewer")).toBe(reviewerRevision);
+		expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(plannerRevision);
 	});
 
 	it("does not recover materialization evidence from a copied session file", async () => {
