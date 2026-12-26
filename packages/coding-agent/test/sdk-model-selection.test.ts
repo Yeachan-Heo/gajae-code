@@ -2478,13 +2478,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		// `pin`: AUTO-pin each provider in the commit scope; `keyless`: `auth: none`, no stored key.
 		let fixtureAuth = { pin: true, keyless: false };
 
-		function writeProviders(hosts: Record<string, string>, sameMtime = false): void {
+		function writeProviders(hosts: Record<string, string>, sameMtime = false, api = "openai-responses"): void {
 			const providers = Object.fromEntries(
 				Object.entries(hosts).map(([provider, host]) => [
 					provider,
 					{
 						baseUrl: `https://${host}`,
-						api: "openai-responses",
+						api,
 						discovery: { type: "openai-models-list" },
 						...(fixtureAuth.keyless ? { auth: "none" } : {}),
 					},
@@ -2533,10 +2533,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 
 		/** A provider-setup commit: the reload takes its queue slot, then models.yml is replaced and the write completes. */
-		function queueCommit(hosts: Record<string, string>, sameMtime = false): Promise<void> {
+		function queueCommit(hosts: Record<string, string>, sameMtime = false, api = "openai-responses"): Promise<void> {
 			const written = Promise.withResolvers<void>();
 			const reload = modelRegistry.refresh("offline", commitScope, written.promise);
-			writeProviders(hosts, sameMtime);
+			writeProviders(hosts, sameMtime, api);
 			written.resolve();
 			return reload;
 		}
@@ -2956,6 +2956,44 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}
 			});
 
+		test("a shared registry keeps a verified saved-chain successor after a commit without mutating itself", async () => {
+			const DROPPED = "dropped.commit.example.test";
+			const KEPT = "kept.commit.example.test";
+			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT });
+			using hosts = recordHosts(host => (host === DROPPED ? ["other-model"] : [commitModel]));
+			await modelRegistry.refreshProvider("fixture-commit-a", "online", commitScope);
+			await modelRegistry.refreshProvider("fixture-commit-b", "online", commitScope);
+			using invalidate = vi.spyOn(modelRegistry, "invalidateUnscopedSavedModels");
+			using refresh = vi.spyOn(modelRegistry, "refreshProvider");
+			using reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore");
+			let commit: Promise<void> | undefined;
+			const { session } = await createAgentSession({
+				...sharedRegistrySessionOptions(
+					commitSession(`fixture-commit-a/${commitModel}`, `fixture-commit-b/${commitModel}`),
+				),
+				extensions: [
+					async () => {
+						commit = queueCommit({ "fixture-commit-a": DROPPED, "fixture-commit-b": KEPT });
+						hosts.held = true;
+						await commit;
+					},
+				],
+			});
+			try {
+				expect(commit).toBeDefined();
+				await commit;
+				expect(session.model?.provider).toBe("fixture-commit-b");
+				expect(session.model?.id).toBe(commitModel);
+				expect(session.model?.baseUrl).toContain(KEPT);
+				expect(hosts.afterHold).toEqual([]);
+				expect(invalidate).not.toHaveBeenCalled();
+				expect(refresh).not.toHaveBeenCalled();
+				expect(reserve).not.toHaveBeenCalled();
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		test("an extension-time commit whose reload fails rejects startup without OLD discovery", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			using hosts = recordHosts();
@@ -3352,6 +3390,42 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			} finally {
 				await session.dispose();
 			}
+		});
+
+		test("a late recovery keeps failing when the same provider/id changes API across a commit", async () => {
+			const profileName = "fixture-late-recovery-api-change-profile";
+			await seedProviders({ "fixture-commit": OLD });
+			using hosts = recordHosts(() => [commitModel]);
+			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
+			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
+				const next = new Map(profiles());
+				next.set(profileName, {
+					name: profileName,
+					source: "user",
+					requiredProviders: [],
+					modelMapping: { default: `fixture-commit/${commitModel}` },
+				});
+				return next;
+			});
+			let commit: Promise<void> | undefined;
+			const error = await startupError({
+				...commitSessionOptions(
+					commitSession("fixture-commit/missing-model"),
+					Settings.isolated({ "modelProfile.default": profileName }),
+				),
+				extensions: [
+					async () => {
+						commit = queueCommit({ "fixture-commit": NEW }, false, "openai-completions");
+						hosts.held = true;
+						await commit;
+						await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+					},
+				],
+			});
+			expect(commit).toBeDefined();
+			await commit;
+			expect(error.message).toContain(`Model fixture-commit/${commitModel} is no longer available`);
+			expect(hosts.afterHold).not.toContain(OLD);
 		});
 
 		test("a late recovery that swaps in a different fallback after a commit fails closed", async () => {

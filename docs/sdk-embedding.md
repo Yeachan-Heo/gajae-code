@@ -445,12 +445,20 @@ after such a commit (settings fallback, recovery, or first-available fallback) f
 startup instead. If no model is selected at all, such as when an unavailable saved
 credential pin leaves the session model-less with its re-pin diagnostic, startup still
 returns that model-less session instead of failing. A commit queued after the model was
-already selected — for example
-during extension loading after a settings fallback — keeps the exact selected
-provider/model and rebinds it to the committed catalog; it never reselects another
-model. A discovered model must also be listed by the provider's current endpoint; if it
-was not, the SDK fetches that provider's catalog once. Startup fails if the model is
-missing, has no current-endpoint listing, is no longer authenticated, or changed API.
+already selected — for example during extension loading after a settings fallback —
+rebinds the exact selected provider/model to the committed catalog, and if that model
+came from the saved chain and the commit removed it, may use a still-valid persisted
+successor from that chain. A successor must match its saved selector, keep an available
+credential pin, authenticate, be listed by the provider's current endpoint, and keep the
+selected model's API. On a caller-owned registry without
+`refreshSavedModelProviders: true`, a commit never triggers cleanup, discovery, or
+provider refresh; only a saved-chain model or successor already available with that
+evidence is kept. A
+discovered model must also be listed by the provider's current endpoint; if it was not,
+the SDK fetches that provider's catalog once only when mutation is allowed. Startup fails
+if the model is missing, has no current-endpoint listing, is no longer authenticated, or
+changed API. A late recovery that re-resolves the same provider/id with a different API
+also fails instead of masking the change.
 Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
 same-scope refresh queued after a commit while they hold it: the commit waits for the
 holder and the refresh waits for the commit.
