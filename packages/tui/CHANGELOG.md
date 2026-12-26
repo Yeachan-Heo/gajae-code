@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Recognize `TERM_PROGRAM=tern` as the kitty-compatible terminal profile in `detectTerminalId` (covering SSH or wrapper environments where `KITTY_WINDOW_ID` is absent) while keeping existing multiplexer and embedder capability guards unchanged.
+
+### Changed
+
+- Allow `Component.renderTranscriptStatus` to return component-owned multi-row previews; unsettled preview boundaries are preserved even when no compact rows are supplied, and empty previews no longer splice away live content.
+
+### Fixed
+
+- Running/unsettled tool cards stay in the live viewport and only settled transcript rows are committed to native scrollback, so tool output that expands past the viewport and then contracts no longer leaves blank spacer rows above the pinned editor with `clearOnShrink` off.
+- Running tool previews are capped to the available transcript rows so transient streaming output cannot cross the scrollback frontier, while `clearOnShrink` remains the opt-in for remaining contraction compaction.
+- Settlement state propagates through transcript containers and wrapper panes so nested live tool components keep the live-tail path active.
+
+## [0.23.4] - 2026-12-20
+
+### Fixed
+
+- A fully stranded contraction after long streaming output no longer leaves the live TUI viewport blank above the pinned editor. The viewport repaints the transcript tail instead of padding to the old frontier, while keeping native scrollback and pre-TUI shell history intact.
+
+## [0.23.3] - 2026-12-19
+
+## [0.23.2] - 2026-12-19
+
+## [0.23.1] - 2026-12-19
+
+### Fixed
+
+- Bound the @ fuzzy walk with a 1500ms timeout to prevent hangs on large repositories (port omp 616669a3c3)
+- Drop Kitty image protocol inside Paseo terminals since their xterm.js renderer doesn't support it (port omp 642aa8a0cc)
+
+- With `clearOnShrink` explicitly enabled, a contracting pinned frame compacts the live viewport instead of leaving frontier spacer rows. This opt-in replay may erase native terminal scrollback, including pre-TUI/shell history that the application cannot reconstruct; the default keeps the committed frontier and may leave cosmetic gaps.
+- Height growth immediately after an opt-in compact replay rebuilds instead of guessing host scrollback pullback. Compact-replay eligibility is cleared on opt-out, manual viewport ownership, transcript replacement, and terminal handoff so a later resize cannot erase intervening shell output.
+
 ## [0.23.0] - 2026-12-15
 
 ### Added

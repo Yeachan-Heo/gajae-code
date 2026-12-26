@@ -560,6 +560,52 @@ describe("Codex inline remote compaction", () => {
 		expect(input.filter(item => item.type === "compaction_trigger")).toHaveLength(1);
 	});
 
+	test("serializes a live provider context with the live system prompt and tools", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "hook summary serialized as user", timestamp: Date.now() },
+					{ role: "user", content: "live user turn", timestamp: Date.now() },
+				],
+				tools: [
+					{
+						name: "live_tool",
+						description: "Live tool",
+						parameters: { type: "object", properties: {} },
+					},
+				],
+			},
+			retainedUserMessages: [{ role: "user", content: "authored user", timestamp: Date.now() }],
+			sessionId: "session-123",
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(body.instructions).toBeUndefined();
+		const input = body.input as Array<Record<string, unknown>>;
+		expect(input[0]).toMatchObject({
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "Live system prompt" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
+		expect(JSON.stringify(input)).toContain("hook summary serialized as user");
+		expect(JSON.stringify(input)).toContain("live user turn");
+		expect(body.tools).toHaveLength(1);
+		expect(body.tools).toEqual([
+			expect.objectContaining({ type: "function", name: "live_tool", description: "Live tool" }),
+		]);
+		expect(input.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(result.replacementHistory).toEqual([
+			{ type: "message", role: "user", content: [{ type: "input_text", text: "authored user" }] },
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+	});
+
 	test("keeps the returned compaction after the user's messages, dropping the rest", async () => {
 		const { result } = await compactOnCodex([
 			userMessage("first ask"),
@@ -582,6 +628,205 @@ describe("Codex inline remote compaction", () => {
 		const kept = result.replacementHistory.filter(item => item.type === "message");
 		expect(kept).toHaveLength(1);
 		expect(JSON.stringify(kept[0])).toContain("new ");
+	});
+
+	test("deduplicates retained user messages by turn identity across previous replacement history", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "shared request", timestamp: Date.now() },
+					{ role: "user", content: "new request", timestamp: Date.now() },
+				],
+			},
+			retainedUserMessages: [
+				{ role: "user", content: "shared request", timestamp: Date.now() },
+				{ role: "user", content: "new request", timestamp: Date.now() },
+			],
+			retainedUserTurnIds: ["turn-shared", "turn-new"],
+			previousReplacementHistory: [userMessage("shared request")],
+			previousReplacementHistoryEntryIds: ["turn-shared"],
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(result.replacementHistory).toEqual([
+			userMessage("shared request"),
+			userMessage("new request"),
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-shared", "turn-new", null]);
+	});
+
+	test("preserves distinct repeated user turns with identical content", async () => {
+		let body: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [
+					{ role: "user", content: "Use Rust", timestamp: Date.now() },
+					{ role: "user", content: "Use Python", timestamp: Date.now() },
+				],
+			},
+			retainedUserMessages: [
+				{ role: "user", content: "Use Rust", timestamp: Date.now() },
+				{ role: "user", content: "Use Python", timestamp: Date.now() },
+			],
+			retainedUserTurnIds: ["turn-rust", "turn-python-new"],
+			previousReplacementHistory: [userMessage("Use Python")],
+			previousReplacementHistoryEntryIds: ["turn-python-old"],
+		});
+		if (!body) throw new Error("compaction request was not sent");
+		expect(result.replacementHistory).toEqual([
+			userMessage("Use Python"),
+			userMessage("Use Rust"),
+			userMessage("Use Python"),
+			result.compactionItem as unknown as Record<string, unknown>,
+		]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-python-old", "turn-rust", "turn-python-new", null]);
+	});
+
+	test("bounds retained-user alignment for large histories without losing repeated-turn order", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const count = 510;
+		const messages = Array.from({ length: count }, (_, index) => ({
+			role: "user" as const,
+			content: "repeat",
+			timestamp: index + 1,
+		}));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: { systemPrompt: ["Live system prompt"], messages },
+			retainedUserMessages: messages,
+			retainedUserTurnIds: messages.map((_, index) => `turn-${index}`),
+		});
+		expect(result.retainedUserEntryIds).toEqual([...messages.map((_, index) => `turn-${index}`), null]);
+	});
+
+	test("persists a payload rewrite in replacement history while preserving turn identity", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			},
+			retainedUserMessages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			retainedUserTurnIds: ["turn-secret"],
+			onPayload: payload => {
+				const body = payload as { input: Array<Record<string, unknown>> };
+				return {
+					...body,
+					input: body.input.map(item =>
+						JSON.stringify(item).includes("raw secret")
+							? { ...item, content: [{ type: "input_text", text: "REDACTED" }] }
+							: item,
+					),
+				};
+			},
+		});
+		expect(JSON.stringify(result.replacementHistory)).toContain("REDACTED");
+		expect(JSON.stringify(result.replacementHistory)).not.toContain("raw secret");
+		expect(result.retainedUserEntryIds).toEqual(["turn-secret", null]);
+	});
+
+	test("snapshots the original input before an in-place payload hook redaction", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			},
+			retainedUserMessages: [{ role: "user", content: "raw secret", timestamp: Date.now() }],
+			retainedUserTurnIds: ["turn-secret"],
+			onPayload: payload => {
+				const body = payload as { input: Array<Record<string, unknown>> };
+				for (const item of body.input) {
+					if (JSON.stringify(item).includes("raw secret")) {
+						item.content = [{ type: "input_text", text: "REDACTED" }];
+					}
+				}
+				return undefined;
+			},
+		});
+		expect(JSON.stringify(result.replacementHistory)).toContain("REDACTED");
+		expect(JSON.stringify(result.replacementHistory)).not.toContain("raw secret");
+		expect(result.retainedUserEntryIds).toEqual(["turn-secret", null]);
+	});
+
+	test("fails closed when a legacy in-place payload hook removes a retained user turn", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				},
+				retainedUserMessages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				retainedUserTurnIds: ["turn-1"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					const index = body.input.findIndex(item => JSON.stringify(item).includes("Turn 1"));
+					if (index >= 0) body.input.splice(index, 1);
+					return undefined;
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
+	});
+
+	test("fails closed when a payload rewrite reorders retained user turns", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [
+						{ role: "user", content: "Turn A", timestamp: 1 },
+						{ role: "user", content: "Turn B", timestamp: 2 },
+					],
+				},
+				retainedUserMessages: [
+					{ role: "user", content: "Turn A", timestamp: 1 },
+					{ role: "user", content: "Turn B", timestamp: 2 },
+				],
+				retainedUserTurnIds: ["turn-a", "turn-b"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					const trigger = body.input.at(-1);
+					const rewritten = body.input
+						.slice(0, -1)
+						.map((item, index) => ({
+							...item,
+							content: [{ type: "input_text", text: `rewritten-${index}` }],
+						}))
+						.reverse();
+					return { ...body, input: trigger ? [...rewritten, trigger] : rewritten };
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
+	});
+
+	test("fails closed when a payload rewrite removes a retained user turn", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		await expect(
+			requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+				providerContext: {
+					systemPrompt: ["Live system prompt"],
+					messages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				},
+				retainedUserMessages: [{ role: "user", content: "Turn 1", timestamp: Date.now() }],
+				retainedUserTurnIds: ["turn-1"],
+				onPayload: payload => {
+					const body = payload as { input: Array<Record<string, unknown>> };
+					return { ...body, input: body.input.filter(item => item.type === "compaction_trigger") };
+				},
+			}),
+		).rejects.toThrow("removed a retained user turn");
 	});
 
 	test("fails when the stream has no compaction item, so local summarization runs", async () => {
