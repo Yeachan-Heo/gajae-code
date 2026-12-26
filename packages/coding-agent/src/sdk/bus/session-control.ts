@@ -4,6 +4,7 @@ import {
 	getCurrentTelegramActivationMarker,
 	isProviderEffectivelyEnabled,
 	type NotificationConfig,
+	type NotificationProvider,
 	resolveGenericNotificationSessionEligibility,
 	resolveGenericNotificationStreamPolicy,
 } from "./config";
@@ -52,6 +53,11 @@ export type NotificationEndpointStartResult = "started" | "already" | "disabled"
  */
 export type TelegramDaemonPreflightResult = "ready" | "pending" | "blocked_identity" | "failed";
 
+/** Selects provider credentials to withhold during a configuration transition. */
+export interface ProviderReplyCredentialSyncOptions {
+	exclude?: NotificationProvider;
+}
+
 /**
  * The endpoint implementation is deliberately injected. The controller owns
  * policy and session-local state while the extension continues to own its
@@ -88,7 +94,11 @@ export interface NotificationSessionRuntime<Context extends NotificationSessionC
 	 * Update the native server's accepted provider reply credentials from the
 	 * authoritative configuration, revoking provenance for removed credentials.
 	 */
-	syncProviderReplyCredentials?(binding: BoundNotificationSession<Context>, cfg: NotificationConfig): void;
+	syncProviderReplyCredentials?(
+		binding: BoundNotificationSession<Context>,
+		cfg: NotificationConfig,
+		options?: ProviderReplyCredentialSyncOptions,
+	): void;
 	/** Enables delivery only after the controller has committed a stable policy. */
 	activate?(binding: BoundNotificationSession<Context>): void;
 }
@@ -290,7 +300,10 @@ export class NotificationSessionController {
 	}
 
 	/** Update the active session endpoint's accepted provider reply credentials from current config. */
-	async syncProviderReplyCredentials<Context extends NotificationSessionContext>(context: Context): Promise<void> {
+	async syncProviderReplyCredentials<Context extends NotificationSessionContext>(
+		context: Context,
+		options?: ProviderReplyCredentialSyncOptions,
+	): Promise<void> {
 		const binding = this.bind(context);
 		try {
 			await this.#enqueue(binding, async () => {
@@ -301,7 +314,7 @@ export class NotificationSessionController {
 					return;
 				}
 				const runtime = this.#runtime as NotificationSessionRuntime<Context> | undefined;
-				runtime?.syncProviderReplyCredentials?.(binding, cfg);
+				runtime?.syncProviderReplyCredentials?.(binding, cfg, options);
 			});
 		} finally {
 			binding.unbind();

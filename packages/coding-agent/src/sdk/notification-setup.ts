@@ -622,6 +622,13 @@ export function createNotificationsEditorOperations(
 			const { token } = prepared;
 			drafts.delete(draft);
 			try {
+				const controller = ctx.session.notificationSessionController;
+				if (controller) {
+					// Revoke destination-bound provider provenance before the durable chat
+					// change commits so an old-chat daemon cannot settle a pending ask in
+					// the interval before reconciliation installs the new credentials.
+					await controller.syncProviderReplyCredentials?.(sessionContext(), { exclude: "telegram" });
+				}
 				const result = await services.saveTelegramInactive({
 					settings: ctx.settings,
 					botToken: token,
@@ -629,7 +636,6 @@ export function createNotificationsEditorOperations(
 				});
 				const failures: string[] = [];
 				let reconciliationFailed = false;
-				const controller = ctx.session.notificationSessionController;
 				if (controller) {
 					try {
 						const reconciliation = await controller.reconcileCurrentSession(sessionContext());

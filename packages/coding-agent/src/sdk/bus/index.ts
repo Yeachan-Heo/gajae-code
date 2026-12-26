@@ -9788,7 +9788,7 @@ export function createNotificationsExtension(
 						settle(settlement: AskSettlement): Promise<AskSettlementResult> {
 							if (settled) return settled;
 							settled = Promise.resolve().then(async () => {
-								if (!pending.humanBlocked || providerReplyAfterDisable()) {
+								if (pending.humanBlocked && providerReplyAfterDisable()) {
 									try {
 										native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");
 									} catch {}
@@ -10696,10 +10696,10 @@ export function createNotificationsExtension(
 			return result.status === "started" || result.status === "already" ? "started" : result.status;
 		},
 		stop: async binding => await stopSession(binding.sessionId, "notifications"),
-		syncProviderReplyCredentials: (binding, cfg) => {
+		syncProviderReplyCredentials: (binding, cfg, options) => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (!runtime || runtime.stopping) return;
-			runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg));
+			runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg, options));
 		},
 		isolateTelegram: async binding => {
 			const runtime = runtimes.get(binding.sessionId);

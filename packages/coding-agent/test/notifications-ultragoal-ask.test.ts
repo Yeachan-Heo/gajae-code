@@ -16,6 +16,7 @@ import {
 	providerHumanReplyCredentials,
 	providerHumanReplyProof,
 	slackProviderHumanReplyCredential,
+	telegramProviderHumanReplyCredential,
 } from "../src/sdk/provider-human-reply";
 import { AskTool } from "../src/tools/ask";
 import { getAskAnswerSource } from "../src/tools/ask-answer-registry";
@@ -219,6 +220,7 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 	process.env.GJC_NOTIFICATIONS = "1";
 	try {
 		const { cwd, sid, token, url } = await setup();
+		const telegramCredential = telegramProviderHumanReplyCredential(PROVIDER_TOKEN, "12345")!;
 		const generic = await connectSocket(url, token, {
 			// A generic token-authorized client may self-assert provider status by
 			// declaring the capability without proving provider provenance.
@@ -226,9 +228,10 @@ test("human-blocked ultragoal ask is delivered to the interactive notification s
 		});
 		const forged = await connectSocket(url, token, {
 			// A proof for another connection must not be accepted on this one.
-			invalidProviderProof: connectionId => providerHumanReplyProof(PROVIDER_TOKEN, token, `${connectionId}:other`),
+			invalidProviderProof: connectionId =>
+				providerHumanReplyProof(telegramCredential, token, `${connectionId}:other`),
 		});
-		const provider = await connectSocket(url, token, { providerCredential: PROVIDER_TOKEN });
+		const provider = await connectSocket(url, token, { providerCredential: telegramCredential });
 		process.env.GJC_SESSION_ID = sid;
 		await createUltragoalPlan({ cwd, brief: "Implement the story" });
 		const classification = await recordUltragoalBlockerClassification({
@@ -558,6 +561,104 @@ test("live Discord credential rotation updates the active session server", async
 		replacement.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
 		const result = await execution;
 		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+	} finally {
+		if (prevSession === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = prevSession;
+		if (prevEnv === undefined) delete process.env.GJC_NOTIFICATIONS;
+		else process.env.GJC_NOTIFICATIONS = prevEnv;
+	}
+}, 20_000);
+
+test("live Telegram destination rotation updates the active session server", async () => {
+	const prevEnv = process.env.GJC_NOTIFICATIONS;
+	const prevSession = process.env.GJC_SESSION_ID;
+	process.env.GJC_NOTIFICATIONS = "1";
+	try {
+		const { cwd, sid, token, url, settings, controller, ctx } = await setup();
+		const oldCredential = telegramProviderHumanReplyCredential(PROVIDER_TOKEN, "12345")!;
+		const newCredential = telegramProviderHumanReplyCredential(PROVIDER_TOKEN, "67890")!;
+		const oldProvider = await connectSocket(url, token, { providerCredential: oldCredential });
+		const { execution, isSettled } = await startHumanBlockedAsk(cwd, sid);
+		const isAsk = (frame: Record<string, unknown>) => frame.type === "action_needed" && frame.kind === "ask";
+		await waitFor(() => oldProvider.frames.some(isAsk), 4000, "telegram human-blocked ask");
+		const action = oldProvider.frames.find(isAsk)!;
+
+		// Changing the configured chat destination must rotate the accepted Telegram
+		// credential even though the bot token is unchanged, revoking old provenance.
+		settings.set("notifications.telegram.chatId", "67890");
+		await controller.syncProviderReplyCredentials(ctx);
+		expect(providerHumanReplyCredentials(getNotificationConfig(settings))).toEqual([newCredential]);
+		const replacement = await connectSocket(url, token, { providerCredential: newCredential });
+		await waitFor(() => replacement.frames.some(isAsk), 4000, "replacement telegram ask delivery");
+		oldProvider.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		await waitFor(
+			() => oldProvider.frames.some(frame => frame.type === "reply_rejected" && frame.reason === "unauthorized"),
+			4000,
+			"rejected old Telegram chat destination",
+		);
+		expect(isSettled()).toBe(false);
+		replacement.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		const result = await execution;
+		expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+	} finally {
+		if (prevSession === undefined) delete process.env.GJC_SESSION_ID;
+		else process.env.GJC_SESSION_ID = prevSession;
+		if (prevEnv === undefined) delete process.env.GJC_NOTIFICATIONS;
+		else process.env.GJC_NOTIFICATIONS = prevEnv;
+	}
+}, 20_000);
+
+test("ordinary interactive ask reply settles as answered over the notification transport", async () => {
+	const prevEnv = process.env.GJC_NOTIFICATIONS;
+	const prevSession = process.env.GJC_SESSION_ID;
+	process.env.GJC_NOTIFICATIONS = "1";
+	try {
+		const { cwd, sid, token, url } = await setup();
+		const remote = await connectSocket(url, token);
+		process.env.GJC_SESSION_ID = sid;
+		const tool = new AskTool({
+			cwd,
+			hasUI: true,
+			getSessionId: () => sid,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+			getAskAnswerSource: () => getAskAnswerSource(sid),
+		} as never);
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async (_prompt: string, _options: string[], dialogOptions?: { signal?: AbortSignal }) =>
+					await new Promise<string | undefined>(resolve => {
+						dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					}),
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+		const execution = tool.execute(
+			"call-ordinary",
+			{
+				questions: [{ id: "choice", question: "Proceed?", options: [{ label: "Yes" }, { label: "No" }] }],
+			},
+			undefined,
+			undefined,
+			context,
+		);
+		const isAsk = (frame: Record<string, unknown>) => frame.type === "action_needed" && frame.kind === "ask";
+		await waitFor(() => remote.frames.some(isAsk), 4000, "ordinary ask action");
+		const action = remote.frames.find(isAsk)!;
+		remote.ws.send(JSON.stringify({ type: "reply", id: action.id, answer: 0, token }));
+		const result = await execution;
+		expect(result.content).toEqual([{ type: "text", text: "User selected: Yes" }]);
+		await waitFor(
+			() => remote.frames.some(frame => frame.type === "action_resolved" && frame.id === action.id),
+			4000,
+			"ordinary ask resolution",
+		);
+		const resolved = remote.frames.find(frame => frame.type === "action_resolved" && frame.id === action.id)!;
+		expect(resolved.answer).toBeDefined();
+		expect(remote.frames.some(frame => frame.type === "reply_rejected")).toBe(false);
 	} finally {
 		if (prevSession === undefined) delete process.env.GJC_SESSION_ID;
 		else process.env.GJC_SESSION_ID = prevSession;
