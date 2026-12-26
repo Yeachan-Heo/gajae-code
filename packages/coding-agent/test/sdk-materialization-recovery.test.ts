@@ -223,20 +223,21 @@ function createTranscriptPathAlias(file: string): { file: string; restoreRealpat
 	const variantBasename = basename === basename.toLowerCase() ? basename.toUpperCase() : basename.toLowerCase();
 	const variant = path.join(directory, variantBasename);
 	if (variant === file) throw new Error("Expected a case-variant transcript path");
-	try {
-		if (fs.realpathSync(variant) === fs.realpathSync(file)) {
-			return { file: variant, restoreRealpath: () => {} };
-		}
-	} catch {}
-	// Case-sensitive hosts hard-link the same transcript under the variant spelling and
-	// make realpath resolve it to the canonical spelling as a case-insensitive host does.
-	fs.linkSync(file, variant);
 	const canonicalFile = fs.realpathSync(file);
-	const originalRealpathSync = fs.realpathSync.bind(fs);
+	try {
+		if (fs.realpathSync(variant) !== canonicalFile) throw new Error("Alias names a different transcript");
+		return { file: variant, restoreRealpath: () => {} };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+	// Model a case-insensitive spelling without replacing the native lookup used by append locks.
+	fs.linkSync(file, variant);
+	const originalRealpathSync = fs.realpathSync;
 	const realpathSpy = vi.spyOn(fs, "realpathSync").mockImplementation(((target: fs.PathLike, options?: unknown) => {
 		if (typeof target === "string" && path.resolve(target) === path.resolve(variant)) return canonicalFile;
 		return options === undefined ? originalRealpathSync(target) : originalRealpathSync(target, options as never);
 	}) as unknown as typeof fs.realpathSync);
+	Object.assign(realpathSpy, { native: originalRealpathSync.native });
 	return { file: variant, restoreRealpath: () => realpathSpy.mockRestore() };
 }
 
