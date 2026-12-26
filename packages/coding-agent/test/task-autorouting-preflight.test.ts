@@ -1232,6 +1232,33 @@ describe("managed staged publication certainty", () => {
 		expect(artifactTree).toContain(Buffer.from("candidate-owned-artifact").toString("base64"));
 	});
 
+	it("does not sweep concurrent recovery files in the shared staging directory", async () => {
+		const ctx = await createHarnessContext(true);
+		const manager = await openStagedCandidate(ctx, "discard-owned");
+		const staging = manager.getArtifactManager();
+		if (!staging) throw new Error("missing staging manager");
+		const peer = path.join(ctx.stagingRoot, "peer.removing");
+		const evidence = path.join(ctx.stagingRoot, ".gjc-remove-peer");
+		const discard = staging.discardAttemptStaging.bind(staging);
+		const spy = spyOn(staging, "discardAttemptStaging").mockImplementation(async () => {
+			await mkdir(peer, { mode: 0o700 });
+			await writeFile(path.join(peer, "log"), "foreign payload", { mode: 0o600 });
+			await writeFile(evidence, "foreign receipt", { mode: 0o600 });
+			return discard();
+		});
+		try {
+			await manager.discardStaged();
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(await readFile(evidence, "utf8")).toBe("foreign receipt");
+			expect(await readFile(path.join(peer, "log"), "utf8")).toBe("foreign payload");
+			expect(await readdir(ctx.stagingRoot)).not.toContain("discard-owned.jsonl");
+		} finally {
+			spy.mockRestore();
+			await manager.close();
+			await ctx.parentManager?.close();
+		}
+	});
+
 	it("fails closed when a second attempt root is adopted over the staged publication", async () => {
 		const ctx = await createHarnessContext(true);
 		const manager = await openStagedCandidate(ctx, "attempt-double-root");
