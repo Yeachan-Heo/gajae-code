@@ -2276,6 +2276,7 @@ export async function compact(
 				: {}),
 			...(summaryOptions.onPayload ? { onPayload: summaryOptions.onPayload } : {}),
 			...(summaryOptions.onProviderDispatch ? { onProviderDispatch: summaryOptions.onProviderDispatch } : {}),
+			...(summaryOptions.turnReasoning ? { turnReasoning: summaryOptions.turnReasoning } : {}),
 		};
 		try {
 			let remote: OpenAiRemoteCompactionResponse | undefined;
