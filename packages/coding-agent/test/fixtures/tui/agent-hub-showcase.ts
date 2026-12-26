@@ -59,6 +59,9 @@ export type AgentHubShowcaseStateId =
 	| "sessions-completed-task"
 	| "sessions-closed-gjc"
 	| "sessions-follow-new-output"
+	| "sessions-print-child"
+	| "sessions-acp-child"
+	| "sessions-nested-owner-closing"
 	| "jobs-failure-latch"
 	| "jobs-list"
 	| "jobs-detail"
@@ -77,7 +80,11 @@ export type AgentHubShowcaseStateId =
 	| "attach-generation-replaced"
 	| "attach-roster"
 	| "attach-read-only-scroll"
-	| "attach-cjk-narrow";
+	| "attach-cjk-narrow"
+	| "attach-print-child"
+	| "attach-acp-child"
+	| "attach-pending-permission"
+	| "attach-capacity-refusal";
 
 export const AGENT_HUB_SHOWCASE_STATE_IDS: readonly AgentHubShowcaseStateId[] = [
 	"sessions-empty",
@@ -96,6 +103,9 @@ export const AGENT_HUB_SHOWCASE_STATE_IDS: readonly AgentHubShowcaseStateId[] = 
 	"sessions-completed-task",
 	"sessions-closed-gjc",
 	"sessions-follow-new-output",
+	"sessions-print-child",
+	"sessions-acp-child",
+	"sessions-nested-owner-closing",
 	"jobs-failure-latch",
 	"jobs-list",
 	"jobs-detail",
@@ -115,6 +125,10 @@ export const AGENT_HUB_SHOWCASE_STATE_IDS: readonly AgentHubShowcaseStateId[] = 
 	"attach-roster",
 	"attach-read-only-scroll",
 	"attach-cjk-narrow",
+	"attach-print-child",
+	"attach-acp-child",
+	"attach-pending-permission",
+	"attach-capacity-refusal",
 ];
 
 export interface AgentHubShowcaseEntry {
@@ -370,7 +384,7 @@ async function flush(rounds = 4): Promise<void> {
 	for (let i = 0; i < rounds; i++) await Bun.sleep(0);
 }
 
-function createBase(cjk = false) {
+function createBase(cjk = false, extraHosted: HostedSpec[] = []) {
 	const registry = new SessionObserverRegistry();
 	const bus = new EventBus();
 	registry.setMainSession();
@@ -447,10 +461,11 @@ function createBase(cjk = false) {
 		{
 			handle: "sync-5",
 			sessionId: "sync-5",
-			label: cjk ? "동기화" : "Sync",
+			label: cjk ? "同步" : "Sync",
 			cwd: "~/repo",
 			behavior: "closing",
 		},
+		...extraHosted,
 	]);
 	const ledger = new IrcObservationLedger();
 	return { registry, bus, hosted, ledger };
@@ -522,7 +537,7 @@ export async function renderAgentHubShowcase(entry: AgentHubShowcaseEntry): Prom
 		const result = await renderScenario(entry);
 		const ansiLines = fitSurface(result.lines, entry.columns, entry.rows);
 		const ansi = `${ansiLines.join("\n")}\n`;
-		const plainLines = ansiLines.map(line => Bun.stripANSI(line));
+		const plainLines = ansiLines.map(line => Bun.stripANSI(line.replaceAll("\x1b_pi:c\x07", "")));
 		const asciiLines = plainLines.map(line => {
 			const ascii = toAsciiNoColor(line);
 			if (visibleWidth(ascii) <= entry.columns) return ascii;
@@ -858,6 +873,51 @@ async function renderScenario(entry: AgentHubShowcaseEntry): Promise<{
 			await wait();
 			return { lines: target.hub.render(entry.columns) };
 		}
+		case "sessions-print-child": {
+			const printBase = createBase(false, [
+				{
+					handle: "print-2",
+					sessionId: "print-child-2",
+					label: "Review · print parent",
+					cwd: "~/repo/print",
+					behavior: "running",
+					entries: [assistantEntry("print-0", "Child activity stays out of clean parent stdout.")],
+				},
+			]);
+			target = createHub(printBase, { id: "print-2", jobs: baseJobsSnapshot() });
+			await wait();
+			return { lines: target.hub.render(entry.columns) };
+		}
+		case "sessions-acp-child": {
+			const acpBase = createBase(false, [
+				{
+					handle: "acp-2",
+					sessionId: "acp-child-2",
+					label: "Review · ACP parent",
+					cwd: "~/repo/acp",
+					behavior: "idle",
+					entries: [assistantEntry("acp-0", "Child activity is namespaced under the parent tool call.")],
+				},
+			]);
+			target = createHub(acpBase, { id: "acp-2", jobs: baseJobsSnapshot() });
+			await wait();
+			return { lines: target.hub.render(entry.columns) };
+		}
+		case "sessions-nested-owner-closing": {
+			const nestedBase = createBase(false, [
+				{
+					handle: "nested-6",
+					sessionId: "nested-owner-6",
+					label: "Nested review · depth 2",
+					cwd: "~/repo/nested",
+					behavior: "closing",
+					entries: [assistantEntry("nested-0", "Nested owner closing; root capacity remains charged.")],
+				},
+			]);
+			target = createHub(nestedBase, { id: "nested-6", jobs: baseJobsSnapshot() });
+			await wait();
+			return { lines: target.hub.render(entry.columns) };
+		}
 		case "jobs-failure-latch": {
 			target = createHub(base, { initial: "Sessions", jobs: baseJobsSnapshot() });
 			return { lines: target.hub.render(entry.columns) };
@@ -1018,6 +1078,66 @@ async function renderScenario(entry: AgentHubShowcaseEntry): Promise<{
 				attach.component.handleInput("g");
 				for (let i = 0; i < 5; i++) attach.component.handleInput("\x1b[6~");
 			} else attach.component.handleInput("G");
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-print-child": {
+			const attach = await createAttachShowcase({
+				label: "Review · print parent",
+				cwd: "~/repo/print-child",
+				entries: [
+					attachMessageEntry("print-0", "user", "Started by a print parent; attach works while it runs."),
+					attachMessageEntry("print-1", "assistant", "Child output stays out of clean parent stdout."),
+				],
+			});
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-acp-child": {
+			const attach = await createAttachShowcase({
+				label: "Review · ACP parent",
+				cwd: "~/repo/acp-child",
+				entries: [
+					attachMessageEntry("acp-0", "user", "Started from a hosted ACP parent session."),
+					attachMessageEntry(
+						"acp-1",
+						"assistant",
+						"Parent host outlives editor disconnect; child remains attachable.",
+					),
+				],
+			});
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-pending-permission": {
+			const attach = await createAttachShowcase({ pending: true, controlMode: true });
+			attach.component.handleInput("p");
+			attach.component.handleInput("2");
+			attach.component.handleInput("\r");
+			await flush(2);
+			const lines = attach.component.render(entry.columns);
+			attach.component.dispose();
+			await attach.attached.stop();
+			return { lines };
+		}
+		case "attach-capacity-refusal": {
+			const attach = await createAttachShowcase({
+				label: "Review · capacity refused",
+				entries: [
+					attachMessageEntry("cap-0", "user", "Spawn another child under this root."),
+					attachMessageEntry(
+						"cap-1",
+						"assistant",
+						"Hosted child cap 4 reached for this root. Close an existing child and wait for confirmed release.",
+					),
+				],
+			});
 			const lines = attach.component.render(entry.columns);
 			attach.component.dispose();
 			await attach.attached.stop();

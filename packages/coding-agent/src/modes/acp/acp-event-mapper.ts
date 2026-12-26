@@ -14,6 +14,7 @@ export type { AgentSessionEvent };
 import { boundAcpFinalText } from "../../sdk/acp/final-text";
 import { resolveToCwd } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/todo-write";
+import { formatAttachCommand } from "../attach-command";
 import type {
 	AgentWireMappableEventPayload,
 	AgentWireTurnStreamCompactMessageUpdateEvent,
@@ -35,6 +36,8 @@ interface AcpEventMapperOptions {
 	 * before emitting `ToolCallLocation` entries.
 	 */
 	cwd?: string;
+	/** ACP host's explicit agent directory so advertised attach commands target the same broker. */
+	agentDir?: string;
 	/** Phase to expose after compaction ends. Prompt-bound compaction resumes responding; idle maintenance returns idle. */
 	compactionEndPhase?: "responding" | "idle";
 }
@@ -185,6 +188,8 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 				intent: event.intent,
 				cwd: options.cwd,
 			});
+			const subsession = subsessionToolMeta(sessionId, event.toolName, event.args, undefined, options.agentDir);
+			if (subsession) return [toSessionNotification(sessionId, withSubsessionMeta(update, subsession))];
 			return [toSessionNotification(sessionId, update)];
 		}
 		case "tool_execution_update": {
@@ -205,7 +210,14 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
-			return [toSessionNotification(sessionId, update)];
+			const subsession = subsessionToolMeta(
+				sessionId,
+				event.toolName,
+				event.args,
+				event.partialResult,
+				options.agentDir,
+			);
+			return [toSessionNotification(sessionId, subsession ? withSubsessionMeta(update, subsession) : update)];
 		}
 		case "tool_execution_end": {
 			const args = getToolExecutionEndArgs(event, options);
@@ -235,7 +247,10 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (locations.length > 0) {
 				update.locations = locations;
 			}
-			const notifications = [toSessionNotification(sessionId, update)];
+			const subsession = subsessionToolMeta(sessionId, event.toolName, args, event.result, options.agentDir);
+			const notifications = [
+				toSessionNotification(sessionId, subsession ? withSubsessionMeta(update, subsession) : update),
+			];
 			const planUpdate = mapTodoWriteResultToPlanUpdate(event);
 			if (planUpdate) {
 				notifications.push(toSessionNotification(sessionId, planUpdate));
@@ -420,6 +435,78 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 function assertNeverAcp(event: never): SessionNotification[] {
 	void (event as AgentSessionEvent);
 	return [];
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function safeSubsessionString(value: unknown, limit = 256): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const sanitized = sanitizeText(value).trim();
+	if (!sanitized) return undefined;
+	return sanitized.length > limit ? sanitized.slice(0, limit) : sanitized;
+}
+
+function subsessionTargetRecord(record: Record<string, unknown>, agentDir?: string): Record<string, unknown> {
+	const childSessionId = safeSubsessionString(record.sessionId);
+	const handle = safeSubsessionString(record.handle);
+	const label = safeSubsessionString(record.label);
+	const hostState = safeSubsessionString(record.hostState, 64);
+	return {
+		...(handle ? { handle } : {}),
+		...(childSessionId ? { childSessionId } : {}),
+		...(childSessionId && hostState === "open" && agentDir
+			? { attachCommand: formatAttachCommand(childSessionId, agentDir) }
+			: {}),
+		...(label ? { label } : {}),
+		...(hostState ? { hostState } : {}),
+	};
+}
+
+function subsessionToolMeta(
+	parentSessionId: string,
+	toolName: string,
+	args: unknown,
+	result: unknown,
+	agentDir?: string,
+): Record<string, unknown> | undefined {
+	if (toolName !== "subsession") return undefined;
+	const input = asPlainRecord(args);
+	const resultRecord = asPlainRecord(result);
+	const output = asPlainRecord(resultRecord?.details) ?? resultRecord;
+	const action = safeSubsessionString(output?.action, 32) ?? safeSubsessionString(input?.action, 32);
+	const meta: Record<string, unknown> = { parentSessionId };
+	if (action) meta.action = action;
+	const target = output ? subsessionTargetRecord(output, agentDir) : {};
+	Object.assign(meta, target);
+	if (!meta.handle) {
+		const handle = safeSubsessionString(input?.handle) ?? safeSubsessionString(output?.handle);
+		if (handle) meta.handle = handle;
+	}
+	const children = Array.isArray(output?.children) ? output.children : undefined;
+	if (children) {
+		const boundedChildren = children
+			.slice(0, 100)
+			.map(asPlainRecord)
+			.filter((child): child is Record<string, unknown> => child !== undefined)
+			.map(child => subsessionTargetRecord(child, agentDir))
+			.filter(child => Object.keys(child).length > 0);
+		if (boundedChildren.length > 0) meta.children = boundedChildren;
+	}
+	const error = asPlainRecord(output?.error);
+	if (error) {
+		const code = safeSubsessionString(error.code, 64);
+		if (code) meta.errorCode = code;
+	}
+	return Object.keys(meta).length > 1 ? meta : undefined;
+}
+
+function withSubsessionMeta(update: SessionUpdate, subsession: Record<string, unknown>): SessionUpdate {
+	const existing = (update as SessionUpdate & { _meta?: Record<string, unknown> })._meta;
+	return { ...update, _meta: { ...(existing ?? {}), gjcSubsession: subsession } };
 }
 
 function mapAssistantMessageUpdate(

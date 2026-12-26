@@ -147,6 +147,8 @@
 		"./session/session-owner-holder.js": null,
 		"./session/session-ownership-mode": null,
 		"./session/session-ownership-mode.js": null,
+		"./session/primary-control-surface": null,
+		"./session/primary-control-surface.js": null,
 		"./extensibility/extensions/function-hooks-internal": null,
 		"./extensibility/extensions/function-hooks-internal.js": null,
 		"./sdk": {

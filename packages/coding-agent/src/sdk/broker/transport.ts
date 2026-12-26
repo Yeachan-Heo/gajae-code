@@ -61,7 +61,9 @@ function tokenMatches(expected: string, actual: string | null): boolean {
 function isInput(value: unknown): value is RequestInput {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-function send(socket: ServerWebSocket<unknown>, frame: Record<string, unknown>): number {
+type BrokerTransportData = { acpParentEnrollment?: boolean };
+type BrokerSocket = ServerWebSocket<BrokerTransportData>;
+function send(socket: BrokerSocket, frame: Record<string, unknown>): number {
 	return socket.send(JSON.stringify(frame));
 }
 
@@ -70,7 +72,7 @@ export type BrokerShutdownSendAction = "wait_for_drain" | "close";
 export function brokerShutdownSendAction(status: number): BrokerShutdownSendAction {
 	return status < 0 ? "wait_for_drain" : "close";
 }
-function sendError(socket: ServerWebSocket<unknown>, id: string | undefined, code: string, message: string): void {
+function sendError(socket: BrokerSocket, id: string | undefined, code: string, message: string): void {
 	send(socket, { type: "broker_response", ...(id === undefined ? {} : { id }), ok: false, error: { code, message } });
 }
 /** Loopback-only WebSocket transport for the agent-global SDK broker. */
@@ -78,11 +80,11 @@ export class BrokerTransport {
 	readonly #broker: Broker;
 	readonly #token: string;
 	readonly #requestedPort: number;
-	#server: Bun.Server<undefined> | null = null;
+	#server: Bun.Server<BrokerTransportData> | null = null;
 	#port = 0;
-	readonly #clients = new Set<ServerWebSocket<unknown>>();
-	readonly #connections = new Map<ServerWebSocket<unknown>, BrokerConnectionIdentity>();
-	readonly #shutdownBackpressured = new WeakSet<ServerWebSocket<unknown>>();
+	readonly #clients = new Set<BrokerSocket>();
+	readonly #connections = new Map<BrokerSocket, BrokerConnectionIdentity>();
+	readonly #shutdownBackpressured = new WeakSet<BrokerSocket>();
 	#shutdownRequested = false;
 	constructor(broker: Broker, token: string, port = 0) {
 		this.#broker = broker;
@@ -108,7 +110,14 @@ export class BrokerTransport {
 					return new Response("Upgrade Required", { status: 426 });
 				if (!tokenMatches(this.#token, url.searchParams.get("token")))
 					return new Response("Unauthorized", { status: 401 });
-				if (!this.#server?.upgrade(request, { data: undefined }))
+				const acpParentEnrollment =
+					url.searchParams.get("acpParentEnrollment") === "1" &&
+					this.#broker.acceptsAcpParentBootstrap(url.searchParams.get("acpBootstrap"));
+				if (
+					!this.#server?.upgrade(request, {
+						data: { acpParentEnrollment },
+					})
+				)
 					return new Response("WebSocket upgrade failed", { status: 400 });
 				return undefined;
 			},
@@ -120,7 +129,14 @@ export class BrokerTransport {
 						socket,
 						this.#broker.parentConnections.open(() => socket.close()),
 					);
-					send(socket, { type: "broker_hello", protocolVersion: PROTOCOL_VERSION });
+					const acpParentCapability = socket.data.acpParentEnrollment
+						? this.#broker.issueAcpParentCapability()
+						: undefined;
+					send(socket, {
+						type: "broker_hello",
+						protocolVersion: PROTOCOL_VERSION,
+						...(acpParentCapability ? { acpParentCapability } : {}),
+					});
 				},
 				close: socket => {
 					const connection = this.#connections.get(socket);
@@ -145,7 +161,7 @@ export class BrokerTransport {
 		this.#connections.clear();
 		if (server) await server.stop(true);
 	}
-	async #handleMessage(socket: ServerWebSocket<unknown>, raw: string | Buffer): Promise<void> {
+	async #handleMessage(socket: BrokerSocket, raw: string | Buffer): Promise<void> {
 		if (this.#shutdownRequested) {
 			sendError(socket, undefined, "unavailable", "broker is shutting down");
 			return;

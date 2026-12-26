@@ -54,7 +54,7 @@ export async function createParentCapabilityGrant(
 	ownerSessionId: string,
 	cwdRoot: string,
 	isCurrent: () => boolean = () => true,
-	getContext?: () => InheritedContext,
+	getContext?: () => InheritedContext | Promise<InheritedContext>,
 ): Promise<ParentCapabilityGrant> {
 	if (ownerSessionId.length === 0 || ownerSessionId.length > 256 || !path.isAbsolute(cwdRoot))
 		throw new Error("Parent enrollment requires a session identity and absolute cwd root.");
@@ -71,11 +71,16 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 	readonly #ownerSessionId: string;
 	readonly #cwdRoot: string;
 	readonly #isCurrent: () => boolean;
-	readonly #getContext: (() => InheritedContext) | undefined;
+	readonly #getContext: (() => InheritedContext | Promise<InheritedContext>) | undefined;
 	readonly epoch = randomBytes(32).toString("base64url");
 	#revoked = false;
 
-	constructor(ownerSessionId: string, cwdRoot: string, isCurrent: () => boolean, getContext?: () => InheritedContext) {
+	constructor(
+		ownerSessionId: string,
+		cwdRoot: string,
+		isCurrent: () => boolean,
+		getContext?: () => InheritedContext | Promise<InheritedContext>,
+	) {
 		this.#ownerSessionId = ownerSessionId;
 		this.#cwdRoot = cwdRoot;
 		this.#isCurrent = isCurrent;
@@ -117,8 +122,11 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 			if (this.#revoked || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative))
 				return denied;
 			if (input.contextRequired === true) {
-				const context = this.#getContext?.();
-				if (!isInheritedContext(context)) return denied;
+				const context = await this.#getContext?.();
+				// Revocation (including a committed CWD move) can land while the
+				// parent-context callback awaits; never return success after it.
+				if (!this.#isCurrent()) this.revoke();
+				if (this.#revoked || !isInheritedContext(context)) return denied;
 				return { ok: true, nonce: input.nonce, epoch: this.epoch, context };
 			}
 			return { ok: true, nonce: input.nonce, epoch: this.epoch };

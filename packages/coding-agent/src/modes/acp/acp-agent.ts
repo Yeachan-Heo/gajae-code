@@ -49,7 +49,7 @@ import {
 } from "../../sdk/acp";
 import { hasAcpFinalTextContent, resolveAcpFinalText } from "../../sdk/acp/final-text";
 import type { SessionLifecycleMcpServer } from "../../sdk/acp/mcp";
-import { readBrokerDiscovery } from "../../sdk/broker/discovery";
+import { readAcpParentBootstrap, readBrokerDiscovery } from "../../sdk/broker/discovery";
 import { ensureBroker } from "../../sdk/broker/ensure";
 import { brokerLockRefusalApiMessage, normalizeBrokerLockRefusalError } from "../../sdk/broker/lock-refusal";
 import { canonicalSessionCwd } from "../../sdk/broker/session-index";
@@ -5439,9 +5439,11 @@ export class AcpAgent implements AcpAgentHandlers {
 				await ensureBroker({ agentDir: this.#agentDir });
 				const discovery = await readSdkBrokerDiscovery(this.#agentDir);
 				if (!discovery) throw new AcpSdkAdapterError("unavailable", "SDK broker discovery is unavailable.");
+				const acpBootstrapToken = await readAcpParentBootstrap(this.#agentDir);
 				this.#brokerEndpoint = { connection: pending, url: discovery.url, token: discovery.token };
 				const client = await SdkClient.connect(discovery.url, discovery.token, {
 					...ACP_SESSION_RECONNECT,
+					...(acpBootstrapToken === null ? {} : { acpParentEnrollment: true, acpBootstrapToken }),
 				});
 				const adapter = new AcpSdkAdapter({ client });
 				adapter.onReconnectFailed(() => {
@@ -6134,6 +6136,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		}
 		const mapperOptions = {
 			cwd: record.cwd,
+			agentDir: this.#agentDir,
 			getToolArgs: (id: string) => record.toolArgs.get(id),
 			getMessageProgress: (message: unknown) => {
 				if (!object(message)) return undefined;
@@ -6999,7 +7002,7 @@ export class AcpAgent implements AcpAgentHandlers {
 					isError: true,
 				} as never,
 				id,
-				{ cwd, getToolArgs: () => tool.args },
+				{ cwd, agentDir: this.#agentDir, getToolArgs: () => tool.args },
 			)) {
 				const record = this.#sessions.get(id);
 				if (!record || record.adapter !== expectedAdapter) return undefined;
@@ -7271,7 +7274,11 @@ export class AcpAgent implements AcpAgentHandlers {
 							isError: message.isError === true,
 						} as never,
 						id,
-						{ cwd: record.cwd, getToolArgs: toolCallId => replayTools.get(toolCallId)?.args },
+						{
+							cwd: record.cwd,
+							agentDir: this.#agentDir,
+							getToolArgs: toolCallId => replayTools.get(toolCallId)?.args,
+						},
 					)) {
 						await this.#publishSessionUpdate(id, notification, adapter);
 					}

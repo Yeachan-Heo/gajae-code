@@ -688,7 +688,14 @@ export class AcpSdkAdapter {
 	async lifecycle(operation: string, input: JsonObject = {}, idempotencyKey?: string): Promise<unknown> {
 		if (!isSessionLifecycleMutationOperation(operation))
 			throw new AcpSdkAdapterError("invalid_input", "ACP lifecycle requests must use a lifecycle operation.");
-		return await this.#lifecycleRequest(operation, input, idempotencyKey);
+		const parentLaunch =
+			operation === "session.create" || operation === "session.fork" || operation === "session.resume";
+		const capability = parentLaunch ? this.#client?.acpParentCapability : undefined;
+		return await this.#lifecycleRequest(
+			operation,
+			capability ? { ...input, acpParentCapability: capability } : input,
+			idempotencyKey,
+		);
 	}
 	async #ephemeralCreateGeneration(options: SdkRequestOptions): Promise<number> {
 		let generation: number | undefined;

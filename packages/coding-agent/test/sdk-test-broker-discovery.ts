@@ -7,6 +7,7 @@ export const testBrokerDiscovery: BrokerDiscovery = {
 	packageGeneration: "test",
 	filtersEmbeddedLaunchEnv: 1,
 	exitReceipts: 1,
+	acpParentEnrollment: 1,
 	subsessions: 1,
 	ownerId: "test-broker",
 	pid: process.pid,

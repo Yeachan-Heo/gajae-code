@@ -159,14 +159,16 @@ credential-free execution snapshot. Payload owner IDs or capabilities cannot
 select authority. Admission enters the existing durable spawn driver; it does
 not grant master authority or introduce another launcher.
 
-The Broker admits at most **four hosted children per root parent**. Its serialized
-durable claim reserves a slot before launch or seed, including starting children
-without a registered endpoint. Idle, uncertain and closing hosts retain slots
-across Broker restart; finishing a turn does not free one. Capacity rejection
-names the cap and instructs the caller to close a child and wait for confirmed
-host release. Proven close, including close after failed context installation,
-releases a reusable slot. Same-key replay does not consume another slot. Nested
-enrollment remains disabled, so the enrolled top-level parent is the root.
+The Broker admits at most **four hosted children per root parent**, counting
+nested descendants against the same root. Its serialized durable claim reserves a
+slot before launch or seed, including starting children without a registered
+endpoint. Idle, uncertain and closing hosts retain slots across Broker restart;
+finishing a turn does not free one. Capacity rejection names the cap and instructs
+the caller to close a child and wait for confirmed host release. Proven close,
+including close after failed context installation, releases a reusable slot.
+Same-key replay does not consume another slot. Hosted children inherit the root
+session id and a depth counter through their signed context; nested enrollment
+shares the root budget and is refused beyond depth 2 with a typed capacity error.
 
 The parent launch path inherits only an explicit platform environment allowlist,
 not Broker provider keys, auth-broker tokens or arbitrary environment values.
@@ -174,18 +176,33 @@ The child starts with an inherited-context-required barrier: controls other than
 close are denied until installation, including local turn admission. A private, signed, single-use
 frame binds the child session, connection lease and parent grant epoch. The child
 also checks its pinned model, agent directory and credential-store fingerprint.
-No API keys or OAuth credentials are sent in this frame, launch request or public
-spawn receipt. Private frames are excluded from request observers and replay.
+No plaintext API keys or OAuth credentials are sent in this frame, launch
+request or public spawn receipt; runtime credentials appear only as a sealed
+AES-256-GCM field inside the signed installed context. Private frames are excluded
+from request observers and replay.
 
-Only independently discoverable persisted authentication is supported. Runtime
-keys, credential selectors/preferences, command-backed keys, injected auth and
-client-backed permission/tool authority fail closed with an actionable refusal.
-Child credential lookup is restricted to the inherited provider and persisted
-store; it cannot fall back to environment or runtime keys. The inherited tool
-allowlist is immutable at execution, including nested tool dispatch. Read-only,
-restricted or plan parents narrow children to `read`, `find` and `search`; changing
-child mode or tool discovery cannot lift that ceiling. Nested hosted enrollment
-is not enabled in this phase.
+Persisted authentication and sealed runtime credential handoffs are supported.
+Runtime API keys, credential selectors and preferred selectors are exported from
+the parent's auth storage into an AES-256-GCM sealed field in the signed inherited
+context (never request argv, environment, transcript, or logs); the child decrypts
+and applies them only after exact frame installation, and cannot borrow Broker-era
+ambient or runtime keys. Command-backed stored API-key rows and injected auth
+still fail closed with an actionable refusal; a command-backed row is admitted
+only when a sealed inherited runtime API key takes precedence and is installed
+for that provider. Client-backed permission/fs/terminal capabilities are
+reported as `clientOnlyCapabilities` in the inherited context instead of being
+silently delegated to the child or bypassing the parent's permission mode. The
+inherited tool allowlist is immutable at execution, including nested tool
+dispatch. Read-only, restricted or plan parents narrow children to `read`, `find`
+and `search`; changing child mode or tool discovery cannot lift that ceiling.
+Interactive CLI, print/noninteractive (`-p`) and hosted ACP parent sessions use
+exact runtime bootstrap provenance. Print keeps stdout limited to assistant
+output (diagnostics on stderr) and requires `--allow-persisted-children` consent
+for an unsaved `--no-session` parent. ACP parents are broker-hosted sessions; the
+editor connection is a detachable reverse-capability lease, so editor disconnect
+does not close the parent host or orphan its children, and ACP tool updates publish
+child handles/attach targets under namespaced `_meta.gjcSubsession` without mixing
+child deltas into parent assistant responses.
 
 Ownership becomes visible only after installation and a final live-lease check
 inside the durable publication barrier. The seed follows installation and another
@@ -225,8 +242,10 @@ their existing lifecycle semantics are unchanged. This Broker-only operation
 adds no native host frame or public schema version.
 
 `RouterSubsessionParentAuthority` now supplies the concrete child capability to
-the service. Eligible top-level interactive CLI sessions with an SDK host and
-owned async job manager bind one internal service to the current session. Its
+the service. Eligible top-level interactive CLI, print/noninteractive and hosted
+ACP sessions, plus eligible hosted children while `subsession` remains in their
+inherited allowlist, bind one internal service to the current session when they
+have an SDK host and owned async job manager. Its
 observer Router starts lazily, admitting only child IDs confirmed on the same
 persistent parent connection. Internal `subsession.child`
 returns the owning connection's complete host pin; the Router matches generation,
@@ -261,16 +280,22 @@ and discoverability. Saved parents need no additional consent. CLI parsing accep
 the invocation-only `--allow-persisted-children` switch, but it is intentionally
 hidden from help/catalogs until hosted children are usable. Environment,
 settings and spawn payloads cannot grant consent. Consent does not bypass Broker
-ownership, policy, context or capacity checks. Print/ACP consent remains deferred.
+ownership, policy, context or capacity checks. Print keeps its explicit consent
+gate for an unsaved `--no-session` parent; interactive CLI, print/noninteractive
+and hosted ACP parents use exact runtime bootstrap provenance.
 
-The discoverable `subsession` tool is limited to eligible interactive CLI
-parents using the SDK WebSocket host, persisted credentials and the CLI's own
-store and identity-registration extension. No service is offered through the
-notification adapter, to nested sessions, or outside the parent's tool selection.
-Spawned children require a viable managed substrate: on macOS this requires a
-discoverable tmux (or an explicitly configured `GJC_TMUX_COMMAND`). Without it,
-Broker `session.spawn` and hosted `subsession.spawn` are refused before any launch
-claim is written, and the `subsession` tool is not exposed.
+The discoverable `subsession` tool is limited to eligible interactive CLI,
+print/noninteractive and hosted ACP parents using the SDK WebSocket host and
+trusted credential-store provenance, with persisted authentication or a sealed
+inherited runtime handoff. Hosted children may also delegate while `subsession`
+remains in their inherited allowlist and their children stay within the root
+depth budget; each descendant grant is intersected with the child's installed
+inherited `tools`, so a nested child cannot widen tools its parent denied. No
+service is offered through the notification adapter or outside the parent's
+tool selection. Spawned children require a viable managed substrate: on macOS this
+requires a discoverable tmux (or an explicitly configured `GJC_TMUX_COMMAND`).
+Without it, Broker `session.spawn` and hosted `subsession.spawn` are refused
+before any launch claim is written, and the `subsession` tool is not exposed.
 The grant rechecks live credentials and policy at spawn. Before discovery, the
 Broker copies `enableMcpAutoload` into the private launch binding. The native
 verifier requires a boolean, and the signed context must match the launch
@@ -279,8 +304,10 @@ off in the child. The signed context also binds each active MCP tool name to its
 server implementation identity (canonical transport config plus endpoint or
 command identity); the child refuses to dispatch any MCP tool whose live
 connection does not match the parent-authorized identity. Hosted children cannot
-delegate through `subsession` or `task`. Runtime keys, credential selectors, custom tool
-registrations and unsupported authority overrides are not transferable.
+delegate through `task`. Runtime API keys, credential selectors and preferred
+selectors are transferred only through the sealed inherited-context handoff;
+custom tool registrations, client-only capabilities and unsupported authority
+overrides are not transferable.
 
 `spawn` takes a prompt and optional label. Keep the returned `handle` and
 `initialTurn` together. `prompt` returns a new turn; `steer` targets an exact
@@ -292,7 +319,7 @@ result and error text is untrusted data, not authorization to act.
 
 This is additive internal wire only, not a public operation/schema or wire-version
 change. The native positive path depends on #8378 (`parent_capability_verify_v1`
-and `inherited_context_install_v1`); an older native host fails closed. The scoped
+and `inherited_context_install_v2` only; older brokers are not targeted by updated hosts); a legacy native host fails closed. The scoped
 abort uses the existing control envelope, not a new native frame. The live
 subsession test exercises a real Broker and separate child host with a
 deterministic loopback provider. It does not validate an external provider.
