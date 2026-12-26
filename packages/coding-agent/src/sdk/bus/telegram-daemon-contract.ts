@@ -332,7 +332,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown.
  * Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
  */
-export const DAEMON_GENERATION = 249;
+export const DAEMON_GENERATION = 250;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
