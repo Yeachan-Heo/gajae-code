@@ -31,6 +31,7 @@ import {
 	publishManagedFileNoReplaceSync,
 	replaceManagedFileSync,
 } from "./internal/managed-session-storage";
+import { classifyNativePublishOutcome } from "./internal/native-publish-outcome";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 
@@ -663,6 +664,7 @@ export class ArtifactManager {
 		// Every issuer must win the same directory name. deriveSubtree alone
 		// would adopt an empty directory created by a concurrent path writer.
 		let issued: NativeDirectoryTreeSnapshot | undefined;
+		let pathRoot: fsSync.BigIntStats | undefined;
 		if (this.#store) {
 			if (fsSync.lstatSync(`${attemptDir}.removing`, { throwIfNoEntry: false }))
 				throw new Error("artifact_attempt_cleanup_pending");
@@ -694,8 +696,18 @@ export class ArtifactManager {
 				throw error;
 			}
 		} else {
-			ensureManagedDirectory(path.dirname(attemptDir));
-			fsSync.mkdirSync(attemptDir, { mode: 0o700 });
+			const parent = path.dirname(attemptDir);
+			ensureManagedDirectory(parent);
+			// Capture authority before exposing the shared name. A failed rename
+			// does not authorize removing either path by name.
+			const temporary = fsSync.mkdtempSync(path.join(parent, ".issuing-"));
+			pathRoot = fsSync.lstatSync(temporary, { bigint: true });
+			if (!pathRoot.isDirectory()) throw new Error("unsafe_staged_artifact");
+			const outcome = classifyNativePublishOutcome(renameNoReplacePath(temporary, attemptDir));
+			if (!outcome.ok)
+				throw new Error(outcome.reason === "destination_exists" ? "destination_conflict" : outcome.reason, {
+					cause: { temporary, outcome },
+				});
 		}
 		const target = this.#store ? this.#store.deriveSubtree(stagingRelativePath) : attemptDir;
 		const staging = new ArtifactManager(target, {
@@ -708,9 +720,10 @@ export class ArtifactManager {
 				const bound = staging.#store.subtreeRootAuthority;
 				if (issued.rootDev !== String(bound.dev) || issued.rootIno !== String(bound.ino))
 					throw new Error("artifact_staging_root_changed");
-			} else {
-				staging.#issuedPathRoot = fsSync.lstatSync(staging.dir, { bigint: true });
-			}
+			} else if (pathRoot) {
+				staging.#issuedPathRoot = pathRoot;
+				staging.#assertPathRoot();
+			} else throw new Error("artifact_staging_root_changed");
 			staging.#dirCreated = true;
 			staging.assertManagedBinding();
 		} catch (error) {
@@ -1012,7 +1025,10 @@ export class ArtifactManager {
 			if (fd !== undefined) {
 				const after = fsSync.fstatSync(fd, { bigint: true });
 				if (after.size !== BigInt(file.size) || after.mtimeNs !== BigInt(file.mtimeNs)) {
-					const recovery = fsSync.openSync(pathname, "wx", 0o600);
+					// A new writer may already own pathname. Secure the late bytes
+					// independently before trying to restore their original name.
+					const retained = path.join(detached, `.recovered-${randomUUID()}`);
+					const recovery = fsSync.openSync(retained, "wx", 0o600);
 					try {
 						const written = await Bun.write(Bun.file(recovery), Bun.file(fd).slice(0, Number(after.size)));
 						if (BigInt(written) !== after.size) throw new Error("artifact_staging_recovery_short_write");
@@ -1020,6 +1036,9 @@ export class ArtifactManager {
 					} finally {
 						fsSync.closeSync(recovery);
 					}
+					const restored = renameNoReplacePath(retained, pathname);
+					if (!restored.ok)
+						throw new Error(`artifact_staging_inventory_changed; recovery: ${retained}`, { cause: restored });
 					throw new Error("artifact_staging_inventory_changed");
 				}
 			}

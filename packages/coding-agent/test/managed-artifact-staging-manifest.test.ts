@@ -255,6 +255,47 @@ for (const managed of [true, false]) {
 	});
 }
 
+it("does not overwrite an empty managed winner during path issuance", async () => {
+	const { attempt, root, attemptId } = await fixture(true);
+	const peer = new ArtifactManager(root);
+	const publish = native.renameNoReplacePath;
+	let winner: ArtifactManager | undefined;
+	const race = vi.spyOn(native, "renameNoReplacePath").mockImplementationOnce((source, destination) => {
+		winner = attempt();
+		return publish(source, destination);
+	});
+	try {
+		expect(() => peer.createAttemptStaging(attemptId)).toThrow("destination_conflict");
+		if (!winner) throw new Error("managed issuer did not run");
+		await winner.replaceNamed("worker.md", "winner");
+		expect(await Bun.file(path.join(winner.dir, "worker.md")).text()).toBe("winner");
+	} finally {
+		race.mockRestore();
+	}
+});
+
+it("rejects a successor installed immediately after path issuance", async () => {
+	const { attempt, root, attemptId } = await fixture(false);
+	const directory = path.join(root, ".staging", attemptId);
+	const publish = native.renameNoReplacePath;
+	const race = vi.spyOn(native, "renameNoReplacePath").mockImplementationOnce((source, destination) => {
+		const result = publish(source, destination);
+		if (result.ok) {
+			fsSync.renameSync(destination, `${destination}.first`);
+			fsSync.mkdirSync(destination, { mode: 0o700 });
+			fsSync.writeFileSync(path.join(destination, "worker.md"), "successor", { mode: 0o600 });
+		}
+		return result;
+	});
+	try {
+		expect(attempt).toThrow("artifact_staging_root_changed");
+		expect(await fs.readdir(`${directory}.first`)).toEqual([]);
+		expect(await Bun.file(path.join(directory, "worker.md")).text()).toBe("successor");
+	} finally {
+		race.mockRestore();
+	}
+});
+
 it("cannot adopt a path issuer that wins between managed probing and creation", async () => {
 	const { parent, attempt, attemptId, root } = await fixture(true);
 	const store = parent.getManagedStore()!;
@@ -388,33 +429,42 @@ it("reports explicit discard failure even on a second call", async () => {
 	}
 });
 
-it.skipIf(process.platform === "win32")(
-	"recovers an append across native unlink from the held descriptor",
-	async () => {
-		const { parent, attempt, attemptId } = await fixture(false);
-		const staged = attempt();
-		await staged.save("original", "bash");
-		const descriptor = fsSync.openSync(path.join(staged.dir, "0.bash.log"), "a");
-		const remove = native.exactUnlinkDirect;
-		let removedFile = "";
-		const race = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((file, expected) => {
-			const result = remove(file, expected);
-			if (file.endsWith("0.bash.log") && result.ok) {
-				removedFile = file;
-				fsSync.writeSync(descriptor, "-late");
+for (const collision of [false, true]) {
+	it.skipIf(process.platform === "win32")(
+		`recovers an append across native unlink (collision=${collision})`,
+		async () => {
+			const { parent, attempt, attemptId } = await fixture(false);
+			const staged = attempt();
+			await staged.save("original", "bash");
+			const descriptor = fsSync.openSync(path.join(staged.dir, "0.bash.log"), "a");
+			const remove = native.exactUnlinkDirect;
+			let removedFile = "";
+			const race = vi.spyOn(native, "exactUnlinkDirect").mockImplementation((file, expected) => {
+				const result = remove(file, expected);
+				if (file.endsWith("0.bash.log") && result.ok) {
+					removedFile = file;
+					fsSync.writeSync(descriptor, "-late");
+					if (collision) fsSync.writeFileSync(file, "successor", { flag: "wx", mode: 0o600 });
+				}
+				return result;
+			});
+			try {
+				await parent.commitAttemptStaging(staged, attemptId);
+				expect(await Bun.file(removedFile).text()).toBe(collision ? "successor" : "original-late");
+				if (collision) {
+					const detached = path.dirname(removedFile);
+					const recovered = (await fs.readdir(detached)).filter(name => name.startsWith(".recovered-"));
+					expect(recovered).toHaveLength(1);
+					expect(await Bun.file(path.join(detached, recovered[0]!)).text()).toBe("original-late");
+				}
+				expect(await parent.readRange("0")).toBe("original");
+			} finally {
+				fsSync.closeSync(descriptor);
+				race.mockRestore();
 			}
-			return result;
-		});
-		try {
-			await parent.commitAttemptStaging(staged, attemptId);
-			expect(await Bun.file(removedFile).text()).toBe("original-late");
-			expect(await parent.readRange("0")).toBe("original");
-		} finally {
-			fsSync.closeSync(descriptor);
-			race.mockRestore();
-		}
-	},
-);
+		},
+	);
+}
 
 it("preserves late descriptor writes while cleaning detached files", async () => {
 	const { parent, attempt, attemptId } = await fixture(false);
