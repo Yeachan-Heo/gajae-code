@@ -7017,8 +7017,14 @@ export class ModelRegistry {
 					return [];
 				}
 			}
+			const copilotSubscriptionAuth =
+				options.providerId === "github-copilot" &&
+				this.authStorage.getEffectiveCredentialType(options.providerId, credentialSessionId, {
+					owner: this.#authStorageConfigOwner,
+				}) === "oauth";
 			const manager = createModelManager({
 				...options,
+				copilotSubscriptionAuth,
 				cacheDbPath: this.#cacheDbPath,
 				get cacheDynamicModelProvenance() {
 					return reusableCacheProvenance === undefined ? cacheDynamicModelProvenance : currentProvenance();
@@ -8642,7 +8648,7 @@ export class ModelRegistry {
 		disabledProviders?: ReadonlySet<string>,
 		credentialSessionId?: string,
 		passiveEnvironment = false,
-		copilotIds = model.provider === "github-copilot" ? this.#copilotAvailableIds(credentialSessionId) : undefined,
+		copilotIds?: ReadonlySet<string> | null,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
 		if (disabled.has(model.provider)) return false;
@@ -8668,20 +8674,30 @@ export class ModelRegistry {
 	#buildCanonicalVariantFilterPlan(options: CanonicalModelQueryOptions | undefined): {
 		candidateKeys: Set<string> | undefined;
 		disabledProviders: ReadonlySet<string> | undefined;
+		copilotIds: ReadonlySet<string> | null | undefined;
 	} {
+		const availableOnly = options?.availableOnly === true;
+		const scope = options?.credentialSessionId ?? options?.sessionId;
 		return {
 			candidateKeys: options?.candidates
 				? new Set(options.candidates.map(candidate => formatCanonicalVariantSelector(candidate)))
 				: undefined,
-			disabledProviders: options?.availableOnly ? getDisabledProviderIdsFromSettings(this.#settings) : undefined,
+			disabledProviders: availableOnly ? getDisabledProviderIdsFromSettings(this.#settings) : undefined,
+			copilotIds: availableOnly ? this.#copilotAvailableIds(scope) : undefined,
 		};
 	}
 
 	#filterCanonicalVariants(
 		record: CanonicalModelRecord,
 		options: CanonicalModelQueryOptions | undefined,
-		plan?: { candidateKeys: Set<string> | undefined; disabledProviders: ReadonlySet<string> | undefined },
+		plan?: {
+			candidateKeys: Set<string> | undefined;
+			disabledProviders: ReadonlySet<string> | undefined;
+			copilotIds: ReadonlySet<string> | null | undefined;
+		},
 	): CanonicalModelVariant[] {
+		const availableOnly = options?.availableOnly === true;
+		const scope = options?.credentialSessionId ?? options?.sessionId;
 		const candidateKeys =
 			plan !== undefined
 				? plan.candidateKeys
@@ -8691,13 +8707,15 @@ export class ModelRegistry {
 		const disabledProviders =
 			plan !== undefined
 				? plan.disabledProviders
-				: options?.availableOnly
+				: availableOnly
 					? getDisabledProviderIdsFromSettings(this.#settings)
 					: undefined;
-		const scope = options?.credentialSessionId ?? options?.sessionId;
+		const copilotIds =
+			plan !== undefined ? plan.copilotIds : availableOnly ? this.#copilotAvailableIds(scope) : undefined;
 		return record.variants.filter(variant => {
 			if (candidateKeys && !candidateKeys.has(variant.selector)) return false;
-			if (options?.availableOnly && !this.#isModelAvailable(variant.model, disabledProviders, scope)) return false;
+			if (availableOnly && !this.#isModelAvailable(variant.model, disabledProviders, scope, false, copilotIds))
+				return false;
 			return true;
 		});
 	}
@@ -8966,11 +8984,13 @@ export class ModelRegistry {
 		const canonicalIndex = this.#canonicalQueryIndex(options);
 		const aliasSelectors = canonicalIndex.aliases.get(normalizedAlias);
 		if (!aliasSelectors || aliasSelectors.length === 0) return undefined;
+		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
+		const copilotIds = this.#copilotAvailableIds(scope);
 
 		const candidateKeys = options?.candidates
 			? new Set(
 					options.candidates
-						.filter(candidate => this.#isModelAvailable(candidate, undefined, scope))
+						.filter(candidate => this.#isModelAvailable(candidate, disabledProviders, scope, false, copilotIds))
 						.map(candidate => formatCanonicalVariantSelector(candidate)),
 				)
 			: undefined;
@@ -8983,7 +9003,7 @@ export class ModelRegistry {
 			const variant = record.variants.find(entry => entry.selector.toLowerCase() === aliasSelector);
 			if (!variant) continue;
 			if (candidateKeys && !candidateKeys.has(variant.selector)) continue;
-			if (!this.#isModelAvailable(variant.model, undefined, scope)) continue;
+			if (!this.#isModelAvailable(variant.model, disabledProviders, scope, false, copilotIds)) continue;
 			eligible.push(variant);
 		}
 		if (eligible.length === 0) return undefined;
@@ -9289,7 +9309,10 @@ export class ModelRegistry {
 		try {
 			const descriptors: ActiveProviderDescriptor[] = [];
 			const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
-			const available = this.#models.filter(model => this.#isModelAvailable(model, disabledProviders));
+			const copilotIds = this.#copilotAvailableIds();
+			const available = this.#models.filter(model =>
+				this.#isModelAvailable(model, disabledProviders, undefined, false, copilotIds),
+			);
 			for (const model of available) {
 				const connectionKind = this.#activeConnectionKind(model);
 				if (connectionKind) descriptors.push({ provider: model.provider, connectionKind });
