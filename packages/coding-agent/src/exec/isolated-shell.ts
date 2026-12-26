@@ -4,7 +4,6 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { ShellRunOptions } from "@gajae-code/natives";
-import { isCompiledBinary } from "@gajae-code/utils/env";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import {
 	BASH_SHELL_WORKER_ARG,
@@ -13,6 +12,7 @@ import {
 	type IsolatedShellOptions,
 	type IsolatedShellRunResult,
 } from "./bash-shell-worker-protocol";
+import { helperArgv } from "./helper-argv";
 
 const CLOSE_TIMEOUT_MS = 1_000;
 const STDERR_LIMIT = 8 * 1024;
@@ -38,23 +38,9 @@ export interface IsolatedShellLifecycle {
 	workerArgv?: string[];
 }
 
-/**
- * The shell worker's command line. The worker starts in the session cwd with an
- * environment already sanitized by {@link projectSafeSpawnEnv}; a source-run worker must
- * not reload a `.env` there, which may have changed since startup (a confined model can
- * write one), nor load a `bunfig.toml` there, whose preload would run before the worker
- * does anything; it reads gjc's empty configuration instead. The compiled binary
- * autoloads neither.
- */
+/** The shell worker's command line. The worker starts in the session cwd. */
 export function isolatedShellWorkerArgv(): string[] {
-	return isCompiledBinary()
-		? [process.execPath, BASH_SHELL_WORKER_ARG]
-		: [
-				process.execPath,
-				"--no-env-file",
-				`--config=${os.devNull}`,
-				path.join(import.meta.dir, "bash-shell-worker-entry.ts"),
-			];
+	return helperArgv(BASH_SHELL_WORKER_ARG, path.join(import.meta.dir, "bash-shell-worker-entry.ts"));
 }
 
 function signalExitCode(signal: NodeJS.Signals): number | undefined {

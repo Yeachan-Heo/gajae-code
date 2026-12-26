@@ -2773,7 +2773,8 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi"
 					],
 					"default": "auto"
 				},
@@ -2803,7 +2804,8 @@
 							"specstream",
 							"sofya",
 							"contextdev",
-							"tinyfish"
+							"tinyfish",
+							"searchapi"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3190,6 +3192,11 @@
 					"type": "boolean",
 					"description": "Load skills from ~/.gjc/agent/skills (and legacy ~/.gjc/skills / <config>/skills). Set to false to ignore user-installed skills while keeping project skills."
 				},
+				"refuseInstallLoaders": {
+					"type": "boolean",
+					"description": "Refuse skills whose frontmatter carries an Action-Required install instruction or whose folder contains a recognizable install-loader script in a runnable JavaScript/TypeScript sidecar (.js, .mjs, .cjs, .jsx, .ts, .mts, .cts, .tsx). Global setting only; set to false to opt out.",
+					"default": true
+				},
 				"enablePiUser": {
 					"type": "boolean"
 				},
@@ -3275,7 +3282,8 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

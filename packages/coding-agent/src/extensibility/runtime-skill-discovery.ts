@@ -16,8 +16,10 @@ import { loadMarketplaceSkills } from "../discovery/claude-plugins";
 import { scanCodexProjectSkills, scanCodexUserSkills } from "../discovery/codex";
 import {
 	compareSkillOrder,
+	createSkillInstallLoaderScanBudget,
 	getAncestorDirs,
 	getUserSkillScanDirs,
+	type SkillInstallLoaderScanBudget,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "../discovery/helpers";
@@ -25,8 +27,7 @@ import {
 	getSkillFilesystemIdentity,
 	isCanonicalGjcWorkflowSkillFilesystemAlias,
 } from "../skill-state/canonical-skills";
-import { expandTilde } from "../tools/path-utils";
-import { loadSkills, type Skill } from "./skills";
+import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT, type Skill, selectCustomSkillDirectories } from "./skills";
 
 export type RuntimeSkillDiscoverySource = "project" | "user" | "bundled";
 /** Search requests cover filesystem scopes; bundled is only a candidate source. */
@@ -146,23 +147,6 @@ function resolveRuntimeAgentDir(home: string, agentDir: string | undefined, home
 	return agentDir ?? (homeWasInjected ? path.join(home, SOURCE_PATHS.native.userAgent) : getAgentDir());
 }
 
-/**
- * Directories named by `skills.customDirectories`, which session startup loads
- * through `loadSkills`. Discovery scans them too so a configured skill cannot be
- * invocable and unfindable at the same time.
- *
- * Naming a directory is explicit consent, so these are not gated on scope trust
- * — the same rule `loadSkills` applies. They resolve at user level, so a
- * project-scoped query excludes them.
- */
-function getCustomSkillDirs(policy: SkillsSettings | undefined, home: string): string[] {
-	const configured = policy?.customDirectories;
-	if (!Array.isArray(configured)) return [];
-	return [
-		...new Set(configured.filter(dir => typeof dir === "string" && dir.trim()).map(dir => expandTilde(dir, home))),
-	];
-}
-
 function getUseWhen(skill: CapabilitySkill): string[] | undefined {
 	const frontmatter = skill.frontmatter as Record<string, unknown> | undefined;
 	const values: string[] = [];
@@ -254,9 +238,13 @@ async function collectPluginSkills(
 	home: string,
 	cwd: string,
 	allowedLevels: ReadonlySet<"user" | "project">,
+	refuseInstallLoaders: boolean,
 ): Promise<{ items: CapabilitySkill[]; warnings: string[] }> {
 	try {
-		const result = await loadMarketplaceSkills({ cwd, home, repoRoot: await findRepoRoot(cwd) }, allowedLevels);
+		const result = await loadMarketplaceSkills(
+			{ cwd, home, repoRoot: await findRepoRoot(cwd), refuseInstallLoaders },
+			allowedLevels,
+		);
 		return { items: result.items, warnings: result.warnings ?? [] };
 	} catch (error) {
 		return { items: [], warnings: [`marketplace skill scan failed: ${String(error)}`] };
@@ -291,7 +279,7 @@ async function diagnoseCustomDir(expandedDir: string, diagnostics: string[]): Pr
 }
 
 async function scanProjectOrUserDir(
-	ctx: { cwd: string; home: string; repoRoot: string | null },
+	ctx: { cwd: string; home: string; repoRoot: string | null; refuseInstallLoaders?: boolean },
 	dir: string,
 	level: "project" | "user",
 	label: string,
@@ -299,6 +287,7 @@ async function scanProjectOrUserDir(
 	providerPriority: number,
 	authorityRoot?: string,
 	allowExternalUserSkillSymlinks?: boolean,
+	loaderScanBudget?: SkillInstallLoaderScanBudget,
 ): Promise<ScanJobResult> {
 	const result = await scanSkillsFromDir(ctx, {
 		dir,
@@ -308,6 +297,7 @@ async function scanProjectOrUserDir(
 		level,
 		requireDescription: true,
 		allowExternalUserSkillSymlinks,
+		loaderScanBudget,
 	});
 	return {
 		items: result.items.map(skill => ({ skill, source, providerPriority })),
@@ -321,6 +311,7 @@ interface ConventionImportScan {
 	dir: string;
 	scope: RuntimeSkillDiscoveryScope;
 	skills: CapabilitySkill[];
+	warnings: string[];
 }
 
 /**
@@ -333,7 +324,7 @@ interface ConventionImportScan {
  * scope is trusted and are still never loaded.
  */
 async function collectConventionImportCandidates(
-	ctx: { cwd: string; home: string; repoRoot: string | null },
+	ctx: { cwd: string; home: string; repoRoot: string | null; refuseInstallLoaders?: boolean },
 	source: RuntimeSkillDiscoveryScope | "all",
 	policy: SkillsSettings | undefined,
 ): Promise<ConventionImportScan[]> {
@@ -342,20 +333,44 @@ async function collectConventionImportCandidates(
 	if ((source === "all" || source === "project") && sourceEnabled("project", policy)) {
 		jobs.push(
 			scanClaudeProjectSkills(ctx).then(result => {
-				scans.push({ host: "Claude Code", dir: ".claude/skills", scope: "project", skills: result.items });
+				scans.push({
+					host: "Claude Code",
+					dir: ".claude/skills",
+					scope: "project",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 			scanCodexProjectSkills(ctx).then(result => {
-				scans.push({ host: "Codex", dir: ".codex/skills", scope: "project", skills: result.items });
+				scans.push({
+					host: "Codex",
+					dir: ".codex/skills",
+					scope: "project",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 		);
 	}
 	if ((source === "all" || source === "user") && sourceEnabled("user", policy)) {
 		jobs.push(
 			scanClaudeUserSkills(ctx).then(result => {
-				scans.push({ host: "Claude Code", dir: "~/.claude/skills", scope: "user", skills: result.items });
+				scans.push({
+					host: "Claude Code",
+					dir: "~/.claude/skills",
+					scope: "user",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 			scanCodexUserSkills(ctx).then(result => {
-				scans.push({ host: "Codex", dir: "~/.codex/skills", scope: "user", skills: result.items });
+				scans.push({
+					host: "Codex",
+					dir: "~/.codex/skills",
+					scope: "user",
+					skills: result.items,
+					warnings: result.warnings ?? [],
+				});
 			}),
 		);
 	}
@@ -376,6 +391,9 @@ function reportConventionImportCandidates(
 	for (const scan of scans.sort(
 		(a, b) => scopeRank(a) - scopeRank(b) || a.host.localeCompare(b.host) || a.dir.localeCompare(b.dir),
 	)) {
+		for (const warning of scan.warnings) {
+			pushDiagnostic(diagnostics, `${scan.host} convention (${scan.dir}): ${warning}`);
+		}
 		for (const skill of scan.skills) {
 			const normalizedName = getSkillFilesystemIdentity(skill.name);
 			if (seenNames.has(normalizedName)) continue;
@@ -453,6 +471,7 @@ export async function discoverRuntimeSkills(
 	const home = options.home ?? getRuntimeHome();
 	const source = options.source ?? "all";
 	const policy = options.policy;
+	const refuseInstallLoaders = policy?.refuseInstallLoaders !== false;
 	const allowExternalUserSkillSymlinks =
 		options.allowExternalUserSkillSymlinks ?? resolveGlobalUserSkillLinkTrust(policy ?? {});
 	const diagnostics: string[] = [];
@@ -467,7 +486,7 @@ export async function discoverRuntimeSkills(
 			: undefined);
 	const scanJobs: Array<Promise<ScanJobResult>> = [];
 	const projectDirs = await getProjectSkillDirs(options.cwd, home);
-	const projectContext = { cwd: options.cwd, home, repoRoot: projectDirs.repoRoot };
+	const projectContext = { cwd: options.cwd, home, repoRoot: projectDirs.repoRoot, refuseInstallLoaders };
 	if ((source === "all" || source === "project") && sourceEnabled("project", policy)) {
 		for (const { dir, label } of projectDirs.scans) {
 			scanJobs.push(scanProjectOrUserDir(projectContext, dir, "project", label, "project", 100));
@@ -477,7 +496,7 @@ export async function discoverRuntimeSkills(
 		for (const dir of getUserSkillDirs(home, agentDir, profileAuthority)) {
 			scanJobs.push(
 				scanProjectOrUserDir(
-					{ cwd: options.cwd, home, repoRoot: home },
+					{ cwd: options.cwd, home, repoRoot: home, refuseInstallLoaders },
 					dir,
 					"user",
 					`user ${dir}`,
@@ -489,11 +508,25 @@ export async function discoverRuntimeSkills(
 			);
 		}
 	}
-	if ((source === "all" || source === "user") && policy?.enabled === true) {
-		for (const dir of getCustomSkillDirs(policy, home)) {
+	// Directories named by `skills.customDirectories`, which session startup loads
+	// through `loadSkills`. Discovery scans them too so a configured skill cannot be
+	// invocable and unfindable at the same time. Naming a directory is explicit
+	// consent, so these are not gated on scope trust — the same rule `loadSkills`
+	// applies. They resolve at user level, so a project-scoped query excludes them.
+	const customSkillDirectorySelection =
+		policy?.enabled === true && Array.isArray(policy.customDirectories) && policy.customDirectories.length > 0
+			? await selectCustomSkillDirectories(policy.customDirectories, home)
+			: { directories: [], skippedCount: 0 };
+	if (
+		(source === "all" || source === "user") &&
+		policy?.enabled === true &&
+		customSkillDirectorySelection.directories.length > 0
+	) {
+		const customLoaderScanBudget = createSkillInstallLoaderScanBudget();
+		for (const dir of customSkillDirectorySelection.directories) {
 			scanJobs.push(
 				scanProjectOrUserDir(
-					{ cwd: options.cwd, home, repoRoot: home },
+					{ cwd: options.cwd, home, repoRoot: home, refuseInstallLoaders },
 					dir,
 					"user",
 					`custom ${dir}`,
@@ -501,7 +534,14 @@ export async function discoverRuntimeSkills(
 					0,
 					undefined,
 					allowExternalUserSkillSymlinks,
+					customLoaderScanBudget,
 				),
+			);
+		}
+		if (customSkillDirectorySelection.skippedCount > 0) {
+			pushDiagnostic(
+				diagnostics,
+				`Skipping ${customSkillDirectorySelection.skippedCount} additional custom skill director${customSkillDirectorySelection.skippedCount === 1 ? "y" : "ies"} beyond the ${SKILL_CUSTOM_DIRECTORY_LIMIT} directory limit`,
 			);
 		}
 	}
@@ -518,7 +558,7 @@ export async function discoverRuntimeSkills(
 			allowedLevels.add("user");
 		}
 		scanJobs.push(
-			collectPluginSkills(home, options.cwd, allowedLevels).then(result => ({
+			collectPluginSkills(home, options.cwd, allowedLevels, refuseInstallLoaders).then(result => ({
 				items: result.items.map(skill => ({
 					skill,
 					source: skill.level as RuntimeSkillDiscoveryScope,
@@ -530,7 +570,7 @@ export async function discoverRuntimeSkills(
 		);
 	}
 	if (policy?.enabled === true && policy.customDirectories && policy.customDirectories.length > 0) {
-		for (const dir of getCustomSkillDirs(policy, home)) {
+		for (const dir of customSkillDirectorySelection.directories) {
 			await diagnoseCustomDir(dir, diagnostics);
 		}
 	}

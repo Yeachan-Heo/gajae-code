@@ -447,14 +447,6 @@ export function buildChromeProfileLaunchArgs(
 	return args;
 }
 
-export function buildChromeProfileLaunchArgsForTest(
-	kind: SpawnedChromeProfileKind,
-	appArgs: readonly string[] | undefined,
-	port: number,
-): string[] {
-	return buildChromeProfileLaunchArgs(kind, appArgs, port);
-}
-
 export async function openChromeProfileHandle(
 	kind: SpawnedChromeProfileKind,
 	opts: AcquireBrowserOptions,
