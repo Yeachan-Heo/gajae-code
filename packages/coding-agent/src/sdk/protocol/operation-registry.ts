@@ -481,6 +481,8 @@ function controlErrors(id: string): string[] {
 		// Every turn-starting operation (C01, C03, C05, C09) also refuses, under
 		// session ownership `enforce`, a turn on a session another process now
 		// holds, with the broker's `live_session` and its holder; appended too.
+		// C01/C05/C09 also refuse a prompt whose model a provider configuration change
+		// made unavailable, with `model_unavailable`; appended too.
 		C01: [
 			"client_ref_conflict",
 			"reconciliation_capacity",
@@ -488,6 +490,7 @@ function controlErrors(id: string): string[] {
 			"model_not_selected",
 			"image_upload_unavailable",
 			"live_session",
+			"model_unavailable",
 			"delivery_uncertain",
 		],
 		C02: [
@@ -498,7 +501,14 @@ function controlErrors(id: string): string[] {
 			"delivery_uncertain",
 		],
 		C03: ["invalid_request", "busy", "live_session", "delivery_uncertain"],
-		C09: ["client_ref_conflict", "reconciliation_capacity", "reconciliation_persist_failed", "live_session"],
+		C09: [
+			"client_ref_conflict",
+			"reconciliation_capacity",
+			"reconciliation_persist_failed",
+			"live_session",
+			"model_unavailable",
+			"delivery_uncertain",
+		],
 		C06: ["stale_request"],
 		C07: ["action_claimed", "terminal_uncertain"],
 		C05: [
@@ -510,6 +520,7 @@ function controlErrors(id: string): string[] {
 			"reconciliation_capacity",
 			"reconciliation_persist_failed",
 			"live_session",
+			"model_unavailable",
 			"delivery_uncertain",
 		],
 		C08: ["action_claimed", "terminal_uncertain"],
@@ -529,7 +540,10 @@ function controlErrors(id: string): string[] {
 		// C21 (compaction), C47 (context clear) and C42 (an active-tool change that records an MCP
 		// selection) write to the session: under enforce, a session another process now holds
 		// refuses them with `live_session` and its holder, as a turn is refused; appended too.
-		C21: ["invalid_request", "busy", "live_session"],
+		// A model-backed C21 compaction is admitted like a prompt: refused with `model_unavailable`.
+		C21: ["invalid_request", "busy", "live_session", "model_unavailable"],
+		// A handoff generates with the active model, so an unavailable model refuses it the same way.
+		C34: ["invalid_request", "busy", "model_unavailable"],
 		C36: ["revision_conflict", "secret_input_forbidden"],
 		C38: ["authentication_failed", "provider_required"],
 		C65: ["invalid_request", "busy", "credential_origin_required"],
@@ -563,7 +577,8 @@ function controlErrors(id: string): string[] {
 		C55: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
 		C56: ["invalid_input", "busy", "resource_gone", "operation_prohibited"],
 		C57: ["invalid_input", "resource_gone", "operation_prohibited"],
-		C60: ["invalid_input", "busy", "unavailable"],
+		// A /btw side turn whose captured model a provider configuration change superseded is refused.
+		C60: ["invalid_input", "busy", "unavailable", "model_unavailable"],
 		C61: ["invalid_input", "stale_preferences", "preference_busy", "preference_failed"],
 		C62: ["invalid_input", "stale_preferences", "preference_busy", "preference_failed", "persistence_unavailable"],
 		C63: ["invalid_input", "stale_preferences", "preference_busy", "preference_failed", "persistence_unavailable"],

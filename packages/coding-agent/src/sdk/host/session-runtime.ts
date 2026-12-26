@@ -49,6 +49,12 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
 import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
@@ -89,10 +95,12 @@ import {
 } from "../prompt-deadline-manager";
 import {
 	assistantFailureCode,
+	failedOutcomePrimaryCode,
 	failedPromptOutcome,
 	failureEvidence,
 	failureProviderDiagnostic,
 	formatPromptFailureForLocalLog,
+	hasLocalRefusalEvidence,
 	isPreservedProviderFailure,
 	PROMPT_FAILURE_MESSAGE_SUBMISSION,
 	type PromptFailureEvidence,
@@ -100,6 +108,7 @@ import {
 	publicTerminalOutcome,
 	publishedPromptFailure,
 	rephaseFailedOutcome,
+	sanitizeDurablePromptFailure,
 	sanitizePromptFailure,
 } from "../prompt-failure";
 import type { SdkPromptTerminalOutcome } from "../prompt-status";
@@ -1029,7 +1038,13 @@ const EMPTY_PROMPT_FAILURE = { code: "prompt_failed", message: "Prompt submissio
  * classifier so a failed terminal can never be quarantined on reload.
  */
 function canonicalFailedOutcome(
-	failure?: { code?: unknown; message?: unknown; providerCode?: unknown; providerDiagnostic?: unknown },
+	failure?: {
+		code?: unknown;
+		message?: unknown;
+		category?: unknown;
+		providerCode?: unknown;
+		providerDiagnostic?: unknown;
+	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
 	evidence: PromptFailureEvidence = {},
 	providerCode?: string,
@@ -1046,6 +1061,7 @@ function canonicalFailedOutcome(
 			: known !== undefined && known !== "prompt_failed" && known !== "prompt_deadline_exceeded"
 				? { providerCode: known }
 				: {}),
+		localRefusal: hasLocalRefusalEvidence(failure),
 		evidence,
 		...providerDiagnosticField(providerDiagnostic ?? failure?.providerDiagnostic),
 	});
@@ -1073,7 +1089,11 @@ function canonicalTerminalOutcome(
 		}
 		if (candidate.kind === "failed")
 			return canonicalFailedOutcome(
-				{ code: candidate.code, message: (outcome as { message?: unknown }).message },
+				{
+					code: candidate.code,
+					message: (outcome as { message?: unknown }).message,
+					category: (outcome as { category?: unknown }).category,
+				},
 				candidate.provenance === "deadline" ? "deadline" : "agent_failed",
 				evidence,
 				typeof candidate.providerCode === "string" ? candidate.providerCode : undefined,
@@ -1479,8 +1499,10 @@ export function createInvocationReconciliation(
 				} as InvocationRecord;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				// Never re-hydrate a failure reason that could contain provider secrets
-				// into a fresh process (origin/dev sanitization preserved).
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				// into a fresh process (origin/dev sanitization preserved). Sanitize an
+				// in-flight diagnostic too so a legacy promoted `model_unavailable`
+				// primary never survives recovery as the reserved local token.
+				if (record.error !== undefined) record.error = sanitizeDurablePromptFailure(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
 			cleanup();
@@ -1519,7 +1541,7 @@ export function createInvocationReconciliation(
 					record.terminalAt = Date.now();
 					record.error = { code: "process_restart", message: "Reconciliation incomplete after process restart." };
 				}
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				if (record.error !== undefined) record.error = sanitizeDurablePromptFailure(record.error);
 				record.revision = typeof record.revision === "number" ? record.revision : ++mutationRevision;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				records.set(key(record.kind, record), canonicalizeHydratedDiagnostics({ ...record }));
@@ -3026,6 +3048,13 @@ export function providerFailureFromAgentEnd(
 			return undefined;
 		}
 		if (stopReason !== "error") return undefined;
+		// Only the terminal the session synthesized for a continuation refused at admission is the
+		// local refusal; the same `errorCode` from a provider or custom stream stays a provider failure.
+		if (isLocalModelRefusal(lastAssistant)) {
+			const refusal = { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
+			markLocalModelRefusal(refusal);
+			return refusal;
+		}
 		let errorKind: unknown;
 		try {
 			errorKind = assistant.errorKind;
@@ -3257,6 +3286,13 @@ function createControlSurface(
 	askEphemeralQuestion?: EphemeralQuestionRunner,
 	/** Connections of accepted own-run submissions whose agent_start has not adopted them yet. */
 	pendingRunOwnerConnectionIds?: () => ReadonlyArray<string | undefined>,
+	/** Retains a supervised retry owner until a refused steer's durable rejection commits. */
+	scheduleSteerRefusalRecovery?: (
+		clientRef: string,
+		error: unknown,
+		correlation: InvocationCorrelation,
+		onPersisted: () => void,
+	) => void,
 ): ControlSurface {
 	const normalizePromptImages = (value: unknown): ImageContent[] => {
 		if (!Array.isArray(value)) return [];
@@ -3712,7 +3748,8 @@ function createControlSurface(
 											error?: { code?: unknown; message?: unknown };
 										};
 										const outcome = canonicalTerminalOutcome(settledRecord.outcome, settledRecord.error);
-										if (outcome?.kind === "failed") publishFailure(settledRecord.error ?? outcome);
+										if (outcome?.kind === "failed")
+											publishFailure(sanitizeDurablePromptFailure(settledRecord.error ?? outcome));
 										else if (outcome) publishTerminal(outcome);
 									}
 									retirePendingOwner?.(kind, correlation, "always");
@@ -4955,6 +4992,8 @@ function createControlSurface(
 		// owned and terminalized under the steer's correlation like a promoted prompt.
 		const dispatch = (correlation: InvocationCorrelation) => {
 			const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
+			let runStartRefusalHandled = false;
+			let runStartRefusalPending = false;
 			return sendSdkUserMessage(text, {
 				deliverAs: "steer",
 				sdkRunCapability: createSdkRunCapability(sdkRunToken),
@@ -4964,6 +5003,54 @@ function createControlSurface(
 					// never reaches a run, so it is never registered.
 					onAccepted("steer", correlation, requesterConnectionId, false, sdkRunToken);
 					void onPromotedTurn?.("steer", correlation, requesterConnectionId, sdkRunToken, promotion);
+				},
+				onQueuedRunStartFailed: failure => {
+					if (failure.disposition !== "not-started" || runStartRefusalHandled) return;
+					if (runStartRefusalPending) return;
+					const failureError = failure.error;
+					const publishRunStartRefusal = () => {
+						const publishedFailure = publishedPromptFailure(failureError);
+						publishLifecycleFrame?.({
+							type: "agent_failed",
+							sessionId: ctx.sessionManager.getSessionId(),
+							...correlation,
+							error: publishedFailure,
+						});
+						publishLifecycleFrame?.({
+							type: "agent_end",
+							sessionId: ctx.sessionManager.getSessionId(),
+							...correlation,
+							outcome: canonicalFailedOutcome(publishedFailure),
+						});
+						runStartRefusalHandled = true;
+						runStartRefusalPending = false;
+					};
+					// A queued steer promoted to its own run had a pending correlation registered
+					// before start admission refused it. Retire that owner immediately, or a later
+					// tokenless run would inherit it.
+					retirePendingOwner?.("steer", correlation, "always");
+					if (clientRef === undefined) {
+						publishRunStartRefusal();
+						return;
+					}
+					runStartRefusalPending = true;
+					if (scheduleSteerRefusalRecovery) {
+						scheduleSteerRefusalRecovery(clientRef, failureError, correlation, publishRunStartRefusal);
+						return;
+					}
+					// Fallback for surfaces assembled without the supervised owner: only mark the
+					// refusal handled once the durable rejection actually commits.
+					void steerReconciliation.refuseSteer(clientRef, failureError, correlation).then(
+						() => publishRunStartRefusal(),
+						error => {
+							runStartRefusalPending = false;
+							logger.error("SDK steer run-start refusal persistence failed", {
+								commandId: correlation.commandId,
+								turnId: correlation.turnId,
+								error: sanitizePromptFailure(error),
+							});
+						},
+					);
 				},
 				...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 				...(expectedPromptHandle === undefined ? {} : { expectedPromptHandle }),
@@ -4991,7 +5078,8 @@ function createControlSurface(
 			return { accepted: false, ...settled };
 		}
 		try {
-			return { accepted: true, ...(await durable.settleSteer(clientRef, "accepted")) };
+			const settled = await durable.settleSteer(clientRef, "accepted");
+			return { accepted: settled.status === "accepted", ...settled };
 		} catch (error) {
 			// The steer is already queued in the session. A failed acceptance write
 			// must not become a durable rejection that invites a second delivery:
@@ -5931,6 +6019,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 	const retiredLifecycleOwnerTimers = new Map<RuntimeState, ReturnType<typeof setTimeout>>();
 	const skillRecoveryControllers = new Map<string, AbortController>();
 	const skillTerminalRecoveryControllers = new Map<string, AbortController>();
+	const steerRefusalRecoveryTasks = new Map<string, Promise<void>>();
+	const steerRefusalRecoveryControllers = new Map<string, AbortController>();
 	const ambiguousLifecycleIdentities = new Set<string>();
 	const lifecycleRunOwners = new Map<
 		string,
@@ -6633,12 +6723,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							// The cached reason is the only surviving copy of this failure after
 							// both earlier writes failed, so replay it whole: dropping the carrier
 							// here loses the classification exactly when durability was in doubt.
-							error: Object.assign(new Error(unrecorded.message), {
-								code: unrecorded.code,
-								...(unrecorded.providerDiagnostic === undefined
-									? {}
-									: { providerDiagnostic: unrecorded.providerDiagnostic }),
-							}),
+							error: (() => {
+								const wrapped = Object.assign(new Error(unrecorded.message), {
+									code: unrecorded.code,
+									...(unrecorded.providerDiagnostic === undefined
+										? {}
+										: { providerDiagnostic: unrecorded.providerDiagnostic }),
+								});
+								if (isLocalModelRefusal(unrecorded)) markLocalModelRefusal(wrapped);
+								return wrapped;
+							})(),
 						} as never);
 						current.unrecordedFailureReasons?.delete(recoveryKey);
 					}
@@ -6789,12 +6883,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							try {
 								await current.reconciliation.noteTransition(invocation.kind, invocation.correlation, {
 									type: "agent_failed",
-									error: Object.assign(new Error(unrecorded.message), {
-										code: unrecorded.code,
-										...(unrecorded.providerDiagnostic === undefined
-											? {}
-											: { providerDiagnostic: unrecorded.providerDiagnostic }),
-									}),
+									error: (() => {
+										const wrapped = Object.assign(new Error(unrecorded.message), {
+											code: unrecorded.code,
+											...(unrecorded.providerDiagnostic === undefined
+												? {}
+												: { providerDiagnostic: unrecorded.providerDiagnostic }),
+										});
+										if (isLocalModelRefusal(unrecorded)) markLocalModelRefusal(wrapped);
+										return wrapped;
+									})(),
 								} as never);
 								current.unrecordedFailureReasons?.delete(reasonKey);
 							} catch (error) {
@@ -7885,7 +7983,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				deadlineManager.noteTerminalTransition(
 					correlation,
 					pendingOutcome.kind === "failed"
-						? { code: pendingOutcome.providerCode ?? pendingOutcome.code, message: pendingOutcome.message }
+						? { code: failedOutcomePrimaryCode(pendingOutcome), message: pendingOutcome.message }
 						: undefined,
 					{ outcome: pendingOutcome },
 					true,
@@ -7934,6 +8032,51 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const inputGate = { quiescing: false };
 		const lifecycleOwnerHolder: { state?: RuntimeState; quiescing: boolean } = { quiescing: false };
 		const skillRecoveryTasks = new Map<string, Promise<void>>();
+		const scheduleSteerRefusalRecovery = (
+			clientRef: string,
+			error: unknown,
+			correlation: InvocationCorrelation,
+			onPersisted: () => void,
+		): void => {
+			const key = lifecycleCorrelationKey(correlation);
+			if (steerRefusalRecoveryTasks.has(key)) return;
+			const controller = new AbortController();
+			steerRefusalRecoveryControllers.set(key, controller);
+			const task = (async (): Promise<void> => {
+				let delayMs = 25;
+				for (;;) {
+					if (controller.signal.aborted) return;
+					try {
+						await steerReconciliation.refuseSteer(clientRef, error, correlation);
+						onPersisted();
+						return;
+					} catch (persistError) {
+						if (controller.signal.aborted) return;
+						logger.error("SDK steer run-start refusal persistence failed", {
+							commandId: correlation.commandId,
+							turnId: correlation.turnId,
+							error: sanitizePromptFailure(persistError),
+						});
+						const wait = Promise.withResolvers<void>();
+						const timer = setTimeout(wait.resolve, delayMs);
+						timer.unref();
+						const onAbort = () => {
+							clearTimeout(timer);
+							wait.resolve();
+						};
+						controller.signal.addEventListener("abort", onAbort, { once: true });
+						await wait.promise;
+						controller.signal.removeEventListener("abort", onAbort);
+						delayMs = Math.min(delayMs * 2, 1_000);
+					}
+				}
+			})();
+			steerRefusalRecoveryTasks.set(key, task);
+			void task.finally(() => {
+				steerRefusalRecoveryTasks.delete(key);
+				steerRefusalRecoveryControllers.delete(key);
+			});
+		};
 		const scheduleSkillRecovery = (
 			correlation: InvocationCorrelation,
 			failureIntent?: { code: string; message: string; providerDiagnostic?: ProviderDiagnostic },
@@ -7953,12 +8096,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								type: "agent_failed",
 								// The intent is the only surviving copy of this failure at this
 								// point, so replay it whole; the consumer revalidates the carrier.
-								error: Object.assign(new Error(intent?.message ?? "skill invocation failed"), {
-									code: intent?.code ?? "skill_failed",
-									...(intent?.providerDiagnostic === undefined
-										? {}
-										: { providerDiagnostic: intent.providerDiagnostic }),
-								}),
+								error: (() => {
+									const wrapped = Object.assign(new Error(intent?.message ?? "skill invocation failed"), {
+										code: intent?.code ?? "skill_failed",
+										...(intent?.providerDiagnostic === undefined
+											? {}
+											: { providerDiagnostic: intent.providerDiagnostic }),
+									});
+									if (intent !== undefined && isLocalModelRefusal(intent)) markLocalModelRefusal(wrapped);
+									return wrapped;
+								})(),
 							} as never);
 							failureRecorded = true;
 						}
@@ -8008,17 +8155,24 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					// 1. Record the failure reason durably FIRST. If this write fails,
 					// never fall through to agent_end: the record still has no error,
 					// so the terminal boundary would classify it terminal_ok.
+					const wrappedError = Object.assign(new Error(error.message), { code: error.code });
+					if (isLocalModelRefusal(error)) markLocalModelRefusal(wrappedError);
 					await reconciliation.noteTransition(kind, correlation, {
 						type: "agent_failed",
-						error: Object.assign(new Error(error.message), { code: error.code }),
+						error: wrappedError,
 					} as never);
 				} catch (reasonError) {
 					if (remaining <= 1) {
 						// Prompts use the deadline lease; skills have no prompt lease and
 						// must use their kind-aware durable retry owner instead.
-						if (kind === "skill")
-							scheduleSkillRecovery(correlation, { code: error.code, message: error.message });
-						else
+						if (kind === "skill") {
+							// The recovery replay rebuilds its wrapped failure from this intent,
+							// so it must keep the local-refusal carrier or the reserved
+							// `model_unavailable` code re-classifies as a provider rejection.
+							const intent = { code: error.code, message: error.message };
+							if (isLocalModelRefusal(error)) markLocalModelRefusal(intent);
+							scheduleSkillRecovery(correlation, intent);
+						} else
 							deadlineManager.noteTerminalTransition(correlation, { code: error.code, message: error.message });
 						logger.error("SDK abandoned submission failed to record its failure reason", {
 							kind,
@@ -8035,7 +8189,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					// 2. Terminal boundary. The durable error from step 1 makes this
 					// classify as failed, never terminal_ok.
 					await reconciliation.noteTransition(kind, correlation, { type: "agent_end" });
-					const failure = sanitizePromptFailure(Object.assign(new Error(error.message), { code: error.code }));
+					const wrappedFailure = Object.assign(new Error(error.message), { code: error.code });
+					if (isLocalModelRefusal(error)) markLocalModelRefusal(wrappedFailure);
+					const failure = sanitizePromptFailure(wrappedFailure);
 					runtime.emitEvent({
 						type: "agent_failed",
 						sessionId,
@@ -8386,6 +8542,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// threaded from the owning session (NOT on the public context).
 			options.askEphemeralQuestion,
 			() => pending.map(entry => entry.connectionId),
+			scheduleSteerRefusalRecovery,
 		);
 		// The person at this terminal did not stop the turn, so say who did.
 		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
@@ -8546,6 +8703,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							!owner.lifecycleTasks.size &&
 							!hasQueuedTerminalRecovery(owner) &&
 							!skillRecoveryTasks.size &&
+							!steerRefusalRecoveryTasks.size &&
 							!inFlightGateResolutions.size &&
 							!ambiguousLifecycleIdentities.has(sessionIdentity),
 						fence() {
@@ -9151,6 +9309,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (cancelSkillRecovery) {
 			for (const controller of skillRecoveryControllers.values()) controller.abort();
 			for (const controller of skillTerminalRecoveryControllers.values()) controller.abort();
+			for (const controller of steerRefusalRecoveryControllers.values()) controller.abort();
 		}
 		activePromptOwnerHolder.connectionIds = undefined;
 		activePromptOwnerHolder.lifecycleEpoch = undefined;

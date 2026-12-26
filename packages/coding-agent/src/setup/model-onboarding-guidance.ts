@@ -1,4 +1,11 @@
 import { formatProviderCredentialHint } from "@gajae-code/ai/stream";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	markLocalModelRefusal,
+} from "@gajae-code/utils/local-model-refusal";
+
+export { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal };
 
 export const MODEL_ONBOARDING_API_PROVIDER_COMMAND =
 	"/provider add --compat <openai|anthropic> --provider <id> --base-url <url> --api-key-env <ENV> (--model <model> | --discover)";
@@ -50,6 +57,33 @@ export class NoModelSelectedError extends Error {
 	constructor() {
 		super(formatNoModelOnboardingError());
 		this.name = "NoModelSelectedError";
+	}
+}
+
+/**
+ * Fixed recovery wording for prompt outcomes and refusals with unsafe model identifiers.
+ */
+export const MODEL_UNAVAILABLE_RECOVERY_MESSAGE =
+	"Provider configuration changed. The model is no longer available with the current configuration. Choose the model again.";
+
+/**
+ * A session's active model is no longer available with its provider's current configuration.
+ * The SDK publishes this message as is. Omit both identifiers if either contains
+ * control or formatting characters, including terminal escapes and line separators.
+ */
+export class ModelUnavailableError extends Error {
+	readonly code = MODEL_UNAVAILABLE_CODE;
+
+	constructor(model: { provider: string; id: string }) {
+		const { provider, id } = model;
+		const unsafe = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+		super(
+			unsafe.test(provider) || unsafe.test(id)
+				? MODEL_UNAVAILABLE_RECOVERY_MESSAGE
+				: `Provider configuration changed. Model ${provider}/${id} is no longer available with the current configuration. Choose the model again.`,
+		);
+		this.name = "ModelUnavailableError";
+		markLocalModelRefusal(this);
 	}
 }
 

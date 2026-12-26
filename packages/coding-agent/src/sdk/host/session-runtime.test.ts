@@ -49,6 +49,11 @@ import {
 	type TurnRegistrationKey,
 	unregisterOwnedRegistration,
 } from "../../session/terminal-abort";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	markLocalModelRefusal,
+} from "../../setup/model-onboarding-guidance";
 import { AskTool } from "../../tools/ask";
 import { closePendingAsks, openPendingAsk } from "../../tools/pending-asks";
 import { Broker } from "../broker/broker";
@@ -63,6 +68,7 @@ import {
 	reconciliationStorePath,
 } from "../bus/reconciliation-store";
 import { PromptDeadlineManager } from "../prompt-deadline-manager";
+import { failedOutcomePrimaryCode, promptFailureMessage } from "../prompt-failure";
 import {
 	AUTHORIZATION_QUERY_OPERATIONS,
 	isSecureLocalOperation,
@@ -1510,6 +1516,198 @@ test("Q26 keeps deadline restart uncertainty nonterminal and hides pending outco
 		await rm(cwd, { recursive: true, force: true });
 	}
 });
+
+/**
+ * Durable rows carrying a `model_unavailable` classifier. An older writer stored a provider HTTP 404
+ * carrying that token as a provider failure with category `unknown`; only the current writer's
+ * local admission refusal records `agent_runtime` and the `model_unavailable` primary code.
+ */
+const MODEL_UNAVAILABLE_REPLAY_ROWS = [
+	{
+		label: "an older writer's provider model_unavailable token",
+		error: { code: "provider_rejected", message: "Prompt submission failed." },
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			message: promptFailureMessage("post_start", "unknown"),
+			provenance: "agent_failed",
+			phase: "post_start",
+			category: "unknown",
+			providerCode: MODEL_UNAVAILABLE_CODE,
+		},
+		expected: { category: "unknown", message: promptFailureMessage("post_start", "unknown") },
+		expectedErrorCode: "provider_rejected",
+		// A pending row re-records its failure reason from the outcome: the bare token is not a primary code.
+		recoveredErrorCode: "prompt_failed",
+	},
+	{
+		label: "the local model refusal",
+		error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		outcome: {
+			kind: "failed",
+			code: "prompt_failed",
+			message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+			provenance: "agent_failed",
+			phase: "post_start",
+			category: "agent_runtime",
+			providerCode: MODEL_UNAVAILABLE_CODE,
+		},
+		expected: { category: "agent_runtime", message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		expectedErrorCode: MODEL_UNAVAILABLE_CODE,
+		recoveredErrorCode: MODEL_UNAVAILABLE_CODE,
+	},
+] as const;
+
+/** Assert a replayed `model_unavailable` row kept its recorded classification and wording. */
+function expectRecordedModelUnavailable(
+	result: Record<string, unknown> | undefined,
+	row: (typeof MODEL_UNAVAILABLE_REPLAY_ROWS)[number],
+	errorCode: string = row.expectedErrorCode,
+): void {
+	expect(result).toMatchObject({
+		status: "failed",
+		outcome: { kind: "failed", providerCode: MODEL_UNAVAILABLE_CODE, ...row.expected },
+		error: { code: errorCode },
+	});
+	if (row.expected.category === "agent_runtime") expect(JSON.stringify(result)).toContain("Choose the model again");
+	else expect(JSON.stringify(result)).not.toContain("Choose the model again");
+}
+
+for (const row of MODEL_UNAVAILABLE_REPLAY_ROWS) {
+	test(`Q26 keeps the recorded classification of ${row.label} across restart`, async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-q26-model-unavailable-"));
+		const sessionId = "q26-model-unavailable";
+		let harness: InvocationHarness | undefined;
+		try {
+			const sessionFile = path.join(cwd, ".gjc", "state", `${sessionId}.jsonl`);
+			const store = createReconciliationStore({ sessionFile, sessionId });
+			const reconciliation = createInvocationReconciliation({ store });
+			const correlation = { commandId: "q26-model-unavailable-command", turnId: "q26-model-unavailable-turn" };
+			await reconciliation.hydrate();
+			await reconciliation.noteAccepted("prompt", correlation, "q26-model-unavailable-ref");
+			await reconciliation.noteTransition("prompt", correlation, { type: "agent_start" });
+			// Seed the finalized row exactly as its writer persisted it.
+			await store.transact(records =>
+				records.map(record =>
+					record.commandId === correlation.commandId
+						? ({
+								...record,
+								status: "failed",
+								terminalAt: Date.now(),
+								receiptState: "missing",
+								error: row.error,
+								outcome: row.outcome,
+							} as typeof record)
+						: record,
+				),
+			);
+
+			const reopened = createInvocationReconciliation({
+				store: createReconciliationStore({ sessionFile, sessionId }),
+			});
+			await reopened.hydrate();
+			expectRecordedModelUnavailable(reopened.lookup("prompt", correlation) as Record<string, unknown>, row);
+
+			harness = await invocationHarness(sessionId, cwd, {
+				terminalAbortSeams: { getReconciliationStore: () => createReconciliationStore({ sessionFile, sessionId }) },
+			});
+			expectRecordedModelUnavailable((await harness.query("turn.prompt_status", correlation)).result, row);
+			expectRecordedModelUnavailable(
+				(await harness.query("turn.result", { kind: "prompt", ...correlation })).result,
+				row,
+			);
+		} finally {
+			await harness?.stop();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test.each([
+		["with no recorded failure reason", false],
+		["with its recorded failure reason", true],
+	] as const)(`deadline recovery keeps the recorded classification of a pending ${row.label} (%s)`, async (_label, withError) => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-deadline-model-unavailable-"));
+		const sessionId = "deadline-model-unavailable";
+		let manager: PromptDeadlineManager | undefined;
+		try {
+			const sessionFile = path.join(cwd, ".gjc", "state", `${sessionId}.jsonl`);
+			const store = createReconciliationStore({ sessionFile, sessionId });
+			const reconciliation = createInvocationReconciliation({ store });
+			const correlation = {
+				commandId: "deadline-model-unavailable-command",
+				turnId: "deadline-model-unavailable-turn",
+			};
+			await reconciliation.hydrate();
+			await reconciliation.noteAccepted("prompt", correlation, "deadline-model-unavailable-ref");
+			await reconciliation.noteTransition("prompt", correlation, { type: "agent_start" });
+			// Seed the durable deadline-recovery row as its writer staged it. Without a recorded failure
+			// reason, recovery re-records one from the pending outcome alone.
+			await store.transact(records =>
+				records.map(record =>
+					record.commandId === correlation.commandId
+						? ({
+								...record,
+								deadlineRecoveryPending: true,
+								deadlineMaxAt: Date.now() + 200,
+								pendingOutcome: row.outcome,
+								...(withError ? { error: row.error } : {}),
+							} as typeof record)
+						: record,
+				),
+			);
+			const reopened = createInvocationReconciliation({
+				store: createReconciliationStore({ sessionFile, sessionId }),
+			});
+			await reopened.hydrate();
+			const [recovery] = reopened.listDeadlineRecoveryPendingPrompts();
+			expect(recovery).toMatchObject({
+				correlation,
+				pendingOutcome: { providerCode: MODEL_UNAVAILABLE_CODE, ...row.expected },
+			});
+			const pendingOutcome = recovery?.pendingOutcome;
+			if (recovery === undefined || pendingOutcome?.kind !== "failed")
+				throw new Error("Expected a recovered failed pending outcome.");
+
+			// Re-arm the recovered row the way host startup does, then let the deadline replay the
+			// recovered terminal transition: the failure reason first, then agent_end.
+			manager = new PromptDeadlineManager({
+				reconciliation: reopened,
+				getLeaseMs: () => 20,
+				getMaxMs: () => 60_000,
+				onDeadlineTerminalization: async () => "settled" as const,
+			});
+			manager.recoverPending(correlation, recovery.acceptedAt, recovery.deadlineMaxAt);
+			manager.noteTerminalTransition(
+				correlation,
+				{ code: failedOutcomePrimaryCode(pendingOutcome), message: pendingOutcome.message },
+				{ outcome: pendingOutcome },
+				true,
+			);
+			const budgetEndsAt = Date.now() + 10_000;
+			while ((reopened.lookup("prompt", correlation) as { status: string }).status === "in_flight") {
+				if (Date.now() > budgetEndsAt) throw new Error("Recovered deadline row never terminalized.");
+				await Bun.sleep(10);
+			}
+			expectRecordedModelUnavailable(
+				reopened.lookup("prompt", correlation) as Record<string, unknown>,
+				row,
+				withError ? row.expectedErrorCode : row.recoveredErrorCode,
+			);
+			const restarted = createInvocationReconciliation({
+				store: createReconciliationStore({ sessionFile, sessionId }),
+			});
+			await restarted.hydrate();
+			expectRecordedModelUnavailable(
+				restarted.lookup("prompt", correlation) as Record<string, unknown>,
+				row,
+				withError ? row.expectedErrorCode : row.recoveredErrorCode,
+			);
+		} finally {
+			manager?.clearAll();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+}
 
 test("durable reload keeps agent_end terminal across a paused successor transition", async () => {
 	let records: unknown[] = [];
@@ -8377,7 +8575,13 @@ function createInterceptorReconciliationStore(
 				// many consecutive writes fail before the recovery replay succeeds.
 				const identity = String(record?.commandId ?? "unknown");
 				const failureCount = failureCounts.get(identity) ?? 0;
-				if (record.kind !== "steer") {
+				// A promoted steer persists its failure in a single accepted → rejected write.
+				// Do not inject failures into ordinary pre-send settlement or unchanged rows.
+				const runStartRefusal =
+					record.kind === "steer" &&
+					record.status === "rejected" &&
+					(previous as { status?: string } | undefined)?.status === "accepted";
+				if (record.kind !== "steer" || runStartRefusal) {
 					if (record?.terminalAt === undefined && (record as { error?: unknown }).error !== undefined)
 						transitionType ??= "agent_failed";
 					if (
@@ -8918,6 +9122,154 @@ test.each([
 		});
 		authStorage?.close();
 		await harness?.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK turn.steer accepted while no run is live terminalizes a refused own-run start once", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-steer-refused-run-start-"));
+	const clientRef = "steer-refused-run-start";
+	let harness: InvocationHarness | undefined;
+	try {
+		harness = await invocationHarness("steer-refused-run-start", cwd, {
+			sendUserMessage: async (_content, options) => {
+				options?.onQueuedPromoted?.({ startsOwnRun: true });
+				// The no-run steer is accepted at queue time; its own-run continuation is refused
+				// later, after the acceptance write has already settled.
+				setTimeout(() => {
+					const refusal = Object.assign(new Error(MODEL_UNAVAILABLE_RECOVERY_MESSAGE), {
+						code: MODEL_UNAVAILABLE_CODE,
+					});
+					markLocalModelRefusal(refusal);
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: refusal });
+				}, 0);
+				return "completed";
+			},
+		});
+
+		const response = await harness.control("turn.steer", { text: "refused steer", clientRef });
+		expect(response.ok).toBe(true);
+		expect(response.result).toMatchObject({ status: "accepted" });
+		const correlation = { commandId: response.result?.commandId, turnId: response.result?.turnId };
+
+		let steerStatus: Record<string, unknown> | undefined;
+		for (let attempt = 0; attempt < 200 && steerStatus === undefined; attempt += 1) {
+			const frame = await harness.query("turn.steer_status", { clientRef });
+			const result = frame.result as Record<string, unknown> | undefined;
+			if (result?.status === "rejected") steerStatus = result;
+			else await Bun.sleep(10);
+		}
+		expect(steerStatus).toMatchObject({
+			status: "rejected",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+
+		const correlated = () =>
+			harness!.broadcasts.filter(frame => {
+				const payload = frame.payload as { commandId?: string; turnId?: string } | undefined;
+				return payload?.commandId === correlation.commandId && payload?.turnId === correlation.turnId;
+			});
+		const failed = correlated().filter(frame => frame.kind === "agent_failed");
+		const ended = correlated().filter(frame => frame.kind === "agent_end");
+		expect(failed).toHaveLength(1);
+		expect(ended).toHaveLength(1);
+		expect(failed[0]).toMatchObject({
+			payload: { error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE } },
+		});
+		expect(ended[0]).toMatchObject({
+			payload: {
+				outcome: {
+					kind: "failed",
+					category: "agent_runtime",
+					providerCode: MODEL_UNAVAILABLE_CODE,
+					message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+				},
+			},
+		});
+
+		// The refused own-run correlation is retired: a later tokenless run must not inherit it.
+		const before = harness.broadcasts.length;
+		await harness.emit("agent_start");
+		await harness.emit("agent_end");
+		expect(
+			harness.broadcasts.slice(before).some(frame => {
+				const payload = frame.payload as { commandId?: string; turnId?: string } | undefined;
+				return payload?.commandId === correlation.commandId && payload?.turnId === correlation.turnId;
+			}),
+		).toBe(false);
+	} finally {
+		if (harness) await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK turn.steer retains a supervised retry owner for a failed refused-run persistence write", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-steer-refusal-retry-"));
+	const clientRef = "steer-refusal-retry";
+	let harness: InvocationHarness | undefined;
+	const durableAttempts: Array<{
+		type?: string;
+		commandId?: string;
+		turnId?: string;
+		outcome: "rejected" | "committed";
+	}> = [];
+	let callbackInvocations = 0;
+	try {
+		harness = await invocationHarness("steer-refusal-retry", cwd, {
+			persistInterceptor: () => {},
+			agentFailedWriteFailures: 1,
+			onDurableAttempt: attempt => durableAttempts.push(attempt),
+			sendUserMessage: async (_content, options) => {
+				options?.onQueuedPromoted?.({ startsOwnRun: true });
+				setTimeout(() => {
+					const refusal = Object.assign(new Error(MODEL_UNAVAILABLE_RECOVERY_MESSAGE), {
+						code: MODEL_UNAVAILABLE_CODE,
+					});
+					markLocalModelRefusal(refusal);
+					callbackInvocations += 1;
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: refusal });
+					// A duplicate callback while the refusal write is still pending must not
+					// publish a second terminal or start a competing persistence owner.
+					callbackInvocations += 1;
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: refusal });
+				}, 0);
+				return "completed";
+			},
+		});
+
+		const response = await harness.control("turn.steer", { text: "refused steer", clientRef });
+		expect(response.ok).toBe(true);
+		expect(response.result).toMatchObject({ status: "accepted" });
+		const correlation = { commandId: response.result?.commandId, turnId: response.result?.turnId };
+
+		let steerStatus: Record<string, unknown> | undefined;
+		for (let attempt = 0; attempt < 200 && steerStatus === undefined; attempt += 1) {
+			const frame = await harness.query("turn.steer_status", { clientRef });
+			const result = frame.result as Record<string, unknown> | undefined;
+			if (result?.status === "rejected") steerStatus = result;
+			else await Bun.sleep(10);
+		}
+		expect(callbackInvocations).toBe(2);
+		expect(steerStatus).toMatchObject({
+			status: "rejected",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+		const refusalAttempts = durableAttempts.filter(
+			attempt => attempt.type === "agent_failed" && attempt.commandId === correlation.commandId,
+		);
+		expect(refusalAttempts).toEqual([
+			expect.objectContaining({ ...correlation, outcome: "rejected" }),
+			expect.objectContaining({ ...correlation, outcome: "committed" }),
+		]);
+		const correlated = () =>
+			harness!.broadcasts.filter(frame => {
+				const payload = frame.payload as { commandId?: string; turnId?: string } | undefined;
+				return payload?.commandId === correlation.commandId && payload?.turnId === correlation.turnId;
+			});
+		expect(correlated().filter(frame => frame.kind === "agent_failed")).toHaveLength(1);
+		expect(correlated().filter(frame => frame.kind === "agent_end")).toHaveLength(1);
+	} finally {
+		if (harness) await harness.stop();
 		await rm(cwd, { recursive: true, force: true });
 	}
 });
@@ -14575,6 +14927,70 @@ describe("accepted-control zero-execution bound (#4668)", () => {
 				evidence: "structured_code",
 			});
 			expect(JSON.stringify(settled)).not.toContain("sk-ant-secret-SCHEDULED");
+			await harness.stop();
+		} finally {
+			await Bun.sleep(50);
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("scheduled skill recovery preserves local model refusal provenance after failed initial writes", async () => {
+		// An accepted queued skill is refused locally (model_unavailable). The
+		// abandoned-submission terminalizer fails all three of its initial failure
+		// reason writes, so it hands the failure to scheduleSkillRecovery. The
+		// recovery intent must keep the local-refusal carrier, otherwise replay
+		// sanitizes the reserved model_unavailable code as a provider rejection.
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-skill-local-refusal-recovery-"));
+		let agentFailedWriteAttempts = 0;
+		try {
+			const harness = await invocationHarness("skill-local-refusal-recovery", cwd, {
+				isIdle: () => false,
+				invokeSkill: async (_name, _args, options) => {
+					await options?.onPreflightAcceptCommit?.();
+					options?.onDispatchDisposition?.({ startsOwnRun: false });
+					const localRefusal = { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
+					markLocalModelRefusal(localRefusal);
+					options?.onQueuedRunStartFailed?.({ disposition: "not-started", error: localRefusal });
+					await neverSettlingPromise();
+				},
+				persistInterceptor: transition => {
+					if (transition.type === "agent_failed") agentFailedWriteAttempts += 1;
+				},
+				agentFailedWriteFailures: 3,
+			});
+			const submitted = await harness.control("skill.invoke", {
+				name: "queued-local-refusal",
+				args: "",
+				clientRef: "queued-local-refusal-ref",
+			});
+			expect(submitted.ok).toBe(true);
+			let settled:
+				| { status?: string; error?: { code?: string; message?: string }; outcome?: Record<string, unknown> }
+				| undefined;
+			for (let attempt = 0; attempt < 600 && settled === undefined; attempt += 1) {
+				const frame = await harness.query("skill.invoke_status", { clientRef: "queued-local-refusal-ref" });
+				const result = frame.result as
+					| { status?: string; error?: { code?: string; message?: string }; outcome?: Record<string, unknown> }
+					| undefined;
+				if (result?.status === "failed" || result?.status === "terminal_ok") settled = result;
+				else await Bun.sleep(10);
+			}
+			if (settled === undefined) throw new Error("scheduled skill recovery never converged on a terminal status");
+			// All three initial reason writes failed before scheduled recovery owned
+			// the terminalization.
+			expect(agentFailedWriteAttempts).toBe(3);
+			expect(settled.status).toBe("failed");
+			expect(settled.error).toMatchObject({
+				code: MODEL_UNAVAILABLE_CODE,
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+			});
+			expect(settled.outcome).toMatchObject({
+				kind: "failed",
+				provenance: "agent_failed",
+				category: "agent_runtime",
+				providerCode: MODEL_UNAVAILABLE_CODE,
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+			});
 			await harness.stop();
 		} finally {
 			await Bun.sleep(50);

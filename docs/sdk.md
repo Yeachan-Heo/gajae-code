@@ -466,7 +466,19 @@ connection closing, reports `failed` with `receiptState: "missing"`: it never ra
 not recorded. A `model_not_selected` refusal is the exception: it leaves no record, and
 the same `clientRef` can be submitted again. When another process holds the session under
 enforced [session ownership](./session-ownership.md), a turn is refused with
-`live_session` and the holder's details.
+`live_session` and the holder's details. An accepted prompt whose continuation is refused
+because its model is no longer available with the provider's current configuration fails
+with `error.code: "model_unavailable"`, `outcome.providerCode: "model_unavailable"` and
+`category: "agent_runtime"`; its fixed message asks you to choose the model again. No
+provider was asked to resume the turn, though the accepted turn may already have called the
+provider before the refusal. A provider that itself reports `model_unavailable` is a provider
+failure: its error code stays `provider_rejected` or `provider_http_<status>`, and the outcome
+never carries the local classifier or its recovery message. If the same failure also carries
+an independent transport code such as `server_is_overloaded`, `outcome.providerCode` keeps
+that code and `category` remains `provider_transport` (transient). Recovery and replay keep a
+record's own classification: a stored outcome with `providerCode: "model_unavailable"` and
+any category other than `agent_runtime`, as older hosts recorded a provider 404, stays
+`category: "unknown"` with the standard message.
 
 Correlated `agent_failed` is a sanitized, nonterminal diagnostic. It may arrive while the
 prompt is still `accepted` or `in_flight`; it carries no finalized `outcome` and does not

@@ -28,6 +28,11 @@ import { AgentSession, type EphemeralTurnArgs } from "../src/session/agent-sessi
 import { AuthStorage } from "../src/session/auth-storage";
 import { BTW_MAX_ANSWER_UTF8_BYTES, BTW_MAX_CONTEXT_TURNS } from "../src/session/btw-contract";
 import { SessionManager } from "../src/session/session-manager";
+import {
+	MODEL_UNAVAILABLE_CODE,
+	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+	ModelUnavailableError,
+} from "../src/setup/model-onboarding-guidance";
 import { drainMicrotasks } from "./helpers/microtasks";
 
 const model: Model = {
@@ -786,6 +791,35 @@ describe("SDK frozen-context side conversations", () => {
 		finish(next);
 		await run.mock.results[1]!.value;
 		await drainMicrotasks(50);
+	});
+
+	it("publishes fixed model-reselection guidance for a verified local side-turn refusal", async () => {
+		const { session, controls } = await fixture();
+		const refusal = new ModelUnavailableError(model);
+		vi.spyOn(session, "runEphemeralTurn").mockRejectedValue(refusal);
+		const opened = snapshot(controls.control("btw.open", {}));
+		snapshot(controls.control("btw.submit", { conversationId: opened.id, question: "stale captured model" }));
+		await drainMicrotasks(50);
+		const failed = snapshot(controls.control("btw.read", { conversationId: opened.id }));
+		expect(failed.turns[0]).toMatchObject({
+			status: "failed",
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+		expect(JSON.stringify(failed)).not.toContain("Model test/test");
+	});
+
+	it("withholds an unmarked provider model_unavailable token from side-turn snapshots", async () => {
+		const { session, controls } = await fixture();
+		const raw = "provider raw https://controller.example.test/private";
+		const forged = Object.assign(new Error(raw), { code: MODEL_UNAVAILABLE_CODE });
+		vi.spyOn(session, "runEphemeralTurn").mockRejectedValue(forged);
+		const opened = snapshot(controls.control("btw.open", { question: "unmarked failure" }));
+		await drainMicrotasks(50);
+		const failed = snapshot(controls.control("btw.read", { conversationId: opened.id }));
+		expect(failed.turns[0]).toMatchObject({ status: "failed" });
+		expect(failed.turns[0]?.error).toBeUndefined();
+		expect(JSON.stringify(failed)).not.toContain("controller.example.test");
+		expect(JSON.stringify(failed)).not.toContain(MODEL_UNAVAILABLE_RECOVERY_MESSAGE);
 	});
 
 	it("redacts full service results before truncating and masks overlapping stored literals as a union", async () => {

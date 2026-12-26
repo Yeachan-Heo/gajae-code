@@ -4642,6 +4642,9 @@ describe("ModelRegistry", () => {
 				{ id: "gpt-6-nova", levels: [Effort.Low, Effort.High] },
 			]);
 			expect(registry.find("github-copilot", "gpt-6-astra")?.id).toBe("gpt-6-astra");
+			const options = { allowMissingCredential: true };
+			expect(registry.getCurrentModelRow("github-copilot", "gpt-6-astra", scope, options)).toBeUndefined();
+			expect(registry.getCurrentModelRow("github-copilot", "gpt-6-luna", scope, options)?.id).toBe("gpt-6-luna");
 			expect(requested).toHaveLength(1);
 
 			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
@@ -4772,8 +4775,15 @@ describe("ModelRegistry", () => {
 			expect(availableCopilotModels(registry, scope)).toHaveLength(2);
 			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
 			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
-			expect(registry.find(provider, "gpt-6-luna", scope)?.api).toBe("openai-responses");
+			const selected = availableCopilotModels(registry, scope).find(model => model.id === "gpt-6-luna");
+			if (!selected) throw new Error("Expected a static Copilot fallback");
+			expect(selected.api).toBe("openai-responses");
+			expect(registry.isCatalogModel(selected)).toBe(true);
+			expect(registry.isCatalogModel({ ...selected })).toBe(false);
+			expect(registry.find(provider, selected.id, scope)).toBe(selected);
+			expect(registry.getCurrentModelRow(provider, selected.id, scope)).toBe(selected);
 			await registry.refreshProvider(provider, "offline", scope);
+			expect(registry.isCatalogModel(selected)).toBe(true);
 			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
 		});
 
@@ -5644,6 +5654,36 @@ describe("ModelRegistry", () => {
 			expect(model?.maxTokens).toBe(66_000);
 			expect(model?.maxTokensSource).toBe("discovered");
 			expect(model ? getSupportedEfforts(model) : []).toContain(Effort.High);
+		});
+
+		test("filters unsafe models.dev identifiers and replaces unsafe display names", async () => {
+			const provider = "models-dev-safe";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://proxy.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "models-dev", modelsDevProvider: "openai" },
+				},
+			});
+			const unsafe = "bad\x1b]0;title\x07";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe("https://models.dev/api.json");
+				return Response.json({
+					openai: {
+						models: {
+							explicit: { id: unsafe, tool_call: true },
+							[`${unsafe}-key`]: { tool_call: true },
+							safe: { name: unsafe, tool_call: true },
+						},
+					},
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refresh();
+			expect(registry.find(provider, unsafe)).toBeUndefined();
+			expect(registry.find(provider, `${unsafe}-key`)).toBeUndefined();
+			expect(registry.find(provider, "safe")?.name).toBe("safe");
 		});
 
 		test("preserves explicit reasoning effort opt-in through models.dev discovery", async () => {

@@ -14,7 +14,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ProviderDiagnostic } from "@gajae-code/ai/core";
 import { isRecord } from "@gajae-code/utils";
-import { failedPromptOutcome, providerDiagnosticField } from "../prompt-failure";
+import { failedPromptOutcome, hasLocalRefusalEvidence, providerDiagnosticField } from "../prompt-failure";
 import type { PromptReconciliationStatus, SdkPromptTerminalOutcome } from "../prompt-status";
 import type { ReceiptState } from "../receipt-state";
 import { reportableTurnResultContent, TURN_RESULT_CONTENT_MAX_BYTES, type TurnResultContent } from "../turn-result";
@@ -586,6 +586,7 @@ export function settleProcessRestart(
 			code: "prompt_failed",
 			provenance: "agent_failed",
 			...(error.code !== "prompt_failed" ? { providerCode: error.code } : {}),
+			localRefusal: hasLocalRefusalEvidence(error),
 			evidence: record.startedAt !== undefined ? { startedAt: record.startedAt } : {},
 			...providerDiagnosticField(record.providerDiagnostic),
 		});

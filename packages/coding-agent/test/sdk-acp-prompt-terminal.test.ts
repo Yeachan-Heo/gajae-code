@@ -8,6 +8,7 @@ import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter } from "../src/sdk/acp/adapter";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SdkClientError } from "../src/sdk/client";
+import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
 import {
 	type ExactSessionAuthorityFixture,
 	type ExactSessionAuthorityOptions,
@@ -3980,6 +3981,61 @@ for (const kind of ["prompt", "skill"] as const) {
 			}
 		});
 	}
+}
+
+// A retained `model_unavailable` classifier is the local admission refusal only when the record
+// already classified it so. An older writer stored a provider 404 carrying that token with
+// category `unknown`; recovery must not rebuild it into the local "choose the model again" refusal.
+for (const { label, category, message, expected } of [
+	{
+		label: "an older writer's provider model_unavailable token",
+		category: "unknown",
+		message: "Prompt failed after the run started.",
+		expected: { category: "unknown", retryability: "unknown" },
+	},
+	{
+		label: "the local model refusal",
+		category: "agent_runtime",
+		message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+		expected: { category: "agent_runtime", retryability: "terminal" },
+	},
+]) {
+	test(`ACP recovery keeps the recorded classification of ${label}`, async () => {
+		const fixture = await createRecoveryFixture("rejected");
+		try {
+			const pending = prompt(fixture, "recover a refused model");
+			const rejection = pending.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await bounded(fixture.promptDelivered, "recovery mutation delivery");
+			fixture.notify();
+			await waitFor(() => fixture.recoveryInputs.length === 1, "recovery query");
+			fixture.releaseRecoveryResult({
+				...retainedTerminal(fixture),
+				status: "failed",
+				outcome: {
+					kind: "failed",
+					code: "prompt_failed",
+					message,
+					provenance: "agent_failed",
+					phase: "post_start",
+					category,
+					providerCode: "model_unavailable",
+				},
+				receiptState: "unknown",
+				content: undefined,
+			});
+			const failure = acpRequestFailure(await bounded(rejection, "recovered failure")) as RequestError;
+			expect(failure).toBeInstanceOf(RequestError);
+			expect(failure.data).toMatchObject({ code: "prompt_failed", providerCode: "model_unavailable", ...expected });
+			if (category === "agent_runtime") expect(JSON.stringify(failure)).toContain("Choose the model again");
+			else expect(JSON.stringify(failure)).not.toContain("Choose the model again");
+			expect(fixture.promptDeliveryCount()).toBe(1);
+		} finally {
+			fixture.dispose();
+		}
+	});
 }
 
 test("ACP preserves the retained truncation flag when publishing recovered text", async () => {

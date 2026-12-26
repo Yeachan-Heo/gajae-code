@@ -81,7 +81,12 @@ import { registerOAuthProvider, unregisterOAuthProviders } from "@gajae-code/ai/
 import { getGitHubCopilotBaseUrl, parseGitHubCopilotApiKey } from "@gajae-code/ai/utils/oauth/github-copilot";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@gajae-code/ai/utils/oauth/types";
 import { $pickCredentialEnv, $rotatingCredentialEnv, getAgentDir, isRecord, logger } from "@gajae-code/utils";
-import { parseModelString, resolveProviderModelReference, splitSelectorThinkingSuffix } from "../config/model-resolver";
+import {
+	getResolverAliasSource,
+	parseModelString,
+	resolveProviderModelReference,
+	splitSelectorThinkingSuffix,
+} from "../config/model-resolver";
 import { isValidThemeColor, type ThemeColor } from "../modes/theme/theme";
 import {
 	type ActiveProviderDescriptor,
@@ -2861,7 +2866,18 @@ function sameModelsConfigContent(
 }
 
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#modelRows: Model<Api>[] = [];
+	// Every row this registry has published, including rows a later refresh replaced, so a
+	// handle it issued stays recognizable as its own after the row it came from is gone.
+	#publishedModels = new WeakSet<Model<Api>>();
+	get #models(): Model<Api>[] {
+		return this.#modelRows;
+	}
+	set #models(models: Model<Api>[]) {
+		this.#modelRows = models;
+		this.#copilotFallbackRows = undefined;
+		for (const model of models) this.#publishedModels.add(model);
+	}
 	#catalogChangeListeners: Set<() => void> = new Set();
 	#canonicalIndex: CanonicalModelIndex | undefined;
 	#copilotFallbackIndex: CanonicalModelIndex | undefined;
@@ -2869,6 +2885,7 @@ export class ModelRegistry {
 		| { models: readonly Model<Api>[]; equivalence: ModelEquivalenceConfig | undefined }
 		| undefined;
 	#configuredCopilotModels: Model<Api>[] = [];
+	#copilotFallbackRows: Model<Api>[] | undefined;
 	#availableModelsCache = new Map<
 		string,
 		{
@@ -2968,6 +2985,8 @@ export class ModelRegistry {
 	// The latest commit reload (`refresh("offline", scope, after)`). Restore acquisition waits for it.
 	#savedModelCommit: SavedModelCommit | undefined;
 	#savedModelCommitGeneration = 0;
+	// Active provider requests hold catalog commits until their transport attempt settles.
+	#modelDispatchLeases = new Set<PromiseWithResolvers<void>>();
 	// Settles every pending `#untilDisposed` wait; each removes itself when it settles first.
 	#disposeWaiters = new Set<() => void>();
 	#disposed = false;
@@ -3165,18 +3184,15 @@ export class ModelRegistry {
 			this.#configuredCopilotModels,
 		];
 		[this.#canonicalIndex, other.#canonicalIndex] = [other.#canonicalIndex, this.#canonicalIndex];
-		[this.#copilotFallbackIndex, other.#copilotFallbackIndex] = [
-			other.#copilotFallbackIndex,
-			this.#copilotFallbackIndex,
-		];
+		// Scoped fallback objects belong to their issuing registry, not the staged reload.
+		this.#copilotFallbackIndex = undefined;
+		other.#copilotFallbackIndex = undefined;
 		[this.#suspendedCanonicalSource, other.#suspendedCanonicalSource] = [
 			other.#suspendedCanonicalSource,
 			this.#suspendedCanonicalSource,
 		];
-		[this.#availableModelsCache, other.#availableModelsCache] = [
-			other.#availableModelsCache,
-			this.#availableModelsCache,
-		];
+		this.#invalidateAvailableModels();
+		other.#invalidateAvailableModels();
 		[this.#googleSessionDiscoveryCatalogs, other.#googleSessionDiscoveryCatalogs] = [
 			other.#googleSessionDiscoveryCatalogs,
 			this.#googleSessionDiscoveryCatalogs,
@@ -3421,10 +3437,15 @@ export class ModelRegistry {
 		}
 		let committed = false;
 		let finished = false;
+		// A finalized publish of a valid models.yml supersedes a commit that had already failed.
+		const failedCommit = this.#savedModelCommit?.failed ? this.#savedModelCommit : undefined;
 		const previousConfigPresent = this.#acceptedModelsConfigPresent;
 		const previousConfigValue = this.#acceptedConfigValue;
 		const nextConfigValue = source.status === "ok" ? source.value : undefined;
-		const changed = !isDeepStrictEqual(previousConfigValue, nextConfigValue);
+		// A valid snapshot over a failed commit publishes even when its value is unchanged (a failed
+		// first save, then the file removed): only its finalize clears that failure.
+		const changed =
+			(failedCommit !== undefined && diagnostics.valid) || !isDeepStrictEqual(previousConfigValue, nextConfigValue);
 		const unchangedProviders = new Set(
 			[...this.#providerActivity.keys()].filter(
 				provider =>
@@ -3460,10 +3481,12 @@ export class ModelRegistry {
 			else target.set(provider, value);
 		};
 		const stagedModelKeys = new Set(registry.#models.map(model => `${model.provider}/${model.id}`));
-		for (const model of this.#models) {
-			if (!unchangedProviders.has(model.provider) || stagedModelKeys.has(`${model.provider}/${model.id}`)) continue;
-			registry.#models.push(model);
-		}
+		registry.#models = [
+			...registry.#models,
+			...this.#models.filter(
+				model => unchangedProviders.has(model.provider) && !stagedModelKeys.has(`${model.provider}/${model.id}`),
+			),
+		];
 		registry.#discoveryManager.retainStatesFrom(this.#discoveryManager, unchangedProviders);
 		const retainedActivity = new Map(registry.#providerActivity);
 		for (const provider of unchangedProviders) {
@@ -3497,8 +3520,10 @@ export class ModelRegistry {
 			);
 			if (changedProviders.size === 0) return;
 
-			registry.#models = registry.#models.filter(model => !changedProviders.has(model.provider));
-			registry.#models.push(...this.#models.filter(model => changedProviders.has(model.provider)));
+			registry.#models = [
+				...registry.#models.filter(model => !changedProviders.has(model.provider)),
+				...this.#models.filter(model => changedProviders.has(model.provider)),
+			];
 			for (const provider of changedProviders) registry.#discoveryManager.invalidate(provider);
 			registry.#discoveryManager.retainStatesFrom(this.#discoveryManager, changedProviders);
 			const providerActivity = new Map(registry.#providerActivity);
@@ -3542,6 +3567,9 @@ export class ModelRegistry {
 					);
 				}
 			}
+			// The session can adopt an account fallback prepared by the staged registry.
+			// Capture its handles before a rebase or swap invalidates that catalog's cache.
+			const preparedFallback = registry.#copilotFallbackRows;
 			rebaseProviderDiscoveryAfterQueuedRefresh();
 			this.#swapReloadableState(registry);
 			try {
@@ -3550,6 +3578,9 @@ export class ModelRegistry {
 				this.#acceptedConfigValue = nextConfigValue;
 				// The captured source may precede the current disk revision.
 				this.#lastStaticLoadMtime = null;
+				if (preparedFallback) {
+					for (const model of preparedFallback) this.#publishedModels.add(model);
+				}
 				committed = true;
 				// Load-time pruning runs on the instance that loaded the config. A
 				// staged publish swaps state without re-running this instance's load, so
@@ -3596,6 +3627,8 @@ export class ModelRegistry {
 			pendingDeclarationWarnings = [];
 			this.#emitStoreCredentialDeclarationWarnings(warnings);
 			finished = true;
+			// Never a newer commit: one queued since staging is pending or failed on its own reload.
+			if (failedCommit && this.#savedModelCommit === failedCommit) this.#savedModelCommit = undefined;
 			this.#catalogRefreshGeneration++;
 			this.#notifyCatalogChanged();
 			void registry.dispose();
@@ -3732,6 +3765,9 @@ export class ModelRegistry {
 		const reservations = [...this.#savedModelRestoreReservations.values()];
 		this.#savedModelRestoreReservations.clear();
 		for (const reservation of reservations) reservation.released.resolve();
+		const dispatchLeases = [...this.#modelDispatchLeases];
+		this.#modelDispatchLeases.clear();
+		for (const lease of dispatchLeases) lease.resolve();
 		this.#disposePromise = awaitRefreshDisposal;
 		return this.#disposePromise;
 	}
@@ -3978,7 +4014,11 @@ export class ModelRegistry {
 		let configFailed = false;
 		const run = this.#enqueueCatalogMutation(async () => {
 			await gate?.catch(() => undefined);
-			if (this.#disposed) return;
+			if (this.#disposed) {
+				// A commit reload that disposal skipped never applied the saved configuration.
+				configFailed = true;
+				return;
+			}
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
 				generations: new Map(this.#providerRefreshGenerations),
@@ -4020,7 +4060,8 @@ export class ModelRegistry {
 		const holders = [...this.#savedModelRestoreReservations.values()].map(
 			reservation => reservation.released.promise,
 		);
-		return this.#untilDisposed(Promise.all([after.catch(() => undefined), ...holders]));
+		const dispatches = [...this.#modelDispatchLeases].map(lease => lease.promise);
+		return this.#untilDisposed(Promise.all([after.catch(() => undefined), ...holders, ...dispatches]));
 	}
 
 	/** Settles once `promise` settles or the registry is disposed, without retaining a dispose registration. */
@@ -4067,6 +4108,38 @@ export class ModelRegistry {
 	/** @internal A commit reload is queued and has not settled. Synchronous, for admission checks. */
 	hasPendingSavedModelCommit(): boolean {
 		return this.#savedModelCommit?.pending === true;
+	}
+
+	/**
+	 * @internal Settles with the pending commit reload, or once the registry is disposed; `undefined`
+	 * when none is pending or the registry is disposed (its commit may then never settle).
+	 */
+	pendingSavedModelCommit(): Promise<void> | undefined {
+		const commit = this.#savedModelCommit;
+		return commit?.pending && !this.#disposed ? this.#untilDisposed(commit.settled) : undefined;
+	}
+
+	/** @internal The latest commit reload failed or left a models.yml error that no later reload cleared. */
+	hasFailedSavedModelCommit(): boolean {
+		return this.#savedModelCommit?.failed === true;
+	}
+
+	/**
+	 * @internal Holds a provider-setup catalog commit reload until the returned release runs. The
+	 * lease is granted synchronously with the admission verdict: pending or failed commits and a
+	 * disposed registry refuse it, and a commit queued afterwards waits for every active lease.
+	 */
+	reserveModelDispatch(): (() => void) | undefined {
+		if (this.#disposed || this.hasPendingSavedModelCommit() || this.hasFailedSavedModelCommit()) return undefined;
+		const lease = Promise.withResolvers<void>();
+		this.#modelDispatchLeases.add(lease);
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#modelDispatchLeases.delete(lease);
+			lease.resolve();
+		};
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
@@ -4288,7 +4361,10 @@ export class ModelRegistry {
 	 */
 	async hasCurrentModelEvidence(model: Model<Api>, credentialSessionId: string | undefined): Promise<boolean> {
 		const provider = model.provider;
-		if (this.#providerActivity.get(provider)?.staticModelIds.has(model.id)) return true;
+		// An OpenRouter route/date-suffix alias is resolved from a catalog row: evidence describes
+		// that source row, not the synthesized requested id.
+		const evidenceModel = getResolverAliasSource(model) ?? model;
+		if (this.#providerActivity.get(provider)?.staticModelIds.has(evidenceModel.id)) return true;
 		const configured = this.#discoveryManager.providers.find(entry => entry.provider === provider);
 		const baseUrl = configured
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
@@ -4300,7 +4376,7 @@ export class ModelRegistry {
 			!!evidence &&
 			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
 			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "") &&
-			evidence.modelIds.has(model.id)
+			evidence.modelIds.has(evidenceModel.id)
 		);
 	}
 
@@ -7395,6 +7471,7 @@ export class ModelRegistry {
 		for (const [catalogId, value] of Object.entries(catalogProvider.models)) {
 			if (!isRecord(value) || value.tool_call !== true || value.status === "deprecated") continue;
 			const id = typeof value.id === "string" && value.id.trim() ? value.id : catalogId;
+			if (!isSafeCatalogModelId(id)) continue;
 			const limit = isRecord(value.limit) ? value.limit : {};
 			const cost = isRecord(value.cost) ? value.cost : {};
 			const modalities = isRecord(value.modalities) ? value.modalities : {};
@@ -7403,7 +7480,7 @@ export class ModelRegistry {
 			discovered.push(
 				enrichModelThinking({
 					id,
-					name: typeof value.name === "string" && value.name.trim() ? value.name : id,
+					name: isSafeCatalogModelId(value.name) ? value.name : id,
 					api: this.#resolveDiscoveredModelApi(providerConfig, id),
 					provider: providerConfig.provider,
 					baseUrl,
@@ -8513,6 +8590,94 @@ export class ModelRegistry {
 		return credentialSessionId === undefined ? this.#models : this.#getCredentialScopedCatalog(credentialSessionId);
 	}
 
+	/** Whether this registry ever published `model` as a catalog row, including rows a later refresh replaced. */
+	isCatalogModel(model: Model<Api>): boolean {
+		if (this.#publishedModels.has(model)) return true;
+		const source = getResolverAliasSource(model);
+		return source !== undefined && this.#publishedModels.has(source);
+	}
+
+	/**
+	 * Whether `model` is a resolver-created alias clone (an OpenRouter route/date-suffix id) whose
+	 * published source row this registry owns.
+	 */
+	isResolverAliasModel(model: Model<Api>): boolean {
+		const source = getResolverAliasSource(model);
+		return source !== undefined && this.#publishedModels.has(source) && !this.#publishedModels.has(model);
+	}
+
+	#catalogRowStatus(provider: string, credentialSessionId: string | undefined): "disabled" | "pinned-out" | "enabled" {
+		if (getDisabledProviderIdsFromSettings(this.#settings).has(provider)) return "disabled";
+		// Mirrors `isSessionCredentialPinBlocking`: a runtime or literal config key outranks the pin.
+		const auth = this.authStorage;
+		return auth.hasSessionCredentialUnavailable(provider, credentialSessionId) &&
+			!auth.hasRuntimeApiKey(provider) &&
+			!auth.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner)
+			? "pinned-out"
+			: "enabled";
+	}
+
+	/** A failed pin can hide a retained row from getAvailable without authorizing a different provider. */
+	isModelBlockedBySessionPin(model: Model<Api>, credentialSessionId: string | undefined): boolean {
+		if (this.#catalogRowStatus(model.provider, credentialSessionId) !== "pinned-out") return false;
+		const rows = this.getAll(credentialSessionId);
+		return this.isResolverAliasModel(model)
+			? resolveProviderModelReference(model.provider, model.id, rows) !== undefined
+			: rows.some(row => row.provider === model.provider && row.id === model.id);
+	}
+
+	/** Skip only the credential check, not the account's subscription filter. */
+	#rowsWithoutCredential(provider: string, credentialSessionId: string | undefined): Model<Api>[] {
+		if (this.#keylessProviders.has(provider)) return [];
+		if (this.authStorage.hasAuth(provider, credentialSessionId, { owner: this.#authStorageConfigOwner })) return [];
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		return this.#getCredentialScopedCatalog(credentialSessionId, copilotIds).filter(
+			row => row.provider === provider && this.#matchesSubscription(row, copilotIds),
+		);
+	}
+
+	/**
+	 * The row currently published for exactly `provider`/`id` (no alias or reference resolution) when
+	 * it can serve `credentialSessionId`: listed by {@link getAvailable}, with no unavailable session
+	 * credential pin blocking its provider. `allowMissingCredential` also returns a row whose provider
+	 * is enabled but merely has no credential, so the caller's own sign-in error stays in charge.
+	 */
+	getCurrentModelRow(
+		provider: string,
+		id: string,
+		credentialSessionId: string | undefined,
+		options?: { allowMissingCredential?: boolean },
+	): Model<Api> | undefined {
+		if (this.#catalogRowStatus(provider, credentialSessionId) !== "enabled") return undefined;
+		const exact = (model: Model<Api>) => model.provider === provider && model.id === id;
+		return (
+			this.getAvailable(credentialSessionId).find(exact) ??
+			(options?.allowMissingCredential
+				? this.#rowsWithoutCredential(provider, credentialSessionId).find(exact)
+				: undefined)
+		);
+	}
+
+	/**
+	 * Re-resolve a resolver-created alias against the currently published catalog, preserving its
+	 * requested provider/id. Undefined when the alias no longer resolves to a selectable row.
+	 */
+	getCurrentResolverAliasRow(
+		model: Model<Api>,
+		credentialSessionId: string | undefined,
+		options?: { allowMissingCredential?: boolean },
+	): Model<Api> | undefined {
+		if (this.#catalogRowStatus(model.provider, credentialSessionId) !== "enabled") return undefined;
+		const resolve = (models: readonly Model<Api>[]) =>
+			resolveProviderModelReference(model.provider, model.id, models);
+		return (
+			resolve(this.getAvailable(credentialSessionId)) ??
+			(options?.allowMissingCredential
+				? resolve(this.#rowsWithoutCredential(model.provider, credentialSessionId))
+				: undefined)
+		);
+	}
+
 	/** Provider ids declared in models.yml, including override-only providers. */
 	getConfiguredProviderIds(): readonly string[] {
 		return [...this.#configuredProviderIds];
@@ -8637,6 +8802,17 @@ export class ModelRegistry {
 		return evidence.subscriptionIds;
 	}
 
+	#matchesSubscription(model: Model<Api>, copilotIds: ReadonlySet<string> | null | undefined): boolean {
+		return !(
+			model.provider === "github-copilot" &&
+			copilotIds !== undefined &&
+			!(copilotIds?.has(model.id) ?? this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id)) &&
+			!this.#registryModelKeys.has(`${model.provider}\u0000${model.id}`) &&
+			!this.#customModelOverlays.some(row => row.provider === model.provider && row.id === model.id) &&
+			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
+		);
+	}
+
 	#isModelAvailable(
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
@@ -8647,15 +8823,7 @@ export class ModelRegistry {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
 		if (disabled.has(model.provider)) return false;
 		if (this.#keylessProviders.has(model.provider)) return true;
-		if (
-			model.provider === "github-copilot" &&
-			copilotIds !== undefined &&
-			!(copilotIds?.has(model.id) ?? this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id)) &&
-			!this.#registryModelKeys.has(`${model.provider}\u0000${model.id}`) &&
-			!this.#customModelOverlays.some(row => row.provider === model.provider && row.id === model.id) &&
-			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
-		)
-			return false;
+		if (!this.#matchesSubscription(model, copilotIds)) return false;
 		const configOverridePresent = passiveEnvironment
 			? this.#passiveConfigOverridePresence(model.provider)
 			: undefined;
@@ -9152,8 +9320,13 @@ export class ModelRegistry {
 			return this.#providerActivity.get(model.provider)?.staticModelIds.has(model.id) === true;
 		});
 		if (copilotIds === null) {
-			const overlays = this.#runtimeModelOverlays.filter(model => model.provider === "github-copilot");
-			commonModels.push(...this.#applyRuntimeModels(this.#configuredCopilotModels, overlays));
+			// Finalization clones rows. Publish one stable set per catalog for selection and dispatch checks.
+			if (!this.#copilotFallbackRows) {
+				const overlays = this.#runtimeModelOverlays.filter(model => model.provider === "github-copilot");
+				this.#copilotFallbackRows = this.#applyRuntimeModels(this.#configuredCopilotModels, overlays);
+				for (const model of this.#copilotFallbackRows) this.#publishedModels.add(model);
+			}
+			commonModels.push(...this.#copilotFallbackRows);
 		}
 		// Commands such as `--list-models` read without a credential session. The
 		// effective (default) credential still has a descriptor identity, so its

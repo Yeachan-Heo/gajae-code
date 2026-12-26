@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import * as transport from "@gajae-code/ai/utils/loopback-transport";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
@@ -2635,6 +2636,44 @@ describe("SDK secure-local provider setup controls", () => {
 				// Both refreshes ran on the committed entry; the previous address was never contacted.
 				expect(previous.seen).toEqual([]);
 				expect(next.seen.filter(line => line.startsWith("/api/tags"))).toHaveLength(2);
+			} finally {
+				previous.server.stop(true);
+				next.server.stop(true);
+			}
+		});
+
+		it("sends the live session's next request to the endpoint an endpoint move committed (#8597)", async () => {
+			useRealRefresh();
+			const previous = modelsServer(["shared-model"]);
+			const next = modelsServer(["shared-model"]);
+			try {
+				process.env.OLLAMA_BASE_URL = previous.origin;
+				await registry.refresh("offline");
+				const scope = session.credentialSessionId;
+				await registry.refreshProvider("ollama", "online", scope);
+				const selected = registry
+					.getAvailable(scope)
+					.find(model => model.provider === "ollama" && model.id === "shared-model");
+				if (!selected) throw new Error("Expected the discovered Ollama model");
+				await session.setModel(selected, "default");
+				const requested: (string | undefined)[] = [];
+				const mock = createMockModel({ responses: [{ content: ["ok"] }] });
+				session.agent.streamFn = (model, context, options) => {
+					requested.push(model.baseUrl);
+					return mock.stream(model, context, options);
+				};
+
+				expect(
+					await controls.execute("provider.endpoint.set", {
+						provider: "ollama",
+						values: { baseUrl: next.origin },
+					}),
+				).toMatchObject({ saved: true });
+				await session.prompt("hello");
+
+				expect(requested).toHaveLength(1);
+				expect(requested[0]?.startsWith(next.origin)).toBe(true);
+				expect(session.model?.id).toBe("shared-model");
 			} finally {
 				previous.server.stop(true);
 				next.server.stop(true);

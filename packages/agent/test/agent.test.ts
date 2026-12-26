@@ -6,7 +6,7 @@ import {
 	type AgentTool,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
-import type { ImageContent, SimpleStreamOptions } from "@gajae-code/ai";
+import type { AssistantMessage, AssistantMessageEventStream, ImageContent, SimpleStreamOptions } from "@gajae-code/ai";
 import { z } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { logger } from "@gajae-code/utils";
@@ -137,6 +137,43 @@ describe("Agent", () => {
 		]);
 		expect(decisions[0]?.consumedQueuedMessages[0]).toBe(first);
 		expect(decisions[0]?.consumedQueuedMessages[1]).toBe(second);
+		expect(providerCalls).toBe(0);
+	});
+
+	it("refuses a caller-supplied start refusal after dequeuing exactly the next queued batch", async () => {
+		const decisions: AgentQueuedRunStartDecision[] = [];
+		const consumed: AgentMessage[][] = [];
+		let providerCalls = 0;
+		const agent = new Agent({
+			initialState: { model: createMockModel({ responses: [] }), messages: [createAssistantMessage([])] },
+			followUpMode: "all",
+			streamFn: () => {
+				providerCalls += 1;
+				throw new Error("unexpected provider call");
+			},
+			onFollowUpConsumed: messages => {
+				consumed.push([...messages]);
+			},
+			onQueuedRunStartDecision: decision => decisions.push(decision),
+		});
+		const first: AgentMessage = { role: "user", content: "first", timestamp: 1 };
+		const second: AgentMessage = { role: "user", content: "second", timestamp: 2 };
+		const later: AgentMessage = { role: "user", content: "later", timestamp: 3 };
+		agent.followUp(first);
+		agent.followUp(second);
+		agent.followUp(later, { forceOneAtATime: true });
+		const refusal = new Error("start refused");
+
+		await expect(agent.continueQueuedMessages({ fallbackManaged: true, startRefusal: refusal })).rejects.toBe(
+			refusal,
+		);
+
+		expect(consumed).toEqual([[first, second]]);
+		expect(decisions).toEqual([
+			{ disposition: "not-started", consumedQueuedMessages: [first, second], error: refusal },
+		]);
+		expect(agent.snapshotFollowUp()).toEqual([later]);
+		expect(agent.state.isStreaming).toBe(false);
 		expect(providerCalls).toBe(0);
 	});
 
@@ -1058,5 +1095,124 @@ describe("Agent", () => {
 		expect(message?.role).toBe("assistant");
 		if (message?.role !== "assistant") throw new Error("Expected synthesized assistant error");
 		expect(message.errorStatus).toBe(401);
+	});
+
+	it("releases once after result settlement when acquiring the iterator throws", async () => {
+		const result = Promise.withResolvers<AssistantMessage>();
+		const released = Promise.withResolvers<void>();
+		let releases = 0;
+		const agent = new Agent({
+			initialState: { model: createMockModel(), tools: [] },
+			streamFn: () =>
+				({
+					[Symbol.asyncIterator]() {
+						throw new Error("iterator creation failed");
+					},
+					result: () => result.promise,
+				}) as unknown as AssistantMessageEventStream,
+		});
+		try {
+			await agent.prompt("hello", {
+				beforeProviderRequest: () => () => {
+					releases++;
+					released.resolve();
+				},
+			});
+			expect(agent.state.error).toBe("Agent run failed.");
+			expect(releases).toBe(0);
+		} finally {
+			result.resolve(createAssistantMessage([]));
+		}
+		await released.promise;
+		expect(releases).toBe(1);
+	});
+
+	it("returns an abort immediately and releases the provider request only after a late factory response settles", async () => {
+		const mock = createMockModel();
+		const factoryStarted = Promise.withResolvers<void>();
+		const lateResponse = Promise.withResolvers<AssistantMessageEventStream>();
+		const closeStarted = Promise.withResolvers<void>();
+		const result = Promise.withResolvers<AssistantMessage>();
+		const released = Promise.withResolvers<void>();
+		let releaseCount = 0;
+		const agent = new Agent({
+			initialState: { model: mock, tools: [] },
+			streamFn: () => {
+				factoryStarted.resolve();
+				return lateResponse.promise;
+			},
+		});
+		const run = agent.prompt("hello", {
+			beforeProviderRequest: () => () => {
+				releaseCount += 1;
+				released.resolve();
+			},
+		});
+		await factoryStarted.promise;
+		agent.abort();
+		await run;
+		expect(releaseCount).toBe(0);
+
+		lateResponse.resolve({
+			[Symbol.asyncIterator]: () => ({
+				next: async () => ({ done: true, value: undefined }),
+				return: () => {
+					closeStarted.resolve();
+					return Promise.resolve({ done: true as const, value: undefined });
+				},
+			}),
+			result: () => result.promise,
+		} as unknown as AssistantMessageEventStream);
+		await closeStarted.promise;
+		expect(releaseCount).toBe(0);
+
+		result.resolve(createAssistantMessage([]));
+		await released.promise;
+		expect(releaseCount).toBe(1);
+	});
+
+	it("holds the provider request across an abort until a pending iterator closes and its result settles", async () => {
+		const mock = createMockModel();
+		const response = Promise.withResolvers<AssistantMessageEventStream>();
+		const iteratorStarted = Promise.withResolvers<void>();
+		const closeStarted = Promise.withResolvers<void>();
+		const closeResult = Promise.withResolvers<IteratorResult<never>>();
+		const result = Promise.withResolvers<AssistantMessage>();
+		const released = Promise.withResolvers<void>();
+		let releaseCount = 0;
+		const agent = new Agent({
+			initialState: { model: mock, tools: [] },
+			streamFn: () => response.promise,
+		});
+		const run = agent.prompt("hello", {
+			beforeProviderRequest: () => () => {
+				releaseCount += 1;
+				released.resolve();
+			},
+		});
+		response.resolve({
+			[Symbol.asyncIterator]: () => ({
+				next: () => {
+					iteratorStarted.resolve();
+					return closeResult.promise;
+				},
+				return: () => {
+					closeStarted.resolve();
+					return closeResult.promise;
+				},
+			}),
+			result: () => result.promise,
+		} as unknown as AssistantMessageEventStream);
+		await iteratorStarted.promise;
+		agent.abort();
+		await run;
+		expect(releaseCount).toBe(0);
+		await closeStarted.promise;
+		expect(releaseCount).toBe(0);
+
+		closeResult.resolve({ done: true, value: undefined });
+		result.resolve(createAssistantMessage([]));
+		await released.promise;
+		expect(releaseCount).toBe(1);
 	});
 });
