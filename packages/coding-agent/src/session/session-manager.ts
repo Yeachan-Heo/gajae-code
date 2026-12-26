@@ -19438,6 +19438,7 @@ export class SessionManager {
 
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
 		if (
+			this.#stagedAuthorityRevoked() ||
 			stage.entryRevision !== this.#entryRevision ||
 			stage.leafRevision !== this.#leafRevision ||
 			stage.headerExportRevision !== this.#headerExportRevision ||
@@ -20936,7 +20937,7 @@ export class SessionManager {
 
 	/** Prove manager authority by exact object identity, never by pathname shape. */
 	isArtifactManagerAuthorized(manager: ArtifactManager): boolean {
-		if (this.#artifactClosing || this.#strictClosePending) return false;
+		if (this.#artifactClosing || this.#strictClosePending || this.#stagedAuthorityRevoked()) return false;
 		if (this.#adoptedArtifactManager) return manager === this.#adoptedArtifactManager;
 		if (this.#sessionFile)
 			return manager === this.#artifactManager && this.#artifactManagerSessionFile === this.#sessionFile;
@@ -20956,6 +20957,7 @@ export class SessionManager {
 	}
 
 	#assertArtifactOpen(): void {
+		this.#assertStagedWritable();
 		if (this.#artifactClosing || this.#strictClosePending) throw new Error("Session manager is closing.");
 	}
 
@@ -20973,7 +20975,6 @@ export class SessionManager {
 		manager: ArtifactManager,
 	): void {
 		this.#assertArtifactOpen();
-		this.#assertStagedWritable();
 		if (
 			token !== this.#syncArtifactLifecycle() ||
 			sessionId !== this.#sessionId ||
@@ -21003,7 +21004,7 @@ export class SessionManager {
 	}
 
 	#currentArtifactManager(): ArtifactManager | null {
-		if (this.#artifactClosing || this.#strictClosePending) return null;
+		if (this.#artifactClosing || this.#strictClosePending || this.#stagedAuthorityRevoked()) return null;
 		return this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
 	}
 
@@ -21059,7 +21060,6 @@ export class SessionManager {
 	 * Use `saveArtifact` or `captureArtifactPublication` to publish content.
 	 */
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
-		this.#assertStagedWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const manager = this.#getOrCreateArtifactManager();
 		if (!manager || manager.getManagedStore()) return {};
@@ -21080,7 +21080,6 @@ export class SessionManager {
 	 * read back from the filesystem instead of being retained in memory.
 	 */
 	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
-		this.#assertStagedWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
 		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
@@ -26256,10 +26255,13 @@ export class SessionManager {
 		}
 	}
 
-	#assertStagedWritable(): void {
+	#stagedAuthorityRevoked(): boolean {
 		const staged = this.#stagedPublication;
-		if (staged && (staged.withdrawalStarted || staged.discarded || staged.preservedUnproven))
-			throw new Error("staged_session_write_refused");
+		return !!(staged?.withdrawalStarted || staged?.discarded || staged?.preservedUnproven);
+	}
+
+	#assertStagedWritable(): void {
+		if (this.#stagedAuthorityRevoked()) throw new Error("staged_session_write_refused");
 	}
 
 	/** Finalize a staged publication whose post-fence publisher completed successfully. */

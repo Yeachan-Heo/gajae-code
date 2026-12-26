@@ -96,6 +96,26 @@ for (const managed of [false, true]) {
 			expect(await payload()).toBe("candidate payload");
 		});
 
+		it("revokes previously staged model writes and parent artifact access on withdrawal", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			const artifacts = manager.getArtifactManager();
+			if (!artifacts || !manager.isArtifactManagerAuthorized(artifacts))
+				throw new Error("Expected publication authority");
+			const selection = await manager.stageDefaultModelSelection("provider/model", "high");
+			try {
+				await manager.rollbackCommittedStaged();
+				expect(manager.promoteDefaultModelSelection(selection).kind).toBe("not_promoted");
+				await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+				expect(await payload()).toBeUndefined();
+				expect(manager.getArtifactManager()).toBeNull();
+				expect(manager.isArtifactManagerAuthorized(artifacts)).toBe(false);
+				await expect(manager.ensureArtifactManager()).rejects.toThrow("staged_session_write_refused");
+			} finally {
+				await manager.discardDefaultModelSelectionStage(selection);
+			}
+		});
+
 		it("does not recreate a withdrawn transcript during a later append or flush", async () => {
 			const { manager, final, payload } = await candidate(managed);
 			await manager.commitStaged(deferred);
