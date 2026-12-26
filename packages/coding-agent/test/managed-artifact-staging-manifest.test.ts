@@ -133,6 +133,7 @@ for (const managed of [true, false]) {
 				const name = `.worker.md.${crypto.randomUUID()}.${suffix}`;
 				const file = path.join(staged.dir, name);
 				await fs.writeFile(file, "displaced", { mode: 0o600, flag: "wx" });
+				const before = (await fs.readdir(root)).sort();
 				const beforePublish = vi.fn(() => {});
 				await expect(parent.commitAttemptStaging(staged, attemptId, { beforePublish })).rejects.toThrow(
 					"unsafe_staged_artifact",
@@ -140,7 +141,7 @@ for (const managed of [true, false]) {
 				expect(beforePublish).not.toHaveBeenCalled();
 				await expect(staged.discardAttemptStaging()).rejects.toThrow("unsafe_staged_artifact");
 				expect(await Bun.file(file).text()).toBe("displaced");
-				expect(await fs.readdir(root)).toEqual([".staging"]);
+				expect((await fs.readdir(root)).sort()).toEqual(before);
 			});
 		}
 
