@@ -585,6 +585,28 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks adjacent multiline suffixes without losing the next frame on repeated scrubs", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const frame = "    at main (app.ts:1:1)";
+				const input = ['password="first', 'correct-horse-battery-staple"suffix', frame].join(newline);
+				const expected = ['password="«redacted»', '«redacted»"', frame].join(newline);
+				expect(redact(input)).toBe(expected);
+				expect(redact(expected)).toBe(expected);
+				const ambiguous = ['password="first', 'second"tail"suffix"', frame].join(newline);
+				expect(redact(ambiguous)).toBe(['password="«redacted»', "«redacted»", "«redacted»"].join(newline));
+			}
+		}
+	});
+
+	it("redacts multiline quoted credentials with whitespace suffixes", () => {
+		const input = 'Error: auth failed\npassword="first\ncorrect-horse-battery-staple "suffix';
+		const redacted = redactCrashSecrets(input);
+		expect(redacted).not.toContain("correct-horse-battery-staple");
+		expect(redacted).toContain('password="«redacted»\n«redacted»"suffix');
+		expect(redactCrashSecretsPreservingLines(input)).not.toContain("correct-horse-battery-staple");
+	});
+
 	it("redacts unterminated multiline quoted credential values", () => {
 		const input = 'Error: failure\npassword="first-secret\nsecret-continuation\nfinal-secret';
 		expect(redactCrashSecrets(input)).toBe('Error: failure\npassword="«redacted»\n«redacted»\n«redacted»');

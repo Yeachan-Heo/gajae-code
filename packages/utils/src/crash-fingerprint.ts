@@ -87,6 +87,18 @@ export interface CrashFingerprintOptions {
 	readonly installRoot?: string;
 	/** Home directory used for `<home>` substitution. Defaults to `os.homedir()`. */
 	readonly homeDir?: string;
+	/**
+	 * The name and message are already the masked text a record persists. V4 and later can
+	 * normalize them without running detection a second time over its own output. Omit for
+	 * early v4 records, whose identity used the frozen v4 redactor.
+	 */
+	readonly alreadyMasked?: boolean;
+	/**
+	 * Recovery-only: keep a literal `cue «redacted-auth»` diagnostic unchanged when reading a
+	 * base-produced v4 record. Later v4 records fold the flattened cue and marker to preserve the
+	 * historical identity; base records may have persisted that marker text literally.
+	 */
+	readonly preserveV3LiteralAuthMarkers?: boolean;
 }
 
 /**
@@ -147,20 +159,73 @@ export function replaceAbsolutePaths(text: string, homeDir: string = os.homedir(
  * distinct from `500`). Only high-entropy identifiers are collapsed.
  */
 export function normalizeCrashMessage(message: string, options: CrashFingerprintOptions = {}): string {
-	return normalizeCrashMessageWithRedactor(message, options, redactCrashSecrets);
+	if (options.alreadyMasked) {
+		return normalizeCrashMessageWithRedactor(
+			message,
+			options,
+			identity,
+			options.preserveV3LiteralAuthMarkers ? identity : restoreFlattenedV3AuthIdentity,
+		);
+	}
+	const finish = options.preserveV3LiteralAuthMarkers ? identity : restoreV3AuthIdentity;
+	return normalizeCrashMessageWithRedactor(message, options, redactCrashSecrets, finish);
 }
 
 function normalizeCrashMessageV1(message: string, options: CrashFingerprintOptions = {}): string {
 	return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV1);
 }
 
+function normalizeMessageForVersion(message: string, options: CrashFingerprintOptions, version: number): string {
+	if (version === CRASH_FINGERPRINT_VERSION_V1) return normalizeCrashMessageV1(message, options);
+	if (version === 2) return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV2);
+	if (version === CRASH_FINGERPRINT_VERSION_V3)
+		return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV3);
+	if (version === CRASH_FINGERPRINT_VERSION_V4 && !options.alreadyMasked)
+		return normalizeCrashMessageWithRedactor(message, options, redactCrashSecretsV4);
+	return normalizeCrashMessage(message, options);
+}
+
+function identity(text: string): string {
+	return text;
+}
+
+// The current redactor preserves an auth scheme cue whose credential continued on the next line,
+// while the historical v3 normalizer folded the cue and token into one marker. Keep the v3
+// identity stable for records written before that redaction change. Raw redacted text still has
+// the line break between cue and marker; a persisted record has flattened control characters to
+// spaces, so recovery folds the flattened form too while a literal base diagnostic can be read
+// with `preserveV3LiteralAuthMarkers`.
+const V3_AUTH_HEADER_MASKED_CONTINUATION =
+	/((?<![A-Za-z0-9_-])(?:[A-Za-z0-9][A-Za-z0-9_-]*[_-])?(?:auth|authorization)[A-Za-z0-9_-]*[ \t]*[:=][ \t]*)«redacted»[ \t]*\r?\n[ \t]*«redacted-auth»/gi;
+const V3_AUTH_CUE_MASKED_CONTINUATION = /(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)[ \t]*\r?\n[ \t]*«redacted-auth»/gi;
+const V3_AUTH_HEADER_FLATTENED_MASKED_CONTINUATION =
+	/((?<![A-Za-z0-9_-])(?:[A-Za-z0-9][A-Za-z0-9_-]*[_-])?(?:auth|authorization)[A-Za-z0-9_-]*[ \t]*[:=][ \t]*)«redacted»\s+«redacted-auth»/gi;
+const V3_AUTH_CUE_FLATTENED_MASKED_CONTINUATION = /(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+«redacted-auth»/gi;
+// Historical v3 folded the scheme and its token-shaped continuation into one marker.
+const V3_AUTH_SCHEME_CONTINUATION = /(?<![A-Za-z0-9_-])(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+
+function restoreV3AuthIdentity(text: string): string {
+	return text
+		.replace(V3_AUTH_HEADER_MASKED_CONTINUATION, "$1«redacted-auth»")
+		.replace(V3_AUTH_CUE_MASKED_CONTINUATION, "«redacted-auth»")
+		.replace(V3_AUTH_SCHEME_CONTINUATION, "«redacted-auth»");
+}
+
+function restoreFlattenedV3AuthIdentity(text: string): string {
+	return text
+		.replace(V3_AUTH_HEADER_FLATTENED_MASKED_CONTINUATION, "$1«redacted-auth»")
+		.replace(V3_AUTH_CUE_FLATTENED_MASKED_CONTINUATION, "«redacted-auth»")
+		.replace(V3_AUTH_SCHEME_CONTINUATION, "«redacted-auth»");
+}
+
 function normalizeCrashMessageWithRedactor(
 	message: string,
 	options: CrashFingerprintOptions,
 	redact: (text: string) => string,
+	finish: (text: string) => string = identity,
 ): string {
 	const homeDir = options.homeDir ?? os.homedir();
-	let normalized = redact(message);
+	let normalized = finish(redact(message));
 	normalized = replaceAbsolutePaths(normalized, homeDir);
 	normalized = normalized.replace(UUID_PATTERN, "<uuid>");
 	normalized = normalized.replace(HEX_RUN_PATTERN, match => (/[a-fA-F]/.test(match) ? "<hex>" : "<num>"));
@@ -274,27 +339,15 @@ function computeFingerprint(
 	includeMessage: boolean,
 	version: number,
 ): CrashFingerprint {
-	const normalizeMessage =
-		version === 1
-			? normalizeCrashMessageV1
-			: version === 2
-				? (message: string, opts: CrashFingerprintOptions) =>
-						normalizeCrashMessageWithRedactor(message, opts, redactCrashSecretsV2)
-				: version === 3
-					? (message: string, opts: CrashFingerprintOptions) =>
-							normalizeCrashMessageWithRedactor(message, opts, redactCrashSecretsV3)
-					: version === 4
-						? (message: string, opts: CrashFingerprintOptions) =>
-								normalizeCrashMessageWithRedactor(message, opts, redactCrashSecretsV4)
-						: normalizeCrashMessage;
-	const fingerprintErrorName = truncateUtf8(normalizeMessage(input.name, options) || "Error", 128);
-	const fingerprintMessageClass = normalizeMessage(input.message, options);
-	const errorName =
-		version !== CRASH_FINGERPRINT_VERSION
-			? truncateUtf8(normalizeCrashMessage(input.name, options) || "Error", 128)
-			: fingerprintErrorName;
-	const messageClass =
-		version !== CRASH_FINGERPRINT_VERSION ? normalizeCrashMessage(input.message, options) : fingerprintMessageClass;
+	const fingerprintErrorName = truncateUtf8(normalizeMessageForVersion(input.name, options, version) || "Error", 128);
+	const fingerprintMessageClass = normalizeMessageForVersion(input.message, options, version);
+	let errorName = fingerprintErrorName;
+	let messageClass = fingerprintMessageClass;
+	if (version !== CRASH_FINGERPRINT_VERSION) {
+		const displayOptions = { ...options, alreadyMasked: false, preserveV3LiteralAuthMarkers: false };
+		errorName = truncateUtf8(normalizeCrashMessage(input.name, displayOptions) || "Error", 128);
+		messageClass = normalizeCrashMessage(input.message, displayOptions);
+	}
 	const frames = normalizeCrashFrames(input.stack, options);
 	const identity = includeMessage
 		? ["gjc-crash-fp.v1", fingerprintErrorName, fingerprintMessageClass, ...frames]
