@@ -107,10 +107,9 @@ import {
 	sameIdentity,
 } from "./managed-gc-retirement-codec";
 import {
-	acquireManagedSessionDeleteBarrier,
 	hasLiveManagedTranscriptOwner,
-	isManagedSessionOpenBarrierActive,
 	managedSessionDeleteBarrierKey,
+	tryAcquireManagedSessionDeleteBarrier,
 } from "./managed-session-delete-barrier";
 import {
 	acquireManagedLock,
@@ -149,6 +148,7 @@ import {
 	retireManagedGcOwnerAfterArtifacts as retireManagedGcOwnerAfterArtifactsInternal,
 	taskArtifactOwnerTranscriptResult as taskArtifactOwnerTranscriptResultInternal,
 } from "./managed-task-owner-cleanup";
+import { attemptSessionClaim, claimRefusal, resolveSessionOwnership } from "./session-claim-set";
 import { captureTaskArtifactOwnerDeletionEvidence } from "./task-artifact-owner-access";
 import { taskArtifactOwnerLocatorFromTranscriptBytes } from "./task-artifact-owner-transcript";
 
@@ -6296,7 +6296,8 @@ export async function reconcileManagedTombstones(
 		scope.platform === "win32" ? "windows-existing-verify-first" : "default",
 	);
 	if (prepared.kind === "error") throw new Error(prepared.message);
-	for (const name of fs.readdirSync(directory)) {
+	const ownership = resolveSessionOwnership();
+	tombstones: for (const name of fs.readdirSync(directory)) {
 		const tombstone = path.join(directory, name);
 		const discoveredTargets = retiredTargets(scope, tombstone);
 		if (!discoveredTargets || discoveredTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target)))
@@ -6306,24 +6307,22 @@ export async function reconcileManagedTombstones(
 			if (!(await cleanupCompleted(scope, tombstone, target))) nonCompletedTargets.push(target);
 		}
 		if (nonCompletedTargets.length === 0) continue;
-		const barrierKeyList: string[] = [];
-		let deferred = false;
-		for (const target of nonCompletedTargets) {
-			const key = managedSessionDeleteBarrierKey(target.path);
-			// Defer a tombstone whose target is the transcript this call is opening: the open
-			// barrier held by the current context would otherwise wait on itself for the delete barrier.
-			if (isManagedSessionOpenBarrierActive(key) || hasLiveManagedTranscriptOwner(target.sessionId, target.path)) {
-				deferred = true;
-				break;
-			}
-			barrierKeyList.push(key);
-		}
-		if (deferred) continue;
-		const activeBarrierKeys = [...new Set(barrierKeyList)].sort();
+		if (nonCompletedTargets.some(target => hasLiveManagedTranscriptOwner(target.sessionId, target.path))) continue;
+		const activeBarrierKeys = new Set(nonCompletedTargets.map(target => managedSessionDeleteBarrierKey(target.path)));
+		const sessionIds = new Set(nonCompletedTargets.map(target => target.sessionId));
 		let lock: ManagedStorageLock | undefined;
-		const barrierReleases: Array<() => void> = [];
+		const releases: Array<() => void> = [];
 		try {
-			for (const key of activeBarrierKeys) barrierReleases.push(await acquireManagedSessionDeleteBarrier(key));
+			for (const id of sessionIds) {
+				const attempt = await attemptSessionClaim(ownership, id);
+				if (attempt.status === "claimed") releases.push(() => attempt.claim.release());
+				if (claimRefusal(ownership, id, attempt)) continue tombstones;
+			}
+			for (const key of activeBarrierKeys) {
+				const release = tryAcquireManagedSessionDeleteBarrier(key);
+				if (!release) continue tombstones;
+				releases.push(release);
+			}
 			lock = await acquireManagedLock(
 				path.join(managedInternalDirectory(scope), MANAGED_LOCKS_DIRECTORY),
 				path.basename(tombstone, ".json"),
@@ -6347,7 +6346,11 @@ export async function reconcileManagedTombstones(
 			for (const target of lockedTargets) {
 				lock.assertOwned();
 				if (await cleanupCompleted(scope, tombstone, target)) continue;
-				if (!activeBarrierKeys.includes(managedSessionDeleteBarrierKey(target.path))) continue;
+				if (
+					!sessionIds.has(target.sessionId) ||
+					!activeBarrierKeys.has(managedSessionDeleteBarrierKey(target.path))
+				)
+					continue;
 				if (hasLiveManagedTranscriptOwner(target.sessionId, target.path)) continue;
 				try {
 					const pending = pendingCleanupReceipt(scope, tombstone, target);
@@ -6667,8 +6670,11 @@ export async function reconcileManagedTombstones(
 				}
 			}
 		} finally {
-			if (lock) await lock.release();
-			for (const release of barrierReleases.reverse()) release();
+			try {
+				if (lock) await lock.release();
+			} finally {
+				for (const release of releases.reverse()) release();
+			}
 		}
 	}
 }

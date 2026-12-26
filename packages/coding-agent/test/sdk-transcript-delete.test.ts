@@ -20,6 +20,8 @@ import {
 	assertNoManagedSessionDeletionInProgress,
 	enterManagedSessionOpenBarrier,
 	ManagedSessionDeletionInProgressError,
+	managedSessionDeleteBarrierKey,
+	withManagedSessionOpenBarrier,
 } from "../src/session/internal/managed-session-delete-barrier";
 import * as managedSessionScope from "../src/session/internal/managed-session-scope";
 import { windowsTranscriptShortName } from "../src/session/internal/managed-session-short-name";
@@ -1477,6 +1479,145 @@ describe("deleteSessionTranscript managed contract", () => {
 		} finally {
 			await reopened.close();
 		}
+	});
+
+	it("preserves an interrupted transcript while another process holds the enforce claim", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const originalBytes = await Bun.file(file).text();
+		const scope = managedScopeFor(file, cwd);
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "initial") throw new Error("interrupted_held_claim");
+		};
+		try {
+			const interrupted = await deleteSessionTranscript(file, managedOptions(id, identity)).catch(error => error);
+			expect(interrupted).toBeInstanceOf(Error);
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		expect(await Bun.file(file).exists()).toBe(true);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const beforeTombstones = (await fs.readdir(tombstones)).sort();
+		expect(beforeTombstones.length).toBeGreaterThan(0);
+
+		const heldBackend: SessionOwnerLockBackend = {
+			tryAcquire: () => Promise.resolve({ status: native.FileLockAcquireStatus.Held }),
+			probe: () => Promise.resolve({ state: native.FileLockProbeState.Held }),
+		};
+		SessionOwnershipTestHooks.mode = "enforce";
+		SessionOwnershipTestHooks.lockBackend = heldBackend;
+		try {
+			const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+			expect(recovered.kind).toBe("resolved");
+			expect(identityOf(file)).toEqual(identity);
+			expect(await Bun.file(file).text()).toBe(originalBytes);
+			expect((await fs.readdir(tombstones)).sort()).toEqual(beforeTombstones);
+		} finally {
+			delete SessionOwnershipTestHooks.lockBackend;
+			SessionOwnershipTestHooks.mode = "off";
+		}
+	});
+
+	it("defers recovery without waiting while another async context holds the open barrier", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const originalBytes = await Bun.file(file).text();
+		const scope = managedScopeFor(file, cwd);
+		const barrierKey = managedSessionDeleteBarrierKey(file);
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "initial") throw new Error("interrupted_open_barrier");
+		};
+		try {
+			const interrupted = await deleteSessionTranscript(file, managedOptions(id, identity)).catch(error => error);
+			expect(interrupted).toBeInstanceOf(Error);
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		expect(await Bun.file(file).exists()).toBe(true);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		const entered = Promise.withResolvers<void>();
+		const releaseOpen = Promise.withResolvers<void>();
+		const holding = withManagedSessionOpenBarrier(barrierKey, async () => {
+			entered.resolve();
+			await releaseOpen.promise;
+		});
+		let recovery: ReturnType<typeof managedSessionScope.prepareManagedSessionScopeForWrite> | undefined;
+		try {
+			await entered.promise;
+			recovery = managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			let outcome: Awaited<ReturnType<typeof managedSessionScope.prepareManagedSessionScopeForWrite>> | undefined;
+			try {
+				outcome = await Promise.race([
+					recovery,
+					new Promise<undefined>(resolve => {
+						timer = setTimeout(() => resolve(undefined), 1_000);
+					}),
+				]);
+			} finally {
+				if (timer !== undefined) clearTimeout(timer);
+			}
+			if (!outcome) throw new Error("Recovery waited for the open barrier held by another async context");
+			expect(outcome.kind).toBe("resolved");
+			expect(identityOf(file)).toEqual(identity);
+			expect(await Bun.file(file).text()).toBe(originalBytes);
+			const names = await fs.readdir(tombstones);
+			expect(names.some(name => name.includes(".cleanup-pending-"))).toBe(true);
+			expect(names.some(name => name.includes(".cleanup-completed-"))).toBe(false);
+		} finally {
+			releaseOpen.resolve();
+			await holding;
+			if (recovery) await recovery.catch(() => {});
+		}
+		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		expect(recovered.kind).toBe("resolved");
+		expect(await Bun.file(file).exists()).toBe(false);
+	});
+
+	it("surfaces a recovery lock release failure and allows barrier re-entry and re-recovery", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const identity = captureTranscriptDeleteIdentity(file);
+		const scope = managedScopeFor(file, cwd);
+		const barrierKey = managedSessionDeleteBarrierKey(file);
+		const tombstoneLockPath = path.join(
+			scope.directoryPath,
+			".gjc-managed-session-internal",
+			"locks",
+			`${path.basename(expectedTombstonePath(scope, file), ".json")}.lock`,
+		);
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "initial") throw new Error("interrupted_release_failure");
+		};
+		try {
+			const interrupted = await deleteSessionTranscript(file, managedOptions(id, identity)).catch(error => error);
+			expect(interrupted).toBeInstanceOf(Error);
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		expect(await Bun.file(file).exists()).toBe(true);
+		let releasedLockPath: string | undefined;
+		managedSessionStorage.ManagedLockTestHooks.afterReleaseDurable = lockPath => {
+			if (lockPath !== tombstoneLockPath) return;
+			releasedLockPath = lockPath;
+			throw new Error("durability_failed");
+		};
+		let recovered: Awaited<ReturnType<typeof managedSessionScope.prepareManagedSessionScopeForWrite>> | undefined;
+		try {
+			recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		} finally {
+			managedSessionStorage.ManagedLockTestHooks.afterReleaseDurable = undefined;
+		}
+		expect(releasedLockPath).toBe(tombstoneLockPath);
+		expect(recovered).toMatchObject({ kind: "error", code: "durability_failed" });
+		expect(await Bun.file(file).exists()).toBe(false);
+		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(true);
+		expect(() => assertNoManagedSessionDeletionInProgress(barrierKey)).not.toThrow();
+		const releaseOpen = enterManagedSessionOpenBarrier(barrierKey);
+		releaseOpen();
+		const recoveredAgain = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
+		expect(recoveredAgain.kind).toBe("resolved");
+		expect(await Bun.file(file).exists()).toBe(false);
 	});
 
 	it.each([

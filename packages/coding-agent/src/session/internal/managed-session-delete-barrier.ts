@@ -225,12 +225,6 @@ export function assertNoManagedSessionDeletionInProgress(key: string): void {
 	if (state?.deletingPath !== undefined && state.activeOpens === 0) throw new ManagedSessionDeletionInProgressError();
 }
 
-/** Whether the current async context already holds an open barrier for this transcript. */
-export function isManagedSessionOpenBarrierActive(key: string): boolean {
-	const normalized = normalizeBarrierKey(key);
-	return openContext.getStore()?.get(normalized)?.active === true;
-}
-
 /** Register an open from before the transcript is read through manager construction or failure. */
 export function enterManagedSessionOpenBarrier(key: string): () => void {
 	const normalized = normalizeBarrierKey(key);
@@ -257,31 +251,44 @@ export async function withManagedSessionOpenBarrier<T>(key: string, run: () => T
 	}
 }
 
-/** Acquire the exclusive deletion barrier, waiting for earlier opens to finish before returning. */
-export async function acquireManagedSessionDeleteBarrier(key: string): Promise<() => void> {
-	for (;;) {
-		const alternate = process.platform === "win32" ? windowsTranscriptShortName(key) : undefined;
-		const shortName = alternate === undefined ? undefined : foldSpelling(alternate);
-		const normalized = normalizeBarrierKey(key, shortName);
-		const state = stateFor(normalized);
-		if (state.deletingPath !== undefined) {
-			await waitForBarrierChange(state);
-			continue;
-		}
-		state.deletingPath = key;
-		// Capture both spellings while the directory entry still exists. The
-		// short name cannot be rediscovered after the verified unlink.
-		state.shortName = shortName;
-		while (state.activeOpens > 0) await waitForBarrierChange(state);
-		let released = false;
-		return () => {
+function reserveDeletion(key: string, deferOnOpen: boolean): { state: BarrierState; release?: () => void } {
+	const alternate = process.platform === "win32" ? windowsTranscriptShortName(key) : undefined;
+	const shortName = alternate === undefined ? undefined : foldSpelling(alternate);
+	const normalized = normalizeBarrierKey(key, shortName);
+	const state = stateFor(normalized);
+	if (state.deletingPath !== undefined || (deferOnOpen && state.activeOpens > 0)) return { state };
+	state.deletingPath = key;
+	// The short name cannot be rediscovered after the verified unlink.
+	state.shortName = shortName;
+	let released = false;
+	return {
+		state,
+		release() {
 			if (released) return;
 			released = true;
 			state.deletingPath = undefined;
 			state.shortName = undefined;
 			wakeWaiters(state);
 			cleanupState(normalized, state);
-		};
+		},
+	};
+}
+
+/** Replay can run inside another open; never wait for an open or another deletion. */
+export function tryAcquireManagedSessionDeleteBarrier(key: string): (() => void) | undefined {
+	return reserveDeletion(key, true).release;
+}
+
+/** Acquire the exclusive deletion barrier, waiting for earlier opens to finish before returning. */
+export async function acquireManagedSessionDeleteBarrier(key: string): Promise<() => void> {
+	for (;;) {
+		const { state, release } = reserveDeletion(key, false);
+		if (!release) {
+			await waitForBarrierChange(state);
+			continue;
+		}
+		while (state.activeOpens > 0) await waitForBarrierChange(state);
+		return release;
 	}
 }
 
