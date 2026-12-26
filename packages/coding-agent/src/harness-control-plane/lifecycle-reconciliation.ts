@@ -37,9 +37,11 @@ export async function reconcileOwnerLifecycle(input: {
 	nowIso: () => string;
 }): Promise<SessionState> {
 	const { state, observation, completedTerminal } = input;
+	const ownerLossEstablished = input.ownerLossEstablished ?? true;
 	if (
 		completedTerminal &&
 		!observation.ownerLive &&
+		ownerLossEstablished &&
 		observation.gitDelta === "clean" &&
 		state.lifecycle !== "completed" &&
 		state.lifecycle !== "retired"
@@ -49,7 +51,7 @@ export async function reconcileOwnerLifecycle(input: {
 		state.updatedAt = input.nowIso();
 		await input.persist(state);
 	}
-	if (needsVanishedOwnerBlock(state, observation, completedTerminal, input.ownerLossEstablished ?? true)) {
+	if (needsVanishedOwnerBlock(state, observation, completedTerminal, ownerLossEstablished)) {
 		const blocker = `owner-vanished:${observation.gitDelta}`;
 		state.lifecycle = "blocked";
 		state.blockers = state.blockers.includes(blocker) ? state.blockers : [...state.blockers, blocker];

@@ -6356,7 +6356,12 @@ export class AcpAgent implements AcpAgentHandlers {
 		if (failedTerminal) {
 			void decorationStart.then(
 				async () =>
-					await this.#publishPromptPhaseIdle(id, adapter, turnFailed ? { gjcTurnFailed: true } : undefined),
+					await this.#publishPromptPhaseIdle(
+						id,
+						adapter,
+						turnFailed ? { gjcTurnFailed: true } : undefined,
+						turnFailed ? publicationGeneration : undefined,
+					),
 			);
 			return;
 		}
@@ -6428,10 +6433,15 @@ export class AcpAgent implements AcpAgentHandlers {
 	 * awaits the transport write, so awaiting it ahead of resolution lets a backpressured
 	 * client hold the settlement hostage.
 	 */
-	async #publishPromptPhaseIdle(id: string, adapter: AcpSdkAdapter, idleMeta?: JsonObject): Promise<void> {
+	async #publishPromptPhaseIdle(
+		id: string,
+		adapter: AcpSdkAdapter,
+		idleMeta?: JsonObject,
+		idlePublicationGeneration?: number,
+	): Promise<void> {
 		const record = this.#sessions.get(id);
 		if (!record || record.adapter !== adapter) return;
-		await this.#publishPromptPhase(id, adapter, this.#promptPhaseOwner(record), idleMeta);
+		await this.#publishPromptPhase(id, adapter, this.#promptPhaseOwner(record), idleMeta, idlePublicationGeneration);
 	}
 
 	#promptPhaseOwner(record: SessionRecord): PromptPhaseOwner {
@@ -6443,15 +6453,23 @@ export class AcpAgent implements AcpAgentHandlers {
 		adapter: AcpSdkAdapter,
 		observedPrompt: PromptPhaseOwner,
 		idleMeta?: JsonObject,
+		idlePublicationGeneration?: number,
 	): Promise<void> {
 		const pending = this.#promptPhaseTails.get(id);
 		if (pending) {
 			await pending;
 			const current = this.#sessions.get(id);
-			if (current) await this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current), idleMeta);
+			if (current)
+				await this.#publishPromptPhase(
+					id,
+					current.adapter,
+					this.#promptPhaseOwner(current),
+					idleMeta,
+					idlePublicationGeneration,
+				);
 			return;
 		}
-		const task = this.#runPromptPhase(id, adapter, observedPrompt, idleMeta);
+		const task = this.#runPromptPhase(id, adapter, observedPrompt, idleMeta, idlePublicationGeneration);
 		let tail: Promise<void>;
 		tail = task.finally(() => {
 			if (this.#promptPhaseTails.get(id) === tail) this.#promptPhaseTails.delete(id);
@@ -6465,10 +6483,18 @@ export class AcpAgent implements AcpAgentHandlers {
 		adapter: AcpSdkAdapter,
 		observedPrompt: PromptPhaseOwner,
 		idleMeta?: JsonObject,
+		idlePublicationGeneration?: number,
 	): Promise<void> {
 		try {
 			await Bun.sleep(0);
 			for (;;) {
+				const current = this.#sessions.get(id);
+				const idleForUpdate =
+					idleMeta &&
+					(idlePublicationGeneration === undefined ||
+						(current?.adapter === adapter && current.publicationGeneration === idlePublicationGeneration))
+						? idleMeta
+						: undefined;
 				await this.#connection.sessionUpdate({
 					sessionId: id,
 					update: {
@@ -6476,20 +6502,22 @@ export class AcpAgent implements AcpAgentHandlers {
 						...(observedPrompt ? { updatedAt: new Date().toISOString() } : {}),
 						_meta: observedPrompt
 							? { gjcPhase: "working", running: true, gjcRunning: true }
-							: { gjcPhase: "idle", running: false, gjcRunning: false, ...(idleMeta ?? {}) },
+							: { gjcPhase: "idle", running: false, gjcRunning: false, ...(idleForUpdate ?? {}) },
 					},
 				});
 				// A prompt may start or finish while any phase write is backpressured.
 				// Continue until the last published phase describes the current waiter.
-				const current = this.#sessions.get(id);
-				if (!current) return;
-				if (current.adapter !== adapter) {
-					void this.#publishPromptPhase(id, current.adapter, this.#promptPhaseOwner(current));
+				const after = this.#sessions.get(id);
+				if (!after) return;
+				if (after.adapter !== adapter) {
+					void this.#publishPromptPhase(id, after.adapter, this.#promptPhaseOwner(after));
 					return;
 				}
-				const currentOwner = this.#promptPhaseOwner(current);
+				const currentOwner = this.#promptPhaseOwner(after);
 				if (currentOwner === observedPrompt) return;
 				observedPrompt = currentOwner;
+				idleMeta = undefined;
+				idlePublicationGeneration = undefined;
 			}
 		} catch {
 			// The client transport is gone; there is no phase left to restore.

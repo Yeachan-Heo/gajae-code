@@ -3149,6 +3149,41 @@ test("ACP failure settlement cannot publish stale phase state over a replacement
 	}
 });
 
+test("ACP failed-turn metadata does not leak onto a settled successor turn", async () => {
+	const fixture = await createFixture({ blockIdleUpdate: true, blockWorkingReconciliation: true });
+	try {
+		const failed = prompt(fixture, "failed turn with blocked idle metadata");
+		await bounded(fixture.promptDelivered, "first prompt delivery");
+		fixture.sendFailed("prompt_failed");
+		await expect(bounded(failed, "failed prompt settlement")).rejects.toMatchObject({ code: "prompt_failed" });
+		await bounded(fixture.idleUpdateEntered, "blocked failed idle publication");
+		const idleBefore = idlePhaseUpdates(fixture.updates);
+		const turnFailedIdleUpdates = (): number =>
+			fixture.updates.filter(
+				update =>
+					update.update.sessionUpdate === "session_info_update" &&
+					(update.update as { _meta?: { gjcPhase?: string } })._meta?.gjcPhase === "idle" &&
+					(update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed === true,
+			).length;
+
+		const { pending: successor } = await promptWhenDelivered(fixture, "successor after failed turn", 2);
+		fixture.releaseIdleUpdate();
+		await bounded(fixture.workingUpdateEntered, "blocked successor working publication");
+		fixture.sendStopped("end_turn");
+		expect(await bounded(successor, "successor settlement")).toEqual({ stopReason: "end_turn" });
+		fixture.releaseWorkingUpdate();
+		await waitFor(
+			() => idlePhaseUpdates(fixture.updates) >= idleBefore + 3,
+			"successor phase and end-of-turn idle updates",
+		);
+		expect(turnFailedIdleUpdates()).toBe(1);
+	} finally {
+		fixture.releaseIdleUpdate();
+		fixture.releaseWorkingUpdate();
+		fixture.dispose();
+	}
+});
+
 test("ACP reconciliation releases a successor whose delayed acknowledgement is invalid", async () => {
 	const fixture = await createFixture({ blockIdleUpdate: true, deferSecondPromptAcknowledgement: true });
 	try {

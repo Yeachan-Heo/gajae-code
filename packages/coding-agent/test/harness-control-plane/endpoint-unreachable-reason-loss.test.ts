@@ -194,6 +194,43 @@ describe("endpoint-unreachable reason propagation", () => {
 		}
 	});
 
+	it("observe does not complete a live lease with a prior completed terminal during a socket permission failure", async () => {
+		gitInit(workspace);
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		expect(started.code).toBe(0);
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		await seedObservingActivity(sessionId);
+		await appendEvent(root, sessionId, {
+			eventId: "evt-completed",
+			cursor: 4,
+			createdAt: "2026-06-03T00:00:04.000Z",
+			severity: "info",
+			kind: "rpc_agent_completed",
+			state: { sessionId, lifecycle: "finalizing", harness: "gajae-code", ownerLive: true, blockers: [] },
+			evidence: { signal: "completed", outcome: "completed" },
+			nextAllowedActions: [],
+			writer: { ownerId: "owner-live", leaseEpoch: 1 },
+		});
+		const socketPath = controlSocketPath(root, sessionId);
+		const server = await listenPermissionDeniedSocket(socketPath);
+		try {
+			await writeLiveLease(sessionId, socketPath);
+
+			const res = runHarness(["observe", "--session", sessionId]);
+			expect(res.code).toBe(0);
+			expect(res.json.state.lifecycle).toBe("observing");
+			expect(res.json.state.blockers).toEqual([]);
+			expect(res.json.evidence.reason).toBe("owner-socket-permission-denied");
+
+			const persisted = await readSessionState(root, sessionId);
+			expect(persisted?.lifecycle).toBe("observing");
+			expect(persisted?.blockers).toEqual([]);
+		} finally {
+			await fs.chmod(socketPath, 0o600).catch(() => undefined);
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
+	});
+
 	it("recover refuses a live endpoint-unreachable owner without persisting a vanish receipt", async () => {
 		gitInit(workspace);
 		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
