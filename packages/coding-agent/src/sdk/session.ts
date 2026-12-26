@@ -6648,8 +6648,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 		for (;;) {
 			while (model && (savedModelCommitChanged() || (sharedRestore && savedModelCommitPending()))) {
-				const { provider, id } = model;
-				const api = modelSelectedApi ?? model.api;
+				const selected = model;
+				const { provider, id } = selected;
+				const api = modelSelectedApi ?? selected.api;
 				const findRebound = (): Model | undefined =>
 					modelRegistry
 						.getAvailable(credentialSessionId)
@@ -6666,7 +6667,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						return;
 					}
 					if (!catalogModel) {
-						selectedModelRemoved = true;
+						// A changed endpoint evicts old dynamic rows before discovery can succeed.
+						// Only an unregistered source or a confirmed exclusion proves removal.
+						const unregistered =
+							!modelRegistry.getRefreshableProviders().includes(provider) &&
+							!modelRegistry.getConfiguredProviderIds().includes(provider) &&
+							!modelRegistry.isRuntimeRegisteredProvider(provider);
+						selectedModelRemoved =
+							unregistered ||
+							(await modelRegistry.isModelExcludedByCurrentEndpoint(selected, credentialSessionId));
 						return;
 					}
 					// Missing current-endpoint evidence is not removal: only a successful current listing
