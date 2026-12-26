@@ -405,7 +405,21 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			continue;
 		}
 		if (durable.kind === "rename_failure") {
-			await expect(manager.commitStaged()).rejects.toThrow();
+			// Remapping can replace the transcript, so identify it at the move boundary.
+			const publish = native.renameNoReplacePathAsync;
+			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+				if (args[1] === ctx.finalPath) {
+					const file = await lstat(args[0], { bigint: true });
+					ctx.discardedTranscripts = new Set([`${file.dev}:${file.ino}`]);
+				}
+				return publish(...args);
+			});
+			try {
+				await expect(manager.commitStaged()).rejects.toThrow();
+				expect(ctx.discardedTranscripts?.size).toBe(1);
+			} finally {
+				hook.mockRestore();
+			}
 			await manager.discardStaged();
 			attempts.push({ selector: script.selector, phase: "durable", code: "post_acceptance_failure" });
 			const after = await residueSnapshot(ctx);
