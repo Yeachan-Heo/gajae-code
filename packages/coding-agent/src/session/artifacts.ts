@@ -9,6 +9,8 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
 import {
 	canonicalFileId,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
@@ -26,6 +28,11 @@ import {
 } from "./internal/managed-session-storage";
 import { writeExplicitOwnerOnlyTextSync } from "./session-storage";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+
+const ATTEMPT_OWNER = ".artifact-attempt-owner";
+type AttemptInventory =
+	| NativeDirectoryTreeSnapshot
+	| { name: string; dev: bigint; ino: bigint; size: bigint; ctimeNs: bigint; mtimeNs: bigint }[];
 
 export interface ManagedOutputGeneration {
 	outputFilename: string;
@@ -155,7 +162,10 @@ export class ArtifactManager {
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
-	readonly #claimedAttemptIds = new Set<string>();
+	readonly #savedFiles = new Set<string>();
+	#activeWrites = 0;
+	#issuedPathRoot?: fsSync.BigIntStats;
+	readonly #publishingAttempts = new Map<string, ArtifactManager>();
 	readonly #reservations = new WeakMap<ArtifactManager, AttemptPublication[]>();
 	#stagingParent: ArtifactManager | undefined;
 	#retirement?: Promise<void>;
@@ -202,6 +212,39 @@ export class ArtifactManager {
 
 	assertManagedBinding(): void {
 		this.#store?.assertBound();
+	}
+
+	#assertPathRoot(): void {
+		if (!this.#issuedPathRoot) return;
+		const current = fsSync.lstatSync(this.#dir, { bigint: true });
+		if (
+			!current.isDirectory() ||
+			current.dev !== this.#issuedPathRoot.dev ||
+			current.ino !== this.#issuedPathRoot.ino
+		)
+			throw new Error("artifact_staging_root_changed");
+	}
+
+	#isPublishing(): boolean {
+		return (
+			!!this.#attemptId &&
+			!!this.#stagingParent &&
+			this.#stagingParent.#publishingAttempts.get(this.#attemptId) === this
+		);
+	}
+
+	#beginWrite(filename?: string): Disposable | undefined {
+		if (!this.#stagingParent) return;
+		if (this.#retirement) throw new Error("artifact_attempt_retired");
+		if (this.#isPublishing()) throw new Error("artifact_attempt_already_claimed");
+		if (filename?.toLowerCase() === ATTEMPT_OWNER) throw new Error("Unsafe named artifact");
+		this.#assertPathRoot();
+		this.#activeWrites++;
+		return {
+			[Symbol.dispose]: () => {
+				this.#activeWrites--;
+			},
+		};
 	}
 
 	async #ensureDir(): Promise<void> {
@@ -300,6 +343,7 @@ export class ArtifactManager {
 
 	async replaceNamed(filename: string, content: string): Promise<void> {
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
+		using _write = this.#beginWrite(filename);
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, Buffer.from(content, "utf8"));
 		// Named files, including draft.txt, are created here.
@@ -308,6 +352,7 @@ export class ArtifactManager {
 
 	async replaceNamedBytes(filename: string, bytes: Uint8Array): Promise<void> {
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
+		using _write = this.#beginWrite(filename);
 		await this.#ensureDir();
 		if (this.#store) await this.#store.replace(filename, bytes);
 		else await Bun.write(path.join(this.#dir, filename), bytes);
@@ -322,6 +367,7 @@ export class ArtifactManager {
 		if (!isSafeFilename(selectorFilename) || !isSafeFilename(outputFilenamePrefix)) {
 			throw new Error("Unsafe managed output generation");
 		}
+		using _write = this.#beginWrite(selectorFilename);
 		await this.#ensureDir();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
 
@@ -380,6 +426,7 @@ export class ArtifactManager {
 	}
 	async publishNamedNoReplace(filename: string, bytes: Uint8Array): Promise<void> {
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) throw new Error("Unsafe named artifact");
+		using _write = this.#beginWrite(filename);
 		await this.#ensureDir();
 		if (this.#store) await this.#store.publishNoReplace(filename, bytes);
 		else await publishManagedFileNoReplace(path.join(this.#dir, filename), bytes);
@@ -396,6 +443,7 @@ export class ArtifactManager {
 		if (this.#retirement) return false;
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
 		try {
+			using _write = this.#beginWrite(filename);
 			if (this.#store) {
 				const staged = expected
 					? { identity: expected, bytes: Buffer.alloc(0) }
@@ -451,7 +499,7 @@ export class ArtifactManager {
 	 * Prefer `allocatePath` or `save`; this synchronous seam exists for pruning callbacks.
 	 */
 	allocateId(): number {
-		if (this.#retirement) throw new Error("artifact_attempt_retired");
+		using _write = this.#beginWrite();
 		const id = this.#claimNextIdSync();
 		this.#allocatedIds.add(String(id));
 		return id;
@@ -465,6 +513,7 @@ export class ArtifactManager {
 	 * path-writing tools. Use `save` for terminally published artifact content.
 	 */
 	async allocatePath(toolType: string): Promise<{ id: string; path?: string }> {
+		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		const id = String(await this.#claimIdBlock(1));
 		this.#allocatedIds.add(id);
@@ -478,6 +527,7 @@ export class ArtifactManager {
 	 * the artifact directory only after the complete terminal payload exists.
 	 */
 	async save(content: string, toolType: string, options: ArtifactSaveOptions = {}): Promise<string> {
+		using _write = this.#beginWrite();
 		await this.#ensureDir();
 		const id = String(await this.#claimIdBlock(1));
 		this.#allocatedIds.add(id);
@@ -490,7 +540,9 @@ export class ArtifactManager {
 						return `${truncated.text}\n[artifact truncated after ${truncated.bytes} bytes; omitted at least ${contentBytes - truncated.bytes} bytes]\n`;
 					})()
 				: content;
-		await this.#publish(published, this.#filename(id, toolType));
+		const filename = this.#filename(id, toolType);
+		await this.#publish(published, filename);
+		if (this.#stagingParent) this.#savedFiles.add(filename);
 		return id;
 	}
 
@@ -508,7 +560,7 @@ export class ArtifactManager {
 	 */
 	async listFiles(): Promise<string[]> {
 		// A staged inventory authorizes publication; it must never mask a failed listing.
-		if (this.#attemptId !== undefined) return this.#listAttemptFiles();
+		if (this.#attemptId !== undefined) return (await this.#listAttemptFiles()).filter(name => name !== ATTEMPT_OWNER);
 		try {
 			if (this.#store) {
 				return this.#store
@@ -532,12 +584,7 @@ export class ArtifactManager {
 			}
 			return files;
 		}
-		// An unused path-backed attempt need not have created its directory yet.
-		const root = await fs.lstat(this.#dir).catch((error: NodeJS.ErrnoException) => {
-			if (!this.#dirCreated && error.code === "ENOENT") return null;
-			throw error;
-		});
-		if (!root) return [];
+		const root = await fs.lstat(this.#dir);
 		if (!root.isDirectory()) throw new Error("unsafe_staged_artifact");
 		const entries = await fs.readdir(this.#dir, { withFileTypes: true });
 		return entries.map(entry => {
@@ -546,7 +593,25 @@ export class ArtifactManager {
 		});
 	}
 
+	#pathInventory() {
+		this.#assertPathRoot();
+		return fsSync
+			.readdirSync(this.#dir)
+			.sort()
+			.map(name => {
+				const stat = fsSync.lstatSync(path.join(this.#dir, name), { bigint: true });
+				if (!stat.isFile() || !isSafeFilename(name)) throw new Error("unsafe_staged_artifact");
+				const { dev, ino, size, ctimeNs, mtimeNs } = stat;
+				return { name, dev, ino, size, ctimeNs, mtimeNs };
+			});
+	}
+
+	#inventory() {
+		return this.#store ? this.#store.captureTree("") : this.#pathInventory();
+	}
+
 	async #readAttemptFile(source: string): Promise<Uint8Array> {
+		this.#assertPathRoot();
 		if (this.#store) {
 			const file = this.#store.readExpected(source);
 			if (!file) throw new Error("staged_artifact_missing");
@@ -569,30 +634,46 @@ export class ArtifactManager {
 
 	/** Create an isolated artifact manager rooted below this manager's staging area. */
 	createAttemptStaging(attemptId: string): ArtifactManager {
-		if (this.#retirement) throw new Error("artifact_attempt_retired");
+		using _write = this.#beginWrite();
 		assertSafeAttemptId(attemptId);
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
-		const target = this.#store
-			? this.#store.deriveSubtree(stagingRelativePath)
-			: path.join(this.#dir, stagingRelativePath);
+		const attemptDir = path.join(this.#dir, stagingRelativePath);
+		this.assertManagedBinding();
+		const existing = fsSync.lstatSync(attemptDir, { throwIfNoEntry: false });
+		if (existing) throw new Error(existing.isDirectory() ? "unmapped_staged_artifact" : "unsafe_staged_artifact");
+		// Path-backed stores can claim the directory itself with exclusive mkdir. A
+		// retained authority must create through its descriptor and claim a private leaf.
+		const retained = this.#store?.retainAuthority();
+		retained?.close();
+		if (!retained) {
+			if (this.#store) {
+				this.#store.ensureDirectory(".staging");
+				if (fsSync.lstatSync(`${attemptDir}.removing`, { throwIfNoEntry: false }))
+					throw new Error("artifact_attempt_cleanup_pending");
+			} else ensureManagedDirectory(path.dirname(attemptDir));
+			fsSync.mkdirSync(attemptDir, { mode: 0o700 });
+		}
+		const target = this.#store ? this.#store.deriveSubtree(stagingRelativePath) : attemptDir;
 		const staging = new ArtifactManager(target, {
 			attemptId,
 			...(this.#store ? { stagingParentStore: this.#store, stagingRelativePath } : {}),
 		});
 		staging.#stagingParent = this;
-		// The task executor can re-adopt an empty factory root. Existing files, including
-		// named outputs without numeric IDs, never confer publication or removal authority.
+		// Refuse inherited files, then atomically claim even an empty root across issuers.
+		// The claim leaves with the tree, independently of deferred parent settlement.
 		try {
-			const root = fsSync.lstatSync(staging.dir, { throwIfNoEntry: false });
-			if (root) {
-				if (!root.isDirectory()) throw new Error("unsafe_staged_artifact");
+			if (retained && staging.#store) {
 				const dir = fsSync.opendirSync(staging.dir);
 				try {
 					if (dir.readSync()) throw new Error("unmapped_staged_artifact");
 				} finally {
 					dir.closeSync();
 				}
+				staging.#store.publishNoReplaceSync(ATTEMPT_OWNER, new Uint8Array());
+			} else {
+				staging.#issuedPathRoot = fsSync.lstatSync(staging.dir, { bigint: true });
 			}
+			staging.#dirCreated = true;
 			staging.assertManagedBinding();
 		} catch (error) {
 			staging.#store?.close();
@@ -611,16 +692,17 @@ export class ArtifactManager {
 		attemptId: string,
 		options?: { beforePublish?: (mapping: ReadonlyMap<string, string>) => Promise<void> | void },
 	): Promise<ReadonlyMap<string, string>> {
+		using _write = this.#beginWrite();
 		if (!this.ownsAttemptStaging(staging, attemptId)) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
-		if (staging.#retirement || this.#claimedAttemptIds.has(attemptId))
+		if (staging.#activeWrites || staging.#retirement || this.#publishingAttempts.has(attemptId))
 			throw new Error("artifact_attempt_already_claimed");
 		// Exclude duplicates before inventory yields, through publication and deferred settlement.
-		this.#claimedAttemptIds.add(attemptId);
+		this.#publishingAttempts.set(attemptId, staging);
 		try {
 			return await this.#publishAttempt(staging, options?.beforePublish);
 		} catch (error) {
-			this.#claimedAttemptIds.delete(attemptId);
+			this.#publishingAttempts.delete(attemptId);
 			throw error;
 		}
 	}
@@ -630,6 +712,20 @@ export class ArtifactManager {
 		beforePublish?: (mapping: ReadonlyMap<string, string>) => Promise<void> | void,
 	): Promise<ReadonlyMap<string, string>> {
 		const files = await staging.listFiles();
+		const inventory = staging.#inventory();
+		const names = new Set(
+			Array.isArray(inventory)
+				? inventory.map(file => file.name)
+				: inventory.entries.map(entry => entry.relativePath),
+		);
+		names.delete("");
+		if (
+			(!staging.#issuedPathRoot && !names.delete(ATTEMPT_OWNER)) ||
+			files.length !== names.size ||
+			files.some(name => !names.has(name))
+		)
+			throw new Error("artifact_staging_inventory_changed");
+		for (const name of staging.#savedFiles) if (!names.has(name)) throw new Error("staged_artifact_missing");
 		const ids = staging.getAllocatedIds();
 		// Validate every source and destination before remapping references, without retaining file bodies.
 		const manifest: { id: string | undefined; source: string; name: string }[] = [];
@@ -688,7 +784,7 @@ export class ArtifactManager {
 				if (published.length === count) throw new Error("managed_publish_identity_unavailable");
 			}
 			try {
-				await staging.#retireAttempt();
+				await staging.#retireAttempt(inventory);
 			} catch (error) {
 				const cleanup = classifyAttemptStagingCleanupFailure(error);
 				if (cleanup.kind === "failure") throw cleanup.error;
@@ -727,32 +823,31 @@ export class ArtifactManager {
 			unremoved = await this.#rollbackPublications(reservation);
 		} finally {
 			// Rollback releases only the body cleanup list, never the numeric claims.
-			this.#claimedAttemptIds.delete(attemptId);
+			this.#publishingAttempts.delete(attemptId);
 		}
 		if (unremoved.length > 0) throw new Error(`Failed to roll back published artifacts: ${unremoved.join(", ")}`);
 	}
 
 	finalizeLastAttemptCommit(staging: ArtifactManager): void {
 		const attemptId = staging.#attemptId;
-		if (attemptId && this.#reservations.delete(staging)) this.#claimedAttemptIds.delete(attemptId);
+		if (attemptId && this.#reservations.delete(staging)) this.#publishingAttempts.delete(attemptId);
 	}
 
 	async discardAttemptStaging(): Promise<void> {
 		if (!this.#stagingParent || !this.#attemptId) return;
 		if (this.#retirement) return this.#retirement;
-		if (this.#stagingParent.#claimedAttemptIds.has(this.#attemptId))
-			throw new Error("artifact_attempt_already_claimed");
+		if (this.#activeWrites || this.#isPublishing()) throw new Error("artifact_attempt_already_claimed");
 		await this.#retireAttempt();
 	}
 
-	#retireAttempt(): Promise<void> {
+	#retireAttempt(inventory?: AttemptInventory): Promise<void> {
 		// The path may be reused after detachment. Never reopen it on a second
 		// discard, and never turn a failed retirement into a successful one.
-		this.#retirement ??= Promise.resolve().then(() => this.#removeAttempt());
+		this.#retirement ??= Promise.resolve().then(() => this.#removeAttempt(inventory));
 		return this.#retirement;
 	}
 
-	async #removeAttempt(): Promise<void> {
+	async #removeAttempt(inventory?: AttemptInventory): Promise<void> {
 		if (this.#store) {
 			// Only an attempt manager owns a managed subtree that it may retire. A
 			// normal manager's store is borrowed by this cleanup method and its root
@@ -768,6 +863,8 @@ export class ArtifactManager {
 					snapshot.rootIno !== issuedRoot.ino.toString()
 				)
 					throw new Error("artifact_staging_root_changed");
+				if (inventory && !isDeepStrictEqual(snapshot, inventory))
+					throw new Error("artifact_staging_inventory_changed");
 				// Stop using and release this attempt's retained writable root before
 				// asking the parent authority to retire the tree. The exact tree snapshot
 				// above is still checked by native removal; a concurrent change therefore
@@ -776,13 +873,16 @@ export class ArtifactManager {
 				this.#store.close();
 				cleanupStore.removeTreeExpected(this.#stagingRelativePath, snapshot);
 			} catch (error) {
-				if (!(error instanceof Error && error.message === "not_found")) throw error;
+				if (inventory || !(error instanceof Error && error.message === "not_found")) throw error;
 			} finally {
 				// Replacement, snapshot, and native cleanup failures also release only
 				// the capability owned by this attempt manager.
 				this.#store.close();
 			}
 		} else {
+			this.#assertPathRoot();
+			if (inventory && !isDeepStrictEqual(this.#pathInventory(), inventory))
+				throw new Error("artifact_staging_inventory_changed");
 			await fs.rm(this.#dir, { recursive: true, force: true });
 		}
 		this.#dirCreated = false;
@@ -796,6 +896,7 @@ export class ArtifactManager {
 		if (bytes.byteLength > maxBytes) return { outcome: "incomplete", bytes: bytes.byteLength, maxBytes };
 		let filename: string | undefined;
 		try {
+			using _write = this.#beginWrite();
 			const toolType = options.toolType ?? "evicted";
 			const id = String((await this.allocatePath(toolType)).id);
 			filename = this.#filename(id, toolType);
@@ -806,6 +907,7 @@ export class ArtifactManager {
 			if (!written || written.byteLength !== bytes.byteLength || sha256(written) !== sha256(bytes)) {
 				throw new Error("artifact publication verification failed");
 			}
+			if (this.#stagingParent) this.#savedFiles.add(filename);
 			return {
 				outcome: "saved",
 				handle: {

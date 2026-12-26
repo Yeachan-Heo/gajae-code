@@ -8165,8 +8165,25 @@ pub(crate) mod platform {
 				}) || !verify_owner_only_fd_security(destination_path, "file", destination_lock).ok
 					|| !locked_predecessor_matches())
 			{
-				let _ = cleanup_substituted_publication(source_parent, &private_name, &private_path);
-				return NativeExactUnlinkResult::failure("identity_mismatch");
+				// The private name may have changed since pinning. Only the pinned
+				// generation authorizes a bounded digest and removal of this link.
+				pinned_source_identity.quarantine_name = Some(format!(
+					".gjc-exact-replace-source-cleanup-{:x}-{:x}",
+					expected_source.ino,
+					std::process::id(),
+				));
+				let cleanup =
+					exact_unlink_at(source_parent, private_name, &private_path, &pinned_source_identity);
+				let mut denied = NativeExactUnlinkResult::failure("identity_mismatch");
+				if !cleanup.ok {
+					denied.detached_path = cleanup.detached_path;
+					denied.retained_placeholder_path = cleanup.retained_placeholder_path;
+					denied.retained_unknown_path = cleanup.retained_unknown_path;
+					if denied.detached_path.is_none() && denied.retained_unknown_path.is_none() {
+						denied.retained_unknown_path = Some(private_path.to_string_lossy().into_owned());
+					}
+				}
+				return denied;
 			}
 			if let Err(code) =
 				rename_exchange(source_parent, destination_parent, &private_name, &destination_name)
@@ -19069,6 +19086,100 @@ mod exact_replace_path_tests {
 		};
 		assert_eq!(observed_len, value.len() as isize);
 		assert_eq!(&observed[..value.len()], value);
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	fn check_owner_only_denial(substitute: bool) {
+		use std::os::unix::fs::PermissionsExt;
+
+		let _guard = EXACT_REPLACE_HOOK_LOCK
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner());
+		let temporary = TempDir::new();
+		let parent = temporary
+			.0
+			.canonicalize()
+			.expect("resolve private directory");
+		fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("secure parent");
+		let source = parent.join("staging");
+		let destination = parent.join("next-id");
+		fs::write(&source, b"2\n").expect("stage counter");
+		fs::write(&destination, b"1\n").expect("seed counter");
+		for path in [&source, &destination] {
+			fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("secure counter");
+		}
+		let expected_source = identity(&source, &parent, b"2\n");
+		let mut expected_destination = identity(&destination, &parent, b"1\n");
+		let before = fs::metadata(&destination).expect("stat counter");
+		expected_destination.ctime_ns = Some(before.ctime_nsec() + before.ctime() * 1_000_000_000);
+		let private = parent.join(format!(
+			".gjc-exact-replace-source-{:x}-{:x}-{:x}",
+			expected_source.dev,
+			expected_source.ino,
+			std::process::id(),
+		));
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_before_exchange_hook(Some((entered_tx, resume_rx)));
+		let (from, to) = (source.clone(), destination.clone());
+		let replace = thread::spawn(move || {
+			platform::exact_replace_path_with_security(
+				&from,
+				&to,
+				&expected_source,
+				&expected_destination,
+				true,
+			)
+		});
+		entered_rx
+			.recv_timeout(std::time::Duration::from_secs(10))
+			.expect("wait for pinned source");
+		let replacement = parent.join("unrelated");
+		let replacement_inode = if substitute {
+			let file = fs::File::create(&replacement).expect("create unrelated file");
+			file.set_len(64 << 20).expect("size sparse replacement");
+			fs::rename(&replacement, &private).expect("replace private link");
+			Some(file.metadata().expect("stat replacement").ino())
+		} else {
+			None
+		};
+		if substitute {
+			fs::set_permissions(&destination, fs::Permissions::from_mode(0o644))
+				.expect("expose counter");
+		} else {
+			// Isolate the directory security check from predecessor ctime changes.
+			fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("expose parent");
+		}
+		resume_tx.send(()).expect("resume replacement");
+		let result = replace.join().expect("owner-only replacement thread");
+		platform::set_before_exchange_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+		assert_eq!(fs::metadata(&destination).expect("stat counter").ino(), before.ino());
+		assert_eq!(fs::read(&destination).expect("read counter"), b"1\n");
+		assert_eq!(fs::read(&source).expect("read staged counter"), b"2\n");
+		assert_eq!(fs::metadata(&source).expect("stat staging").nlink(), 1);
+		if let Some(ino) = replacement_inode {
+			let retained = fs::metadata(&private).expect("preserve unrelated replacement");
+			assert_eq!(retained.ino(), ino);
+			assert_eq!(retained.len(), 64 << 20);
+			assert_eq!(result.retained_unknown_path.as_deref(), private.to_str());
+		} else {
+			assert!(result.retained_unknown_path.is_none());
+			assert_no_replace_debris(&parent);
+		}
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[test]
+	fn owner_only_denial_preserves_large_private_link_substitution() {
+		check_owner_only_denial(true);
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[test]
+	fn owner_only_denial_removes_original_private_link() {
+		check_owner_only_denial(false);
 	}
 
 	#[test]
