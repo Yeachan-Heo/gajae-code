@@ -3995,7 +3995,7 @@ export class ManagedSessionDescendantStore {
 			sourceStore: ManagedSessionDescendantStore;
 			sourceStoreRelativePath: string;
 		},
-	): ManagedFileSnapshot {
+	): Promise<ManagedFileSnapshot> {
 		this.#assertWritable();
 		this.#assertBound();
 		const sourceResolved = this.#resolve(sourceRelativePath);
@@ -4010,12 +4010,21 @@ export class ManagedSessionDescendantStore {
 			: this.readExpected(sourceRelativePath);
 		if (
 			!source ||
-			!sameReplacementIdentity(source.identity, expected.identity) ||
+			!sameIdentity(source.identity, expected.identity) ||
 			source.identity.sha256 !== expected.identity.sha256 ||
 			!source.bytes.equals(expected.bytes)
 		)
 			throw new ManagedTreeMoveOutcomeError("artifact_source_changed", false);
 
+		return this.#moveVerifiedFile(sourceResolved, destinationResolved, destinationRelativePath, expected);
+	}
+
+	async #moveVerifiedFile(
+		sourceResolved: string,
+		destinationResolved: string,
+		destinationRelativePath: string,
+		expected: ManagedFileSnapshot,
+	): Promise<ManagedFileSnapshot> {
 		const moved = this.#authority
 			? this.#authority.renameManagedFileNoReplace(
 					this.#relative(sourceResolved),
@@ -4027,15 +4036,16 @@ export class ManagedSessionDescendantStore {
 					expected.identity.ctimeNs.toString(),
 					expected.identity.sha256,
 				)
-			: nativeSessionStorage().renameNoReplacePath(sourceResolved, destinationResolved);
+			: await nativeSessionStorage().renameNoReplacePathAsync(sourceResolved, destinationResolved, true);
 		const outcome = classifyNativePublishOutcome(moved, this.#authority ? "retained_file" : "direct_rename");
 		if (!outcome.ok)
 			throw new ManagedTreeMoveOutcomeError(publishFailure(outcome).message, mayCleanCurrentStaging(outcome));
 
+		const terminal = publicationIdentity(outcome, expected.identity, expected.identity.sha256);
 		const movedSnapshot = this.readExpected(destinationRelativePath);
 		if (
 			!movedSnapshot ||
-			!sameReplacementIdentity(movedSnapshot.identity, expected.identity) ||
+			!sameIdentity(movedSnapshot.identity, terminal) ||
 			movedSnapshot.identity.sha256 !== expected.identity.sha256 ||
 			!movedSnapshot.bytes.equals(expected.bytes)
 		)
@@ -4050,7 +4060,7 @@ export class ManagedSessionDescendantStore {
 			}
 		}
 		this.#assertBound();
-		return movedSnapshot;
+		return { identity: terminal, bytes: expected.bytes };
 	}
 
 	removeTreeExpected(relativePath: string, expected: NativeDirectoryTreeSnapshot): void {
@@ -4422,7 +4432,7 @@ function captureManagedFileIdentityStreamingNoFollow(pathname: string): ManagedF
 }
 
 /** Only the terminal native generation can authorize a later rollback. */
-function publicationIdentity(
+export function publicationIdentity(
 	outcome: NativePublishOutcome,
 	staged: ManagedFileIdentity,
 	digest: string,

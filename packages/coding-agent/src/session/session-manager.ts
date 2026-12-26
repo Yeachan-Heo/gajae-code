@@ -205,10 +205,13 @@ import {
 	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
+	ManagedTreeMoveOutcomeError,
 	ManagedTreeRemovalError,
 	managedDirectoryRoot,
 	mayCleanManagedTreeStaging,
+	publicationIdentity,
 	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 	retainManagedDirectoryAuthority,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
@@ -7762,12 +7765,13 @@ class NdjsonFileWriter {
 	 * queue. Use only when no concurrent async write is in flight (the session-manager
 	 * persist path enforces this via `#flushed`/`#needsFullRewriteOnNextPersist`).
 	 */
-	writeSync(entry: FileEntry | SessionPatchRecord): void {
+	writeSync(entry: FileEntry | SessionPatchRecord): string {
 		if (this.#closed || this.#closing) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		const line = `${JSON.stringify(entry)}\n`;
 		try {
 			this.#writer.writeLineSync(line);
+			return line;
 		} catch (err) {
 			throw this.#recordError(err);
 		}
@@ -9206,10 +9210,10 @@ export class SessionManager {
 				committed: boolean;
 				discarded: boolean;
 				publishedFinalSnapshot?: ManagedFileSnapshot;
-				publishedFinalBytes?: Buffer;
+				pendingInit?: { line: Buffer; receipt: ManagedFileIdentity | SessionStorageStat | undefined };
 				deferArtifactFinalize?: boolean;
 				/**
-				 * A publish that native code could neither prove nor disprove. The transcript may
+				 * An unproven publication, refresh or withdrawal. The transcript may
 				 * already be visible at the destination, so no later cleanup may reclaim the
 				 * staging or artifacts it references.
 				 */
@@ -21915,6 +21919,14 @@ export class SessionManager {
 				throw isPreWriteIdentityRefusal(err) ? new ManagedAppendIdentityMismatchError(relativePath) : err;
 			}
 			this.#managedPersistExpectedIdentity = receipt.identity;
+			const staged = this.#stagedPublication;
+			if (
+				staged?.committed &&
+				staged.deferArtifactFinalize &&
+				records.length === 1 &&
+				records[0]?.type === "session_init"
+			)
+				staged.pendingInit = { line: bytes, receipt: receipt.identity };
 			this.#publishSessionCommitMarkerSync(receipt.descriptor);
 		});
 	}
@@ -22116,7 +22128,10 @@ export class SessionManager {
 					new Map(),
 				);
 				const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
-				writer.writeSync(persistedEntry);
+				const line = writer.writeSync(persistedEntry);
+				const staged = this.#stagedPublication;
+				if (entry.type === "session_init" && staged?.committed && staged.deferArtifactFinalize)
+					staged.pendingInit = { line: Buffer.from(line), receipt: writer.lastWriteStat() };
 				if (this.#sessionFile) this.#rememberPlainTranscriptAfterAppend(this.#sessionFile, writer);
 				persisted = true;
 			});
@@ -26121,7 +26136,7 @@ export class SessionManager {
 		if (!stagedManager || !parentArtifacts?.ownsAttemptStaging(stagedManager, staged.attemptId))
 			throw new Error("Staged session artifact root does not match the staged attempt.");
 		let artifactsPublished = false;
-		let published = false;
+		let publication: "not_committed" | "unknown" | "published" = "not_committed";
 		try {
 			await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
 				beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
@@ -26132,25 +26147,39 @@ export class SessionManager {
 				const relative = path.posix.join(SESSION_STAGING_DIRNAME, stagedName);
 				const expected = staged.managedStagingStore.readExpected(stagedName);
 				if (!expected) throw new Error("staged_session_missing");
-				staged.managedParentStore.moveFileNoReplace(relative, path.basename(staged.finalSessionFile), expected, {
-					sourceStore: staged.managedStagingStore,
-					sourceStoreRelativePath: stagedName,
-				});
-			} else {
-				const outcome = classifyNativePublishOutcome(
-					nativeSessionManager().renameNoReplacePath(staged.stagedSessionFile, staged.finalSessionFile),
+				publication = "unknown";
+				staged.publishedFinalSnapshot = await staged.managedParentStore.moveFileNoReplace(
+					relative,
+					path.basename(staged.finalSessionFile),
+					expected,
+					{ sourceStore: staged.managedStagingStore, sourceStoreRelativePath: stagedName },
 				);
-				if (!outcome.ok) throw new Error(outcome.code ?? "staged_session_publish_failed");
+			} else {
+				const source = captureManagedFileNoFollow(staged.stagedSessionFile);
+				publication = "unknown";
+				const outcome = classifyNativePublishOutcome(
+					await nativeSessionManager().renameNoReplacePathAsync(
+						staged.stagedSessionFile,
+						staged.finalSessionFile,
+						true,
+					),
+				);
+				if (!outcome.ok) {
+					if (outcome.mutationState === "not_committed") publication = "not_committed";
+					throw new Error(outcome.code ?? "staged_session_publish_failed");
+				}
+				staged.publishedFinalSnapshot = {
+					identity: publicationIdentity(outcome, source.identity, source.identity.sha256),
+					bytes: source.bytes,
+				};
 			}
-			published = true;
-			if (staged.managedParentStore) {
-				staged.publishedFinalSnapshot =
-					staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile)) ?? undefined;
-				if (!staged.publishedFinalSnapshot) throw new Error("staged_session_publish_missing");
-			} else staged.publishedFinalBytes = await fs.promises.readFile(staged.finalSessionFile);
-
-			const finalStat = fs.lstatSync(staged.finalSessionFile, { bigint: true });
-			if (!finalStat.isFile() || finalStat.isSymbolicLink()) throw new Error("staged_session_identity_changed");
+			publication = "published";
+			const current = staged.managedParentStore
+				? staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile))
+				: captureManagedFileNoFollow(staged.finalSessionFile);
+			if (!managedFileSnapshotEquals(current, staged.publishedFinalSnapshot))
+				throw new Error("staged_session_identity_changed");
+			if (staged.managedParentStore) this.#managedPersistExpectedIdentity = staged.publishedFinalSnapshot.identity;
 			this.sessionDir = path.dirname(staged.finalSessionFile);
 			this.destination = staged.finalDestination;
 			this.#managedTranscriptStoreCache = staged.managedParentStore
@@ -26168,40 +26197,28 @@ export class SessionManager {
 			}
 		} catch (error) {
 			const cleanupErrors: Error[] = [];
-			// A managed move can commit and still report failure when native code cannot
-			// prove durability or terminal identity. Treating that as unpublished would
-			// roll the artifacts back underneath a transcript that is already visible at
-			// the destination, so probe the destination first and preserve every owned
-			// artifact when the mutation may have landed.
-			if (!published && staged.managedParentStore && !mayCleanManagedTreeStaging(error)) {
-				const probeErrors: Error[] = [];
-				let destination: ManagedFileSnapshot | null = null;
-				try {
-					destination = staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile));
-				} catch (probeError) {
-					probeErrors.push(toError(probeError));
-				}
-				// Absence must be proven; an unreadable destination stays fail-closed.
-				if (destination || probeErrors.length > 0) {
-					staged.publishedFinalSnapshot = destination ?? undefined;
-					// Latch the uncertainty so no later compensation reclaims what a possibly
-					// published transcript references.
-					staged.preservedUnproven = true;
-					throw new AggregateError(
-						[toError(error), ...probeErrors],
-						"Staged publication may have committed without proof; artifacts and staging were preserved for recovery.",
-					);
-				}
+			if (
+				publication === "unknown" &&
+				staged.managedParentStore &&
+				error instanceof ManagedTreeMoveOutcomeError &&
+				error.stagingCleanupSafe
+			)
+				publication = "not_committed";
+			if (publication === "unknown") {
+				staged.preservedUnproven = true;
+				throw new AggregateError(
+					[toError(error)],
+					"Staged publication may have committed without proof; artifacts and staging were preserved for recovery.",
+				);
 			}
-			if (published) {
+			if (publication === "published") {
 				try {
-					if (staged.managedParentStore) {
-						const finalSnapshot = staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile));
-						if (finalSnapshot)
-							staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), finalSnapshot);
-					} else await fs.promises.rm(staged.finalSessionFile, { force: true });
+					this.#withdrawStagedTranscript();
 				} catch (cleanupError) {
-					cleanupErrors.push(toError(cleanupError));
+					throw new AggregateError(
+						[toError(error), toError(cleanupError)],
+						"Staged transcript withdrawal failed.",
+					);
 				}
 			}
 			try {
@@ -26223,39 +26240,36 @@ export class SessionManager {
 	/** Finalize a staged publication whose post-fence publisher completed successfully. */
 	finalizeStagedCommit(): void {
 		const staged = this.#stagedPublication;
-		if (!staged?.committed || !staged.deferArtifactFinalize) return;
+		if (!staged?.committed || staged.preservedUnproven || !staged.deferArtifactFinalize) return;
 		const artifacts = this.#stagedCommitArtifacts;
 		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
 		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 		staged.deferArtifactFinalize = false;
 	}
 
+	/** Only the recorded generation can authorize withdrawal and subsequent artifact rollback. */
+	#withdrawStagedTranscript(): void {
+		const staged = this.#stagedPublication!;
+		try {
+			const expected = staged.publishedFinalSnapshot;
+			if (!expected) throw new Error("staged_session_publish_missing");
+			this.#assertDiscardTranscriptAllowed(expected.bytes);
+			if (staged.managedParentStore)
+				staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), expected);
+			else removePublishedFileExpected(staged.finalSessionFile, expected.identity);
+			if (fs.lstatSync(staged.finalSessionFile, { throwIfNoEntry: false }))
+				throw new Error("staged_session_identity_changed");
+		} catch (error) {
+			staged.preservedUnproven = true;
+			throw error;
+		}
+	}
+
 	/** Roll back a staged publication when post-fence visibility setup fails. */
 	async rollbackCommittedStaged(): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged?.committed) return;
-		if (staged.publishedFinalSnapshot) this.#assertDiscardTranscriptAllowed(staged.publishedFinalSnapshot.bytes);
-		if (staged.managedParentStore) {
-			const current = staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile));
-			if (current) this.#assertDiscardTranscriptAllowed(current.bytes);
-			if (
-				current &&
-				staged.publishedFinalSnapshot &&
-				current.identity.dev === staged.publishedFinalSnapshot.identity.dev &&
-				current.identity.ino === staged.publishedFinalSnapshot.identity.ino
-			) {
-				if (this.#stagedCommitArtifacts) {
-					const removed = await this.#stagedCommitArtifacts.parent.removeNamedBestEffort(
-						path.basename(staged.finalSessionFile),
-					);
-					if (!removed) throw new Error("staged_final_cleanup_failed");
-				} else staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), current);
-			}
-		} else if (staged.publishedFinalBytes) {
-			const current = await fs.promises.readFile(staged.finalSessionFile).catch(() => undefined);
-			if (current?.equals(staged.publishedFinalBytes))
-				await fs.promises.rm(staged.finalSessionFile, { force: true });
-		}
+		if (!staged?.committed || staged.preservedUnproven) return;
+		this.#withdrawStagedTranscript();
 		const artifacts = this.#stagedCommitArtifacts;
 		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
@@ -26267,11 +26281,40 @@ export class SessionManager {
 	async refreshStagedCommitSnapshot(): Promise<void> {
 		const staged = this.#stagedPublication;
 		if (!staged?.committed) return;
-		if (staged.managedParentStore) {
-			staged.publishedFinalSnapshot =
-				staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile)) ?? undefined;
-			if (!staged.publishedFinalSnapshot) throw new Error("staged_session_publish_missing");
-		} else staged.publishedFinalBytes = await fs.promises.readFile(staged.finalSessionFile);
+		if (staged.preservedUnproven) throw new Error("staged_session_identity_changed");
+		try {
+			const previous = staged.publishedFinalSnapshot;
+			const current = staged.managedParentStore
+				? staged.managedParentStore.readExpected(path.basename(staged.finalSessionFile))
+				: captureManagedFileNoFollow(staged.finalSessionFile);
+			if (!previous || !current) throw new Error("staged_session_publish_missing");
+			if (!staged.pendingInit) {
+				if (!managedFileSnapshotEquals(current, previous)) throw new Error("staged_session_identity_changed");
+				return;
+			}
+			// Match the synchronous append receipt as well as the exact predecessor and serialized suffix.
+			const { receipt, line } = staged.pendingInit;
+			const { identity, bytes } = current;
+			if (
+				!receipt ||
+				identity.dev !== previous.identity.dev ||
+				identity.ino !== previous.identity.ino ||
+				identity.dev !== receipt.dev ||
+				identity.ino !== receipt.ino ||
+				identity.nlink !== 1n ||
+				identity.size !== receipt.size ||
+				identity.mtimeNs !== receipt.mtimeNs ||
+				identity.ctimeNs !== receipt.ctimeNs ||
+				!bytes.subarray(0, previous.bytes.length).equals(previous.bytes) ||
+				!bytes.subarray(previous.bytes.length).equals(line)
+			)
+				throw new Error("staged_session_identity_changed");
+			staged.publishedFinalSnapshot = current;
+			staged.pendingInit = undefined;
+		} catch (error) {
+			staged.preservedUnproven = true;
+			throw error;
+		}
 	}
 
 	/** Idempotently remove an unpublished staged transcript and its owned artifacts. */

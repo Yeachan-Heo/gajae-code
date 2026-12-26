@@ -1,0 +1,138 @@
+import { describe, expect, it, spyOn } from "bun:test";
+import { appendFile, mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { SessionManager } from "../src/session/session-manager";
+import { trackTempDirs } from "./helpers/tracked-temp-dirs";
+
+const temp = trackTempDirs();
+const deferred = { deferArtifactFinalize: true };
+const metadata = { systemPrompt: "test", task: "accepted", tools: [] };
+
+async function candidate(managed: boolean) {
+	const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-staged-rollback-"));
+	const cwd = path.join(root, "cwd");
+	const agentDir = path.join(root, "agent");
+	await mkdir(cwd);
+	await mkdir(agentDir);
+	const parent = managed ? SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir)) : undefined;
+	await parent?.flush();
+	const artifacts = parent?.getArtifactManager();
+	await artifacts?.save("parent sibling", "sibling");
+	const store = artifacts?.getManagedStore();
+	if (managed && !store) throw new Error("Missing managed parent");
+	const directory = artifacts?.dir ?? path.join(root, "candidate");
+	const final = path.join(store ? directory : root, "candidate.jsonl");
+	const manager = store
+		? await SessionManager.openStagedNestedManaged(
+				final,
+				SessionManager.nestedManagedDestination(store, directory),
+				store,
+			)
+		: await SessionManager.openStaged(final);
+	const id = await manager.saveArtifact("candidate payload", "tool");
+	if (!id) throw new Error("Missing artifact");
+	manager.appendSessionInit({ ...metadata, task: `artifact://${id}` });
+	const payload = async () => {
+		const files = await readdir(directory);
+		const name = files.find(file => file.endsWith(".tool.log"));
+		return name ? readFile(path.join(directory, name), "utf8") : undefined;
+	};
+	return { manager, store, final, payload };
+}
+
+async function replaceWithCopy(final: string) {
+	const bytes = await readFile(final);
+	await writeFile(`${final}.next`, bytes, { mode: 0o600, flag: "wx" });
+	await rename(`${final}.next`, final);
+	return bytes;
+}
+
+for (const managed of [false, true]) {
+	describe(managed ? "managed staged transcript" : "path staged transcript", () => {
+		it("withdraws the same file after the executor's session_init append", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			expect(await payload()).toBe("candidate payload");
+			manager.appendSessionInit(metadata);
+			await manager.refreshStagedCommitSnapshot();
+			expect(await readFile(final, "utf8")).toContain("accepted");
+			await manager.rollbackCommittedStaged();
+			await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await payload()).toBeUndefined();
+		});
+
+		for (const refresh of [false, true]) {
+			it(`preserves an owner-only identical successor during ${refresh ? "refresh" : "rollback"}`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				await manager.commitStaged(deferred);
+				if (refresh) manager.appendSessionInit(metadata);
+				const successor = await replaceWithCopy(final);
+				if (refresh) await expect(manager.refreshStagedCommitSnapshot()).rejects.toThrow();
+				else await expect(manager.rollbackCommittedStaged()).rejects.toThrow();
+				await manager.rollbackCommittedStaged();
+				await manager.discardStaged();
+				expect(await readFile(final)).toEqual(successor);
+				expect(await payload()).toBe("candidate payload");
+			});
+		}
+
+		it("does not adopt a foreign append on the same file", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await manager.commitStaged(deferred);
+			manager.appendSessionInit(metadata);
+			await appendFile(final, "foreign\n");
+			await expect(manager.refreshStagedCommitSnapshot()).rejects.toThrow();
+			await manager.rollbackCommittedStaged();
+			expect(await readFile(final, "utf8")).toContain("foreign");
+			expect(await payload()).toBe("candidate payload");
+		});
+
+		it("compensates artifacts on definite final name collision", async () => {
+			const { manager, final, payload } = await candidate(managed);
+			await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+			await expect(manager.commitStaged(deferred)).rejects.toThrow();
+			expect(await readFile(final, "utf8")).toBe("other");
+			expect(await payload()).toBeUndefined();
+		});
+	});
+}
+
+it("latches a failed withdrawal before artifact compensation", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	if (!store) throw new Error("Missing store");
+	await manager.commitStaged(deferred);
+	const remove = spyOn(store, "removeExpected").mockImplementation(() => {
+		throw new Error("injected removal failure");
+	});
+	try {
+		await expect(manager.rollbackCommittedStaged()).rejects.toThrow("injected removal failure");
+	} finally {
+		remove.mockRestore();
+	}
+	await manager.rollbackCommittedStaged();
+	await manager.discardStaged();
+	expect(await readFile(final, "utf8")).toContain("artifact://");
+	expect(await payload()).toBe("candidate payload");
+});
+
+it("never authorizes commit compensation from a successor found after a managed move", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	if (!store) throw new Error("Missing store");
+	const move = store.moveFileNoReplace.bind(store);
+	let successor: Buffer | undefined;
+	const replace = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+		const snapshot = await move(...args);
+		successor = await replaceWithCopy(final);
+		return snapshot;
+	});
+	try {
+		await expect(manager.commitStaged(deferred)).rejects.toThrow();
+	} finally {
+		replace.mockRestore();
+	}
+	await manager.discardStaged();
+	if (!successor) throw new Error("Managed move did not reach the replacement hook");
+	expect((await readFile(final)).equals(successor)).toBe(true);
+	expect(await payload()).toBe("candidate payload");
+});

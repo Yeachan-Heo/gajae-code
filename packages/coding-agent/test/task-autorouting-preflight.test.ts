@@ -356,10 +356,12 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			if (!store) throw new Error("managed artifact store unavailable");
 			const realMove = store.moveFileNoReplace.bind(store);
 			// Native completes the rename and still fails to prove durability/identity.
-			const move = spyOn(store, "moveFileNoReplace").mockImplementation((source, destination, expected, options) => {
-				realMove(source, destination, expected, options);
-				throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
-			});
+			const move = spyOn(store, "moveFileNoReplace").mockImplementation(
+				async (source, destination, expected, options) => {
+					await realMove(source, destination, expected, options);
+					throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
+				},
+			);
 			try {
 				await expect(manager.commitStagedNestedManaged()).rejects.toThrow(/committed without proof/);
 			} finally {
@@ -1259,10 +1261,12 @@ describe("managed staged publication certainty", () => {
 		const realMove = store.moveFileNoReplace.bind(store);
 		// Native can complete the rename and still fail to prove durability or terminal
 		// identity. stagingCleanupSafe=false is the signal that the mutation may have landed.
-		const move = spyOn(store, "moveFileNoReplace").mockImplementation((source, destination, expected, options) => {
-			realMove(source, destination, expected, options);
-			throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
-		});
+		const move = spyOn(store, "moveFileNoReplace").mockImplementation(
+			async (source, destination, expected, options) => {
+				await realMove(source, destination, expected, options);
+				throw new ManagedTreeMoveOutcomeError("managed_publish_fsync_failed", false);
+			},
+		);
 
 		try {
 			await expect(manager.commitStagedNestedManaged()).rejects.toThrow(/committed without proof/);
