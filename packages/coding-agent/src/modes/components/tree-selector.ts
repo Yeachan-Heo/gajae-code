@@ -19,7 +19,7 @@ import type { SubsessionGraphChild } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
-import { formatAttachCommand, formatAttachCommandAffordance } from "../attach-command";
+import { formatAttachCommand, formatAttachCommandAffordance, isAttachAvailable } from "../attach-command";
 import { DynamicBorder } from "./dynamic-border";
 
 /** Gutter info: position (displayIndent where connector was) and whether to show │ */
@@ -879,7 +879,7 @@ class SessionGraphList implements Component {
 				width,
 			),
 		);
-		if (selected && isCanonicalSessionId(selected.sessionId)) {
+		if (selected && isAttachAvailable(selected.hostState) && isCanonicalSessionId(selected.sessionId)) {
 			lines.push(
 				truncateToWidth(
 					theme.fg(
@@ -904,7 +904,9 @@ class SessionGraphList implements Component {
 			if (selected) this.graph.onSelect(selected.sessionId);
 		} else if (keyData === "a") {
 			const selected = this.graph.children[this.#selectedIndex];
-			if (selected && isCanonicalSessionId(selected.sessionId)) {
+			if (selected && !isAttachAvailable(selected.hostState)) {
+				this.#notice = `Attach command unavailable for a ${selected.hostState} child session.`;
+			} else if (selected && isCanonicalSessionId(selected.sessionId)) {
 				this.graph.onAttach?.(selected.sessionId);
 				this.#notice = `Copied attach command: ${formatAttachCommandAffordance(this.#attachCommand(selected.sessionId))}`;
 			} else if (selected) {

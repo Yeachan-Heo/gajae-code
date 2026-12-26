@@ -767,6 +767,42 @@ describe("durable subsession graph and recovery", () => {
 		);
 	});
 
+	test("tree selector hides attach commands for closed children", () => {
+		const copiedAttach: string[] = [];
+		const selector = new TreeSelectorComponent(
+			[treeNode("entry-a")],
+			"entry-a",
+			40,
+			() => {},
+			() => {},
+			undefined,
+			"default",
+			{
+				children: [
+					{
+						sessionId: "closed-child",
+						label: "Closed child",
+						cwd: "/workspace/closed",
+						hostState: "closed",
+					},
+				],
+				onSelect: () => {},
+				onAttach: sessionId => copiedAttach.push(`gjc attach ${sessionId}`),
+				attachAgentDir: "/tmp/gjc agent",
+			},
+		);
+		selector.handleInput("\t");
+		const rendered = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(rendered).toContain("Closed child (closed-child)");
+		expect(rendered).not.toContain("gjc attach");
+		expect(rendered).not.toContain("a:copy command");
+		selector.handleInput("a");
+		expect(copiedAttach).toEqual([]);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
+			"Attach command unavailable for a closed child session.",
+		);
+	});
+
 	test("tree selector reconciles durable relations before assembling the child graph", async () => {
 		using temp = TempDir.createSync("@gjc-tree-reconcile-");
 		const parent = SessionManager.create(

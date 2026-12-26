@@ -1125,3 +1125,38 @@ test("hosted attach copy refuses non-canonical child session ids", () => {
 		overlay.dispose();
 	}
 });
+
+test("hosted attach copy hides the command for closed children", () => {
+	const copied: string[] = [];
+	const realRegistry = new SessionObserverRegistry();
+	realRegistry.setMainSession();
+	const turn = { clientRef: "ref", commandId: "cmd", turnId: "turn" };
+	const overlay = new SessionObserverOverlayComponent(realRegistry, () => {}, [], {
+		startOnRoster: true,
+		hosted: () => [
+			{
+				sessionId: "closed-child",
+				label: "Closed child",
+				cwd: "/repo",
+				hostState: "closed" as const,
+				handle: "closed-handle",
+				turn,
+			},
+		],
+		requestRender: () => {},
+		copyToClipboard: text => copied.push(text),
+	});
+	try {
+		expect(overlay.focusChild("closed-handle")).toBe(true);
+		expect(overlay.attachActionHint()).toBe("");
+		const view = Bun.stripANSI(overlay.render(120).join("\n"));
+		expect(view).not.toContain("gjc attach");
+		overlay.handleInput("a");
+		expect(copied).toEqual([]);
+		expect(Bun.stripANSI(overlay.render(120).join("\n"))).toContain(
+			"Attach command unavailable for a closed child session.",
+		);
+	} finally {
+		overlay.dispose();
+	}
+});

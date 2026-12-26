@@ -30,6 +30,11 @@ export function attachCommandShellLabel(platform: NodeJS.Platform = process.plat
 	return platform === "win32" ? "cmd.exe" : undefined;
 }
 
+/** Closed children retain a transcript but have no live host endpoint to attach to. */
+export function isAttachAvailable(hostState: string): boolean {
+	return hostState !== "closed";
+}
+
 export function formatAttachCommandAffordance(command: string, platform: NodeJS.Platform = process.platform): string {
 	const label = attachCommandShellLabel(platform);
 	return label ? `${label}: ${command}` : command;

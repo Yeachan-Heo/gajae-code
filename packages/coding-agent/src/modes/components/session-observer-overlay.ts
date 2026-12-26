@@ -10,7 +10,7 @@ import type { HostedFocusTarget, HostedSessionSummary, RetainedSubsessionSummary
 import { isSilentAbort } from "../../session/messages";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
 import { parseSessionEntries } from "../../session/session-manager";
-import { formatAttachCommand, formatAttachCommandAffordance } from "../attach-command";
+import { formatAttachCommand, formatAttachCommandAffordance, isAttachAvailable } from "../attach-command";
 import { type FocusService, HostedFocus } from "../hosted-focus";
 import {
 	type HubSessionKind,
@@ -194,7 +194,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#attachTarget(key = this.#selectedKey): { sessionId: string; hostState: string; command: string } | undefined {
 		if (!this.#attachHintEnabled || !key?.startsWith("GJC:")) return undefined;
 		const child = (this.#hosted?.() ?? []).find(row => hostedKey(row) === key);
-		if (!child || !isCanonicalSessionId(child.sessionId)) return undefined;
+		if (!child || !isAttachAvailable(child.hostState) || !isCanonicalSessionId(child.sessionId)) return undefined;
 		return {
 			sessionId: child.sessionId,
 			hostState: child.hostState,
@@ -654,6 +654,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					...(child
 						? [`cwd: ${child.cwd}`, "Last recorded host state only. Transcript and controls unavailable."]
 						: []),
+					...(this.#notice ? [this.#notice] : []),
 					"[/]:cycle  s:sessions  Esc:roster",
 				].map(line);
 		}
@@ -1063,6 +1064,15 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						: `Child host is ${target.hostState}; once running, attach with: ${display}${suffix}`;
 				this.#requestRender();
 				return;
+			}
+			const key = this.#selectedKey;
+			if (key?.startsWith("GJC:")) {
+				const child = (this.#hosted?.() ?? []).find(row => hostedKey(row) === key);
+				if (child && !isAttachAvailable(child.hostState)) {
+					this.#notice = `Attach command unavailable for a ${child.hostState} child session.`;
+					this.#requestRender();
+					return;
+				}
 			}
 		}
 		if (keyData === "G") this.#newOutput = false;
