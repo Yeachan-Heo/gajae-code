@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Fixed
+
+- Include sanitized operator recovery guidance alongside fatal error diagnostics when an error supplies it.
+
 ## [0.24.0] - 2026-12-25
 
 ### Added
