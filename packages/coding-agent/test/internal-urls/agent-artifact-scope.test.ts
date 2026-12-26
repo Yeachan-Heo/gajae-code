@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import type { ResolveContext } from "@gajae-code/coding-agent/internal-urls/types";
 import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
+import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 
 let tempDir: string;
 
@@ -67,6 +68,44 @@ function registerLiveSession(id: string, artifactsDir: string): void {
 }
 
 describe("agent:// and artifact:// session scoping", () => {
+	it("matches exact numeric spellings across suffixes without exposing metadata or claims", async () => {
+		const manager = new ArtifactManager(tempDir);
+		const router = InternalUrlRouter.instance();
+		const context = contextFor(tempDir);
+		await Bun.write(path.join(tempDir, "0.log"), "zero");
+		await Bun.write(path.join(tempDir, "0.log.meta.json"), "metadata");
+		await Bun.write(path.join(tempDir, "00.custom.output"), "padded");
+		await Bun.write(path.join(tempDir, "1.meta.json"), "orphan");
+		await Bun.write(path.join(tempDir, ".artifact-id-2"), "claim");
+
+		for (const [id, content] of Object.entries({ "0": "zero", "00": "padded" })) {
+			await expect(manager.readRange(id)).resolves.toBe(content);
+			await expect(router.resolve(`artifact://${id}`, context)).resolves.toMatchObject({ content });
+		}
+		for (const id of ["1", "2"]) {
+			await expect(manager.getPath(id)).resolves.toBeNull();
+			await expect(router.resolve(`artifact://${id}`, context)).rejects.toThrow(`artifact://${id} not found`);
+		}
+	});
+
+	it("rejects duplicate IDs within one directory in both lookup paths", async () => {
+		await writeArtifact(tempDir, "5", "first");
+		await Bun.write(path.join(tempDir, "5.log"), "second");
+		await expect(new ArtifactManager(tempDir).getPath("5")).rejects.toThrow("artifact://5 ambiguous id");
+		await expect(InternalUrlRouter.instance().resolve("artifact://5", contextFor(tempDir))).rejects.toThrow(
+			"artifact://5 ambiguous id in authorized artifacts",
+		);
+	});
+
+	it("rejects duplicate IDs across authorized roots regardless of suffix", async () => {
+		const child = path.join(tempDir, "child");
+		await writeArtifact(child, "5", "child");
+		await Bun.write(path.join(tempDir, "5.log"), "parent");
+		await expect(InternalUrlRouter.instance().resolve("artifact://5", contextFor(tempDir, [child]))).rejects.toThrow(
+			"artifact://5 ambiguous id in authorized artifacts",
+		);
+	});
+
 	it("does not resolve agent:// or artifact:// from unrelated live sessions", async () => {
 		const sessionA = path.join(tempDir, "session-a");
 		const sessionB = path.join(tempDir, "session-b");
