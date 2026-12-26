@@ -1,6 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
+import { isRecord } from "@gajae-code/utils";
 import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
 import {
 	buildSessionContext,
@@ -250,34 +251,82 @@ export async function readEmbeddedTranscriptHistory(
 	}
 }
 
-function isValidTranscriptMessage(value: unknown): boolean {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
-	const message = value as Record<string, unknown>;
-	if (typeof message.role !== "string" || typeof message.timestamp !== "number") return false;
-	const content = message.content;
-	const hasContent = typeof content === "string" || Array.isArray(content);
-	switch (message.role) {
-		case "user":
-		case "developer":
-			return hasContent;
-		case "assistant":
-		case "toolResult":
-			return Array.isArray(content);
-		case "custom":
-		case "hookMessage":
-			return typeof message.customType === "string" && hasContent;
-		case "bashExecution":
-			return typeof message.command === "string" && typeof message.output === "string";
-		case "pythonExecution":
-			return typeof message.code === "string" && typeof message.output === "string";
-		case "branchSummary":
-			return typeof message.summary === "string" && typeof message.fromId === "string";
-		case "compactionSummary":
-			return typeof message.summary === "string" && typeof message.tokensBefore === "number";
-		case "fileMention":
-			return Array.isArray(message.files);
+function isTextBlock(block: Record<string, unknown>): boolean {
+	return block.type === "text" && typeof block.text === "string";
+}
+
+function isImageBlock(block: Record<string, unknown>): boolean {
+	return block.type === "image" && typeof block.data === "string" && typeof block.mimeType === "string";
+}
+
+function isUserBlocks(value: unknown): boolean {
+	return Array.isArray(value) && value.every(block => isRecord(block) && (isTextBlock(block) || isImageBlock(block)));
+}
+
+function isUserContent(value: unknown): boolean {
+	return typeof value === "string" || isUserBlocks(value);
+}
+
+function isAssistantBlock(value: unknown): boolean {
+	if (!isRecord(value)) return false;
+	switch (value.type) {
+		case "text":
+			return isTextBlock(value);
+		case "thinking":
+			return typeof value.thinking === "string";
+		case "redactedThinking":
+			return typeof value.data === "string";
+		case "toolCall":
+			return typeof value.id === "string" && typeof value.name === "string" && isRecord(value.arguments);
 		default:
 			return false;
+	}
+}
+
+function isValidTranscriptMessage(value: unknown): boolean {
+	if (!isRecord(value)) return false;
+	if (typeof value.role !== "string" || typeof value.timestamp !== "number") return false;
+	switch (value.role) {
+		case "user":
+		case "developer":
+			return isUserContent(value.content);
+		case "assistant":
+			return Array.isArray(value.content) && value.content.every(isAssistantBlock);
+		case "toolResult":
+			return (
+				typeof value.toolCallId === "string" &&
+				typeof value.toolName === "string" &&
+				typeof value.isError === "boolean" &&
+				isUserBlocks(value.content)
+			);
+		case "custom":
+		case "hookMessage":
+			return (
+				typeof value.customType === "string" && typeof value.display === "boolean" && isUserContent(value.content)
+			);
+		case "bashExecution":
+		case "pythonExecution":
+			return (
+				typeof (value.role === "bashExecution" ? value.command : value.code) === "string" &&
+				typeof value.output === "string" &&
+				(value.exitCode === undefined || typeof value.exitCode === "number") &&
+				typeof value.cancelled === "boolean" &&
+				typeof value.truncated === "boolean"
+			);
+		case "branchSummary":
+			return typeof value.summary === "string" && typeof value.fromId === "string";
+		case "compactionSummary":
+			return typeof value.summary === "string" && typeof value.tokensBefore === "number";
+		case "fileMention":
+			return (
+				Array.isArray(value.files) &&
+				value.files.every(
+					file => isRecord(file) && typeof file.path === "string" && typeof file.content === "string",
+				)
+			);
+		default:
+			// Apps may extend AgentMessage with custom roles through declaration merging.
+			return true;
 	}
 }
 

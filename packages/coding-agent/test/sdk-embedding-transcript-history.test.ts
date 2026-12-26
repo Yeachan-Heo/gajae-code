@@ -143,13 +143,25 @@ test("applies valid append-only patches once", async () => {
 	expect(texts(history!.messages)).toEqual(["after"]);
 });
 
-test("has nothing to show for a message that is not a valid AgentMessage", async () => {
+test("has nothing to show for a message that is not a valid built-in AgentMessage", async () => {
 	const { directory } = await transcript();
 	const header = { type: "session", version: 5, id: "malformed-message", timestamp: "0", cwd: directory };
 	const messages = [
 		{ role: "assistant", timestamp: 1 },
+		{ role: "assistant", content: "text", timestamp: 1 },
+		{ role: "user", content: [null], timestamp: 1 },
+		{ role: "user", content: [{ type: "text", text: 1 }], timestamp: 1 },
 		{ role: "user", content: 1, timestamp: 1 },
-		{ role: "mystery", content: "text", timestamp: 1 },
+		{ role: "toolResult", content: [], timestamp: 1 },
+		{
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "bash",
+			isError: false,
+			content: [null],
+			timestamp: 1,
+		},
+		{ role: "assistant", content: [{ type: "toolCall", id: "call", name: "bash" }], timestamp: 1 },
 		{ role: "user", content: "missing timestamp" },
 	];
 	for (const [index, message] of messages.entries()) {
@@ -158,6 +170,49 @@ test("has nothing to show for a message that is not a valid AgentMessage", async
 		await Bun.write(file, `${[header, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
 		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
 	}
+});
+
+test("keeps valid built-in messages and app extension roles", async () => {
+	const { directory } = await transcript();
+	const header = { type: "session", version: 5, id: "valid-messages", timestamp: "0", cwd: directory };
+	const messages = [
+		{ role: "user", content: "hello", timestamp: 1 },
+		{ role: "developer", content: [{ type: "text", text: "dev" }], timestamp: 1 },
+		{
+			role: "assistant",
+			content: [
+				{ type: "text", text: "hi" },
+				{ type: "thinking", thinking: "why" },
+				{ type: "redactedThinking", data: "redacted" },
+				{ type: "toolCall", id: "call", name: "bash", arguments: { command: "ls" } },
+			],
+			timestamp: 1,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "bash",
+			content: [
+				{ type: "text", text: "ok" },
+				{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+			],
+			isError: false,
+			timestamp: 1,
+		},
+		{ role: "custom", customType: "note", content: "custom", display: true, timestamp: 1 },
+		{ role: "appArtifact", content: { id: "artifact-1" }, timestamp: 1 },
+	];
+	const file = path.join(directory, "valid-messages.jsonl");
+	const entries = messages.map((message, index) => ({
+		type: "message",
+		id: `message-${index}`,
+		parentId: index === 0 ? null : `message-${index - 1}`,
+		timestamp: "0",
+		message,
+	}));
+	await Bun.write(file, `${[header, ...entries].map(record => JSON.stringify(record)).join("\n")}\n`);
+	const history = await readEmbeddedTranscriptHistory(file);
+	expect(history?.messages).toEqual(messages);
 });
 
 test("preserves a valid external entry ID containing spaces", async () => {
