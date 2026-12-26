@@ -3600,7 +3600,12 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			using hosts = recordHosts(() => [controlModel]);
 			await seedProviders({ "fixture-commit": OLD });
 			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
-			expect(modelRegistry.getAvailable(commitScope).filter(m => m.provider === "fixture-commit").map(m => m.id)).toContain(controlModel);
+			expect(
+				modelRegistry
+					.getAvailable(commitScope)
+					.filter(m => m.provider === "fixture-commit")
+					.map(m => m.id),
+			).toContain(controlModel);
 			const profiles = modelRegistry.getModelProfiles.bind(modelRegistry);
 			using _profiles = vi.spyOn(modelRegistry, "getModelProfiles").mockImplementation(() => {
 				const next = new Map(profiles());
