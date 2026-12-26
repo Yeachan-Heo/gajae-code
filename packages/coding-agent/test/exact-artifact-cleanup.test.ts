@@ -243,7 +243,7 @@ describe("exact managed artifact cleanup", () => {
 		const displacedRoot = path.join(fixture.root, ".staging", `${attemptId}.owned`);
 		const replacementPayload = path.join(staging.dir, "foreign-sentinel");
 		fixtureStores.push(stagingStore);
-		await staging.publishNamedNoReplace("2.bash.log", Buffer.from("owned staged artifact", "utf8"));
+		const filename = `${await staging.save("owned staged artifact", "bash")}.bash.log`;
 		const closeStore = stagingStore.close.bind(stagingStore);
 		const closeSpy = vi.spyOn(stagingStore, "close").mockImplementation(() => closeStore());
 
@@ -267,8 +267,8 @@ describe("exact managed artifact cleanup", () => {
 			expect(closeSpy).toHaveBeenCalled();
 			expect(() => stagingStore.assertBound()).toThrow();
 			expect(fs.readFileSync(replacementPayload, "utf8")).toBe("foreign replacement root");
-			expect(fs.readFileSync(path.join(displacedRoot, "2.bash.log"), "utf8")).toBe("owned staged artifact");
-			expect(fs.existsSync(path.join(fixture.root, "2.bash.log"))).toBe(false);
+			expect(fs.readFileSync(path.join(displacedRoot, filename), "utf8")).toBe("owned staged artifact");
+			expect(fs.existsSync(path.join(fixture.root, filename))).toBe(false);
 			expect(await fixture.manager.save("rollback reused the available ID", "bash")).toBe("0");
 		} finally {
 			captureSpy.mockRestore();
