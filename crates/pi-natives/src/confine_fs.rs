@@ -7,9 +7,9 @@
 //! descriptor is the directory identity (`"<dev>:<ino>"`) the caller pinned
 //! when the session started, then walk every
 //! component with `openat(..., O_NOFOLLOW)`. The final read or write uses
-//! descriptors from that walk, so a symlink anywhere below the root fails the
-//! operation instead of redirecting it; an unlink removes a final symlink
-//! itself without following it.
+//! descriptors from that walk, so a symlinked parent component below the root
+//! fails the operation instead of redirecting it; an unlink removes a final
+//! symlink itself without following it.
 //!
 //! Errors carry a stable `confine:<reason>` prefix that the TypeScript caller
 //! maps to filesystem error codes.

@@ -1967,4 +1967,118 @@ mod tests {
 			"replacement must retain the protected owner-only source DACL"
 		);
 	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_security_privilege_serializes_guard_drops() {
+		use std::{sync::mpsc, thread, time::Duration};
+
+		use crate::path_identity::WindowsSecurityPrivilege;
+
+		let (first_acquired_tx, first_acquired_rx) = mpsc::channel();
+		let (release_first_tx, release_first_rx) = mpsc::channel::<()>();
+		let first = thread::spawn(move || {
+			let guard = WindowsSecurityPrivilege::for_test();
+			first_acquired_tx.send(()).expect("report first guard");
+			release_first_rx
+				.recv()
+				.expect("wait for first guard release");
+			drop(guard);
+		});
+		first_acquired_rx.recv().expect("first guard acquired");
+		let (second_acquired_tx, second_acquired_rx) = mpsc::channel();
+		let second = thread::spawn(move || {
+			let guard = WindowsSecurityPrivilege::for_test();
+			second_acquired_tx.send(()).expect("report second guard");
+			drop(guard);
+		});
+		assert!(
+			second_acquired_rx
+				.recv_timeout(Duration::from_millis(200))
+				.is_err(),
+			"second guard must wait while the first guard owns the process token"
+		);
+		release_first_tx.send(()).expect("release first guard");
+		first.join().expect("first guard thread");
+		second_acquired_rx
+			.recv_timeout(Duration::from_secs(10))
+			.expect("second guard acquires after the first drops");
+		second.join().expect("second guard thread");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_replacement_keeps_target_present_after_publish_rename() {
+		use std::sync::{Arc, Mutex};
+
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		let root_for_hook = tree.root.clone();
+		let present = Arc::new(Mutex::new(None));
+		let present_for_hook = Arc::clone(&present);
+		crate::path_identity::set_after_windows_replace_rename_hook_for_test(Box::new(move || {
+			let names: Vec<String> = fs::read_dir(&root_for_hook)
+				.expect("read temp root")
+				.filter_map(|entry| entry.ok())
+				.map(|entry| entry.file_name().to_string_lossy().into_owned())
+				.collect();
+			*present_for_hook.lock().expect("record target presence") =
+				Some(names.iter().any(|name| name == "a.ts"));
+		}));
+		write_source_file(&source, "const b = 2;\n", true).expect("replace source");
+		assert_eq!(
+			present.lock().expect("read recorded presence").take(),
+			Some(true),
+			"the target name must exist immediately after the publication rename"
+		);
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const b = 2;\n");
+		let leftovers: Vec<String> = fs::read_dir(&tree.root)
+			.expect("read temp root")
+			.filter_map(|entry| entry.ok())
+			.map(|entry| entry.file_name().to_string_lossy().into_owned())
+			.filter(|name| name.starts_with(".gjc-ast-edit-"))
+			.collect();
+		assert!(leftovers.is_empty(), "replacement must leave no staging entries: {leftovers:?}");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_replacement_preserves_inherited_dacl_propagation() {
+		use std::{ffi::OsString, process::Command};
+
+		fn icacls(args: &[&std::ffi::OsStr]) {
+			let status = Command::new("icacls")
+				.args(args)
+				.status()
+				.expect("run icacls");
+			assert!(status.success(), "icacls failed: {args:?}");
+		}
+
+		let tree = make_temp_tree();
+		let root = tree.root.as_os_str();
+		let everyone = OsString::from("*S-1-1-0");
+		let everyone_read = OsString::from("*S-1-1-0:(OI)(CI)(R)");
+		icacls(&[root, std::ffi::OsStr::new("/grant"), everyone_read.as_os_str()]);
+
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		let before =
+			crate::path_identity::dacl_state_for_test(&source).expect("read inherited source DACL");
+		assert!(!before.0, "source DACL must be unprotected");
+		assert!(before.1 > 0, "source DACL must contain an inherited ACE");
+
+		write_source_file(&source, "const b = 2;\n", true).expect("replace source");
+		let replaced =
+			crate::path_identity::dacl_state_for_test(&source).expect("read replaced source DACL");
+		assert!(!replaced.0, "replacement must keep the source DACL unprotected");
+		assert!(replaced.1 > 0, "replacement must keep inherited ACEs");
+		assert_eq!(replaced.2, before.2, "replacement must preserve the source DACL");
+
+		icacls(&[root, std::ffi::OsStr::new("/remove"), everyone.as_os_str()]);
+		let propagated =
+			crate::path_identity::dacl_state_for_test(&source).expect("read propagated source DACL");
+		assert!(!propagated.0, "replacement DACL must remain unprotected");
+		assert_ne!(propagated.2, replaced.2, "later parent DACL changes must propagate");
+	}
 }

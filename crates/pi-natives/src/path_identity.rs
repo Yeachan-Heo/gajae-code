@@ -12225,6 +12225,16 @@ pub(crate) fn verify_owner_only_file_handle(
 	platform::verify_owner_only_handle_for_test(handle.cast(), kind)
 }
 
+#[cfg(all(windows, test))]
+pub(crate) fn dacl_state_for_test(path: &std::path::Path) -> Option<(bool, u32, Vec<u8>)> {
+	platform::dacl_state_for_test(path)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn set_after_windows_replace_rename_hook_for_test(hook: Box<dyn FnOnce()>) {
+	platform::set_after_windows_replace_rename_hook_for_test(hook)
+}
+
 #[cfg(windows)]
 mod platform {
 	use std::{
@@ -12233,6 +12243,7 @@ mod platform {
 		os::windows::ffi::{OsStrExt, OsStringExt},
 		path::{Component, Path, PathBuf},
 		ptr::{null, null_mut},
+		sync::{Mutex, MutexGuard},
 	};
 
 	use sha2::{Digest, Sha256};
@@ -12257,7 +12268,7 @@ mod platform {
 			SACL_SECURITY_INFORMATION, SCOPE_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED,
 			SE_SECURITY_NAME, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
 			SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_ADJUST_PRIVILEGES,
-			TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+			TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER, UNPROTECTED_DACL_SECURITY_INFORMATION,
 		},
 		Storage::FileSystem::{
 			BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS,
@@ -12683,19 +12694,53 @@ mod platform {
 
 	const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 
+	#[cfg(test)]
+	thread_local! {
+		static AFTER_WINDOWS_REPLACE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
+	}
+
+	#[cfg(test)]
+	fn after_windows_replace_rename() {
+		AFTER_WINDOWS_REPLACE_RENAME.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_after_windows_replace_rename_hook_for_test(hook: Box<dyn FnOnce()>) {
+		AFTER_WINDOWS_REPLACE_RENAME.with(|slot| {
+			*slot.borrow_mut() = Some(hook);
+		});
+	}
+
+	static SECURITY_PRIVILEGE_LOCK: Mutex<()> = Mutex::new(());
+
+	fn lock_security_privilege() -> MutexGuard<'static, ()> {
+		SECURITY_PRIVILEGE_LOCK
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
 	/// Enables the process token's SeSecurityPrivilege for the lifetime of the
 	/// guard so a call can open handles and copy a full SACL, including audit
 	/// entries. The previous token privilege state is restored on drop; when the
 	/// privilege is not assigned to the caller this returns None and callers
-	/// fall back to preserving the non-audit SACL security labels.
+	/// fall back to preserving the non-audit SACL security labels. A
+	/// process-wide lock held from enable until drop serializes the shared
+	/// process token across concurrent astEdit calls.
 	pub(crate) struct WindowsSecurityPrivilege {
 		token:    HANDLE,
 		previous: TOKEN_PRIVILEGES,
 		enabled:  bool,
+		_lock:    MutexGuard<'static, ()>,
 	}
 
 	impl WindowsSecurityPrivilege {
 		pub(crate) fn enable() -> Option<Self> {
+			let lock = lock_security_privilege();
 			let mut token: HANDLE = null_mut();
 			// SAFETY: token is a writable output pointer and the access mask only
 			// requests the rights needed to inspect and adjust one privilege.
@@ -12739,7 +12784,17 @@ mod platform {
 				return None;
 			}
 			let _ = previous_len;
-			Some(Self { token, previous, enabled: true })
+			Some(Self { token, previous, enabled: true, _lock: lock })
+		}
+
+		#[cfg(test)]
+		pub(crate) fn for_test() -> Self {
+			Self {
+				token:    null_mut(),
+				previous: unsafe { std::mem::zeroed() },
+				enabled:  false,
+				_lock:    lock_security_privilege(),
+			}
 		}
 	}
 
@@ -12759,8 +12814,10 @@ mod platform {
 					);
 				}
 			}
-			// SAFETY: token was opened by OpenProcessToken and is owned by this guard.
-			unsafe { CloseHandle(self.token) };
+			if !self.token.is_null() {
+				// SAFETY: token was opened by OpenProcessToken and is owned by this guard.
+				unsafe { CloseHandle(self.token) };
+			}
 		}
 	}
 
@@ -12838,9 +12895,9 @@ mod platform {
 				.held
 				.parent()
 				.ok_or_else(|| std::io::Error::other("missing retained parent directory handle"))?;
-			// Re-prove the destination name still names the retained object before any
-			// namespace mutation. The move-and-no-replace sequence below also refuses a
-			// swap that happens after this check.
+			// Re-prove the destination name still names the retained object before
+			// publication. A swap after this check is overwritten by the atomic replace,
+			// as with ordinary user-file writes.
 			let current = open_relative_with_share_status(
 				parent,
 				&self.name,
@@ -12864,35 +12921,21 @@ mod platform {
 					"destination was replaced while staging; refusing to overwrite a different file",
 				));
 			}
-			static PREDECESSOR_COUNTER: std::sync::atomic::AtomicU64 =
-				std::sync::atomic::AtomicU64::new(0);
-			let seq = PREDECESSOR_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-			let predecessor_name = format!(".gjc-ast-edit-old-{}-{seq}.tmp", std::process::id());
-			let predecessor_wide: Vec<u16> = predecessor_name.encode_utf16().collect();
 			let target_wide: Vec<u16> = self.name.encode_wide().collect();
-			rename_handle(self.held.target, parent, &predecessor_wide, false)
+			// Publish in one replace-if-exists rename so the target pathname always
+			// names either the old or the new file, even if the process terminates
+			// during publication. The retained target handle keeps the displaced
+			// object alive until it can be marked for deletion.
+			rename_handle(staged.as_raw_handle(), parent, &target_wide, true)
 				.map_err(std::io::Error::other)?;
-			let staged_handle = staged.as_raw_handle();
-			match rename_handle(staged_handle, parent, &target_wide, false) {
-				Ok(()) => {
-					if let Err(code) = delete_handle(self.held.target) {
-						return Err(std::io::Error::other(format!(
-							"replacement published but displaced original could not be removed: {code}"
-						)));
-					}
-					Ok(())
-				},
-				Err(code) => {
-					let restored = rename_handle(self.held.target, parent, &target_wide, false).is_ok();
-					if restored {
-						Err(std::io::Error::other(format!("could not publish replacement: {code}")))
-					} else {
-						Err(std::io::Error::other(format!(
-							"destination changed while publishing; displaced original retained: {code}"
-						)))
-					}
-				},
+			#[cfg(test)]
+			after_windows_replace_rename();
+			if let Err(code) = delete_handle(self.held.target) {
+				return Err(std::io::Error::other(format!(
+					"replacement published but displaced original could not be removed: {code}"
+				)));
 			}
+			Ok(())
 		}
 	}
 
@@ -15131,6 +15174,87 @@ mod platform {
 	}
 
 	#[cfg(test)]
+	pub(super) fn dacl_state_for_test(path: &Path) -> Option<(bool, u32, Vec<u8>)> {
+		let held = open_exact_with_share(
+			path,
+			"file",
+			READ_CONTROL | FILE_READ_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		)
+		.ok()?;
+		let mut dacl = null_mut();
+		let mut descriptor = null_mut();
+		// SAFETY: held.target is live and the output pointers are writable until
+		// the returned LocalAlloc descriptor is released below.
+		let status = unsafe {
+			GetSecurityInfo(
+				held.target,
+				SE_FILE_OBJECT,
+				DACL_SECURITY_INFORMATION,
+				null_mut(),
+				null_mut(),
+				&mut dacl,
+				null_mut(),
+				&mut descriptor,
+			)
+		};
+		if status != 0 || descriptor.is_null() {
+			if !descriptor.is_null() {
+				// SAFETY: GetSecurityInfo allocated this descriptor with LocalAlloc.
+				unsafe { LocalFree(descriptor) };
+			}
+			return None;
+		}
+		let mut control = 0u16;
+		let mut revision = 0u32;
+		// SAFETY: descriptor is live and both outputs are writable local scalars.
+		let control_ok = unsafe {
+			windows_sys::Win32::Security::GetSecurityDescriptorControl(
+				descriptor,
+				&mut control,
+				&mut revision,
+			)
+		} != 0;
+		let snapshot = snapshot_acl(dacl, false).ok();
+		let mut inherited = 0u32;
+		if !dacl.is_null() {
+			let mut information: ACL_SIZE_INFORMATION = unsafe { std::mem::zeroed() };
+			let info_size =
+				u32::try_from(size_of::<ACL_SIZE_INFORMATION>()).expect("ACL info size fits u32");
+			// SAFETY: dacl is live in the descriptor and information is writable output.
+			if unsafe {
+				GetAclInformation(
+					dacl.cast(),
+					(&raw mut information).cast(),
+					info_size,
+					AclSizeInformation,
+				)
+			} != 0
+			{
+				for index in 0..information.AceCount {
+					let mut ace: *mut c_void = null_mut();
+					// SAFETY: dacl is live and ace is a writable output pointer.
+					if unsafe { GetAce(dacl, index, &mut ace) } != 0 && !ace.is_null() {
+						// SAFETY: the ACE header lies within the live ACL entry.
+						let header = unsafe { std::ptr::read_unaligned(ace.cast::<ACE_HEADER>()) };
+						if ace_header_has_inherited_flag(header) {
+							inherited += 1;
+						}
+					}
+				}
+			}
+		}
+		// SAFETY: GetSecurityInfo allocated descriptor with LocalAlloc and all reads
+		// completed above.
+		unsafe { LocalFree(descriptor) };
+		if !control_ok {
+			return None;
+		}
+		let bytes = snapshot?.bytes.unwrap_or_default();
+		Some((control & SE_DACL_PROTECTED != 0, inherited, bytes))
+	}
+
+	#[cfg(test)]
 	pub(super) fn set_security_label_for_test(path: &Path, sddl: &str) -> bool {
 		let wide_sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
 		let mut descriptor = null_mut();
@@ -15390,6 +15514,22 @@ mod platform {
 			}
 			return Err("acl_unavailable");
 		}
+		let mut control = 0u16;
+		let mut revision = 0u32;
+		// SAFETY: descriptor is live and both outputs are writable local scalars.
+		if unsafe {
+			windows_sys::Win32::Security::GetSecurityDescriptorControl(
+				descriptor,
+				&mut control,
+				&mut revision,
+			)
+		} == 0
+		{
+			// SAFETY: descriptor was allocated by GetSecurityInfo with LocalAlloc.
+			unsafe { LocalFree(descriptor) };
+			return Err("acl_unavailable");
+		}
+		let source_dacl_protected = control & SE_DACL_PROTECTED != 0;
 		let source_dacl = match snapshot_acl(dacl, false) {
 			Ok(snapshot) => snapshot,
 			Err(code) => {
@@ -15398,14 +15538,20 @@ mod platform {
 				return Err(code);
 			},
 		};
+		let dacl_protection = if source_dacl_protected {
+			PROTECTED_DACL_SECURITY_INFORMATION
+		} else {
+			UNPROTECTED_DACL_SECURITY_INFORMATION
+		};
 		// SAFETY: descriptor is live and its owner/group/DACL pointers remain valid
-		// for this call. PROTECTED_DACL replaces inheritance with the exact source
-		// DACL instead of inheriting the staging parent's default ACL.
+		// for this call. Mirror the source DACL's protection state so a protected
+		// DACL stays exact and an unprotected one continues to inherit parent ACL
+		// changes instead of inheriting the staging parent's default ACL.
 		let set = unsafe {
 			SetSecurityInfo(
 				dest,
 				SE_FILE_OBJECT,
-				info | PROTECTED_DACL_SECURITY_INFORMATION,
+				info | dacl_protection,
 				owner,
 				group,
 				dacl,
@@ -15447,8 +15593,21 @@ mod platform {
 					(false, false) => unsafe { EqualSid(group, dest_group) != 0 },
 					_ => false,
 				};
+				let mut dest_control = 0u16;
+				let mut dest_revision = 0u32;
+				// SAFETY: dest_descriptor is live and both outputs are writable local
+				// scalars.
+				let dest_control_ok = unsafe {
+					windows_sys::Win32::Security::GetSecurityDescriptorControl(
+						dest_descriptor,
+						&mut dest_control,
+						&mut dest_revision,
+					)
+				} != 0;
+				let dacl_protection_matches = dest_control_ok
+					&& ((dest_control & SE_DACL_PROTECTED != 0) == source_dacl_protected);
 				let dacl_matches = snapshot_acl(dest_dacl, false).ok().as_ref() == Some(&source_dacl);
-				verified = owner_matches && group_matches && dacl_matches;
+				verified = owner_matches && group_matches && dacl_matches && dacl_protection_matches;
 				// SAFETY: dest_descriptor was allocated by GetSecurityInfo with LocalAlloc.
 				unsafe { LocalFree(dest_descriptor) };
 			}
