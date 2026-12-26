@@ -2,12 +2,14 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent, type AgentTool } from "@gajae-code/agent-core";
-import { getBundledModel, z } from "@gajae-code/ai";
+import { Agent, type AgentMessage, type AgentTool } from "@gajae-code/agent-core";
+import { type AssistantMessage, getBundledModel, z } from "@gajae-code/ai";
+import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { convertToLlm } from "@gajae-code/coding-agent/session/messages";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 
 const cleanup: Array<() => Promise<void> | void> = [];
@@ -28,7 +30,13 @@ function toolStub(name: string): AgentTool {
 
 async function createSession(
 	tools: AgentTool[],
-	options: { registryTools?: AgentTool[]; trustedToolIdentities?: boolean } = {},
+	options: {
+		registryTools?: AgentTool[];
+		trustedToolIdentities?: boolean;
+		initialCompactions?: number;
+		restoreMessages?: boolean;
+		captureRequests?: AgentMessage[][];
+	} = {},
 ) {
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-compaction-reminder-"));
 	const authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
@@ -60,14 +68,44 @@ async function createSession(
 		timestamp: 2,
 	};
 	sessionManager.appendMessage(assistantMessage);
+	for (let ordinal = 1; ordinal <= (options.initialCompactions ?? 0); ordinal++) {
+		sessionManager.appendCompaction(`summary ${ordinal}`, `short ${ordinal}`, userEntryId, 100);
+	}
 
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+	const response: AssistantMessage = {
+		role: "assistant",
+		content: [{ type: "text", text: "done" }],
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	};
 	const agent = new Agent({
 		getApiKey: () => "test-key",
 		initialState: {
 			model,
 			systemPrompt: ["test"],
 			tools,
+		},
+		convertToLlm,
+		streamFn: (_selectedModel, context) => {
+			options.captureRequests?.push([...context.messages]);
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: response });
+				stream.push({ type: "done", reason: response.stopReason as never, message: response });
+			});
+			return stream;
 		},
 	});
 	const toolRegistry = new Map<string, AgentTool>();
@@ -88,6 +126,9 @@ async function createSession(
 		await session.dispose();
 		await session.modelRegistry.dispose();
 	});
+	if (options.restoreMessages) {
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+	}
 
 	const compact = async (ordinal: number) => {
 		const compactionEntryId = sessionManager.appendCompaction(
@@ -193,6 +234,46 @@ describe("read-only compaction reminder", () => {
 		await session.setActiveToolsByName(["write"]);
 
 		expect(reminderMessages(session)).toHaveLength(0);
+	});
+
+	it("restores the reminder before the first model request after session reopen", async () => {
+		const requests: AgentMessage[][] = [];
+		const { session, sessionManager } = await createSession([toolStub("read")], {
+			initialCompactions: 2,
+			restoreMessages: true,
+			captureRequests: requests,
+		});
+
+		expect(reminderMessages(session)).toHaveLength(0);
+
+		await session.agent.prompt("continue");
+		await session.agent.waitForIdle();
+
+		const reminders = reminderMessages(session);
+		expect(reminders).toHaveLength(1);
+		expect(JSON.stringify(reminders[0])).toContain("compacted 2 times");
+		const requestText = JSON.stringify(requests[0]);
+		expect(requestText).toContain("compacted 2 times");
+		expect(requestText).toContain("return the result now and list what remains unchecked");
+		const durableReminderEntries = sessionManager
+			.getActivePathEntriesCanonical()
+			.filter(entry => entry.type === "custom_message" && entry.customType === "read-only-compaction-reminder");
+		expect(durableReminderEntries).toHaveLength(0);
+	});
+
+	it("does not restore the reminder after session reopen for a mutation-capable tool set", async () => {
+		const requests: AgentMessage[][] = [];
+		const { session } = await createSession([toolStub("write")], {
+			initialCompactions: 2,
+			restoreMessages: true,
+			captureRequests: requests,
+		});
+
+		await session.agent.prompt("continue");
+		await session.agent.waitForIdle();
+
+		expect(reminderMessages(session)).toHaveLength(0);
+		expect(JSON.stringify(requests[0])).not.toContain("return the result now and list what remains unchecked");
 	});
 
 	it("keeps the reminder out of durable history and filters restored copies", async () => {

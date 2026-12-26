@@ -17974,12 +17974,41 @@ export class AgentSession {
 		this.agent.replaceMessages(messages.filter(message => !isReadOnlyCompactionReminder(message)));
 	}
 
+	#activeCompactionCount(): number {
+		return this.sessionManager.getActivePathEntriesCanonical().filter(entry => entry.type === "compaction").length;
+	}
+
+	#createReadOnlyCompactionReminder(compactionCount: number): CustomMessage {
+		return {
+			role: "custom",
+			customType: READ_ONLY_COMPACTION_REMINDER_TYPE,
+			content: prompt.render(readOnlyCompactionReminderTemplate, { compactionCount }),
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+	}
+
 	#reconcileReadOnlyCompactionReminder(context: AgentContext): void {
-		if (this.#isReadOnlyActiveToolSet()) return;
-		for (let i = context.messages.length - 1; i >= 0; i--) {
-			if (isReadOnlyCompactionReminder(context.messages[i]!)) context.messages.splice(i, 1);
+		if (!this.#isReadOnlyActiveToolSet()) {
+			for (let i = context.messages.length - 1; i >= 0; i--) {
+				if (isReadOnlyCompactionReminder(context.messages[i]!)) context.messages.splice(i, 1);
+			}
+			this.#removeReadOnlyCompactionReminderFromLiveMessages();
+			return;
 		}
-		this.#removeReadOnlyCompactionReminderFromLiveMessages();
+		const contextReminder = context.messages.find(isReadOnlyCompactionReminder);
+		const liveReminder = this.agent.state.messages.find(isReadOnlyCompactionReminder);
+		if (contextReminder || liveReminder) {
+			if (!contextReminder && liveReminder) context.messages.push(liveReminder);
+			if (!liveReminder && contextReminder) this.agent.appendMessage(contextReminder);
+			return;
+		}
+		const compactionCount = this.#activeCompactionCount();
+		if (compactionCount < 2) return;
+		const reminder = this.#createReadOnlyCompactionReminder(compactionCount);
+		context.messages.push(reminder);
+		this.agent.appendMessage(reminder);
 	}
 
 	/** Returns the committed selection revision, or undefined when this candidate was superseded. */
@@ -25089,9 +25118,7 @@ export class AgentSession {
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
 		this.#assertRecoveryPublicationSafe();
-		const compactionCount = this.sessionManager
-			.getActivePathEntriesCanonical()
-			.filter(entry => entry.type === "compaction").length;
+		const compactionCount = this.#activeCompactionCount();
 		const shouldAddReadOnlyReminder = compactionCount >= 2 && this.#isReadOnlyActiveToolSet();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
@@ -25099,14 +25126,7 @@ export class AgentSession {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});
 		if (shouldAddReadOnlyReminder) {
-			this.agent.appendMessage({
-				role: "custom",
-				customType: READ_ONLY_COMPACTION_REMINDER_TYPE,
-				content: prompt.render(readOnlyCompactionReminderTemplate, { compactionCount }),
-				display: false,
-				attribution: "agent",
-				timestamp: Date.now(),
-			});
+			this.agent.appendMessage(this.#createReadOnlyCompactionReminder(compactionCount));
 		}
 		// Compaction can evict a previously injected goal/plan-mode-context copy from
 		// live context; clear the static-once signatures so the next prompt re-injects.
