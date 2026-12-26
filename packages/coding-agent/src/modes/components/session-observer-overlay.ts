@@ -387,7 +387,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const handle = "handle" in child ? child.handle : undefined;
 			const cached = handle ? this.#hostedStates.get(handle) : undefined;
 			const cachedState =
-				cached && "turn" in child && cached.turnRef === child.turn.clientRef ? cached.state : undefined;
+				child.hostState === "open" && cached && "turn" in child && cached.turnRef === child.turn.clientRef
+					? cached.state
+					: undefined;
 			const state =
 				detail && child.hostState === "open"
 					? detail.turnState
