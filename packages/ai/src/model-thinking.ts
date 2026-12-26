@@ -1385,7 +1385,8 @@ function isAstraVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: string): b
 	for (const baseUrl of [model.baseUrl, resolvedBaseUrl]) {
 		if (!baseUrl) continue;
 		const url = URL.parse(baseUrl);
-		if (url?.protocol !== "https:" || url.hostname !== "api.openai.com" || url.username || url.password) return false;
+		// URL.host retains non-default ports, but canonicalizes explicit HTTPS :443.
+		if (url?.protocol !== "https:" || url.host !== "api.openai.com" || url.username || url.password) return false;
 	}
 	return true;
 }

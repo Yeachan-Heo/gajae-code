@@ -94,12 +94,15 @@ describe("Astra video_read", () => {
 			{ compat: {} },
 			{ compat: { supportsVideoRead: false } },
 			{ baseUrl: "https://api.openai.com.proxy.test" },
+			{ baseUrl: "https://api.openai.com:8443/v1" },
 			{ baseUrl: "https://api.openai.com@proxy.test" },
 			{ baseUrl: "malformed" },
 		]) {
 			expect(modelSupportsVideoRead({ ...model, ...override } as Model)).toBe(false);
 		}
 		expect(modelSupportsVideoRead(model, "https://api.openai.com/v1")).toBe(true);
+		expect(modelSupportsVideoRead(model, "https://api.openai.com:443/v1")).toBe(true);
+		expect(modelSupportsVideoRead(model, "https://api.openai.com:8443/v1")).toBe(false);
 		expect(params([{ role: "user", content: "hello", timestamp: 1 }]).tools).toBeUndefined();
 	});
 	it("sends only the opaque reference; replays both raw and reconstructed call pairs", () => {
@@ -131,6 +134,7 @@ describe("Astra video_read", () => {
 		];
 		for (const request of [
 			params(messages, model, "https://gateway.test"),
+			params(messages, model, "https://api.openai.com:8443/v1"),
 			params(messages, { ...model, id: "other" }),
 		]) {
 			expect(request.tools).toBeUndefined();
@@ -165,6 +169,40 @@ describe("Astra video_read", () => {
 		expect(
 			finalizeVideoInput([call, { type: "function_call_output", call_id: "call_1", output: "aborted" }], false),
 		).toMatchObject([{ role: "assistant" }, { role: "assistant" }]);
+	});
+	it("strips hook-injected video when OPENAI_BASE_URL changes the HTTPS port", async () => {
+		const previous = Bun.env.OPENAI_BASE_URL;
+		const endpoint = "https://api.openai.com:8443/v1";
+		let sent = "";
+		let destination = "";
+		try {
+			Bun.env.OPENAI_BASE_URL = endpoint;
+			await streamOpenAIResponses(
+				model,
+				{ messages: [user, assistant, result] },
+				{
+					apiKey: "test-key",
+					authCredentialType: "api_key",
+					requestMaxRetries: 0,
+					onPayload: payload => ({
+						...(payload as object),
+						input: [call, output],
+						tools: [{ type: "video_read", execution: "client" }],
+					}),
+					fetch: (async (url: string | Request | URL, init?: RequestInit) => {
+						destination = url instanceof Request ? url.url : String(url);
+						sent = String(init?.body);
+						return Response.json({ error: { message: "stop" } }, { status: 400 });
+					}) as typeof fetch,
+				},
+			).result();
+		} finally {
+			if (previous === undefined) delete Bun.env.OPENAI_BASE_URL;
+			else Bun.env.OPENAI_BASE_URL = previous;
+		}
+		expect(destination).toBe(`${endpoint}/responses`);
+		expect(sent).toContain("Previous video_read result");
+		expect(sent).not.toMatch(/base64|video_read_call|"type":"video_read"/);
 	});
 	it("rechecks hook replacements at dispatch and omits video bytes from HTTP error diagnostics", async () => {
 		for (const changeModel of [false, true]) {
