@@ -3567,6 +3567,9 @@ export class ModelRegistry {
 					);
 				}
 			}
+			// The session can adopt an account fallback prepared by the staged registry.
+			// Capture its handles before a rebase or swap invalidates that catalog's cache.
+			const preparedFallback = registry.#copilotFallbackRows;
 			rebaseProviderDiscoveryAfterQueuedRefresh();
 			this.#swapReloadableState(registry);
 			try {
@@ -3575,6 +3578,9 @@ export class ModelRegistry {
 				this.#acceptedConfigValue = nextConfigValue;
 				// The captured source may precede the current disk revision.
 				this.#lastStaticLoadMtime = null;
+				if (preparedFallback) {
+					for (const model of preparedFallback) this.#publishedModels.add(model);
+				}
 				committed = true;
 				// Load-time pruning runs on the instance that loaded the config. A
 				// staged publish swaps state without re-running this instance's load, so

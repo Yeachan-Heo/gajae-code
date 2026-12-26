@@ -81,6 +81,7 @@ interface ProviderEntry {
 }
 
 interface SetupOptions {
+	diskBacked?: boolean;
 	initialProvider?: string;
 	initialId?: string;
 	responses?: MockResponse[];
@@ -251,6 +252,9 @@ describe("AgentSession active model rebind after a provider configuration change
 				"retry.enabled": false,
 				...options.settings,
 			});
+		} else if (options.diskBacked) {
+			await Bun.write(path.join(root, "config.yml"), "compaction:\n  enabled: false\nretry:\n  enabled: false\n");
+			settings = await Settings.loadForScope({ cwd: root, agentDir: root });
 		} else {
 			settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, ...options.settings });
 		}
@@ -1892,9 +1896,14 @@ describe("AgentSession active model rebind after a provider configuration change
 	describe("Copilot account-scoped revalidation", () => {
 		routeDiscoveryThroughGlobalFetch();
 
-		it("dispatches a switched account's fallback only until its inventory excludes that model", async () => {
+		it.each([
+			false,
+			true,
+		])("dispatches a switched account's fallback only until its inventory excludes that model (reload=%s)", async reload => {
 			const copilot = "github-copilot";
-			const { session, registry, requests } = await setup([{ id: provider, baseUrl: endpointA }]);
+			const { session, registry, requests, modelsPath, root } = await setup([{ id: provider, baseUrl: endpointA }], {
+				diskBacked: reload,
+			});
 			const scope = session.credentialSessionId;
 			const accounts = ["first", "second"].map(name => ({
 				type: "oauth" as const,
@@ -1918,6 +1927,22 @@ describe("AgentSession active model rebind after a provider configuration change
 			const selected = astra();
 			if (!selected) throw new Error("Expected the second account's static fallback");
 			await session.setModel(selected);
+			if (reload) {
+				const configPath = path.join(root, "config.yml");
+				const text = `${modelsText([{ id: provider, baseUrl: endpointB }])}  github-copilot:\n    modelOverrides:\n      gpt-6-astra:\n        contextWindow: 120123\n`;
+				await Bun.write(modelsPath, text);
+				const result = await session.reloadConfiguration(
+					{
+						revision: 1,
+						config: { path: configPath, text: await Bun.file(configPath).text(), identity: "config-1" },
+						models: { path: modelsPath, text, identity: "models-1" },
+					},
+					new AbortController().signal,
+				);
+				expect(result.applied).toBe(true);
+				expect(session.model?.contextWindow).toBe(120123);
+				expect(registry.isCatalogModel(session.model!)).toBe(true);
+			}
 			await session.prompt("allowed before discovery");
 			expect(requests.map(row => row.id)).toEqual([selected.id]);
 
