@@ -3108,6 +3108,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				let excluded = false;
 				let refreshing = false;
 				let servedRefresh = false;
+				let successorVerified = false;
+				const evidence = modelRegistry.hasCurrentModelEvidence.bind(modelRegistry);
+				using _evidence = vi
+					.spyOn(modelRegistry, "hasCurrentModelEvidence")
+					.mockImplementation(async (model, scope) => {
+						const verified = await evidence(model, scope);
+						if (excluded && model.provider === successor && scope === commitScope && verified)
+							successorVerified = true;
+						return verified;
+					});
 				using _hook = hookFetch(input => {
 					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
 					if (host === kept && refreshing && result === "successor withdrawn") {
@@ -3126,7 +3136,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				await modelRegistry.refreshProvider(successor, "online", commitScope);
 				const getApiKey = modelRegistry.getApiKey.bind(modelRegistry);
 				using _key = vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async (model, scope, options) => {
-					if (excluded && !refreshing && model.provider === successor && scope === commitScope) {
+					if (successorVerified && !refreshing && model.provider === successor && scope === commitScope) {
 						refreshing = true;
 						// Another caller refreshes the shared catalog without committing configuration.
 						await modelRegistry.refreshProvider(
@@ -3163,6 +3173,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						await session.dispose();
 					}
 				}
+				expect(successorVerified).toBe(true);
 				expect(servedRefresh).toBe(true);
 			});
 
