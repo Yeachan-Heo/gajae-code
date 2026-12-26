@@ -268,11 +268,11 @@ for (const kind of ["claim", "body"]) {
 		await fs.rename(`${dir}.old`, dir);
 		// Replace the directory immediately after #beginWrite observes the old inode.
 		const observed = fsSync.lstatSync(dir, { bigint: true });
-		const hook = vi.spyOn(fsSync, "lstatSync").mockImplementationOnce(() => {
+		const hook = vi.spyOn(fsSync, "lstatSync").mockImplementationOnce((() => {
 			fsSync.renameSync(dir, `${dir}.old`);
 			fsSync.renameSync(`${dir}.new`, dir);
 			return observed;
-		});
+		}) as typeof fsSync.lstatSync);
 		try {
 			expect(() =>
 				kind === "claim" ? stale.allocateId() : stale.publishAllocatedSync(id, "read", Buffer.from("stale")),
@@ -284,6 +284,64 @@ for (const kind of ["claim", "body"]) {
 		successor.publishAllocatedSync(id, "read", Buffer.from("winner"));
 		const mapping = await parent.commitAttemptStaging(successor, attemptId);
 		expect(await parent.readRange(mapping.get(id)!)).toBe("winner");
+	});
+}
+
+for (const settlement of ["commit", "discard"]) {
+	it(`lets a successor ${settlement} when the root changed immediately before open`, async () => {
+		const { attempt, parent, attemptId } = await fixture(false);
+		const stale = attempt();
+		const { id } = await stale.allocatePath("read");
+		const dir = stale.dir;
+		await fs.rename(dir, `${dir}.old`);
+		const successor = attempt();
+		expect((await successor.allocatePath("read")).id).toBe(id);
+		await fs.rename(dir, `${dir}.new`);
+		await fs.rename(`${dir}.old`, dir);
+		const open = fsSync.openSync;
+		const hook = vi.spyOn(fsSync, "openSync").mockImplementationOnce((...args) => {
+			fsSync.renameSync(dir, `${dir}.old`);
+			fsSync.renameSync(`${dir}.new`, dir);
+			return open(...args);
+		});
+		try {
+			expect(() => stale.publishAllocatedSync(id, "read", Buffer.from("stale"))).toThrow(
+				"Managed root authority changed",
+			);
+		} finally {
+			hook.mockRestore();
+		}
+		expect(await fs.readdir(dir)).toEqual([`.artifact-id-${id}`]);
+		await successor.publishNamedNoReplace(`${id}.read.log`, Buffer.from("winner"));
+		if (settlement === "discard") await successor.discardAttemptStaging();
+		else {
+			const mapping = await parent.commitAttemptStaging(successor, attemptId);
+			expect(await parent.readRange(mapping.get(id)!)).toBe("winner");
+		}
+		expect(fsSync.existsSync(dir)).toBe(false);
+	});
+}
+
+for (const phase of ["inventory", "read"]) {
+	it(`rejects same-size replacement bytes before ${phase}`, async () => {
+		const { attempt, parent, attemptId } = await fixture(false);
+		const staged = attempt();
+		const { id } = await staged.allocatePath("read");
+		staged.publishAllocatedSync(id, "read", Buffer.from("owned"));
+		const replace = async () => {
+			const file = path.join(staged.dir, `${id}.read.log`);
+			await fs.unlink(file);
+			await fs.writeFile(file, "stale", { mode: 0o600 });
+		};
+		if (phase === "inventory") await replace();
+		const remap = vi.fn(async () => {
+			if (phase === "read") await replace();
+		});
+		await expect(parent.commitAttemptStaging(staged, attemptId, { beforePublish: remap })).rejects.toThrow(
+			"artifact_staging_inventory_changed",
+		);
+		expect(remap).toHaveBeenCalledTimes(phase === "read" ? 1 : 0);
+		expect(await parent.exists(id)).toBe(false);
 	});
 }
 

@@ -181,7 +181,7 @@ export class ArtifactManager {
 	#initializedComplete = false;
 	readonly #attemptId: string | undefined;
 	readonly #allocatedIds = new Set<string>();
-	readonly #savedFiles = new Set<string>();
+	readonly #savedFiles = new Map<string, { size: number; digest: string }>();
 	#activeWrites = 0;
 	#issuedPathRoot?: ManagedDirectoryRoot;
 	readonly #publishingAttempts = new Map<string, ArtifactManager>();
@@ -467,7 +467,13 @@ export class ArtifactManager {
 		if (this.#stagingParent) assertAttemptFilename(filename);
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
+		const id = /^(\d+)\.[a-zA-Z0-9_-]+\.log$/.exec(filename)?.[1];
+		const proof =
+			id && this.#stagingParent && this.#allocatedIds.has(id)
+				? { size: bytes.byteLength, digest: sha256(bytes) }
+				: undefined;
 		await this.#publishBytes(bytes, filename);
+		if (proof && !this.#savedFiles.has(filename)) this.#savedFiles.set(filename, proof);
 	}
 
 	/**
@@ -546,9 +552,10 @@ export class ArtifactManager {
 	/**
 	 * Reserve an artifact ID without exposing a writable managed pathname.
 	 *
-	 * Managed stores and attempts return only the ID, for callers that publish by ID through
-	 * the store; `SessionManager.allocateArtifactPath` does not hand such an ID to
-	 * path-writing tools. Use `save` for terminally published artifact content.
+	 * Managed stores and attempts return only the ID. Publish attempt bodies via
+	 * this manager, never directly through its store: only manager publication
+	 * records the bytes authorized for commit. `SessionManager.allocateArtifactPath`
+	 * does not hand such an ID to path-writing tools. Use `save` for terminally published artifact content.
 	 */
 	async allocatePath(toolType: string): Promise<{ id: string; path?: string }> {
 		using _write = this.#beginWrite();
@@ -565,7 +572,7 @@ export class ArtifactManager {
 		if (!this.#allocatedIds.has(id)) throw new Error("unmapped_staged_artifact");
 		const filename = this.#filename(id, toolType);
 		this.#publishBytesSync(bytes, filename);
-		if (this.#stagingParent) this.#savedFiles.add(filename);
+		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 	}
 
 	/**
@@ -588,8 +595,9 @@ export class ArtifactManager {
 					})()
 				: content;
 		const filename = this.#filename(id, toolType);
-		await this.#publish(published, filename);
-		if (this.#stagingParent) this.#savedFiles.add(filename);
+		const bytes = Buffer.from(published, "utf8");
+		await this.#publishBytes(bytes, filename);
+		if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 		return id;
 	}
 
@@ -658,6 +666,14 @@ export class ArtifactManager {
 	}
 
 	async #readAttemptFile(source: string): Promise<Uint8Array> {
+		const bytes = await this.#readAttemptBytes(source);
+		const proof = this.#savedFiles.get(source);
+		if (proof && (bytes.byteLength !== proof.size || sha256(bytes) !== proof.digest))
+			throw new Error("artifact_staging_inventory_changed");
+		return bytes;
+	}
+
+	async #readAttemptBytes(source: string): Promise<Uint8Array> {
 		this.#assertPathRoot();
 		if (this.#store) {
 			const file = this.#store.readExpected(source);
@@ -832,7 +848,12 @@ export class ArtifactManager {
 		names.delete("");
 		if (files.length !== names.size || files.some(name => !names.has(name)))
 			throw new Error("artifact_staging_inventory_changed");
-		for (const name of staging.#savedFiles) if (!names.has(name)) throw new Error("staged_artifact_missing");
+		for (const name of staging.#savedFiles.keys()) if (!names.has(name)) throw new Error("staged_artifact_missing");
+		for (const entry of inventory.entries) {
+			const proof = staging.#savedFiles.get(entry.relativePath);
+			if (proof && (String(proof.size) !== entry.size || proof.digest !== entry.sha256))
+				throw new Error("artifact_staging_inventory_changed");
+		}
 		const ids = staging.getAllocatedIds();
 		// Validate every source and destination before remapping references, without retaining file bodies.
 		const manifest: { id: string | undefined; source: string; name: string }[] = [];
@@ -1144,7 +1165,7 @@ export class ArtifactManager {
 			if (!written || written.byteLength !== bytes.byteLength || sha256(written) !== sha256(bytes)) {
 				throw new Error("artifact publication verification failed");
 			}
-			if (this.#stagingParent) this.#savedFiles.add(filename);
+			if (this.#stagingParent) this.#savedFiles.set(filename, { size: bytes.byteLength, digest: sha256(bytes) });
 			return {
 				outcome: "saved",
 				handle: {
