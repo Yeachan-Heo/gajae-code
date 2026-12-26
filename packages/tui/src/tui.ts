@@ -5971,27 +5971,33 @@ export class TUI extends Container {
 				this.#foldedHistory = undefined;
 				this.#liveOverlapEnd = 0;
 			}
+			// Shrinking below the hardware cursor already displaced rows into
+			// history. Count those in the old coordinates before mapping a fold
+			// or rebuild; never count leading padding or a transient preview.
+			const reviewingHistory = this.#manualViewportTop !== undefined || this.overlayStack.length > 0;
+			if (
+				!reviewingHistory &&
+				(wasLiveTailActive || transcriptRebuildPending) &&
+				frontierPreviousWidth === width &&
+				frontierPreviousHeight > height &&
+				hardwareCursorRow >= prevViewportTop + height
+			) {
+				const displacedTop = Math.min(
+					this.#livePreviewStart ?? this.#manualTranscriptLineCount - previousLeading,
+					hardwareCursorRow + 1 - height - previousLeading,
+				);
+				if (displacedTop > this.#nativeScrollbackViewportTop) {
+					this.#nativeScrollbackViewportTop = displacedTop;
+					if (wasLiveTailActive) this.#liveTailBaselineViewportTop = displacedTop;
+					this.#partialLaneRow = undefined;
+				}
+			}
 			if (
 				wasLiveTailActive &&
 				!transcriptRebuildPending &&
 				this.#livePreviewStart !== undefined &&
-				this.#manualViewportTop === undefined &&
-				!this.overlayStack.length
+				!reviewingHistory
 			) {
-				// A terminal shrinking below its cursor scrolls the displaced top
-				// rows into history before our resize repaint. Account for them once,
-				// in the previous frame's coordinates, before mapping any folds.
-				if (!widthChanged && frontierPreviousHeight > height && hardwareCursorRow >= prevViewportTop + height) {
-					const displacedTop = Math.min(
-						this.#livePreviewStart,
-						hardwareCursorRow + 1 - height - this.#leadingToolRows,
-					);
-					if (displacedTop > this.#liveTailBaselineViewportTop) {
-						this.#liveTailBaselineViewportTop = displacedTop;
-						this.#nativeScrollbackViewportTop = displacedTop;
-						this.#partialLaneRow = undefined;
-					}
-				}
 				const prefix = preview?.start ?? sourceTranscriptLineCount;
 				const removed = this.#livePreviewStart - prefix;
 				// Changing the IRC lane rewraps the same transcript without a
@@ -6805,13 +6811,12 @@ export class TUI extends Container {
 		// The header and body can change by opposite amounts, leaving the
 		// physical top unchanged even though new body rows have scrolled off.
 		// Use the remapped frontier, not a frame-length delta, for this rebuild.
-		const shiftedHeader =
+		const rebuiltViewport =
 			transcriptRebuildPending &&
-			bodyStart !== oldBodyStart &&
+			(bodyStart !== oldBodyStart || frontierPreviousHeight !== height) &&
 			!wasLiveTailActive &&
 			!initialRender &&
 			frontierPreviousWidth === width &&
-			frontierPreviousHeight === height &&
 			!this.overlayStack.length;
 		if (wasLiveTailActive) {
 			const baseline = this.#liveTailBaselineViewportTop;
@@ -6863,17 +6868,17 @@ export class TUI extends Container {
 		// This runs before width/height full-render branches so a resize coinciding
 		// with settlement never replays unsettled rows through a plain-terminal clear.
 		if (
-			(settlingLiveTail || shiftedHeader) &&
+			(settlingLiveTail || rebuiltViewport) &&
 			!(this.#clearOnShrinkReplays() && newLines.length < this.#previousLines.length)
 		) {
-			const baselineTop = shiftedHeader ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
+			const baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = Math.max(0, newLines.length - height);
 			if (finalTop > baselineTop) {
 				if (!this.#commitSettledRowsToScrollback(newLines, width, height, baselineTop, finalTop)) return;
 			}
 			if (
 				viewportRepaint(
-					shiftedHeader ? "rebuilt transcript with shifted header" : "live transcript tail settled",
+					rebuiltViewport ? "rebuilt transcript with changed geometry" : "live transcript tail settled",
 					finalTop,
 				)
 			) {
