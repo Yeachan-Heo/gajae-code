@@ -14,6 +14,7 @@ import {
 	type PromptFailureEvidence,
 	providerDiagnosticField,
 	publicTerminalOutcome,
+	refusalNotAdmitted,
 	rephaseFailedOutcome,
 	sanitizePromptFailure,
 } from "../prompt-failure";
@@ -37,11 +38,12 @@ import {
 	PROMPT_RECONCILIATION_TERMINAL_CAPACITY,
 	type PromptCorrelation,
 } from "./prompt-reconciliation";
-import type {
-	DurableReconciliationRecord,
-	DurableSteerReconciliationRecord,
-	ReconciliationKind,
-	ReconciliationStore,
+import {
+	type DurableReconciliationRecord,
+	type DurableSteerReconciliationRecord,
+	type ReconciliationKind,
+	type ReconciliationStore,
+	STEER_PRE_SEND_REJECTION_PROVENANCE,
 } from "./reconciliation-store";
 
 const EMPTY_PROMPT_FAILURE = { code: "prompt_failed", message: "Prompt submission failed." } as const;
@@ -164,7 +166,7 @@ export interface SteerReconciliationResult {
 	status: "accepted" | "rejected" | "uncertain";
 	acceptedAt: number;
 	terminalAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 }
 
 export interface KindAwareReconciliation {
@@ -375,7 +377,12 @@ export function createKindAwareReconciliation(
 			if (record.status !== "dispatching") return { value: steerResult(record), changed: false };
 			record.status = status;
 			record.settledAt = now();
-			if (status !== "accepted") record.error = sanitizePromptFailure(error);
+			if (status !== "accepted")
+				record.error = {
+					...sanitizePromptFailure(error),
+					...(refusalNotAdmitted(error) ? { admitted: false as const } : {}),
+				};
+			if (status === "rejected") record.rejectionProvenance = STEER_PRE_SEND_REJECTION_PROVENANCE;
 			cleanupRecords(candidate);
 			return { value: steerResult(record), changed: true };
 		});
@@ -1008,24 +1015,40 @@ export function createKindAwareReconciliation(
 					};
 					let hydrated: DurableReconciliationRecord;
 					if (record.kind === "steer") {
-						const safeError = record.error === undefined ? undefined : sanitizePromptFailure(record.error);
+						const sanitized = record.error === undefined ? undefined : sanitizePromptFailure(record.error);
+						const safeError =
+							sanitized === undefined
+								? undefined
+								: {
+										...sanitized,
+										...((record.error as { admitted?: unknown } | undefined)?.admitted === false
+											? { admitted: false as const }
+											: {}),
+									};
 						if (
 							record.error !== undefined &&
-							(safeError?.code !== record.error.code || safeError.message !== record.error.message)
+							(safeError?.code !== record.error.code ||
+								safeError.message !== record.error.message ||
+								(record.error.admitted === false) !== (safeError?.admitted === false))
 						)
 							sanitizedDurableRecord = true;
-						hydrated =
-							record.status === "accepted"
-								? {
-										...record,
-										status: "uncertain",
-										settledAt: now(),
-										error: {
-											code: "process_restart_uncertain",
-											message: "Steer delivery cannot be proven after process restart.",
-										},
-									}
-								: { ...record, ...(safeError === undefined ? {} : { error: safeError }) };
+						const provenPreSendRejection =
+							record.status === "rejected" && record.rejectionProvenance === STEER_PRE_SEND_REJECTION_PROVENANCE;
+						const legacyAmbiguousRejection = record.status === "rejected" && !provenPreSendRejection;
+						if (record.status === "accepted" || legacyAmbiguousRejection) {
+							const { rejectionProvenance: _legacyProvenance, ...rest } = record;
+							hydrated = {
+								...rest,
+								status: "uncertain",
+								settledAt: record.status === "rejected" ? (record.settledAt ?? now()) : now(),
+								error: {
+									code: "process_restart_uncertain",
+									message: "Steer delivery cannot be proven after process restart.",
+								},
+							};
+						} else {
+							hydrated = { ...record, ...(safeError === undefined ? {} : { error: safeError }) };
+						}
 					} else {
 						// A durable diagnostic is revalidated on the way in: a malformed
 						// value is stripped instead of invalidating an otherwise valid row.
@@ -1048,12 +1071,18 @@ export function createKindAwareReconciliation(
 				}),
 			);
 			const candidateIndex = indexRecords(candidate);
-			// Persist only when hydration settled accepted steers to uncertain: an
-			// unconditional transact emits a rename on every startup even for empty
-			// stores, which a test pause hook or slow fs can intercept before any
-			// prompt/skill admission — stalling reconciliationReady so a concurrent
-			// abort misses the not-yet-registered pending preflight entry (#4522).
-			const settledSteers = loaded.some(record => record.kind === "steer" && record.status === "accepted");
+			// Persist only when hydration changed a steer's settled classification
+			// (accepted or legacy ambiguous rejection to uncertain): an unconditional
+			// transact emits a rename on every startup even for empty stores, which a
+			// test pause hook or slow fs can intercept before any prompt/skill admission
+			// — stalling reconciliationReady so a concurrent abort misses the
+			// not-yet-registered pending preflight entry (#4522).
+			const settledSteers = loaded.some(
+				record =>
+					record.kind === "steer" &&
+					(record.status === "accepted" ||
+						(record.status === "rejected" && record.rejectionProvenance !== STEER_PRE_SEND_REJECTION_PROVENANCE)),
+			);
 			if (settledSteers || sanitizedDurableRecord)
 				await store.transact(current => [
 					...current.filter(record => !ownedKinds.has(record.kind)),

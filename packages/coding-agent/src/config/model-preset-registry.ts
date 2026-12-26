@@ -24,6 +24,23 @@ type NativeExactReplacePath = (
 ) => NativeExactUnlinkResult;
 let nativeExactReplacePath: NativeExactReplacePath | undefined;
 
+type NativeRegistryStateVerification = {
+	ok: boolean;
+	generations: Array<{ ok: boolean; reason?: string; manifestSignedCanonicalJson?: string }>;
+};
+type NativeVerifyRegistryStateBytes = (bytes: Buffer) => NativeRegistryStateVerification;
+let nativeVerifyRegistryStateBytes: NativeVerifyRegistryStateBytes | undefined;
+
+function verifyRegistryStateBytesNative(bytes: Buffer): NativeRegistryStateVerification {
+	nativeVerifyRegistryStateBytes ??= (
+		require("@gajae-code/natives") as { verifyRegistryStateBytes: NativeVerifyRegistryStateBytes }
+	).verifyRegistryStateBytes;
+	return nativeVerifyRegistryStateBytes(bytes);
+}
+
+const generationSourceBytes = new WeakMap<AcceptedGeneration, { bytes: Buffer; index: number }>();
+const nativeStateVerificationByBytes = new WeakMap<Buffer, NativeRegistryStateVerification>();
+
 function exactReplacePathNative(
 	sourcePath: string,
 	destinationPath: string,
@@ -916,24 +933,57 @@ function safeError(error: unknown): string {
 	return redacted.slice(0, end);
 }
 
-function assertSafeRegistryDocument(value: unknown, location = "$"): void {
+const SAFE_REGISTRY_URL_RE = /https?:\/\//i;
+const SAFE_REGISTRY_SECRET_RE =
+	/(?:^|[^a-z])(sk-[A-Za-z0-9_-]{12,}|gh[opusr]_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)/i;
+const SAFE_REGISTRY_UNSAFE_FIELD_RE =
+	/^(?:headers?|api[_-]?key|base[_-]?url|secret|password|command|script|extraBody)$/i;
+
+function formatSafeRegistryLocation(base: string, segments: readonly (string | number)[]): string {
+	let out = base;
+	for (let i = 0; i < segments.length; i++) {
+		const seg = segments[i]!;
+		out += typeof seg === "number" ? `[${seg}]` : `.${seg}`;
+	}
+	return out;
+}
+
+function assertSafeRegistryDocumentWalk(value: unknown, base: string, segments: (string | number)[]): void {
 	if (typeof value === "string") {
-		if (/https?:\/\//i.test(value) && value !== SOURCE_REPOSITORY)
-			throw new Error(`Registry document contains an unsafe URL at ${location}.`);
-		if (/(?:^|[^a-z])(sk-[A-Za-z0-9_-]{12,}|gh[opusr]_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)/i.test(value))
-			throw new Error(`Registry document contains possible secret material at ${location}.`);
+		if (value.includes("://") && SAFE_REGISTRY_URL_RE.test(value) && value !== SOURCE_REPOSITORY) {
+			throw new Error(`Registry document contains an unsafe URL at ${formatSafeRegistryLocation(base, segments)}.`);
+		}
+		if (value.length >= 8 && SAFE_REGISTRY_SECRET_RE.test(value)) {
+			throw new Error(
+				`Registry document contains possible secret material at ${formatSafeRegistryLocation(base, segments)}.`,
+			);
+		}
 		return;
 	}
 	if (!value || typeof value !== "object") return;
 	if (Array.isArray(value)) {
-		for (const [index, entry] of value.entries()) assertSafeRegistryDocument(entry, `${location}[${index}]`);
+		for (let index = 0; index < value.length; index++) {
+			segments.push(index);
+			assertSafeRegistryDocumentWalk(value[index], base, segments);
+			segments.pop();
+		}
 		return;
 	}
-	for (const [key, entry] of Object.entries(value)) {
-		if (/^(?:headers?|api[_-]?key|base[_-]?url|secret|password|command|script|extraBody)$/i.test(key))
-			throw new Error(`Registry document contains unsafe field ${location}.${key}.`);
-		assertSafeRegistryDocument(entry, `${location}.${key}`);
+	const record = value as Record<string, unknown>;
+	for (const key in record) {
+		if (!Object.hasOwn(record, key)) continue;
+		if (SAFE_REGISTRY_UNSAFE_FIELD_RE.test(key)) {
+			segments.push(key);
+			throw new Error(`Registry document contains unsafe field ${formatSafeRegistryLocation(base, segments)}.`);
+		}
+		segments.push(key);
+		assertSafeRegistryDocumentWalk(record[key], base, segments);
+		segments.pop();
 	}
+}
+
+function assertSafeRegistryDocument(value: unknown, location = "$"): void {
+	assertSafeRegistryDocumentWalk(value, location, []);
 }
 
 /**
@@ -1208,6 +1258,154 @@ function emitNormalizedCanonicalJson(value: unknown): string {
 	return `{${entries.join(",")}}`;
 }
 
+function normalizePlainForCanonicalJson(value: unknown, stack: Set<object>, state: CanonicalNormalizeState): unknown {
+	if (value === null) return null;
+	switch (typeof value) {
+		case "string":
+			if (!value.isWellFormed()) assertCanonicalUnicode(value);
+			return value;
+		case "number":
+			if (!Number.isFinite(value)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+			return value;
+		case "boolean":
+			return value;
+		case "object":
+			break;
+		default:
+			throw new TypeError(`Canonical JSON rejects ${typeof value}.`);
+	}
+	const obj = value as object;
+	if (stack.size > 0 && stack.has(obj)) throw new TypeError("Canonical JSON rejects cycles.");
+	let pushed = false;
+	if (Array.isArray(obj)) {
+		const len = obj.length;
+		let out: unknown[] | undefined;
+		for (let index = 0; index < len; index++) {
+			if (!Object.hasOwn(obj, index)) throw new TypeError("Canonical JSON rejects sparse arrays.");
+			const elem = obj[index];
+			let normalizedElem: unknown = elem;
+			if (elem === null || typeof elem === "boolean") {
+				// already canonical
+			} else if (typeof elem === "string") {
+				if (!elem.isWellFormed()) assertCanonicalUnicode(elem);
+			} else if (typeof elem === "number") {
+				if (!Number.isFinite(elem)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+			} else if (typeof elem === "object") {
+				if (!pushed) {
+					stack.add(obj);
+					pushed = true;
+				}
+				normalizedElem = normalizePlainForCanonicalJson(elem, stack, state);
+			} else {
+				throw new TypeError(`Canonical JSON rejects ${typeof elem}.`);
+			}
+			if (out !== undefined) {
+				out[index] = normalizedElem;
+			} else if (normalizedElem !== elem) {
+				out = obj.slice();
+				out[index] = normalizedElem;
+			}
+		}
+		if (pushed) stack.delete(obj);
+		return out ?? obj;
+	}
+	const proto = Object.getPrototypeOf(obj);
+	if (proto !== Object.prototype && proto !== null) throw new TypeError("Canonical JSON accepts plain objects only.");
+	const record = obj as Record<string, unknown>;
+	const keys = Object.keys(record);
+	const len = keys.length;
+	let sorted = true;
+	let needsOrderedObject = false;
+	for (let i = 0; i < len; i++) {
+		const key = keys[i]!;
+		if (key === "__proto__" || key === "toJSON") {
+			needsOrderedObject = true;
+		} else if (len > 1 && key.length > 0) {
+			const firstCode = key.charCodeAt(0);
+			if (firstCode >= 0x30 && firstCode <= 0x39) needsOrderedObject = true;
+		}
+		if (i > 0 && keys[i - 1]! > key) sorted = false;
+	}
+	if (!sorted) sortKeysInPlace(keys);
+	if (needsOrderedObject) {
+		state.needsManualEmit = true;
+		const values = new Array<unknown>(len);
+		for (let i = 0; i < len; i++) {
+			const key = keys[i]!;
+			if (!key.isWellFormed()) assertCanonicalUnicode(key);
+			const entry = record[key];
+			if (entry === null || typeof entry === "boolean") {
+				values[i] = entry;
+			} else if (typeof entry === "string") {
+				if (!entry.isWellFormed()) assertCanonicalUnicode(entry);
+				values[i] = entry;
+			} else if (typeof entry === "number") {
+				if (!Number.isFinite(entry)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+				values[i] = entry;
+			} else if (typeof entry === "object") {
+				if (!pushed) {
+					stack.add(obj);
+					pushed = true;
+				}
+				values[i] = normalizePlainForCanonicalJson(entry, stack, state);
+			} else {
+				throw new TypeError(`Canonical JSON rejects ${typeof entry}.`);
+			}
+		}
+		if (pushed) stack.delete(obj);
+		return new CanonicalOrderedObject(keys, values);
+	}
+	let out: Record<string, unknown> | undefined = sorted ? undefined : {};
+	for (let i = 0; i < len; i++) {
+		const key = keys[i]!;
+		if (!key.isWellFormed()) assertCanonicalUnicode(key);
+		const entry = record[key];
+		let normalizedEntry: unknown = entry;
+		if (entry === null || typeof entry === "boolean") {
+			// already canonical
+		} else if (typeof entry === "string") {
+			if (!entry.isWellFormed()) assertCanonicalUnicode(entry);
+		} else if (typeof entry === "number") {
+			if (!Number.isFinite(entry)) throw new TypeError("Canonical JSON rejects non-finite numbers.");
+		} else if (typeof entry === "object") {
+			if (!pushed) {
+				stack.add(obj);
+				pushed = true;
+			}
+			normalizedEntry = normalizePlainForCanonicalJson(entry, stack, state);
+		} else {
+			throw new TypeError(`Canonical JSON rejects ${typeof entry}.`);
+		}
+		if (out !== undefined) {
+			out[key] = normalizedEntry;
+		} else if (normalizedEntry !== entry) {
+			out = {};
+			for (let j = 0; j < i; j++) {
+				const prevKey = keys[j]!;
+				out[prevKey] = record[prevKey];
+			}
+			out[key] = normalizedEntry;
+		}
+	}
+	if (pushed) stack.delete(obj);
+	return out ?? obj;
+}
+
+/**
+ * Fast canonical JSON serializer for already schema-parsed plain JSON documents
+ * (guaranteed getter-free). Avoids cloning subtrees whose keys are already in
+ * canonical order, while preserving exact byte parity with
+ * {@link canonicalModelPresetRegistryJson}.
+ */
+function canonicalParsedDocumentJson(value: unknown): string {
+	const state: CanonicalNormalizeState = { needsManualEmit: false };
+	const normalized = normalizePlainForCanonicalJson(value, new Set(), state);
+	if (!state.needsManualEmit && !("toJSON" in Object.prototype) && !("toJSON" in Array.prototype)) {
+		return JSON.stringify(normalized);
+	}
+	return emitNormalizedCanonicalJson(normalized);
+}
+
 export function canonicalModelPresetRegistryJson(value: unknown): string {
 	const state: CanonicalNormalizeState = { needsManualEmit: false };
 	const normalized = normalizeForNativeCanonicalJson(value, new Set(), state);
@@ -1278,6 +1476,7 @@ function verifyManifest(
 	manifest: ModelPresetRegistryManifest,
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
 	allowRevoked = false,
+	signedCanonicalJson?: string,
 ): void {
 	assertCompatible(manifest.signed.compatibility);
 	if (manifest.signed.revision !== String(manifest.signed.registryRevision).padStart(8, "0"))
@@ -1290,9 +1489,8 @@ function verifyManifest(
 		throw new Error("Registry manifest predates its signing key validity.");
 	if (key.revokedAt && !allowRevoked) throw new Error("Registry manifest signing key is revoked.");
 	const signature = decodeCanonicalEd25519Signature(manifest.signature.value);
-	if (
-		!crypto.verify(null, Buffer.from(canonicalModelPresetRegistryJson(manifest.signed)), key.publicKeyPem, signature)
-	)
+	const payload = signedCanonicalJson ?? canonicalModelPresetRegistryJson(manifest.signed);
+	if (!crypto.verify(null, Buffer.from(payload), key.publicKeyPem, signature))
 		throw new Error("Registry manifest signature verification failed.");
 }
 
@@ -1330,6 +1528,15 @@ function assertContentDescriptor(
 ): void {
 	if (bytes.byteLength !== descriptor.bytes) throw new Error(`${description} size mismatch.`);
 	if (sha256(bytes) !== descriptor.sha256) throw new Error(`${description} digest mismatch.`);
+}
+
+function assertCanonicalJsonDescriptor(
+	json: string,
+	descriptor: z.infer<typeof DescriptorSchema>,
+	description: string,
+): void {
+	if (Buffer.byteLength(json, "utf8") !== descriptor.bytes) throw new Error(`${description} size mismatch.`);
+	if (sha256(json) !== descriptor.sha256) throw new Error(`${description} digest mismatch.`);
 }
 
 function selectorIdentityCandidates(selector: string): string[] {
@@ -1382,16 +1589,35 @@ function validateGenerationUncached(
 	trustedKeys: ReadonlyMap<string, ModelPresetRegistryTrustedKey>,
 	allowRevoked: boolean,
 ): void {
+	const source = generationSourceBytes.get(generation);
+	if (source !== undefined) {
+		let verifiedState = nativeStateVerificationByBytes.get(source.bytes);
+		if (verifiedState === undefined) {
+			verifiedState = verifyRegistryStateBytesNative(source.bytes);
+			nativeStateVerificationByBytes.set(source.bytes, verifiedState);
+		}
+		const verifiedGen = verifiedState.ok ? verifiedState.generations[source.index] : undefined;
+		if (verifiedGen?.ok && verifiedGen.manifestSignedCanonicalJson !== undefined) {
+			verifyManifest(generation.manifest, trustedKeys, allowRevoked, verifiedGen.manifestSignedCanonicalJson);
+			return;
+		}
+	}
 	const { manifest, snapshot, profiles, presets } = generation;
 	assertSafeRegistryDocument(manifest);
 	verifyManifest(manifest, trustedKeys, allowRevoked);
 	assertManifestBindings(manifest);
-	const snapshotBytes = new TextEncoder().encode(canonicalModelPresetRegistryJson(snapshot));
-	assertContentDescriptor(snapshotBytes, manifest.signed.snapshot, "Cached registry snapshot");
+	assertCanonicalJsonDescriptor(
+		canonicalParsedDocumentJson(snapshot),
+		manifest.signed.snapshot,
+		"Cached registry snapshot",
+	);
 	assertSafeRegistryDocument(snapshot);
 	assertSnapshotBindings(manifest, snapshot);
-	const profileBytes = new TextEncoder().encode(canonicalModelPresetRegistryJson(profiles));
-	assertContentDescriptor(profileBytes, manifest.signed.contents.profiles, "Cached registry profiles");
+	assertCanonicalJsonDescriptor(
+		canonicalParsedDocumentJson(profiles),
+		manifest.signed.contents.profiles,
+		"Cached registry profiles",
+	);
 	assertSafeRegistryDocument(profiles);
 	assertRegistryIdentityPolicy(profiles);
 	if (
@@ -1399,8 +1625,11 @@ function validateGenerationUncached(
 		profiles.profiles.length !== manifest.signed.contents.profiles.count
 	)
 		throw new Error("Cached registry profile identity is invalid.");
-	const presetBytes = new TextEncoder().encode(canonicalModelPresetRegistryJson(presets));
-	assertContentDescriptor(presetBytes, manifest.signed.contents.presets, "Cached registry presets");
+	assertCanonicalJsonDescriptor(
+		canonicalParsedDocumentJson(presets),
+		manifest.signed.contents.presets,
+		"Cached registry presets",
+	);
 	assertSafeRegistryDocument(presets);
 	assertRegistryIdentityPolicy(presets);
 	if (
@@ -1409,7 +1638,7 @@ function validateGenerationUncached(
 	)
 		throw new Error("Cached registry preset identity is invalid.");
 	assertProfilePresetReferences(profiles, presets);
-	if (sha256(canonicalModelPresetRegistryJson(manifest)) !== generation.manifestSha256)
+	if (sha256(canonicalParsedDocumentJson(manifest)) !== generation.manifestSha256)
 		throw new Error("Cached registry manifest digest is invalid.");
 	assertSafeRegistryDocument(generation.retainedProfiles);
 	assertSafeRegistryDocument(generation.retainedPresets);
@@ -1504,9 +1733,36 @@ function sameRegistryFileIdentity(left: RegistryFileStat, right: RegistryFileSta
 	);
 }
 
-function readBoundedRegistryFdSync(fd: number): Buffer {
+function readBoundedRegistryFdSync(fd: number, expectedSize?: number): Buffer {
+	const CHUNK_SIZE = 64 * 1024;
+	if (expectedSize !== undefined && expectedSize > 0 && expectedSize <= MODEL_PRESET_REGISTRY_MAX_STATE_BYTES) {
+		const target = Buffer.allocUnsafe(expectedSize);
+		let total = 0;
+		while (total < expectedSize) {
+			const length = Math.min(CHUNK_SIZE, expectedSize - total);
+			const bytesRead = fsSync.readSync(fd, target, total, length, null);
+			if (bytesRead === 0) return target.subarray(0, total);
+			total += bytesRead;
+		}
+		// Probe for unexpected trailing growth beyond expectedSize.
+		const probe = Buffer.allocUnsafe(1);
+		const extra = fsSync.readSync(fd, probe, 0, 1, null);
+		if (extra === 0) return target;
+		total += extra;
+		if (total > MODEL_PRESET_REGISTRY_MAX_STATE_BYTES) throw new Error("Registry cache is oversized.");
+		const chunks: Buffer[] = [target, Buffer.from(probe.subarray(0, extra))];
+		const buffer = Buffer.allocUnsafe(CHUNK_SIZE);
+		for (;;) {
+			const length = Math.min(buffer.length, MODEL_PRESET_REGISTRY_MAX_STATE_BYTES + 1 - total);
+			const bytesRead = fsSync.readSync(fd, buffer, 0, length, null);
+			if (bytesRead === 0) return Buffer.concat(chunks, total);
+			total += bytesRead;
+			chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+			if (total > MODEL_PRESET_REGISTRY_MAX_STATE_BYTES) throw new Error("Registry cache is oversized.");
+		}
+	}
 	const chunks: Buffer[] = [];
-	const buffer = Buffer.allocUnsafe(64 * 1024);
+	const buffer = Buffer.allocUnsafe(CHUNK_SIZE);
 	let total = 0;
 	for (;;) {
 		const length = Math.min(buffer.length, MODEL_PRESET_REGISTRY_MAX_STATE_BYTES + 1 - total);
@@ -1533,7 +1789,7 @@ function readRegistryBytesSync(file: string): Buffer | undefined {
 		fd = fsSync.openSync(file, registryFileOpenFlags());
 		const opened = fsSync.fstatSync(fd);
 		if (!sameRegistryFileIdentity(before, opened)) throw new Error("Registry cache path changed while opening.");
-		const bytes = readBoundedRegistryFdSync(fd);
+		const bytes = readBoundedRegistryFdSync(fd, typeof opened.size === "number" ? opened.size : undefined);
 		const finalOpened = fsSync.fstatSync(fd);
 		let after: fsSync.Stats;
 		try {
@@ -1754,6 +2010,9 @@ function readParsedStateSync(file: string): ParsedRegistryState {
 		const parsed = parsedStatesThisPass?.find(entry => entry.bytes.equals(bytes));
 		if (parsed) return { present: true, state: parsed.state };
 		const state = parseState(JSON.parse(bytes.toString("utf8")));
+		for (let index = 0; index < state.history.length; index++) {
+			generationSourceBytes.set(state.history[index]!, { bytes, index });
+		}
 		if (!parsedStatesThisPass) {
 			parsedStatesThisPass = [];
 			queueMicrotask(() => {

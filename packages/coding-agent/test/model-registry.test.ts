@@ -1296,7 +1296,7 @@ describe("ModelRegistry", () => {
 			expect(registry.getAvailable()).not.toBe(initial);
 		});
 
-		test("adds successful LiteLLM discovery to the available models without dropping bundled ids", async () => {
+		test("replaces the bundled LiteLLM catalog with the gateway's reported models after discovery", async () => {
 			const liveIds = ["openai/gpt-5.4", "proxy-only-model"];
 			const bundledIds = getBundledModels("litellm").map(model => model.id);
 			expect(bundledIds).toContain("openai/gpt-5.4");
@@ -1319,9 +1319,41 @@ describe("ModelRegistry", () => {
 					.filter(model => model.provider === "litellm")
 					.map(model => model.id)
 					.sort();
-				expect(availableIds).toEqual([...new Set([...bundledIds, ...liveIds])].sort());
+				expect(availableIds).toEqual([...new Set(liveIds)].sort());
 			} finally {
 				await registry.dispose();
+			}
+		});
+
+		test("keeps only the gateway-reported LiteLLM catalog after reloading its authoritative cache", async () => {
+			const liveIds = ["gateway-a", "gateway-b"];
+			writeRawModelsJson({
+				litellm: {
+					baseUrl: "http://localhost:4000/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+				},
+			});
+			using _hook = mockOpenAiCompatibleModels("http://localhost:4000/v1/models", liveIds);
+			const first = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated());
+			try {
+				await first.refreshProvider("litellm", "online");
+			} finally {
+				await first.dispose();
+			}
+
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				const availableIds = reloaded
+					.getAvailable()
+					.filter(model => model.provider === "litellm")
+					.map(model => model.id)
+					.sort();
+				expect(availableIds).toEqual(liveIds);
+			} finally {
+				await reloaded.dispose();
 			}
 		});
 
@@ -14496,6 +14528,104 @@ describe("ModelRegistry config reload", () => {
 		} finally {
 			candidate?.rollback();
 		}
+	});
+
+	test("keeps live-discovered rows across a display-name-only staged reload", async () => {
+		let candidate: ModelsConfigReloadCandidate | undefined;
+		try {
+			const providerId = "display-name-live";
+			const discoveredId = "live-only-model";
+			const initialConfig = JSON.parse(await Bun.file(modelsPath).text()) as {
+				providers: Record<string, unknown>;
+			};
+			initialConfig.providers[providerId] = {
+				displayName: "Before",
+				baseUrl: "https://display-name-live.example/v1",
+				api: "openai-responses",
+				discovery: { type: "openai-models-list" },
+				headers: { "X-API-KEY": "sensitive-discovery-header" },
+			};
+			await Bun.write(modelsPath, JSON.stringify(initialConfig));
+			authStorage.setRuntimeApiKey(providerId, "live-discovery-key");
+			await registry.refreshStatic();
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe("https://display-name-live.example/v1/models");
+				return new Response(JSON.stringify({ data: [{ id: discoveredId }] }), {
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			await registry.refreshProvider(providerId, "online");
+			expect(registry.find(providerId, discoveredId)).toBeDefined();
+
+			const nextConfig = structuredClone(initialConfig);
+			(nextConfig.providers[providerId] as { displayName: string }).displayName = "After";
+			candidate = await registry.stageModelsConfigReload({
+				path: modelsPath,
+				text: JSON.stringify(nextConfig),
+				identity: "display-name-only-edit",
+			});
+			expect(candidate.valid).toBe(true);
+			expect(candidate.registry.find(providerId, discoveredId)).toBeDefined();
+			candidate.commit();
+			candidate.finalize();
+			expect(registry.find(providerId, discoveredId)).toBeDefined();
+			expect(registry.getProviderDisplayName(providerId)).toBe("After");
+		} finally {
+			candidate?.rollback();
+		}
+	});
+
+	test("keeps live-discovered rows across a display-name-only refreshStatic", async () => {
+		const providerId = "display-name-live-refresh";
+		const discoveredId = "live-only-refresh-model";
+		const initialConfig = JSON.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, unknown>;
+		};
+		initialConfig.providers[providerId] = {
+			displayName: "Before",
+			baseUrl: "https://display-name-live-refresh.example/v1",
+			api: "openai-responses",
+			discovery: { type: "openai-models-list" },
+			// Sensitive headers have no persisted discovery provenance, so no cache can restore the row.
+			headers: { "X-API-KEY": "sensitive-discovery-header" },
+		};
+		await Bun.write(modelsPath, JSON.stringify(initialConfig));
+		authStorage.setRuntimeApiKey(providerId, "live-discovery-key");
+		await registry.refreshStatic({ force: true });
+		using _hook = hookFetch(input => {
+			expect(String(input)).toBe("https://display-name-live-refresh.example/v1/models");
+			return new Response(JSON.stringify({ data: [{ id: discoveredId }] }), {
+				headers: { "Content-Type": "application/json" },
+			});
+		});
+		await registry.refreshProvider(providerId, "online");
+		expect(registry.find(providerId, discoveredId)).toBeDefined();
+		expect(registry.getProviderDiscoveryState(providerId)?.status).toBe("ok");
+
+		const nextConfig = structuredClone(initialConfig);
+		(nextConfig.providers[providerId] as { displayName: string }).displayName = "After";
+		await Bun.write(modelsPath, JSON.stringify(nextConfig));
+		await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
+		expect(registry.find(providerId, discoveredId)).toBeDefined();
+		expect(registry.getProviderDiscoveryState(providerId)?.status).toBe("ok");
+		expect(registry.getProviderDisplayName(providerId)).toBe("After");
+	});
+
+	test("rejects a configured display name containing C1 controls instead of surfacing it", async () => {
+		const config = {
+			providers: {
+				"c1-display-name": {
+					displayName: "Bad\u0080Name",
+					baseUrl: "https://c1.example/v1",
+					api: "openai-responses",
+					models: [{ id: "m" }],
+				},
+			},
+		};
+		await Bun.write(modelsPath, JSON.stringify(config));
+		await registry.refreshStatic({ force: true });
+		expect(registry.getProviderDisplayName("c1-display-name")).toBeUndefined();
+		expect(String(registry.getError()?.message)).toContain("displayName");
 	});
 
 	test("rejects a candidate literal key while a stored OAuth credential is pinned", async () => {

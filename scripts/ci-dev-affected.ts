@@ -41,6 +41,11 @@ export function needsTelegramDaemonGenerationGuard(paths: readonly string[]): bo
 // suites across the matrix. Dev keeps the default; Main CI full mode overrides
 // via CI_CODING_AGENT_TEST_SHARDS to bound the long tail.
 const DEFAULT_CODING_AGENT_TEST_SHARDS = 8;
+// Mirrors the coding-agent tests excluded from package shards in
+// scripts/run-bun-test-files.ts; they must stay standalone when shards run.
+const CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS = new Set([
+	"packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts",
+]);
 
 function codingAgentTestShards(): number {
 	return positiveIntFromEnv("CI_CODING_AGENT_TEST_SHARDS", DEFAULT_CODING_AGENT_TEST_SHARDS);
@@ -283,6 +288,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 		"packages/coding-agent/test/agent-session-before-agent-start-attribution.test.ts",
 		"packages/coding-agent/test/agent-session-promotion-identity.test.ts",
 		"packages/coding-agent/test/agent-session-terminal-abort-chain.test.ts",
+		// Awaited-job hold/delivery ownership spans AgentSession and is not basename-matched.
+		"packages/coding-agent/test/awaited-jobs-held-host.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 	// Session-manager owns the in-memory session lifecycle, whose integration
@@ -343,6 +350,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"packages/coding-agent/src/sdk/session.ts": [
 		...EXTENSIBILITY_BEHAVIORAL_OWNER_TESTS,
 		"packages/coding-agent/test/sdk-mcp-discovery.test.ts",
+		// Startup credential-pin handoff spans createAgentSession and is not basename-matched.
+		"packages/coding-agent/test/startup-credential-pin-handoff.test.ts",
 		SESSION_OWNER_ATTACH_TEST,
 	],
 };
@@ -1596,6 +1605,20 @@ function printPlan(paths: readonly string[], plannedTasks: readonly Task[]): voi
 	}
 }
 
+export async function collectChangedPaths(cwd: string, bases: readonly string[], head: string): Promise<string[]> {
+	const paths = new Set<string>();
+	for (const base of bases) {
+		const range = `${base}..${head}`;
+		const diff = await $`git diff --name-only -z --no-renames ${range}`.cwd(cwd).quiet().nothrow();
+		if (diff.exitCode !== 0) {
+			const stderr = diff.stderr.toString().trim();
+			throw new Error(`Failed to compute changed paths for ${range}: ${stderr}`);
+		}
+		for (const changedPath of new TextDecoder().decode(diff.stdout).split("\0").filter(Boolean)) paths.add(changedPath);
+	}
+	return [...paths].sort();
+}
+
 async function getChangedPaths(): Promise<string[]> {
 	if (isForceFullMode()) return [];
 	const explicitPaths = Bun.env.CI_DEV_CHANGED_PATHS?.trim();
@@ -1609,15 +1632,13 @@ async function getChangedPaths(): Promise<string[]> {
 
 	const base = await resolveBaseRef();
 	const head = await resolveSourceSha();
+	const targetBase = Bun.env.CI_DEV_TARGET_BASE_SHA?.trim();
+	const bases = [base];
+	if (targetBase && !ZERO_SHA.test(targetBase) && targetBase !== base) bases.push(targetBase);
 	await requireCommitObject(base, "base");
 	await requireCommitObject(head, "source head");
-	const range = `${base}..${head}`;
-	const diff = await $`git diff --name-only -z --no-renames ${range}`.cwd(repoRoot).quiet().nothrow();
-	if (diff.exitCode !== 0) {
-		const stderr = diff.stderr.toString().trim();
-		throw new Error(`Failed to compute changed paths for ${range}: ${stderr}`);
-	}
-	return new TextDecoder().decode(diff.stdout).split("\0").filter(Boolean).sort();
+	for (const extraBase of bases.slice(1)) await requireCommitObject(extraBase, "target base");
+	return await collectChangedPaths(repoRoot, bases, head);
 }
 
 async function requireCommitObject(ref: string, label: string): Promise<void> {
@@ -2006,9 +2027,32 @@ export async function planTargetedTasks(
 		addTestFileTask(tasks, canary);
 	}
 
+	pruneRedundantCodingAgentStandaloneTests(tasks);
 	await ensureNativeBuild(tasks);
 
 	return Array.from(tasks.values());
+}
+
+function hasCompleteCodingAgentShardCoverage(tasks: ReadonlyMap<string, Task> | ReadonlySet<string>): boolean {
+	const total = codingAgentTestShards();
+	for (let shard = 1; shard <= total; shard++) {
+		if (!tasks.has(`test:@gajae-code/coding-agent:shard-${shard}-of-${total}`)) return false;
+	}
+	return true;
+}
+
+function isCodingAgentShardTest(path: string): boolean {
+	return path.startsWith("packages/coding-agent/") && isTestFilePath(path) && !CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS.has(path);
+}
+
+// A complete coding-agent shard set already runs every non-excluded test file in
+// the package. Drop standalone tasks for those files so changed paths and
+// canaries cannot run the same regression twice in one plan.
+function pruneRedundantCodingAgentStandaloneTests(tasks: Map<string, Task>): void {
+	if (!hasCompleteCodingAgentShardCoverage(tasks)) return;
+	for (const key of Array.from(tasks.keys())) {
+		if (key.startsWith("test:") && isCodingAgentShardTest(key.slice("test:".length))) tasks.delete(key);
+	}
 }
 
 // Add a task that runs exactly one test file. Keyed as `test:<repo-relative-path>`
@@ -2082,7 +2126,7 @@ function addPackageTestTasks(tasks: Map<string, Task>, workspacePackage: Workspa
 	}
 
 	const total = codingAgentTestShards();
-	addTestFileTask(tasks, "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts");
+	for (const testFile of CODING_AGENT_SHARD_EXCLUDED_TEST_PATHS) addTestFileTask(tasks, testFile);
 	for (let shard = 1; shard <= total; shard++) {
 		addCodingAgentTestShard(tasks, shard, total);
 	}
@@ -2212,14 +2256,15 @@ function packageTestExists(changedPath: string): boolean {
 	return fsSync.existsSync(path.join(repoRoot, changedPath));
 }
 
-/** Existing package tests with no `test:<path>` task. A path that is not on disk is not an omission. */
+/** Existing package tests covered by neither a focused task nor the complete shard set. */
 export function omittedPackageTestPaths(
 	paths: readonly string[],
 	taskKeys: readonly string[],
 	fileExists: (changedPath: string) => boolean = packageTestExists,
 ): string[] {
 	const keys = new Set(taskKeys);
-	return paths.filter(changedPath => isPackageTestPath(changedPath) && fileExists(changedPath) && !keys.has(`test:${changedPath}`));
+	const complete = hasCompleteCodingAgentShardCoverage(keys);
+	return paths.filter(path => isPackageTestPath(path) && fileExists(path) && !keys.has(`test:${path}`) && !(complete && isCodingAgentShardTest(path)));
 }
 
 function isCiHarnessScriptPath(changedPath: string): boolean {
