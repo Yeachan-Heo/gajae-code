@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE, providerHumanReplyProof } from "../provider-human-reply";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE, providerHumanReplyProof } from "../provider-human-reply-proof";
 import { SECURE_LOCAL_PROOF_FIELD, secureLocalFrameOperation } from "../secure-local-controls";
 import { lifecycleFingerprint } from "./lifecycle-fingerprint";
 
