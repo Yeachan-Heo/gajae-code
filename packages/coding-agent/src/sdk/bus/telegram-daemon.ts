@@ -5783,7 +5783,10 @@ export class TelegramNotificationDaemon {
 		}
 	}
 
-	async #handleIdentityReplayResult(session: AttachmentSession, msg: any): Promise<void> {
+	async #handleIdentityReplayResult(
+		session: AttachmentSession,
+		msg: Record<string, unknown> | undefined,
+	): Promise<void> {
 		const pending = session.identityReplay;
 		if (!pending) return;
 		session.identityReplay = undefined;
@@ -5793,12 +5796,14 @@ export class TelegramNotificationDaemon {
 			this.#dropRejectedRecovery(session, "identity replay endpoint is no longer live");
 			return;
 		}
+		const events = msg?.events;
 		const replayValid =
 			msg?.ok === true &&
+			typeof msg.generation === "number" &&
 			Number.isSafeInteger(msg.generation) &&
 			msg.generation === pending.generation &&
-			Array.isArray(msg.events) &&
-			msg.events.every((event: unknown) => event !== null && typeof event === "object" && !Array.isArray(event));
+			Array.isArray(events) &&
+			events.every((event: unknown) => event !== null && typeof event === "object" && !Array.isArray(event));
 		if (!replayValid) {
 			this.#dropRejectedRecovery(session, "identity replay did not match the attached generation");
 			return;
@@ -5807,7 +5812,7 @@ export class TelegramNotificationDaemon {
 		let latestIdentityEvent: Record<string, unknown> | undefined;
 		let malformedIdentity = false;
 		const identities = new Set<string>();
-		for (const event of msg.events as Record<string, unknown>[]) {
+		for (const event of events as Record<string, unknown>[]) {
 			const payload = event.payload;
 			const frame =
 				payload && typeof payload === "object" && !Array.isArray(payload)

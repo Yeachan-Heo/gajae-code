@@ -2371,7 +2371,7 @@ export class SessionRouter {
 		const timeout = Promise.withResolvers<typeof NOTIFICATION_WORK_TIMEOUT>();
 		let remainingMs = timeoutMs;
 		let activeSince: number | undefined;
-		let timer: ReturnType<typeof setTimeout> | undefined;
+		let timer: Timer | NodeJS.Timeout | undefined;
 		let pauseDepth = 0;
 		let timedOut = false;
 		let finished = false;
