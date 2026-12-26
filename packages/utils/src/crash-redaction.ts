@@ -2989,7 +2989,12 @@ function findCredentialContainerEnd(
 						lastContraction = delimiter;
 					} else {
 						quote = nextCharacter;
-						ambiguousDepth = quote === "'" && isWordApostrophe(text, index, delimiter) ? closing.length : 0;
+						ambiguousDepth =
+							quote === "'" &&
+							(isWordApostrophe(text, index, delimiter) ||
+								(ambiguousDepth > 0 && followsFoldedWord(text, index)))
+								? closing.length
+								: 0;
 						quoteEscapeDepth = backslashCount;
 					}
 				} else if (
@@ -3025,7 +3030,9 @@ function findCredentialContainerEnd(
 		) {
 			quote = character;
 			quoteEscapeDepth = 0;
-			ambiguousDepth = 0;
+			// A bare apostrophe after ambiguous prose can still be an elision.
+			// Protect this depth until a definite literal takes over or closes.
+			ambiguousDepth = character === "'" && followsFoldedWord(text, index) ? closing.length : 0;
 			continue;
 		}
 		if (!quote || ambiguousDepth > 0) {
@@ -3088,6 +3095,12 @@ function isWordApostrophe(text: string, index: number, apostrophe: number): bool
 		/^\p{L}/u.test(text.slice(apostrophe + 1, apostrophe + 3)) &&
 		!hasLiteralPrefix(text, index)
 	);
+}
+
+function followsFoldedWord(text: string, index: number): boolean {
+	let end = index;
+	while (end > 0 && (text[end - 1] === " " || text[end - 1] === "\t")) end--;
+	return end < index && /[\p{L}\p{N}]$/u.test(text.slice(Math.max(0, end - 2), end));
 }
 
 // A new token after ambiguous prose owns its own opening delimiter. In

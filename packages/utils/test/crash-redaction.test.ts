@@ -549,6 +549,8 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 					for (const opener of [
 						"users' '90s archive, b'alpha][",
 						"users' passwords, b'alpha][",
+						"users' favorite '90s archive, b'alpha][",
+						"users' private '90s archive, b'alpha]",
 						"users' private, b'alpha]",
 						"users' 'tis private, b'alpha][",
 						"'tis private\n  ]",
