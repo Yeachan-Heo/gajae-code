@@ -66,6 +66,8 @@ pub mod prof;
 pub mod ps;
 pub mod pty;
 pub mod recovery_fs;
+pub mod registry_verify;
+pub mod resident_cache;
 pub mod shell;
 pub mod summary;
 pub mod task;
