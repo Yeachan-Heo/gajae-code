@@ -50,6 +50,7 @@ describe("AgentSession role model thinking behavior", () => {
 	async function createSession(options: {
 		initialModelId?: string;
 		initialThinkingLevel: Effort;
+		configThinkingLevel?: ThinkingLevel;
 		modelRoles: Record<string, ModelSelectorValue>;
 	}) {
 		const model = options.initialModelId ? getAnthropicModelOrThrow(options.initialModelId) : undefined;
@@ -76,8 +77,19 @@ describe("AgentSession role model thinking behavior", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings: sessionSettings,
 			modelRegistry,
+			...(options.configThinkingLevel !== undefined ? { thinkingLevel: options.configThinkingLevel } : {}),
 		});
 	}
+
+	it("syncs an explicit Off constructor thinking level to the agent disableReasoning flag", async () => {
+		await createSession({
+			initialThinkingLevel: Effort.High,
+			configThinkingLevel: ThinkingLevel.Off,
+			modelRoles: {},
+		});
+
+		expect(session.agent.disableReasoning).toBe(true);
+	});
 
 	it("counts provider-agnostic cycle roles without changing canonical affinity", async () => {
 		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");

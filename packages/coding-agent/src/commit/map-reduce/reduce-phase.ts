@@ -5,7 +5,7 @@ import { prompt } from "@gajae-code/utils";
 import reduceSystemPrompt from "../../commit/prompts/reduce-system.md" with { type: "text" };
 import reduceUserPrompt from "../../commit/prompts/reduce-user.md" with { type: "text" };
 import type { ConventionalAnalysis, FileObservation } from "../../commit/types";
-import { toReasoningEffort } from "../../thinking";
+import { toReasoningOptions } from "../../thinking";
 import { createConventionalAnalysisTool, parseConventionalAnalysisResponse } from "../shared-llm";
 
 const ReduceTool = createConventionalAnalysisTool("Synthesize file observations into a conventional commit analysis.");
@@ -42,7 +42,7 @@ export async function runReducePhase({
 			messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
 			tools: [ReduceTool],
 		},
-		{ apiKey, maxTokens: 2400, reasoning: toReasoningEffort(thinkingLevel) },
+		{ apiKey, maxTokens: 2400, ...toReasoningOptions(thinkingLevel) },
 	);
 
 	return parseConventionalAnalysisResponse(response, ReduceTool);

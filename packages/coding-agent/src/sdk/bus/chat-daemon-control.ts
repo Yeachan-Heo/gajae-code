@@ -150,9 +150,13 @@ export type ChatDaemonAction = "stop" | "reload";
  * capabilities on Router session attachments, so a pre-upgrade owner cannot retain the
  * earlier attachment contract.
  * Discord generation 97 / Slack generation 104 pass those negotiated attachment
- * capabilities to custom router clients as well as the default SDK client.
- * Discord generation 98 / Slack generation 105 gate the execution-approval
- * responder capability on Secure Local authority.
+ * capabilities to custom router clients as well as the default SDK client, and
+ * negotiate the provider human-reply capability so human-blocked asks only accept
+ * provider-verified chat replies.
+ * Discord generation 98 / Slack generation 105 replace the client-advertised
+ * capability with a connection-bound provider credential attestation verified by
+ * the session server, and gate the execution-approval responder capability on
+ * Secure Local authority.
  * Discord generation 99 / Slack generation 106 keep attached-session Router
  * clients aligned with the current capability contract.
  */

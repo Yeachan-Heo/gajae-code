@@ -847,6 +847,7 @@ test("publishes exact durable authority generation 250 at serving epoch 88", () 
 	// Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
 	// Generation 245 recovers abandoned Telegram daemon reload reservations after failed completion writes.
 	// Generation 246 reclaims scrubbed append lock files after release on Unix.
+	// Generation 247 negotiates provider human-reply provenance for human-blocked asks.
 	// Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
 	// Generation 250 carries the attach operator-abort expectedSdkRunToken binding.
 	expect(DAEMON_GENERATION).toBe(250);

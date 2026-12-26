@@ -75,6 +75,7 @@ import {
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import type { BtwTextExchange } from "../../session/btw-contract";
 import type { ClientBridge } from "../../session/client-bridge";
+import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import {
 	createSessionWorkLease,
@@ -187,6 +188,7 @@ import {
 	waitForToolCallBoundary,
 } from "../prompt-tool-boundary";
 import { OPERATIONS } from "../protocol/operation-registry";
+import { providerHumanReplyCredentials } from "../provider-human-reply";
 import {
 	lifecycleStartupCapabilityForApi,
 	normalizeSdkStartupFailure,
@@ -606,6 +608,7 @@ interface PendingInteractiveAsk {
 	resolve: (result: AskAnswerSourceResult) => void;
 	options: string[];
 	controls: readonly AskRemoteControl[];
+	humanBlocked: boolean;
 	actionId?: string;
 	retireForDirectControl: () => RetireStatus;
 	reissue: () => boolean;
@@ -623,6 +626,7 @@ interface UnattendedGatePresentation {
 	recommendedIndex?: number;
 	multi: boolean;
 	allowEmpty: boolean;
+	humanBlocked?: boolean;
 	navigationLabel?: "Next" | "Done";
 	selectedOptions: string[];
 	workflowGateId?: string;
@@ -1166,6 +1170,7 @@ export class PresentationArbiter {
 							kind: "ask",
 							sessionId: presentation.sessionId,
 							...(presentation.workflowGateId ? { workflowGateId: presentation.workflowGateId } : {}),
+							...(presentation.humanBlocked ? { requiresProviderHumanReply: true } : {}),
 							question:
 								presentation.selectedOptions.length > 0
 									? `(${presentation.selectedOptions.length} selected) ${presentation.question}`
@@ -2466,7 +2471,7 @@ function registerInteractiveAnswerSource(
 	presentationArbiter: PresentationArbiter,
 	bridgesWorkflowGates: () => boolean,
 ): () => void {
-	return registerAskAnswerSource(id, {
+	const source: AskAnswerSource = attestHostAskAnswerSource({
 		bridgesWorkflowGates,
 		awaitAnswer(question, options, signal) {
 			const result = this.awaitAnswerRequest?.({ question, options, interaction: "selector", controls: [] }, signal);
@@ -2490,6 +2495,7 @@ function registerInteractiveAnswerSource(
 					resolve: settle,
 					options: request.options,
 					controls: request.controls,
+					humanBlocked: request.humanBlocked === true,
 					retireForDirectControl: () => presentationArbiter.retireForDirectControl(presentationId),
 					reissue: () => {
 						if (!pending.actionId) return false;
@@ -2512,6 +2518,7 @@ function registerInteractiveAnswerSource(
 					// on a remote transport instead of an identical repeated prompt.
 					multi: request.multi === true,
 					allowEmpty: false,
+					humanBlocked: request.humanBlocked === true,
 					selectedOptions: [...(request.selectedOptions ?? [])],
 					onActivated: (actionId, lease) => {
 						if (pending.actionId && pendingInteractive.get(pending.actionId) === pending)
@@ -2532,6 +2539,7 @@ function registerInteractiveAnswerSource(
 			});
 		},
 	});
+	return registerAskAnswerSource(id, source);
 }
 
 /** Extract the session id from a `<timestamp>_<uuid>.jsonl` session file path. */
@@ -3642,6 +3650,10 @@ function sdkControlSurface(
 		answerAsk: (id, answer) => {
 			const pending = pendingInteractive.get(id);
 			if (!pending) throw Object.assign(new Error(`Ask ${id} was not found.`), { code: "resource_gone" });
+			if (pending.humanBlocked)
+				throw Object.assign(new Error("Human-blocked asks can only be answered by a human notification reply."), {
+					code: "operation_prohibited",
+				});
 			const outcome = pending.retireForDirectControl();
 			if (outcome === "claimed")
 				throw Object.assign(new Error("The active action is already being answered."), { code: "action_claimed" });
@@ -5273,6 +5285,8 @@ export function createNotificationsExtension(
 		const existingRuntime = runtimes.get(id);
 		if (existingRuntime) {
 			activeRuntimeId = id;
+			const { cfg: currentCfg } = resolveSettings(options.settings);
+			existingRuntime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(currentCfg));
 			if (lifecycleRequired) {
 				if (existingRuntime.host.started) lifecycleStartupCapability?.settleStarted();
 				else return failLifecycleStartup("failed", "SDK host is not started.");
@@ -5427,6 +5441,12 @@ export function createNotificationsExtension(
 				notificationServer: NotificationServer.prototype,
 			});
 			server = new NotificationServer(id, token, endpointStateRoot, true, releaseIdle !== undefined);
+			if (typeof server.configureProviderHumanReplyCredentials !== "function") {
+				throw new Error(
+					"@gajae-code/natives is out of date: missing configureProviderHumanReplyCredentials. Rebuild the native addon (bun --cwd=packages/natives run build).",
+				);
+			}
+			server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg));
 		} catch (error) {
 			if (lifecycleRequired) return failLifecycleStartup("failed", error);
 			throw error;
@@ -9748,6 +9768,20 @@ export function createNotificationsExtension(
 				};
 				const pending = pendingInteractive.get(reply.id);
 				if (pending) {
+					const providerReplyAfterDisable = (): boolean =>
+						providerHumanReplyCredentials(resolveSettings(options.settings).cfg).length === 0;
+					if (pending.humanBlocked && (reply.providerHumanReply !== true || providerReplyAfterDisable())) {
+						// Generic SDK replies hold only the session token; only a connection
+						// that proved possession of a currently enabled notification-provider
+						// credential may settle a human-blocked ask. Terminalize the claim and
+						// reissue the action so the ask stays answerable by a live provider.
+						if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
+						try {
+							native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");
+						} catch {}
+						if (!pending.reissue()) pending.resolve(undefined);
+						return;
+					}
 					if (pendingInteractive.get(reply.id) === pending) pendingInteractive.delete(reply.id);
 					let interaction: AskRemoteInteraction | undefined;
 					try {
@@ -9779,6 +9813,13 @@ export function createNotificationsExtension(
 						settle(settlement: AskSettlement): Promise<AskSettlementResult> {
 							if (settled) return settled;
 							settled = Promise.resolve().then(async () => {
+								if (pending.humanBlocked && providerReplyAfterDisable()) {
+									try {
+										native.closeClaimInvalid(reply.replyReceiptId, "human_reply_required");
+									} catch {}
+									pending.fail(reply.id);
+									return { kind: "invalid_closed" };
+								}
 								if (!replyIsCurrent()) {
 									try {
 										native.closeClaimInvalid(reply.replyReceiptId, "policy_changed");
@@ -10653,6 +10694,10 @@ export function createNotificationsExtension(
 			}
 			const runtime = runtimes.get(binding.sessionId);
 			if (runtime) {
+				if (!runtime.stopping) {
+					const { cfg: currentCfg } = resolveSettings(options.settings);
+					runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(currentCfg));
+				}
 				if (runtime.notificationOwnerState === "retry") {
 					const { cfg, settings, settingsAvailable } = resolveSettings(options.settings);
 					if (!settingsAvailable || !settings) return "failed";
@@ -10676,6 +10721,11 @@ export function createNotificationsExtension(
 			return result.status === "started" || result.status === "already" ? "started" : result.status;
 		},
 		stop: async binding => await stopSession(binding.sessionId, "notifications"),
+		syncProviderReplyCredentials: (binding, cfg, options) => {
+			const runtime = runtimes.get(binding.sessionId);
+			if (!runtime || runtime.stopping) return;
+			runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg, options));
+		},
 		isolateTelegram: async binding => {
 			const runtime = runtimes.get(binding.sessionId);
 			if (runtime) {
@@ -10763,6 +10813,10 @@ export function createNotificationsExtension(
 			// identity, silently refused legitimate Telegram inbound forever.
 			runtime.notificationOwnerKey = key;
 			runtime.notificationOwnerState = "retry";
+			// Replace credentials on the already-running notification server so
+			// provider replies keep working after actor/token changes and stale
+			// provider attestations are cleared.
+			runtime.server.configureProviderHumanReplyCredentials(providerHumanReplyCredentials(cfg));
 			if (runtime.notificationsActive) await stopSession(sessionIdForOwnership, "notifications");
 			kickDaemonOwnership(settings, cfg, (outcome, outcomeKey) => {
 				const current = runtimes.get(sessionIdForOwnership);
