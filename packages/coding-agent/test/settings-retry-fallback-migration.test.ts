@@ -215,6 +215,80 @@ describe("retry.fallbackChains migration", () => {
 		expect(reloaded.getGlobal("retry.fallbackRevertPolicy")).toBeUndefined();
 	});
 
+	test("clears retry.fallbackRevertPolicy after a restart and role replacement", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+
+		const first = await Settings.init({ agentDir: root, cwd: root });
+		expect(first.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(await readGlobalFallbackChains()).toBeUndefined();
+		expect((await readGlobal()).retry).toEqual({ fallbackRevertPolicy: "never" });
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		expect(restarted.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(restarted.getGlobal("retry.fallbackRevertPolicy")).toBe("never");
+
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+
+		resetSettingsForTest();
+		const reloaded = await Settings.init({ agentDir: root, cwd: root });
+		expect(reloaded.getModelRole("default")).toBe("global/new");
+		expect(reloaded.getGlobal("retry.fallbackRevertPolicy")).toBeUndefined();
+	});
+
+	test("keeps fallbackRevertPolicy across restart until the last migrated role is replaced", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head", executor: "global/executor-head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: {
+					default: ["global/tail"],
+					executor: ["global/executor-tail"],
+				},
+			},
+		});
+
+		const first = await Settings.init({ agentDir: root, cwd: root });
+		expect(first.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(first.getModelRole("executor")).toEqual(["global/executor-head", "global/executor-tail"]);
+		expect((await readGlobal()).retry).toEqual({ fallbackRevertPolicy: "never" });
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{
+				path: "modelRoles",
+				op: "set",
+				value: { default: "global/new", executor: ["global/executor-head", "global/executor-tail"] },
+			},
+		]);
+
+		let durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({
+			default: "global/new",
+			executor: ["global/executor-head", "global/executor-tail"],
+		});
+		expect(durable.retry).toEqual({ fallbackRevertPolicy: "never" });
+
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new", executor: "global/executor-new" } },
+		]);
+		durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new", executor: "global/executor-new" });
+		expect(durable.retry).toBeUndefined();
+	});
+
 	test("atomic batch removes legacy retry fields without overlapping a sibling retry update", async () => {
 		await writeGlobal({
 			modelRoles: { default: "global/head" },

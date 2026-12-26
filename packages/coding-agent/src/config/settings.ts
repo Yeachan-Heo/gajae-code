@@ -3052,6 +3052,19 @@ export class Settings implements NotificationSettingsReader {
 			delete this.#global.retry;
 			this.#recordLegacyFallbackMigrationPatch("retry", undefined);
 		}
+		// The persisted role chain keeps the migrated fallback tail after restart,
+		// once the legacy retry.fallbackChains key is gone. Reconstruct that
+		// provenance whenever a preserved policy is still paired with a persisted
+		// multi-selector role chain so a later role replacement can clear it.
+		if (getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined) {
+			const persistedRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
+			const reconstructedTails = new Map<string, string[]>();
+			for (const [role, selector] of Object.entries(persistedRoles)) {
+				const tail = selectorChain(selector).slice(1);
+				if (tail.length > 0) reconstructedTails.set(role, tail);
+			}
+			this.#rememberMigratedLegacyTails(reconstructedTails);
+		}
 		this.#rebuildMerged();
 	}
 

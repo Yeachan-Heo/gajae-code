@@ -1,4 +1,5 @@
 import type { Model } from "@gajae-code/ai/core";
+import { resolveOpenAIProviderBaseUrl } from "@gajae-code/ai/providers/openai-base-url";
 import { isDefaultOpenAIBaseUrl } from "@gajae-code/utils";
 
 const OPENAI_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
@@ -7,7 +8,10 @@ const OPENAI_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 function isKnownFirstPartyOpenAIImageEndpoint(model: Model): boolean {
 	const baseUrl = model.baseUrl?.trim() ?? "";
 	if (model.provider === "openai" && model.api === "openai-responses") {
-		return baseUrl === "" || isDefaultOpenAIBaseUrl(baseUrl);
+		// The image request endpoint resolves OPENAI_BASE_URL for API-key routing;
+		// an override to an OpenAI-compatible proxy must not inherit the hosted
+		// image_generation heuristic.
+		return isDefaultOpenAIBaseUrl(resolveOpenAIProviderBaseUrl(baseUrl, "api_key"));
 	}
 	if (model.provider === "openai-codex" && model.api === "openai-codex-responses") {
 		if (baseUrl === "") return true;

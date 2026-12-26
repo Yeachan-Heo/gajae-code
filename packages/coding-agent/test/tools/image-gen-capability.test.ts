@@ -1,6 +1,14 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import type { Api, Model } from "@gajae-code/ai";
 import { isOpenAIHostedImageModel } from "@gajae-code/coding-agent/tools/image-gen";
+
+const originalOpenAIBaseUrl = Bun.env.OPENAI_BASE_URL;
+delete Bun.env.OPENAI_BASE_URL;
+
+afterAll(() => {
+	if (originalOpenAIBaseUrl === undefined) delete Bun.env.OPENAI_BASE_URL;
+	else Bun.env.OPENAI_BASE_URL = originalOpenAIBaseUrl;
+});
 
 function model<TApi extends Api>(
 	overrides: Partial<Model<TApi>> & Pick<Model<TApi>, "id" | "api" | "provider">,
@@ -42,6 +50,28 @@ describe("isOpenAIHostedImageModel", () => {
 				}),
 			),
 		).toBe(true);
+	});
+
+	it("rejects the first-party heuristic when OPENAI_BASE_URL diverts requests to a proxy", () => {
+		Bun.env.OPENAI_BASE_URL = "https://proxy.example/v1";
+		try {
+			expect(
+				isOpenAIHostedImageModel(model({ id: "gpt-5.5", api: "openai-responses", provider: "openai", baseUrl: "" })),
+			).toBe(false);
+			expect(
+				isOpenAIHostedImageModel(
+					model({
+						id: "gpt-5.5",
+						api: "openai-responses",
+						provider: "openai",
+						baseUrl: "",
+						output: ["text", "image"],
+					}),
+				),
+			).toBe(true);
+		} finally {
+			delete Bun.env.OPENAI_BASE_URL;
+		}
 	});
 
 	it("accepts any provider whose Responses model declares image output", () => {
