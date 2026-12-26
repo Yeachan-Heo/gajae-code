@@ -1270,6 +1270,12 @@ const OAUTH_REFRESH_SKEW_MS = 60_000;
  */
 const MAX_PENDING_DISABLED_EVENTS = 32;
 /**
+ * Cap on resolved stored API-key values (raw and unwrapped structured token) retained
+ * as redaction inputs. Resolution can run commands and change its answer, so the cache
+ * keeps only recent answers instead of every value ever returned.
+ */
+const MAX_RESOLVED_STORED_API_KEY_SECRETS = 64;
+/**
  * Cap on how many times an OAuth resolution may reload the credential store and
  * re-resolve after a failed refresh. Each retry exists to recover from a peer
  * process rotating (or replacing) the row under us, which is a bounded event:
@@ -1869,6 +1875,8 @@ export class AuthStorage {
 	#store: AuthCredentialStore;
 	#configValueResolver: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	#resolvedStoredApiKeyValues: Map<string, Map<string, { fingerprint: string; usable: boolean }>> = new Map();
+	/** Recent values resolved from stored API-key references, bounded by MAX_RESOLVED_STORED_API_KEY_SECRETS. */
+	#resolvedStoredApiKeySecrets = new Map<string, { storageProvider: string; secret: string }>();
 	#storedApiKeyResolutionInFlight: Map<string, Map<string, Promise<string | undefined>>> = new Map();
 	#refreshOAuthCredentialOverride?: AuthStorageOptions["refreshOAuthCredential"];
 	#fetchUsageReportsOverride?: AuthStorageOptions["fetchUsageReports"];
@@ -3442,6 +3450,7 @@ export class AuthStorage {
 			this.#rememberRotatedAccessTokens(storageProvider, current, credentials);
 		} else {
 			this.#forgetRotatedAccessTokens(storageProvider);
+			this.#forgetResolvedStoredApiKeySecrets(storageProvider);
 			this.#resolvedStoredApiKeyValues.delete(provider);
 			this.#storedApiKeyResolutionInFlight.delete(provider);
 		}
@@ -3476,6 +3485,30 @@ export class AuthStorage {
 		const prefix = `${storageProvider}\u0000`;
 		for (const key of [...this.#rotatedOAuthAccessTokens.keys()]) {
 			if (key.startsWith(prefix)) this.#rotatedOAuthAccessTokens.delete(key);
+		}
+	}
+
+	#rememberResolvedStoredApiKeySecrets(storageProvider: string, reference: string, value: string): void {
+		if (!value || value === REMOTE_REFRESH_SENTINEL) return;
+		const values = [value];
+		const token = parseStructuredApiKeyToken(value);
+		if (token && token !== REMOTE_REFRESH_SENTINEL) values.push(token);
+		for (const secret of values) {
+			if (!secret || secret === REMOTE_REFRESH_SENTINEL) continue;
+			const cacheKey = `${storageProvider}\u0000${reference}\u0000${secret}`;
+			this.#resolvedStoredApiKeySecrets.delete(cacheKey);
+			this.#resolvedStoredApiKeySecrets.set(cacheKey, { storageProvider, secret });
+		}
+		while (this.#resolvedStoredApiKeySecrets.size > MAX_RESOLVED_STORED_API_KEY_SECRETS) {
+			const oldest = this.#resolvedStoredApiKeySecrets.keys().next().value;
+			if (oldest === undefined) break;
+			this.#resolvedStoredApiKeySecrets.delete(oldest);
+		}
+	}
+
+	#forgetResolvedStoredApiKeySecrets(storageProvider: string): void {
+		for (const [cacheKey, entry] of this.#resolvedStoredApiKeySecrets) {
+			if (entry.storageProvider === storageProvider) this.#resolvedStoredApiKeySecrets.delete(cacheKey);
 		}
 	}
 
@@ -4924,9 +4957,14 @@ export class AuthStorage {
 	}
 
 	/**
-	 * In-memory redaction inputs from stored credentials (including
-	 * unwrapped structured API-key tokens), runtime overrides, and config/model keys.
-	 * Keep the raw payload too because callers can echo it unchanged.
+	 * In-memory redaction inputs from stored credentials (including unwrapped
+	 * structured API-key tokens and OAuth DPoP private keys), recently rotated
+	 * OAuth access tokens, stored API-key references already resolved by
+	 * `getApiKey()` (including their unwrapped structured tokens), runtime
+	 * overrides, and config/model keys. Keep the raw payload too because callers
+	 * can echo it unchanged. Synchronous and side-effect free: it never runs
+	 * commands, writes storage, or touches the network. Retained resolved values
+	 * are bounded.
 	 */
 	collectSecretValues(): string[] {
 		const secrets = new Set<string>();
@@ -4942,6 +4980,12 @@ export class AuthStorage {
 					if (secret && secret !== REMOTE_REFRESH_SENTINEL) secrets.add(secret);
 				}
 			}
+		}
+		for (const tokens of this.#rotatedOAuthAccessTokens.values()) {
+			for (const token of tokens) addApiKeyValue(token);
+		}
+		for (const { secret } of this.#resolvedStoredApiKeySecrets.values()) {
+			if (secret && secret !== REMOTE_REFRESH_SENTINEL) secrets.add(secret);
 		}
 		for (const value of this.#runtimeOverrides.values()) addApiKeyValue(value);
 		for (const value of this.#configOverrides.values()) addApiKeyValue(value);
@@ -8178,6 +8222,9 @@ export class AuthStorage {
 						? resolved
 						: undefined;
 				const published = publish(value);
+				if (published && value !== undefined && (key.startsWith("!") || value !== key)) {
+					this.#rememberResolvedStoredApiKeySecrets(storageProvider, key, value);
+				}
 				// A retired generation must not return a value it could no longer publish.
 				resolve(published ? value : undefined);
 			} catch (error) {

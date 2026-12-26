@@ -1,6 +1,11 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { AuthStorage, REMOTE_REFRESH_SENTINEL, SqliteAuthCredentialStore } from "../src/auth-storage";
+import {
+	AuthStorage,
+	type AuthStorageOptions,
+	REMOTE_REFRESH_SENTINEL,
+	SqliteAuthCredentialStore,
+} from "../src/auth-storage";
 import { credentialSecrets, exposesCredential } from "../src/credential-exposure";
 
 describe("exposesCredential", () => {
@@ -46,6 +51,41 @@ describe("credentialSecrets", () => {
 		const raw = JSON.stringify({ access: "synthetic-wrong-field" });
 		expect(credentialSecrets({ type: "api_key", key: raw })).toEqual([raw]);
 	});
+	test("lists an OAuth DPoP private key value alongside the tokens", () => {
+		const secrets = credentialSecrets({
+			type: "oauth",
+			access: "at",
+			refresh: "rt",
+			expires: 0,
+			dpopKey: {
+				kty: "EC",
+				crv: "P-256",
+				x: "synthetic-x",
+				y: "synthetic-y",
+				d: "synthetic-dpop-private-d-0123456789",
+			},
+		});
+		expect(secrets).toEqual(["at", "rt", "synthetic-dpop-private-d-0123456789"]);
+	});
+	test("skips a malformed DPoP key without a string d", () => {
+		type Credential = Parameters<typeof credentialSecrets>[0];
+		const numericD = {
+			type: "oauth",
+			access: "at",
+			refresh: "rt",
+			expires: 0,
+			dpopKey: { d: 5 },
+		} as unknown as Credential;
+		const nonObject = {
+			type: "oauth",
+			access: "at",
+			refresh: "rt",
+			expires: 0,
+			dpopKey: "synthetic-not-an-object",
+		} as unknown as Credential;
+		expect(credentialSecrets(numericD)).toEqual(["at", "rt"]);
+		expect(credentialSecrets(nonObject)).toEqual(["at", "rt"]);
+	});
 });
 
 function syntheticStructuredKey(label: string): { raw: string; token: string } {
@@ -56,8 +96,8 @@ function syntheticStructuredKey(label: string): { raw: string; token: string } {
 describe("AuthStorage.collectSecretValues", () => {
 	const storages: AuthStorage[] = [];
 
-	function openStorage(): AuthStorage {
-		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+	function openStorage(options?: AuthStorageOptions): AuthStorage {
+		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), options);
 		storages.push(storage);
 		return storage;
 	}
@@ -186,5 +226,119 @@ describe("AuthStorage.collectSecretValues", () => {
 
 		storage.clearConfigApiKeys();
 		expect(storage.collectSecretValues()).toEqual([]);
+	});
+
+	test("collects an environment-name stored key after resolution without resolving again", async () => {
+		const envName = "GJC_SYNTHETIC_REVIEW_8782_ENV_SECRET";
+		const resolved = "synthetic-env-resolved-key-0123456789";
+		const previous = process.env[envName];
+		process.env[envName] = resolved;
+		try {
+			const storage = openStorage();
+			await storage.set("synthetic-env-provider", { type: "api_key", key: envName });
+			expect(storage.collectSecretValues()).toContain(envName);
+			expect(storage.collectSecretValues()).not.toContain(resolved);
+
+			expect(await storage.getApiKey("synthetic-env-provider")).toBe(resolved);
+			const secrets = storage.collectSecretValues();
+			expect(secrets).toContain(resolved);
+			expect(exposesCredential(`Bearer ${resolved}`, secrets)).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env[envName];
+			else process.env[envName] = previous;
+		}
+	});
+
+	test("collects a command-backed structured key after resolution without running the command again", async () => {
+		const structured = syntheticStructuredKey("resolved-command");
+		let resolutions = 0;
+		const storage = openStorage({
+			configValueResolver: async config => {
+				resolutions += 1;
+				return config === "!synthetic-review-command" ? structured.raw : undefined;
+			},
+		});
+		await storage.set("github-copilot", { type: "api_key", key: "!synthetic-review-command" });
+		expect(storage.collectSecretValues()).not.toContain(structured.raw);
+		expect(resolutions).toBe(0);
+
+		expect(await storage.getApiKey("github-copilot")).toBe(structured.raw);
+		expect(resolutions).toBe(1);
+		const secrets = storage.collectSecretValues();
+		expect(secrets).toEqual(expect.arrayContaining([structured.raw, structured.token]));
+		expect(exposesCredential(`Bearer ${structured.token}`, secrets)).toBe(true);
+		expect(resolutions).toBe(1);
+	});
+
+	test("bounds retained resolved stored-key values", async () => {
+		let index = 0;
+		const storage = openStorage({
+			configValueResolver: async config =>
+				config === "!synthetic-bounded-command" ? `synthetic-bounded-key-${index++}-0123456789` : undefined,
+		});
+		await storage.set("github-copilot", { type: "api_key", key: "!synthetic-bounded-command" });
+		const resolved: string[] = [];
+		for (let attempt = 0; attempt < 80; attempt += 1) {
+			const value = await storage.getApiKey("github-copilot");
+			if (!value) throw new Error("synthetic bounded key did not resolve");
+			resolved.push(value);
+		}
+		const secrets = storage.collectSecretValues();
+		const retained = resolved.filter(value => secrets.includes(value));
+		expect(retained.length).toBeGreaterThan(0);
+		expect(retained.length).toBeLessThan(resolved.length);
+		const latest = resolved.at(-1);
+		if (latest !== undefined) expect(secrets).toContain(latest);
+	});
+
+	test("collects retained rotated OAuth access tokens", async () => {
+		const firstAccess = "synthetic-rotated-access-a-0123456789";
+		const secondAccess = "synthetic-rotated-access-b-0123456789";
+		const refresh = "synthetic-rotated-refresh-0123456789";
+		const storage = openStorage({
+			refreshOAuthCredential: async (_provider, _id, credential) => ({
+				...credential,
+				access: secondAccess,
+				refresh,
+				expires: Date.now() + 3_600_000,
+			}),
+		});
+		await storage.set("anthropic", {
+			type: "oauth",
+			access: firstAccess,
+			refresh,
+			expires: Date.now() + 3_600_000,
+			accountId: "synthetic-account",
+		});
+		const current = storage.getOAuthCredential("anthropic");
+		if (!current) throw new Error("synthetic OAuth setup failed");
+		await storage.set("anthropic", { ...current, expires: Date.now() - 1_000 });
+
+		expect(await storage.getApiKey("anthropic")).toBe(secondAccess);
+		const secrets = storage.collectSecretValues();
+		expect(secrets).toContain(firstAccess);
+		expect(secrets).toContain(secondAccess);
+		expect(exposesCredential(`Bearer ${firstAccess}`, secrets)).toBe(true);
+	});
+
+	test("collects the DPoP private key of a stored OAuth credential", async () => {
+		const storage = openStorage();
+		const privateD = "synthetic-dpop-private-key-d-0123456789";
+		await storage.set("google-ai-ultra", {
+			type: "oauth",
+			access: "synthetic-dpop-access-0123456789",
+			refresh: "synthetic-dpop-refresh-0123456789",
+			expires: Date.now() + 3_600_000,
+			dpopKey: {
+				kty: "EC",
+				crv: "P-256",
+				x: "synthetic-x",
+				y: "synthetic-y",
+				d: privateD,
+			},
+		});
+		const secrets = storage.collectSecretValues();
+		expect(secrets).toContain(privateD);
+		expect(exposesCredential(`dpop private ${privateD}`, secrets)).toBe(true);
 	});
 });

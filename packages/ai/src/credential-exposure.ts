@@ -30,10 +30,12 @@ export function exposesCredential(value: string, secrets: readonly string[]): bo
  * The secret strings a credential holds. A stored row is parsed without field
  * validation, so a field that is not a string is skipped rather than trusted.
  * A structured API-key payload contributes both the raw payload and the token
- * provider requests unwrap from it, so redaction covers either form.
+ * provider requests unwrap from it, so redaction covers either form. An OAuth
+ * credential also contributes the private `d` value of its DPoP key when present.
  */
 export function credentialSecrets(credential: AuthCredential): string[] {
-	const fields: unknown[] = credential.type === "api_key" ? [credential.key] : [credential.access, credential.refresh];
+	const fields: unknown[] =
+		credential.type === "api_key" ? [credential.key] : [credential.access, credential.refresh, credential.dpopKey?.d];
 	const secrets: string[] = [];
 	for (const field of fields) {
 		if (typeof field !== "string") continue;
