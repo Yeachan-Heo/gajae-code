@@ -71,13 +71,13 @@ import {
 	resolveMissingSessionModelRecovery,
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
+import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
 import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
-	withMaterializationEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
 import { kNoAuth, ModelRegistry } from "../config/model-registry";
@@ -704,6 +704,13 @@ export interface CreateAgentSessionOptions {
 	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
 	toolNames?: string[];
+	/**
+	 * Exact tool-name allowlist for this session. When set, tools outside the list —
+	 * including inherited/plugin/conventional MCP, custom, extension, discovered, and
+	 * built-in tools — are never registered, activated, discovered, or dispatched, and
+	 * later catalog updates remain confined to the allowlist.
+	 */
+	strictToolAllowlist?: readonly string[];
 
 	/** Output schema for structured completion (subagents) */
 	outputSchema?: unknown;
@@ -4323,6 +4330,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// written by `gjc mcp add`; disabled by `--no-mcp`), and plugin-bundle
 		// MCP servers (created below after `customTools` is populated). Existing
 		// caller-supplied managers remain available for legacy in-process callers.
+		const strictToolAllowlist = options.strictToolAllowlist
+			? new Set(options.strictToolAllowlist.map(name => name.toLowerCase()))
+			: undefined;
+		const isStrictToolAllowed = (name: string): boolean =>
+			strictToolAllowlist === undefined || strictToolAllowlist.has(name.toLowerCase());
 		const customTools: CustomTool[] = [];
 		const exactMcpToolNames: string[] = [];
 		const pluginMcpToolNames: string[] = [];
@@ -4874,17 +4886,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		} else if (isCanonicalSubSession) {
 			// Subagents inherit the parent's MCP tools without owning the manager.
 			// They subscribe to catalog changes but never connect or dispose it; the
-			// facade is carried explicitly by the parent scope.
+			// facade is carried explicitly by the parent scope. A strict allowlist
+			// without any MCP tool name never subscribes at all.
 			const inherited = mcpManager ?? options.inheritedMcpManager;
-			if (inherited) {
+			const allowlistPermitsMcp =
+				strictToolAllowlist === undefined || [...strictToolAllowlist].some(name => isMCPToolName(name));
+			if (inherited && allowlistPermitsMcp) {
 				try {
 					inheritedMcpManager = inherited;
 					inheritedMcpToolsUnsubscribe = inherited.subscribeToToolsChanged(tools => {
-						const snapshot = tools.map(tool => tool as CustomTool);
+						const snapshot = (tools as CustomTool[]).filter(tool => isStrictToolAllowed(tool.name));
 						if (inheritedMcpToolsPublisher) inheritedMcpToolsPublisher(snapshot);
 						else pendingInheritedMcpToolsSnapshot = snapshot;
 					});
-					const inheritedTools = inherited.getTools() as CustomTool[];
+					const inheritedTools = (inherited.getTools() as CustomTool[]).filter(tool =>
+						isStrictToolAllowed(tool.name),
+					);
 					inheritedMcpToolsSnapshot = inheritedTools;
 					inheritedMcpManagerToolNames = inheritedTools.map(tool => tool.name);
 					customTools.push(...inheritedTools);
@@ -4905,6 +4922,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Recognized hook conventions are a bounded additional source: their descriptors
 		// normalize before import and then adapt into the authoritative ExtensionRunner.
 		// General extension-module discovery runs further below, before that runner is built.
+		if (strictToolAllowlist) {
+			for (let index = customTools.length - 1; index >= 0; index--) {
+				if (!isStrictToolAllowed(customTools[index].name)) customTools.splice(index, 1);
+			}
+			for (const names of [
+				exactMcpToolNames,
+				pluginMcpToolNames,
+				conventionalMcpToolNames,
+				inheritedMcpManagerToolNames,
+				ownedMcpManagerToolNames,
+			]) {
+				const allowed = names.filter(isStrictToolAllowed);
+				names.splice(0, names.length, ...allowed);
+			}
+			ownedMcpManagerTools = ownedMcpManagerTools.filter(tool => isStrictToolAllowed(tool.name));
+			inheritedMcpToolsSnapshot = inheritedMcpToolsSnapshot.filter(tool => isStrictToolAllowed(tool.name));
+			if (pendingInheritedMcpToolsSnapshot) {
+				pendingInheritedMcpToolsSnapshot = pendingInheritedMcpToolsSnapshot.filter(tool =>
+					isStrictToolAllowed(tool.name),
+				);
+			}
+		}
 		const inlineExtensions: ExtensionFactory[] = [...(options.extensions ?? [])];
 		const discoveredHookExtensions: Array<{ factory: ExtensionFactory; name: string }> = [];
 		if (customTools.length > 0) {
@@ -5737,6 +5776,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				.filter(isCustomTool)
 				.map(tool => CustomToolAdapter.wrap(tool, customToolContext));
 		}
+		if (strictToolAllowlist)
+			wrappedExtensionTools = wrappedExtensionTools.filter(tool => isStrictToolAllowed(tool.name));
 		const automationToolNames = new Set(Object.keys(automationTools));
 		const automationToolCollisions = [
 			...new Set(wrappedExtensionTools.map(tool => tool.name).filter(name => automationToolNames.has(name))),
@@ -6161,6 +6202,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 
+		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
+
 		// When tools.discoveryMode === "all", hide non-essential built-in discoverable tools
 		// from the initial set unless they were explicitly requested or restored from persistence.
 		// The model finds them via search_tool_bm25 and activates them on demand.
@@ -6209,6 +6252,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				hasExplicitToolNames &&
 				(options.toolNames!.length === 0 || explicitlyRequestedDiscoveredBuiltinToolNames.length > 0);
 		}
+		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
@@ -6465,6 +6509,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					? { messages: options.forkContextSeed.agentMessages }
 					: {}),
 			},
+			disableReasoning: thinkingLevel === ThinkingLevel.Off,
 			convertToLlm: convertToLlmFinal,
 			onPayload,
 			onResponse,
@@ -6922,6 +6967,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			reloadSshTool,
 			requestedToolNames: requestedToolNameSet,
+			strictToolAllowlist: options.strictToolAllowlist,
 			explicitEmptyToolSelection: hasExplicitEmptyToolSelection,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			mcpDiscoveryEnabled,
@@ -7244,7 +7290,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			let ownedMcpToolsSync: Promise<void> = Promise.resolve();
 			let ownedMcpToolPublication: Promise<void> = ownedMcpToolsSync;
 			let acceptingOwnedMcpTools = true;
-			const syncOwnedMcpTools = (tools: readonly CustomTool[]): Promise<void> => {
+			const syncOwnedMcpTools = (inputTools: readonly CustomTool[]): Promise<void> => {
+				const tools = strictToolAllowlist ? inputTools.filter(tool => isStrictToolAllowed(tool.name)) : inputTools;
 				if (!acceptingOwnedMcpTools) return ownedMcpToolsSync;
 				ownedMcpToolPublication = ownedMcpToolsSync.then(async () => {
 					if (session.isDisposed || mcpManager !== manager) return;
@@ -7425,7 +7472,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (!manager) return;
 			let inheritedMcpToolsSync: Promise<void> = Promise.resolve();
 			const syncInheritedTools = (tools: readonly CustomTool[]): Promise<void> => {
-				const snapshot = [...tools];
+				const snapshot = [...tools].filter(tool => isStrictToolAllowed(tool.name));
 				inheritedMcpToolsSync = inheritedMcpToolsSync
 					.then(async () => {
 						if (session.isDisposed) return;

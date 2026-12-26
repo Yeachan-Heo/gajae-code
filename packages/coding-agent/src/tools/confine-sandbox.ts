@@ -458,6 +458,8 @@ export function confineWalkProfile(root: string, writable = false): string {
 		"(allow file-map-executable)",
 		'(allow file-read* (literal "/"))',
 		`(allow file-read* (subpath ${quote(confinedRoot)}))`,
+		// The root-owned links in front of `/private`: a root there may be spelled through them.
+		'(allow file-read* (literal "/etc") (literal "/var") (literal "/tmp"))',
 		...ancestors.map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
 		...ancestors.flatMap(dir =>
 			ANCESTOR_IGNORE_FILES.map(name => `(allow file-read* (literal ${quote(path.join(dir, name))}))`),
