@@ -208,6 +208,9 @@ export type SpawnAuthorityV1 = {
 /** The spawning master of one child session id and the canonical state roots its host registered in. */
 export type SpawnOwnerRecord = { ownerSessionId: string; stateRoots: ReadonlySet<string> };
 
+/** One child's spawn relation with the canonical state roots that child host registered in. */
+export type SpawnRelationRecord = { relation: SpawnRelationV1; stateRoots: ReadonlySet<string> };
+
 export type SpawnLaunchLocator = {
 	childSessionId: string;
 	cwd: string;
@@ -947,9 +950,9 @@ export class SpawnAuthorityStore {
 		return [...byId.values()].sort((left, right) => right.relation.createdAt - left.relation.createdAt);
 	}
 
-	/** Unique durable relation per child session id; conflicting duplicates are omitted. */
-	spawnRelationsByChild(): ReadonlyMap<string, SpawnRelationV1> {
-		const relations = new Map<string, SpawnRelationV1>();
+	/** Unique durable relation per child session id with the canonical roots that child registered in. */
+	spawnRelationsByChild(): ReadonlyMap<string, SpawnRelationRecord> {
+		const relations = new Map<string, { relation: SpawnRelationV1; stateRoots: Set<string> }>();
 		const conflicted = new Set<string>();
 		for (const authority of this.#authorities.values()) {
 			const relation = legacyRelationForAuthority(
@@ -959,14 +962,19 @@ export class SpawnAuthorityStore {
 			);
 			if (!relation) continue;
 			const prior = relations.get(relation.childSessionId);
-			if (prior !== undefined && prior.relationId !== relation.relationId) {
+			if (prior !== undefined && prior.relation.relationId !== relation.relationId) {
 				conflicted.add(relation.childSessionId);
 				continue;
 			}
-			relations.set(relation.childSessionId, cloneSpawnRelation(relation));
+			const entry = prior ?? { relation: cloneSpawnRelation(relation), stateRoots: new Set<string>() };
+			if (authority.endpointStateRootIdentity !== undefined)
+				entry.stateRoots.add(authority.endpointStateRootIdentity);
+			relations.set(relation.childSessionId, entry);
 		}
 		for (const childId of conflicted) relations.delete(childId);
-		return relations;
+		const records = new Map<string, SpawnRelationRecord>();
+		for (const [childId, entry] of relations) records.set(childId, entry);
+		return records;
 	}
 
 	/**

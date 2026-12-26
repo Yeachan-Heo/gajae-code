@@ -580,7 +580,7 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "/workspace/legacy-child", worktreeRoot: null },
 			},
 		});
-		expect(store.spawnRelationsByChild().get("legacy-child")).toEqual(relations[0]!.relation);
+		expect(store.spawnRelationsByChild().get("legacy-child")?.relation).toEqual(relations[0]!.relation);
 	});
 
 	it("does not project ordinary base-version session.spawn authorities as hosted children", async () => {
@@ -752,7 +752,7 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "C:\\workspace\\legacy-child", worktreeRoot: null },
 			},
 		});
-		expect(store.spawnRelationsByChild().get("legacy-windows-child")).toEqual(relations[0]!.relation);
+		expect(store.spawnRelationsByChild().get("legacy-windows-child")?.relation).toEqual(relations[0]!.relation);
 	});
 
 	it("persists and replays a foreign-platform worktree intent on the current host", async () => {

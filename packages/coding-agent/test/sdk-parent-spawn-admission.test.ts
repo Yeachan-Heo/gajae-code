@@ -5,8 +5,10 @@ import * as path from "node:path";
 import { AuthStorage } from "@gajae-code/ai/core";
 import { getAgentDbPath } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
+import { planLaunchWorktree } from "../src/gjc-runtime/launch-worktree";
+import { reserveLaunchWorktree } from "../src/gjc-runtime/launch-worktree-reservation";
 import { Broker, type SpawnQ26Reconciliation, type SpawnRegistrationRequest } from "../src/sdk/broker/broker";
-import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
+import { deriveIdempotencyIdentity, getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import { readSessionLifecycleLaunchRequest, setEnsureLaunchWorktreeForTest } from "../src/sdk/broker/lifecycle";
 import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../src/sdk/broker/parent-capability";
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
@@ -400,6 +402,7 @@ async function fixture(
 		context,
 		client,
 		observed,
+		rows,
 		preInstallResponses,
 		seedAttempts,
 		seedAborts,
@@ -2041,6 +2044,126 @@ describe("connection-owned parent spawn admission", () => {
 			).toMatchObject({ relation });
 		} finally {
 			await reopened.dispose();
+		}
+	});
+
+	it("withholds spawn relation evidence from ambiguous or root-mismatched same-id rows", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn("relation-root-fence");
+			const child = f.rows.find(row => row.sessionId === f.childId)!;
+			const relationFor = async () => {
+				const response = await f.broker.handleRequest("session.list", {});
+				if (!response.ok) throw new Error("session.list failed");
+				const result = response.result as {
+					sessions: Array<{ sessionId: string; spawnRelation?: unknown }>;
+				};
+				return result.sessions.find(row => row.sessionId === f.childId)?.spawnRelation;
+			};
+			expect(await relationFor()).toMatchObject({ childSessionId: f.childId });
+			child.ambiguous = true;
+			expect(await relationFor()).toBeUndefined();
+			child.ambiguous = false;
+			const locator = child.locator;
+			child.locator = { ...locator, stateRoot: path.join(f.root, "unrelated-state-root") };
+			expect(await relationFor()).toBeUndefined();
+			child.locator = locator;
+			expect(await relationFor()).toBeDefined();
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reserves an explicit parent spawn worktree against other launch reservations", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const planned = planLaunchWorktree(f.cwd, { enabled: true, detached: false, name: "reserved-path" });
+		if (!planned.enabled) throw new Error("expected worktree plan");
+		let held: Awaited<ReturnType<typeof reserveLaunchWorktree>> = null;
+		try {
+			held = await reserveLaunchWorktree(f.root, planned.worktreePath);
+			expect(held).not.toBeNull();
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "blocked shared worktree", cwd: f.cwd, worktree: { name: "reserved-path" } },
+					{ idempotencyKey: "worktree-reserved-path" },
+				),
+			).rejects.toMatchObject({ code: "worktree_in_use" });
+			expect(f.counts.launches).toBe(0);
+			await held!.release();
+			held = null;
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "allowed shared worktree", cwd: f.cwd, worktree: { name: "reserved-path" } },
+					{ idempotencyKey: "worktree-reserved-path" },
+				),
+			).resolves.toMatchObject({ ok: true });
+			const released = await reserveLaunchWorktree(f.root, planned.worktreePath);
+			expect(released).not.toBeNull();
+			await released!.release();
+		} finally {
+			await held?.release();
+			await f.dispose();
+		}
+	});
+
+	it("keeps a prepared worktree claim unresolved when runtime reconciliation cannot prove cleanup", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-cleanup-guard-"));
+		const cwd = path.join(root, "workspace");
+		await fs.mkdir(cwd, { recursive: true });
+		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\n");
+		await Bun.write(path.join(cwd, "README.md"), "fixture\n");
+		for (const args of [
+			["init", "-q", "-b", "main"],
+			["add", ".gitignore", "README.md"],
+			["commit", "-q", "-m", "init"],
+		]) {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: {
+					...process.env,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.invalid",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.invalid",
+				},
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		}
+		const planned = planLaunchWorktree(cwd, { enabled: true, detached: false, name: "cleanup-unproven" });
+		if (!planned.enabled) throw new Error("expected worktree plan");
+		await fs.mkdir(planned.worktreePath, { recursive: true });
+		await Bun.write(path.join(planned.worktreePath, "user-notes.txt"), "keep");
+		const identity = await deriveIdempotencyIdentity(root, "subsession.spawn", "parent-session:prepared-cleanup");
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		await store.claimOrJoin(identity, "d".repeat(64), "d".repeat(64), "parent-session", {
+			version: 1,
+			repoRoot: path.resolve(planned.repoRoot),
+			worktreePath: path.resolve(planned.worktreePath),
+			detached: planned.detached,
+			baseRef: planned.baseRef,
+			...(planned.branchName ? { branchName: planned.branchName } : {}),
+			existedBefore: false,
+			branchExistedBefore: false,
+			ownershipProof: "cleanup-unproven-proof",
+		});
+		const f = await fixture("supported", false, root);
+		try {
+			const response = await f.owner.global(
+				"subsession.spawn.reconcile",
+				{ cwd: f.cwd },
+				{ idempotencyKey: "prepared-cleanup" },
+			);
+			expect(response).toMatchObject({ ok: true, result: { status: "uncertain" } });
+			expect((await f.store()).claims().find(claim => claim.lifecycleIdentity === identity)?.state).toBe("prepared");
+			await expect(Bun.file(path.join(planned.worktreePath, "user-notes.txt")).text()).resolves.toBe("keep");
+		} finally {
+			await f.dispose();
 		}
 	});
 
