@@ -2393,18 +2393,13 @@ export class Settings implements NotificationSettingsReader {
 	 * Set a model role (helper for modelRoles record).
 	 */
 	setModelRole(role: ModelRole | string, modelId: ModelSelectorValue): void {
-		const runtimeOverrides = getByPath(this.#overrides, ["modelRoles"]);
-		const updateRuntimeOverride =
-			!!runtimeOverrides &&
-			typeof runtimeOverrides === "object" &&
-			!Array.isArray(runtimeOverrides) &&
-			Object.hasOwn(runtimeOverrides, role);
-
+		const previousToken = this.getOverrideEntryRevision("modelRoles", role);
 		this.setGlobalModelRole(role, modelId);
 
-		if (updateRuntimeOverride) {
-			this.override("modelRoles", { ...shallowModelSelectorRecord(runtimeOverrides), [role]: modelId });
-		}
+		if (this.getOverrideEntryRevision("modelRoles", role) !== previousToken) return;
+		if (!hasOwnModelRole(this.#overrides, role)) return;
+		const current = shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"]));
+		this.override("modelRoles", { ...current, [role]: modelId }, Symbol(), { claimedKeys: [role] });
 	}
 
 	setGlobalModelRole(role: ModelRole | string, modelId: ModelSelectorValue | undefined): void {
@@ -2539,8 +2534,10 @@ export class Settings implements NotificationSettingsReader {
 	 */
 	overrideModelRoles(roles: Readonly<Record<string, ModelSelectorValue>>): void {
 		const next = shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"]));
+		const claimedKeys: string[] = [];
 		for (const [role, modelId] of Object.entries(roles)) {
 			if (modelId) {
+				claimedKeys.push(role);
 				Object.defineProperty(next, role, {
 					value: Array.isArray(modelId) ? [...modelId] : modelId,
 					writable: true,
@@ -2549,7 +2546,7 @@ export class Settings implements NotificationSettingsReader {
 				});
 			}
 		}
-		this.override("modelRoles", next);
+		this.override("modelRoles", next, Symbol(), { claimedKeys });
 	}
 
 	/**

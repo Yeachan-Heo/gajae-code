@@ -2489,6 +2489,30 @@ describe("model profile activation", () => {
 		);
 	});
 
+	test("model role writes claim only selected keys and leave profile siblings removable on reset", async () => {
+		const { settings, session, dispose } = controlProfileFixture();
+		try {
+			const roles = { default: "provider-a/default", plan: "provider-a/plan", critic: "provider-a/critic" };
+			const installed = settings.override("modelRoles", roles).entryRevisions;
+			session.noteProfileInstalledOverrides(Object.keys(roles), [], undefined);
+
+			settings.overrideModelRoles({ critic: "provider-c/architect" });
+			const critic = settings.getOverrideEntryRevision("modelRoles", "critic");
+			expect(critic).not.toBe(installed.get("critic"));
+			expect(settings.getOverrideEntryRevision("modelRoles", "plan")).toBe(installed.get("plan"));
+			settings.setModelRole("plan", roles.plan);
+			expect(settings.getOverrideEntryRevision("modelRoles", "plan")).not.toBe(installed.get("plan"));
+			expect(settings.getOverrideEntryRevision("modelRoles", "default")).toBe(installed.get("default"));
+			expect(settings.getOverrideEntryRevision("modelRoles", "critic")).toBe(critic);
+
+			session.clearSessionOnlyModelProfileState();
+			expect(settings.getOverride("modelRoles")).toEqual({ plan: roles.plan, critic: "provider-c/architect" });
+			expect(settings.getGlobal("modelRoles")).toEqual({ plan: roles.plan });
+		} finally {
+			await dispose();
+		}
+	});
+
 	test("setAgentModelOverride preserves sibling runtime override ownership tokens", () => {
 		const settings = Settings.isolated();
 		const plannerToken = Symbol("planner");
