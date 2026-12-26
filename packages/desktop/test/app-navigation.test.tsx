@@ -242,9 +242,16 @@ const twelveByActivity = (): ActivityRow[] => Array.from({ length: 12 }, (_, i) 
 
 const SIDEBAR_WIDTH = 264;
 
-/** Waits until no CSS animation or transition is still running in the document. */
+/** Waits until no CSS animation or transition is still running in the document, except the running loader. */
 async function waitForAnimations(page: Page): Promise<void> {
-	await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"), { polling: "raf" });
+	await page.waitForFunction(() => {
+		const isLoaderTurn = (animation: Animation) => {
+			if (!(animation instanceof CSSAnimation) || animation.animationName !== "desktop-loader-turn") return false;
+			const effect = animation.effect;
+			return effect instanceof KeyframeEffect && effect.target?.matches("svg.lucide-loader-circle") === true;
+		};
+		return document.getAnimations().every(animation => animation.playState !== "running" || isLoaderTurn(animation));
+	}, { polling: "raf" });
 }
 
 /** Lets layout and the sidebar's transform transition settle before reading geometry. */
@@ -261,7 +268,12 @@ async function waitForSidebarSlide(page: Page, hidden: boolean): Promise<void> {
 		const rect = node.getBoundingClientRect();
 		const expectedX = hidden ? -width : 0;
 		if (Math.abs(rect.left - expectedX) > 0.01 || Math.abs(rect.width - width) > 0.01) return false;
-		return node.getAnimations().every(animation => animation.playState !== "running");
+		const isLoaderTurn = (animation: Animation) => {
+			if (!(animation instanceof CSSAnimation) || animation.animationName !== "desktop-loader-turn") return false;
+			const effect = animation.effect;
+			return effect instanceof KeyframeEffect && effect.target?.matches("svg.lucide-loader-circle") === true;
+		};
+		return node.getAnimations().every(animation => animation.playState !== "running" || isLoaderTurn(animation));
 	}, { polling: "raf" }, { hidden, width: SIDEBAR_WIDTH });
 }
 
@@ -1472,6 +1484,65 @@ suite("mounted desktop navigation", () => {
 			await page.click('.project-group:first-child .session-select', { button: "right" });
 			await page.waitForSelector('.context-menu');
 			expect(await page.$eval('.context-menu', node => node.textContent)).not.toContain("Move conversation");
+		} finally { await context.close(); }
+	}, 30000);
+
+	test("running loader turns unless reduced motion is requested", async () => {
+		const { context, page } = await fixture();
+		const loader = '.session-select[title="Middle conversation · Working"] .session-state.running svg.lucide-loader-circle';
+		try {
+			await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "no-preference" }]);
+			await page.waitForSelector(loader);
+			await page.waitForFunction(selector => {
+				const node = document.querySelector(selector);
+				return node !== null && getComputedStyle(node).transform !== "none";
+			}, { polling: "raf", timeout: 2000 }, loader);
+			const running = await page.$eval(loader, node => {
+				const style = getComputedStyle(node);
+				const animation = node.getAnimations().find(animation =>
+					(animation as CSSAnimation).animationName === "desktop-loader-turn",
+				) as CSSAnimation | undefined;
+				const duration = style.animationDuration;
+				return {
+					animationName: style.animationName,
+					durationMs: duration.endsWith("ms") ? Number.parseFloat(duration) : Number.parseFloat(duration) * 1000,
+					timing: style.animationTimingFunction,
+					iterations: style.animationIterationCount,
+					playState: animation?.playState ?? null,
+					transform: style.transform,
+				};
+			});
+			expect(running).toMatchObject({
+				animationName: "desktop-loader-turn",
+				durationMs: 900,
+				timing: "linear",
+				iterations: "infinite",
+				playState: "running",
+			});
+			expect(running.transform).not.toBe("none");
+			// The running loader is the only endless animation, so layout settling must ignore just it.
+			await waitForAnimations(page);
+			await page.waitForFunction(({ loader, transform }) => {
+				const node = document.querySelector(loader);
+				return node !== null && getComputedStyle(node).transform !== transform;
+			}, { polling: "raf", timeout: 2000 }, { loader, transform: running.transform });
+
+			await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
+			await page.waitForFunction(selector => {
+				const node = document.querySelector(selector);
+				return node !== null
+					&& getComputedStyle(node).animationName === "none"
+					&& node.getAnimations().length === 0;
+			}, { polling: "raf" }, loader);
+			const reduced = await page.$eval(loader, node => ({
+				animationName: getComputedStyle(node).animationName,
+				animations: node.getAnimations().length,
+				transform: getComputedStyle(node).transform,
+			}));
+			expect(reduced).toMatchObject({ animationName: "none", animations: 0 });
+			await Bun.sleep(120);
+			expect(await page.$eval(loader, node => getComputedStyle(node).transform)).toBe(reduced.transform);
+			expect(await page.$(".session-state.running")).not.toBeNull();
 		} finally { await context.close(); }
 	}, 30000);
 

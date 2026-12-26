@@ -736,6 +736,12 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
 	.model-controls > .model-trigger { width: 100%; }
 }
+@keyframes desktop-loader-turn {
+	to { transform: rotate(1turn); }
+}
+@media (prefers-reduced-motion: no-preference) {
+	svg.lucide-loader-circle { animation: desktop-loader-turn 900ms linear infinite; transform-origin: center; }
+}
 @media (prefers-reduced-motion: reduce) {
 	*, *::before, *::after { transition: none !important; animation: none !important; scroll-behavior: auto !important; }
 }

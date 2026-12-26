@@ -104,11 +104,16 @@ async function withDiagnosticTimeout<T>(label: string, promise: Promise<T>, ms =
 	}
 }
 
-/** Waits until animations finish and the visible layout geometry stops changing. */
+/** Waits until animations other than the running loader finish and the visible layout geometry stops changing. */
 async function waitForUiSettled(page: Page, timeout = DIAGNOSTIC_TIMEOUT_MS - 500): Promise<void> {
 	await page.evaluate((timeout: number) => new Promise<void>((resolve, reject) => {
 		const started = performance.now();
 		let previous = "";
+		const isLoaderTurn = (animation: Animation) => {
+			if (!(animation instanceof CSSAnimation) || animation.animationName !== "desktop-loader-turn") return false;
+			const effect = animation.effect;
+			return effect instanceof KeyframeEffect && effect.target?.matches("svg.lucide-loader-circle") === true;
+		};
 		const check = () => {
 			const snapshot = [".desktop-sidebar", ".sidebar-slot", ".session-work-card", ".session-work-panel", ".conversation", ".composer"]
 				.map(selector => {
@@ -118,7 +123,7 @@ async function waitForUiSettled(page: Page, timeout = DIAGNOSTIC_TIMEOUT_MS - 50
 					return `${selector}:${rect.left},${rect.top},${rect.width},${rect.height},${node.scrollTop}`;
 				})
 				.join("|");
-			const settled = document.getAnimations().every(animation => animation.playState !== "running");
+			const settled = document.getAnimations().every(animation => animation.playState !== "running" || isLoaderTurn(animation));
 			if (settled && snapshot === previous) {
 				resolve();
 				return;
