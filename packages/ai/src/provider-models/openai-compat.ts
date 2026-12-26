@@ -2327,7 +2327,7 @@ export const GITHUB_COPILOT_REVIEWED_REASONING_MODELS = {
 interface CopilotAdvertisedCapability {
 	api: Api;
 	advertisedEndpoints: boolean;
-	advertisedReasoning: boolean;
+	overrideReasoning: boolean;
 	reasoningSupported: boolean;
 	efforts: Effort[];
 	supportsOff: boolean;
@@ -2344,6 +2344,7 @@ const COPILOT_EFFORT_VALUES: ReadonlyMap<string, Effort> = new Map([
 ]);
 
 const COPILOT_ANTHROPIC_COMPAT_KEYS = new Set([
+	"toolChoiceSupport",
 	"disableStrictTools",
 	"disableAdaptiveThinking",
 	"supportsEagerToolInputStreaming",
@@ -2434,7 +2435,9 @@ function resolveCopilotEntryCapability(
 	return {
 		api,
 		advertisedEndpoints: advertisedApi !== undefined,
-		advertisedReasoning: reasoning !== undefined,
+		// Reviewed levels require live confirmation. Older models (e.g. GPT-5.4 mini)
+		// retain their bundled policy on limits-only rows without an effort field.
+		overrideReasoning: reasoning !== undefined || Object.hasOwn(GITHUB_COPILOT_REVIEWED_REASONING_MODELS, modelId),
 		reasoningSupported,
 		efforts,
 		supportsOff: reasoning !== undefined && reasoningSupported && reasoning.supportsOff,
@@ -2484,13 +2487,24 @@ function buildCopilotCompat(
 	if (api === "openai-completions") {
 		base.supportsStore = false;
 		base.supportsDeveloperRole = false;
-		base.supportsReasoningEffort = capability.advertisedReasoning
-			? capability.reasoningSupported
-			: base.supportsReasoningEffort === true;
-	} else if (capability.advertisedReasoning) {
-		base.supportsReasoningEffort = capability.reasoningSupported;
+		base.supportsReasoningEffort = base.supportsReasoningEffort === true;
 	}
+	if (capability.overrideReasoning) base.supportsReasoningEffort = capability.reasoningSupported;
 	return Object.keys(base).length > 0 ? (base as Model<Api>["compat"]) : undefined;
+}
+
+function applyCopilotReasoning(model: Model<Api>, capability: CopilotAdvertisedCapability): void {
+	if (capability.overrideReasoning) {
+		model.reasoning = capability.reasoningSupported;
+		if (model.reasoning) {
+			model.thinking = buildCopilotThinking(model.api, model.id, capability.efforts, capability.supportsOff);
+		} else {
+			delete model.thinking;
+		}
+	}
+	const compat = buildCopilotCompat(model.api, model.compat, capability);
+	if (compat) (model as { compat?: unknown }).compat = compat;
+	else delete (model as { compat?: unknown }).compat;
 }
 
 /** Apply the reviewed Copilot capabilities to bundled catalog rows during generation. */
@@ -2501,18 +2515,7 @@ export function applyReviewedGithubCopilotCapabilities(models: Model[]): void {
 		if (!spec) continue;
 		const capability = resolveCopilotEntryCapability(model.id, spec as OpenAICompatibleModelRecord);
 		model.api = capability.api;
-		if (capability.advertisedReasoning) {
-			if (capability.reasoningSupported) {
-				model.reasoning = true;
-				model.thinking = buildCopilotThinking(capability.api, model.id, capability.efforts, capability.supportsOff);
-			} else {
-				model.reasoning = false;
-				delete model.thinking;
-			}
-		}
-		const compat = buildCopilotCompat(capability.api, model.compat, capability);
-		if (compat) (model as { compat?: unknown }).compat = compat;
-		else delete (model as { compat?: unknown }).compat;
+		applyCopilotReasoning(model, capability);
 	}
 }
 
@@ -2619,26 +2622,10 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 									maxTokens,
 									headers: { ...OPENCODE_HEADERS },
 								};
-						if (capability.advertisedReasoning) {
-							if (capability.reasoningSupported) {
-								model.reasoning = true;
-								model.thinking = buildCopilotThinking(
-									api,
-									defaults.id,
-									capability.efforts,
-									capability.supportsOff,
-								);
-							} else {
-								model.reasoning = false;
-								delete model.thinking;
-							}
-						}
-						if (capability.advertisedEndpoints || capability.advertisedReasoning) {
+						applyCopilotReasoning(model, capability);
+						if (capability.advertisedEndpoints || capability.overrideReasoning) {
 							model.advertisedCapabilities = true;
 						}
-						const compat = buildCopilotCompat(api, model.compat, capability);
-						if (compat) (model as { compat?: unknown }).compat = compat;
-						else delete (model as { compat?: unknown }).compat;
 						return model;
 					},
 				}),

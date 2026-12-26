@@ -251,6 +251,32 @@ describe("GitHub Copilot advertised capabilities", () => {
 		}
 	});
 
+	it("does not inherit bundled levels when a live Copilot row omits effort support", async () => {
+		const models = await discoverCopilotModels([
+			{ id: "gpt-6-astra", supported_endpoints: ["/responses"], capabilities: { supports: {} } },
+			{ id: "gpt-6-luna" },
+			{ id: "claude-fable-5.1", supported_endpoints: ["/v1/messages"] },
+		]);
+		expect(models).toHaveLength(3);
+		for (const model of models) {
+			expect(model.advertisedCapabilities).toBe(true);
+			expect(model.reasoning).toBe(false);
+			expect(model.thinking).toBeUndefined();
+			expect(getSupportedEfforts(model)).toEqual([]);
+			if (model.api === "anthropic-messages") continue;
+			expect(model.compat).toMatchObject({ supportsReasoningEffort: false });
+			const payload = await captureResponsesPayload(model, { reasoning: Effort.High }, model.id);
+			expect(payload.reasoning).toBeUndefined();
+		}
+	});
+
+	it("preserves automatic tool choice in the raw Fable catalog and discovery", async () => {
+		const catalog = await Bun.file(new URL("../src/models.json", import.meta.url)).json();
+		expect(catalog["github-copilot"]["claude-fable-5.1"].compat).toMatchObject({ toolChoiceSupport: "auto" });
+		const fable = modelById(await discoverCopilotModels(LIVE_ROWS), "claude-fable-5.1");
+		expect(fable.compat).toMatchObject({ toolChoiceSupport: "auto" });
+	});
+
 	it("keeps the seven bundled rows aligned with reviewed live capabilities", () => {
 		const expected = new Map<string, { api: Model["api"]; levels: Effort[]; supportsOff: boolean }>([
 			[

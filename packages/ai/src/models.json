@@ -16242,6 +16242,9 @@
           "max"
         ],
         "supportsOff": false
+      },
+      "compat": {
+        "toolChoiceSupport": "auto"
       }
     },
     "claude-fable-5.2": {
