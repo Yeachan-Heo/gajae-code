@@ -127,15 +127,17 @@ fn after_staging() {
 
 #[cfg(windows)]
 struct ReplacementPolicy {
-	readonly: bool,
-	target:   crate::path_identity::WindowsReplaceTarget,
+	readonly:  bool,
+	encrypted: bool,
+	target:    crate::path_identity::WindowsReplaceTarget,
 }
 
 #[cfg(windows)]
 impl ReplacementPolicy {
 	fn capture(target: crate::path_identity::WindowsReplaceTarget) -> std::io::Result<Self> {
 		let readonly = target.readonly()?;
-		Ok(Self { readonly, target })
+		let encrypted = target.encrypted()?;
+		Ok(Self { readonly, encrypted, target })
 	}
 }
 
@@ -143,6 +145,7 @@ impl ReplacementPolicy {
 fn create_replacement_file(
 	path: &Path,
 	copy_full_sacl: bool,
+	encrypted: bool,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
 	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 	let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -155,7 +158,11 @@ fn create_replacement_file(
 		// descriptor and deny concurrent opens, so an inheritable parent read ACE
 		// cannot grant another principal a handle before the restrictive DACL is
 		// installed.
-		match crate::path_identity::create_owner_only_file_exclusive(&candidate, copy_full_sacl) {
+		match crate::path_identity::create_owner_only_file_exclusive(
+			&candidate,
+			copy_full_sacl,
+			encrypted,
+		) {
 			Ok(file) => return Ok((candidate, file)),
 			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(err) => return Err(err),
@@ -235,11 +242,25 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 	let policy = ReplacementPolicy::capture(target_handle)?;
 	#[cfg(test)]
 	after_write_link_check();
-	let (temp_path, mut temp_file) = create_replacement_file(target, copy_full_sacl)?;
+	let (temp_path, mut temp_file) =
+		create_replacement_file(target, copy_full_sacl, policy.encrypted)?;
+	let temp_name = temp_path
+		.file_name()
+		.ok_or_else(|| std::io::Error::other("staging file has no name"))?
+		.to_os_string();
 	let write_result = (|| -> std::io::Result<()> {
+		if crate::path_identity::file_is_encrypted(&temp_file)? != policy.encrypted {
+			return Err(std::io::Error::new(
+				std::io::ErrorKind::PermissionDenied,
+				"cannot preserve file encryption state",
+			));
+		}
 		apply_replacement_policy(&temp_file, &policy, copy_full_sacl)?;
 		std::io::Write::write_all(&mut temp_file, content.as_bytes())?;
 		temp_file.sync_all()?;
+		policy
+			.target
+			.copy_named_streams_to(&temp_file, &temp_name)?;
 		finalize_replacement_policy(&temp_file, &policy)?;
 		Ok(())
 	})();
@@ -1869,6 +1890,80 @@ mod tests {
 		assert_eq!(fs::metadata(&child).expect("metadata").permissions().mode() & 0o777, 0o600);
 	}
 
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn replacement_preserves_quarantine_xattr() {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt};
+		const NAME: &[u8] = b"com.apple.quarantine\0";
+		const VALUE: &[u8] = b"0081;00000000;Safari;";
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		let path = CString::new(source.as_os_str().as_bytes()).expect("source path");
+		let name = CString::new("com.apple.quarantine").expect("quarantine name");
+		// SAFETY: path/name are NUL-terminated and value is readable for its size.
+		if unsafe {
+			libc::setxattr(path.as_ptr(), name.as_ptr(), VALUE.as_ptr().cast(), VALUE.len(), 0, 0)
+		} != 0
+		{
+			return;
+		}
+		write_source_file(&source, "const b = 2;\n", true).expect("replace quarantined source");
+		let mut value = vec![0u8; VALUE.len()];
+		// SAFETY: path/name are NUL-terminated and value is writable for its size.
+		let read = unsafe {
+			libc::getxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len(), 0, 0)
+		};
+		assert_eq!(read, VALUE.len() as isize, "replacement must retain com.apple.quarantine");
+		assert_eq!(value.as_slice(), VALUE);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_replacement_preserves_named_data_streams() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		let mut stream_os = source.as_os_str().to_os_string();
+		stream_os.push(":Zone.Identifier");
+		let stream = PathBuf::from(stream_os);
+		let payload = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+		fs::write(&stream, payload).expect("write named stream");
+
+		write_source_file(&source, "const b = 2;\n", true).expect("replace source");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const b = 2;\n");
+		assert_eq!(
+			fs::read(&stream).expect("read retained named stream"),
+			payload,
+			"replacement must retain named data streams"
+		);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_replacement_preserves_efs_encryption() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		if !crate::path_identity::encrypt_file_for_test(&source) {
+			return;
+		}
+		let before = crate::path_identity::file_is_encrypted(
+			&fs::File::open(&source).expect("open encrypted source"),
+		)
+		.expect("read source encryption state");
+		if !before {
+			return;
+		}
+		write_source_file(&source, "const b = 2;\n", true).expect("replace encrypted source");
+		let after = crate::path_identity::file_is_encrypted(
+			&fs::File::open(&source).expect("open replaced source"),
+		)
+		.expect("read replaced encryption state");
+		assert!(after, "replacement must preserve EFS encryption");
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const b = 2;\n");
+	}
+
 	#[cfg(windows)]
 	#[test]
 	fn windows_replacement_refuses_a_destination_replaced_while_staging() {
@@ -1951,7 +2046,7 @@ mod tests {
 		]);
 
 		let (temp_path, staging) =
-			create_replacement_file(&source, false).expect("create staging file");
+			create_replacement_file(&source, false, false).expect("create staging file");
 		assert!(
 			crate::path_identity::verify_owner_only_file_handle(staging.as_raw_handle(), "file"),
 			"staging file must be owner-only before any rewritten bytes are written"

@@ -19,6 +19,109 @@ impl Drop for MacAcl {
 }
 
 #[cfg(target_os = "macos")]
+const MAC_ACL_XATTR: &[u8] = b"com.apple.system.Security";
+
+// The compression descriptor describes the original data fork; copying it onto
+// a freshly written uncompressed payload would corrupt the file.
+#[cfg(target_os = "macos")]
+const MAC_COMPRESSION_XATTR: &[u8] = b"com.apple.decmpfs";
+
+#[cfg(target_os = "macos")]
+struct MacXattr {
+	name:  Vec<u8>,
+	value: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+fn read_fd_xattr(fd: libc::c_int, name: &[u8]) -> io::Result<Option<Vec<u8>>> {
+	// SAFETY: fd is live and name is NUL-terminated; a null zero-length buffer is
+	// a size query.
+	let size = unsafe { libc::fgetxattr(fd, name.as_ptr().cast(), std::ptr::null_mut(), 0, 0, 0) };
+	if size < 0 {
+		let err = io::Error::last_os_error();
+		return match err.raw_os_error() {
+			Some(libc::ENOATTR | libc::ENODATA | libc::ENOTSUP) => Ok(None),
+			_ => Err(err),
+		};
+	}
+	let mut value =
+		vec![
+			0u8;
+			usize::try_from(size)
+				.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "xattr value is too large"))?
+		];
+	if value.is_empty() {
+		return Ok(Some(value));
+	}
+	// SAFETY: fd is live, name is NUL-terminated, and value is writable for its
+	// full length.
+	let read = unsafe {
+		libc::fgetxattr(fd, name.as_ptr().cast(), value.as_mut_ptr().cast(), value.len(), 0, 0)
+	};
+	if read < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	if read as usize != value.len() {
+		return Err(io::Error::other("extended attribute changed while reading"));
+	}
+	Ok(Some(value))
+}
+
+#[cfg(target_os = "macos")]
+fn capture_mac_xattrs(fd: libc::c_int) -> io::Result<Vec<MacXattr>> {
+	for _ in 0..4 {
+		// SAFETY: fd is live; a null zero-length buffer is a size query.
+		let size = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
+		if size < 0 {
+			let err = io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENOTSUP) => Ok(Vec::new()),
+				_ => Err(err),
+			};
+		}
+		if size == 0 {
+			return Ok(Vec::new());
+		}
+		let mut names = vec![
+			0u8;
+			usize::try_from(size).map_err(|_| {
+				io::Error::new(io::ErrorKind::InvalidData, "extended attribute list is too large")
+			})?
+		];
+		// SAFETY: fd is live and names is writable for its full length.
+		let read = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0) };
+		if read < 0 {
+			let err = io::Error::last_os_error();
+			if err.raw_os_error() == Some(libc::ERANGE) {
+				continue;
+			}
+			return match err.raw_os_error() {
+				Some(libc::ENOTSUP) => Ok(Vec::new()),
+				_ => Err(err),
+			};
+		}
+		names.truncate(read as usize);
+		let mut xattrs = Vec::new();
+		for name in names
+			.split(|byte| *byte == 0)
+			.filter(|name| !name.is_empty())
+		{
+			if name == MAC_ACL_XATTR || name == MAC_COMPRESSION_XATTR {
+				continue;
+			}
+			let mut terminated = Vec::with_capacity(name.len() + 1);
+			terminated.extend_from_slice(name);
+			terminated.push(0);
+			let value = read_fd_xattr(fd, &terminated)?
+				.ok_or_else(|| io::Error::other("extended attribute disappeared while capturing"))?;
+			xattrs.push(MacXattr { name: terminated, value });
+		}
+		return Ok(xattrs);
+	}
+	Err(io::Error::other("extended attribute list changed while capturing"))
+}
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
 	fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
 	fn acl_init(count: libc::c_int) -> *mut libc::c_void;
@@ -40,6 +143,8 @@ pub struct FileAcl {
 	selinux: Option<Vec<u8>>,
 	#[cfg(target_os = "macos")]
 	acl:     Option<MacAcl>,
+	#[cfg(target_os = "macos")]
+	xattrs:  Vec<MacXattr>,
 }
 
 #[cfg(target_os = "linux")]
@@ -102,11 +207,13 @@ impl FileAcl {
 		if acl.is_null() {
 			let err = io::Error::last_os_error();
 			return match err.raw_os_error() {
-				Some(libc::ENOENT | libc::ENOTSUP) => Ok(Self { acl: None }),
+				Some(libc::ENOENT | libc::ENOTSUP) => {
+					Ok(Self { acl: None, xattrs: capture_mac_xattrs(fd)? })
+				},
 				_ => Err(err),
 			};
 		}
-		Ok(Self { acl: Some(MacAcl(acl)) })
+		Ok(Self { acl: Some(MacAcl(acl)), xattrs: capture_mac_xattrs(fd)? })
 	}
 
 	/// Capture the ACL of the open file `fd`.
@@ -118,7 +225,7 @@ impl FileAcl {
 	/// Remove every ACL entry from the open file `fd`.
 	#[cfg(target_os = "macos")]
 	pub fn clear(fd: libc::c_int) -> io::Result<()> {
-		Self { acl: None }.apply(fd)
+		Self { acl: None, xattrs: Vec::new() }.apply(fd)
 	}
 
 	/// Install this ACL on the open file `fd`, replacing the one it has.
@@ -177,7 +284,31 @@ impl FileAcl {
 			// Without an ACL to restore, a volume that has none is already right.
 			Some(err) if self.acl.is_some() || err.raw_os_error() != Some(libc::ENOTSUP) => Err(err),
 			_ => Ok(()),
+		}?;
+		for xattr in &self.xattrs {
+			let current = read_fd_xattr(fd, &xattr.name)?;
+			if current.as_deref() != Some(xattr.value.as_slice()) {
+				// SAFETY: fd is live, name is NUL-terminated, and value is readable for
+				// its full length.
+				if unsafe {
+					libc::fsetxattr(
+						fd,
+						xattr.name.as_ptr().cast(),
+						xattr.value.as_ptr().cast(),
+						xattr.value.len(),
+						0,
+						0,
+					)
+				} != 0
+				{
+					return Err(io::Error::last_os_error());
+				}
+			}
+			if read_fd_xattr(fd, &xattr.name)?.as_deref() != Some(xattr.value.as_slice()) {
+				return Err(io::Error::other("extended attribute was not retained"));
+			}
 		}
+		Ok(())
 	}
 
 	/// Install this ACL on the open file `fd`, replacing the one it has.
