@@ -3859,11 +3859,15 @@ export class DesktopHost {
 			onRunAccepted: (handle: AttemptRunHandle) => void;
 		} = {
 			onRunAccepted: handle => {
+				const firstRun = run.started === undefined;
 				run.started = handle;
 				promptScope ??= scopeKey(handle.scope);
 				// Revision admission advances lifecycle generation before starting its turn.
 				if (editEntryId !== undefined) completeTask = this.#localTaskCompletion(live);
 				live.scopeOwners.set(scopeKey(handle.scope), { id, order: 0 });
+				// A Stop can still refuse this prompt after its accepted journal write;
+				// only the run actually starting replaces the previous failed turn.
+				if (firstRun) this.#clearSessionError(live);
 			},
 			onPreflightAcceptCommit: async () => {
 				try {
@@ -3873,7 +3877,6 @@ export class DesktopHost {
 					throw error;
 				}
 				accepted = true;
-				this.#clearSessionError(live);
 				this.#startAutoTitle(live, text);
 			},
 		};
@@ -5763,7 +5766,6 @@ export class DesktopHost {
 							throw error;
 						}
 						accepted = true;
-						this.#clearSessionError(live);
 						this.#startAutoTitle(live, text);
 					},
 				};
@@ -5824,6 +5826,8 @@ export class DesktopHost {
 				};
 				const tracked: TrackedQueuedInput = { dto, submission, deliveryId: request.id };
 				live.queued.set(dto.id, tracked);
+				// The SDK accepted the queue registration; a refused preflight never reaches here.
+				this.#clearSessionError(live);
 				const settle = (execution?: DesktopQueuedInput["execution"]) => {
 					const tracked = live.queued.get(dto.id);
 					if (!tracked) return;

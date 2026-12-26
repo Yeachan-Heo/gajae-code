@@ -112,27 +112,30 @@ describe("delivery journal", () => {
 		expect(restored.list()).toEqual([]);
 	});
 
-	test("directory sync failure after rename remains unknown across restart", async () => {
-		const dir = await directory();
-		const journal = new DeliveryJournal(dir);
-		await journal.initialize();
-		await journal.begin("id", "session");
-		const probe = await fs.open(path.join(dir, "probe"), "w");
-		const prototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
-		await probe.close();
-		const original = prototype.sync;
-		let calls = 0;
-		const sync = vi.spyOn(prototype, "sync").mockImplementation(function (this: typeof probe) {
-			if (++calls === 2) return Promise.reject(new Error("directory sync failed"));
-			return original.call(this);
-		});
-		await expect(journal.update("id", { disposition: "accepted" })).rejects.toThrow("directory sync failed");
-		expect(journal.list()).toContainEqual(expect.objectContaining({ id: "id", disposition: "unknown" }));
-		sync.mockRestore();
-		const restored = new DeliveryJournal(dir);
-		await restored.initialize();
-		expect(restored.list()).toContainEqual(expect.objectContaining({ id: "id", disposition: "unknown" }));
-	});
+	test.skipIf(process.platform === "win32")(
+		"directory sync failure after rename remains unknown across restart",
+		async () => {
+			const dir = await directory();
+			const journal = new DeliveryJournal(dir);
+			await journal.initialize();
+			await journal.begin("id", "session");
+			const probe = await fs.open(path.join(dir, "probe"), "w");
+			const prototype = Object.getPrototypeOf(probe) as { sync: () => Promise<void> };
+			await probe.close();
+			const original = prototype.sync;
+			let calls = 0;
+			const sync = vi.spyOn(prototype, "sync").mockImplementation(function (this: typeof probe) {
+				if (++calls === 2) return Promise.reject(new Error("directory sync failed"));
+				return original.call(this);
+			});
+			await expect(journal.update("id", { disposition: "accepted" })).rejects.toThrow("directory sync failed");
+			expect(journal.list()).toContainEqual(expect.objectContaining({ id: "id", disposition: "unknown" }));
+			sync.mockRestore();
+			const restored = new DeliveryJournal(dir);
+			await restored.initialize();
+			expect(restored.list()).toContainEqual(expect.objectContaining({ id: "id", disposition: "unknown" }));
+		},
+	);
 
 	test("Windows keeps file sync and atomic rename but skips the unsupported directory fsync", async () => {
 		const dir = await directory();

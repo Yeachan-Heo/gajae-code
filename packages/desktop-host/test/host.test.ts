@@ -2430,7 +2430,7 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(catalog.sessions.map(session => session.id)).toEqual([h.source.id]);
 	});
 
-	test("a failed-turn banner survives unrelated operations and pre-admission refusals, then clears on prompt acceptance", async () => {
+	test("a failed-turn banner survives unrelated operations and refused prompts, then clears when a replacement run starts", async () => {
 		const h = await launch();
 		const listeners = new Set<Parameters<typeof h.sdk.subscribe>[0]>();
 		const subscribe = h.sdk.subscribe.bind(h.sdk);
@@ -2448,14 +2448,15 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		const emit = (event: Parameters<Parameters<typeof h.sdk.subscribe>[0]>[0]) => {
 			for (const listener of [...listeners]) listener(event);
 		};
-		let mode: "fail" | "refuse" | "accept" = "fail";
+		let mode: "fail" | "refuse" | "commit-refuse" | "accept" = "fail";
 		const prompt = vi.spyOn(h.sdk, "prompt").mockImplementation(async (_text, options) => {
 			if (mode === "refuse") throw new Error("preflight refused");
 			await options?.onPreflightAcceptCommit?.();
-			if (mode === "accept") return;
-			const scope = { lineage: "main", generation: 0, attemptId: "failed-turn" } as const;
+			if (mode === "commit-refuse") throw new Error("stopped after preflight commit");
+			const scope = { lineage: "main", generation: 0, attemptId: `${mode}-turn` } as const;
 			const handle: AttemptRunHandle = { logicalRunId: 1, scope };
 			await options?.onRunAccepted?.(handle);
+			if (mode === "accept") return;
 			emit({
 				type: "agent_end",
 				scope,
@@ -2503,6 +2504,15 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		mode = "refuse";
 		await expect(h.call("prompt", { sessionId: h.source.id, text: "refused prompt" })).rejects.toThrow(
 			"preflight refused",
+		);
+		expect(await sessionState()).toMatchObject({
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: owner,
+		});
+		mode = "commit-refuse";
+		await expect(h.call("prompt", { sessionId: h.source.id, text: "stopped after commit" })).rejects.toThrow(
+			"stopped after preflight commit",
 		);
 		expect(await sessionState()).toMatchObject({
 			status: "error",

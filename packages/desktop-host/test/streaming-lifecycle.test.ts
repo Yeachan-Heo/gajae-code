@@ -513,6 +513,61 @@ describe("desktop streaming lifecycle", () => {
 		expect(state.sessions[0]?.errorOwner).toBeUndefined();
 	});
 
+	test("a Stop after preflight acceptance before the run preserves a previous failed-turn banner", async () => {
+		const { call, snapshot, session, sdk, control } = await launch();
+		const failed = call("prompt", { sessionId: session.id, text: "first failure" }, "first-failure");
+		await Promise.race([
+			control.started,
+			failed.then(() => {
+				throw new Error("Prompt settled before its controlled stream started");
+			}),
+		]);
+		control.finishTurn("", true);
+		await expect(failed).rejects.toThrow("Prompt failed");
+		let state = await snapshot();
+		expect(state.sessions[0]).toMatchObject({
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: "first-failure",
+		});
+		const held = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const update = DeliveryJournal.prototype.update;
+		vi.spyOn(DeliveryJournal.prototype, "update").mockImplementation(async function (
+			this: DeliveryJournal,
+			id,
+			changes,
+		) {
+			if (id === "stopped-after-commit" && changes.disposition === "accepted") {
+				held.resolve();
+				await release.promise;
+			}
+			return update.call(this, id, changes);
+		});
+		const abort = sdk.abort.bind(sdk);
+		const stopReached = Promise.withResolvers<void>();
+		vi.spyOn(sdk, "abort").mockImplementation(options => {
+			stopReached.resolve();
+			return abort(options);
+		});
+		const running = call("prompt", { sessionId: session.id, text: "keep this banner" }, "stopped-after-commit");
+		await held.promise;
+		const stopping = call("abort", { sessionId: session.id });
+		await stopReached.promise;
+		release.resolve();
+		await stopping;
+		expect(await running).toBeNull();
+		state = await snapshot();
+		expect(state.deliveries).toContainEqual(
+			expect.objectContaining({ id: "stopped-after-commit", disposition: "refused" }),
+		);
+		expect(state.sessions[0]).toMatchObject({
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: "first-failure",
+		});
+	});
+
 	test("closing the workspace during a run leaves the prompt outcome unknown", async () => {
 		const { call, snapshot, session, project, control } = await launch();
 		const running = call("prompt", { sessionId: session.id, text: "interrupted by close" }, "closed-run");
@@ -982,6 +1037,108 @@ describe("desktop streaming lifecycle", () => {
 			}),
 		);
 		expect(userTurns(sdk)).toEqual(["long task"]);
+	});
+
+	test("a Stop while a queued steer is being admitted preserves a previous failed-turn banner", async () => {
+		const { call, snapshot, session, sdk, control } = await launch();
+		const failed = call("prompt", { sessionId: session.id, text: "first failure" }, "first-failure");
+		await Promise.race([
+			control.started,
+			failed.then(() => {
+				throw new Error("Prompt settled before its controlled stream started");
+			}),
+		]);
+		control.finishTurn("", true);
+		await expect(failed).rejects.toThrow("Prompt failed");
+		let state = await snapshot();
+		expect(state.sessions[0]).toMatchObject({
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: "first-failure",
+		});
+		const background = sdk.prompt("background run");
+		void background.catch(() => {});
+		for (let i = 0; i < 200 && (control.prompts.length < 2 || !sdk.isStreaming); i++) await Bun.sleep(5);
+		expect(sdk.isStreaming).toBe(true);
+		const held = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const update = DeliveryJournal.prototype.update;
+		vi.spyOn(DeliveryJournal.prototype, "update").mockImplementation(async function (
+			this: DeliveryJournal,
+			id,
+			changes,
+		) {
+			if (id === "steer-in-preflight" && changes.disposition === "accepted") {
+				held.resolve();
+				await release.promise;
+			}
+			return update.call(this, id, changes);
+		});
+		const abort = sdk.abort.bind(sdk);
+		const stopReached = Promise.withResolvers<void>();
+		vi.spyOn(sdk, "abort").mockImplementation(options => {
+			stopReached.resolve();
+			return abort(options);
+		});
+		const steer = call(
+			"prompt",
+			{ sessionId: session.id, text: "typed before Stop", deliverAs: "steer" },
+			"steer-in-preflight",
+		);
+		await held.promise;
+		const stopping = call("abort", { sessionId: session.id });
+		await stopReached.promise;
+		release.resolve();
+		expect(await stopping).toBeNull();
+		expect(await steer).toBeNull();
+		await background.catch(() => {});
+		state = await snapshot();
+		expect(state.sessions[0]).toMatchObject({
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: "first-failure",
+		});
+		expect(state.deliveries).toContainEqual(
+			expect.objectContaining({
+				id: "steer-in-preflight",
+				disposition: "refused",
+				error: "Prompt stopped before it started",
+			}),
+		);
+	});
+
+	test("a registered queued steer clears the previous failed-turn banner", async () => {
+		const { call, snapshot, session, sdk, control } = await launch();
+		const failed = call("prompt", { sessionId: session.id, text: "first failure" }, "first-failure");
+		await Promise.race([
+			control.started,
+			failed.then(() => {
+				throw new Error("Prompt settled before its controlled stream started");
+			}),
+		]);
+		control.finishTurn("", true);
+		await expect(failed).rejects.toThrow("Prompt failed");
+		let state = await snapshot();
+		expect(state.sessions[0]).toMatchObject({
+			status: "error",
+			error: "Prompt failed",
+			errorOwner: "first-failure",
+		});
+		const background = sdk.prompt("background run");
+		void background.catch(() => {});
+		for (let i = 0; i < 200 && (control.prompts.length < 2 || !sdk.isStreaming); i++) await Bun.sleep(5);
+		expect(sdk.isStreaming).toBe(true);
+		const queued = await call<{ queued: boolean }>(
+			"prompt",
+			{ sessionId: session.id, text: "queued replacement", deliverAs: "steer" },
+			"queued-replacement",
+		);
+		expect(queued.queued).toBe(true);
+		state = await snapshot();
+		expect(state.sessions[0]?.error).toBeUndefined();
+		expect(state.sessions[0]?.errorOwner).toBeUndefined();
+		await call("abort", { sessionId: session.id });
+		await background.catch(() => {});
 	});
 
 	/** Holds the Host's first journal write for one delivery: the request has arrived but is not yet admitted. */
