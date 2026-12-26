@@ -330,7 +330,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
  * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
  */
-export const DAEMON_GENERATION = 249;
+export const DAEMON_GENERATION = 250;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
