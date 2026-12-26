@@ -1,4 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { wrapUntrustedContent } from "@gajae-code/coding-agent/session/messages";
@@ -8,6 +11,62 @@ import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-me
 const secret = "persistence-test-secret-value";
 const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix TAIL`);
 const image = { type: "image", data: "YWJj", mimeType: "image/png" } as const;
+
+test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"keeps cancellation and a bounded excerpt when the session directory denies publication",
+	async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-denied-spill-"));
+		const manager = SessionManager.create(process.cwd(), dir);
+		const abort = new AbortController();
+		const execute = vi.fn(async () => {
+			abort.abort();
+			return {
+				content: [{ type: "text", text: "output".repeat(4000) }],
+				isError: true,
+				details: { cancelled: true },
+			};
+		});
+		const tool = wrapToolWithMetaNotice({
+			name: "probe",
+			description: "",
+			parameters: {},
+			execute,
+		} as unknown as AgentTool);
+		try {
+			await manager.ensureOnDisk();
+			const root = manager.getArtifactsDir();
+			if (!root) throw new Error("missing artifact root");
+			await fs.mkdir(root, { recursive: true, mode: 0o700 });
+			// Deny traversal above the artifact directory, which the writer itself can secure.
+			await fs.chmod(dir, 0o000);
+			try {
+				await expect(fs.writeFile(path.join(root, "probe"), "denied")).rejects.toMatchObject({ code: "EACCES" });
+				const save = vi.spyOn(manager, "saveArtifact");
+				try {
+					const result = await tool.execute("call", {}, abort.signal, undefined, {
+						settings: Settings.isolated({ "tools.artifactSpillThreshold": 1, "tools.maxInlineResultBytes": 1 }),
+						sessionManager: createReadonlySessionManager(manager),
+					} as AgentToolContext);
+					expect(execute).toHaveBeenCalledTimes(1);
+					expect(save).toHaveBeenCalledTimes(1);
+					expect(result).toMatchObject({ isError: true, details: { cancelled: true } });
+					const block = result.content[0];
+					if (block.type !== "text") throw new Error("expected cancellation excerpt");
+					expect(block.text).toContain("Artifact storage failed");
+					expect(block.text).not.toContain("artifact://");
+					expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual(1024);
+				} finally {
+					save.mockRestore();
+				}
+			} finally {
+				await fs.chmod(dir, 0o700);
+			}
+		} finally {
+			await manager.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	},
+);
 
 for (const [path, name, cap] of [
 	["threshold", "probe", 0],

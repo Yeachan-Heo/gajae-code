@@ -524,6 +524,11 @@ describe("recursive deletion preflight (parser only)", () => {
 		}
 	});
 
+	it("treats unmatched brackets in command names as literal", () => {
+		expect(checkRecursiveDeletion('[ -n "$HOME" ] && printf ok', options).block).toBe(false);
+		expect(checkRecursiveDeletion('[ -n "$HOME" ] && rm -rf /home/agent', options).block).toBe(true);
+	});
+
 	it("fails closed for glob-expanded deletion options and find actions", () => {
 		for (const command of [
 			"rm --rec* /home/agent",
