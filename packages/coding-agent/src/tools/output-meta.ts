@@ -1220,6 +1220,29 @@ async function enforceInlineResultBackstop(
 	return inlineExcerpt(result, fullText, context?.settings, artifactId);
 }
 
+/** Merge overlapping matches in the original text, retaining only one cursor per matching secret. */
+function maskExcerptSecrets(text: string, secrets: readonly string[]): string {
+	const cursors = secrets
+		.filter(Boolean)
+		.map(secret => ({ secret, start: text.indexOf(secret) }))
+		.filter(match => match.start >= 0);
+	let masked = "";
+	let end = 0;
+	while (cursors.length > 0) {
+		let first = 0;
+		for (let i = 1; i < cursors.length; i++) {
+			if (cursors[i].start < cursors[first].start) first = i;
+		}
+		const match = cursors[first];
+		if (match.start >= end) masked += `${text.slice(end, match.start)}[REDACTED]`;
+		end = Math.max(end, match.start + match.secret.length);
+		// Restart one character later to include self-overlap (e.g. aba in ababa).
+		match.start = text.indexOf(match.secret, match.start + 1);
+		if (match.start < 0) cursors.splice(first, 1);
+	}
+	return end === 0 ? text : masked + text.slice(end);
+}
+
 // A missing ID here means the save threw, not that persistence was unavailable.
 function inlineExcerpt(
 	result: AgentToolResult,
@@ -1235,9 +1258,7 @@ function inlineExcerpt(
 	let maxInlineBytes = cap;
 	if (!artifactId) {
 		// Mask before cutting so a partial secret cannot bypass downstream redaction.
-		for (const secret of plainSecrets?.toSorted((a, b) => b.length - a.length) ?? []) {
-			fullText = fullText.replaceAll(secret, "[REDACTED]");
-		}
+		if (plainSecrets) fullText = maskExcerptSecrets(text, plainSecrets);
 		// Include the failure notice in the budget, even for a tail-only excerpt.
 		maxInlineBytes = Math.max(0, Math.min(cap || Infinity, headBytes + tailBytes) - 256);
 	}

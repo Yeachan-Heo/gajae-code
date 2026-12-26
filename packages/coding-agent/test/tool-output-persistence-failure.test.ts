@@ -6,7 +6,7 @@ import { createReadonlySessionManager, SessionManager } from "@gajae-code/coding
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 
 const secret = "persistence-test-secret-value";
-const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix TAIL`);
+const full = wrapUntrustedContent(`HEAD\n${"payload 한글\n".repeat(2000)}${secret}-sensitive-suffix-private-end TAIL`);
 const image = { type: "image", data: "YWJj", mimeType: "image/png" } as const;
 
 for (const [path, name, cap] of [
@@ -38,9 +38,11 @@ for (const [path, name, cap] of [
 				});
 				const previous = process.env.GJC_PERSISTENCE_TEST_SECRET;
 				const previousLong = process.env.GJC_PERSISTENCE_LONG_SECRET;
+				const previousCross = process.env.GJC_PERSISTENCE_CROSS_SECRET;
 				try {
 					process.env.GJC_PERSISTENCE_TEST_SECRET = secret;
 					process.env.GJC_PERSISTENCE_LONG_SECRET = `${secret}-sensitive-suffix`;
+					process.env.GJC_PERSISTENCE_CROSS_SECRET = "sensitive-suffix-private-end";
 					const result = await tool.execute("call", {}, undefined, undefined, {
 						settings: Settings.isolated({
 							"tools.artifactSpillThreshold": 1,
@@ -73,6 +75,8 @@ for (const [path, name, cap] of [
 					} else {
 						expect(Buffer.byteLength(block.text)).toBeLessThanOrEqual((cap || 2) * 1024);
 						expect(block.text).toContain("Artifact storage failed");
+						expect(block.text).toContain("[REDACTED] TAIL");
+						expect(block.text).not.toContain("private-end");
 						expect(result.details?.meta.truncation.artifactId).toBeUndefined();
 						expect(JSON.stringify(result)).not.toMatch(
 							/artifact:\/\/|private\/session|persistence-test-secret-value|sensitive-suffix/,
@@ -84,6 +88,8 @@ for (const [path, name, cap] of [
 					else process.env.GJC_PERSISTENCE_TEST_SECRET = previous;
 					if (previousLong === undefined) delete process.env.GJC_PERSISTENCE_LONG_SECRET;
 					else process.env.GJC_PERSISTENCE_LONG_SECRET = previousLong;
+					if (previousCross === undefined) delete process.env.GJC_PERSISTENCE_CROSS_SECRET;
+					else process.env.GJC_PERSISTENCE_CROSS_SECRET = previousCross;
 				}
 			});
 		}
