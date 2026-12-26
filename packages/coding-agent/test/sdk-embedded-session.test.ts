@@ -763,12 +763,10 @@ test("command discovery uses the factory-owned agent directory for initial load 
 	try {
 		const { manager } = stubManager({ cwd });
 		const stub = stubResult({ manager });
-		const embedded = await createEmbeddedAgentSession({
-			cwd,
-			agentDir,
-			storage: { manager },
-			createSession: async () => stub.result,
-		});
+		const input = { cwd, agentDir, storage: { manager }, createSession: async () => stub.result };
+		const opening = createEmbeddedAgentSession(input);
+		input.agentDir = ambientAgentDir;
+		const embedded = await opening;
 		const names = (call: number) =>
 			(stub.calls.setSlashCommands[call] as Array<{ name: string }>).map(command => command.name);
 		expect(names(0)).toContain("factory-only");

@@ -78,7 +78,7 @@ export async function createEmbeddedAgentSession(
 			: "persist" in storage
 				? undefined
 				: "managed" in storage
-					? SessionManager.managedDestination(options.cwd, options.agentDir)
+					? SessionManager.managedDestination(sessionOptions.cwd, sessionOptions.agentDir)
 					: storage.directory;
 	let preflightManager: SessionManager | undefined;
 	let preflightSettings: Settings | undefined;
@@ -111,7 +111,7 @@ export async function createEmbeddedAgentSession(
 							sessionFile: suppliedManager.getSessionFile(),
 						}
 					: {
-							root: preflightTranscript?.cwd ?? options.cwd,
+							root: preflightTranscript?.cwd ?? sessionOptions.cwd,
 							sessionDir: typeof destination === "string" ? destination : destination?.directory,
 							sessionFile: fileTranscriptPath,
 						};
@@ -119,24 +119,24 @@ export async function createEmbeddedAgentSession(
 			const refusal = confinedStoragePlacementRefusal(placement.root, {
 				sessionDir: placement.sessionDir,
 				sessionFile: placement.sessionFile,
-				agentDir: options.agentDir,
+				agentDir: sessionOptions.agentDir,
 			});
 			if (refusal) throw new Error(refusal);
 		}
 		// Load the scoped settings before opening a persistent manager: its ownership mode decides
 		// whether a held transcript is refused, exactly as createAgentSession derives it.
 		preflightSettings = await Settings.loadForScope({
-			cwd: options.cwd,
-			agentDir: options.agentDir,
+			cwd: sessionOptions.cwd,
+			agentDir: sessionOptions.agentDir,
 			...(confinedTranscript ? { projectSettings: false } : {}),
 		});
 		// A manager this factory builds claims its session under the embedding's `owner` surface and
 		// scoped settings mode, as one `createAgentSession` builds does; a held session throws
 		// `SessionHeldError` here, before any write.
 		if (!("manager" in storage)) {
-			if ("persist" in storage) preflightManager = SessionManager.inMemory(options.cwd);
+			if ("persist" in storage) preflightManager = SessionManager.inMemory(sessionOptions.cwd);
 			else {
-				const ownership = embeddedOwnership(options.owner, preflightSettings);
+				const ownership = embeddedOwnership(sessionOptions.owner, preflightSettings);
 				preflightManager = storage.file
 					? await SessionManager.open(
 							storage.file,
@@ -146,12 +146,12 @@ export async function createEmbeddedAgentSession(
 							preflightSettings.get("sessionMemory.mode"),
 							ownership,
 							confinedTranscript ? "resume" : "none",
-							options.cwd,
-							confinedTranscript ? options.cwd : undefined,
-							options.cwd,
+							sessionOptions.cwd,
+							confinedTranscript ? sessionOptions.cwd : undefined,
+							sessionOptions.cwd,
 							preflightTranscript,
 						)
-					: SessionManager.create(options.cwd, destination, undefined, ownership);
+					: SessionManager.create(sessionOptions.cwd, destination, undefined, ownership);
 			}
 		}
 		if (!preflightManager) throw new Error("Embedding preflight did not establish a session manager");
@@ -165,14 +165,14 @@ export async function createEmbeddedAgentSession(
 				releaseSettingsScope(staleSettings);
 			}
 			preflightSettings = await Settings.loadForScope({
-				cwd: options.cwd,
-				agentDir: options.agentDir,
+				cwd: sessionOptions.cwd,
+				agentDir: sessionOptions.agentDir,
 				projectSettings: false,
 			});
 		}
 		// The same directory, not the same spelling: a transcript a terminal wrote through a symlinked
 		// path (macOS `/var` for `/private/var`, a linked project folder) belongs to the project too.
-		if (pathIdentityKey(candidate.getCwd()) !== pathIdentityKey(options.cwd))
+		if (pathIdentityKey(candidate.getCwd()) !== pathIdentityKey(sessionOptions.cwd))
 			throw new Error("Session project does not match catalog");
 		// Factory injection does not bypass the managed local:// migration barrier.
 		await initializeLocalRoot({
@@ -279,11 +279,11 @@ export async function createEmbeddedAgentSession(
 		if (failures.length) throw new AggregateError(failures, "Session dependencies failed to release");
 	};
 	try {
-		const authStorage = options.authStorage;
+		const authStorage = sessionOptions.authStorage;
 		// Leave auth construction to the SDK factory when this is the root control owner.
 		if (authStorage) {
-			registry = new ModelRegistry(authStorage, path.join(options.agentDir, "models.yml"), settings, {
-				agentDir: options.agentDir,
+			registry = new ModelRegistry(authStorage, path.join(sessionOptions.agentDir, "models.yml"), settings, {
+				agentDir: sessionOptions.agentDir,
 			});
 			await registry.refresh("offline");
 			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
@@ -292,7 +292,8 @@ export async function createEmbeddedAgentSession(
 				...Object.values(settings.get("modelRoles") ?? {}),
 				...Object.values(settings.get("task.agentModelOverrides") ?? {}),
 			].flatMap(normalizeModelSelectorValue);
-			const credentialSessionId = options.credentialSessionId ?? options.providerSessionId ?? manager.getSessionId();
+			const credentialSessionId =
+				sessionOptions.credentialSessionId ?? sessionOptions.providerSessionId ?? manager.getSessionId();
 			try {
 				await refreshMissingQualifiedModelProviders(selectors, registry, credentialSessionId);
 			} catch {
@@ -327,14 +328,14 @@ export async function createEmbeddedAgentSession(
 		const loadSessionSlashCommands = (cwd: string) =>
 			loadSlashCommands({
 				cwd,
-				agentDir: options.agentDir,
+				agentDir: sessionOptions.agentDir,
 				settings,
 				// A confined root is model-writable; its command files must not become prompts.
 				includeProject: !manager.isFilesystemConfined(),
 			});
 		// The native factory establishes the scoped discovery context before capability reads.
 		if (sessionOptions.slashCommands === undefined)
-			created.session.setSlashCommands(await loadSessionSlashCommands(options.cwd));
+			created.session.setSlashCommands(await loadSessionSlashCommands(sessionOptions.cwd));
 		let modelProfileWarning: string | undefined;
 		const defaultProfile = settings.get("modelProfile.default");
 		if (defaultProfile && !restoresSavedDefault && !startupOwnsModel) {
