@@ -413,7 +413,15 @@ export interface ViewportAnchorRender {
 	anchors: Array<ViewportAnchorRow | null>;
 	/** Live suffix and its compact replacement. A bottom-aligned side pane
 	 * may need to recompose some preceding rows without changing their left lane. */
-	preview?: { start: number; compact: string[]; rewind?: number; paddingDelta?: number };
+	preview?: {
+		start: number;
+		compact: string[];
+		rewind?: number;
+		paddingDelta?: number;
+		// Explicit renderTranscriptStatus summaries define a stable live frontier. Synthesized
+		// previews from full rendered rows may shrink below it and must not advance scrollback.
+		backed?: boolean;
+	};
 	/** Rows above a bottom-aligned transcript when the adjacent pane is taller. */
 	lanePadding?: number;
 	/** Available even if the final tool settles in the same frame as a pane toggle. */
@@ -471,6 +479,7 @@ export function renderComponentWithViewportAnchors(component: Component, width: 
 		result.preview = {
 			start: 0,
 			compact: status === undefined ? [] : typeof status === "string" ? [status] : status.slice(),
+			backed: status !== undefined,
 		};
 	}
 	return result;
@@ -824,6 +833,7 @@ export class Container implements ViewportAnchorProvider {
 					compact: previousPreview ? previousPreview.compact.concat(childPreviewRows) : childPreviewRows,
 					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
 					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
+					backed: (previousPreview?.backed ?? true) && (rendered.preview.backed ?? true),
 				};
 				if (child.deferTranscriptResult) {
 					pending ??= [];
@@ -1409,6 +1419,9 @@ export class TUI extends Container {
 	#transcriptIdentityResetPending = false;
 	#liveTailActive = false;
 	#liveTailBaselineViewportTop = 0;
+	// A painted frame already exposed rows above the committed frontier without padding.
+	// Keeping live-tail spacer padding off for that session prevents blank/transcript alternation.
+	#liveTailFrontierExposed = false;
 	#livePreviewStart: number | undefined;
 	// Last painted preview frame, independent of the normalization cache.
 	#liveAdmissionRows: string[] = [];
@@ -1941,6 +1954,7 @@ export class TUI extends Container {
 		this.#nativeScrollbackAdmissionPending = false;
 		this.#liveTailActive = false;
 		this.#liveTailBaselineViewportTop = 0;
+		this.#liveTailFrontierExposed = false;
 		this.#livePreviewStart = undefined;
 		this.#liveAdmissionRows = [];
 		this.#partialLaneRow = undefined;
@@ -3346,6 +3360,7 @@ export class TUI extends Container {
 		this.#kittyPlacementSpans = [];
 		this.#latestRaw = [];
 		this.#liveAdmissionRows = [];
+		this.#liveTailFrontierExposed = false;
 		this.#layoutSpareRaw = null;
 		this.#layoutSpareRendered = null;
 		this.#layoutSpareValid = false;
@@ -5732,6 +5747,7 @@ export class TUI extends Container {
 					compact: previousPreview ? previousPreview.compact.concat(childPreviewRows) : childPreviewRows,
 					rewind: previousPreview?.rewind ?? rendered.preview.rewind,
 					paddingDelta: previousPreview?.paddingDelta ?? rendered.preview.paddingDelta,
+					backed: (previousPreview?.backed ?? true) && (rendered.preview.backed ?? true),
 				};
 			} else if (preview && safeLines.length > 0 && (!hasStickySuffix || childIndex < pinnedChildIndex)) {
 				preview = undefined;
@@ -6102,6 +6118,7 @@ export class TUI extends Container {
 					sourceTranscriptLineCount >= this.#manualTranscriptLineCount;
 				liveTailRetainedFrontier =
 					wasLiveTailActive &&
+					!this.#liveTailFrontierExposed &&
 					!suffixOnlyContraction &&
 					// A cleared editor already exposed these rows. Keep the admission boundary,
 					// but do not replace the visible transcript with padding on the next tool frame.
@@ -6109,6 +6126,9 @@ export class TUI extends Container {
 						this.#suffixContractionFrontier &&
 						this.#liveTailBaselineViewportTop <= (this.#scrollbackResumeViewportTop ?? 0)
 					) &&
+					// A rewound or replaced transcript can end before the old frontier; padding
+					// would alternate with the visible tail instead of preserving any committed row.
+					!(liveTailPresent && sourceTranscriptLineCount <= this.#liveTailBaselineViewportTop) &&
 					!this.#foldedHistory &&
 					!clearOnShrinkReplays &&
 					unpaddedViewportTop < this.#liveTailBaselineViewportTop;
@@ -6154,6 +6174,10 @@ export class TUI extends Container {
 				);
 				newLines = padded.lines;
 				frontierSpacerLineCount = padded.insertedBlankRows;
+				const frontier = Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0);
+				if (Math.max(0, newLines.length - height) < frontier) {
+					this.#liveTailFrontierExposed = true;
+				}
 			}
 			// Composite overlays into the rendered lines (before differential compare)
 			if (this.overlayStack.length > 0) {
@@ -6469,6 +6493,7 @@ export class TUI extends Container {
 					this.#durableRenderedLines = newLines.slice();
 					this.#durableRawLines = rawLines.slice();
 					this.#transcriptIdentityReplaced = false;
+					if (clear) this.#liveTailFrontierExposed = false;
 					if (liveTailPresent) {
 						this.#liveTailActive = true;
 						this.#liveAdmissionRows = rawLines;
@@ -6670,6 +6695,7 @@ export class TUI extends Container {
 			const top = Math.max(0, newLines.length - height);
 			if (
 				preview &&
+				preview.backed !== false &&
 				!widthChanged &&
 				!heightChanged &&
 				!this.overlayStack.length &&
