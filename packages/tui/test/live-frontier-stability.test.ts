@@ -1,0 +1,127 @@
+import { describe, expect, it } from "bun:test";
+import { Container, TUI } from "@gajae-code/tui";
+import { VirtualTerminal } from "./virtual-terminal";
+
+const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
+const footer = ["status", "editor"];
+
+async function exercise(isProcessTerminal: boolean, rebuild: boolean, prefix: string, resultSize: number, length = 20) {
+	const term = new VirtualTerminal(40, 12, { isProcessTerminal });
+	const shell = rows("shell", 4);
+	term.write(`${shell.join("\r\n")}\r\n`);
+	await term.flush();
+	const tui = new TUI(term);
+	tui.setClearOnShrink(false);
+	let transcript = rows("old", 60);
+	let output: string[] = [];
+	let live = false;
+	let reply: string[] = [];
+	const pinned = { render: () => footer, invalidate() {} };
+	tui.addChild({ render: () => transcript, invalidate() {} });
+	tui.addChild({ render: () => output, isTranscriptSettled: () => !live, invalidate() {} });
+	tui.addChild({ render: () => reply, invalidate() {} });
+	tui.addChild(pinned);
+	tui.setBottomPinnedComponent(pinned);
+	const viewport = () => term.getViewport().map(line => line.trimEnd());
+	const history = () =>
+		term
+			.getScrollBuffer()
+			.slice(0, -term.rows)
+			.map(line => line.trimEnd());
+	const paint = async () => {
+		tui.requestRender();
+		await term.waitForRender();
+		expect(viewport().slice(-2)).toEqual(footer);
+		expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+		expect(history().filter(line => line.startsWith("shell-"))).toEqual(shell);
+	};
+	try {
+		tui.start();
+		await term.waitForRender();
+		// The last ten rows are on screen, not in native history. A rewind replaces them.
+		const committed = rows("old", 50);
+		expect(history().filter(line => line.startsWith("old-"))).toEqual(committed);
+		if (rebuild) tui.prepareViewportAnchorForTranscriptRebuild();
+		transcript = rows(prefix, length);
+		await paint();
+		expect(viewport()).toEqual([...transcript.slice(-10), ...footer]);
+		live = true;
+		for (const [tick, size] of [2, 2, 2, 7, 2, 2].entries()) {
+			output = rows(`live-${tick}`, size);
+			await paint();
+			expect(viewport().slice(-size - 2)).toEqual([...output, ...footer]);
+			if (tick < 3) expect(viewport()).toEqual([...transcript, ...output, ...footer].slice(-12));
+			const beforeScroll = history();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			expect(viewport()).toContain(transcript[length - 11]);
+			expect(viewport().slice(-2)).toEqual(footer);
+			expect(tui.scrollViewportPages(1)).toBe(true);
+			await term.flush();
+			expect(viewport().slice(-size - 2)).toEqual([...output, ...footer]);
+			expect(history()).toEqual(beforeScroll);
+		}
+		live = false;
+		output = rows("result", resultSize);
+		await paint();
+		expect(viewport().at(-3)).toBe(output.at(-1));
+		reply = rows("reply", 24);
+		await paint();
+		const all = [...history(), ...viewport()].filter(line => /^(shell|old|new|live|result|reply)-/.test(line));
+		expect(all).toEqual([...shell, ...committed, ...(prefix === "new" ? transcript : []), ...output, ...reply]);
+		expect(viewport()).toEqual([...reply.slice(-10), ...footer]);
+	} finally {
+		tui.stop();
+	}
+}
+
+describe("live transcript after a rewind", () => {
+	for (const isProcessTerminal of [false, true]) {
+		for (const rebuild of [false, true]) {
+			for (const prefix of ["old", "new"]) {
+				for (const resultSize of [2, 50]) {
+					it(`keeps the card and history (process=${isProcessTerminal}, rebuild=${rebuild}, prefix=${prefix}, result=${resultSize})`, async () => {
+						await exercise(isProcessTerminal, rebuild, prefix, resultSize);
+					});
+				}
+			}
+		}
+		for (const length of [50, 51]) {
+			it(`records new rows when rebuilding at or beyond the old boundary (length=${length}, process=${isProcessTerminal})`, async () => {
+				await exercise(isProcessTerminal, true, "new", 2, length);
+			});
+		}
+		it(`keeps a short live and settled card next to the editor (process=${isProcessTerminal})`, async () => {
+			const term = new VirtualTerminal(40, 12, { isProcessTerminal });
+			const tui = new TUI(term);
+			let live = true;
+			const pinned = { render: () => footer, invalidate() {} };
+			tui.addChild({ render: () => ["message"], invalidate() {} });
+			const cards = new Container();
+			cards.addChild({
+				render: () => [live ? "running" : "done"],
+				renderTranscriptStatus: () => "running",
+				isTranscriptSettled: () => !live,
+				invalidate() {},
+			});
+			tui.addChild(cards);
+			tui.addChild(pinned);
+			tui.setBottomPinnedComponent(pinned);
+			try {
+				tui.start();
+				for (live of [false, true, false, false]) {
+					tui.requestRender();
+					await term.waitForRender();
+					expect(
+						term
+							.getViewport()
+							.map(s => s.trimEnd())
+							.slice(-4),
+					).toEqual(["message", live ? "running" : "done", ...footer]);
+				}
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+});
