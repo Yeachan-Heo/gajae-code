@@ -706,7 +706,7 @@ export declare function __piNativesTwoPassPruneV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_23_4(): void
+export declare function __piNativesV0_24_0(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -2466,6 +2466,11 @@ export interface NativeExactFileIdentity {
   parentIno?: bigint
   size: bigint
   mtimeNs: bigint
+  /**
+   * Optional POSIX metadata-change timestamp (ctime) for atomic metadata
+   * generation validation. Ignored on platforms without ctime semantics.
+   */
+  ctimeNs?: bigint
   /**
    * When true, atomically detach a directory rather than deleting a regular
    * file.
