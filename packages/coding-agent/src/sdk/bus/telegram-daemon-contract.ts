@@ -328,7 +328,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 243 lets a session host learn when its notification runtime is ready.
  * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
  */
-export const DAEMON_GENERATION = 247;
+export const DAEMON_GENERATION = 249;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

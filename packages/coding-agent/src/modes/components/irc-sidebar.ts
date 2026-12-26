@@ -343,18 +343,56 @@ export class IrcSplitViewComponent implements ViewportAnchorProvider {
 		const anchors: ViewportAnchorRender["anchors"] = [];
 		const leftOffset = lineCount - leftRender.lines.length;
 		const rightOffset = lineCount - rightLines.length;
+		const compose = (leftRaw: string, rightRaw: string): string => {
+			const right = truncateToWidth(rightRaw, rightWidth);
+			if (TERMINAL.isImageLine(leftRaw)) return leftRaw + padding(leftWidth) + separator + right;
+			const left = truncateToWidth(leftRaw, leftWidth);
+			return left + padding(Math.max(0, leftWidth - visibleWidth(left))) + separator + right;
+		};
 		for (let index = 0; index < lineCount; index++) {
 			const leftIndex = index - leftOffset;
-			const leftRaw = leftRender.lines[leftIndex] ?? "";
-			const right = truncateToWidth(rightLines[index - rightOffset] ?? "", rightWidth);
-			if (TERMINAL.isImageLine(leftRaw)) lines.push(leftRaw + padding(leftWidth) + separator + right);
-			else {
-				const left = truncateToWidth(leftRaw, leftWidth);
-				lines.push(left + padding(Math.max(0, leftWidth - visibleWidth(left))) + separator + right);
-			}
+			lines.push(compose(leftRender.lines[leftIndex] ?? "", rightLines[index - rightOffset] ?? ""));
 			anchors.push(leftRender.anchors[leftIndex] ?? null);
 		}
-		return { lines, anchors };
+		if (leftRender.preview) {
+			// The right lane is bottom-aligned. Compact only the left preview,
+			// then pair the sidebar with the rows now beside it.
+			const start = leftOffset + leftRender.preview.start;
+			const statuses = leftRender.preview.compact;
+			if (statuses.length === 0) {
+				return {
+					lines,
+					anchors,
+					laneWidth: leftWidth,
+					lanePadding: leftOffset,
+					preview: {
+						start,
+						compact: [],
+						rewind: leftRender.preview.rewind,
+						paddingDelta: leftRender.preview.paddingDelta,
+					},
+				};
+			}
+			const compact: string[] = [];
+			const preceding = Math.max(0, rightLines.length - statuses.length);
+			for (let i = -preceding; i < statuses.length; i++) {
+				const left = i < 0 ? leftRender.lines[leftRender.preview.start + i] : statuses[i];
+				compact.push(compose(left ?? "", rightLines.at(i - statuses.length) ?? ""));
+			}
+			return {
+				lines,
+				anchors,
+				laneWidth: leftWidth,
+				lanePadding: leftOffset,
+				preview: {
+					start,
+					compact,
+					rewind: Math.min(start, preceding),
+					paddingDelta: Math.max(0, preceding - leftRender.preview.start) - leftOffset,
+				},
+			};
+		}
+		return { lines, anchors, laneWidth: leftWidth, lanePadding: leftOffset };
 	}
 	invalidate(): void {
 		this.leftPane.invalidate?.();

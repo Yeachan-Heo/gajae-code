@@ -93,7 +93,10 @@ describe("interactive background activity indicator", () => {
 		resetSettingsForTest();
 	});
 
-	async function startContinuingRun(recovery: "compaction" | "hook-veto" | "retry") {
+	async function startContinuingRun(
+		recovery: "compaction" | "hook-veto" | "retry" | "model-wait",
+		resume?: Promise<void>,
+	) {
 		mode.stop();
 		await session.dispose();
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -106,8 +109,9 @@ describe("interactive background activity indicator", () => {
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			api => {
-				api.on("session_before_compact", async event =>
-					recovery === "hook-veto"
+				api.on("session_before_compact", async event => {
+					if (recovery === "compaction" && resume) await resume;
+					return recovery === "hook-veto"
 						? { cancel: true }
 						: {
 								compaction: {
@@ -115,8 +119,8 @@ describe("interactive background activity indicator", () => {
 									firstKeptEntryId: event.preparation.firstKeptEntryId,
 									tokensBefore: event.preparation.tokensBefore,
 								},
-							},
-				);
+							};
+				});
 			},
 			tempDir.path(),
 			new EventBus(),
@@ -140,6 +144,7 @@ describe("interactive background activity indicator", () => {
 			}),
 		};
 		let calls = 0;
+		const requests: string[] = [];
 		const response = (model: Model, content: AssistantMessage["content"], totalTokens: number): AssistantMessage => ({
 			role: "assistant",
 			content,
@@ -161,10 +166,11 @@ describe("interactive background activity indicator", () => {
 			intentTracing: true,
 			getApiKey: () => "test-key",
 			initialState: { model: primary, systemPrompt: ["Test"], tools: [tool], messages: [] },
-			streamFn: model => {
+			streamFn: (model, context) => {
+				requests.push(JSON.stringify(context.messages));
 				const call = ++calls;
 				const stream = new AssistantMessageEventStream();
-				queueMicrotask(() => {
+				const publish = () => {
 					if (recovery === "retry" && call === 2) {
 						const message = {
 							...response(model, [], 0),
@@ -190,11 +196,13 @@ describe("interactive background activity indicator", () => {
 										arguments: { stage: call === 1 ? "initial" : "continued" },
 									},
 								],
-						recovery !== "retry" && call === 1 ? 180_000 : 1_000,
+						(recovery === "compaction" || recovery === "hook-veto") && call === 1 ? 180_000 : 1_000,
 					);
 					stream.push({ type: "start", partial: message });
 					stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
-				});
+				};
+				if (recovery === "model-wait" && call === 2 && resume) void resume.then(publish);
+				else queueMicrotask(publish);
 				return stream;
 			},
 		});
@@ -206,6 +214,7 @@ describe("interactive background activity indicator", () => {
 			"contextPromotion.enabled": false,
 			"retry.baseDelayMs": 1,
 			"fallback.maxAttempts": 3,
+			busyPromptMode: "steer",
 		});
 		settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
 		session = new AgentSession({
@@ -238,7 +247,7 @@ describe("interactive background activity indicator", () => {
 		session.subscribe(event => events.push(event));
 		const run = session.prompt("Continue working through recovery");
 		await waitFor(() => renderStatus(mode).includes("Preparing continuation"));
-		return { events, run, firstTool, continuedTool, terminal };
+		return { events, requests, run, firstTool, continuedTool, terminal };
 	}
 
 	it.each([
@@ -274,6 +283,154 @@ describe("interactive background activity indicator", () => {
 			expect(terminal.getViewport().join("\n")).not.toContain("Reviewing remaining responsibility boundaries");
 		} finally {
 			firstTool.resolve("cleanup");
+			continuedTool.resolve("cleanup");
+			await run;
+		}
+	});
+
+	it.each([
+		"compaction",
+		"model-wait",
+	] as const)("distinguishes a post-tool checkpoint from an in-flight model response (%s)", async recovery => {
+		const idleSeconds = 24 * 60;
+		Settings.instance.override("compaction.idleEnabled", true);
+		Settings.instance.override("compaction.idleThresholdTokens", 100);
+		Settings.instance.override("compaction.idleTimeoutSeconds", idleSeconds);
+		const resume = Promise.withResolvers<void>();
+		const resumeCheckpoint = Promise.withResolvers<void>();
+		using timers = vi.spyOn(globalThis, "setTimeout");
+		const { events, requests, run, firstTool, continuedTool, terminal } = await startContinuingRun(
+			recovery,
+			resume.promise,
+		);
+		const idleTimers = () => timers.mock.calls.filter(([, delay]) => delay === idleSeconds * 1000);
+		const reasons = () => events.flatMap(event => (event.type === "auto_compaction_start" ? [event.reason] : []));
+		const messageIds = () =>
+			session.sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.id] : []));
+		const settleContext = session.awaitPendingContextTransformations.bind(session);
+		let checkpointWaiting = false;
+		using checkpoint = vi.spyOn(session, "awaitPendingContextTransformations");
+		if (recovery === "compaction") {
+			checkpoint.mockImplementationOnce(async () => {
+				await settleContext();
+				checkpointWaiting = true;
+				await resumeCheckpoint.promise;
+			});
+		}
+		try {
+			const result = "diagnostic first tool result";
+			firstTool.resolve(result);
+			await waitFor(
+				() =>
+					!mode.pendingTools.has("probe-1") &&
+					session.sessionManager
+						.getBranch()
+						.some(
+							entry =>
+								entry.type === "message" &&
+								entry.message.role === "toolResult" &&
+								entry.message.toolCallId === "probe-1",
+						) &&
+					(recovery === "compaction" ? checkpointWaiting : requests.length === 2),
+			);
+			const beforeInput = messageIds();
+			const requestCount = recovery === "compaction" ? 1 : 2;
+			expect(session.isStreaming).toBe(true);
+			expect(requests).toHaveLength(requestCount);
+			if (recovery === "model-wait") expect(requests[1]).toContain(result);
+			expect(events.some(event => event.type === "agent_end")).toBe(false);
+			expect(idleTimers()).toHaveLength(0);
+			await terminal.waitForRender();
+			expect(terminal.getViewport().join("\n")).not.toContain("Auto context-full maintenance");
+
+			const steer = "Diagnostic steer while the transcript is paused";
+			mode.editor.setText(steer);
+			terminal.sendInput("\r");
+			await waitFor(() =>
+				session.getQueuedMessageEntries().some(entry => entry.text === steer && entry.mode === "steer"),
+			);
+			expect(mode.compactionQueuedMessages).toHaveLength(0);
+			expect(messageIds()).toEqual(beforeInput);
+			expect(requests).toHaveLength(requestCount);
+			expect(reasons()).toEqual([]);
+			expect(idleTimers()).toHaveLength(0);
+
+			if (recovery === "compaction") {
+				// Enter accepted a steer. Releasing the post-tool fence, not Enter, starts maintenance.
+				resumeCheckpoint.resolve();
+				await waitFor(() => mode.autoCompactionLoader !== undefined);
+				await terminal.waitForRender();
+				const viewport = terminal.getViewport().join("\n");
+				expect(viewport).toContain("Auto context-full maintenance");
+				expect(viewport).not.toContain("Idle Auto context-full maintenance");
+				expect(reasons()).toEqual(["threshold"]);
+				expect(requests).toHaveLength(1);
+				expect(idleTimers()).toHaveLength(0);
+			} else {
+				// An already-dispatched request cannot acquire the newly queued input or show a compaction loader.
+				await terminal.waitForRender();
+				expect(requests[1]).not.toContain(steer);
+				expect(terminal.getViewport().join("\n")).not.toContain("Auto context-full maintenance");
+			}
+
+			resume.resolve();
+			continuedTool.resolve("diagnostic continuation tool result");
+			await run;
+			await session.waitForIdle();
+			await waitFor(() => idleTimers().length > 0);
+			expect(idleTimers()).toHaveLength(1);
+			expect(requests.some(request => request.includes(steer))).toBe(true);
+			expect(session.getQueuedMessageEntries()).toHaveLength(0);
+			expect(reasons()).toEqual(recovery === "compaction" ? ["threshold"] : []);
+			expect(events.filter(event => event.type === "agent_start")).toHaveLength(1);
+			expect(events.filter(event => event.type === "agent_end")).toHaveLength(1);
+		} finally {
+			resumeCheckpoint.resolve();
+			resume.resolve();
+			continuedTool.resolve("cleanup");
+			await run;
+		}
+	});
+
+	it("buffers direct terminal input after the threshold checkpoint has already started", async () => {
+		const release = Promise.withResolvers<void>();
+		const { events, requests, run, firstTool, continuedTool, terminal } = await startContinuingRun(
+			"compaction",
+			release.promise,
+		);
+		const marker = "direct-terminal-after-threshold";
+		try {
+			firstTool.resolve("completed before terminal input");
+			await waitFor(() => mode.autoCompactionLoader !== undefined);
+			expect(events.filter(event => event.type === "auto_compaction_start")).toMatchObject([
+				{ reason: "threshold" },
+			]);
+			expect(events.some(event => event.type === "auto_compaction_end")).toBe(false);
+			mode.editor.setText(marker);
+			terminal.sendInput("\r");
+			await waitFor(() => mode.compactionQueuedMessages.length === 1);
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(session.sessionManager.getBranch())).not.toContain(marker);
+			release.resolve();
+			// The TUI drains its own batch after the compaction end event releases the fence.
+			await waitFor(() => mode.compactionQueuedMessages.length === 0);
+			continuedTool.resolve("continued after terminal input");
+			await run;
+			await session.waitForIdle();
+			expect(events.filter(event => event.type === "auto_compaction_end")).toHaveLength(1);
+			expect(mode.compactionQueuedMessages).toHaveLength(0);
+			expect(requests.some(request => request.includes(marker))).toBe(true);
+			const deliveries = session.sessionManager
+				.getBranch()
+				.filter(
+					entry =>
+						entry.type === "message" &&
+						entry.message.role === "user" &&
+						JSON.stringify(entry.message.content).includes(marker),
+				);
+			expect(deliveries).toHaveLength(1);
+		} finally {
+			release.resolve();
 			continuedTool.resolve("cleanup");
 			await run;
 		}

@@ -106,6 +106,7 @@ function redactBareAwsSecretKeys(text: string): string {
 }
 
 interface CredentialRedactionRules {
+	readonly isV1: boolean;
 	readonly keySuffix: RegExp;
 	readonly camelKeySuffix: RegExp;
 	readonly assignmentPrefix: string;
@@ -131,7 +132,7 @@ interface CredentialRedactionRules {
 function createCredentialRedactionRules(
 	keyLabels: string,
 	camelSimpleSuffixes: string,
-	historicalV1 = false,
+	isV1: boolean,
 ): CredentialRedactionRules {
 	const keyPattern = `(?:[A-Za-z0-9][A-Za-z0-9_.-]*[_.-])?(?:${keyLabels})`;
 	const camelKeyPattern = `(?:(?:${CREDENTIAL_CAMEL_COMPOUND_PREFIX}|${CREDENTIAL_CAMEL_MULTI_PREFIX})(?:${CREDENTIAL_CAMEL_COMPOUND_SUFFIXES})|(?:${CREDENTIAL_CAMEL_PREFIX}|${CREDENTIAL_CAMEL_MULTI_PREFIX})(?:${camelSimpleSuffixes}))`;
@@ -140,14 +141,15 @@ function createCredentialRedactionRules(
 	const whitespaceFollowingFieldPattern = String.raw`[ \t]+(?:${keyLabels}|(?<!(?:^|[^A-Za-z0-9_.=:-])${CREDENTIAL_COMPOUND_FIELD_PREFIX}[ \t])[A-Za-z][A-Za-z0-9_.-]{0,127})[ \t]*[=:]`;
 	const followingFieldPattern = String.raw`(?:[,;][ \t]*[A-Za-z][A-Za-z0-9_. \t-]{0,127}[ \t]*[=:]|${whitespaceFollowingFieldPattern})`;
 	const unquotedValuePatternBody = String.raw`(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\s"'\x60}\]]))(?:(?!\\+n|\\+r\\+n|${followingFieldPattern})(?:\\[^\r\n]|[^\r\n"'}\]]))*`;
-	const evenDoubleBranch = historicalV1
+	const evenDoubleBranch = isV1
 		? ""
 		: String.raw`((?<!\\)(?:\\\\)+")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|`;
-	const evenSingleBranch = historicalV1
+	const evenSingleBranch = isV1
 		? ""
 		: String.raw`((?<!\\)(?:\\\\)+')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|`;
 	const valuePatternBody = String.raw`(?:(\\+")((?:\\[^\r\n]|[^"\\\r\n])*?)(\\+")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|${evenDoubleBranch}(")((?:\\[^\r\n]|[^"\\\r\n])*)(")${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+')((?:\\[^\r\n]|[^'\\\r\n])*?)(\\+')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|${evenSingleBranch}(')((?:\\[^\r\n]|[^'\\\r\n])*)(')${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)(\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}|(\\+")([^\r\n]*)(?=\r?\n|$)|(")([^\r\n]*)(?=\r?\n|$)|(\\+')([^\r\n]*)(?=\r?\n|$)|(')([^\r\n]*)(?=\r?\n|$)|(\x60)([^\r\n]*)(?=\r?\n|$)|(${unquotedValuePatternBody}))`;
 	return {
+		isV1,
 		keySuffix: new RegExp(`^${keyPattern}$`, "i"),
 		camelKeySuffix: new RegExp(`^${camelKeyPattern}$`),
 		assignmentPrefix,
@@ -173,38 +175,38 @@ function createCredentialRedactionRules(
 			String.raw`${camelAssignmentPrefix}(\\+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*?)(\\+\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
 			"g",
 		),
-		evenBacktickValuePattern: historicalV1
+		evenBacktickValuePattern: isV1
 			? /(?!)/gi
 			: new RegExp(
 					String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
 					"gi",
 				),
-		camelEvenBacktickValuePattern: historicalV1
+		camelEvenBacktickValuePattern: isV1
 			? /(?!)/g
 			: new RegExp(
 					String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n])*)((?<!\\)\x60)${CREDENTIAL_QUOTED_ADJACENT_SUFFIX_PATTERN}${CREDENTIAL_VALUE_QUOTED_BOUNDARY}`,
 					"g",
 				),
-		evenBacktickUnclosedPattern: historicalV1
+		evenBacktickUnclosedPattern: isV1
 			? /(?!)/gi
 			: new RegExp(
 					String.raw`${assignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n]|\\(?=\r?\n|$))*)(?=\r?\n|$)`,
 					"gi",
 				),
-		camelEvenBacktickUnclosedPattern: historicalV1
+		camelEvenBacktickUnclosedPattern: isV1
 			? /(?!)/g
 			: new RegExp(
 					String.raw`${camelAssignmentPrefix}((?<!\\)(?:\\\\)+\x60)((?:\\[^\r\n]|[^\x60\\\r\n]|\\(?=\r?\n|$))*)(?=\r?\n|$)`,
 					"g",
 				),
 		escapedBacktickUnclosedPattern: new RegExp(
-			historicalV1
+			isV1
 				? String.raw`${assignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`
 				: String.raw`${assignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"gi",
 		),
 		camelEscapedBacktickUnclosedPattern: new RegExp(
-			historicalV1
+			isV1
 				? String.raw`${camelAssignmentPrefix}(\\+\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`
 				: String.raw`${camelAssignmentPrefix}((?:\\\\)*\\\x60)((?:(?!\\+\x60)[^\r\n])*)(?=\r?\n|$)`,
 			"g",
@@ -212,17 +214,28 @@ function createCredentialRedactionRules(
 	};
 }
 
-const CURRENT_CREDENTIAL_REDACTION_RULES = createCredentialRedactionRules(
-	CREDENTIAL_KEY_LABELS,
-	CREDENTIAL_CAMEL_SIMPLE_SUFFIXES,
-);
+let currentCredentialRedactionRules: CredentialRedactionRules | undefined;
+let v1CredentialRedactionRules: CredentialRedactionRules | undefined;
+
+function getCurrentCredentialRedactionRules(): CredentialRedactionRules {
+	currentCredentialRedactionRules ??= createCredentialRedactionRules(
+		CREDENTIAL_KEY_LABELS,
+		CREDENTIAL_CAMEL_SIMPLE_SUFFIXES,
+		false,
+	);
+	return currentCredentialRedactionRules;
+}
+
 // Historical v1 fingerprints were computed before these two short aliases and
 // the even-backslash quoting rules were recognized.
-const V1_CREDENTIAL_REDACTION_RULES = createCredentialRedactionRules(
-	CREDENTIAL_KEY_LABELS_V1,
-	CREDENTIAL_CAMEL_SIMPLE_SUFFIXES_V1,
-	true,
-);
+function getV1CredentialRedactionRules(): CredentialRedactionRules {
+	v1CredentialRedactionRules ??= createCredentialRedactionRules(
+		CREDENTIAL_KEY_LABELS_V1,
+		CREDENTIAL_CAMEL_SIMPLE_SUFFIXES_V1,
+		true,
+	);
+	return v1CredentialRedactionRules;
+}
 // Match Cookie headers preceded by non-credential-char OR literal escaped newline (serialized form).
 // Historical whitespace behavior is immutable for v1 crash fingerprints.
 const COOKIE_VALUE_PATTERN_V1 =
@@ -244,7 +257,7 @@ function isCredentialKeyWithRules(key: string, rules: CredentialRedactionRules):
 
 function parseCredentialYamlBlockScalarHeader(
 	line: string,
-	rules: CredentialRedactionRules = CURRENT_CREDENTIAL_REDACTION_RULES,
+	rules: CredentialRedactionRules = getCurrentCredentialRedactionRules(),
 ): YamlBlockScalarHeader | undefined {
 	if ((!line.includes("|") && !line.includes(">")) || !CREDENTIAL_KEY_WORD_PATTERN.test(line)) return undefined;
 	const match = YAML_BLOCK_SCALAR_HEADER_PATTERN.exec(line);
@@ -374,7 +387,7 @@ function cookieDiagnosticSuffix(value: string): string {
 
 /** Whether a field name ends in a credential label recognized by the redactor. */
 export function isCredentialKey(key: string): boolean {
-	return isCredentialKeyWithRules(key, CURRENT_CREDENTIAL_REDACTION_RULES);
+	return isCredentialKeyWithRules(key, getCurrentCredentialRedactionRules());
 }
 
 /**
@@ -385,12 +398,12 @@ export function isCredentialKey(key: string): boolean {
  * diagnostic context survives.
  */
 export function redactCrashSecrets(text: string): string {
-	return redactCrashSecretsWithRules(text, CURRENT_CREDENTIAL_REDACTION_RULES);
+	return redactCrashSecretsWithRules(text, getCurrentCredentialRedactionRules());
 }
 
 /** Historical redaction rules used only to validate v1 crash fingerprints. */
 export function redactCrashSecretsV1(text: string): string {
-	return redactCrashSecretsWithRules(text, V1_CREDENTIAL_REDACTION_RULES);
+	return redactCrashSecretsWithRules(text, getV1CredentialRedactionRules());
 }
 
 function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRules): string {
@@ -417,7 +430,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 		redacted = redactYamlBlockScalars(redacted, rules);
 	}
 	if (
-		rules !== V1_CREDENTIAL_REDACTION_RULES &&
+		!rules.isV1 &&
 		hasCredentialKeyWord &&
 		hasKeyValueSeparator &&
 		(redacted.includes("\n") || redacted.includes("\\"))
@@ -511,7 +524,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 		// it independently without losing useful context after the cookie.
 		if (redacted.length >= 7 && COOKIE_CANDIDATE_PATTERN.test(redacted)) {
 			redacted = redacted.replace(
-				rules === V1_CREDENTIAL_REDACTION_RULES ? COOKIE_VALUE_PATTERN_V1 : COOKIE_VALUE_PATTERN,
+				rules.isV1 ? COOKIE_VALUE_PATTERN_V1 : COOKIE_VALUE_PATTERN,
 				(_match: string, prefix: string, value: string) =>
 					parseCredentialYamlBlockScalarHeader(_match) === undefined
 						? `${prefix}«redacted»${cookieDiagnosticSuffix(value)}`
@@ -528,7 +541,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 		if (hasColon && redacted.length >= 6 && AUTH_LABEL_CANDIDATE_PATTERN.test(redacted)) {
 			redacted = redacted.replace(CREDENTIAL_AUTHORIZATION_VALUE_PATTERN, (_match: string, prefix: string) => {
 				if (parseCredentialYamlBlockScalarHeader(_match) !== undefined) return _match;
-				if (rules !== V1_CREDENTIAL_REDACTION_RULES && isSourceLabelValue(_match, prefix)) {
+				if (!rules.isV1 && isSourceLabelValue(_match, prefix)) {
 					return redactSourceLabelValue(_match, prefix);
 				}
 				return `${prefix}«redacted»`;
@@ -563,7 +576,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 			}
 			redacted = redacted.replace(
 				rules.valuePattern,
-				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
+				rules.isV1 ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
 			);
 		}
 		if (rules.camelAssignmentCandidatePattern.test(redacted)) {
@@ -589,7 +602,7 @@ function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRul
 			}
 			redacted = redacted.replace(
 				rules.camelValuePattern,
-				rules === V1_CREDENTIAL_REDACTION_RULES ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
+				rules.isV1 ? redactCredentialValueV1 : redactCredentialValuePreservingSource,
 			);
 		}
 	}
@@ -1448,7 +1461,7 @@ function replacePreservingLines(
  */
 export function redactCrashSecretsPreservingLines(text: string): string {
 	// Use the current rules (not V1)
-	return redactCrashSecretsWithRulesPreservingLines(text, CURRENT_CREDENTIAL_REDACTION_RULES);
+	return redactCrashSecretsWithRulesPreservingLines(text, getCurrentCredentialRedactionRules());
 }
 
 /**

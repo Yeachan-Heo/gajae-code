@@ -9,7 +9,8 @@ import { resetVimRendererStateForTest, VimTool, vimToolRenderer } from "@gajae-c
 import { VimBuffer } from "@gajae-code/coding-agent/vim/buffer";
 import { VimEngine } from "@gajae-code/coding-agent/vim/engine";
 import { parseKeySequences } from "@gajae-code/coding-agent/vim/parser";
-import type { TUI } from "@gajae-code/tui";
+import { TUI } from "@gajae-code/tui";
+import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
 import { loadTestTheme } from "../helpers/test-theme";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 
@@ -697,6 +698,219 @@ describe("vim renderer", () => {
 
 		rendered = Bun.stripANSI(component.render(140).join("\n"));
 		expect(rendered).toContain("insert: replacement text");
+	});
+
+	it("keeps the footer adjacent after settling same-file vim navigation", async () => {
+		const previewDir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "vim-settle-footer-"));
+		const filePath = path.join(previewDir, "long.txt");
+		await Bun.write(filePath, Array.from({ length: 100 }, (_, index) => `line ${index + 1}`).join("\n"));
+		const tool = new VimTool(createSession(previewDir));
+		const theme = await loadTestTheme();
+		expect(theme).toBeDefined();
+		await themeModule.initTheme(false, undefined, undefined, "red-claw", "blue-crab");
+		const terminal = new VirtualTerminal(100, 24, { isProcessTerminal: false });
+		const tui = new TUI(terminal);
+		const history = Array.from({ length: 36 }, (_, index) => `history-${index}`);
+		tui.addChild({ render: () => history, invalidate() {} });
+		await tool.execute("open", { file: "long.txt" });
+		const component = new ToolExecutionComponent(
+			"edit",
+			{ file: "long.txt", steps: [step(["j"])] },
+			{},
+			undefined,
+			tui,
+			previewDir,
+		);
+		const footer = { render: () => ["editor", "footer"], invalidate() {} };
+		tui.addChild(component);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			component.updateResult(
+				{
+					content: [],
+					details: {
+						file: "long.txt",
+						mode: "NORMAL",
+						cursor: { line: 2, col: 1 },
+						totalLines: 100,
+						modified: false,
+						viewport: { start: 2, end: 11 },
+						viewportLines: Array.from({ length: 10 }, (_, index) => ({
+							line: index + 2,
+							text: `line ${index + 2}`,
+							isCursor: index === 0,
+							isSelected: false,
+						})),
+					},
+				},
+				false,
+			);
+			tui.requestRender();
+			await terminal.waitForRender();
+			const scrollBuffer = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			expect(scrollBuffer.filter(line => line.startsWith("history-"))).toEqual(history);
+			const viewport = terminal.getViewport().map(line => Bun.stripANSI(line).trimEnd());
+			expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+			expect(viewport.at(-3)).toContain(theme!.boxSharp.bottomLeft);
+		} finally {
+			component.dispose();
+			tui.stop();
+		}
+	});
+
+	it("keeps seeded vim pending floor across setArgsComplete before first partial", async () => {
+		const previewDir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "vim-set-args-floor-"));
+		const filePath = path.join(previewDir, "long.txt");
+		await Bun.write(filePath, Array.from({ length: 50 }, (_, index) => `line ${index + 1}`).join("\n"));
+		const tool = new VimTool(createSession(previewDir));
+		const theme = await loadTestTheme();
+		expect(theme).toBeDefined();
+		await themeModule.initTheme(false, undefined, undefined, "red-claw", "blue-crab");
+		const terminal = new VirtualTerminal(100, 24, { isProcessTerminal: false });
+		const tui = new TUI(terminal);
+		const history = Array.from({ length: 36 }, (_, index) => `history-${index}`);
+		tui.addChild({ render: () => history, invalidate() {} });
+		await tool.execute("open", { file: "long.txt" });
+		const component = new ToolExecutionComponent(
+			"edit",
+			{ file: "long.txt", steps: [step(["ggdGi"])] },
+			{},
+			undefined,
+			tui,
+			previewDir,
+		);
+		const footer = { render: () => ["editor", "footer"], invalidate() {} };
+		tui.addChild(component);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			const pendingPreview = component.renderTranscriptStatus(100, component.render(100));
+			expect(pendingPreview.length).toBeGreaterThan(3);
+
+			component.setArgsComplete();
+			component.updateResult(
+				{
+					content: [],
+					details: {
+						file: "long.txt",
+						mode: "NORMAL",
+						cursor: { line: 1, col: 1 },
+						totalLines: 50,
+						modified: true,
+						viewport: { start: 1, end: 5 },
+						viewportLines: Array.from({ length: 5 }, (_, index) => ({
+							line: index + 1,
+							text: `line ${index + 1}`,
+							isCursor: index === 0,
+							isSelected: false,
+						})),
+					},
+				},
+				true,
+			);
+			tui.requestRender();
+			await terminal.waitForRender();
+			const partialPreview = component.renderTranscriptStatus(100, component.render(100));
+			expect(partialPreview.length).toBe(pendingPreview.length);
+			const viewport = terminal.getViewport().map(line => Bun.stripANSI(line).trimEnd());
+			const viewportHistory = viewport.filter(line => line.startsWith("history-"));
+			expect(new Set(viewportHistory).size).toBe(viewportHistory.length);
+			expect(viewport.slice(-2)).toEqual(["editor", "footer"]);
+			expect(viewport.join("\n")).toContain(theme!.boxSharp.bottomLeft);
+		} finally {
+			component.dispose();
+			tui.stop();
+		}
+	});
+
+	it("keeps the vim pending preview floor across open-to-edit partials and resize/expand", async () => {
+		const previewDir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "vim-preview-floor-"));
+		const filePath = path.join(previewDir, "long.txt");
+		await Bun.write(filePath, Array.from({ length: 50 }, (_, index) => `line ${index + 1}`).join("\n"));
+		const tool = new VimTool(createSession(previewDir));
+		const theme = await loadTestTheme();
+		expect(theme).toBeDefined();
+		await themeModule.initTheme(false, undefined, undefined, "red-claw", "blue-crab");
+		const uiStub = { requestRender() {} } as unknown as TUI;
+
+		await tool.execute("open", { file: "long.txt" });
+		const component = new ToolExecutionComponent(
+			"edit",
+			{ file: "long.txt", steps: [step(["ggdGi"])] },
+			{},
+			undefined,
+			uiStub,
+			previewDir,
+		);
+		const pendingPreview = component.renderTranscriptStatus(100, component.render(100));
+		expect(pendingPreview.length).toBeGreaterThan(3);
+
+		component.updateResult(
+			{
+				content: [],
+				details: {
+					file: "long.txt",
+					mode: "NORMAL",
+					cursor: { line: 1, col: 1 },
+					totalLines: 50,
+					modified: true,
+					viewport: { start: 1, end: 5 },
+					viewportLines: Array.from({ length: 5 }, (_, index) => ({
+						line: index + 1,
+						text: `line ${index + 1}`,
+						isCursor: index === 0,
+						isSelected: false,
+					})),
+				},
+			},
+			true,
+		);
+
+		expect(component.renderTranscriptStatus(100, component.render(100)).length).toBe(pendingPreview.length);
+		expect(component.renderTranscriptStatus(60, component.render(60)).length).toBe(pendingPreview.length);
+		component.setExpanded(true);
+		const expandedPreview = component.renderTranscriptStatus(100, component.render(100));
+		expect(expandedPreview.length).toBe(pendingPreview.length);
+		expect(Bun.stripANSI(expandedPreview.join("\n"))).toContain(theme!.boxSharp.bottomLeft);
+	});
+
+	it("keeps settled failure envelopes free of stale vim viewport detail", async () => {
+		const previewDir = await tempDirs.mkdtemp(path.join(os.tmpdir(), "vim-failure-detail-"));
+		const filePath = path.join(previewDir, "stale.txt");
+		await Bun.write(filePath, "stale-viewport-line");
+		const tool = new VimTool(createSession(previewDir));
+		const theme = await loadTestTheme();
+		expect(theme).toBeDefined();
+		await themeModule.initTheme(false, undefined, undefined, "red-claw", "blue-crab");
+		const uiStub = { requestRender() {} } as unknown as TUI;
+
+		await tool.execute("open", { file: "stale.txt" });
+		const component = new ToolExecutionComponent(
+			"edit",
+			{ file: "stale.txt", steps: [step(["ggdGi"])] },
+			{},
+			undefined,
+			uiStub,
+			previewDir,
+		);
+		component.updateResult(
+			{
+				content: [{ type: "text", text: "Tool call refused" }],
+				details: { failureKind: "argument_validation" },
+				isError: true,
+			},
+			false,
+		);
+		const output = Bun.stripANSI(component.render(80).join("\n"));
+		expect(output).toContain("Tool call refused");
+		expect(output).not.toContain("stale-viewport-line");
+		expect(output).not.toContain("pending");
+		expect(output).not.toContain("running");
 	});
 
 	it("caches repeated renders for the same viewport snapshot", async () => {

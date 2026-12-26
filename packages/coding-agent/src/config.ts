@@ -134,42 +134,6 @@ export interface ConfigFileResult<T> {
 	content: T;
 }
 
-/**
- * Find the first existing config file (for non-JSON files like SYSTEM.md).
- * Returns just the path, or undefined if not found.
- */
-export function findConfigFile(subpath: string, options: GetConfigDirsOptions = {}): string | undefined {
-	const dirs = getConfigDirs("", { ...options, existingOnly: false });
-
-	for (const { path: base } of dirs) {
-		const filePath = path.join(base, subpath);
-		if (fs.existsSync(filePath)) {
-			return filePath;
-		}
-	}
-
-	return undefined;
-}
-
-/**
- * Find the first existing config file with metadata.
- */
-export function findConfigFileWithMeta(
-	subpath: string,
-	options: GetConfigDirsOptions = {},
-): Omit<ConfigFileResult<never>, "content"> | undefined {
-	const dirs = getConfigDirs("", { ...options, existingOnly: false });
-
-	for (const { path: base, source, level } of dirs) {
-		const filePath = path.join(base, subpath);
-		if (fs.existsSync(filePath)) {
-			return { path: filePath, source, level };
-		}
-	}
-
-	return undefined;
-}
-
 // =============================================================================
 // Walk-Up Config Discovery (for monorepo scenarios)
 // =============================================================================

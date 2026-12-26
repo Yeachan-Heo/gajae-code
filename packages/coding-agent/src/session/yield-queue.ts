@@ -27,8 +27,8 @@ export interface YieldQueueOptions {
 	/** A held batch may have been acknowledged by another consumer before dispatch. */
 	onEmptyFlush?(): void;
 	/** Retry only failures before a dependency batch acquired a delivery owner. */
-	retainRejectedIdleBatch?(): boolean;
-	/** A second pre-acceptance refusal surfaces outcomes without another automatic attempt. */
+	retainRejectedIdleBatch?(messages: readonly AgentMessage[]): boolean;
+	/** A second pre-acceptance refusal hands off the surviving batch for reporting, not retry. */
 	onPermanentIdleFailure?(messages: readonly AgentMessage[], error: unknown): Promise<void>;
 	onEntriesRetained?(kind: string, entries: readonly unknown[]): void;
 	/** Only the queue owner may inspect payloads to identify discardable awaited outcomes. */
@@ -38,15 +38,13 @@ export interface YieldQueueOptions {
 	/** Snapshot ownership before the first origin group can settle. */
 	onStreamingGroups?(messages: readonly AgentMessage[]): void;
 	injectStreaming(msg: AgentMessage): void | Promise<void>;
-	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void>;
+	/** A temporary fence returns the undelivered messages to their original dispatchers. */
+	injectIdle(messages: AgentMessage[], signal?: AbortSignal): Promise<void | "defer">;
 	/** Hold delivery admission across draining, message construction and injection. */
 	withIdleAdmission?(body: () => Promise<void>, signal?: AbortSignal): Promise<void>;
 	scheduleIdleFlush(run: (signal?: AbortSignal) => Promise<void>, onSkip: () => void): void;
 	getIdleFlushSignal?(): AbortSignal | undefined;
-	/**
-	 * Release per-entry delivery claims after idle entries are dropped without
-	 * delivery. Called once per kind while dropping a terminal admission failure.
-	 */
+	/** Release per-entry claims by kind after terminal admission failure or a concurrent clear. */
 	onIdleEntriesDropped?(kind: string, entries: readonly unknown[]): void;
 }
 
@@ -84,10 +82,10 @@ export class YieldQueue {
 	readonly #options: YieldQueueOptions;
 	readonly #dispatchers = new Map<string, StoredDispatcher>();
 	readonly #entries = new Map<string, unknown[]>();
-	#idleFlushPending = false;
-	#idleFlushPendingOwner: symbol | undefined;
+	#idleFlushPendingOwner: { rearmOnSkip: boolean } | undefined;
 	#clearGeneration = 0;
 	readonly #builtEntries = new WeakMap<AgentMessage, { kind: string; entries: unknown[]; generation: number }>();
+	readonly #pendingIdleBatches = new Set<AgentMessage[]>();
 
 	constructor(options: YieldQueueOptions) {
 		this.#options = options;
@@ -148,6 +146,40 @@ export class YieldQueue {
 		this.#builtEntries.delete(message);
 	}
 
+	isBuiltFrom(message: AgentMessage, kind: string): boolean {
+		return this.#builtEntries.get(message)?.kind === kind;
+	}
+
+	isBuiltFromAwaitedResult(message: AgentMessage): boolean {
+		const built = this.#builtEntries.get(message);
+		const matches = this.#options.isAwaitedResult;
+		return built?.kind === "async-result" && !!matches && built.entries.every(matches);
+	}
+
+	/** A run or failure handler now owns the batch, so a purge cannot take it back. */
+	acceptIdleBatch(messages: AgentMessage[]): void {
+		this.#pendingIdleBatches.delete(messages);
+	}
+
+	/** Remove built messages still awaiting idle admission, including their retry input. */
+	removePendingIdleMessages(kind: string, matches: (message: AgentMessage) => boolean): number {
+		let removed = 0;
+		for (const messages of this.#pendingIdleBatches) {
+			let kept = 0;
+			for (const message of messages) {
+				const built = this.#builtEntries.get(message);
+				if (built?.kind === kind && built.generation === this.#clearGeneration && matches(message)) {
+					this.releaseBuiltMessage(message);
+					removed++;
+				} else {
+					messages[kept++] = message;
+				}
+			}
+			messages.length = kept;
+		}
+		return removed;
+	}
+
 	/** Restore an unaccepted streaming batch with its original stale checks and origin grouping. */
 	retainRejectedMessage(message: AgentMessage): boolean {
 		const built = this.#builtEntries.get(message);
@@ -161,7 +193,6 @@ export class YieldQueue {
 
 	async flush(mode: YieldFlushMode, signal?: AbortSignal): Promise<void> {
 		if (mode === "idle") {
-			this.#idleFlushPending = false;
 			this.#idleFlushPendingOwner = undefined;
 		}
 		if (mode === "idle") {
@@ -229,13 +260,11 @@ export class YieldQueue {
 	async #flushEntries(mode: YieldFlushMode, signal?: AbortSignal): Promise<void> {
 		if (this.#options.isHeld?.()) return;
 		const idleMessages: AgentMessage[] = [];
-		const drained = new Map<string, unknown[]>();
 		const clearGeneration = this.#clearGeneration;
 		let messageCount = 0;
 		for (const [kind, dispatcher] of this.#dispatchers) {
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
-			if (mode === "idle") drained.set(kind, entries);
 			const messages = this.#build(kind, dispatcher, entries) ?? [];
 			messageCount += messages.length;
 			if (mode === "streaming" && messages.length) this.#options.onStreamingGroups?.(messages);
@@ -253,31 +282,64 @@ export class YieldQueue {
 			}
 		}
 		if (mode === "idle" && idleMessages.length > 0) {
+			this.#pendingIdleBatches.add(idleMessages);
+			let deferred = false;
 			try {
-				await this.#options.injectIdle(idleMessages, signal);
-			} catch (error) {
-				logger.warn("Yield queue idle dispatch failed", { error: formatError(error) });
-				if (this.#clearGeneration === clearGeneration && this.#options.retainRejectedIdleBatch?.()) {
-					// One immediate retry, never a timer loop. An accepted provider failure must not replay.
+				for (let attempt = 0; attempt < 2 && idleMessages.length > 0; attempt++) {
 					try {
-						await this.#options.injectIdle(idleMessages, signal);
-					} catch (retryError) {
-						logger.warn("Yield queue idle retry refused", { error: formatError(retryError) });
-						if (this.#clearGeneration === clearGeneration && this.#options.retainRejectedIdleBatch?.()) {
-							if (this.#options.onPermanentIdleFailure)
-								await this.#options.onPermanentIdleFailure(idleMessages, retryError);
-							else
-								for (const [kind, entries] of drained) {
-									this.#entries.set(kind, [...entries, ...(this.#entries.get(kind) ?? [])]);
-									this.#options.onEntriesRetained?.(kind, entries);
-								}
+						deferred = (await this.#options.injectIdle(idleMessages, signal)) === "defer";
+						break;
+					} catch (error) {
+						logger.warn(attempt === 0 ? "Yield queue idle dispatch failed" : "Yield queue idle retry refused", {
+							error: formatError(error),
+						});
+						if (this.#clearGeneration !== clearGeneration) {
+							this.#restoreIdleMessages(idleMessages, clearGeneration);
+							break;
+						}
+						if (!this.#options.retainRejectedIdleBatch?.(idleMessages)) break;
+						// One immediate retry, never a timer loop. An accepted provider failure must not replay.
+						if (attempt === 0) continue;
+						if (this.#options.onPermanentIdleFailure) {
+							// The reporter can append before awaiting persistence. A purge must not
+							// reclaim that input or change the batch while the reporter iterates it.
+							this.acceptIdleBatch(idleMessages);
+							await this.#options.onPermanentIdleFailure(idleMessages, error);
+						} else {
+							this.#restoreIdleMessages(idleMessages, clearGeneration);
 						}
 					}
 				}
+			} finally {
+				this.acceptIdleBatch(idleMessages);
+			}
+			if (deferred) {
+				this.#restoreIdleMessages(idleMessages, clearGeneration);
+				this.rearmIdle();
 			}
 			for (const message of idleMessages) this.releaseBuiltMessage(message);
 		}
 		if (messageCount === 0 && !this.has()) this.#options.onEmptyFlush?.();
+	}
+
+	#restoreIdleMessages(messages: readonly AgentMessage[], clearGeneration: number): void {
+		const deferred = new Map<string, unknown[]>();
+		for (const message of messages) {
+			const built = this.#builtEntries.get(message);
+			if (!built) continue;
+			const entries = deferred.get(built.kind);
+			if (entries) entries.push(...built.entries);
+			else deferred.set(built.kind, [...built.entries]);
+		}
+		for (const [kind, entries] of deferred) {
+			// Stop may have cleared the queue while the injector returned ownership.
+			if (clearGeneration !== this.#clearGeneration) {
+				this.#options.onIdleEntriesDropped?.(kind, entries);
+				continue;
+			}
+			this.#entries.set(kind, [...entries, ...(this.#entries.get(kind) ?? [])]);
+			this.#options.onEntriesRetained?.(kind, entries);
+		}
 	}
 
 	clear(onDrop?: (kind: string, entries: readonly unknown[]) => void): void {
@@ -286,7 +348,6 @@ export class YieldQueue {
 			for (const [kind, entries] of this.#entries) onDrop(kind, entries);
 		}
 		this.#entries.clear();
-		this.#idleFlushPending = false;
 		this.#idleFlushPendingOwner = undefined;
 	}
 
@@ -306,8 +367,20 @@ export class YieldQueue {
 	}
 
 	/** Drop only the queued entries of a single kind, leaving other kinds intact. */
-	clearKind(kind: string): void {
+	clearKind(kind: string, onDrop?: (entries: readonly unknown[]) => void): void {
+		const entries = this.#entries.get(kind);
 		this.#entries.delete(kind);
+		if (entries?.length) onDrop?.(entries);
+	}
+
+	/** Purge matching entries without draining or disturbing other kinds. */
+	removeMatching<P>(kind: string, matches: (entry: P) => boolean): number {
+		const entries = this.#entries.get(kind);
+		if (!entries?.length) return 0;
+		const retained = entries.filter(entry => !matches(entry as P));
+		if (retained.length > 0) this.#entries.set(kind, retained);
+		else this.#entries.delete(kind);
+		return entries.length - retained.length;
 	}
 
 	/**
@@ -316,31 +389,35 @@ export class YieldQueue {
 	 * fenced are not stranded until an unrelated enqueue or agent yield.
 	 */
 	rearmIdle(): void {
-		if (this.#options.isStreaming()) return;
-		for (const entries of this.#entries.values()) {
-			if (entries.length > 0) {
-				this.#scheduleIdleFlush();
-				return;
-			}
+		if (this.#options.isStreaming() || !this.has()) return;
+		if (this.#idleFlushPendingOwner) {
+			// A pre-transition reservation may be cancelled but not have observed
+			// its cancelled signal yet. Let that reservation either run or rearm.
+			this.#idleFlushPendingOwner.rearmOnSkip = true;
+			return;
 		}
+		this.#scheduleIdleFlush();
 	}
 
 	#scheduleIdleFlush(): void {
-		if (this.#idleFlushPending) return;
-		this.#idleFlushPending = true;
-		const owner = Symbol("idle-flush");
+		if (this.#idleFlushPendingOwner) return;
+		const owner = { rearmOnSkip: false };
 		this.#idleFlushPendingOwner = owner;
 		const releaseOwner = () => {
-			if (this.#idleFlushPendingOwner !== owner) return;
+			if (this.#idleFlushPendingOwner !== owner) return false;
 			this.#idleFlushPendingOwner = undefined;
-			this.#idleFlushPending = false;
+			return true;
 		};
 		try {
-			this.#options.scheduleIdleFlush(async signal => {
-				releaseOwner();
-				if (this.#options.isStreaming()) return;
-				await this.flush("idle", signal);
-			}, releaseOwner);
+			this.#options.scheduleIdleFlush(
+				async signal => {
+					if (!releaseOwner() || this.#options.isStreaming()) return;
+					await this.flush("idle", signal);
+				},
+				() => {
+					if (releaseOwner() && owner.rearmOnSkip) this.rearmIdle();
+				},
+			);
 		} catch (error) {
 			releaseOwner();
 			logger.warn("Yield queue idle flush scheduling failed", { error: formatError(error) });
@@ -379,8 +456,7 @@ export class YieldQueue {
 			survivors.push(entry);
 		}
 		if (survivors.length === 0) return null;
-		// Build one message per ownership-origin group (when the dispatcher
-		// declares a groupKey) so a later owned-scope drop of one group never
+		// Split awaited results even without a dispatcher groupKey, so a drop of one group never
 		// suppresses another group's entries. Groups are partitioned into
 		// CONTIGUOUS origin runs (preserving the queued FIFO chronology): with
 		// entries A1, B1, A2, a map grouping every A together would deliver A2
@@ -388,14 +464,17 @@ export class YieldQueue {
 		// (review thread P2).
 		const groups: unknown[][] = [];
 		let currentGroupKey: string | undefined;
+		let currentAwaited = false;
 		for (const entry of survivors) {
 			const key = dispatcher.groupKey ? dispatcher.groupKey(entry) : "default";
+			const awaited = kind === "async-result" && !!this.#options.isAwaitedResult?.(entry);
 			const last = groups[groups.length - 1];
-			if (last !== undefined && currentGroupKey === key) {
+			if (last !== undefined && currentGroupKey === key && currentAwaited === awaited) {
 				last.push(entry);
 			} else {
 				groups.push([entry]);
 				currentGroupKey = key;
+				currentAwaited = awaited;
 			}
 		}
 		const messages: AgentMessage[] = [];
