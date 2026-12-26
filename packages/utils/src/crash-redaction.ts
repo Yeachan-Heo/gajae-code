@@ -1631,7 +1631,7 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 						continue;
 					}
 					if (isEmptyAssignment(continuationLine.trimEnd())) break;
-					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+)(.*)\r?$/);
+					const continuationMatch = continuationLine.match(/^([+-]?)([ \t]+|(?=[\[{]))(.*)\r?$/);
 					if (continuationMatch) {
 						awaitingValue = false;
 						const [, diffPrefix, indent, content] = continuationMatch;
@@ -1641,11 +1641,14 @@ function collectFoldedHeaderRanges(text: string, rules: CredentialRedactionRules
 							i += 1;
 							continue;
 						}
-						if (content.trim() === "[" || content.trim() === "{") {
-							const openBracket = content.trim()[0];
+						const openBracket = content.trimStart()[0];
+						if (openBracket === "[" || openBracket === "{") {
 							const closeBracket = openBracket === "[" ? "]" : "}";
 							const start = current.start + continuationLine.indexOf(openBracket);
 							const end = findCredentialContainerEnd(text, start, text.length - start, lineScan, "folded").value;
+							if (content.trim() !== openBracket) {
+								out.push({ start, end: current.end, label: "«redacted»" });
+							}
 							i++;
 							while (i < lines.length && lines[i].start < end) {
 								const row = lines[i++];
@@ -2946,7 +2949,9 @@ function findCredentialContainerEnd(
 	const preScanned = delimiterScan?.scanned ?? 0;
 	let quoteEscapeDepth = 0;
 	let lastContraction = -1;
-	let ambiguousApostrophe = false;
+	// A word-internal apostrophe may turn out to be prose. Preserve any nesting
+	// after it, but never let an ambiguous closer end its enclosing container.
+	let ambiguousDepth = 0;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
 	for (let index = start + 1; index < limit; index++) {
@@ -2961,22 +2966,22 @@ function findCredentialContainerEnd(
 				backslashCount % 2 === 1 &&
 				(nextCharacter === '"' || nextCharacter === "'" || nextCharacter === "`")
 			) {
-				if (quote === undefined || (ambiguousApostrophe && startsFoldedLiteral(text, index))) {
+				if (quote === undefined || (ambiguousDepth > 0 && startsFoldedLiteral(text, index))) {
 					const delimiter = backslashEnd + 1;
 					if (nextCharacter === "'" && isFoldedContraction(text, start, index, lastContraction, delimiter)) {
 						lastContraction = delimiter;
 					} else {
 						quote = nextCharacter;
-						ambiguousApostrophe = quote === "'" && isWordApostrophe(text, index, delimiter);
+						ambiguousDepth = quote === "'" && isWordApostrophe(text, index, delimiter) ? closing.length : 0;
 						quoteEscapeDepth = backslashCount;
 					}
 				} else if (
 					quote === nextCharacter &&
 					quoteEscapeDepth === backslashCount &&
-					!(ambiguousApostrophe && isWordApostrophe(text, index, backslashEnd + 1))
+					!(ambiguousDepth > 0 && isWordApostrophe(text, index, backslashEnd + 1))
 				) {
 					quote = undefined;
-					ambiguousApostrophe = false;
+					ambiguousDepth = 0;
 					quoteEscapeDepth = 0;
 				}
 				index = backslashEnd + 1;
@@ -2997,23 +3002,33 @@ function findCredentialContainerEnd(
 			continue;
 		}
 		if (
-			ambiguousApostrophe &&
+			ambiguousDepth > 0 &&
 			(character === "'" || character === '"' || character === "`") &&
 			startsFoldedLiteral(text, index)
 		) {
 			quote = character;
 			quoteEscapeDepth = 0;
-			ambiguousApostrophe = false;
+			ambiguousDepth = 0;
 			continue;
+		}
+		if (!quote || ambiguousDepth > 0) {
+			if (character === "[") closing.push("]");
+			else if (character === "{") closing.push("}");
+			else if (closing.length > ambiguousDepth && character === closing[closing.length - 1]) {
+				closing.pop();
+				if (closing.length === 0) {
+					return { value: index + 1, scanned: preScanned + (index + 1 - start) };
+				}
+			}
 		}
 		if (quote) {
 			if (
 				character === quote &&
 				quoteEscapeDepth === 0 &&
-				!(ambiguousApostrophe && isWordApostrophe(text, index, index))
+				!(ambiguousDepth > 0 && isWordApostrophe(text, index, index))
 			) {
 				quote = undefined;
-				ambiguousApostrophe = false;
+				ambiguousDepth = 0;
 			}
 			continue;
 		}
@@ -3028,16 +3043,9 @@ function findCredentialContainerEnd(
 				/(?:^|\W)(?:rb|br|b)$/i.test(text.slice(Math.max(start, index - 3), index)))
 		) {
 			quote = character;
-			ambiguousApostrophe = mode === "folded" && character === "'" && isWordApostrophe(text, index, index);
+			ambiguousDepth =
+				mode === "folded" && character === "'" && isWordApostrophe(text, index, index) ? closing.length : 0;
 			continue;
-		}
-		if (character === "[") closing.push("]");
-		else if (character === "{") closing.push("}");
-		else if (character === closing[closing.length - 1]) {
-			closing.pop();
-			if (closing.length === 0) {
-				return { value: index + 1, scanned: preScanned + (index + 1 - start) };
-			}
 		}
 	}
 	return { value: mode === "folded" ? limit + 1 : unclosedEnd, scanned: preScanned + (limit - start) };

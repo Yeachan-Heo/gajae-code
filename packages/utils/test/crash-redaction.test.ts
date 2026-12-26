@@ -569,6 +569,26 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("keeps nested folded containers after ambiguous prose inside the outer credential", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const prefix of ["+", "-"]) {
+				for (const quote of ["'", "\\'"]) {
+					for (const [open, close] of [
+						["[", "]"],
+						["{", "}"],
+						["[{", "}]"],
+					] as const) {
+						const nested = `${prefix}password=\n${prefix}  ${open}\n${prefix}O'Brien and D'Angelo,\n${prefix}  ${open}\n${prefix}${quote}alpha${quote}\n${prefix}  ${close}\n${prefix}Error: secondCanary`;
+						expect(redact(nested)).not.toContain("secondCanary");
+						const closed = redact(`${nested}\n${prefix}  ${close}\nError: keep`);
+						expect(closed).not.toContain("secondCanary");
+						expect(closed).toEndWith("Error: keep");
+					}
+				}
+			}
+		}
+	});
+
 	it("keeps literal openers after chained contractions inside folded credentials", () => {
 		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
