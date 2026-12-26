@@ -1046,6 +1046,44 @@ describe("deleteSessionTranscript managed contract", () => {
 		}
 	});
 
+	it("keeps a manual title committed by an earlier rewrite when deletion blocks its queued patch", async () => {
+		const { file, manager } = await createLiveManagedSession();
+		let release: (() => void) | undefined;
+		const expectCommittedTitle = async () => {
+			const expected = { title: "manual title", titleSource: "user" } as const;
+			expect(manager.getSessionName()).toBe(expected.title);
+			expect(manager.titleSource).toBe(expected.titleSource);
+			expect(manager.getHeader()).toMatchObject(expected);
+			const [header] = (await Bun.file(file).text()).split("\n", 1);
+			expect(JSON.parse(header!)).toMatchObject(expected);
+		};
+		try {
+			await manager.setSessionName("original title", "auto");
+			SessionManagerTestHooks.beforeTitlePatchPersistence = async () => {
+				release = await acquireManagedSessionDeleteBarrier(file);
+			};
+			// The title is applied in memory while the preceding rewrite is still preparing its input.
+			await Promise.all([
+				manager.rewriteEntries(),
+				expect(manager.setSessionName("manual title", "user")).rejects.toBeInstanceOf(
+					ManagedSessionDeletionInProgressError,
+				),
+			]);
+			await expectCommittedTitle();
+			expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+			release?.();
+			release = undefined;
+			SessionManagerTestHooks.beforeTitlePatchPersistence = undefined;
+			expect(await manager.setSessionName("automatic replacement", "auto")).toBe(false);
+			await manager.rewriteEntries();
+			await expectCommittedTitle();
+		} finally {
+			SessionManagerTestHooks.beforeTitlePatchPersistence = undefined;
+			release?.();
+			await manager.close();
+		}
+	});
+
 	it("deletes a default global managed transcript whose header cwd is HOME", async () => {
 		const home = path.join(root, "home");
 		const agentDir = path.join(home, ".gjc", "agent");

@@ -22082,18 +22082,22 @@ export class SessionManager {
 					},
 				);
 			} catch (error) {
-				// A definite not-committed rejection is safe to roll back even though the
-				// persistence lane had started: the identity fence refused before writing, so
-				// the transcript never received this title. Leaving it applied would make the
-				// opener show a title the transcript does not carry.
-				const definitelyNotCommitted =
+				const patchRefused =
 					!persistenceStarted || error instanceof ManagedAppendIdentityMismatchError || isWriteGateRefusal(error);
 				if (
-					definitelyNotCommitted &&
+					patchRefused &&
 					this.#titleMutationRevision === revision &&
 					this.#committedIdentityGeneration === identityGeneration &&
 					this.#sessionId === sessionId
 				) {
+					// A queued rewrite may already have published this title. On a write gate
+					// refusal #appendHeaderPatch restored the last committed pair, not necessarily
+					// the values from before this mutation.
+					if (isWriteGateRefusal(error) && header && this.#fileEntries.includes(header)) {
+						this.#sessionName = header.title;
+						this.#titleSource = header.titleSource;
+						throw error;
+					}
 					this.#sessionName = previousName;
 					this.#titleSource = previousSource;
 					if (header && this.#fileEntries.includes(header)) {
