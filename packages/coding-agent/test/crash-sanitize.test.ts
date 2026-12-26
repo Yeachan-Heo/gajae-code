@@ -128,7 +128,18 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 
 	it("preserves diagnostics after short contractions in folded credentials", () => {
 		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
-		for (const word of ["it's", "I'm", "we're", "he'd"]) {
+		for (const word of [
+			"it's",
+			"I'm",
+			"we're",
+			"he'd",
+			"he'd've",
+			"I'd've",
+			"we'd've",
+			"o'clock",
+			"ma'am",
+			"y'all",
+		]) {
 			const output = sanitized(`password:\n  [\n    ${word} private\n  ]\n${diagnostics}`);
 			expect(output).not.toContain("private");
 			expect(output).toContain("Error: keep");
@@ -146,7 +157,7 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(recovered).not.toContain("secondCanary");
 		expect(recovered).toContain("Error: keep");
 		expect(recovered).toContain("at main");
-		for (const opener of ["b's", "rb'd", "'m"]) {
+		for (const opener of ["b's", "rb'd", "'m", "br'clock", "r'all", "'am"]) {
 			const output = sanitized(`password:\n  [\n    ${opener}]\nError: secondCanary'\n  ]\n${diagnostics}`);
 			expect(output).not.toContain("secondCanary");
 			expect(output).toContain("Error: keep");

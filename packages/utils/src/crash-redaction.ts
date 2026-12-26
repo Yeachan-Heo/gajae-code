@@ -2945,6 +2945,7 @@ function findCredentialContainerEnd(
 	const escapedQuoteDelimiter = delimiterScan?.value;
 	const preScanned = delimiterScan?.scanned ?? 0;
 	let quoteEscapeDepth = 0;
+	let lastContraction = -1;
 	const closing = [text[start] === "[" ? "]" : "}"];
 	let quote: "'" | '"' | "`" | undefined;
 	for (let index = start + 1; index < limit; index++) {
@@ -2960,7 +2961,10 @@ function findCredentialContainerEnd(
 				(nextCharacter === '"' || nextCharacter === "'" || nextCharacter === "`")
 			) {
 				if (quote === undefined) {
-					if (nextCharacter !== "'" || !isFoldedContraction(text, start, index, backslashEnd + 1)) {
+					const delimiter = backslashEnd + 1;
+					if (nextCharacter === "'" && isFoldedContraction(text, start, index, lastContraction, delimiter)) {
+						lastContraction = delimiter;
+					} else {
 						quote = nextCharacter;
 						quoteEscapeDepth = backslashCount;
 					}
@@ -2989,7 +2993,10 @@ function findCredentialContainerEnd(
 			if (character === quote && quoteEscapeDepth === 0) quote = undefined;
 			continue;
 		}
-		if (mode === "folded" && character === "'" && isFoldedContraction(text, start, index)) continue;
+		if (mode === "folded" && character === "'" && isFoldedContraction(text, start, index, lastContraction)) {
+			lastContraction = index;
+			continue;
+		}
 		if (
 			(character === '"' || character === "'" || character === "`") &&
 			(mode !== "current" ||
@@ -3012,9 +3019,20 @@ function findCredentialContainerEnd(
 }
 
 // Byte prefixes like b's and rb'd still open literals, even after a contraction.
-function isFoldedContraction(text: string, start: number, index: number, apostrophe = index): boolean {
+function isFoldedContraction(
+	text: string,
+	start: number,
+	index: number,
+	lastContraction: number,
+	apostrophe = index,
+): boolean {
 	const before = text.slice(Math.max(start, index - 3), index);
-	const after = text.slice(apostrophe + 1, apostrophe + 4);
+	const after = text.slice(apostrophe + 1, apostrophe + 7);
+	// Only extend an already recognized 'd, never a closing quote followed by d.
+	if (lastContraction === index - 2 && /'d$/i.test(before) && /^ve\b/i.test(after)) return true;
+	if (/\bo$/i.test(before) && /^clock\b/i.test(after)) return true;
+	if (/\bma$/i.test(before) && /^am\b/i.test(after)) return true;
+	if (/\by$/i.test(before) && /^all\b/i.test(after)) return true;
 	if (/\p{L}{3}$/u.test(before) && /^(?:s|t|d|m|re|ve|ll)\b/i.test(after)) return true;
 	if (/\bi$/i.test(before) && /^(?:m|d|ve|ll)\b/i.test(after)) return true;
 	if (/\bwe$/i.test(before) && /^(?:re|d|ve|ll)\b/i.test(after)) return true;
