@@ -2,13 +2,15 @@
  * Process @file CLI arguments into text content and image attachments
  */
 import * as fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent, VideoReferenceContent } from "@gajae-code/ai/core";
-import { getProjectDir, isEnoent, readImageMetadata } from "@gajae-code/utils";
+import { getProjectDir, isEnoent, parseImageMetadata, readImageMetadata } from "@gajae-code/utils";
 import chalk from "chalk";
 import { escapePromptMetadata } from "../session/messages";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatBytes } from "../tools/render-utils";
+import { namesNothing, WorkspaceConfinement } from "../tools/workspace-confine";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { createVideoReference, videoMimeType } from "../utils/video";
 
@@ -28,6 +30,39 @@ export interface ProcessFileOptions {
 	autoResizeImages?: boolean;
 }
 
+interface FileArgumentSource {
+	size: number;
+	bytes?: Buffer;
+	confined?: boolean;
+}
+
+/**
+ * The size of an `@file`, and its bytes when it lies in a confined root: there the model may
+ * replace the file at any time, so size and content come from one descriptor the pinned walk
+ * opened. `undefined` when there is no such file.
+ */
+async function openFileArgument(file: string): Promise<FileArgumentSource | undefined> {
+	let handle: FileHandle;
+	try {
+		const confinement = WorkspaceConfinement.forUserPath(file);
+		if (!confinement) return fs.statSync(file, { throwIfNoEntry: false });
+		handle = await confinement.openFile(file);
+	} catch (error) {
+		if (isEnoent(error) || namesNothing(file)) return undefined;
+		throw error;
+	}
+	try {
+		const { size } = await handle.stat();
+		return {
+			size,
+			confined: true,
+			bytes: size > MAX_CLI_IMAGE_BYTES || videoMimeType(file) ? undefined : await handle.readFile(),
+		};
+	} finally {
+		await handle.close();
+	}
+}
+
 /** Process @file arguments into text content and image attachments */
 export async function processFileArguments(fileArgs: string[], options?: ProcessFileOptions): Promise<ProcessedFiles> {
 	const autoResizeImages = options?.autoResizeImages ?? true;
@@ -39,8 +74,14 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
 		const absolutePath = path.resolve(resolveReadPath(fileArg, getProjectDir()));
 
-		const stat = fs.statSync(absolutePath, { throwIfNoEntry: false });
-		if (!stat) {
+		let source: FileArgumentSource | undefined;
+		try {
+			source = await openFileArgument(absolutePath);
+		} catch (error) {
+			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+			process.exit(1);
+		}
+		if (!source) {
 			console.error(chalk.red(`Error: File not found: ${absolutePath}`));
 			process.exit(1);
 		}
@@ -48,33 +89,34 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		const videoMime = videoMimeType(absolutePath);
 		if (videoMime) {
 			const name = escapePromptMetadata(path.basename(absolutePath));
-			// Never decode a video container as text. Keep a readable placeholder so
-			// fallback prompts remain useful when the active model cannot take video.
-			const videoReference = await createVideoReference(absolutePath);
+			// A confined file must never be reopened by path for a later decoder pass.
+			const videoReference = source.confined ? undefined : await createVideoReference(absolutePath);
 			if (videoReference) {
 				videos.push(videoReference);
-				text += `<file name="${name}">(video, ${videoReference.mimeType}, ${formatBytes(stat.size)})</file>\n`;
+				text += `<file name="${name}">(video, ${videoReference.mimeType}, ${formatBytes(source.size)})</file>\n`;
 			} else {
-				text += `<file name="${name}">(video not attached: ${videoMime}, ${formatBytes(stat.size)})</file>\n`;
+				text += `<file name="${name}">(video not attached: ${videoMime}, ${formatBytes(source.size)})</file>\n`;
 			}
 			continue;
 		}
 
-		const imageMetadata = await readImageMetadata(absolutePath);
+		let imageMetadata = source.bytes ? parseImageMetadata(source.bytes) : null;
+		// A file over the larger limit is skipped whatever it is.
+		if (!source.bytes && source.size <= MAX_CLI_IMAGE_BYTES) imageMetadata = await readImageMetadata(absolutePath);
 		const mimeType = imageMetadata?.mimeType;
 		const maxBytes = mimeType ? MAX_CLI_IMAGE_BYTES : MAX_CLI_TEXT_BYTES;
-		if (stat.size > maxBytes) {
+		if (source.size > maxBytes) {
 			console.error(
-				chalk.yellow(`Warning: Skipping file contents (too large: ${formatBytes(stat.size)}): ${absolutePath}`),
+				chalk.yellow(`Warning: Skipping file contents (too large: ${formatBytes(source.size)}): ${absolutePath}`),
 			);
-			text += `<file name="${absolutePath}">(skipped: too large, ${formatBytes(stat.size)})</file>\n`;
+			text += `<file name="${absolutePath}">(skipped: too large, ${formatBytes(source.size)})</file>\n`;
 			continue;
 		}
 
 		// Read file, handling not-found gracefully
 		let buffer: Uint8Array;
 		try {
-			buffer = await Bun.file(absolutePath).bytes();
+			buffer = source.bytes ?? (await Bun.file(absolutePath).bytes());
 		} catch (err) {
 			if (isEnoent(err)) {
 				console.error(chalk.red(`Error: File not found: ${absolutePath}`));

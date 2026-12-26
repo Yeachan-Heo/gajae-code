@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { $credentialEnv } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { assertAgentCliCwd } from "../agent-cli-cwd";
 import { agyAcpResolveCliPath } from "../providers/antigravity-acp";
 import type {
 	UsageFetchContext,
@@ -188,6 +189,7 @@ async function runAgyUsageCli(cliPath: string, signal?: AbortSignal): Promise<Ag
 	if (!executable) return null;
 	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
 	try {
+		assertAgentCliCwd(process.cwd());
 		proc = Bun.spawn([executable, "usage", "--json"], {
 			stdin: "ignore",
 			stdout: "pipe",

@@ -1068,7 +1068,14 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 		if (recoverableIncompleteScopes.some(scope => scope.workspace === workspace && scope.reason === reason)) return;
 		recoverableIncompleteScopes.push({ workspace, reason });
 	};
+	// Recovery runs git on the host, in directories the model names. In a confined session
+	// that would run hooks the model wrote, and read repositories outside the root.
+	const confined = session.sessionManager.isFilesystemConfined();
 	const trackRecoverableBaselineAt = (cwd: string): void => {
+		if (confined) {
+			markRecoverableScopeIncomplete(cwd, "gjc does not run git outside the sandbox in a confined session");
+			return;
+		}
 		if (cwd === recoverableCwd) return;
 		recoverableCwd = cwd;
 		const baseline = captureRecoverablePatchBaseline(cwd);
@@ -1110,7 +1117,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			trackRecoverableBaselineAt(move.newCwd);
 		});
 		const agent = (session as { agent?: AgentSession["agent"] }).agent;
-		if (agent) {
+		if (agent && !confined) {
 			const previousBeforeToolCall = agent.beforeToolCall;
 			const wrappedBeforeToolCall: NonNullable<AgentSession["agent"]["beforeToolCall"]> = (context, signal) => {
 				const toolName = context.toolCall?.name?.toLowerCase();
@@ -1193,7 +1200,7 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			session.setSlashCommands(
 				await loadSlashCommands({
 					cwd: session.sessionManager.getCwd(),
-					includeProject: !session.sessionManager.isFilesystemConfined(),
+					includeProject: !confined,
 				}),
 			);
 		});
