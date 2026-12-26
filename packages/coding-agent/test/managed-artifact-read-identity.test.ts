@@ -4,6 +4,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
 import { ArtifactManager } from "../src/session/artifacts";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -95,6 +96,20 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform !== "linux")("managed artifact reads stay bound to captured file identity", () => {
+	for (const target of ["root", "file"]) {
+		it(`refuses ${target} mode drift without repairing permissions`, async () => {
+			const { manager, id, artifactPath, artifactsDir } = await fixture("private output");
+			const pathname = target === "root" ? artifactsDir : artifactPath;
+			const mode = target === "root" ? 0o750 : 0o640;
+			await fsp.chmod(pathname, mode);
+
+			await expect(manager.getPath(id)).rejects.toThrow("mode_mismatch");
+			await expect(manager.readRange(id)).rejects.toThrow("mode_mismatch");
+			await expect(manager.openReadStream(id)).rejects.toThrow("mode_mismatch");
+			expect((await fsp.stat(pathname)).mode & 0o777).toBe(mode);
+		});
+	}
+
 	it("preserves Blob text decoding for BOM, split UTF-8, and numeric byte ranges", async () => {
 		const { manager, id, artifactPath } = await fixture("﻿hé𐐀tail");
 		const file = Bun.file(artifactPath);
@@ -159,7 +174,7 @@ describe.skipIf(process.platform !== "linux")("managed artifact reads stay bound
 		const { manager, id, artifactPath, root } = await fixture("original bytes");
 		const replacement = path.join(root, "replacement.txt");
 		const displaced = path.join(root, "original.txt");
-		await fsp.writeFile(replacement, "replacement bytes");
+		await fsp.writeFile(replacement, "replacement bytes", { mode: 0o600 });
 		const stat = native.RecoveryFsRoot.prototype.stat;
 		let replaced = false;
 		vi.spyOn(native.RecoveryFsRoot.prototype, "stat").mockImplementation(function (
@@ -302,6 +317,69 @@ describe.skipIf(process.platform !== "linux")("managed artifact reads stay bound
 		expect(openedReadDescriptors).toBeGreaterThan(0);
 		expect(closedReadDescriptors).toBe(openedReadDescriptors);
 		expect(readDescriptors.size).toBe(0);
+	});
+});
+
+describe("managed artifact leaf access without full tree capture", () => {
+	it("distinguishes an absent leaf from a lost root binding", async () => {
+		const { store, artifactsDir, root } = await fixture("private output");
+		expect(store.captureArtifactDescriptor("absent.log")).toBeNull();
+		await fsp.rename(artifactsDir, path.join(root, "moved-artifacts"));
+		expect(() => store.captureArtifactDescriptor("absent.log")).toThrow("ENOENT");
+	});
+
+	it("serves getPath, exists, readRange, and openReadStream when captureTree fails on an unrelated sibling", async () => {
+		const content = "managed leaf content";
+		const { manager, store, id, artifactPath, artifactsDir } = await fixture(content);
+		await Bun.write(path.join(artifactsDir, "unrelated-sibling.log"), "unrelated sibling content");
+		const captureTree = vi.spyOn(store, "captureTree").mockImplementation(() => {
+			throw new Error("artifact_capacity_exceeded");
+		});
+
+		expect(await manager.getPath(id)).toBe(await fsp.realpath(artifactPath));
+		expect(await manager.exists(id)).toBe(true);
+		expect(await manager.readRange(id, { start: 8, endExclusive: 12 })).toBe("leaf");
+		const streamed = await manager.openReadStream(id);
+		expect(new TextDecoder().decode(await readStream(streamed))).toBe(content);
+		expect(captureTree).not.toHaveBeenCalled();
+	});
+
+	it.skipIf(process.platform === "win32")("rejects a leaf replaced by an outside symlink", async () => {
+		const { manager, id, artifactPath, root } = await fixture("trusted bytes");
+		const outside = path.join(root, "outside.txt");
+		const displaced = path.join(root, "displaced.txt");
+		await Bun.write(outside, "outside secret");
+		await fsp.rename(artifactPath, displaced);
+		await fsp.symlink(outside, artifactPath);
+
+		await expect(manager.getPath(id)).rejects.toThrow();
+		await expect(manager.readRange(id)).rejects.toThrow();
+		await expect(manager.openReadStream(id)).rejects.toThrow();
+		expect(await fsp.readFile(outside, "utf8")).toBe("outside secret");
+	});
+
+	it("rejects a leaf replaced by an outside hard link", async () => {
+		const { manager, id, artifactPath, root } = await fixture("trusted bytes");
+		const outside = path.join(root, "outside.txt");
+		const displaced = path.join(root, "displaced.txt");
+		await Bun.write(outside, "outside secret");
+		await fsp.rename(artifactPath, displaced);
+		await fsp.link(outside, artifactPath);
+
+		const refusal = process.platform === "linux" ? "hard_link" : "source_changed";
+		await expect(manager.getPath(id)).rejects.toThrow(refusal);
+		await expect(manager.readRange(id)).rejects.toThrow(refusal);
+		await expect(manager.openReadStream(id)).rejects.toThrow(refusal);
+		expect(await fsp.readFile(outside, "utf8")).toBe("outside secret");
+	});
+
+	it("rejects an artifact above the single-file cap before reading", async () => {
+		const { manager, id, artifactPath } = await fixture("small content");
+		await fsp.truncate(artifactPath, MANAGED_ARTIFACT_MAX_FILE_BYTES + 1);
+
+		await expect(manager.getPath(id)).rejects.toThrow("artifact_capacity_exceeded");
+		await expect(manager.readRange(id)).rejects.toThrow("artifact_capacity_exceeded");
+		await expect(manager.openReadStream(id)).rejects.toThrow("artifact_capacity_exceeded");
 	});
 });
 
