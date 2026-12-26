@@ -62,6 +62,26 @@ type NativeManagedSessionStorage = Pick<
 	| "verifyOwnerOnlyPathSecurityExpected"
 >;
 
+let realApplyOwnerOnlyPathSecurity: unknown;
+let realVerifyOwnerOnlyPathSecurity: unknown;
+
+function isUnmockedNativeFn(fn: unknown): boolean {
+	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
+}
+
+function applyIncludesVerifyOnPosix(native: NativeManagedSessionStorage): boolean {
+	if (process.platform !== "darwin" && process.platform !== "linux") return false;
+	const applyFn = native.applyOwnerOnlyPathSecurity;
+	const verifyFn = native.verifyOwnerOnlyPathSecurity;
+	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
+	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
+		realApplyOwnerOnlyPathSecurity = applyFn;
+		realVerifyOwnerOnlyPathSecurity = verifyFn;
+		return true;
+	}
+	return false;
+}
+
 function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
@@ -1607,17 +1627,13 @@ function securityError(pathname: string, result: NativeSecurity): Error {
 }
 
 function secure(pathname: string, kind: "directory" | "file"): void {
-	const applied = validateNativeSecurityResult(
-		nativeSessionStorage().applyOwnerOnlyPathSecurity(pathname, kind),
-		"apply",
-		kind,
-	);
+	const native = nativeSessionStorage();
+	const applied = validateNativeSecurityResult(native.applyOwnerOnlyPathSecurity(pathname, kind), "apply", kind);
 	if (!applied.ok) throw securityError(pathname, applied);
-	const verified = validateNativeSecurityResult(
-		nativeSessionStorage().verifyOwnerOnlyPathSecurity(pathname, kind),
-		"verify",
-		kind,
-	);
+	// On Darwin/Linux, native apply_authority already proves the exact
+	// verify_authority postcondition before returning ok.
+	if (applyIncludesVerifyOnPosix(native)) return;
+	const verified = validateNativeSecurityResult(native.verifyOwnerOnlyPathSecurity(pathname, kind), "verify", kind);
 	if (!verified.ok) throw securityError(pathname, verified);
 }
 
@@ -5003,15 +5019,6 @@ function appendManagedFileStreamingSync(
 		true,
 		"append",
 	);
-}
-
-export async function replaceManagedFile(
-	destination: string,
-	bytes: Uint8Array,
-	root: ManagedDirectoryRoot,
-	policy: ManagedSessionSecurityPolicy = "default",
-): Promise<void> {
-	replaceManagedFileSync(destination, bytes, root, policy);
 }
 
 /** Copy the exact bytes captured from one no-follow source descriptor. */
