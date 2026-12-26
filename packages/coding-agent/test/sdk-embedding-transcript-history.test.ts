@@ -105,6 +105,22 @@ test.each(["message", "ttsr_injection"])("has nothing to show for a malformed %s
 	expect(await readEmbeddedTranscriptHistory(malformed)).toBeUndefined();
 });
 
+test("has nothing to show when a later entry has a missing, blank, or duplicate id", async () => {
+	const { directory } = await transcript();
+	const header = { type: "session", version: 5, id: "malformed-entry", timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const entries = [
+		{ type: "custom", parentId: "first", timestamp: "0", customType: "missing-id" },
+		{ type: "message", id: "   ", parentId: "first", timestamp: "0", message: user("blank-id") },
+		{ type: "message", id: "first", parentId: "first", timestamp: "0", message: user("duplicate-id") },
+	];
+	for (const [index, entry] of entries.entries()) {
+		const file = path.join(directory, `malformed-entry-${index}.jsonl`);
+		await Bun.write(file, `${[header, first, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
+		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+	}
+});
+
 test("a view saved before tails were recorded lands on what was appended after it, but keeps another branch", async () => {
 	const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-history-legacy-")));
 	const cwd = path.join(directory, "project");

@@ -194,6 +194,31 @@ test("has no tail for a v1 transcript whose persisted entries have no stable ids
 	expect(await readEmbeddedTranscriptTail({ sessionManager: manager })).toBeUndefined();
 });
 
+test("has no tail when a later entry has a missing, blank, or duplicate id", async () => {
+	const { directory } = await store();
+	const sessionId = "malformed-tail";
+	const header = { type: "session", version: 5, id: sessionId, timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const entries = [
+		{ type: "custom", parentId: "first", timestamp: "0", customType: "missing-id" },
+		{ type: "message", id: "   ", parentId: "first", timestamp: "0", message: user("blank-id") },
+		{ type: "message", id: "first", parentId: "first", timestamp: "0", message: user("duplicate-id") },
+	];
+	const session = (file: string) => ({
+		sessionManager: {
+			getSessionFile: () => file,
+			getSessionId: () => sessionId,
+			getSessionIdentityGeneration: () => 0,
+			lastHeldEntryId: () => null,
+		} as unknown as SessionManager,
+	});
+	for (const [index, entry] of entries.entries()) {
+		const file = path.join(directory, `malformed-tail-${index}.jsonl`);
+		await Bun.write(file, `${[header, first, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
+		expect(await readEmbeddedTranscriptTail(session(file))).toBeUndefined();
+	}
+});
+
 test("has no tail to report for a transcript beyond the eager-read cap", async () => {
 	const { cwd, destination } = await store();
 	const app = SessionManager.create(cwd, destination);

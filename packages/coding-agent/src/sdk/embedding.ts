@@ -82,6 +82,21 @@ interface BoundedTranscriptRead {
 	ctimeNs: bigint;
 }
 
+function isValidTranscriptId(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && !/\s/.test(value);
+}
+
+function validatedSessionEntries(entries: FileEntry[]): SessionEntry[] | undefined {
+	const seenIds = new Set<string>();
+	const sessionEntries: SessionEntry[] = [];
+	for (const entry of entries.slice(1)) {
+		if (entry.type === "session" || !isValidTranscriptId(entry.id) || seenIds.has(entry.id)) return undefined;
+		seenIds.add(entry.id);
+		sessionEntries.push(entry);
+	}
+	return sessionEntries;
+}
+
 /**
  * Read a transcript from one nonblocking descriptor, bounded before allocation and during reads.
  * A FIFO, device, oversized file, or file that changes while it is read yields undefined.
@@ -171,11 +186,11 @@ export async function readEmbeddedTranscriptTail(
 		return undefined;
 	}
 	const header = entries[0];
-	if (header?.type !== "session" || header.id !== sessionId) return undefined;
+	if (header?.type !== "session" || !isValidTranscriptId(header.id) || header.id !== sessionId) return undefined;
 	if (header.version === undefined || header.version < 2) return undefined;
-	const entryIds = entries
-		.slice(1)
-		.flatMap(entry => ("id" in entry && typeof entry.id === "string" ? [entry.id] : []));
+	const sessionEntries = validatedSessionEntries(entries);
+	if (!sessionEntries) return undefined;
+	const entryIds = sessionEntries.map(entry => entry.id);
 	const held = manager.lastHeldEntryId(entryIds);
 	const tail: EmbeddedTranscriptTail = { committed: entryIds.at(-1) ?? null, held };
 	const after: TranscriptStamp = {
@@ -234,7 +249,7 @@ function projectHistory(
 	leaf?: { entryId: string | null; whenTail?: string | null },
 ): EmbeddedTranscriptHistory | undefined {
 	const header = entries[0];
-	if (header?.type !== "session" || typeof header.id !== "string") return undefined;
+	if (header?.type !== "session" || !isValidTranscriptId(header.id)) return undefined;
 	// v1 transcripts have no stable entry ids: migration would mint fresh ids on every read.
 	if (header.version === undefined || header.version < 2) return undefined;
 	for (const entry of entries) {
@@ -243,11 +258,10 @@ function projectHistory(
 		if (typeof message !== "object" || message === null || typeof (message as { role?: unknown }).role !== "string")
 			return undefined;
 	}
+	const sessionEntries = validatedSessionEntries(entries);
+	if (!sessionEntries) return undefined;
 	// Migration only shapes this in-memory copy; the file is never rewritten here.
 	migrateSessionEntries(entries);
-	const sessionEntries = entries.filter(
-		(entry): entry is SessionEntry => entry.type !== "session" && typeof entry.id === "string",
-	);
 	const tail = sessionEntries.at(-1)?.id ?? null;
 	const target = leaf?.entryId;
 	const parents = new Map(sessionEntries.map(entry => [entry.id, entry.parentId]));
