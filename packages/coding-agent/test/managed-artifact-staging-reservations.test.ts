@@ -44,6 +44,36 @@ for (const managed of [true, false]) {
 	});
 }
 
+it("does not give a retired attempt deletion rights over a new attempt at its old path", async () => {
+	const { parent } = await fixture();
+	const explicit = new ArtifactManager(path.join(parent.dir, "explicit"));
+	const first = explicit.createAttemptStaging("candidate");
+	await first.replaceNamed("worker.md", "first");
+	await explicit.commitAttemptStaging(first, "candidate");
+	explicit.finalizeLastAttemptCommit(first);
+	const second = explicit.createAttemptStaging("candidate");
+	await second.replaceNamed("worker.md", "second");
+	expect(await first.removeNamedBestEffort("worker.md")).toBe(false);
+	await first.discardAttemptStaging();
+	expect(await Bun.file(path.join(second.dir, "worker.md")).text()).toBe("second");
+});
+
+it("preserves the first failed discard instead of reporting success with staging still present", async () => {
+	const { parent } = await fixture();
+	const attempt = new ArtifactManager(path.join(parent.dir, "explicit")).createAttemptStaging("candidate");
+	await attempt.replaceNamed("worker.md", "preserved");
+	const error = Object.assign(new Error("removal denied"), { code: "EACCES" });
+	const remove = vi.spyOn(fs, "rm").mockRejectedValueOnce(error);
+	try {
+		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);
+		await expect(attempt.discardAttemptStaging()).rejects.toBe(error);
+		expect(remove).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(path.join(attempt.dir, "worker.md")).text()).toBe("preserved");
+	} finally {
+		remove.mockRestore();
+	}
+});
+
 it("rejects a foreign issuer even when the parent directory and attempt ID match", async () => {
 	const { parent, staged, manager, beforePublish } = await fixture();
 	const peer = manager();

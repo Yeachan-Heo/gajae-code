@@ -150,7 +150,7 @@ export class ArtifactManager {
 	readonly #claimedAttemptIds = new Set<string>();
 	readonly #reservations = new WeakMap<ArtifactManager, string[]>();
 	#stagingParent: ArtifactManager | undefined;
-	#retired = false;
+	#retirement?: Promise<void>;
 	readonly #stagingParentStore: ManagedSessionDescendantStore | undefined;
 	readonly #stagingRelativePath: string | undefined;
 
@@ -197,7 +197,7 @@ export class ArtifactManager {
 	}
 
 	async #ensureDir(): Promise<void> {
-		if (this.#retired) throw new Error("artifact_attempt_retired");
+		if (this.#retirement) throw new Error("artifact_attempt_retired");
 		if (!this.#dirCreated) {
 			if (this.#store) this.#store.ensureDirectory();
 			else ensureManagedDirectory(this.#dir);
@@ -373,6 +373,7 @@ export class ArtifactManager {
 	 * not claim that unrelated native cleanup residue was reclaimed.
 	 */
 	async removeNamedBestEffort(filename: string): Promise<boolean> {
+		if (this.#retirement) return false;
 		if (!/^[a-zA-Z0-9_.-]+$/.test(filename)) return false;
 		try {
 			if (this.#store) {
@@ -426,7 +427,7 @@ export class ArtifactManager {
 	 * Prefer `allocatePath` or `save`; this synchronous seam exists for pruning callbacks.
 	 */
 	allocateId(): number {
-		if (this.#retired) throw new Error("artifact_attempt_retired");
+		if (this.#retirement) throw new Error("artifact_attempt_retired");
 		const id = this.#claimNextIdSync();
 		this.#allocatedIds.add(String(id));
 		return id;
@@ -544,6 +545,7 @@ export class ArtifactManager {
 
 	/** Create an isolated artifact manager rooted below this manager's staging area. */
 	createAttemptStaging(attemptId: string): ArtifactManager {
+		if (this.#retirement) throw new Error("artifact_attempt_retired");
 		assertSafeAttemptId(attemptId);
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
 		const target = this.#store
@@ -587,7 +589,7 @@ export class ArtifactManager {
 	): Promise<ReadonlyMap<string, string>> {
 		if (!this.ownsAttemptStaging(staging, attemptId)) throw new Error("Artifact staging ownership mismatch");
 		assertSafeAttemptId(attemptId);
-		if (staging.#retired || this.#claimedAttemptIds.has(attemptId))
+		if (staging.#retirement || this.#claimedAttemptIds.has(attemptId))
 			throw new Error("artifact_attempt_already_claimed");
 		// Exclude duplicates before inventory yields, through publication and deferred settlement.
 		this.#claimedAttemptIds.add(attemptId);
@@ -702,14 +704,21 @@ export class ArtifactManager {
 	}
 
 	async discardAttemptStaging(): Promise<void> {
-		if (!this.#stagingParent || !this.#attemptId || this.#retired) return;
+		if (!this.#stagingParent || !this.#attemptId) return;
+		if (this.#retirement) return this.#retirement;
 		if (this.#stagingParent.#claimedAttemptIds.has(this.#attemptId))
 			throw new Error("artifact_attempt_already_claimed");
 		await this.#retireAttempt();
 	}
 
-	async #retireAttempt(): Promise<void> {
-		this.#retired = true;
+	#retireAttempt(): Promise<void> {
+		// The path may be reused after detachment. Never reopen it on a second
+		// discard, and never turn a failed retirement into a successful one.
+		this.#retirement ??= Promise.resolve().then(() => this.#removeAttempt());
+		return this.#retirement;
+	}
+
+	async #removeAttempt(): Promise<void> {
 		if (this.#store) {
 			// Only an attempt manager owns a managed subtree that it may retire. A
 			// normal manager's store is borrowed by this cleanup method and its root
