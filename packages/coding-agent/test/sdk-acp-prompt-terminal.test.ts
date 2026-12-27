@@ -3476,6 +3476,19 @@ test("ACP logs incomplete-correlation terminals dropped from an acknowledged pro
 	try {
 		const pending = prompt(fixture, "incomplete terminal correlation");
 		await bounded(fixture.promptDelivered, "prompt delivery");
+		// Delivery only means the server received the request. A correlated
+		// message cannot be published until ACP has processed the acknowledgement.
+		fixture.sendAssistantMessage("acknowledged prefix", true);
+		await waitFor(
+			() =>
+				fixture.updates.some(
+					({ update }) =>
+						update.sessionUpdate === "agent_message_chunk" &&
+						update.content.type === "text" &&
+						update.content.text === "acknowledged prefix",
+				),
+			"acknowledged prompt output",
+		);
 		fixture.sendTerminal({
 			type: "agent_end",
 			sessionId: "prompt-terminal-session",
