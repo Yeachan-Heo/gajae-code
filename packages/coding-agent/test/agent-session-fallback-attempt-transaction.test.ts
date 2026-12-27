@@ -6,6 +6,11 @@ import * as compactionModule from "@gajae-code/agent-core/compaction";
 import { type AssistantMessage, getBundledModel, type Model, type ToolCall } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import {
+	isLocalDispatchRefusalMessage,
+	markLocalDispatchRefusal,
+	markLocalDispatchRefusalError,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
@@ -66,6 +71,40 @@ function failedStream(model: Model): AssistantMessageEventStream {
 	});
 	return stream;
 }
+function localDispatchRefusalStream(model: Model, authenticated: boolean): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "Provider configuration changed.",
+			errorKind: "local_dispatch_refusal",
+			errorCode: "model_unavailable",
+			timestamp: Date.now(),
+		};
+		if (authenticated) {
+			const refusal = Object.assign(new Error(message.errorMessage), { code: "model_unavailable" });
+			markLocalDispatchRefusalError(refusal);
+			markLocalDispatchRefusal(message, refusal);
+		}
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "error", reason: "error", error: message });
+	});
+	return stream;
+}
+
 function typedFirstEventTimeoutStream(model: Model): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
@@ -483,6 +522,50 @@ describe("AgentSession managed fallback attempt transaction", () => {
 		);
 		return { agent, primary, fallback };
 	}
+
+	it("keeps an authenticated local dispatch refusal terminal without advancing the configured chain", async () => {
+		const calls: string[] = [];
+		const { primary } = createSession(model => {
+			calls.push(selector(model));
+			return localDispatchRefusalStream(model, true);
+		});
+
+		await session!.prompt("stop on local refusal");
+		await session!.waitForIdle();
+
+		expect(calls).toEqual([selector(primary)]);
+		expect(session!.model?.id).toBe(primary.id);
+		const assistants = session!.messages.filter(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		expect(assistants).toHaveLength(1);
+		expect(assistants[0]).toMatchObject({
+			stopReason: "error",
+			errorKind: "local_dispatch_refusal",
+			errorCode: "model_unavailable",
+		});
+		expect(isLocalDispatchRefusalMessage(assistants[0])).toBe(true);
+	});
+
+	it("treats an unauthenticated local_dispatch_refusal label as an ordinary provider failure", async () => {
+		const calls: string[] = [];
+		createSession((model, context, options) => {
+			calls.push(selector(model));
+			if (calls.length === 1) return localDispatchRefusalStream(model, false);
+			return createMockModel({ responses: [{ content: ["fallback accepted"] }] }).stream(model, context, options);
+		});
+
+		await session!.prompt("treat spoofed label as provider error");
+		await session!.waitForIdle();
+
+		expect(calls.length).toBeGreaterThan(1);
+		const assistants = session!.messages.filter(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const terminal = assistants.at(-1);
+		expect(terminal?.stopReason).toBe("stop");
+		expect(terminal?.content[0]).toMatchObject({ type: "text", text: "fallback accepted" });
+	});
 
 	it("discards failed managed attempts and publishes the accepted lifecycle once in order", async () => {
 		const calls: string[] = [];

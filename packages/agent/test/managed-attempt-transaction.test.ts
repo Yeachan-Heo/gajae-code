@@ -17,7 +17,12 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import { attachUnicodeEscapeEvidence, collectUnicodeEscapeEvidence } from "@gajae-code/ai/utils/json-parse";
-import { logger } from "@gajae-code/utils";
+import {
+	isLocalDispatchRefusalMessage,
+	markLocalDispatchRefusal,
+	markLocalDispatchRefusalError,
+} from "@gajae-code/ai/utils/provider-dispatch";
+import { isLocalModelRefusal, logger } from "@gajae-code/utils";
 import {
 	mintProviderSafetyStop,
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
@@ -3581,6 +3586,82 @@ describe("managed snapshot benign degradation (PR #4538 salvage)", () => {
 		const result = await stream.result();
 		expect(result).toHaveLength(1);
 		expect((result[0] as AssistantMessage).content).toEqual([]);
+	});
+
+	it("preserves authenticated local dispatch refusal terminality across the managed shell", async () => {
+		const mock = createMockModel();
+		const refused = assistantMessage(mock.model);
+		refused.stopReason = "error";
+		refused.errorMessage = "Provider configuration changed.";
+		const refusal = Object.assign(new Error(refused.errorMessage), { code: "model_unavailable" });
+		markLocalDispatchRefusalError(refusal);
+		markLocalDispatchRefusal(refused, refusal);
+
+		const terminalMessages: AssistantMessage[] = [];
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["test"], tools: [], messages: [] },
+			streamFn: () => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: refused });
+					stream.push({ type: "error", reason: "error", error: refused });
+				});
+				return stream;
+			},
+		});
+		agent.subscribe(event => {
+			if (event.type === "agent_end") {
+				terminalMessages.push(
+					...event.messages.filter((message): message is AssistantMessage => message.role === "assistant"),
+				);
+			}
+		});
+		await agent.prompt("run", { fallbackManaged: true });
+
+		expect(terminalMessages).toHaveLength(1);
+		expect(terminalMessages[0]).toMatchObject({
+			stopReason: "error",
+			errorKind: "local_dispatch_refusal",
+			errorCode: "model_unavailable",
+		});
+		expect(isLocalDispatchRefusalMessage(terminalMessages[0])).toBe(true);
+		expect(isLocalModelRefusal(terminalMessages[0])).toBe(true);
+	});
+
+	it("strips an unauthenticated local_dispatch_refusal label across the managed shell", async () => {
+		const mock = createMockModel();
+		const spoofed = assistantMessage(mock.model);
+		spoofed.stopReason = "error";
+		spoofed.errorMessage = "Provider configuration changed.";
+		spoofed.errorKind = "local_dispatch_refusal";
+		spoofed.errorCode = "model_unavailable";
+
+		const terminalMessages: AssistantMessage[] = [];
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["test"], tools: [], messages: [] },
+			streamFn: () => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial: spoofed });
+					stream.push({ type: "error", reason: "error", error: spoofed });
+				});
+				return stream;
+			},
+		});
+		agent.subscribe(event => {
+			if (event.type === "agent_end") {
+				terminalMessages.push(
+					...event.messages.filter((message): message is AssistantMessage => message.role === "assistant"),
+				);
+			}
+		});
+		await agent.prompt("run", { fallbackManaged: true });
+
+		expect(terminalMessages).toHaveLength(1);
+		expect(terminalMessages[0]).toMatchObject({ stopReason: "error" });
+		expect(terminalMessages[0]?.errorKind).toBeUndefined();
+		expect(isLocalDispatchRefusalMessage(terminalMessages[0])).toBe(false);
+		expect(isLocalModelRefusal(terminalMessages[0])).toBe(false);
 	});
 
 	it("degrades unknown event reasons to schema-valid values in staged snapshots", async () => {
