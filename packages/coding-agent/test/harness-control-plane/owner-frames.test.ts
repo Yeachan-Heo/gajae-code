@@ -207,9 +207,9 @@ describe("owner frame -> observability", () => {
 			const transport = new FrameTransport();
 			let startCursor: number | null = null;
 			transport.sendPrompt = async () => {
-				transport.emit({ type: "agent_start" });
+				transport.emit({ type: "agent_start", commandId: "c" });
 				startCursor = transport.eventCursor();
-				transport.emit({ type: "agent_end" });
+				transport.emit({ type: "agent_end", commandId: "c" });
 				if (timing === "persisted") {
 					const events = await waitForEventKind("rpc_agent_completed");
 					expect(events.map(event => event.kind)).toContain("rpc_agent_completed");
@@ -243,8 +243,8 @@ describe("owner frame -> observability", () => {
 		let sends = 0;
 		transport.sendPrompt = async () => {
 			sends++;
-			transport.emit({ type: "agent_start" });
-			transport.emit({ type: "agent_end" });
+			transport.emit({ type: "agent_start", commandId: "c" });
+			transport.emit({ type: "agent_end", commandId: "c" });
 			return { commandId: "c", ack: true };
 		};
 		transport.waitForAgentStart = async () => ({ cursor: 1 });
@@ -367,13 +367,50 @@ describe("owner frame -> observability", () => {
 		}
 	});
 
+	for (const race of ["busy", "prior-end", "maintenance", "other-command"]) {
+		it(`does not complete a new operate from ${race} before or after restart`, async () => {
+			const transport = new FrameTransport();
+			let reads = 0;
+			let sends = 0;
+			transport.getState = async () => {
+				const busy = ++reads === 1 && race === "busy";
+				if (busy) transport.emit({ type: "agent_end", commandId: "prior" });
+				return { isStreaming: busy, steeringQueueDepth: 0, followupQueueDepth: 0 };
+			};
+			transport.sendPrompt = async () => {
+				sends++;
+				if (race === "prior-end") transport.emit({ type: "agent_end", commandId: "prior" });
+				transport.emit({ type: "agent_start", commandId: "c" });
+				if (race === "maintenance") transport.emit({ type: "agent_end" });
+				if (race === "other-command") transport.emit({ type: "agent_end", commandId: "other" });
+				return { commandId: "c", ack: true };
+			};
+			transport.waitForAgentStart = async () => ({ cursor: race === "prior-end" ? 2 : 1 });
+			owner = finishingOwner(transport);
+			const info = await owner.start();
+			const input = { goal: "new", maxIterations: 0 };
+			const result = await callEndpoint(info.socketPath, { verb: "operate", input });
+			expect(result).toMatchObject({ ok: false, evidence: { operate: { completed: false } } });
+			expect(sends).toBe(race === "busy" ? 0 : 1);
+			await owner.stop();
+			expect((await readSessionState(root, SID))?.lifecycle).not.toBe("finalizing");
+			const restarted = new FrameTransport();
+			owner = finishingOwner(restarted);
+			const next = await owner.start();
+			restarted.emit({ type: "agent_end", commandId: "other" });
+			const retry = await callEndpoint(next.socketPath, { verb: "operate", input: { ...input, maxIterations: 1 } });
+			expect(retry).toMatchObject({ ok: false });
+			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+		});
+	}
+
 	it("classifies a new zero-budget turn that finishes before ACK without submitting twice", async () => {
 		const transport = new FrameTransport();
 		let sends = 0;
 		transport.sendPrompt = async () => {
 			sends++;
-			transport.emit({ type: "agent_start" });
-			transport.emit({ type: "agent_end" });
+			transport.emit({ type: "agent_start", commandId: "c" });
+			transport.emit({ type: "agent_end", commandId: "c" });
 			return { commandId: "c", ack: true };
 		};
 		transport.waitForAgentStart = async () => ({ cursor: 1 });
@@ -388,6 +425,31 @@ describe("owner frame -> observability", () => {
 		});
 		await callEndpoint(info.socketPath, { verb: "operate", input });
 		expect(sends).toBe(1);
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
+	it("retains the admitted command through restart until its own end arrives", async () => {
+		const transport = new FrameTransport();
+		transport.sendPrompt = async () => {
+			transport.emit({ type: "agent_start", commandId: "c" });
+			return { commandId: "c", ack: true };
+		};
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		owner = finishingOwner(transport);
+		const first = await owner.start();
+		const input = { goal: "finish", maxIterations: 0 };
+		await callEndpoint(first.socketPath, { verb: "operate", input });
+		await owner.stop();
+		const restarted = new FrameTransport();
+		owner = finishingOwner(restarted);
+		const next = await owner.start();
+		restarted.emit({ type: "agent_end" });
+		restarted.emit({ type: "agent_end", commandId: "other" });
+		const obs = await callEndpoint(next.socketPath, { verb: "observe", input: {} });
+		expect(obs).toMatchObject({ state: { lifecycle: "observing" } });
+		restarted.emit({ type: "agent_end", commandId: "c" });
+		const retry = await callEndpoint(next.socketPath, { verb: "operate", input });
+		expect(retry).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
@@ -427,7 +489,7 @@ describe("owner frame -> observability", () => {
 		const transport = new FrameTransport();
 		let reads = 0;
 		transport.getState = async () => {
-			if (++reads === 2) transport.emit({ type: "agent_end" });
+			if (++reads === 2) transport.emit({ type: "agent_end", commandId: "c" });
 			return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
 		};
 		transport.waitForAgentStart = async () => ({ cursor: 1 });
@@ -459,8 +521,8 @@ describe("owner frame -> observability", () => {
 	it("stops operate when a completed turn cannot append its terminal evidence", async () => {
 		const transport = new FrameTransport();
 		transport.sendPrompt = async () => {
-			transport.emit({ type: "agent_start" });
-			transport.emit({ type: "agent_end" });
+			transport.emit({ type: "agent_start", commandId: "c" });
+			transport.emit({ type: "agent_end", commandId: "c" });
 			return { commandId: "c", ack: true };
 		};
 		transport.waitForAgentStart = async () => ({ cursor: 1 });

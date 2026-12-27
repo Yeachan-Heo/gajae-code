@@ -36,6 +36,8 @@ export interface OperateOptions {
 	workspace: string;
 	branch: string;
 	transport: HarnessSessionTransport;
+	/** Owner admission also binds terminal frames to the accepted command. */
+	acceptPrompt?: typeof singleFlightAccept;
 	/** Finish an already completed turn without submitting the goal a second time. */
 	finalizing?: boolean;
 	/** Drain frames after submission when there is no polling budget. */
@@ -122,7 +124,7 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 	};
 
 	const submit = async (): Promise<boolean> => {
-		const acc = await singleFlightAccept(transport, goal, acceptanceTimeoutMs);
+		const acc = await (opts.acceptPrompt ?? singleFlightAccept)(transport, goal, acceptanceTimeoutMs);
 		await emit(acc.accepted ? "info" : "warn", acc.accepted ? "prompt_accepted" : "prompt_not_accepted", {
 			reason: acc.reason,
 		});
@@ -132,7 +134,7 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 	await emit("info", "operate_started", { goal });
 	let accepted = opts.finalizing || (await submit());
 	// A turn can finish before the ACK. Classify it once even without a polling budget.
-	if (maxIterations <= 0 && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
+	if (maxIterations <= 0 && accepted && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
 	lifecycle = accepted ? "observing" : "submitted";
 	let iterations = 0;
 
@@ -144,7 +146,7 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		await emit(decision.severity, `classified:${decision.classification}`, { reason: decision.reason });
 
 		if (decision.classification === "continue") {
-			if (obs.observedSignals.includes("completed") || obs.lifecycle === "finalizing") {
+			if (accepted && (obs.observedSignals.includes("completed") || obs.lifecycle === "finalizing")) {
 				lifecycle = "finalizing";
 				break;
 			}

@@ -170,6 +170,8 @@ export interface SessionState {
 	lifecycle: HarnessLifecycle;
 	harness: Harness;
 	handle: SessionHandle;
+	/** Only this accepted command can finish a submitted turn; null means no admission. */
+	promptCommandId?: string | null;
 	/** Exact event required to resume a frame-driven finalizing transition. */
 	completionEventId?: string;
 	/** Per-classification retry counters consumed by the recovery policy. */

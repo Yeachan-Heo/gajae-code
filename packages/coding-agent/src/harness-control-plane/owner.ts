@@ -54,6 +54,7 @@ import {
 	type SessionLease,
 } from "./session-lease";
 import {
+	type AcceptanceResult,
 	type HarnessSessionTransport,
 	type HarnessSessionTransportCloseContext,
 	type SessionStateSnapshot,
@@ -179,6 +180,7 @@ export class RuntimeOwner {
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
 	#inheritedFinalizing = false;
+	#pendingEnds?: Map<string, { cursor: number; eventId: string }>;
 	#coalesced = new Map<string, true>();
 	#stopPromise: Promise<void> | null = null;
 	#preserveUnreadableLease = false;
@@ -320,11 +322,20 @@ export class RuntimeOwner {
 		const mapped = observeAgentWireFrame(frame);
 		if (!mapped) return;
 		if (mapped.semantic || (mapped.signal && !mapped.coalesceKey)) {
+			const eventId = randomUUID();
+			const payload = frame.payload;
+			const event = payload && typeof payload === "object" && "event" in payload ? payload.event : frame;
+			const commandId = event && typeof event === "object" && "commandId" in event ? event.commandId : undefined;
+			const pending = this.#pendingEnds;
+			if (mapped.kind === "rpc_agent_completed" && pending) {
+				if (typeof commandId !== "string") return;
+				pending.set(commandId, { cursor: this.#opts.transport.eventCursor(), eventId });
+			}
 			this.#framePump = this.#framePump
 				.then(async () => {
 					if (this.#framePumpFailure !== null) return;
 					await this.#flushCoalesced();
-					await this.#emitMapped(mapped);
+					await this.#emitMapped(mapped, eventId, commandId, !!pending);
 				})
 				.catch(error => {
 					if (this.#framePumpFailure === null) this.#framePumpFailure = error;
@@ -347,23 +358,53 @@ export class RuntimeOwner {
 		await this.#emit("info", "rpc_activity", { coalescedFrames }, true);
 	}
 
-	async #emitMapped(mapped: AgentWireOwnerObservation): Promise<void> {
-		const eventId = randomUUID();
-		if (mapped.kind === "rpc_agent_completed") {
-			await this.#withLifecycleMutation(async () => {
+	// Do not stall frame persistence on an ACK: the complete turn may already
+	// be on disk. Only promote a terminal observed after the matching start.
+	async #acceptPrompt(transport: HarnessSessionTransport, prompt: string, timeout: number): Promise<AcceptanceResult> {
+		const ends = new Map<string, { cursor: number; eventId: string }>();
+		this.#pendingEnds = ends;
+		let result: AcceptanceResult;
+		try {
+			result = await singleFlightAccept(transport, prompt, timeout);
+		} finally {
+			this.#pendingEnds = undefined;
+		}
+		// Enqueue the binding before a later frame can enter the lifecycle lock.
+		await this.#withLifecycleMutation(async () => {
+			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+			if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return;
+			const commandId = result.accepted ? result.commandId : (state.promptCommandId ?? null);
+			state.promptCommandId = commandId;
+			const end = commandId && ends.get(commandId);
+			if (end && end.cursor > (result.agentStartCursor ?? -1)) {
+				state.lifecycle = "finalizing";
+				state.completionEventId = end.eventId;
+				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+			}
+			await this.#framePersistence.writeSessionState(this.#opts.root, state);
+		});
+		return result;
+	}
+
+	async #emitMapped(
+		mapped: AgentWireOwnerObservation,
+		eventId: string,
+		commandId: unknown,
+		pending: boolean,
+	): Promise<void> {
+		if (mapped.kind === "rpc_agent_completed" && !pending) {
+			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-				if (
-					state &&
-					state.lifecycle !== "completed" &&
-					state.lifecycle !== "retired" &&
-					state.lifecycle !== "finalizing"
-				) {
-					state.lifecycle = "finalizing";
-					state.completionEventId = eventId;
-					state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
-					await this.#framePersistence.writeSessionState(this.#opts.root, state);
-				}
+				if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return true;
+				if (state.promptCommandId !== undefined && (!state.promptCommandId || state.promptCommandId !== commandId))
+					return false;
+				state.lifecycle = "finalizing";
+				state.completionEventId = eventId;
+				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+				await this.#framePersistence.writeSessionState(this.#opts.root, state);
+				return true;
 			});
+			if (!applicable) return;
 		}
 		await this.#emit(
 			mapped.severity,
@@ -406,7 +447,7 @@ export class RuntimeOwner {
 		kind: string,
 		evidence: Record<string, unknown>,
 		framePersistence = false,
-		eventId = randomUUID(),
+		eventId: string = randomUUID(),
 	): Promise<void> {
 		const lease = await readLease(this.#opts.root, this.#opts.sessionId);
 		// Single-writer guard: only emit while we still hold a live lease.
@@ -702,7 +743,11 @@ export class RuntimeOwner {
 		const recent = events.slice(-200);
 		// Sticky completion is useful to observers, but cannot authorize a new turn.
 		const observedSignals = this.#aggregateSignals(recent)
-			.filter(signal => !forOperate || signal !== "completed")
+			.filter(
+				signal =>
+					signal !== "completed" ||
+					(!forOperate && (state.promptCommandId === undefined || state.completionEventId !== undefined)),
+			)
 			.slice(0, 7);
 		observedSignals.push(streaming ? "streaming" : "idle");
 		const stamps = [state.updatedAt, rpcLastFrameAt, recent.at(-1)?.createdAt].filter(
@@ -900,6 +945,7 @@ export class RuntimeOwner {
 			workspace: state.handle.workspace,
 			branch: state.handle.branch ?? "",
 			transport: this.#opts.transport,
+			acceptPrompt: (transport, prompt, timeout) => this.#acceptPrompt(transport, prompt, timeout),
 			finalizing: state.lifecycle === "finalizing",
 			isFinalizing: async () => {
 				await this.#drainOperateFrames();
@@ -1009,7 +1055,7 @@ export class RuntimeOwner {
 				lifecycleGate,
 			);
 		}
-		const result = await singleFlightAccept(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs);
+		const result = await this.#acceptPrompt(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs);
 		if (result.accepted) {
 			// Drain already received frames outside the lifecycle lock: completion
 			// can be queued or durable by the time the ACK arrives.
