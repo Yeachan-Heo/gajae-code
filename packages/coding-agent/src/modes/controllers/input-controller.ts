@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
-import { type ImageContent, modelSupportsAudioInput } from "@gajae-code/ai/core";
+import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
 import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
@@ -1447,7 +1447,7 @@ export class InputController {
 					() =>
 						this.ctx.session.prompt(text, {
 							...promptOptions,
-							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draftText } : {}),
 							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						}),
 					{
@@ -2327,6 +2327,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.followUp(text, images, {
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 							followUpQueuePolicy: "sequential",
 						}),
 					{ imageCount: images?.length ?? 0 },
@@ -2363,7 +2364,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.prompt(text, {
-							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 							streamingBehavior: "followUp",
 							images,
 							followUpQueuePolicy: "sequential",
@@ -2391,7 +2392,7 @@ export class InputController {
 						streamingBehavior: "followUp",
 						images,
 						followUpQueuePolicy: "sequential",
-						...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+						...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 						onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						onPreflightAccepted: () => {
 							accepted = true;
@@ -2647,11 +2648,7 @@ export class InputController {
 		const imagesBlocked =
 			(isSettingsInitialized() && settings.get("images.blockImages") === true) ||
 			this.ctx.settings?.get("images.blockImages") === true;
-		return (
-			modelSupportsAudioInput(this.ctx.session?.model) &&
-			this.ctx.sessionManager.isFilesystemConfined?.() !== true &&
-			!imagesBlocked
-		);
+		return this.ctx.session?.canReadAudio?.() === true && !imagesBlocked;
 	}
 
 	#formatPastedAudioMentions(audioPaths: readonly string[]): string[] | undefined {

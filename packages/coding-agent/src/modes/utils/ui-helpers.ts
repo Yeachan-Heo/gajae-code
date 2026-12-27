@@ -1374,17 +1374,22 @@ export class UiHelpers {
 
 	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
-			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			if (message.inputRewritten)
+				await this.ctx.session.prompt(message.text, {
+					inputRewritten: true,
+					originalInputText: message.originalText,
+				});
 			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
 			message.mode === "followUp"
 				? this.ctx.session.followUp(message.text, undefined, {
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
-						...(message.inputRewritten ? { inputRewritten: true } : {}),
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						streamingBehavior: "steer",
 						onPendingSubmissionChange: () => {
 							this.ctx.updatePendingMessagesDisplay();
@@ -1569,7 +1574,9 @@ export class UiHelpers {
 				.collectQueuedMessages(ownedByFlush, () =>
 					this.ctx.session.prompt(firstPrompt.text, {
 						...firstPromptOptions,
-						...(firstPrompt.inputRewritten ? { inputRewritten: true } : {}),
+						...(firstPrompt.inputRewritten
+							? { inputRewritten: true, originalInputText: firstPrompt.originalText }
+							: {}),
 						onPreflightAccepted: () => {
 							accepted = true;
 							admission?.resolve();

@@ -497,7 +497,9 @@ export async function submitInteractiveInput(
 					})
 				: session.prompt(input.text, {
 						images: input.images,
-						...(input.inputRewritten ? { inputRewritten: true } : {}),
+						...(input.inputRewritten
+							? { inputRewritten: true, originalInputText: input.originalDraft?.text }
+							: {}),
 						// Opt into rejection before admission, rather than the legacy silent
 						// cancellation, so the retained submission can be handed back intact.
 						onPreflightAccepted: () => {

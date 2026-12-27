@@ -370,6 +370,8 @@ export async function generateFileMentionMessages(
 		 * instead of re-injecting the full body.
 		 */
 		recentlyShownPaths?: ReadonlySet<string>;
+		/** Rewritten prompts may attach only media explicitly named in the original input. */
+		approvedMediaMentions?: ReadonlySet<string>;
 		/** Attach exact audio mentions as inline audio input for the active model. */
 		supportsAudioInput?: boolean;
 		/** Gate signal propagated to audio probing and preparation. */
@@ -420,6 +422,12 @@ export async function generateFileMentionMessages(
 		if (!staysWithinSession) {
 			continue;
 		}
+		if (
+			options?.approvedMediaMentions &&
+			!options.approvedMediaMentions.has(filePath) &&
+			isMediaMentionPath(canonicalPath)
+		)
+			continue;
 		const extensionAudioMime = audioMimeType(canonicalPath);
 		let audioOnlyWebm = false;
 		if (

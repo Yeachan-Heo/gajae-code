@@ -56,16 +56,21 @@ describe("InputController Ctrl+V smart paste", () => {
 		const model = getBundledModel("openai-codex", "gpt-6.3-astra");
 		const audio = "/workspace/voice.wav";
 		const finder = createController({ fileUrls: [audio] });
-		Object.assign(finder.ctx, { session: { model } });
+		Object.assign(finder.ctx, { session: { model, canReadAudio: () => true } });
 		await finder.controller.handleImagePaste();
 		expect(finder.inserted).toEqual(["@voice.wav "]);
 		expect(finder.showHookSelector).not.toHaveBeenCalled();
 		const paste = createController({ text: audio });
-		Object.assign(paste.ctx, { session: { model } });
+		Object.assign(paste.ctx, { session: { model, canReadAudio: () => true } });
 		paste.showHookSelector.mockResolvedValueOnce("Paste paths literally");
 		await paste.controller.handleImagePaste();
 		expect(paste.showHookSelector).toHaveBeenCalledTimes(1);
 		expect(paste.inserted).toEqual([audio]);
+		const blocked = createController({ text: audio });
+		Object.assign(blocked.ctx, { session: { model, canReadAudio: () => false } });
+		await blocked.controller.handleImagePaste();
+		expect(blocked.showHookSelector).not.toHaveBeenCalled();
+		expect(blocked.inserted).toEqual([audio]);
 	});
 	it("inserts clipboard text when the clipboard holds no image", async () => {
 		const { controller, inserted, showStatus } = createController({ text: "just some text" });

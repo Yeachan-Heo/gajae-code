@@ -80,7 +80,9 @@ async function createSessionFixture(
 		extensions: [],
 		skills: [],
 		contextFiles: [],
-		promptTemplates: [],
+		promptTemplates: [
+			{ name: "soundcheck", content: "Check @private.wav $ARGUMENTS", source: "(project)", description: "" },
+		],
 		slashCommands: [],
 		enableMCP: false,
 		enableLsp: false,
@@ -158,6 +160,52 @@ test("audio attachments are prepared only for eligible genuine prompts", async (
 		expect(requests.at(-1)).toContain("(audio not attached: native audio input is unavailable for this request)");
 	} finally {
 		prepareSpy.mockRestore();
+		await session.dispose();
+		authStorage.close();
+	}
+});
+
+test("only original user mentions survive template and editor rewrites, including queued input", async () => {
+	using tmp = TempDir.createSync("gjc-audio-rewrite-");
+	const cwd = tmp.path();
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	for (const name of ["private.wav", "public.wav"]) await Bun.write(path.join(cwd, name), "recording");
+	const { authStorage, session } = await createSessionFixture(cwd, model);
+	const requests: string[] = [];
+	let hold: Holding | undefined;
+	installStream(session, requests, () => hold);
+	const prepared: string[] = [];
+	using prepare = spyOn(audioUtils, "prepareAudio").mockImplementation(async ref => {
+		prepared.push(path.basename(ref.sourcePath));
+		return PREPARED_AUDIO;
+	});
+	try {
+		await session.prompt("/soundcheck");
+		expect(requests.at(-1)).toContain("Check @private.wav");
+		expect(prepare).not.toHaveBeenCalled();
+		expect(requests.at(-1)).not.toContain("input_audio");
+		await session.prompt("Check @private.wav @public.wav", {
+			inputRewritten: true,
+			originalInputText: "@public.wav",
+		});
+		expect(prepared).toEqual(["public.wav"]);
+		expect(requests.at(-1)?.match(/"type":"input_audio"/g)).toHaveLength(1);
+		using route = spyOn(session.modelRegistry, "getProviderBaseUrl").mockReturnValue("https://gateway.invalid");
+		expect(session.canReadAudio()).toBe(false);
+		route.mockRestore();
+		hold = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		const active = session.prompt("Hold");
+		await hold.started.promise;
+		await session.steer("/soundcheck");
+		await session.followUp("/soundcheck @public.wav");
+		await session.prompt("@private.wav", { streamingBehavior: "steer", inputRewritten: true });
+		expect(prepared).toEqual(["public.wav", "public.wav"]);
+		hold.release.resolve();
+		hold = undefined;
+		await active;
+		await session.waitForIdle();
+	} finally {
+		hold?.release.resolve();
 		await session.dispose();
 		authStorage.close();
 	}
@@ -267,6 +315,23 @@ test("queued audio attachments and @audio mentions preserve FIFO and cancellatio
 		await expect(cancelled).rejects.toThrow();
 		expect(session.agent.snapshotFollowUp()).toHaveLength(0);
 		prepareHold = undefined;
+		using steer = spyOn(session.agent, "steer");
+		for (const deliverAs of ["steer", undefined] as const) {
+			prepareHold = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			const controller = new AbortController();
+			const pending = session.sendUserMessage("Cancelled @voice.wav", {
+				deliverAs,
+				preflightSignal: controller.signal,
+			});
+			await prepareHold.started.promise;
+			controller.abort();
+			prepareHold.release.resolve();
+			await expect(pending).rejects.toThrow();
+			prepareHold = undefined;
+		}
+		expect(steer).not.toHaveBeenCalled();
+		await session.steer("Next steer");
+		expect(steer).toHaveBeenCalledTimes(1);
 		hold.release.resolve();
 		hold = undefined;
 		await active;

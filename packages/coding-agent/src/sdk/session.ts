@@ -27,7 +27,6 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
-	modelSupportsAudioInput,
 	modelSupportsCodexVideoFrames,
 	modelSupportsVideoAttachments,
 	type ProviderSessionState,
@@ -4235,10 +4234,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
-			canReadAudio: () =>
-				modelSupportsAudioInput(session?.model) &&
-				!session.sessionManager.isFilesystemConfined() &&
-				!settings.get("images.blockImages"),
+			canReadAudio: () => session?.canReadAudio() === true,
 			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
 			getVideoMessages: () => {
 				if (
