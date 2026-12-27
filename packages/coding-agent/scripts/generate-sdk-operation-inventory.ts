@@ -11,8 +11,6 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
-	"agent_session:canReadAudio":
-		"in-process media input capability predicate for tool and UI admission; not an independent user-facing SDK control seam",
 	"agent_session:isGoalRunCancelled":
 		"internal canonical cancellation admission check for goal creation and restoration; not an independent SDK operation",
 	"agent_session:refreshHostTools":
@@ -53,6 +51,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
 	"agent_session:publishRestartCleanupWarning":
 		"internal restart-recovery warning delivery shared by live recovery and open-time recovery; not a user-facing SDK control seam",
+	"agent_session:canReadAudio":
+		"model audio-input check used by local media tools and the prompt editor; not an SDK operation",
 	"agent_session:settleOwnedJobsForWorkspaceSnapshot":
 		"internal print-mode recoverable-patch cleanup barrier that settles owned jobs writing into captured workspace scopes; not a user-facing SDK control seam",
 	"slash_command:routing":

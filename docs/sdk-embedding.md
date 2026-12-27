@@ -288,6 +288,12 @@ until the actual hook/execution promise settles. Hooks are not forcibly stopped,
 their side effects are not undone, and hook errors still propagate after an abort;
 a cancellation request is not proof that extension work was cleaned up.
 
+## Project inventory and transcript forks
+
+`listEmbeddedProjectSessions({ cwd, agentDir, directory })` returns two independent read-only inventories. It rejects an empty `agentDir` or `directory` before listing either inventory; `agentDir` is never treated as an implicit default-profile alias. `managed` uses the project's resume picker policy, including project sessions. `local` lists the explicitly supplied session directory; callers must scope this directory themselves. Listing does not claim a writer or recover a session. Results can contain raw transcript text (including `firstMessage` and `allMessagesText`); redact it before display or logging.
+
+`forkEmbeddedSession({ file, cwd, directory })` copies the complete captured transcript, including inactive branches, to a new session. Use `{ file, cwd, managed: true, agentDir }` for a managed destination. The source is read without claiming it. The destination uses the caller's `owner.surface` or the current process surface. The caller must close the returned `SessionManager` or transfer it to a session that owns its lifetime. A failed capture rejects before destination setup. Destination setup, malformed schema, oversized input, and source identity revalidation failures before publication leave no destination transcript and are reported as ordinary retryable errors rather than `EmbeddedForkOutcomeUnknownError`. Even invalid entries can trigger managed scope setup or permission repair. In the same managed scope, a repair that changes the captured source identity invalidates the capture. `EmbeddedForkOutcomeUnknownError` means publication started and cannot be ruled out (including when a source identity check fails during or after publication): reconcile the destination files before retrying. `forkEmbeddedSession` uses `forkFromCaptured`'s default `shadow` session-memory mode, which skips the bounded fork path; transcripts above the 128 MiB eager hydration limit are rejected as `oversized` even though capture accepts larger transcripts. An empty inventory alone is not proof of absence, because reads can fail. The SDK does not roll back published evidence or automatically retry. A successful fork follows the session manager's normal terminal behavior, including a best-effort update of the `--continue` breadcrumb when a terminal ID exists.
+
 ## Session manager behavior (persistent vs in-memory)
 
 `AgentSession` always uses a `SessionManager`; behavior depends on which factory you use.
@@ -839,11 +845,36 @@ input; it does not execute a local command handler.
 
 Both methods accept `onPreflightAcceptCommit?: () => void | Promise<void>`.
 The SDK awaits this callback before admitting the input. A rejected callback
-prevents admission and releases only that invocation's image reservation.
-Cancellation and controller ownership are rechecked after an awaited callback.
-Use this fence to persist an embedder-owned delivery record before execution
-can begin, not as proof that execution or transcript persistence has happened:
-subsequent cancellation or ingress checks can still prevent a run.
+prevents admission, skips `onRunAccepted` and the requested response run, and
+releases only that invocation's image reservation. Pre-prompt maintenance can
+already have run, including a provider call and transcript entry for compaction. Cancellation and controller ownership are
+rechecked after an awaited callback. Use this fence to persist an
+embedder-owned delivery record before execution can begin, not as proof that
+execution or transcript persistence has happened: subsequent cancellation or
+ingress checks can still prevent a run.
+
+Direct `prompt` also accepts `onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>`.
+It fires only after a run is accepted — after `onPreflightAcceptCommit` resolves
+and before `agent_start` and the response provider request — and may fire again for replacement
+handles of that same logical run. Errors from `onRunAccepted` are contained by
+`AgentSession` and do not fail the prompt.
+
+For a prompt edit, `reviseSession(session, input, runtime)` forwards these two
+callbacks from the host-owned `runtime`, never from request input. If a competing
+turn lands while the commit callback is pending, the revision refuses the edit
+without rolling back that turn. Selecting an existing answer starts no run and
+invokes neither callback.
+
+`getEmbeddedPromptRevision(session, entryId)` reads the prompt's zero-based
+`index`, sibling `count`, and optional `previous` and `next` entry IDs without
+moving the session. Only answered branches are navigation targets. An unanswered
+prompt at the current leaf can show navigation to earlier answers, but it is not
+a target from another prompt. The helper returns `undefined` for a single choice,
+a missing prompt, or a transitioning or disposed session. On an active cold
+transcript, branches that cannot use bounded cold activation are omitted,
+including branches that would require eager hydration; selecting one directly
+returns `invalid_input` without changing the leaf. Re-read it after a
+branch change; the result is display metadata, not permission to select a branch.
 
 Retain the original text and attachment payload independently of redacted
 presentation DTOs until a correlated outcome is known. `removed` and its
