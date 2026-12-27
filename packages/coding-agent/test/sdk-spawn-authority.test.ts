@@ -137,6 +137,32 @@ describe("SpawnAuthorityStore", () => {
 		const replay = await reopened.claimOrJoin("legacy-canonical-replay", bindingMac, bindingMac);
 		expect(replay.kind).toBe("terminal");
 	});
+	it("serializes concurrent store operations sharing one journal file after a partial append", async () => {
+		const agentDir = await temp();
+		const gate = Promise.withResolvers<void>();
+		let entered = false;
+		const writer = new SpawnAuthorityStore(agentDir, identityKey, {
+			beforeSyncForTest: async () => {
+				entered = true;
+				await gate.promise;
+			},
+		});
+		await writer.open();
+		const writing = writer.claimOrJoin("identity", bindingMac);
+		while (!entered) await Bun.sleep(1);
+		const reader = new SpawnAuthorityStore(agentDir, identityKey);
+		let opened = false;
+		const opening = reader.open().then(() => {
+			opened = true;
+		});
+		await Bun.sleep(10);
+		expect(opened).toBe(false);
+		gate.resolve();
+		await writing;
+		await opening;
+		expect(reader.claims()).toHaveLength(1);
+	});
+
 	it("creates one durable prepared claim for concurrent same-identity callers", async () => {
 		const agentDir = await temp();
 		const gate = Promise.withResolvers<void>();
