@@ -742,6 +742,11 @@ impl NativeNoReplaceResult {
 				Some("not_found" | "invalid_request") => {
 					("not_committed", "not_attempted", "invalid_request")
 				},
+				Some("retirement_unavailable" | "destination_busy" | "lock_failed")
+					if primitive == Some("linkat_noreplace") =>
+				{
+					("not_committed", "not_attempted", "io_failure")
+				},
 				Some("durability_not_provable") if primitive == Some("linkat_noreplace") => {
 					("committed", "not_provable", "durability_not_provable")
 				},
@@ -7668,10 +7673,52 @@ pub(crate) mod platform {
 		}
 		let fd = parent.file.as_raw_fd();
 		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns)?;
+		// Serialize with exact replacement and managed append until the public
+		// name is detached. Check the locked inode, not only the path opened
+		// before flock waited. Release it before unlink (NFS silly rename).
+		let lock_fd = open_replace_destination_lock(fd, &staging)?;
+		// SAFETY: the successful lock open transfers its owned fd here.
+		let lock = unsafe { File::from_raw_fd(lock_fd) };
+		if !fstat(lock.as_raw_fd()).is_ok_and(|stat| read_stat_unchanged(&stat, &original)) {
+			return Err("identity_mismatch");
+		}
+		// A private slot collision is not a destination conflict. Reserve and
+		// validate it before linkat, while there is still only one name.
+		let claimed = create_exchange_placeholder(fd, &quarantine, true)
+			.map_err(|_| "retirement_unavailable")?;
+		let detached = checked_file(&parent_path.join(private), "directory")
+			.map_err(|_| "retirement_unavailable")?;
+		if !stat_same_object(&parent.initial, &detached.parent_initial)
+			|| i128::from(detached.initial.st_dev) != i128::from(claimed.dev)
+			|| detached.initial.st_ino != claimed.ino
+		{
+			return Err("identity_mismatch");
+		}
+		let slot_ready = || {
+			verify_authority(&detached, "directory").ok
+				&& verify_authority(&parent, "directory").ok
+				&& matches!(statat(&detached.file, &staging), Err(e) if e.code.as_deref() == Some("not_found"))
+		};
+		let remove_empty = || {
+			if !slot_ready() {
+				return false;
+			}
+			// SAFETY: fd is retained and quarantine is a verified component.
+			unsafe { libc::unlinkat(fd, quarantine.as_ptr(), libc::AT_REMOVEDIR) == 0 }
+		};
+		if !slot_ready()
+			|| !statat(&parent.file, &staging).is_ok_and(|stat| read_stat_unchanged(&stat, &original))
+		{
+			remove_empty();
+			return Err("identity_mismatch");
+		}
 		// A failed sync does not undo the link. Retire only the verified alias
 		// and withhold the receipt even if the final generation checks pass.
 		let publication_sync = if let Some(target) = &published {
-			link_no_replace(fd, &staging, fd, target)?;
+			if let Err(code) = link_no_replace(fd, &staging, fd, target) {
+				remove_empty();
+				return Err(code);
+			}
 			sync_parent(&parent.file).map_err(|_| "durability_not_provable")
 		} else {
 			Ok(())
@@ -7695,24 +7742,8 @@ pub(crate) mod platform {
 				}
 				Some(stat)
 			};
-			matches(fd, &staging)?;
-			// A private directory lets us detach without rename flags on NFS. A
-			// substituted staging generation is retained, never unlinked in place.
-			let claimed = create_exchange_placeholder(fd, &quarantine, true).ok()?;
-			let detached = checked_file(&parent_path.join(private), "directory").ok()?;
-			if !stat_same_object(&parent.initial, &detached.parent_initial)
-				|| i128::from(detached.initial.st_dev) != i128::from(claimed.dev)
-				|| detached.initial.st_ino != claimed.ino
-				|| !verify_authority(&detached, "directory").ok
-				|| !verify_authority(&parent, "directory").ok
-			{
-				return None;
-			}
 			let dir = detached.file.as_raw_fd();
-			if !matches!(
-				statat(&detached.file, &staging),
-				Err(e) if e.code.as_deref() == Some("not_found")
-			) {
+			if !slot_ready() {
 				return None;
 			}
 			matches(fd, &staging)?;
@@ -7720,6 +7751,7 @@ pub(crate) mod platform {
 			if unsafe { libc::renameat(fd, staging.as_ptr(), dir, staging.as_ptr()) } != 0 {
 				return None;
 			}
+			drop(lock);
 			let hashed = linked_generation(dir, &staging, expected, links, None).ok()?;
 			if !read_stat_unchanged(&hashed, &matches(dir, &staging)?) {
 				return None;
@@ -7729,13 +7761,7 @@ pub(crate) mod platform {
 				return None;
 			}
 			detached.file.sync_all().ok()?;
-			revalidate_authority(&detached).ok()?;
-			drop(detached);
-			// SAFETY: fd retains the parent and quarantine is a single component.
-			if unsafe { libc::unlinkat(fd, quarantine.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
-				return None;
-			}
-			Some(())
+			remove_empty().then_some(())
 		};
 		finish().ok_or_else(|| {
 			if published.is_some() {
@@ -20436,6 +20462,43 @@ mod exact_replace_path_tests {
 		}
 
 		#[test]
+		fn linked_retirement_rechecks_generation_after_waiting_for_a_writer() {
+			use std::os::fd::AsRawFd;
+			let (root, source, successor, expected) = fixture();
+			let holder = fs::File::open(&source).unwrap();
+			// SAFETY: holder owns a live descriptor until the replacement commits.
+			assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+			fs::write(&successor, b"updated").unwrap();
+			let result = platform::retire_publication(&source, &expected);
+			assert_eq!(result, Err("destination_busy"));
+			assert_eq!(fs::read(&source).unwrap(), b"payload");
+			assert!(!root.0.join(".private").try_exists().unwrap());
+			fs::rename(successor, &source).unwrap();
+			drop(holder);
+			assert_eq!(platform::retire_publication(&source, &expected), Err("identity_mismatch"));
+			assert_eq!(fs::read(&source).unwrap(), b"updated");
+		}
+
+		#[test]
+		fn linked_publication_holds_the_replacement_lock_through_parent_sync() {
+			use std::os::fd::AsRawFd;
+			let (root, source, destination, expected) = fixture();
+			platform::publish_linked_file_with_sync(&source, &destination, &expected, |parent| {
+				assert!(root.0.join(".private").is_dir());
+				let competing = fs::File::open(&destination)?;
+				// SAFETY: competing is a distinct open of the newly linked inode.
+				assert_ne!(
+					unsafe { libc::flock(competing.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+					0
+				);
+				assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock);
+				parent.sync_all()
+			})
+			.unwrap();
+			assert_eq!(fs::metadata(destination).unwrap().nlink(), 1);
+		}
+
+		#[test]
 		fn linked_receipt_cleanup_preserves_changed_generation_and_occupied_quarantine() {
 			let (root, source, _, expected) = fixture();
 			let private = root.0.join(".private");
@@ -20453,7 +20516,7 @@ mod exact_replace_path_tests {
 
 		#[test]
 		fn linked_receipt_preserves_existing_destination() {
-			let (_root, source, destination, expected) = fixture();
+			let (root, source, destination, expected) = fixture();
 			fs::write(&destination, b"winner").unwrap();
 			let result =
 				linked_file_receipt(platform::publish_linked_file(&source, &destination, &expected));
@@ -20461,6 +20524,7 @@ mod exact_replace_path_tests {
 			assert_eq!(result.mutation_state, "not_committed");
 			assert_eq!(fs::read(destination).unwrap(), b"winner");
 			assert_eq!(fs::metadata(source).unwrap().nlink(), 1);
+			assert!(!root.0.join(".private").try_exists().unwrap());
 		}
 
 		#[test]
@@ -20504,18 +20568,21 @@ mod exact_replace_path_tests {
 		}
 
 		#[test]
-		fn linked_receipt_quarantine_collision_is_terminal() {
+		fn linked_receipt_quarantine_collision_precedes_link() {
 			let (root, source, destination, expected) = fixture();
 			let private = root.0.join(".private");
 			fs::write(&private, b"unrelated").unwrap();
 			let result =
 				linked_file_receipt(platform::publish_linked_file(&source, &destination, &expected));
-			assert_eq!(result.code.as_deref(), Some("destination_identity_changed"));
-			assert_eq!(result.mutation_state, "committed");
-			assert_eq!(result.durability_state, "not_provable");
+			assert_eq!(result.code.as_deref(), Some("retirement_unavailable"));
+			assert_eq!(result.mutation_state, "not_committed");
+			assert_eq!(result.reason, "io_failure");
+			assert_eq!(result.durability_state, "not_attempted");
 			assert!(result.identity.is_none());
 			assert_eq!(fs::read(private).unwrap(), b"unrelated");
-			assert_eq!(fs::metadata(destination).unwrap().nlink(), 2);
+			assert!(!destination.try_exists().unwrap());
+			assert_eq!(fs::metadata(&source).unwrap().nlink(), 1);
+			assert_eq!(fs::read(source).unwrap(), b"payload");
 		}
 	}
 
