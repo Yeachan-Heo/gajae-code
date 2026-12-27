@@ -582,10 +582,9 @@ export type DesktopAuthErrorCode =
 	 * The change saves the provider at another origin while it has a key for the current one (a stored
 	 * or environment key, a runtime key, or a key or header in its settings). Repeating the same request
 	 * with `keepStoredKey: true` confirms it; this applies to `provider.endpoint.set`,
-	 * `provider.preset.add` and `provider.custom.add`. Nothing was written. Confirming does not move a
-	 * saved key bound to the old address. On an endpoint change the others follow, including a saved key
-	 * with no bound address. An add writes a new entry: a pasted key replaces the saved one, and without
-	 * one only an environment key or a saved key not bound to another address is used at the new address.
+	 * `provider.preset.add` and `provider.custom.add`. Nothing was written. Confirmation binds legacy
+	 * stored keys to the previous origin; it does not move them to the new one. Runtime, environment
+	 * and settings credentials may apply at the new address. A pasted key replaces the saved one.
 	 */
 	| "credential_rebind_required"
 	/** The saved endpoint has a form the app can't change (a URL with a query); models.yml is edited by hand. */
@@ -651,7 +650,7 @@ export interface DesktopProviderPreset {
 	requiresBaseUrl: boolean;
 	/** No key resolves for it yet, so adding it needs one. */
 	needsKey: boolean;
-	/** A key is saved for it: an add without a key keeps using it, an add with one replaces it. */
+	/** A key is stored, not necessarily usable at a different address. A pasted key replaces it. */
 	keyStored: boolean;
 	/** The provider id the preset adds. */
 	provider: string;
@@ -720,10 +719,10 @@ export interface DesktopProviderSetupResult {
 	catalogRefreshed: boolean;
 	catalogStatus?: DesktopCatalogStatus;
 	/**
-	 * Adds only: where the provider's key resolves now. `unverified`: the environment reference was
-	 * written but the credential store could not be read, so a stored key may still take precedence.
+	 * Adds only: where the provider's key resolves now. `unverified` means the source could not
+	 * be confirmed; `unavailable` means no retained key can serve the saved address.
 	 */
-	credential?: "stored" | "environment" | "unverified";
+	credential?: "stored" | "environment" | "unverified" | "unavailable";
 	/** An endpoint save the environment still overrides (Azure's AZURE_OPENAI_* variables). */
 	shadowedBy?: "env";
 }

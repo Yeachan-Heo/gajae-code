@@ -475,8 +475,7 @@ describe("desktop authorization through the public SDK", () => {
 		const auth = h.owner.session.modelRegistry.authStorage;
 		await auth.set("litellm", { type: "api_key", key: "sk-litellm-stored-key-0123456789" });
 		const values = { baseUrl: "https://litellm.example.invalid/v1" };
-		// A key stored without an address (as before keys were bound) would follow the provider; another
-		// origin is refused until confirmed, nothing written.
+		// An origin change requires confirmation even for a legacy key with no address.
 		const refused = await respondTo(h, "provider.endpoint.set", { provider: "litellm", values });
 		expect(refused).toMatchObject({ ok: false, errorCode: "credential_rebind_required" });
 		expect(
@@ -492,7 +491,12 @@ describe("desktop authorization through the public SDK", () => {
 			values,
 			source: { baseUrl: "models.yml" },
 		});
-		expect(auth.get("litellm")).toEqual({ type: "api_key", key: "sk-litellm-stored-key-0123456789" });
+		expect(auth.get("litellm")).toEqual({
+			type: "api_key",
+			key: "sk-litellm-stored-key-0123456789",
+			origin: "http://localhost:4000",
+		});
+		expect(await auth.peekApiKey("litellm", values)).toBeUndefined();
 		// A query in a new address is the SDK's own sentence, without a code.
 		const query = await respondTo(h, "provider.endpoint.set", {
 			provider: "litellm",
@@ -668,6 +672,25 @@ describe("desktop authorization through the public SDK", () => {
 		const frames = JSON.stringify(h.frames);
 		expect(frames).not.toContain("sk-private-litellm-pasted");
 		expect(frames).not.toContain(stored);
+	});
+
+	test("a confirmed preset move keeps the legacy key at the old address and reports it unavailable", async () => {
+		delete process.env.LITELLM_BASE_URL;
+		delete process.env.LITELLM_API_KEY;
+		const h = await launch();
+		const auth = h.owner.session.modelRegistry.authStorage;
+		const key = "sk-private-legacy-litellm-0123456789";
+		await auth.set("litellm", { type: "api_key", key });
+		const input = { presetId: "litellm", baseUrl: "https://new-gateway.example.invalid/v1" };
+		expect(await respondTo(h, "provider.preset.add", input)).toMatchObject({
+			ok: false,
+			errorCode: "credential_rebind_required",
+		});
+		const added = await h.call<DesktopProviderSetupResult>("provider.preset.add", { ...input, keepStoredKey: true });
+		expect(added).toMatchObject({ provider: "litellm", credential: "unavailable" });
+		expect(auth.get("litellm")).toEqual({ type: "api_key", key, origin: "http://localhost:4000" });
+		expect(await auth.peekApiKey("litellm", { baseUrl: input.baseUrl })).toBeUndefined();
+		expect(JSON.stringify(h.frames)).not.toContain(key);
 	});
 
 	test("a preset with a saved key is added again without one, and keeps that key", async () => {

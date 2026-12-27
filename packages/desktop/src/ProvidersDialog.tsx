@@ -447,8 +447,8 @@ function useProviderAuthorization(connected: boolean, models: readonly DesktopMo
 	/**
 	 * `keepStoredKey` is sent only after the user confirmed changing the address of a provider that has
 	 * a key; without it the SDK refuses such a save and the values wait for that answer. Confirming does
-	 * not move a saved key bound to the old address. Environment and settings keys follow, and so does a
-	 * saved key with no bound address (for example, one saved before keys were bound).
+	 * not move a saved key: legacy keys are bound to the old address before the change. Environment
+	 * and settings credentials may still apply at the new address.
 	 */
 	async function saveEndpoint(provider: string, values: Record<string, string>, keepStoredKey = false) {
 		setEndpoint(previous =>

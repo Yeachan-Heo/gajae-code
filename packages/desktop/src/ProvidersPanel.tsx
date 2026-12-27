@@ -804,7 +804,10 @@ function ToolStep(props: ProvidersPanelProps & { tool: ProviderTool; heading: Re
 	const locked = props.disconnected || !props.loaded || props.busy || isActiveFlow(props.flow);
 	const rows = [...props.groups.connected, ...props.groups.available];
 	const nameOf = (id: string) => rows.find(row => row.id === id)?.name ?? id;
-	const added = props.customState?.status === "saved" ? props.customState.provider : undefined;
+	const added =
+		props.customState?.status === "saved" && props.customState.credential !== "unavailable"
+			? props.customState.provider
+			: undefined;
 	const addedModels = added ? (rows.find(row => row.id === added)?.models ?? 0) : 0;
 	const imported = props.importState?.results?.some(result => result.outcome === "imported");
 	return (

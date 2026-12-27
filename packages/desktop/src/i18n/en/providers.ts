@@ -158,13 +158,13 @@ export const providers = {
 	"providers.fieldUrlFragment": "Remove the part from # on. An address can't include a fragment.",
 	"providers.endpointRebindHeading": "Change the address?",
 	"providers.endpointRebindBody":
-		"{name} already has a key or sign-in. A key from your environment or its settings can be sent to the new address too, and so can a saved key that isn't tied to an address (for example, one saved by an older version). A saved key tied to a different address than the new one is not sent there. Change the address, or cancel to keep the current one.",
+		"{name} already has a key or sign-in. A key from your environment or provider settings may be sent to the new address. A saved key for the old address will not be sent to the new one, even if you saved it in an older version. Change the address, or cancel to keep the current one.",
 	"providers.endpointRebindKeep": "Change the address",
 	"providers.endpointRebindSaved":
 		"A saved key tied to another address is not used at this one. If {name} stops working, save its key again.",
 	"providers.addRebindHeading": "Add {name} at a different address?",
 	"providers.addRebindBody":
-		"{name} has a key for another address. A key you paste here replaces the saved one and is used at the address you entered. Without one, a key from your environment, or a saved key that isn't tied to another address, is sent there. Add it at this address, or cancel to add nothing.",
+		"{name} may have a saved key for the previous address. It will not be sent to the new address. A key you paste here replaces the saved one. A runtime key or a key from your environment may be used at the new address. If no key is available, save one for the new address.",
 	"providers.addRebindConfirm": "Add at this address",
 	"providers.endpointRebindCancel": "Cancel",
 	"providers.externalHeading": "Set up outside the app",
@@ -214,7 +214,7 @@ export const providers = {
 	"providers.presetAdd": "Add {name}",
 	"providers.presetKeyLabel": "API key for {name}",
 	"providers.presetNoKey": "No key to enter here.",
-	"providers.presetKeySaved": "A key is saved for this provider and stays in use.",
+	"providers.presetKeySaved": "This provider has a saved key. A key for another address will not be used here.",
 	"providers.presetKeyReplaceLabel": "Replace the saved key (optional)",
 	"providers.presetKeyReplacePlaceholder": "Paste a new key to replace it",
 	"providers.catalogUnreachable":
@@ -265,8 +265,10 @@ export const providers = {
 	"providers.customAddedModels": "Added {name} · {count} models available",
 	"providers.customAddedModelsOne": "Added {name} · 1 model available",
 	"providers.customNameInvalid": "Enter a name with at least one letter or number.",
+	"providers.customCredentialUnavailable":
+		"Saved {name}, but the new address needs an API key. Keys saved for other addresses are not used here.",
 	"providers.customCredentialUnverified":
-		"The app couldn't check your stored keys. If {name} already has a stored key, that key is used instead of the one from your environment.",
+		"The app couldn't verify whether a stored key is available for {name} at this address.",
 	"providers.customSignedInHint":
 		"A key would replace those sign-ins. To use a key instead, open its accounts and remove them, then come back here and add it again. Everything you entered is kept except the key.",
 	"providers.customSignedInHintPreset":

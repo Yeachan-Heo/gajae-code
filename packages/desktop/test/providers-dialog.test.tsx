@@ -7,6 +7,9 @@ import type {
 	DesktopRequest,
 } from "@gajae-code/desktop-host/protocol";
 import type { Browser, BrowserContext, Page } from "puppeteer-core";
+import { renderToStaticMarkup } from "react-dom/server";
+import { CustomStep } from "../src/ProviderSetupSteps";
+import type { ProviderCustomState } from "../src/provider-status";
 import { browserPath } from "./component-fixture";
 import { startViteBrowser, VITE_BROWSER_SETUP_TIMEOUT_MS, type ViteBrowser } from "./vite-browser";
 import { installNavigationFixture, type NavigationFixtureOptions } from "./fixtures/navigation";
@@ -156,6 +159,49 @@ const account = (id: string, label: string): DesktopAuthAccount => ({
 	label,
 	active: true,
 	removable: true,
+});
+
+describe("Provider address changes", () => {
+	function renderAdd(state: ProviderCustomState): string {
+		return renderToStaticMarkup(
+			<CustomStep
+				presets={null}
+				state={state}
+				locked={false}
+				heading={{ current: null }}
+				models={2}
+				onRetryPresets={() => {}}
+				onAddPreset={() => {}}
+				onAddCustom={() => {}}
+			/>,
+		);
+	}
+
+	const saved = { source: "custom", name: "Fixture", status: "saved" } as const;
+	test("a saved address without a usable key needs attention even with cached models", () => {
+		const html = renderAdd({ ...saved, source: "litellm", credential: "unavailable", catalogRefreshed: false, catalogStatus: "unauthenticated" });
+		expect(html).toContain('data-tone="waiting"');
+		expect(html).toContain("Saved Fixture, but the new address needs an API key");
+		expect(html).not.toContain("2 models available");
+		expect(html).not.toContain("accept the key");
+		expect(html).not.toContain("verify whether a stored key");
+	});
+
+	test("an unverified key is not a missing key or a confirmed environment key", () => {
+		const unknown = renderAdd({ ...saved, credential: "unverified" });
+		expect(unknown).toContain("verify whether a stored key is available for Fixture");
+		expect(unknown).not.toContain("needs an API key");
+		const environment = renderAdd({ ...saved, credential: "environment" });
+		expect(environment).toContain("Added Fixture · 2 models available");
+		expect(environment).not.toContain("verify whether a stored key");
+		expect(environment).not.toContain("needs an API key");
+	});
+
+	test("confirmation does not offer to move the old key", () => {
+		const html = renderAdd({ ...saved, status: "error", rebind: true });
+		expect(html).toContain("It will not be sent to the new address.");
+		expect(html).toContain("a key from your environment may be used");
+	});
 });
 
 suite("Providers dialog in the mounted app", () => {

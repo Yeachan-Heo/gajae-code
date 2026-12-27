@@ -122,7 +122,7 @@ export interface ProviderCustomState {
 	catalogRefreshed?: boolean;
 	/** Why the added provider's models could not be listed; the add stands. */
 	catalogStatus?: DesktopCatalogStatus;
-	/** Where the added provider's key resolves; `unverified` when the store could not be read to tell. */
+	/** `unavailable` means no usable saved key at this address; `unverified` means the app could not tell. */
 	credential?: DesktopProviderSetupResult["credential"];
 	error?: string;
 	/** The failure's code, when the step offers a way out for it (signed-in accounts to remove first). */
