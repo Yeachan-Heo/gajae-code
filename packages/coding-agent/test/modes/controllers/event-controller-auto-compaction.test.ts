@@ -82,8 +82,8 @@ function createFixture(): AutoCompactionFixture {
 		},
 		showStatus,
 		showWarning,
-		resetIrcSidebarSession: vi.fn(() => {
-			order.push("resetIrcSidebarSession");
+		resetIrcSession: vi.fn(() => {
+			order.push("resetIrcSession");
 		}),
 		rebuildChatFromMessages,
 		refreshSlashCommandState,
@@ -133,9 +133,9 @@ describe("EventController auto-compaction overflow status", () => {
 		});
 
 		expect(fixture.refreshSlashCommandState).not.toHaveBeenCalled();
-		expect(fixture.ctx.resetIrcSidebarSession).toHaveBeenCalledTimes(1);
+		expect(fixture.ctx.resetIrcSession).toHaveBeenCalledTimes(1);
 		expect(fixture.rebuildChatFromMessages).toHaveBeenCalledWith("replace-identity");
-		expect(fixture.order.indexOf("resetIrcSidebarSession")).toBeLessThan(
+		expect(fixture.order.indexOf("resetIrcSession")).toBeLessThan(
 			fixture.order.indexOf("rebuildChatFromMessages:replace-identity"),
 		);
 		expect(fixture.order.indexOf("rebuildChatFromMessages:replace-identity")).toBeLessThan(

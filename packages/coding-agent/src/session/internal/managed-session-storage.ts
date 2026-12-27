@@ -47,6 +47,7 @@ type NativeManagedSessionStorage = Pick<
 	| "applyOwnerOnlyFdSecurity"
 	| "applyOwnerOnlyPathSecurity"
 	| "exactRemoveDirectoryTree"
+	| "exactReplaceOwnerOnlyPath"
 	| "exactReplacePath"
 	| "exactUnlink"
 	| "exactUnlinkDirect"
@@ -1141,6 +1142,7 @@ function exactReaperUnlinkSync(
 	sha256: string,
 	allowHardLink: boolean,
 	parentIdentity: ReaperParentIdentity,
+	quarantineName = remnantReapQuarantineName(pathname),
 ): NativeExactUnlinkResult {
 	const identity: NativeExactFileIdentity = {
 		dev: stat.dev,
@@ -1151,7 +1153,7 @@ function exactReaperUnlinkSync(
 		size: stat.size,
 		mtimeNs: stat.mtimeNs,
 		sha256,
-		quarantineName: remnantReapQuarantineName(pathname),
+		quarantineName,
 		...(allowHardLink ? { allowHardLink: true, requireHardLink: true } : {}),
 	};
 	return nativeSessionStorage().exactUnlinkDirect(pathname, identity);
@@ -2456,6 +2458,13 @@ export class ManagedSessionDescendantStore {
 			throw new Error("managed_replace_cleanup_receipt_invalid");
 		}
 		if (replacementReceiptIsOwned(receipt.bytes)) return;
+		// A stale writer can reach reconciliation before another reader repairs
+		// the interrupted exchange. Do not retire the evidence it will need.
+		const counter = path.join(this.#baseDir, "next-id");
+		if (parseReplacementCleanupReceipt(receipt.bytes)?.destination === counter) {
+			const current = fs.lstatSync(counter, { bigint: true, throwIfNoEntry: false });
+			if (current && current.nlink > 1n) return;
+		}
 		this.#reclaimRefusedReplacementStaging(receipt.bytes);
 		const predecessor = binding.predecessor;
 		const quarantineName = replacementReceiptRetirementName(receipt.identity, predecessor);
@@ -2961,15 +2970,30 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	replaceExpected(relativePath: string, bytes: Uint8Array, expected: ManagedFileSnapshot): void {
+	replaceExpected(
+		relativePath: string,
+		bytes: Uint8Array,
+		expected: ManagedFileSnapshot,
+		control?: "artifact-id-control",
+	): void {
 		this.#beforeMutation();
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
-			const current = captureManagedFileNoFollow(resolved);
+			const current = control
+				? captureManagedFileNoFollowBounded(resolved, expected.identity.size)
+				: captureManagedFileNoFollow(resolved);
 			if (!sameIdentity(current.identity, expected.identity) || current.identity.sha256 !== expected.identity.sha256)
 				throw new Error("managed_replace_identity_mismatch");
-			replaceManagedFileSync(resolved, bytes, this.#subtreeRoot, this.#policy, undefined, expected.identity);
+			replaceManagedFileSync(
+				resolved,
+				bytes,
+				this.#subtreeRoot,
+				this.#policy,
+				undefined,
+				expected.identity,
+				control,
+			);
 			return;
 		}
 		const replaced = (this.#authority as RecoveryFsRoot & RetainedManagedReplacer).replaceManaged(
@@ -3698,6 +3722,98 @@ export class ManagedSessionDescendantStore {
 				sha256: read.identity.sha256 ?? createHash("sha256").update(read.data).digest("hex"),
 			},
 		};
+	}
+
+	/**
+	 * An interrupted POSIX exchange can leave the published counter linked to
+	 * its staging name. A normal single-link read cannot reach reconciliation.
+	 * Only a bound receipt from a dead publisher authorizes removing that alias.
+	 */
+	recoverArtifactCounterAlias(recordBytes: number): void {
+		this.#assertWritable();
+		this.verifyRootSecurity();
+		if (this.#authority) throw new Error("artifact_id_control_atomic_replace_unavailable");
+		const destination = this.#resolve("next-id");
+		const named = fs.lstatSync(destination, { bigint: true, throwIfNoEntry: false });
+		if (!named?.isFile() || named.nlink !== 2n || named.size !== BigInt(recordBytes)) return;
+		const directory = fs.opendirSync(this.#baseDir);
+		try {
+			let examined = 0;
+			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+				if (!entry.name.startsWith(".gjc-replace-cleanup-")) continue;
+				if (++examined > REPLACEMENT_CLEANUP_RECEIPT_SCAN_LIMIT)
+					throw new Error("managed_replace_cleanup_receipt_limit_exceeded");
+				const binding = replacementCleanupReceiptBinding(entry.name);
+				if (!binding) continue;
+				const receipt = captureManagedFileNoFollowBounded(
+					path.join(this.#baseDir, entry.name),
+					REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
+				);
+				if (receipt.identity.dev !== binding.receipt.dev || receipt.identity.ino !== binding.receipt.ino) continue;
+				const parsed = parseReplacementCleanupReceipt(receipt.bytes);
+				if (
+					!parsed ||
+					parsed.destination !== destination ||
+					!replacementReceiptPublisherIsVerifiedDead(receipt.bytes)
+				)
+					continue;
+				const publisher = replacementReceiptPublisher(receipt.bytes);
+				if (
+					!publisher ||
+					parsed.staging !== path.join(this.#baseDir, `.next-id.${publisher.attemptId}.replacement`)
+				)
+					continue;
+				const predecessor = parseReplacementIdentity(parsed.predecessor);
+				const successor = parseReplacementIdentity(parsed.successor);
+				if (
+					!predecessor ||
+					predecessor.dev !== binding.predecessor.dev ||
+					predecessor.ino !== binding.predecessor.ino ||
+					!successor ||
+					successor.nlink !== 1n ||
+					successor.dev !== canonicalFileId(named.dev) ||
+					successor.ino !== canonicalFileId(named.ino) ||
+					successor.size !== recordBytes ||
+					successor.mtimeNs !== named.mtimeNs
+				)
+					continue;
+				const fd = fs.openSync(
+					destination,
+					fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+				);
+				try {
+					if (!sameIdentity(identity(fs.fstatSync(fd, { bigint: true })), identity(named)))
+						throw new Error("artifact_id_control_changed");
+					secureFileDescriptor(destination, fd, "verify");
+					// exactUnlinkDirect renames before unlink. Alternate two receipt-bound
+					// private names so interruption at either step is itself recoverable.
+					const first = `.gjc-counter-recovery-${publisher.attemptId}-0`;
+					const second = `.gjc-counter-recovery-${publisher.attemptId}-1`;
+					const alias = [path.basename(parsed.staging), first, second].find(name => {
+						const observed = aliasesPublishedDestinationSync(this.#baseDir, name, "next-id");
+						return observed && sameIdentity(identity(observed.staging), identity(named));
+					});
+					if (!alias) throw new Error("artifact_id_control_changed");
+					this.verifyRootSecurity();
+					const result = exactReaperUnlinkSync(
+						path.join(this.#baseDir, alias),
+						named,
+						successor.sha256,
+						true,
+						this.#subtreeRoot,
+						alias === first ? second : first,
+					);
+					if (!result.ok) throw new Error(result.code ?? "artifact_id_control_changed");
+					fsyncDirectory(this.#baseDir);
+					this.#assertBound();
+					return;
+				} finally {
+					fs.closeSync(fd);
+				}
+			}
+		} finally {
+			directory.closeSync();
+		}
 	}
 
 	/** Read one complete managed file through retained authority after descriptor-size admission. */
@@ -4442,20 +4558,26 @@ export function ensureManagedDirectory(
 	}
 }
 
-/** Captures a bounded prefix from one no-follow descriptor and rechecks the pathname before use. */
-
-function captureManagedFileIdentityStreamingNoFollow(pathname: string): ManagedFileSnapshot["identity"] {
+function captureManagedFileIdentityStreamingNoFollow(
+	pathname: string,
+	expectedSize?: number,
+): ManagedFileSnapshot["identity"] {
 	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
 	try {
 		const before = fs.fstatSync(fd, { bigint: true });
 		if (!before.isFile() || before.nlink > 1) throw new Error("source_changed");
+		if (expectedSize !== undefined && before.size !== BigInt(expectedSize)) throw new Error("source_changed");
 		const hash = createHash("sha256");
-		const chunk = Buffer.alloc(64 * 1024);
+		let remaining = expectedSize ?? Infinity;
+		const chunk = Buffer.alloc(Math.min(64 * 1024, remaining + 1));
 		for (;;) {
-			const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
+			const count = fs.readSync(fd, chunk, 0, Math.min(chunk.byteLength, remaining + 1), null);
 			if (count === 0) break;
+			if (count > remaining) throw new Error("source_changed");
+			remaining -= count;
 			hash.update(chunk.subarray(0, count));
 		}
+		if (expectedSize !== undefined && remaining !== 0) throw new Error("source_changed");
 		const after = fs.fstatSync(fd, { bigint: true });
 		if (!sameIdentity(identity(before), identity(after))) throw new Error("source_changed");
 		const named = fs.lstatSync(pathname, { bigint: true });
@@ -4767,7 +4889,9 @@ function committedManagedMutationFailure(
 	if (!isDiskFullManagedError(error)) return new ManagedCommittedMutationError(operation, error);
 	let successor: ManagedFileSnapshot["identity"] | undefined;
 	try {
-		successor = captureManagedFileIdentityStreamingNoFollow(destination);
+		if (expectedSuccessor) {
+			successor = captureManagedFileIdentityStreamingNoFollow(destination, expectedSuccessor.size);
+		}
 	} catch {
 		// Fall through to the fail-closed unavailable outcome.
 	}
@@ -4787,6 +4911,7 @@ function replaceManagedFileGeneratedSync(
 	expectedDestination?: ManagedFileSnapshot["identity"],
 	acceptCommittedCleanupFailure = false,
 	operation: "replace" | "append" = "replace",
+	control?: "artifact-id-control",
 ): ManagedFileSnapshot["identity"] {
 	const parent = path.dirname(destination);
 	ensureManagedDirectory(parent, root, policy);
@@ -4902,7 +5027,9 @@ function replaceManagedFileGeneratedSync(
 			// TypeScript layer deliberately never retries: once `exactReplacePath`
 			// returns, any failure that carries a detached/retained path is
 			// post-mutation evidence and must surface unchanged for receipt recovery.
-			const replaced = nativeSessionStorage().exactReplacePath(
+			const native = nativeSessionStorage();
+			const replace = control ? native.exactReplaceOwnerOnlyPath : native.exactReplacePath;
+			const replaced = replace(
 				staging,
 				destination,
 				{
@@ -4923,6 +5050,7 @@ function replaceManagedFileGeneratedSync(
 					parentIno: canonicalFileId(parentIdentity.ino),
 					size: BigInt(expectedDestination.size),
 					mtimeNs: expectedDestination.mtimeNs,
+					...(control && { ctimeNs: expectedDestination.ctimeNs }),
 					sha256: expectedDestination.sha256,
 				},
 			);
@@ -4957,7 +5085,7 @@ function replaceManagedFileGeneratedSync(
 			fd = undefined;
 		}
 		fsyncDirectory(parent);
-		const verifiedIdentity = captureManagedFileIdentityStreamingNoFollow(destination);
+		const verifiedIdentity = captureManagedFileIdentityStreamingNoFollow(destination, expectedSuccessor.size);
 		if (!sameReplacementIdentity(verifiedIdentity, expectedSuccessor))
 			throw new Error("destination_identity_changed");
 		publishedIdentity = verifiedIdentity;
@@ -5070,6 +5198,7 @@ export function replaceManagedFileSync(
 	policy: ManagedSessionSecurityPolicy = "default",
 	assertFence?: () => void,
 	expectedDestination?: ManagedFileSnapshot["identity"],
+	control?: "artifact-id-control",
 ): void {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
 	replaceManagedFileGeneratedSync(
@@ -5089,6 +5218,9 @@ export function replaceManagedFileSync(
 		policy,
 		assertFence,
 		expectedDestination,
+		false,
+		"replace",
+		control,
 	);
 }
 
