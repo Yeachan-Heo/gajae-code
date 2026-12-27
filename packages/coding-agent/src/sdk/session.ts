@@ -2768,10 +2768,17 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (options.credentialSelector && pinProvider)
 			applyCredentialSelector(credentialSessionId, pinProvider, options.credentialSelector.selector);
 		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
-			// Even offline discovery can rotate OAuth tokens. Only preflight the explicit target or account.
+			// A targetless cache reload must not renew every configured OAuth account.
 			const target = pinProvider ?? startupModelReference?.provider ?? preferredCredentialProvider;
-			if (target) await modelRegistry.refreshProvider(target, "offline", credentialSessionId);
-			else await modelRegistry.refresh("offline", credentialSessionId);
+			const defaultSelector = normalizeModelSelectorValue(settings.getModelRole("default"))[0];
+			const defaultProvider = defaultSelector && parseModelString(defaultSelector)?.provider;
+			const startupProvider = target ?? defaultProvider;
+			if (
+				startupProvider &&
+				(target || authStorage.resolveEffectiveCredentialSelector(startupProvider, credentialSessionId))
+			) {
+				await modelRegistry.refreshProvider(startupProvider, "offline", credentialSessionId);
+			} else await modelRegistry.refresh("offline", credentialSessionId, undefined, { refreshOAuth: false });
 			// An explicit OAuth pattern is resolved by the pinned-account path below.
 			// A literal selector must pass stored-cache admission, not trigger a fetch.
 			let selectors = options.embeddedModelSelectors;
@@ -2790,7 +2797,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						getAvailable: id => modelRegistry.getAvailable(id),
 						getRefreshableProviders: () => modelRegistry.getRefreshableProviders(),
 						refreshProvider: (provider, strategy, id) =>
-							target && provider.toLowerCase() !== target.toLowerCase()
+							provider.toLowerCase() !== startupProvider?.toLowerCase()
 								? modelRegistry.refreshProvider(provider, strategy, id, { refreshOAuth: false })
 								: modelRegistry.refreshProvider(provider, strategy, id),
 					},

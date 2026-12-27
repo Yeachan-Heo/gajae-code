@@ -4077,6 +4077,7 @@ export class ModelRegistry {
 		strategy: ModelRefreshStrategy = "online-if-uncached",
 		credentialSessionId?: string,
 		after?: Promise<unknown>,
+		{ refreshOAuth = true }: { refreshOAuth?: boolean } = {},
 	): Promise<void> {
 		if (this.#disposed) return;
 		const commitGate = strategy === "offline" && after !== undefined ? this.#commitReloadGate(after) : undefined;
@@ -4096,6 +4097,7 @@ export class ModelRegistry {
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
 				generations: new Map(this.#providerRefreshGenerations),
+				refreshOAuth,
 			};
 			this.#suspendRebuild();
 			try {

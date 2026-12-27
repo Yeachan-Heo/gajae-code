@@ -1465,6 +1465,32 @@ async function configureUnrelatedOAuthProvider(agentDir: string, authStorage: Au
 	return key;
 }
 
+test("targetless startup never preflights a configured OAuth provider outside the allowed catalog", async () => {
+	const { cwd, agentDir, authStorage, scope } = await embeddedAccountWorkspace({ withRole: false });
+	// Keep Anthropic out of the legitimate first-available model scan, not out of discovery.
+	await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ enabledModels: ["google/*"] }));
+	const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { persist: false },
+		authStorage,
+		credentialSessionId: scope,
+		systemPrompt: ["Trusted prompt"],
+		trustedPromptOnly: true,
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		slashCommands: [],
+	});
+	try {
+		expect(key.mock.calls.map(([provider]) => provider)).not.toContain("anthropic");
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+});
+
 test("embedded discovery uses only the explicit account and releases its scope even when selection fails", async () => {
 	const { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery } = await embeddedAccountWorkspace();
 	const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
