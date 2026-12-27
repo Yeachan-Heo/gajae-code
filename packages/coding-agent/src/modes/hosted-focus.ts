@@ -86,11 +86,11 @@ export class HostedFocus {
 	running = false;
 	loaded = false;
 	turnState: "Running" | "Waiting" | "Finished" | "Error" | "Unavailable" = "Waiting";
-	get active(): boolean {
-		return !this.#disposed;
-	}
 	get idle(): boolean {
 		return this.loaded && !this.running && this.turnState !== "Unavailable" && this.turnState !== "Waiting";
+	}
+	get active(): boolean {
+		return !this.#disposed;
 	}
 	#off?: () => void;
 	#disposed = false;
@@ -136,6 +136,7 @@ export class HostedFocus {
 				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
 				throw new Error("Delivery unconfirmed; retry the same draft.");
 			}
+			if (error instanceof Error) pending.delete(run);
 			throw error;
 		} finally {
 			clearTimeout(timer);
@@ -173,6 +174,7 @@ export class HostedFocus {
 				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
 				throw new Error("Delivery unconfirmed; retry the same draft.");
 			}
+			if (error instanceof Error) pending.delete(run);
 			throw error;
 		} finally {
 			clearTimeout(timer);

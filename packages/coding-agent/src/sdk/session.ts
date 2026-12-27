@@ -7457,6 +7457,50 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					allowPersistedChildren,
 					grant,
 					jobs,
+					renewGrant: async () => {
+						if (
+							!subsessionsActive ||
+							parentHostStopped ||
+							!hasSession ||
+							session.isDisposed ||
+							sessionManager.getSessionId() !== parentSessionId
+						)
+							return undefined;
+						try {
+							const nextGrant = await createParentGrant(sessionCwd);
+							if (
+								!subsessionsActive ||
+								parentHostStopped ||
+								!hasSession ||
+								session.isDisposed ||
+								sessionManager.getSessionId() !== parentSessionId
+							) {
+								nextGrant.revoke();
+								return undefined;
+							}
+							return nextGrant;
+						} catch (error) {
+							logger.warn("Failed to renew subsession authority after parent Broker loss", {
+								cwd: sessionCwd,
+								error: safeErrorForLog(error),
+							});
+							return undefined;
+						}
+					},
+					activateGrant: nextGrant => {
+						if (
+							!subsessionsActive ||
+							parentHostStopped ||
+							!hasSession ||
+							session.isDisposed ||
+							sessionManager.getSessionId() !== parentSessionId
+						)
+							return false;
+						const previousGrant = parentCapabilityGrant;
+						parentCapabilityGrant = nextGrant;
+						if (previousGrant && previousGrant !== nextGrant) previousGrant.revoke();
+						return true;
+					},
 				});
 			subsessionsActive = true;
 			closeSubsessions = bindSubsessions(parentCapabilityGrant, cwd);
