@@ -288,18 +288,23 @@ impl NoReplacePrimitive {
 enum FileNoReplaceError {
 	PreMutation(std::io::Error),
 	PostMutation(std::io::Error),
+	DestinationSync(std::io::Error),
+	TerminalIdentity,
 }
 
 #[cfg(target_os = "linux")]
 impl FileNoReplaceError {
 	fn raw_os_error(&self) -> Option<i32> {
 		match self {
-			Self::PreMutation(error) | Self::PostMutation(error) => error.raw_os_error(),
+			Self::PreMutation(error) | Self::PostMutation(error) | Self::DestinationSync(error) => {
+				error.raw_os_error()
+			},
+			Self::TerminalIdentity => Some(libc::ESTALE),
 		}
 	}
 
 	const fn committed(&self) -> bool {
-		matches!(self, Self::PostMutation(_))
+		!matches!(self, Self::PreMutation(_))
 	}
 }
 
@@ -385,7 +390,7 @@ fn linkat_no_replace(
 	// the caller's final parent-sync evidence and fault queue independent.
 	destination_parent
 		.sync_all()
-		.map_err(FileNoReplaceError::PostMutation)?;
+		.map_err(FileNoReplaceError::DestinationSync)?;
 	let private = format!(
 		".gjc-link-alias-{}-{}",
 		std::process::id(),
@@ -394,9 +399,9 @@ fn linkat_no_replace(
 	retire_private_file(source_parent, source_name, &private, verify_pair)
 		.map_err(FileNoReplaceError::PostMutation)?;
 	let terminal = statat(destination_parent, destination_name)
-		.map_err(|_| FileNoReplaceError::PostMutation(stale()))?;
+		.map_err(|_| FileNoReplaceError::TerminalIdentity)?;
 	if !stat_matches_regular_identity_after_rename(&terminal, &pinned) {
-		return Err(FileNoReplaceError::PostMutation(stale()));
+		return Err(FileNoReplaceError::TerminalIdentity);
 	}
 	Ok(())
 }
@@ -417,11 +422,11 @@ fn retire_private_file(
 		return Err(std::io::Error::last_os_error());
 	}
 	let isolated = open_existing_directory(parent, private).map_err(|_| stale())?;
+	// A valid owner-only parent may pass SGID to its child. Use the same
+	// retained directory policy here without modifying the observed child.
+	crate::path_identity::platform::verify_retained_owner_only_directory(&isolated)
+		.map_err(|_| stale())?;
 	let metadata = isolated.metadata()?;
-	// SAFETY: geteuid takes no arguments.
-	if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
-		return Err(stale());
-	}
 	// Only this operation uses the newly claimed directory. Plain renameat
 	// needs neither rename flag. Never unlink through the public source name:
 	// a racing replacement must survive, even if moved into isolation.
@@ -1236,6 +1241,18 @@ impl From<&'static str> for RetainedPublishError {
 
 #[cfg(target_os = "linux")]
 fn retained_file_publish_error(error: FileNoReplaceError) -> RetainedPublishError {
+	if let FileNoReplaceError::DestinationSync(failure) = &error {
+		return RetainedPublishError::PostMutationSyncFailures {
+			failures:  vec![sync_failure("destination_parent_sync", "destination", failure)],
+			primitive: NoReplacePrimitive::Linkat,
+		};
+	}
+	if matches!(error, FileNoReplaceError::TerminalIdentity) {
+		return RetainedPublishError::PostMutationCode {
+			code:      "post_mutation_identity_mismatch",
+			primitive: NoReplacePrimitive::Linkat,
+		};
+	}
 	if error.committed() {
 		return RetainedPublishError::PostMutationIo {
 			code:      "io_error",
@@ -7557,6 +7574,10 @@ mod tests {
 	fn linkat_fallback_releases_source_authority_between_link_and_unlink() {
 		let temporary = TempDir::new();
 		let parent = temporary.root();
+		parent
+			.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o2700))
+			.expect("setgid parent");
+		assert_eq!(parent.metadata().unwrap().mode() & 0o7777, 0o2700);
 		let source_name = CString::new("source").expect("source name");
 		let destination_name = CString::new("destination").expect("destination name");
 		fs::write(temporary.0.join("source"), b"payload").expect("seed source");

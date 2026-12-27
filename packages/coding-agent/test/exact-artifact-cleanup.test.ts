@@ -126,7 +126,8 @@ describe("exact managed artifact cleanup", () => {
 					for (const target of targets) expect(fs.existsSync(target)).toBe(false);
 					const ordinary = path.join(manager.dir, "ordinary.md");
 					await publishManagedFileNoReplace(ordinary, Buffer.from("ordinary"));
-					expect(link).toHaveBeenCalledTimes(1);
+					expect(link).not.toHaveBeenCalled();
+					expect(receipt).toHaveBeenCalledTimes(2);
 					expect(await Bun.file(ordinary).text()).toBe("ordinary");
 					expect(fs.statSync(ordinary).nlink).toBe(1);
 				} finally {
