@@ -6150,6 +6150,8 @@ mod tests {
 	fn atomic_control_discards_only_definitively_unsupported_refreshes() {
 		let (temporary, root, identity) = control_fixture();
 		let recovery = temporary.0.join(".gjc-recovery");
+		fs::create_dir_all(&recovery).expect("existing recovery directory");
+		fs::set_permissions(&recovery, fs::Permissions::from_mode(0o2700)).expect("setgid recovery");
 		for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
 			CONTROL_REFRESH_ERRNO.with(|fault| fault.set(Some(code)));
 			let result = swap_control(&root, &identity, "counter", b"0002");
