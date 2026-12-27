@@ -676,8 +676,11 @@ fn file_len_exceeds_limit(len: usize) -> bool {
 	u64::try_from(len).map_or(true, |len| len > MAX_FILE_BYTES)
 }
 
-fn is_multiply_linked(metadata: &pi_vfs::Metadata) -> bool {
-	metadata.nlink().is_some_and(|nlink| nlink > 1)
+/// Whether a file is safe to read with `rejectHardLinks` enabled. An
+/// unavailable link count (for example a Windows metadata fallback without
+/// handle info) is not proof of a single link and must skip the file.
+fn has_verified_single_link(metadata: &pi_vfs::Metadata) -> bool {
+	metadata.nlink().is_some_and(|nlink| nlink <= 1)
 }
 
 fn read_owned_prefix(
@@ -725,8 +728,13 @@ fn read_file_bytes_with_size(
 	} else {
 		None
 	};
-	if reject_hard_links && metadata.as_ref().is_some_and(is_multiply_linked) {
-		return Ok(ReadFile::Skipped);
+	if reject_hard_links {
+		let metadata = metadata
+			.as_ref()
+			.expect("metadata is fetched when reject_hard_links is set");
+		if !has_verified_single_link(metadata) {
+			return Ok(ReadFile::Skipped);
+		}
 	}
 	let size = if let Some(size) = size_hint {
 		size
@@ -1316,7 +1324,7 @@ fn read_file_prefix(
 		Err(err) => return Err(err),
 	};
 	let metadata = file.metadata()?;
-	if !metadata.is_file() || (reject_hard_links && is_multiply_linked(&metadata)) {
+	if !metadata.is_file() || (reject_hard_links && !has_verified_single_link(&metadata)) {
 		return Ok(ReadFile::Skipped);
 	}
 	let len = metadata.len();
@@ -2407,7 +2415,7 @@ mod tests {
 
 	#[cfg(unix)]
 	use super::{GrepConfig, GrepOutputMode, grep_sync};
-	use super::{escape_unescaped_parentheses, sanitize_braces};
+	use super::{escape_unescaped_parentheses, has_verified_single_link, sanitize_braces};
 	#[cfg(unix)]
 	use crate::task;
 
@@ -2483,6 +2491,18 @@ mod tests {
 			reject_hard_links:  false,
 			filesystem:         BlockingFs::native(),
 		}
+	}
+
+	#[test]
+	fn reject_hard_links_requires_a_verified_single_link() {
+		let metadata = pi_vfs::Metadata::new(
+			pi_vfs::FileType::from_kind(pi_vfs::FileKind::File),
+			8,
+			pi_vfs::Permissions::from_mode(0o644),
+		);
+		assert!(!has_verified_single_link(&metadata), "unavailable link count must fail closed");
+		assert!(!has_verified_single_link(&metadata.clone().with_nlink(2)));
+		assert!(has_verified_single_link(&metadata.with_nlink(1)));
 	}
 
 	#[test]
