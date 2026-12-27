@@ -127,6 +127,8 @@ export interface ConfiguredModelChainEntry extends SessionEntryBase {
 	entries: readonly string[];
 	origin: string;
 	identity?: string;
+	/** A session-local default model selection that leaves the global profile active. */
+	preserveGlobalProfile?: true;
 	explicitHead: boolean;
 	/** Whether this entry removes the configured chain for its role. */
 	cleared?: boolean;

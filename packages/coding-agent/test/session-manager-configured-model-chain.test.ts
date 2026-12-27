@@ -69,6 +69,23 @@ describe("SessionManager configured model chain persistence", () => {
 		}
 	});
 
+	it("preserves the global profile only for explicitly marked default model selections", () => {
+		const session = SessionManager.inMemory();
+		const legacy = { ...chain(["openai/gpt"]), identity: "session-local-preserved-global-profile" };
+		session.appendConfiguredModelChain(legacy);
+		expect(session.buildSessionContext().configuredModelChains.default).toEqual(legacy);
+
+		const selected = { ...chain(["openai/gpt"]), preserveGlobalProfile: true } as const;
+		session.appendConfiguredModelChain(selected);
+		expect(session.buildSessionContext().configuredModelChains.default).toEqual(selected);
+		session.appendConfiguredModelChain({ ...selected, role: "small" });
+		session.appendConfiguredModelChain({ ...selected, origin: "profile_activation" });
+		expect(session.buildSessionContext().configuredModelChains).toEqual({
+			default: chain(["openai/gpt"], "profile_activation"),
+			small: { ...chain(["openai/gpt"]), role: "small" },
+		});
+	});
+
 	it("uses the newest configured assignment on a branch", () => {
 		const session = SessionManager.inMemory();
 		session.appendConfiguredModelChain(chain(["anthropic/claude"]));
@@ -198,6 +215,7 @@ describe("SessionManager configured model chain persistence", () => {
 				appendTemporaryModelChange: false,
 				configuredDefaultChain: ["openai/gpt:high"],
 				configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+				preserveGlobalProfile: true,
 			});
 			let failure: ManagedCommittedMutationError | undefined;
 			const append = ManagedSessionDescendantStore.prototype.appendExpectedSync;
@@ -245,6 +263,7 @@ describe("SessionManager configured model chain persistence", () => {
 					appendTemporaryModelChange: false,
 					configuredDefaultChain: ["anthropic/claude:high"],
 					configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+					preserveGlobalProfile: true,
 				});
 				expect(initial.promoteDefaultModelSelection(firstStage)).toEqual({ kind: "promoted" });
 				sessionFile = initial.getSessionFile() ?? "";
@@ -277,6 +296,7 @@ describe("SessionManager configured model chain persistence", () => {
 					appendTemporaryModelChange: false,
 					configuredDefaultChain: ["openai/gpt:high"],
 					configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+					preserveGlobalProfile: true,
 				});
 				expect(resumed.promoteDefaultModelSelection(secondStage)).toEqual({ kind: "promoted" });
 				const keptId = resumed.appendMessage({
@@ -311,6 +331,7 @@ describe("SessionManager configured model chain persistence", () => {
 					entries: ["openai/gpt:high"],
 					origin: "model_selection",
 					identity: "session-local-preserved-global-profile",
+					preserveGlobalProfile: true,
 					explicitHead: true,
 				});
 			} finally {
@@ -348,6 +369,7 @@ describe("SessionManager configured model chain persistence", () => {
 					appendTemporaryModelChange: false,
 					configuredDefaultChain: ["anthropic/claude:high"],
 					configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+					preserveGlobalProfile: true,
 				});
 				expect(initial.promoteDefaultModelSelection(firstStage)).toEqual({ kind: "promoted" });
 				sessionFile = initial.getSessionFile() ?? "";
@@ -385,6 +407,7 @@ describe("SessionManager configured model chain persistence", () => {
 					appendTemporaryModelChange: false,
 					configuredDefaultChain: ["openai/gpt:high"],
 					configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+					preserveGlobalProfile: true,
 				});
 				expect(resumed.promoteDefaultModelSelection(secondStage)).toEqual({ kind: "promoted" });
 				resumed.appendCompaction("summary", undefined, keptId, 10_000);
@@ -413,6 +436,7 @@ describe("SessionManager configured model chain persistence", () => {
 					entries: ["openai/gpt:high"],
 					origin: "model_selection",
 					identity: "session-local-preserved-global-profile",
+					preserveGlobalProfile: true,
 					explicitHead: true,
 				});
 			} finally {

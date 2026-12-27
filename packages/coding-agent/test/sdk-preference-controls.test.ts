@@ -1694,6 +1694,55 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	for (const source of ["profile", "second chain entry", "unsuffixed default"] as const) {
+		it(`persists the restored thinking choice from the ${source} across direct reopen`, async () => {
+			const f = await fixture(true);
+			if (source === "profile") {
+				installProfiles(f, firstDefaultProfile);
+				await f.controls.selectProfile({ name: firstDefaultProfile.name, scope: "global" });
+			} else {
+				const chain =
+					source === "second chain entry"
+						? ["fixture/nested/second:medium", "fixture/first:high"]
+						: ["fixture/first"];
+				await f.controls.writeModelDefaults({ roles: [{ target: "modelRoles", role: "default", chain }] });
+			}
+			await f.controls.patchConfig({ scope: "global", patch: { defaultThinkingLevel: Effort.Low } });
+			await f.controls.selectModel({
+				provider: "fixture",
+				modelId: second.id,
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			if (source === "second chain entry") {
+				vi.spyOn(f.registry, "getAvailable").mockReturnValue([first]);
+				vi.spyOn(f.registry, "getAll").mockReturnValue([first]);
+			}
+			await expect(f.session.newSession()).resolves.toBe(true);
+			const inherited = source === "unsuffixed default";
+			const expected = inherited ? Effort.Low : Effort.High;
+			expect(f.session.model).toBe(first);
+			expect(f.session.thinkingLevel).toBe(expected);
+			expect(f.settings.getGlobal("defaultThinkingLevel")).toBe(Effort.Low);
+			const change = f.session.sessionManager.getBranch().findLast(entry => entry.type === "thinking_level_change");
+			expect(change?.thinkingLevel).toBe(inherited ? ThinkingLevel.Inherit : Effort.High);
+			await f.session.sessionManager.ensureOnDisk();
+			await f.session.sessionManager.flush();
+			const file = f.session.sessionFile;
+			if (!file) throw new Error("Expected durable successor session file");
+			const { session, manager, settings } = await reopenSession(f, file);
+			try {
+				expect(session.model).toBe(first);
+				expect(manager.getSessionId()).toBe(f.session.sessionManager.getSessionId());
+				expect(session.thinkingLevel).toBe(expected);
+			} finally {
+				await session.dispose();
+				await manager.close();
+				await settings.close();
+			}
+		});
+	}
+
 	it("restores the Settings default on direct reopen after a preserved pick starts a new session", async () => {
 		const f = await fixture(true);
 		await f.controls.writeModelDefaults({
@@ -1719,6 +1768,7 @@ describe("SDK preference controls", () => {
 		expect(successorEntries.some(entry => entry.includes("fixture/nested/second"))).toBe(false);
 		const sessionFile = f.session.sessionFile;
 		if (!sessionFile) throw new Error("Expected durable successor session file");
+		await f.session.sessionManager.ensureOnDisk();
 		await f.session.sessionManager.flush();
 		const { session, manager, settings } = await reopenSession(f, sessionFile);
 		try {
@@ -3120,6 +3170,75 @@ describe("SDK preference controls", () => {
 			await settings.close();
 		}
 	});
+
+	for (const withPlanner of [false, true]) {
+		it(`rechecks a sibling's default-only write during blocked restore ${withPlanner ? "with a planner profile" : "without a profile"}`, async () => {
+			const f = await fixture(true);
+			const third: Model = { ...first, id: "nested/third", name: "Third" };
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, third]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, third]);
+			await f.controls.writeModelDefaults({
+				roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
+			});
+			if (withPlanner) {
+				const planner = { ...firstDefaultProfile, modelMapping: { planner: "fixture/nested/second:high" } };
+				installProfiles(f, planner);
+				await f.controls.selectProfile({ name: planner.name, scope: "global" });
+			}
+			await f.controls.selectModel({
+				provider: "fixture",
+				modelId: second.id,
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			expect(f.session.model).toBe(second);
+			const ownership = readDurableModelProfileOwnership(f.settings);
+			const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			const controls = createSdkPreferenceControls(sibling);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let blocked = false;
+			vi.spyOn(f.registry, "getApiKey").mockImplementation(async model => {
+				if (!blocked && model.id === first.id) {
+					blocked = true;
+					entered.resolve();
+					await release.promise;
+				}
+				return "fixture-key";
+			});
+			const transition = f.session.newSession();
+			try {
+				await Promise.race([entered.promise, transition]);
+				expect(blocked).toBe(true);
+				const write = await controls.writeModelDefaults({
+					roles: [{ target: "modelRoles", role: "default", chain: ["fixture/nested/third"] }],
+				});
+				expect(write).toMatchObject({ applied: true, durability: "persisted" });
+				expect(readDurableModelProfileOwnership(f.settings)).toEqual(ownership);
+			} finally {
+				release.resolve();
+				controls.dispose();
+				await transition;
+			}
+			expect(f.session.model).toBe(third);
+			if (withPlanner) expect(f.session.getAgentModelOverrides().planner).toBe("fixture/nested/second:high");
+			const changes = f.session.sessionManager.getBranch().filter(entry => entry.type === "model_change");
+			expect(changes.map(entry => entry.model)).toEqual(["fixture/nested/third"]);
+			await f.session.sessionManager.ensureOnDisk();
+			await f.session.sessionManager.flush();
+			const file = f.session.sessionFile;
+			if (!file) throw new Error("Expected durable successor session file");
+			const { session, manager, settings } = await reopenSession(f, file);
+			try {
+				expect(session.model).toBe(third);
+			} finally {
+				await session.dispose();
+				await manager.close();
+				await settings.close();
+			}
+		});
+	}
 
 	it("re-resolves the current profile when a sibling changes it during default model resolution", async () => {
 		const f = await fixture(true);
@@ -4859,6 +4978,82 @@ describe("SDK preference controls", () => {
 		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["openrouter/xai/grok-4.3"]);
 	});
 
+	it("isolates a bare sibling's failed required proxy restore and task dispatch from the profile publisher", async () => {
+		const f = await fixture(true);
+		const direct: Model = { ...first, id: "grok-4.3", provider: "xai" };
+		const proxied: Model = { ...direct, id: "xai/grok-4.3", provider: "litellm" };
+		const proxyProfile: ModelProfileDefinition = {
+			name: "proxy-grok",
+			source: "builtin",
+			requiredProviders: ["xai"],
+			modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+		};
+		installProfiles(f, proxyProfile);
+		vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, direct, proxied]);
+		vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, direct, proxied]);
+		await f.controls.writeModelDefaults({
+			roles: [{ target: "task.agentModelOverrides", role: "executor", chain: null }],
+		});
+		f.settings.override("task.agentModelOverrides", { planner: "fixture/nested/second:high" }, Symbol("planner"), {
+			claimedKeys: ["planner"],
+		});
+		await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+		expect(f.session.getAgentModelOverrides().executor).toBe("xai/grok-4.3:high");
+		const shared = structuredClone(f.settings.getOverride("task.agentModelOverrides"));
+		const revision = f.settings.getOverrideRevision("task.agentModelOverrides");
+		const executor = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "executor");
+		const planner = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+		expect(executor).toBeDefined();
+		expect(planner).toBeDefined();
+		const session = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(session);
+		const controls = createSdkPreferenceControls(session);
+		try {
+			await controls.selectModel({
+				provider: "fixture",
+				modelId: second.id,
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+		} finally {
+			controls.dispose();
+		}
+		expect(session.model).toBe(second);
+		expect(session.getProfileInstalledOverrideState().agentModelOverrides.size).toBe(0);
+		f.settings.setGlobalModelRole("default", "fixture/first");
+		vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
+		f.settings.set("modelProfile.proxyProvider", "missing-proxy");
+		f.settings.set("modelProfile.proxyMode", "always");
+		await f.settings.flush();
+		await expect(session.newSession()).resolves.toBe(true);
+		expect(session.model).toBe(first);
+		expect(session.getAgentModelOverrides().executor).toBeUndefined();
+		expect(session.resolveRoleModelWithThinking("executor").model).toBeUndefined();
+		expect(modelSelectorList(await dispatchSdkExecutorModel({ ...f, session }))).toEqual(["fixture/first"]);
+		expect(session.getAgentModelOverrides().planner).toBe("fixture/nested/second:high");
+		expect(f.settings.getOverride("task.agentModelOverrides")).toEqual(shared);
+		expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(revision);
+		expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBe(executor);
+		expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(planner);
+		expect(f.session.resolveRoleModelWithThinking("executor")).toMatchObject({
+			model: direct,
+			thinkingLevel: Effort.High,
+		});
+		expect(modelSelectorList(await dispatchSdkExecutorModel(f))).toEqual(["xai/grok-4.3:high"]);
+		f.settings.set("modelProfile.proxyProvider", "litellm");
+		f.settings.set("defaultThinkingLevel", Effort.Low);
+		await f.settings.flush();
+		await expect(session.newSession()).resolves.toBe(true);
+		expect(session.model).toMatchObject({ provider: "litellm", id: proxied.id });
+		expect(session.thinkingLevel).toBe(Effort.Medium);
+		expect(
+			session.sessionManager.getBranch().findLast(entry => entry.type === "thinking_level_change")?.thinkingLevel,
+		).toBe(Effort.Medium);
+		expect(modelSelectorList(await dispatchSdkExecutorModel({ ...f, session }))).toEqual([
+			"litellm/xai/grok-4.3:high",
+		]);
+	});
+
 	it("falls back to the independent default without leaving direct task roles after required proxy validation fails during restore", async () => {
 		for (const proxyCase of [
 			{ provider: "missing-proxy", configured: ["litellm"], unauthenticated: undefined },
@@ -5503,6 +5698,7 @@ describe("SDK preference controls", () => {
 			expect(session.getConfiguredModelChainState("default")).toMatchObject({
 				origin: "model_selection",
 				identity: "session-local-preserved-global-profile",
+				preserveGlobalProfile: true,
 			});
 			await session.newSession();
 			expect(session.model).toBe(first);
@@ -5677,6 +5873,34 @@ describe("SDK preference controls", () => {
 				await reopened.settings.close();
 			}
 		});
+
+	it("does not interpret a legacy model_selection identity as preservation on reopen", async () => {
+		const f = await fixture(true);
+		installProfiles(f, firstDefaultProfile);
+		await f.controls.selectProfile({ name: firstDefaultProfile.name, scope: "global" });
+		const manager = f.session.sessionManager;
+		const selection = await manager.stageDefaultModelSelection("fixture/nested/second", Effort.Low, {
+			appendThinkingLevel: true,
+			appendTemporaryModelChange: false,
+			configuredDefaultChain: ["fixture/nested/second"],
+			configuredDefaultChainIdentity: "session-local-preserved-global-profile",
+		});
+		expect(manager.promoteDefaultModelSelection(selection).kind).toBe("promoted");
+		await manager.flush();
+		const file = f.session.sessionFile;
+		if (!file) throw new Error("Expected a persisted ordinary selection");
+		const reopened = await reopenSession(f, file);
+		try {
+			expect(reopened.session.model).toBe(second);
+			expect(reopened.session.getConfiguredModelChainState("default")?.preserveGlobalProfile).toBeUndefined();
+			await reopened.session.newSession();
+			expect(reopened.session.model).toBe(second);
+		} finally {
+			await reopened.session.dispose();
+			await reopened.manager.close();
+			await reopened.settings.close();
+		}
+	});
 
 	it("does not treat a profile named like the preserved marker as a preserved pick", async () => {
 		const f = await fixture(true);

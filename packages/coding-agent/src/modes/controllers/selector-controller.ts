@@ -271,7 +271,15 @@ interface DefaultAssignmentRollbackSnapshot {
 	modelRolesOverride: SettingValue<"modelRoles"> | undefined;
 	agentOverridesOverride: SettingValue<"task.agentModelOverrides"> | undefined;
 	profileOverride: SettingValue<"modelProfile.default"> | undefined;
-	chain: { entries: readonly string[]; origin: string; identity?: string; explicitHead?: boolean } | undefined;
+	chain:
+		| {
+				entries: readonly string[];
+				origin: string;
+				identity?: string;
+				explicitHead?: boolean;
+				preserveGlobalProfile?: true;
+		  }
+		| undefined;
 	activeProfile: string | undefined;
 	profileInstalledOverrideState: AgentSessionProfileInstalledOverrideState | undefined;
 	canonicalVariant: string | undefined;
@@ -405,6 +413,7 @@ export class SelectorController {
 					snapshot.chain?.origin ?? "rollback",
 					snapshot.chain?.identity,
 					snapshot.chain?.explicitHead ?? true,
+					snapshot.chain?.preserveGlobalProfile,
 				),
 			);
 			restore(() => this.ctx.session.restoreDefaultFallbackRuntimeState(snapshot.fallbackRuntimeState));
@@ -2295,6 +2304,7 @@ export class SelectorController {
 									chainState?.origin ?? "profile-activation",
 									chainState?.identity ?? this.ctx.session.getActiveModelProfile?.(),
 									chainState?.explicitHead ?? true,
+									chainState?.preserveGlobalProfile,
 								);
 							}
 						}

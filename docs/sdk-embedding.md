@@ -383,9 +383,10 @@ and effective task roles. The selected model is still recorded as the session's
 resume default, canonical variant and `model_selection` default chain, marked as
 a preserved global-profile pick so a direct SDK reopen restores the selected
 model for that session; only the requesting session's live model changes. The
-selected model and preservation marker are written together in that
+selected model and explicit `preserveGlobalProfile: true` flag are written together in that
 `model_selection` chain entry before the resume-default `model_change`, so an
-interrupted append cannot separate the marker from the chain. If the SDK verifies
+interrupted append cannot separate the flag from the chain. An older selection's
+`identity` string alone never opts into preservation. If the SDK verifies
 that a failed bounded managed append was rolled back to the previous transcript,
 `model.select` rejects with `preference_failed`. An unverified rollback instead
 reports `recovery-required` with `unknown` durability.
@@ -405,7 +406,10 @@ executes the first and subsequent requests. The runtime fallback places the
 Settings default after those candidates, does not persist it into the profile
 chain, and reconsiders candidates skipped as unavailable on later turns; a
 profile validation failure such as an unavailable required proxy does not fall
-back to the profile's raw selectors. Candidates that failed an actual request
+back to the profile's raw selectors, including task routes installed by a sibling
+on shared Settings. Restoration keeps the selected entry's explicit thinking
+level and rechecks a Settings default changed during resolution before publishing.
+Candidates that failed an actual request
 remain governed by the managed fallback policy and are not retried by this
 reconsideration, so `retry.fallbackRevertPolicy: "never"` keeps the fallback
 model sticky; a resolution switch event is emitted only when the active model

@@ -463,12 +463,14 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 			"session.resumeModelBehavior": "keepSessionModel",
 		});
 		const sessionFile = await createPersistedTarget(sonnet, settings);
-		targetSession!.setConfiguredModelChain(
-			"default",
-			[sonnetSelector],
-			"model_selection",
-			"session-local-preserved-global-profile",
-		);
+		targetSession!.sessionManager.appendConfiguredModelChain({
+			role: "default",
+			entries: [sonnetSelector],
+			origin: "model_selection",
+			identity: "session-local-preserved-global-profile",
+			explicitHead: true,
+			preserveGlobalProfile: true,
+		});
 		await targetSession!.sessionManager.ensureOnDisk();
 		await targetSession!.sessionManager.flush();
 		session = new AgentSession({

@@ -329,6 +329,7 @@ import {
 	ModelProfileApplyCommittedError,
 	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
+	modelProfileRoleWriteKey,
 	modelProfileRoleWriteRolesForPatches,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
@@ -339,7 +340,7 @@ import {
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
-import { resolveProfileBindings } from "../config/model-profiles";
+import { type ModelProfileDefinition, resolveProfileBindings } from "../config/model-profiles";
 import {
 	GJC_MODEL_ASSIGNMENT_TARGETS,
 	type GjcModelAssignmentTargetId,
@@ -1104,6 +1105,7 @@ export interface ModelSelectionRollbackDurableState {
 					readonly origin: string;
 					readonly identity?: string;
 					readonly explicitHead?: boolean;
+					readonly preserveGlobalProfile?: true;
 			  }
 			| undefined;
 	};
@@ -1915,7 +1917,7 @@ const KIMI_CODE_FIRST_EVENT_TIMEOUT_MESSAGES = {
 } as const;
 
 const ALIBABA_TOKEN_PLAN_PROVIDER = "alibaba-token-plan";
-/** Persisted default-chain marker for a session-local pick that preserved the global profile. */
+/** Descriptive identity only. Older ordinary selections can have the same opaque identity. */
 const SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY = "session-local-preserved-global-profile";
 const ALIBABA_TOKEN_PLAN_FIRST_EVENT_TIMEOUT_MESSAGES = {
 	"openai-responses": new Set([
@@ -3549,6 +3551,23 @@ export interface AgentSessionProfileInstalledOverrideState {
 	activationDurableAgentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
 	activationDurableConfigFingerprint?: string;
 	activationDurableConfigWriteEpoch?: number;
+}
+
+// Shared Settings can expose another session's rewritten profile selectors. Track
+// their entry tokens separately from the session's authority to undo a publication.
+const publishedProfileAgentOverrides = new WeakMap<symbol, string>();
+
+interface PreservedGlobalDefaultRestore {
+	model?: Model;
+	explicitThinkingLevel?: ThinkingLevel;
+	entries: readonly string[];
+	identity?: string;
+	activeIndex: number;
+	skips: Array<{ selector: string; reason: string }>;
+	settingsDefault?: { entries: readonly string[]; generation: number | undefined };
+	settingsFallbackEntries?: readonly string[];
+	settingsFallbackActiveIndex?: number;
+	settingsFallbackSkips?: Array<{ selector: string; reason: string }>;
 }
 
 interface RestoredProfileRuntimeBindingPublication {
@@ -27393,6 +27412,7 @@ export class AgentSession {
 		// not leak its concrete model into the successor: restore the configured
 		// global default model before it is recorded as the new session's model.
 		let restoredDefault: Model | undefined;
+		let restoredExplicitThinkingLevel: ThinkingLevel | undefined;
 		let restoredFallbackController: FallbackChainController | undefined;
 		let restoreSessionId: string | undefined;
 		let restoreOwnershipChanged = false;
@@ -27483,7 +27503,7 @@ export class AgentSession {
 							error: safeErrorDescription(error),
 						});
 						if ((proxyTarget || proxyPolicyChanged) && profileRestoreIsCurrent()) {
-							this.#releaseFailedProfileRoleOverrides();
+							this.#releaseFailedProfileRoleOverrides(configuredProfileDefinition);
 						}
 					} finally {
 						this.#preProfileModel = preservedPreProfileModel;
@@ -27496,18 +27516,7 @@ export class AgentSession {
 					restoreOwnershipChanged = true;
 					continue;
 				}
-				let preserved:
-					| {
-							model?: Model;
-							entries: readonly string[];
-							identity?: string;
-							activeIndex: number;
-							skips: Array<{ selector: string; reason: string }>;
-							settingsFallbackEntries?: readonly string[];
-							settingsFallbackActiveIndex?: number;
-							settingsFallbackSkips?: Array<{ selector: string; reason: string }>;
-					  }
-					| undefined;
+				let preserved: PreservedGlobalDefaultRestore;
 				if (
 					preparedRoute !== undefined &&
 					proxyTarget &&
@@ -27516,6 +27525,9 @@ export class AgentSession {
 				) {
 					preserved = {
 						model: preparedRoute.defaultModel,
+						explicitThinkingLevel: preparedRoute.defaultExplicitThinkingLevel
+							? preparedRoute.defaultThinkingLevel
+							: undefined,
 						entries: preparedRoute.defaultChain,
 						identity: preparedRoute.profileName,
 						activeIndex: preparedRoute.defaultActiveIndex ?? 0,
@@ -27531,7 +27543,14 @@ export class AgentSession {
 						continue;
 					}
 				}
-				if (preserved && preserved.entries.length > 0) {
+				// A role-only write does not invalidate the profile or its runtime bindings.
+				if (
+					preserved.settingsDefault &&
+					!util.isDeepStrictEqual(preserved.settingsDefault, this.#settingsDefaultSnapshot())
+				) {
+					continue;
+				}
+				if (preserved.entries.length > 0) {
 					this.setConfiguredModelChain(
 						"default",
 						preserved.entries,
@@ -27559,7 +27578,7 @@ export class AgentSession {
 						}
 						restoredFallbackController = this.#defaultFallbackController;
 					}
-				} else if (preserved && this.#hasPreservedSessionLocalDefaultChain()) {
+				} else if (preserved.model && this.#hasPreservedSessionLocalDefaultChain()) {
 					// Restoration fell back to the configured Settings default without a
 					// profile chain. Drop the old session-local marker so direct reopen
 					// follows the restored model instead of the predecessor's pick.
@@ -27569,11 +27588,12 @@ export class AgentSession {
 					preparedRoute === undefined &&
 					configuredProfileIdentity !== undefined &&
 					profileDefinitions.has(configuredProfileIdentity) &&
-					(preserved?.entries.length ?? 0) === 0
+					preserved.entries.length === 0
 				) {
 					preservedProfileRestoreUnapplied = true;
 				}
-				restoredDefault = preserved?.model;
+				restoredDefault = preserved.model;
+				restoredExplicitThinkingLevel = preserved.explicitThinkingLevel;
 				if (!restoredDefault) {
 					throw new Error("No usable model was resolved while restoring the preserved global default.");
 				}
@@ -27627,16 +27647,18 @@ export class AgentSession {
 			}
 			this.#releaseSessionModelProfileCache();
 		}
-		const inheritedThinkingLevel = resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
+		const explicitLevel = resolveThinkingLevelForModel(this.model, restoredExplicitThinkingLevel);
+		const restoredLevel =
+			explicitLevel ?? resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
 		this.#thinkingLevelMutationRevision++;
 		this.#thinkingLevelLiveMutationRevision++;
 		this.#pendingThinkingLevelControlSuccess = undefined;
 		this.#pendingThinkingLevelControlFailure = undefined;
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
-		this.#thinkingLevel = inheritedThinkingLevel;
-		this.#syncAgentThinking(inheritedThinkingLevel);
-		this.sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
+		this.#thinkingLevel = restoredLevel;
+		this.#syncAgentThinking(restoredLevel);
+		this.sessionManager.appendThinkingLevelChange(explicitLevel ?? ThinkingLevel.Inherit);
 		if (this.model) {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
 		}
@@ -29238,7 +29260,20 @@ export class AgentSession {
 	 * revision, shared Settings is left untouched and the invalid role is
 	 * excluded for this session only.
 	 */
-	#releaseFailedProfileRoleOverrides(): void {
+	#releaseFailedProfileRoleOverrides(profile: ModelProfileDefinition | undefined): void {
+		if (profile) {
+			for (const role of Object.keys(resolveProfileBindings(profile).agentModelOverrides)) {
+				const revision = this.settings.getOverrideEntryRevision("task.agentModelOverrides", role);
+				const publisher = revision && publishedProfileAgentOverrides.get(revision);
+				if (
+					!this.#activeProfileInstalledAgentOverrides.has(role) &&
+					publisher &&
+					this.#modelProfileNamesMatch(publisher, profile.name)
+				) {
+					this.#failedProfileAgentModelOverrideExclusions.set(role, undefined);
+				}
+			}
+		}
 		if (this.#activeProfileInstalledRoles.size === 0 && this.#activeProfileInstalledAgentOverrides.size === 0) return;
 		// Local exclusion entries (including cancelled restores) never authorize shared writes:
 		// only this session's own install token still current in Settings owns the shared override.
@@ -29508,10 +29543,7 @@ export class AgentSession {
 			!options?.preserveDefaultConfiguredChain &&
 			defaultChain &&
 			defaultChain.identity !== undefined &&
-			!(
-				defaultChain.origin === "model_selection" &&
-				defaultChain.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY
-			)
+			!defaultChain.preserveGlobalProfile
 		) {
 			this.setConfiguredModelChain("default", [], "user-selection");
 		}
@@ -29620,6 +29652,18 @@ export class AgentSession {
 					? ownership.agentModelOverrideEntryRevisions.get(role)
 					: this.settings.getOverrideEntryRevision("task.agentModelOverrides", role),
 			);
+		const profile = this.getActivatedModelProfile();
+		if (profile && agentModelOverrides.length > 0) {
+			for (const [role, revision] of this.#activeProfileInstalledAgentOverrideEntryRevisions) {
+				if (
+					revision !== undefined &&
+					!this.#activeProfileManualAgentModelOverrides.has(role) &&
+					this.settings.getOverrideEntryRevision("task.agentModelOverrides", role) === revision
+				) {
+					publishedProfileAgentOverrides.set(revision, profile);
+				}
+			}
+		}
 		if (this.#activeProfileActivationDurableRoles === undefined) {
 			this.#activeProfileActivationDurableRoles = {
 				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
@@ -30254,6 +30298,7 @@ export class AgentSession {
 				origin: string;
 				identity?: string;
 				explicitHead: boolean;
+				preserveGlobalProfile?: true;
 		  }
 		| undefined {
 		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains[role];
@@ -30263,6 +30308,7 @@ export class AgentSession {
 			origin: chain.origin,
 			identity: chain.identity,
 			explicitHead: chain.explicitHead,
+			...(chain.preserveGlobalProfile ? { preserveGlobalProfile: true } : {}),
 		};
 	}
 
@@ -30273,6 +30319,7 @@ export class AgentSession {
 		origin: string,
 		identity?: string,
 		explicitHead = true,
+		preserveGlobalProfile?: true,
 	): void {
 		this.#assertRecoveryPublicationSafe();
 		this.sessionManager.appendConfiguredModelChain({
@@ -30281,6 +30328,7 @@ export class AgentSession {
 			origin,
 			identity,
 			explicitHead,
+			preserveGlobalProfile,
 			cleared: entries.length === 0,
 		});
 		if (role === "default") {
@@ -30435,7 +30483,7 @@ export class AgentSession {
 
 	#hasPreservedSessionLocalDefaultChain(): boolean {
 		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
-		return chain?.origin === "model_selection" && chain.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY;
+		return chain?.preserveGlobalProfile === true;
 	}
 
 	async #resolveAvailablePreProfileModel(model: Model): Promise<Model | undefined> {
@@ -30454,24 +30502,20 @@ export class AgentSession {
 		return resolution.model;
 	}
 
+	#settingsDefaultSnapshot() {
+		const writes = readDurableModelProfileRoleWrites(this.settings.getGlobal(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
+		return {
+			entries: normalizeModelSelectorValue(this.#effectiveModelRoleValue("default")),
+			generation: writes[modelProfileRoleWriteKey("modelRoles", "default")],
+		};
+	}
+
 	/**
 	 * Restore target for a preserved global profile: resolve the effective global
 	 * default chain with the same auth/circuit-aware resolution used by profile
 	 * activation, and return the chain plus its active fallback position.
 	 */
-	async #resolvePreservedGlobalDefaultRestore(preProfileModel?: Model): Promise<
-		| {
-				model?: Model;
-				entries: readonly string[];
-				identity?: string;
-				activeIndex: number;
-				skips: Array<{ selector: string; reason: string }>;
-				settingsFallbackEntries?: readonly string[];
-				settingsFallbackActiveIndex?: number;
-				settingsFallbackSkips?: Array<{ selector: string; reason: string }>;
-		  }
-		| undefined
-	> {
+	async #resolvePreservedGlobalDefaultRestore(preProfileModel?: Model): Promise<PreservedGlobalDefaultRestore> {
 		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
 		const configuredProfileName = this.settings.get("modelProfile.default");
 		const configuredProfileIdentity = configuredProfileName
@@ -30545,14 +30589,24 @@ export class AgentSession {
 				);
 				activeIndex = resolved.activeIndex;
 				skips = resolved.skips;
-				if (resolved.model) return { model: resolved.model, entries: patterns, identity, activeIndex, skips };
+				if (resolved.model) {
+					return {
+						model: resolved.model,
+						explicitThinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+						entries: patterns,
+						identity,
+						activeIndex,
+						skips,
+					};
+				}
 			} catch (error) {
 				logger.warn("Failed to resolve preserved global model profile default chain", {
 					error: safeErrorDescription(error),
 				});
 			}
 		}
-		const settingsEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
+		const settingsDefault = this.#settingsDefaultSnapshot();
+		const settingsEntries = settingsDefault.entries;
 		const settingsResolution =
 			settingsEntries.length === 0
 				? undefined
@@ -30578,7 +30632,6 @@ export class AgentSession {
 		const cachedPreProfileModel =
 			fallback || !preProfileModel ? undefined : await this.#resolveAvailablePreProfileModel(preProfileModel);
 		const restoredFallback = fallback ?? cachedPreProfileModel;
-		if (!restoredFallback && patterns.length === 0) return undefined;
 		const settingsFallbackEntries =
 			fallback && patterns.length > 0
 				? settingsEntries
@@ -30587,6 +30640,9 @@ export class AgentSession {
 					: undefined;
 		return {
 			model: restoredFallback,
+			explicitThinkingLevel:
+				fallback && settingsResolution?.explicitThinkingLevel ? settingsResolution.thinkingLevel : undefined,
+			settingsDefault,
 			entries: patterns,
 			identity,
 			activeIndex,
@@ -30784,6 +30840,7 @@ export class AgentSession {
 							formatModelSelectorValue(`${model.provider}/${model.id}`, preservedThinkingLevel),
 						],
 						configuredDefaultChainIdentity: SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
+						preserveGlobalProfile: true,
 					},
 				);
 				const recoveryError = () =>
@@ -31027,6 +31084,7 @@ export class AgentSession {
 				chain?.origin ?? "rollback",
 				chain?.identity,
 				chain?.explicitHead ?? true,
+				chain?.preserveGlobalProfile,
 			);
 		}
 		if (durable?.resumeDefault) this.recordResumeDefaultModel(durable.resumeDefault.selector);
@@ -41517,9 +41575,7 @@ export class AgentSession {
 				const liveProfileIdentity = previousActiveModelProfile
 					? resolveModelProfileName(previousActiveModelProfile, profileDefinitions)
 					: undefined;
-				const preservedSessionLocalDefaultChain =
-					configuredDefaultChain?.origin === "model_selection" &&
-					configuredDefaultChain.identity === SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY;
+				const preservedSessionLocalDefaultChain = configuredDefaultChain?.preserveGlobalProfile === true;
 				const configuredDurableProfileLive =
 					configuredProfileIdentity !== undefined &&
 					profileDefinitions.has(configuredProfileIdentity) &&

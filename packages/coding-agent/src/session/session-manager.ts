@@ -186,6 +186,7 @@ import {
 	decodeBoundedJsonLine,
 	hasStrictSessionSchema,
 	normalizeConfiguredModelChainEntry,
+	preservesGlobalProfile,
 } from "./internal/bounded-transcript";
 import {
 	deleteManagedSessionCandidate,
@@ -1071,7 +1072,7 @@ export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry;
 
 export type ConfiguredModelChain = Pick<
 	ConfiguredModelChainEntry,
-	"role" | "entries" | "origin" | "identity" | "explicitHead" | "cleared"
+	"role" | "entries" | "origin" | "identity" | "preserveGlobalProfile" | "explicitHead" | "cleared"
 >;
 
 export interface DefaultModelSelectionEntriesOptions {
@@ -1079,6 +1080,7 @@ export interface DefaultModelSelectionEntriesOptions {
 	readonly appendTemporaryModelChange?: boolean;
 	readonly configuredDefaultChain?: readonly string[];
 	readonly configuredDefaultChainIdentity?: string;
+	readonly preserveGlobalProfile?: true;
 	readonly selectionRole?: string;
 }
 
@@ -19346,6 +19348,9 @@ export class SessionManager {
 				entries: [...options.configuredDefaultChain],
 				origin: "model_selection",
 				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
+				...(options.preserveGlobalProfile === true && options.configuredDefaultChain.length > 0
+					? { preserveGlobalProfile: true }
+					: {}),
 				explicitHead: true,
 				cleared: options.configuredDefaultChain.length === 0,
 				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
@@ -22808,6 +22813,7 @@ export class SessionManager {
 			entries: [...chain.entries],
 			origin: chain.origin,
 			identity: chain.identity,
+			...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
 			explicitHead: chain.explicitHead,
 			cleared: chain.cleared,
 		};

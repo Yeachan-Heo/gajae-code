@@ -160,6 +160,7 @@ type ConfiguredModelChainState = {
 	origin: string;
 	identity?: string;
 	explicitHead: boolean;
+	preserveGlobalProfile?: true;
 };
 
 type PublishedOverrideSnapshot = {
@@ -319,6 +320,7 @@ export interface PreparedModelProfileActivation {
 	previousDefaultFallbackRuntimeState: DefaultFallbackRuntimeState | undefined;
 	defaultModel: Model<Api> | undefined;
 	defaultThinkingLevel: ThinkingLevel | undefined;
+	defaultExplicitThinkingLevel: boolean;
 	/** Full configured default fallback chain with resolvable entries clamped. */
 	defaultChain: readonly string[];
 	/** Index of the authenticated default-chain entry selected for activation. */
@@ -2698,6 +2700,7 @@ export async function prepareModelProfileActivation(
 
 			defaultModel,
 			defaultThinkingLevel,
+			defaultExplicitThinkingLevel: defaultResolution.explicitThinkingLevel,
 			defaultActiveIndex,
 			defaultResolutionSkips,
 			defaultChain,
@@ -3675,6 +3678,7 @@ export async function applyPreparedModelProfileActivation(
 					previousChain?.origin ?? "rollback",
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
+					previousChain?.preserveGlobalProfile,
 				),
 			);
 		}
@@ -3959,6 +3963,7 @@ export async function rollbackPreparedModelProfileActivation(
 					previousChain?.origin ?? "rollback",
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
+					previousChain?.preserveGlobalProfile,
 				),
 			);
 		}
