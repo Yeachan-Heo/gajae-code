@@ -535,44 +535,54 @@ describe("buildSessionContext", () => {
 			expect(summary.providerPayload.items).toEqual([{ type: "compaction", encrypted_content: "enc_123" }]);
 		});
 
-		it("drops an ID-less shortened retained copy when the full kept turn replays", () => {
+		it("preserves an ID-less legacy marker item when a distinct kept turn extends its marker-stripped prefix", () => {
+			const image = { type: "input_image", image_url: "data:image/png;base64,QUJD" };
+			const literalContent = [
+				{ type: "input_text", text: "legacy request [truncated to fit the Codex retained-message budget]" },
+				image,
+			];
+			const keptContent = [
+				{ type: "text" as const, text: "legacy request continued" },
+				{ type: "image" as const, mimeType: "image/png", data: "QUJD" },
+			];
 			const remoteCompaction: CompactionEntry = {
-				...compaction("3", "2", "Remote summary", "1"),
+				...compaction("5", "4", "Remote summary", "3"),
 				preserveData: {
 					openaiRemoteCompaction: {
 						provider: "openai-codex",
 						replacementHistory: [
-							{
-								type: "message",
-								role: "user",
-								content: [
-									{
-										type: "input_text",
-										text: "keep me [truncated to fit the Codex retained-message budget]",
-									},
-								],
-							},
+							{ type: "message", role: "user", content: literalContent },
 							{ type: "compaction", encrypted_content: "enc_123" },
 						],
-						retainedUserEntryIds: [null, null],
 						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
 					},
 				},
 			};
 			const entries: SessionEntry[] = [
-				msg("1", null, "user", "keep me full content"),
-				msg("2", "1", "assistant", "kept response"),
+				msg("1", null, "user", "older original request"),
+				msg("2", "1", "assistant", "old response"),
+				{
+					type: "message",
+					id: "3",
+					parentId: "2",
+					timestamp: "2025-01-01T00:00:00Z",
+					message: { role: "user", content: keptContent, timestamp: 1 },
+				},
+				msg("4", "3", "assistant", "kept response"),
 				remoteCompaction,
-				msg("4", "3", "user", "after compact"),
+				msg("6", "5", "user", "after compact"),
 			];
 			const ctx = buildSessionContext(entries);
 
 			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "user", "assistant", "user"]);
-			expect((ctx.messages[1] as { content: string }).content).toBe("keep me full content");
+			expect((ctx.messages[1] as { content: unknown }).content).toEqual(keptContent);
 			const summary = ctx.messages[0];
 			if (summary?.role !== "compactionSummary") throw new Error("Expected compaction summary");
 			if (summary.providerPayload?.type !== "openaiResponsesHistory") throw new Error("Expected provider payload");
-			expect(summary.providerPayload.items).toEqual([{ type: "compaction", encrypted_content: "enc_123" }]);
+			expect(summary.providerPayload.items).toEqual([
+				{ type: "message", role: "user", content: literalContent },
+				{ type: "compaction", encrypted_content: "enc_123" },
+			]);
 		});
 
 		it("preserves a legacy ID-less retained turn whose literal text ends with the truncation marker", () => {
