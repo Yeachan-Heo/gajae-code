@@ -1696,6 +1696,44 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await h.session.retry()).toBe(false);
 	}, 15000);
 
+	test("a prompt cancelled during the goal hold check does not start afterward", async () => {
+		const h = await harness("steer", false, true, { goal: "none" });
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(ultragoalRuntime, "isUltragoalRunHeld").mockImplementation(async () => {
+			if (!(new Error().stack ?? "").includes("goalSessionHeld")) return false;
+			entered.resolve();
+			await release.promise;
+			return false;
+		});
+		let prompt: Promise<void> | undefined;
+		let outcome: "resolved" | "rejected" | "pending" = "pending";
+		let error: unknown;
+		try {
+			prompt = h.session.prompt("Start work cancelled during hold check");
+			prompt.then(
+				() => {
+					outcome = "resolved";
+				},
+				caught => {
+					outcome = "rejected";
+					error = caught;
+				},
+			);
+			await entered.promise;
+			h.session.cancelPendingPreflightForTerminalAbort();
+			release.resolve();
+			for (let attempt = 0; attempt < 100 && outcome === "pending"; attempt++) await Bun.sleep(5);
+			expect(String(outcome)).toBe("rejected");
+			expect(error).toMatchObject({ name: "PromptPreflightCancelledError" });
+			expect(h.requests()).toBe(0);
+		} finally {
+			release.resolve();
+			if (outcome === "pending") await h.session.abort();
+			if (prompt) await prompt.catch(() => {});
+		}
+	}, 15000);
+
 	test("hosted force-drop keeps the latch when earlier-attempt goal-owned work cannot be proven settled", async () => {
 		const h = await harness();
 		const sessionId = h.manager.getSessionId();

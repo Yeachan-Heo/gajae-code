@@ -59,6 +59,8 @@ function createHarness(
 		usage?: GoalTokenUsage;
 		now?: number;
 		canContinue?: () => boolean | Promise<boolean>;
+		assertCanActivate?: GoalRuntimeHost["assertCanActivate"];
+		getOwnership?: () => string | undefined;
 	} = {},
 ) {
 	let state = cloneState(initial.state);
@@ -69,6 +71,8 @@ function createHarness(
 	const hiddenMessages: Array<{ customType: string; content: string; deliverAs?: "steer" | "followUp" | "nextTurn" }> =
 		[];
 	const host: GoalRuntimeHost = {
+		assertCanActivate: initial.assertCanActivate,
+		getOwnership: initial.getOwnership,
 		canContinue: initial.canContinue,
 		getState: () => cloneState(state),
 		setState: next => {
@@ -89,6 +93,9 @@ function createHarness(
 	return {
 		runtime: new GoalRuntime(host),
 		getState: () => cloneState(state),
+		setState: (next: GoalModeState | undefined) => {
+			state = cloneState(next);
+		},
 		setUsage: (next: Partial<GoalTokenUsage>) => {
 			usage = createUsage(next);
 		},
@@ -405,6 +412,39 @@ describe("goal runtime", () => {
 		await expect(harness.runtime.createGoal({ objective: "Second" })).rejects.toThrow(
 			"cannot create a new goal because this session already has a goal",
 		);
+	});
+
+	it("rejects resuming a paused goal when session ownership or destination state changes during activation", async () => {
+		const activationEntered = Promise.withResolvers<void>();
+		const activationRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			state: {
+				enabled: false,
+				mode: "active",
+				goal: createGoal({ id: "goal-a", status: "paused" }),
+			},
+			getOwnership: () => owner,
+			assertCanActivate: async () => {
+				activationEntered.resolve();
+				await activationRelease.promise;
+			},
+		});
+
+		const resuming = harness.runtime.resumeGoal();
+		await activationEntered.promise;
+		owner = "session-b";
+		harness.setState({
+			enabled: true,
+			mode: "active",
+			goal: createGoal({ id: "goal-b", objective: "Destination goal", status: "active" }),
+		});
+		activationRelease.resolve();
+
+		await expect(resuming).rejects.toThrow("Goal resume ownership changed");
+		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(harness.persists).toEqual([]);
+		expect(harness.events).toEqual([]);
 	});
 
 	it("replaces an active goal with a fresh active goal", async () => {

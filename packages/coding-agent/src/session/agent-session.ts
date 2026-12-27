@@ -8907,6 +8907,7 @@ export class AgentSession {
 					operation === "create" ? await this.#goalCreateHeld(provenance) : await this.#goalContinuationHeld();
 				if (held) throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 			},
+			getOwnership: () => `${this.sessionManager.getCwd()}\0${this.sessionManager.getSessionId()}`,
 
 			canContinue: async () => !(await this.#goalContinuationHeld()),
 			getState: () => this.#goalModeState,
@@ -23378,6 +23379,10 @@ export class AgentSession {
 		const generation = this.#promptGeneration;
 		const inheritedIndependentPostStopTurn =
 			!options?.resetRetryReplaySafety && this.#isIndependentPostStopTurnRetry();
+		const sessionPreflightSignal = this.#promptPreflightAbortController.signal;
+		const preflightSignal = options?.preflightSignal
+			? AbortSignal.any([sessionPreflightSignal, options.preflightSignal])
+			: sessionPreflightSignal;
 		// Mint the immutable lineage identity for this prompt turn before the
 		// model runs; beforeToolCall attaches this lineage + attempt epoch to
 		// each tool call id so background registrations can be classified by
@@ -23387,14 +23392,13 @@ export class AgentSession {
 			generation,
 			this.#terminalLineageSecret,
 		);
-		if ((options?.resetRetryReplaySafety && (await this.#goalSessionHeld())) || inheritedIndependentPostStopTurn) {
+		const goalSessionHeld = options?.resetRetryReplaySafety ? await this.#goalSessionHeld() : false;
+		if (
+			!preflightSignal.aborted &&
+			((options?.resetRetryReplaySafety && goalSessionHeld) || inheritedIndependentPostStopTurn)
+		) {
 			this.#independentPostStopTurnLineages.add(`${this.sessionManager.getSessionId()}\0${this.#turnLineageIdHash}`);
 		}
-
-		const sessionPreflightSignal = this.#promptPreflightAbortController.signal;
-		const preflightSignal = options?.preflightSignal
-			? AbortSignal.any([sessionPreflightSignal, options.preflightSignal])
-			: sessionPreflightSignal;
 		const rosterClaim = this.#trustedPromptOnly ? null : this.#claimIrcRosterCandidate();
 		let hasPendingNextTurnMessages = false;
 		let pendingNextTurnMessageCount = 0;
@@ -26468,6 +26472,10 @@ export class AgentSession {
 	}
 
 	async #restoreSavedGoalModeState(): Promise<void> {
+		const sessionManager = this.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const cwd = sessionManager.getCwd();
+		const goalOwnerBeforeCancellationCheck = this.#goalModeState?.goal?.id;
 		const sessionContext = this.buildDisplaySessionContext();
 		const mode = sessionContext.mode;
 		const savedGoal =
@@ -26475,7 +26483,16 @@ export class AgentSession {
 				? normalizeGoal(sessionContext.modeData?.goal)
 				: undefined;
 		if (!savedGoal) return;
-		if (await this.isGoalRunCancelled({ goal: savedGoal })) {
+		const cancelled = await this.isGoalRunCancelled({ goal: savedGoal });
+		if (
+			this.sessionManager !== sessionManager ||
+			this.sessionManager.getSessionId() !== sessionId ||
+			this.sessionManager.getCwd() !== cwd ||
+			this.#goalModeState?.goal?.id !== goalOwnerBeforeCancellationCheck
+		) {
+			return;
+		}
+		if (cancelled) {
 			if (!this.#humanStoppedGoalSessions.has(this.sessionManager.getSessionId()) && savedGoal.status === "active") {
 				await this.setGoalModeState({ enabled: false, mode: "active", goal: savedGoal });
 			}

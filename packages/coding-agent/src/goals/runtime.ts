@@ -11,6 +11,8 @@ import {
 
 export interface GoalRuntimeHost {
 	assertCanActivate?(operation: "create" | "replace" | "resume", provenance?: Goal["provenance"]): Promise<void>;
+	/** Owning session identity used to reject async mutations after a session switch. */
+	getOwnership?(): string | undefined;
 	canContinue?(): boolean | Promise<boolean>;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
@@ -368,10 +370,23 @@ export class GoalRuntime {
 
 	async resumeGoal(): Promise<GoalModeState> {
 		return await this.#withAccounting(async () => {
+			const ownership = this.#host.getOwnership?.();
 			const state = this.#getStateClone();
 			await this.#host.assertCanActivate?.("resume", state?.goal?.provenance);
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
+			const current = this.#getStateClone();
+			if (
+				(ownership !== undefined && this.#host.getOwnership?.() !== ownership) ||
+				!current?.goal ||
+				current.goal.id !== state.goal.id ||
+				current.goal.status !== state.goal.status ||
+				current.enabled !== state.enabled ||
+				current.mode !== state.mode ||
+				current.reason !== state.reason
+			) {
+				throw new Error("Goal resume ownership changed before activation could be committed.");
+			}
 			state.enabled = true;
 			state.mode = "active";
 			state.reason = undefined;

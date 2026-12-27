@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -115,6 +115,63 @@ describe("goal SDK restoration regression test for issue #7947", () => {
 				expect(goalState.reason).toBe("completed");
 			}
 		} finally {
+			await session.dispose();
+			await manager.close();
+		}
+	});
+
+	it("preserves a goal created while startup restoration awaits cancellation checks", async () => {
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+		manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() });
+		const savedGoal: Goal = {
+			id: "goal-saved",
+			objective: "Saved goal",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		manager.appendModeChange("goal", { goal: savedGoal });
+		await manager.flush();
+		const sessionContext = manager.buildSessionContext();
+		const session = new AgentSession({
+			agent: new Agent({
+				initialState: {
+					model: testModel(),
+					systemPrompt: ["Test"],
+					tools: [],
+					messages: sessionContext.messages,
+				},
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false, "goal.enabled": true }),
+			modelRegistry: new ModelRegistry(await AuthStorage.create(":memory:")),
+		});
+		const cancellationEntered = Promise.withResolvers<void>();
+		const cancellationRelease = Promise.withResolvers<void>();
+		const cancelled = spyOn(session, "isGoalRunCancelled").mockImplementation(async () => {
+			cancellationEntered.resolve();
+			await cancellationRelease.promise;
+			return false;
+		});
+		try {
+			await cancellationEntered.promise;
+			await session.goalRuntime.createGoal({ objective: "Created during restore" });
+			const created = session.getGoalModeState()!;
+			expect(created.goal.objective).toBe("Created during restore");
+			cancellationRelease.resolve();
+			await Bun.sleep(100);
+
+			const state = session.getGoalModeState();
+			expect(state).toMatchObject({
+				enabled: true,
+				goal: { id: created.goal.id, objective: "Created during restore" },
+			});
+			expect(state?.goal.id).not.toBe(savedGoal.id);
+		} finally {
+			cancellationRelease.resolve();
+			cancelled.mockRestore();
 			await session.dispose();
 			await manager.close();
 		}
