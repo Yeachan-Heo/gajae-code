@@ -68,6 +68,13 @@ export function providerRequestFailure(error: unknown, pastedKeyOnBroker = false
 			case "invalid_input":
 				return new Error(error.message);
 			case "unavailable":
+				// The SDK shares this code with generic setup failures. Only its fixed
+				// broker-upgrade sentence should bypass the renderer's generic retry text.
+				if (
+					error.message ===
+					"The credential broker must be upgraded before this provider's address can be changed. Upgrade and restart the auth broker, then try again."
+				)
+					return new Error(error.message);
 				return new ProviderRequestFailure(pastedKeyOnBroker ? "broker_key_unsupported" : "unknown", error.message);
 			default: {
 				const unhandled: never = code;

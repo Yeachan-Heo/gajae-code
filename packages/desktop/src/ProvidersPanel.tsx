@@ -805,7 +805,8 @@ function ToolStep(props: ProvidersPanelProps & { tool: ProviderTool; heading: Re
 	const rows = [...props.groups.connected, ...props.groups.available];
 	const nameOf = (id: string) => rows.find(row => row.id === id)?.name ?? id;
 	const added =
-		props.customState?.status === "saved" && props.customState.credential !== "unavailable"
+		props.customState?.status === "saved" &&
+		(props.customState.credential !== "unavailable" || props.customState.catalogRefreshed === true)
 			? props.customState.provider
 			: undefined;
 	const addedModels = added ? (rows.find(row => row.id === added)?.models ?? 0) : 0;

@@ -1,7 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { DesktopAuthProvider, DesktopAuthState, DesktopModel } from "@gajae-code/desktop-host/protocol";
 import type { Browser, BrowserContext, Page } from "puppeteer-core";
-import type { ProviderKeyState } from "../src/ProvidersPanel";
+import { renderToStaticMarkup } from "react-dom/server";
+import { projectProviders } from "../src/provider-status";
+import { type ProviderKeyState, ProvidersPanel } from "../src/ProvidersPanel";
 import { type DesktopThemeId, THEME_IDS, THEME_STORAGE_KEY } from "../src/themes";
 import { browserPath, closeComponentFixture, componentFixture, componentReady } from "./component-fixture";
 import { startViteBrowser, VITE_BROWSER_SETUP_TIMEOUT_MS, type ViteBrowser } from "./vite-browser";
@@ -86,6 +88,52 @@ const models: DesktopModel[] = ["a1", "a2"].map(id => ({
 	reasoning: false,
 	thinking: { options: [] },
 }));
+test("with an unavailable saved key, only fresh models for the added provider enable model selection", () => {
+	function render(catalogRefreshed?: boolean, provider = "alpha"): string {
+		return renderToStaticMarkup(
+			<ProvidersPanel
+				groups={projectProviders(providers, models, null, new Set<string>())}
+				totalModels={models.length}
+				loaded
+				disconnected={false}
+				busy={false}
+				query=""
+				selected={null}
+				flow={null}
+				tool="custom"
+				customState={{
+					status: "saved",
+					source: "litellm",
+					provider,
+					name: provider,
+					credential: "unavailable",
+					catalogRefreshed,
+				}}
+				onQueryChange={() => {}}
+				onSelect={() => {}}
+				onRetryLoad={() => {}}
+				onSignIn={() => {}}
+				onAnswer={() => {}}
+				onCancel={() => {}}
+				onSaveKey={() => {}}
+				onOpenUrl={() => {}}
+				onDone={() => {}}
+				onChooseModel={() => {}}
+			/>,
+		);
+	}
+
+	const choose = /<button[^>]*>Choose a model<\/button>/;
+	const fresh = render(true);
+	expect(fresh).toMatch(choose);
+	expect(fresh).toContain("Added alpha · 2 models available");
+	for (const html of [render(false), render(), render(true, "beta")]) {
+		expect(html).not.toMatch(choose);
+		expect(html).not.toContain("2 models available");
+		expect(html).toContain("cannot be used at this address");
+	}
+});
+
 const FLOW = "00000000-0000-4000-8000-0000000000f1";
 const flow = (overrides: Partial<DesktopAuthState>): DesktopAuthState => ({
 	id: FLOW,

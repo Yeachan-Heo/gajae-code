@@ -265,8 +265,7 @@ export const providers = {
 	"providers.customAddedModels": "Added {name} · {count} models available",
 	"providers.customAddedModelsOne": "Added {name} · 1 model available",
 	"providers.customNameInvalid": "Enter a name with at least one letter or number.",
-	"providers.customCredentialUnavailable":
-		"Saved {name}, but the new address needs an API key. Keys saved for other addresses are not used here.",
+	"providers.customCredentialUnavailable": "The saved key for {name} cannot be used at this address.",
 	"providers.customCredentialUnverified":
 		"The app couldn't verify whether a stored key is available for {name} at this address.",
 	"providers.customSignedInHint":

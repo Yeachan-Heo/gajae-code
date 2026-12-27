@@ -178,23 +178,36 @@ describe("Provider address changes", () => {
 	}
 
 	const saved = { source: "custom", name: "Fixture", status: "saved" } as const;
-	test("a saved address without a usable key needs attention even with cached models", () => {
+	const unavailableHint = "The saved key for Fixture cannot be used at this address.";
+	test("an unavailable saved key does not imply that the server rejected a key", () => {
 		const html = renderAdd({ ...saved, source: "litellm", credential: "unavailable", catalogRefreshed: false, catalogStatus: "unauthenticated" });
 		expect(html).toContain('data-tone="waiting"');
-		expect(html).toContain("Saved Fixture, but the new address needs an API key");
+		expect(html).toContain("Added Fixture.");
+		expect(html).toContain(unavailableHint);
+		expect(html).not.toContain("needs an API key");
 		expect(html).not.toContain("2 models available");
 		expect(html).not.toContain("accept the key");
 		expect(html).not.toContain("verify whether a stored key");
+	});
+
+	test("fresh models remain available even when the saved key cannot be used", () => {
+		const html = renderAdd({ ...saved, source: "litellm", credential: "unavailable", catalogRefreshed: true });
+		expect(html).toContain('data-tone="done"');
+		expect(html).toContain("Added Fixture · 2 models available");
+		expect(html).toContain(unavailableHint);
+		expect(html).not.toContain("needs an API key");
 	});
 
 	test("an unverified key is not a missing key or a confirmed environment key", () => {
 		const unknown = renderAdd({ ...saved, credential: "unverified" });
 		expect(unknown).toContain("verify whether a stored key is available for Fixture");
 		expect(unknown).not.toContain("needs an API key");
+		expect(unknown).not.toContain(unavailableHint);
 		const environment = renderAdd({ ...saved, credential: "environment" });
 		expect(environment).toContain("Added Fixture · 2 models available");
 		expect(environment).not.toContain("verify whether a stored key");
 		expect(environment).not.toContain("needs an API key");
+		expect(environment).not.toContain(unavailableHint);
 	});
 
 	test("confirmation does not offer to move the old key", () => {

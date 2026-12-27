@@ -605,7 +605,8 @@ export function CustomStep({
 	const accountsFix = state?.status === "error" && state.code === "signed_in_accounts" ? state.provider : undefined;
 	// The provider has a key for another address; the same add can be sent again, confirmed.
 	const rebind = state?.status === "error" && state.rebind === true;
-	const needsKey = state?.status === "saved" && state.credential === "unavailable";
+	const storedKeyUnavailable = state?.status === "saved" && state.credential === "unavailable";
+	const awaitingCatalog = storedKeyUnavailable && state.catalogRefreshed !== true;
 	const rebindId = useId();
 	const result = useRef<HTMLHeadingElement>(null);
 	const ownHeading = useRef<HTMLHeadingElement>(null);
@@ -646,7 +647,7 @@ export function CustomStep({
 					data-tone={
 						state.status === "saved"
 							? // A reason for the missing model list is a follow-up, not a failed add.
-								needsKey || (state.catalogRefreshed === false && !state.catalogStatus)
+								awaitingCatalog || (state.catalogRefreshed === false && !state.catalogStatus)
 								? "waiting"
 								: "done"
 							: rebind
@@ -657,7 +658,7 @@ export function CustomStep({
 					}
 				>
 					<h4 className="provider-flow-heading" ref={result} tabIndex={-1}>
-						{needsKey ? (
+						{awaitingCatalog ? (
 							<TriangleAlert aria-hidden="true" />
 						) : state.status === "saved" ? (
 							<CircleCheck aria-hidden="true" />
@@ -666,10 +667,8 @@ export function CustomStep({
 						) : null}
 						{state.status === "saving" && t("providers.customAdding")}
 						{state.status === "error" && state.name}
-						{needsKey && t("providers.customCredentialUnavailable", { name: state.name })}
 						{state.status === "saved" &&
-							!needsKey &&
-							(models > 0
+							(!awaitingCatalog && models > 0
 								? counted(models, "providers.customAddedModelsOne", "providers.customAddedModels", {
 										name: state.name,
 									})
@@ -682,18 +681,23 @@ export function CustomStep({
 					{/* An unavailable key can leave discovery idle, not rejected by a server. */}
 					{state.status === "saved" &&
 					state.catalogStatus &&
-					(!needsKey || state.catalogStatus === "config_error") ? (
+					(!storedKeyUnavailable || state.catalogStatus === "config_error") ? (
 						<p className="provider-flow-status" role="status">
 							{catalogStatusText(state.catalogStatus, state.source === "custom")}
 						</p>
 					) : (
 						state.status === "saved" &&
-						!needsKey &&
+						!storedKeyUnavailable &&
 						state.catalogRefreshed === false && (
 							<p className="provider-flow-status" role="status">
 								{t("providers.flowSavedNoRefresh")}
 							</p>
 						)
+					)}
+					{storedKeyUnavailable && (
+						<p className="provider-hint" role="status">
+							{t("providers.customCredentialUnavailable", { name: state.name })}
+						</p>
 					)}
 					{state.status === "saved" && state.credential === "unverified" && (
 						<p className="provider-hint">{t("providers.customCredentialUnverified", { name: state.name })}</p>

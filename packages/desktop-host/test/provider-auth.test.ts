@@ -49,6 +49,13 @@ describe("providerRequestFailure", () => {
 		expect(result.message).toBe(`Fixed text for ${code}.`);
 	});
 
+	test("keeps the SDK's fixed upgrade guidance for a broker without origin binding", () => {
+		const message =
+			"The credential broker must be upgraded before this provider's address can be changed. Upgrade and restart the auth broker, then try again.";
+		expect(projected(new ProviderSetupError("unavailable", message))).toEqual({ message });
+		expect(projected(new ProviderSetupError("unavailable", `${message} Extra detail.`)).code).toBe("unknown");
+	});
+
 	test("names an add's pasted key refused on a broker-backed store, and only that", () => {
 		const refused = providerRequestFailure(new ProviderSetupError("unavailable", "Fixed broker text."), true);
 		expect(refused).toBeInstanceOf(ProviderRequestFailure);
