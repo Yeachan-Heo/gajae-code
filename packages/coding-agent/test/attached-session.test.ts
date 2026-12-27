@@ -7,7 +7,7 @@ import { AttachedSession, type AttachedSessionTransport } from "../src/sdk/attac
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import type { SessionIndex } from "../src/sdk/broker/session-index";
-import { SdkClient } from "../src/sdk/client";
+import { SdkClient, SdkClientError } from "../src/sdk/client";
 import type { SessionLifecycleService } from "../src/sdk/lifecycle/service";
 import { type SessionRouterClient, SessionRouterError, type SessionRouterFrame } from "../src/sdk/router";
 import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
@@ -1334,6 +1334,179 @@ describe("attached session model", () => {
 				"open attach did not enter reopen_required after relation change",
 			);
 			expect(clientsConnected).toBe(1);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("retries a transient hosted authority lookup during generation replacement", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-transient-recovery-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "transient-recovery-session";
+		const endpointMtimeMsA = await writeAttachEndpoint(repo, sessionId);
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs: endpointMtimeMsA, pid: process.pid },
+			sessionId,
+		)!;
+		const indexState = { generation: 1, endpointMtimeMs: endpointMtimeMsA };
+		let generation = 1;
+		let incarnation = incarnationA;
+		const relation = hostedChildRelation(repo, sessionId);
+		let lookupCalls = 0;
+		let failNextLookup = false;
+		const lifecycle = {
+			list: async () => {
+				lookupCalls += 1;
+				if (failNextLookup) {
+					failNextLookup = false;
+					return {
+						ok: false,
+						operation: "session.list",
+						certainty: "retryable",
+						error: { code: "unavailable", message: "transient broker unavailable" },
+					};
+				}
+				return {
+					ok: true,
+					operation: "session.list",
+					result: {
+						indexSeq: generation,
+						warnings: [],
+						sessions: [
+							{
+								sessionId,
+								live: true,
+								endpointGeneration: generation,
+								endpointIncarnation: incarnation,
+								spawnRelation: relation,
+							},
+						],
+					},
+				};
+			},
+		} as unknown as SessionLifecycleService;
+		let intervalTick: (() => void) | undefined;
+		let clientsConnected = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle,
+			routerDeps: {
+				createIndex: () => dynamicRouterIndex(repo, sessionId, indexState),
+				createClient: async () => {
+					clientsConnected += 1;
+					return attachRouterClientForGeneration(sessionId, repo, () => generation);
+				},
+				startupAttachBudgetMs: 250,
+				setInterval: ((callback: () => void) => {
+					intervalTick = callback;
+					return 0;
+				}) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			expect(attached.attachmentGeneration).toBe(1);
+			await Bun.sleep(5);
+			const endpointMtimeMsB = await writeAttachEndpoint(repo, sessionId);
+			const incarnationB = endpointIncarnation(
+				{ endpointGeneration: 2, endpointMtimeMs: endpointMtimeMsB, pid: process.pid },
+				sessionId,
+			)!;
+			indexState.generation = 2;
+			indexState.endpointMtimeMs = endpointMtimeMsB;
+			generation = 2;
+			incarnation = incarnationB;
+			const lookupsBeforeReplacement = lookupCalls;
+			failNextLookup = true;
+			intervalTick?.();
+			await waitFor(
+				() =>
+					attached.connectionState === "attached" && attached.attachmentGeneration === 2 && clientsConnected === 2,
+				"open attach did not retry a transient authority lookup and rebind",
+			);
+			expect(lookupCalls).toBeGreaterThanOrEqual(lookupsBeforeReplacement + 2);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("retries an uncertain post-send SDK snapshot timeout independently of socket reconnect", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-uncertain-snapshot-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "uncertain-snapshot-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		let transcriptAttempts = 0;
+		let clientConnects = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs),
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					clientConnects += 1;
+					const base = attachRouterClient(sessionId, repo);
+					return {
+						...base,
+						request: async (frame, options) => {
+							if (frame.type === "query_request" && frame.query === "transcript.list") {
+								transcriptAttempts += 1;
+								if (transcriptAttempts === 1) {
+									throw new SdkClientError(
+										"uncertain_after_send",
+										"SDK session request deadline elapsed after dispatch.",
+									);
+								}
+								return {
+									ok: true,
+									page: {
+										items: [
+											{
+												id: "after-uncertain",
+												type: "message",
+												role: "assistant",
+												body: "recovered without reconnect",
+												ts: "t1",
+											},
+										],
+										complete: true,
+										revision: "rev-1",
+									},
+								};
+							}
+							return await base.request(frame, options);
+						},
+					};
+				},
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ code: "uncertain_after_send" });
+			expect(attached.connectionState).toBe("reconnecting");
+			expect(clientConnects).toBe(1);
+			await waitFor(
+				() => attached.connectionState === "attached",
+				"attach did not recover its snapshot without a socket reconnect",
+			);
+			await waitFor(() => transcriptAttempts >= 2, "initial snapshot was not retried");
+			const deadline = Date.now() + 2_000;
+			let entryIds: string[] = [];
+			while (Date.now() < deadline) {
+				entryIds = (await attached.read(attached.handle)).entries.map(entry => entry.id);
+				if (entryIds.includes("after-uncertain")) break;
+				await Bun.sleep(5);
+			}
+			expect(entryIds).toContain("after-uncertain");
+			expect(clientConnects).toBe(1);
 		} finally {
 			await attached.stop().catch(() => {});
 			await fs.rm(repo, { recursive: true, force: true });

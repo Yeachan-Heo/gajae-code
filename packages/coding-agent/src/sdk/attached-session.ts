@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { isRecord, logger } from "@gajae-code/utils";
 import { ensureBroker } from "./broker/ensure";
+import { cancellableSleep } from "./broker/startup-budget";
 import { readSdkBrokerDiscovery, SdkClient, SdkClientError } from "./client";
 import { createBrokerSessionLifecycleService } from "./lifecycle/broker-client";
 import type { SessionLifecycleService } from "./lifecycle/service";
@@ -155,6 +156,9 @@ const MAX_TRANSCRIPT_PAGES = 64;
 const MAX_PENDING_PAGES = 64;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_ATTACHMENT_READY_TIMEOUT_MS = 15_000;
+const INITIAL_SNAPSHOT_RETRY_INITIAL_MS = 200;
+const HOST_RECOVERY_RETRY_INITIAL_MS = 100;
+const RECOVERY_RETRY_MAX_MS = 2_000;
 const ATTACH_LIFECYCLE_ACTOR = { id: "gjc-attach", namespace: "gjc:attach" } as const;
 
 function errorFromRecord(
@@ -172,6 +176,14 @@ function errorFromRecord(
 
 function isRetryableInitialSnapshotError(error: unknown): boolean {
 	if (error instanceof SessionRouterError) return true;
+	if (error instanceof SdkClientError) {
+		return (
+			error.code === "timeout" ||
+			error.code === "unavailable" ||
+			error.code === "uncertain_after_send" ||
+			error.code === "connection_closed"
+		);
+	}
 	if (!(error instanceof AttachedSessionError)) return false;
 	return (
 		error.code === "ambiguous" ||
@@ -180,6 +192,15 @@ function isRetryableInitialSnapshotError(error: unknown): boolean {
 		error.code === "uncertain_after_send" ||
 		error.code === "connection_closed" ||
 		error.code === "session_unavailable"
+	);
+}
+
+function isDefinitiveHostedAuthorityError(error: unknown): boolean {
+	return (
+		error instanceof AttachedSessionError &&
+		(error.code === "session_unavailable" ||
+			error.code === "not_hosted_child" ||
+			error.detail?.certainty === "terminal")
 	);
 }
 
@@ -597,6 +618,8 @@ export class AttachedSession {
 	#router: SessionRouter | undefined;
 	#routerStarted = false;
 	#hostRecovery: Promise<void> | undefined;
+	#snapshotRecovery: Promise<void> | undefined;
+	#recoveryAbort = new AbortController();
 	#startInFlight = false;
 
 	#connectionState: AttachedConnectionState = "connecting";
@@ -800,11 +823,13 @@ export class AttachedSession {
 				this.#emitChange();
 			} catch (error) {
 				if (retrySnapshot) {
-					// Keep the Router alive: it owns reconnection, and its reconnect hook
-					// reacquires the initial transcript snapshot once the socket returns.
+					// Retain the Router while snapshot recovery is active, but reacquire the
+					// idempotent snapshot independently of socket reconnect so a lost reply on
+					// an open socket cannot strand attach.
 					this.#connectionState = "reconnecting";
 					this.#startPolling();
 					this.#emitChange();
+					this.#startInitialSnapshotRecovery();
 					throw error;
 				}
 				const keepRouter =
@@ -864,38 +889,93 @@ export class AttachedSession {
 		return this.#disposed || this.#connectionState === "closed";
 	}
 
+	#startInitialSnapshotRecovery(): void {
+		if (this.#snapshotRecovery) return;
+		const recovery = this.#recoverInitialSnapshot().finally(() => {
+			if (this.#snapshotRecovery === recovery) this.#snapshotRecovery = undefined;
+		});
+		this.#snapshotRecovery = recovery;
+	}
+
+	async #recoverInitialSnapshot(): Promise<void> {
+		let retryDelay = INITIAL_SNAPSHOT_RETRY_INITIAL_MS;
+		while (!this.#isInactive() && this.#connectionState === "reconnecting") {
+			await cancellableSleep(retryDelay, this.#recoveryAbort.signal);
+			if (this.#isInactive() || this.#connectionState !== "reconnecting") return;
+			try {
+				await this.refreshSnapshot({ throwOnFailure: true });
+				if (this.#isInactive() || this.#connectionState !== "reconnecting") return;
+				this.#connectionState = "attached";
+				this.#startPolling();
+				this.#emitFocus(undefined);
+				this.#emitChange();
+				void this.refreshPending().catch(error => {
+					logger.warn(`Attached session pending refresh failed: ${String(error)}`);
+				});
+				return;
+			} catch (error) {
+				if (this.#isInactive() || this.#connectionState !== "reconnecting") return;
+				if (!isRetryableInitialSnapshotError(error)) {
+					logger.warn(`Attached session initial snapshot recovery failed: ${String(error)}`);
+					const router = this.#router;
+					this.#router = undefined;
+					if (router && this.#routerStarted) {
+						this.#routerStarted = false;
+						await router
+							.stop()
+							.catch(stopError =>
+								logger.warn(`Attached session snapshot failure router stop failed: ${String(stopError)}`),
+							);
+					}
+					if (this.#isInactive()) return;
+					this.#connectionState = "unavailable";
+					this.#emitFocus(undefined);
+					this.#emitChange();
+					return;
+				}
+			}
+			retryDelay = Math.min(RECOVERY_RETRY_MAX_MS, retryDelay * 2);
+		}
+	}
+
 	#recoverHostedReplacement(): Promise<void> {
 		if (this.#hostRecovery) return this.#hostRecovery;
 		const recovery = (async () => {
-			try {
+			if (this.#isInactive()) return;
+			this.markReconnecting();
+			let retryDelay = HOST_RECOVERY_RETRY_INITIAL_MS;
+			for (;;) {
 				if (this.#isInactive()) return;
-				this.markReconnecting();
 				const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
 				let authority: { relationId: string; endpointGeneration: number; endpointIncarnation: string };
 				try {
 					authority = await this.#requireHostedChildAuthority(lifecycle);
 				} catch (error) {
 					if (this.#isInactive()) return;
-					if (
-						error instanceof AttachedSessionError &&
-						(error.code === "session_unavailable" || error.code === "not_hosted_child")
-					) {
+					if (isDefinitiveHostedAuthorityError(error)) {
 						await this.#markReopenRequired();
 						return;
 					}
-					logger.warn(`Attached session host recovery failed: ${String(error)}`);
-					this.markReconnecting();
-					return;
+					logger.warn(`Attached session host recovery lookup failed; retrying: ${String(error)}`);
+					await cancellableSleep(retryDelay, this.#recoveryAbort.signal);
+					retryDelay = Math.min(RECOVERY_RETRY_MAX_MS, retryDelay * 2);
+					continue;
 				}
 				if (this.#isInactive()) return;
 				if (!this.#authorizedHostedChild || authority.relationId !== this.#authorizedHostedChild.relationId) {
 					await this.#markReopenRequired();
 					return;
 				}
-				await this.#rebindHostedRouter(authority);
-			} catch (error) {
-				logger.warn(`Attached session host recovery failed: ${String(error)}`);
-				if (!this.#isInactive()) this.markReconnecting();
+				try {
+					await this.#rebindHostedRouter(authority);
+					return;
+				} catch (error) {
+					if (this.#isInactive()) return;
+					logger.warn(`Attached session host router rebind failed; retrying: ${String(error)}`);
+					this.markReconnecting();
+					await cancellableSleep(retryDelay, this.#recoveryAbort.signal);
+					retryDelay = Math.min(RECOVERY_RETRY_MAX_MS, retryDelay * 2);
+				}
 			}
 		})();
 		const tracked = recovery.finally(() => {
@@ -980,7 +1060,8 @@ export class AttachedSession {
 			capability: "session.list",
 			target: { resolveSessionId: this.sessionId },
 		});
-		if (!listed.ok) throw new AttachedSessionError(listed.error.code, listed.error.message);
+		if (!listed.ok)
+			throw new AttachedSessionError(listed.error.code, listed.error.message, { certainty: listed.certainty });
 		if (!("sessions" in listed.result)) {
 			throw new AttachedSessionError(
 				"malformed_response",
@@ -1058,6 +1139,7 @@ export class AttachedSession {
 			clearInterval(this.#pollTimer);
 			this.#pollTimer = undefined;
 		}
+		this.#recoveryAbort.abort();
 		this.#snapshotSelection += 1;
 		this.#bufferedFrames = [];
 		this.#transport = undefined;

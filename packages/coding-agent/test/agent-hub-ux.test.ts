@@ -586,8 +586,20 @@ test("windows attach commands default to cmd.exe quoting and offer PowerShell qu
 	expect(formatAttachCommandAffordance('gjc attach alpha --agent-dir "C:\\gjc agent"', "win32")).toBe(
 		'cmd.exe: gjc attach alpha --agent-dir "C:\\gjc agent"',
 	);
-	expect(formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32")).toBe(
-		'gjc attach alpha --agent-dir "C:\\Users\\%%cd:~,%USERNAME%%cd:~,%\\gjc%%cd:~,%PATH%%cd:~,%"',
+	const percentPrefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+	const percentCmd = formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32");
+	expect(percentCmd).not.toContain("%");
+	expect(percentCmd.startsWith(percentPrefix)).toBe(true);
+	const percentEncoded = percentCmd.slice(percentPrefix.length);
+	expect(/^[A-Za-z0-9+/]+=*$/u.test(percentEncoded)).toBe(true);
+	expect(Buffer.from(percentEncoded, "base64").toString("utf16le")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\%USERNAME%\\gjc%PATH%'",
+	);
+	const percentSession = formatAttachCommand("a%PATH%", "C:\\gjc agent", "win32");
+	expect(percentSession).not.toContain("%");
+	expect(percentSession.startsWith(percentPrefix)).toBe(true);
+	expect(Buffer.from(percentSession.slice(percentPrefix.length), "base64").toString("utf16le")).toBe(
+		"gjc attach 'a%PATH%' --agent-dir 'C:\\gjc agent'",
 	);
 	for (const agentDir of ["C:\\Users\\a!USERNAME!\\gjc agent", "C:\\Users\\a!\\gjc"]) {
 		const cmd = formatAttachCommand("alpha", agentDir, "win32");

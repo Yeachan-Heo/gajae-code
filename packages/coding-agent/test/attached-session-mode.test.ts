@@ -5,6 +5,7 @@ import { formatAttachTerminalError } from "../src/commands/attach";
 import { AttachTerminalComponent, runAttachedSessionTerminal } from "../src/modes/attached-session-mode";
 import { initTheme } from "../src/modes/theme/theme";
 import { AttachedSession, AttachedSessionError, type AttachedSessionTransport } from "../src/sdk/attached-session";
+import { SdkClientError } from "../src/sdk/client";
 import { SessionRouterError } from "../src/sdk/router";
 
 beforeAll(() => initTheme());
@@ -910,6 +911,54 @@ describe("attached session terminal mode", () => {
 			});
 			expect(attached.connectionState).toBe("reconnecting");
 			attached.receiveAttachment(7, true);
+			await waitFor(() => terminal.getViewport().join("\n").includes("[connected]"));
+			await waitFor(() => terminal.getViewport().join("\n").includes("working on the requested change"));
+			expect(transport.transcriptCalls).toBeGreaterThanOrEqual(2);
+			terminal.sendInput("\x03");
+			await Promise.race([running.then(() => "done" as const), Bun.sleep(2_000).then(() => "timeout" as const)]);
+			expect(attached.connectionState).toBe("closed");
+		} finally {
+			terminal.sendInput("\x03");
+			await Promise.race([running, Bun.sleep(100)]);
+		}
+	});
+
+	test("keeps the attach terminal open and retries an uncertain snapshot response without a socket reconnect", async () => {
+		class UncertainSnapshotTransport extends FakeTransport {
+			transcriptCalls = 0;
+			override async query(
+				query: string,
+				input: Record<string, unknown> = {},
+				cursor?: string,
+			): Promise<Record<string, unknown>> {
+				if (query === "transcript.list") {
+					this.transcriptCalls += 1;
+					if (this.transcriptCalls === 1) {
+						throw new SdkClientError(
+							"uncertain_after_send",
+							"SDK session request deadline elapsed after dispatch.",
+						);
+					}
+				}
+				return await super.query(query, input, cursor);
+			}
+		}
+		const terminal = new VirtualTerminal(120, 36);
+		const transport = new UncertainSnapshotTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		const running = runAttachedSessionTerminal(attached, { terminal });
+		try {
+			await waitFor(() => {
+				const screen = terminal.getViewport().join("\n");
+				return screen.includes("[reconnecting…]") && screen.includes("retrying and refreshing the snapshot");
+			});
+			expect(attached.connectionState).toBe("reconnecting");
 			await waitFor(() => terminal.getViewport().join("\n").includes("[connected]"));
 			await waitFor(() => terminal.getViewport().join("\n").includes("working on the requested change"));
 			expect(transport.transcriptCalls).toBeGreaterThanOrEqual(2);
