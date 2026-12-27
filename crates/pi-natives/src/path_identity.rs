@@ -742,6 +742,9 @@ impl NativeNoReplaceResult {
 				Some("not_found" | "invalid_request") => {
 					("not_committed", "not_attempted", "invalid_request")
 				},
+				Some("durability_not_provable") if primitive == Some("linkat_noreplace") => {
+					("committed", "not_provable", "durability_not_provable")
+				},
 				Some("destination_identity_changed") => {
 					("committed", "not_provable", "identity_violation")
 				},
@@ -784,7 +787,9 @@ impl NativeNoReplaceResult {
 				},
 				str::to_owned,
 			),
-			phase:            if mutation_state == "committed" && !result.ok {
+			phase:            if reason == "durability_not_provable" {
+				"destination_parent_sync"
+			} else if mutation_state == "committed" && !result.ok {
 				"terminal_identity"
 			} else if mutation_state == "committed" {
 				"complete"
@@ -7591,7 +7596,18 @@ pub(crate) mod platform {
 		destination: &Path,
 		expected: &ExactFileIdentity,
 	) -> Result<super::RecoveryFsIdentity, &'static str> {
-		retire_or_publish(source, Some(destination), expected)?.ok_or("destination_identity_changed")
+		publish_linked_file_with_sync(source, destination, expected, std::fs::File::sync_all)
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) fn publish_linked_file_with_sync(
+		source: &Path,
+		destination: &Path,
+		expected: &ExactFileIdentity,
+		sync_parent: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+	) -> Result<super::RecoveryFsIdentity, &'static str> {
+		retire_or_publish(source, Some(destination), expected, sync_parent)?
+			.ok_or("destination_identity_changed")
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -7599,7 +7615,7 @@ pub(crate) mod platform {
 		source: &Path,
 		expected: &ExactFileIdentity,
 	) -> Result<(), &'static str> {
-		retire_or_publish(source, None, expected).map(|_| ())
+		retire_or_publish(source, None, expected, std::fs::File::sync_all).map(|_| ())
 	}
 
 	/// With no destination this is compensation, not publication. In either
@@ -7610,6 +7626,7 @@ pub(crate) mod platform {
 		source: &Path,
 		destination: Option<&Path>,
 		expected: &ExactFileIdentity,
+		sync_parent: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 	) -> Result<Option<super::RecoveryFsIdentity>, &'static str> {
 		let parent_path = source.parent().ok_or("invalid_request")?;
 		if destination.is_some_and(|path| path.parent() != Some(parent_path) || source == path)
@@ -7651,13 +7668,14 @@ pub(crate) mod platform {
 		}
 		let fd = parent.file.as_raw_fd();
 		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns)?;
-		if let Some(target) = &published {
+		// A failed sync does not undo the link. Retire only the verified alias
+		// and withhold the receipt even if the final generation checks pass.
+		let publication_sync = if let Some(target) = &published {
 			link_no_replace(fd, &staging, fd, target)?;
-			parent
-				.file
-				.sync_all()
-				.map_err(|_| "destination_identity_changed")?;
-		}
+			sync_parent(&parent.file).map_err(|_| "durability_not_provable")
+		} else {
+			Ok(())
+		};
 		let links = if published.is_some() { 2 } else { 1 };
 		// Link and rename each advance ctime. Check against the original
 		// before detach, or against the other live name when there are two.
@@ -7753,7 +7771,9 @@ pub(crate) mod platform {
 				sha256:   Some(hex_digest(expected.sha256?)),
 			})
 		};
-		receipt().map(Some).ok_or("destination_identity_changed")
+		let identity = receipt().ok_or("destination_identity_changed")?;
+		publication_sync?;
+		Ok(Some(identity))
 	}
 
 	fn link_no_replace(
@@ -20340,6 +20360,68 @@ mod exact_replace_path_tests {
 				receipt.sha256.as_deref(),
 				Some("239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5")
 			);
+		}
+
+		#[test]
+		fn linked_parent_sync_failure_retires_alias_without_receipt() {
+			let (root, source, destination, expected) = fixture();
+			let result = linked_file_receipt(platform::publish_linked_file_with_sync(
+				&source,
+				&destination,
+				&expected,
+				|parent| {
+					assert_eq!(parent.metadata().unwrap().ino(), fs::metadata(&root.0).unwrap().ino());
+					assert_eq!(fs::metadata(&destination).unwrap().nlink(), 2);
+					Err(std::io::Error::from_raw_os_error(libc::EIO))
+				},
+			));
+			assert!(!result.ok);
+			assert_eq!(result.code.as_deref(), Some("durability_not_provable"));
+			assert_eq!(result.primitive, "linkat_noreplace");
+			assert_eq!(result.mutation_state, "committed");
+			assert_eq!(result.durability_state, "not_provable");
+			assert_eq!(result.reason, "durability_not_provable");
+			assert_eq!(result.phase, "destination_parent_sync");
+			assert!(result.identity.is_none());
+			let stat = fs::metadata(&destination).unwrap();
+			assert_eq!(stat.ino(), expected.ino);
+			assert_eq!(stat.nlink(), 1);
+			assert_eq!(fs::read(destination).unwrap(), b"payload");
+			assert!(!source.try_exists().unwrap());
+			assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+		}
+
+		#[test]
+		fn linked_parent_sync_failure_preserves_substituted_names() {
+			for replace_stage in [true, false] {
+				let (root, source, destination, expected) = fixture();
+				let saved = root.0.join("saved");
+				let (replaced, other) = if replace_stage {
+					(&source, &destination)
+				} else {
+					(&destination, &source)
+				};
+				let result = linked_file_receipt(platform::publish_linked_file_with_sync(
+					&source,
+					&destination,
+					&expected,
+					|_| {
+						fs::rename(replaced, &saved).unwrap();
+						fs::write(replaced, b"unrelated").unwrap();
+						Err(std::io::Error::from_raw_os_error(libc::EIO))
+					},
+				));
+				assert!(!result.ok);
+				assert_eq!(result.code.as_deref(), Some("destination_identity_changed"));
+				assert_eq!(result.reason, "identity_violation");
+				assert_eq!(result.phase, "terminal_identity");
+				assert_eq!(result.mutation_state, "committed");
+				assert_eq!(result.durability_state, "not_provable");
+				assert!(result.identity.is_none());
+				assert_eq!(fs::read(replaced).unwrap(), b"unrelated");
+				assert_eq!(fs::read(other).unwrap(), b"payload");
+				assert_eq!(fs::metadata(saved).unwrap().nlink(), 2);
+			}
 		}
 
 		#[test]

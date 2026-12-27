@@ -381,18 +381,18 @@ fn linkat_no_replace(
 	if let Some(code) = take_post_link_unlink_fault() {
 		return Err(FileNoReplaceError::PostMutation(std::io::Error::from_raw_os_error(code)));
 	}
-	// Make the surviving name durable before retiring the staged link. Leave
-	// the caller's final parent-sync evidence and fault queue independent.
-	destination_parent
-		.sync_all()
-		.map_err(FileNoReplaceError::DestinationSync)?;
+	// The link is already committed. Try to persist it first, but a sync failure
+	// must not strand a second link that permanently disqualifies managed reads.
+	// Report that failure even if the verified retirement later syncs the parent.
+	let destination_sync = sync_parent(destination_parent);
 	let private = format!(
 		".gjc-link-alias-{}-{}",
 		std::process::id(),
 		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed)
 	);
-	retire_private_file(source_parent, source_name, &private, verify_pair)
-		.map_err(FileNoReplaceError::PostMutation)?;
+	let retirement = retire_private_file(source_parent, source_name, &private, verify_pair);
+	destination_sync.map_err(FileNoReplaceError::DestinationSync)?;
+	retirement.map_err(FileNoReplaceError::PostMutation)?;
 	let terminal = statat(destination_parent, destination_name)
 		.map_err(|_| FileNoReplaceError::TerminalIdentity)?;
 	if !stat_matches_regular_identity_after_rename(&terminal, &pinned) {
@@ -438,8 +438,9 @@ fn retire_private_file(
 	{
 		return Err(std::io::Error::last_os_error());
 	}
-	isolated.sync_all()?;
-	parent.sync_all()?;
+	// A second failure on the same mount must not stop us between detach and
+	// unlink either. Identity failures, unlike sync failures, still stop here.
+	let detach_sync = sync_parent(&isolated).and(sync_parent(parent));
 	verify(&isolated, &alias)?;
 	// SAFETY: only the proven alias inside the retained private directory is
 	// removed.
@@ -455,7 +456,7 @@ fn retire_private_file(
 	if unsafe { libc::unlinkat(parent.as_raw_fd(), directory.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
 		return Err(std::io::Error::last_os_error());
 	}
-	parent.sync_all()
+	detach_sync.and(parent.sync_all())
 }
 
 #[cfg(target_os = "linux")]
@@ -6768,6 +6769,55 @@ mod tests {
 	}
 
 	#[test]
+	fn linkat_sync_failure_keeps_the_committed_destination_readable() {
+		for cross_parent in [false, true] {
+			let temporary = TempDir::new();
+			let root = temporary.root();
+			let destination = if cross_parent {
+				ensure_managed_directory(&root, "nested").expect("destination parent");
+				"nested/destination"
+			} else {
+				"destination"
+			};
+			let contents = b"committed-payload";
+			let original = managed_file(&root, "source", contents);
+			set_retained_publish_faults([
+				RetainedPublishFault::Rename(libc::EINVAL),
+				RetainedPublishFault::Sync(Some(libc::EIO)),
+				RetainedPublishFault::Sync(cross_parent.then_some(libc::ENOSPC)),
+				RetainedPublishFault::Sync(cross_parent.then_some(libc::EIO)),
+			]);
+			let result = if cross_parent {
+				rename_managed_file_no_replace(
+					&root,
+					"source",
+					destination,
+					&original.dev,
+					&original.ino,
+					&original.size,
+					&original.mtime_ns,
+					&original.ctime_ns,
+					&file_digest(contents),
+				)
+			} else {
+				install(&root, "source", destination)
+			};
+			assert_unsynced(&result, "destination", 1);
+			assert_eq!(result.primitive, "linkat_noreplace");
+			assert_eq!(result.phase, "destination_parent_sync");
+			assert_eq!(result.diagnostic.os_code, Some(libc::EIO));
+			assert!(result.identity.is_none());
+			assert!(!temporary.0.join("source").exists());
+			let file = open_existing(&root, destination, false).expect("reopen committed file");
+			let current = regular_identity(&file).expect("single-link destination");
+			assert_eq!(current.ino, original.ino);
+			assert_eq!(current.nlink, "1");
+			assert_eq!(digest_hex(&file).expect("read committed bytes"), file_digest(contents));
+			assert_eq!(fs::read_dir(&temporary.0).expect("parent").count(), 1);
+		}
+	}
+
+	#[test]
 	fn linkat_unlink_failures_report_committed_mutation() {
 		for operation in ["managed_rename", "install"] {
 			let temporary = TempDir::new();
@@ -6915,6 +6965,30 @@ mod tests {
 		));
 		assert!(stat_matches_regular_identity_after_rename(
 			&statat(&parent, &destination).expect("original destination"),
+			&original
+		));
+	}
+
+	#[test]
+	fn linkat_sync_failure_does_not_unlink_a_substituted_source() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").unwrap();
+		let destination = CString::new("destination").unwrap();
+		let original = managed_file(&parent, "source", b"original");
+		let successor = managed_file(&parent, "replacement", b"new");
+		set_retained_publish_faults([RetainedPublishFault::Sync(Some(libc::EIO))]);
+		let result =
+			linkat_no_replace(&parent, &source, &parent, &destination, Some(&original), || {
+				fs::rename(temporary.0.join("replacement"), temporary.0.join("source")).unwrap();
+			});
+		assert!(matches!(result, Err(FileNoReplaceError::DestinationSync(_))));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &source).unwrap(),
+			&successor
+		));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &destination).unwrap(),
 			&original
 		));
 	}
