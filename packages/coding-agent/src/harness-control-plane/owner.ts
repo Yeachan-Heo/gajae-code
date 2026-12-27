@@ -1422,7 +1422,16 @@ export class RuntimeOwner {
 		if (state.lifecycle === "finalizing" && state.promptCommandId === undefined) {
 			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
 			// A manual review can start in finalizing without ever dispatching a turn.
-			const manualReview = reviewOnly && events.every(event => event.kind === "owner_started");
+			const manualReview =
+				reviewOnly &&
+				state.promptDigest === undefined &&
+				state.completionEventId === undefined &&
+				events.every(
+					event =>
+						event.state.sessionId === state.sessionId &&
+						(event.kind === "owner_started" ||
+							(event.kind === "validated" && event.evidence.reviewOnly === true && event.evidence.count === 0)),
+				);
 			if (!manualReview) {
 				const transport = this.#opts.transport;
 				const rpc = await transport.getState();
