@@ -125,14 +125,16 @@ export async function cancelUltragoalRun(
 				? await inspectUltragoalStopEvidence(cwd, sessionId)
 				: undefined;
 		if (stopEvidence && stopEvidence.cleanupErrors.length > 0) cleanupFailures.push(...stopEvidence.cleanupErrors);
+		let durableNoGoalFence = false;
 		if (stopEvidence && !stopEvidence.unfinished) {
 			bindIdentity();
-			// A forced stop with neither a live/restorable goal nor unfinished durable
-			// Ultragoal state has no restart-persistent identity to fence. Reject it
-			// instead of writing only a publication marker and dropping the live hold.
-			if (binding?.identity && binding.identity() === undefined && session.isStreaming) {
-				throw new Error("No goal or unfinished Ultragoal state to force drop.");
-			}
+			// A live no-goal turn has no inline marker to carry a restart-persistent
+			// fence. Fall through to the durable shared-fence path so an interrupted
+			// turn cannot resume after restart.
+			durableNoGoalFence =
+				binding?.identity !== undefined && binding.identity() === undefined && session.isStreaming;
+		}
+		if (stopEvidence && !stopEvidence.unfinished && !durableNoGoalFence) {
 			// Publish the durable goal-scoped fence before the publication generation.
 			// A crash after either write still leaves the saved goal held; writing the
 			// generation first left a window where the persisted goal could restore and

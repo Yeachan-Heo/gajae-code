@@ -1930,18 +1930,31 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.session.getGoalModeState()).toBeUndefined();
 	});
 
-	test("force drop without a goal or unfinished Ultragoal state is rejected without aborting", async () => {
-		const h = await harness("steer", false, false, { goal: "none" });
+	test("no-goal force drop during an active turn writes a durable stop fence and blocks restart continuation", async () => {
+		const h = await harness("steer", false, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
 		const prompt = h.session.prompt("Run an ordinary turn");
 		await h.started.promise;
 		await h.drop();
-		expect(h.errors.join("\n")).toContain("No goal or unfinished Ultragoal state to force drop.");
-		await expect(h.stop()).rejects.toThrow("No goal or unfinished Ultragoal state to force drop.");
-		expect(h.aborts()).toBe(0);
-		expect(h.session.isStreaming).toBe(true);
-		expect(await isUltragoalRunHeld(h.root.path(), h.manager.getSessionId())).toBe(false);
-		await h.session.abort();
+		expect(h.errors).toEqual([]);
+		expect(h.aborts()).toBe(1);
 		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+		const user = { role: "user", content: "Resume the stopped work", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+		} finally {
+			await reloaded.dispose();
+		}
 	});
 
 	test("a no-goal force drop after a durable stop aborts a new active turn with a fresh key", async () => {
