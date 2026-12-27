@@ -3164,7 +3164,9 @@ export class ModelRegistry {
 				},
 				() =>
 					this.#afterSavedModelRestores(() => {
-						void this.#enqueueCatalogMutation(() => {
+						void this.#enqueueCatalogMutation(async () => {
+							const drain = this.#pendingCommitDispatchDrain();
+							if (drain) await drain;
 							if (this.#disposed) return;
 							this.#reloadStaticModels();
 							this.#modelBindingsApplier.apply();
@@ -4593,6 +4595,9 @@ export class ModelRegistry {
 	}
 
 	#reloadStaticModels(): void {
+		// Synchronous invalidations (e.g. a scoped settings swap) cannot wait in the
+		// queue. The pending commit already forces a full reload after the last lease.
+		if (this.hasPendingSavedModelCommit() && this.#modelDispatchLeases.size > 0) return;
 		const currentMtime = this.#modelsConfigFile.getMtimeMs();
 		const disabledProviderKey = [...getDisabledProviderIdsFromSettings(this.#settings)].sort().join("\u0000");
 		const environmentFingerprint = this.#getStaticLoadEnvironmentFingerprint();

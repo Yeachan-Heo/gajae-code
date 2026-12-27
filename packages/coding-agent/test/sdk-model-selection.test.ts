@@ -133,6 +133,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		root: string;
 		agentDir: string;
 		provider: string;
+		baseUrl: string;
 		modelId: string;
 		foreignProvider: string;
 		foreignRowId: number;
@@ -201,10 +202,11 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const foreignKey = ["fixture", "literal", "foreign"].join("-");
 			const commandReference = `!printf command-ran > ${JSON.stringify(commandMarker)}`;
 			seedAuth = await AuthStorage.create(getAgentDbPath(agentDir));
+			const origin = new URL(baseUrl).origin;
 			await seedAuth.set(provider, [
-				{ type: "api_key", key: wrongKey },
-				{ type: "api_key", key: selectedKey },
-				{ type: "api_key", key: commandReference },
+				{ type: "api_key", key: wrongKey, origin },
+				{ type: "api_key", key: selectedKey, origin },
+				{ type: "api_key", key: commandReference, origin },
 			]);
 			await seedAuth.set(foreignProvider, [{ type: "api_key", key: foreignKey }]);
 			const rows = seedAuth.listCredentialInventory(provider);
@@ -218,7 +220,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 			seedRegistry = new ModelRegistry(seedAuth, modelsPath);
 			if (cacheCredential === "selected") {
-				expect(await seedAuth.getApiKey(provider)).toBe(wrongKey);
+				expect(await seedAuth.getApiKey(provider, undefined, { baseUrl })).toBe(wrongKey);
 			}
 			const cacheKey = cacheCredential === "selected" ? selectedKey : wrongKey;
 			let seedRequests = 0;
@@ -254,6 +256,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				root,
 				agentDir,
 				provider,
+				baseUrl,
 				modelId,
 				foreignProvider,
 				foreignRowId: foreignRow.id,
@@ -692,12 +695,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const { provider, modelId } = fixture;
 			try {
 				const auth = registry.authStorage;
-				if (envSourced) expect(await auth.peekApiKey(provider)).toBe("fixture-literal-wrong");
+				if (envSourced)
+					expect(await auth.peekApiKey(provider, { baseUrl: fixture.baseUrl })).toBe("fixture-literal-wrong");
 				auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
 				const manager = savedModelSession(`${provider}/${modelId}`);
 				// Use a stable scope: AUTO ranks stored rows by scope, not by insertion order.
 				const credentialSessionId = "auto-scope";
 				await auth.getApiKey(provider, credentialSessionId, {
+					baseUrl: fixture.baseUrl,
 					credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
 				});
 				expect(auth.getSessionCredentialRowId(provider, credentialSessionId)).toBe(fixture.wrongRowId);
@@ -980,6 +985,54 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				return async () => {};
 			});
 	}
+
+	test("preset publication and scoped settings cannot expose a renamed endpoint to an active dispatch", async () => {
+		const accepted: Array<() => void> = [];
+		using _presets = capturePresetPublications(accepted);
+		const file = path.join(tempDir, "lease-models.yml");
+		const write = (baseUrl: string) =>
+			Bun.write(
+				file,
+				JSON.stringify({
+					providers: {
+						gateway: { api: "openai-completions", apiKey: "fixture-key", baseUrl, models: [{ id: "stable" }] },
+					},
+				}),
+			);
+		const previous = "https://gateway.example.test/v1";
+		const next = "https://gateway.example.test/replaced/v1";
+		await write(previous);
+		const registry = new ModelRegistry(authStorage, file);
+		const endpoint = () => registry.find("gateway", "stable")?.baseUrl;
+		try {
+			expect(endpoint()).toBe(previous);
+			const release = registry.reserveModelDispatch();
+			if (!release) throw new Error("Expected an active dispatch");
+			const unlock = await registry.acquirePublicationFence();
+			const written = Promise.withResolvers<void>();
+			let reload: Promise<void> | undefined;
+			try {
+				accepted[0]!();
+				reload = registry.refresh("offline", "dispatch", written.promise);
+				await write(next);
+				written.resolve();
+				unlock();
+				// Let the earlier preset publication run while the dispatch still owns the old catalog.
+				await Bun.sleep(0);
+				expect(endpoint()).toBe(previous);
+				registry.setScopedSettings(Settings.isolated());
+				expect(endpoint()).toBe(previous);
+			} finally {
+				written.resolve();
+				unlock();
+				release();
+				await reload;
+			}
+			expect(endpoint()).toBe(next);
+		} finally {
+			await registry.dispose();
+		}
+	});
 
 	test("preset publication and scoped settings wait through nested saved-model selection", async () => {
 		const accepted: Array<() => void> = [];
@@ -2504,7 +2557,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			fixtureAuth = auth;
 			writeProviders(hosts);
 			for (const provider of Object.keys(hosts)) {
-				if (!auth.keyless) await authStorage.set(provider, [{ type: "api_key", key: "fixture-key" }]);
+				if (!auth.keyless) {
+					// Both endpoints are authorized independently. A provider move cannot carry
+					// an originless key to the replacement host.
+					await authStorage.set(provider, [
+						{ type: "api_key", key: "fixture-key", origin: `https://${OLD}` },
+						{ type: "api_key", key: "fixture-new-key", origin: `https://${NEW}` },
+					]);
+				}
 				if (auth.pin) authStorage.setSessionCredentialAuto(provider, commitScope);
 			}
 			await modelRegistry.refresh("offline");
