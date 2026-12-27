@@ -109,6 +109,28 @@ describe("parseAgentFields", () => {
 		expect(fields).toBeDefined();
 		expect(fields?.autoloadSkills).toBeUndefined();
 	});
+	test("parses urlReads policy from frontmatter", () => {
+		const fields = parseAgentFields({
+			name: "reviewer",
+			description: "desc",
+			urlReads: "forbidden",
+		});
+
+		expect(fields).toBeDefined();
+		expect(fields?.urlReads).toBe("forbidden");
+	});
+
+	test("ignores invalid urlReads values", () => {
+		const fields = parseAgentFields({
+			name: "reviewer",
+			description: "desc",
+			urlReads: "sometimes",
+		});
+
+		expect(fields).toBeDefined();
+		expect(fields?.urlReads).toBeUndefined();
+	});
+
 	test("parses bashAllowedPrefixes from array frontmatter", () => {
 		const fields = parseAgentFields({
 			name: "reviewer",

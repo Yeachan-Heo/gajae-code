@@ -2,13 +2,16 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test, vi } 
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@gajae-code/agent-core";
 import { closeModelCache, DEFAULT_MODEL_PER_PROVIDER, Effort, getBundledModel, type Model } from "@gajae-code/ai";
 import { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as modelPresetRegistryModule from "@gajae-code/coding-agent/config/model-preset-registry";
+import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import { ModelRegistry, ModelsConfigFile } from "@gajae-code/coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
@@ -141,6 +144,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		cleanup(): Promise<void>;
 	}
 
+	const ownedOrigin = "https://owned-discovery.example.test";
+
 	async function seedOwnedDiscoveryFixture(
 		cacheCredential: "wrong" | "selected" = "selected",
 		keepRegistry = cacheCredential === "wrong",
@@ -152,7 +157,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const provider = "fixture-owned-discovery";
 		const foreignProvider = "fixture-foreign-discovery";
 		const modelId = "discovered-only-model";
-		const baseUrl = "https://owned-discovery.example.test/v1";
+		const baseUrl = `${ownedOrigin}/v1`;
 		const commandMarker = path.join(root, "command-ran");
 		const originalAgentDir = getAgentDir();
 		const originalGjcAgentDir = process.env.GJC_CODING_AGENT_DIR;
@@ -186,7 +191,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				JSON.stringify({
 					providers: {
 						[provider]: {
-							baseUrl: baseUrl.replace(/\/v1$/, ""),
+							baseUrl: ownedOrigin,
 							api: "openai-responses",
 							discovery: { type: "openai-models-list" },
 						},
@@ -199,9 +204,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const commandReference = `!printf command-ran > ${JSON.stringify(commandMarker)}`;
 			seedAuth = await AuthStorage.create(getAgentDbPath(agentDir));
 			await seedAuth.set(provider, [
-				{ type: "api_key", key: wrongKey },
-				{ type: "api_key", key: selectedKey },
-				{ type: "api_key", key: commandReference },
+				{ type: "api_key", key: wrongKey, origin: ownedOrigin },
+				{ type: "api_key", key: selectedKey, origin: ownedOrigin },
+				{ type: "api_key", key: commandReference, origin: ownedOrigin },
 			]);
 			await seedAuth.set(foreignProvider, [{ type: "api_key", key: foreignKey }]);
 			const rows = seedAuth.listCredentialInventory(provider);
@@ -215,7 +220,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 			seedRegistry = new ModelRegistry(seedAuth, modelsPath);
 			if (cacheCredential === "selected") {
-				expect(await seedAuth.getApiKey(provider)).toBe(wrongKey);
+				expect(await seedAuth.getApiKey(provider, undefined, { baseUrl })).toBe(wrongKey);
 			}
 			const cacheKey = cacheCredential === "selected" ? selectedKey : wrongKey;
 			let seedRequests = 0;
@@ -664,10 +669,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const provider = fixture.provider;
 		try {
 			await auth.set(provider, [
-				{ type: "oauth", access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 3600000 },
+				{
+					type: "oauth",
+					access: "fixture-access",
+					refresh: "fixture-refresh",
+					expires: Date.now() + 3600000,
+					origin: ownedOrigin,
+				},
 			]);
 			auth.setSessionCredentialAuto(provider, scope);
-			expect(await auth.getApiKey(provider, scope)).toBe("fixture-access");
+			expect(await auth.getApiKey(provider, scope, { baseUrl: ownedOrigin })).toBe("fixture-access");
 			expect(auth.getSessionCredentialRowId(provider, scope)).toBeDefined();
 			auth.setRuntimeApiKey(provider, "fixture-override");
 			const requests: boolean[] = [];
@@ -689,12 +700,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const { provider, modelId } = fixture;
 			try {
 				const auth = registry.authStorage;
-				if (envSourced) expect(await auth.peekApiKey(provider)).toBe("fixture-literal-wrong");
+				if (envSourced)
+					expect(await auth.peekApiKey(provider, { baseUrl: ownedOrigin })).toBe("fixture-literal-wrong");
 				auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
 				const manager = savedModelSession(`${provider}/${modelId}`);
 				// Use a stable scope: AUTO ranks stored rows by scope, not by insertion order.
 				const credentialSessionId = "auto-scope";
 				await auth.getApiKey(provider, credentialSessionId, {
+					baseUrl: ownedOrigin,
 					credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
 				});
 				expect(auth.getSessionCredentialRowId(provider, credentialSessionId)).toBe(fixture.wrongRowId);
@@ -2500,8 +2513,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		): Promise<void> {
 			fixtureAuth = auth;
 			writeProviders(hosts);
-			for (const provider of Object.keys(hosts)) {
-				if (!auth.keyless) await authStorage.set(provider, [{ type: "api_key", key: "fixture-key" }]);
+			for (const [provider, host] of Object.entries(hosts)) {
+				if (!auth.keyless) {
+					// Approve the initial and committed endpoints separately before the reload race starts.
+					const endpoints = host === OLD ? [OLD, NEW] : [host];
+					await authStorage.set(
+						provider,
+						endpoints.map(endpoint => ({ type: "api_key", key: "fixture-key", origin: `https://${endpoint}` })),
+					);
+				}
 				if (auth.pin) authStorage.setSessionCredentialAuto(provider, commitScope);
 			}
 			await modelRegistry.refresh("offline");
@@ -2567,7 +2587,66 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			throw new Error("Expected startup to fail closed");
 		}
 
-		afterEach(() => {
+		const materializationTargets: AgentSession[] = [];
+
+		async function createInterruptedMaterializationTarget(input: {
+			settings: Settings;
+			oldModel: Model;
+			oldChain: string[];
+			newChain: string[];
+		}): Promise<{ file: string }> {
+			const target = new AgentSession({
+				agent: new Agent({
+					getApiKey: () => "fixture-key",
+					initialState: { model: input.oldModel, systemPrompt: ["Test"], tools: [], messages: [] },
+				}),
+				sessionManager: SessionManager.create(tempDir, tempDir),
+				settings: input.settings,
+				modelRegistry,
+			});
+			materializationTargets.push(target);
+			await target.setModel(input.oldModel, "default", { cause: "restore" });
+			target.agent.appendMessage({ role: "user", content: "saved resume message", timestamp: Date.now() });
+			target.setConfiguredModelChain("default", input.oldChain, "modelRoles");
+			const file = target.sessionFile;
+			if (!file) throw new Error("Expected persisted target session");
+			await target.sessionManager.ensureOnDisk();
+			await target.sessionManager.flush();
+
+			const previousChain = target.getConfiguredModelChainState("default");
+			if (!previousChain) throw new Error("Expected persisted configured default chain");
+			const nextDefault = [...input.newChain];
+			const profileName = "resume-materialization-profile";
+			input.settings.override("modelRoles", { default: nextDefault });
+			const crashSession = {
+				sessionId: target.sessionManager.getSessionId(),
+				sessionManager: target.sessionManager,
+				model: input.oldModel,
+				thinkingLevel: target.thinkingLevel,
+				modelRegistry,
+				getMaterializableModelProfile: () => profileName,
+				getActiveModelProfile: () => profileName,
+				getConfiguredModelChain: () => previousChain.entries,
+				getConfiguredModelChainState: () => previousChain,
+				setConfiguredModelChain: () => {
+					throw new Error("simulated crash after durable settings commit");
+				},
+				dispose: async () => {},
+			};
+			await expect(
+				materializeActiveModelProfileAssignments({
+					session: crashSession,
+					settings: input.settings,
+					assignments: new Map([["default", nextDefault]]),
+				}),
+			).rejects.toMatchObject({ code: "model_profile_apply_committed" });
+			input.settings.clearOverride("modelRoles");
+			input.settings.clearOverride("task.agentModelOverrides");
+			return { file };
+		}
+
+		afterEach(async () => {
+			while (materializationTargets.length > 0) await materializationTargets.pop()?.dispose();
 			closeModelCache(path.join(tempDir, "models.db"));
 		});
 
@@ -2931,6 +3010,123 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(hosts.afterHold).not.toContain(OLD);
 			} finally {
 				await session.dispose();
+			}
+		});
+
+		test("keeps the enabledModels allow-list for a receipt glob when a provider commit interrupts restore", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			const oldModel =
+				modelRegistry.find("runtime-provider", "runtime-model") ??
+				modelRegistry.getAll().find(model => model.provider === "runtime-provider" && model.id === "runtime-model");
+			if (!oldModel) throw new Error("Missing runtime-provider/runtime-model fixture");
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"sessionMemory.mode": "off",
+				enabledModels: ["runtime-provider/runtime-model", "fixture-commit/chat-a"],
+			});
+			const target = await createInterruptedMaterializationTarget({
+				settings,
+				oldModel,
+				oldChain: ["runtime-provider/runtime-model"],
+				newChain: ["fixture-commit/chat-*"],
+			});
+			using hosts = recordHosts(() => ["chat-b", "chat-a"]);
+			using _storage = vi.spyOn(settings, "getStorage").mockReturnValue({
+				getModelUsageOrder: () => ["fixture-commit/chat-b", "fixture-commit/chat-a"],
+				recordModelUsage: () => {},
+			} as unknown as NonNullable<ReturnType<Settings["getStorage"]>>);
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const manager = await SessionManager.open(target.file);
+			const { session } = await createAgentSession(commitSessionOptions(manager, settings));
+			try {
+				await commit;
+				expect(session.model?.id).toBe("chat-a");
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+				await manager.close();
+			}
+		});
+
+		test("a late extension-restored glob is revalidated against the catalog that selected it", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			const oldModel =
+				modelRegistry.find("runtime-provider", "runtime-model") ??
+				modelRegistry.getAll().find(model => model.provider === "runtime-provider" && model.id === "runtime-model");
+			if (!oldModel) throw new Error("Missing runtime-provider/runtime-model fixture");
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"sessionMemory.mode": "off",
+				enabledModels: ["runtime-provider/runtime-model", "fixture-commit/chat-a"],
+			});
+			const target = await createInterruptedMaterializationTarget({
+				settings,
+				oldModel,
+				oldChain: ["runtime-provider/runtime-model"],
+				newChain: ["fixture-commit/chat-*"],
+			});
+			// Initially only the disallowed candidate is discoverable; the extension registers the
+			// allowed model after the commit already interrupted the first restore attempt.
+			using hosts = recordHosts(() => ["chat-b"]);
+			const invalidate = modelRegistry.invalidateUnscopedSavedModels.bind(modelRegistry);
+			let commit: Promise<void> | undefined;
+			using _cleanup = vi
+				.spyOn(modelRegistry, "invalidateUnscopedSavedModels")
+				.mockImplementation(async (provider, scope) => {
+					const removed = await invalidate(provider, scope);
+					if (!commit) {
+						commit = queueCommit({ "fixture-commit": NEW });
+						hosts.held = true;
+					}
+					return removed;
+				});
+			const manager = await SessionManager.open(target.file);
+			const { session } = await createAgentSession({
+				...commitSessionOptions(manager, settings),
+				extensions: [
+					api => {
+						api.registerProvider("fixture-commit", {
+							baseUrl: `https://${NEW}`,
+							apiKey: "fixture-key",
+							api: "openai-responses",
+							models: [
+								{
+									id: "chat-a",
+									name: "Chat A",
+									reasoning: false,
+									input: ["text"],
+									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+									contextWindow: 128000,
+									maxTokens: 8192,
+								},
+							],
+						});
+					},
+				],
+			});
+			try {
+				await commit;
+				expect(session.model?.provider).toBe("fixture-commit");
+				expect(session.model?.id).toBe("chat-a");
+				expect(session.model?.baseUrl).toContain(NEW);
+				expect(hosts.afterHold).toContain(NEW);
+				expect(hosts.afterHold).not.toContain(OLD);
+			} finally {
+				await session.dispose();
+				await manager.close();
 			}
 		});
 

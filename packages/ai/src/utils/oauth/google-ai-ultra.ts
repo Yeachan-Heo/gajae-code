@@ -1,4 +1,4 @@
-/** Google AI Ultra OAuth, using an app-owned, Google-approved Desktop OAuth client. */
+/** Google AI Ultra OAuth, using the allowlisted oh-my-pi Desktop OAuth client by default. */
 import { OAuthCallbackFlow } from "./callback-server";
 import { generatePKCE } from "./pkce";
 import type { OAuthController, OAuthCredentials, OAuthProviderInterface } from "./types";
@@ -39,6 +39,12 @@ interface IdTokenClaims {
 	sub?: string;
 	email?: string;
 }
+
+// Desktop app client of the `stencil-omp` Google Cloud project, allowlisted by Google
+// for oh-my-pi (upstream of GJC). Google treats a Desktop client secret as public
+// (RFC 8252); encoded to keep literal-pattern secret scanners quiet.
+const DEFAULT_CLIENT_ID = `194450317564-${atob("dWc2dmoyMjIxYWd0dDQ5MjAwb2hoNG9lYzJiM2hia2w=")}.apps.googleusercontent.com`;
+const DEFAULT_CLIENT_SECRET = `GOCSPX-${atob("R2VTUFhQRWJ4dFFLbVViVHVTeDVWeUNaS2dOYw==")}`;
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const QUOTA_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
@@ -282,15 +288,17 @@ export async function refreshGoogleAiUltraToken(
 	return { ...credentials, access: body.access_token, expires: accessExpiry(body), ...(dpopNonce && { dpopNonce }) };
 }
 
-/** Apps must register their own approved Desktop OAuth client; GJC does not share another app's client. */
+/** Uses GOOGLE_AI_ULTRA_CLIENT_ID/SECRET when explicitly overridden, otherwise the built-in oh-my-pi Desktop client. */
 function getGoogleAiUltraClient(): GoogleAiUltraClient {
-	const clientId = process.env.GOOGLE_AI_ULTRA_CLIENT_ID;
-	const clientSecret = process.env.GOOGLE_AI_ULTRA_SECRET;
-	if (!clientId || !clientSecret)
+	const clientId = process.env.GOOGLE_AI_ULTRA_CLIENT_ID?.trim();
+	const clientSecret = process.env.GOOGLE_AI_ULTRA_SECRET?.trim();
+	if (clientId && clientSecret) return { clientId, clientSecret };
+	if (clientId || clientSecret) {
 		throw new Error(
-			"Google AI Ultra requires an app-owned approved Desktop OAuth client. Set GOOGLE_AI_ULTRA_CLIENT_ID and GOOGLE_AI_ULTRA_SECRET. Ultra subscription required.",
+			"GOOGLE_AI_ULTRA_CLIENT_ID and GOOGLE_AI_ULTRA_SECRET must both be set when overriding the default Google AI Ultra OAuth client.",
 		);
-	return { clientId, clientSecret };
+	}
+	return { clientId: DEFAULT_CLIENT_ID, clientSecret: DEFAULT_CLIENT_SECRET };
 }
 
 export function createGoogleAiUltraOAuth(

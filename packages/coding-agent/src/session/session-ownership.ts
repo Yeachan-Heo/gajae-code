@@ -775,7 +775,13 @@ function firstUnsupportedPlatformNotice(): boolean {
 	}
 }
 
-/** Where the TUI shows the fail-open notice; a notice raised before this is shown now. */
+/**
+ * Where the TUI shows the fail-open notice; a notice raised before this is shown now.
+ *
+ * The sink is best-effort and non-blocking: the call returns without waiting for it, and a synchronous
+ * exception or a returned promise rejection is neither propagated nor logged. A `void` callback,
+ * including an `async` function, keeps working.
+ */
 export function setSessionOwnershipNoticeSink(sink: ((message: string) => void) | undefined): void {
 	const current = registry();
 	current.noticeSink = sink;
@@ -786,18 +792,33 @@ function deliverFailOpenNotice(current: SessionOwnerRegistry): void {
 	const notice = current.failOpenNotice;
 	if (!notice || notice.delivered) return;
 	if (current.noticeSink) {
+		// Spend the notice before calling the sink, so a throwing sink cannot retry it or refuse the
+		// claim it belongs to. The error is swallowed: its text may carry sensitive details.
 		notice.delivered = true;
-		current.noticeSink(notice.message);
+		try {
+			// A void callback may still be implemented by an async function.
+			void Promise.resolve(current.noticeSink(notice.message)).catch(() => {});
+		} catch {
+			// A notice is best effort; never fail a claim because its sink failed.
+		}
 	} else if (!notice.terminal) {
 		notice.delivered = true;
-		process.stderr.write(`warning: ${notice.message}\n`);
+		try {
+			process.stderr.write(`warning: ${notice.message}\n`);
+		} catch {
+			// A closed or broken stderr must not fail a claim.
+		}
 	} else if (!notice.exitArmed) {
 		// A terminal claim whose TUI never started (a cancelled picker, an early failure).
 		notice.exitArmed = true;
 		process.once("exit", () => {
 			if (notice.delivered) return;
 			notice.delivered = true;
-			process.stderr.write(`warning: ${notice.message}\n`);
+			try {
+				process.stderr.write(`warning: ${notice.message}\n`);
+			} catch {
+				// Nothing left to report to at exit.
+			}
 		});
 	}
 }

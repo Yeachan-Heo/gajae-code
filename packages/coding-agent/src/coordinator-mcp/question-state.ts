@@ -2862,18 +2862,6 @@ export async function advanceCreationReceipt(
 	});
 }
 
-export function hasEmergencyCapacity(
-	transaction: CoordinatorSessionTransactionV1,
-	incomingBytes: number,
-	essential: boolean,
-): boolean {
-	const current = Buffer.byteLength(JSON.stringify(transaction));
-	return (
-		current + incomingBytes <= MAX_NORMAL_BYTES ||
-		(essential && current + incomingBytes <= MAX_NORMAL_BYTES + EMERGENCY_BYTES)
-	);
-}
-
 export async function recordDeletionIntent(
 	paths: CoordinatorStatePaths,
 	entry: NamespaceDeletionEntryV1,

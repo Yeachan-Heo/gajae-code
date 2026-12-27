@@ -49,6 +49,20 @@ describe("truncateToWidth", () => {
 		expect(visibleWidth(truncated)).toBeLessThanOrEqual(40);
 		expect(truncated.length).toBeLessThan(text.length);
 	});
+
+	it("truncates mixed Unicode/emoji/CJK strings with ellipsis within max width", () => {
+		const cases = [
+			'✔ script to run › dev $ concurrently "vite" "node --import tsx ./server.ts"',
+			"🎉 Celebration! 🚀 Launch 📦 Package ready for deployment now",
+			"Hello 世界 Test 你好 More text here that is long",
+		];
+		for (const message of cases) {
+			const maxMsgWidth = visibleWidth(message) - 1;
+			const truncated = truncateToWidth(message, maxMsgWidth);
+			expect(truncated).toContain("…");
+			expect(visibleWidth(truncated)).toBeLessThanOrEqual(maxMsgWidth);
+		}
+	});
 });
 
 describe("visibleWidth", () => {

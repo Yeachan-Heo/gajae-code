@@ -57,6 +57,59 @@ describe("ToolExecutionComponent loop-failure results", () => {
 		expectReportedFailure(renderLoopFailure("write", { file_path: "/tmp/a.txt", content: "x" }));
 	});
 
+	it("keeps the rejection reason when refused write args have malformed content", () => {
+		const output = renderLoopFailure("write", { file_path: "/tmp/a.txt", content: 42 });
+		expectReportedFailure(output);
+		expect(output).not.toContain("render error");
+	});
+
+	it("does not leave pending streaming chrome on a refused call after streamed args", () => {
+		const component = new ToolExecutionComponent("write", { file_path: "/tmp/a.txt" }, {}, undefined, uiStub);
+		component.updateArgs({
+			file_path: "/tmp/a.txt",
+			content: Array.from({ length: 8 }, (_, index) => `line-${index}`).join("\n"),
+		});
+		component.setArgsComplete();
+		component.updateResult(
+			{
+				content: [{ type: "text", text: REJECTION }],
+				details: { failureKind: "argument_validation" },
+				isError: true,
+			},
+			false,
+		);
+		const output = Bun.stripANSI(component.render(80).join("\n"));
+		expectReportedFailure(output);
+		expect(output).not.toContain("streaming");
+		expect(output).not.toContain("pending");
+	});
+
+	it("keeps settled error chrome on refused bash, ssh, and vim calls", () => {
+		const cases: Array<[string, Record<string, unknown>]> = [
+			["bash", { command: "echo hello" }],
+			["ssh", { host: "example", command: "ls" }],
+			["edit", { file: "preview.txt", steps: [{ kbd: ["ggdGi"] }] }],
+			["read", { file_path: "/tmp/a.txt" }],
+		];
+		for (const [toolName, args] of cases) {
+			const component = new ToolExecutionComponent(toolName, args, {}, undefined, uiStub);
+			component.updateArgs(args);
+			component.setArgsComplete();
+			component.updateResult(
+				{
+					content: [{ type: "text", text: REJECTION }],
+					details: { failureKind: "argument_validation" },
+					isError: true,
+				},
+				false,
+			);
+			const output = Bun.stripANSI(component.render(80).join("\n"));
+			expectReportedFailure(output);
+			expect(output).not.toContain("pending");
+			expect(output).not.toContain("running");
+		}
+	});
+
 	it("reports the reason when execute throws after dispatch", () => {
 		const component = new ToolExecutionComponent("task", { agent: "critic" }, {}, undefined, uiStub);
 		component.updateResult(

@@ -52,6 +52,25 @@ describe("role thinking helper propagation", () => {
 		});
 	});
 
+	it("preserves explicit Off for commit message generation", async () => {
+		const model = getModelOrThrow("claude-sonnet-4-5");
+		const settings = createSettings({
+			default: `${model.provider}/${model.id}:off`,
+		});
+		const registry = {
+			getAvailable: () => [model],
+			getApiKey: async () => "test-key",
+		};
+		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
+			stopReason: "end_turn",
+			content: [{ type: "text", text: "fix scope handling" }],
+		} as never);
+
+		await generateCommitMessage(`diff --git a/x b/x\n+change\n`, registry as never, settings);
+		expect(completeSimpleMock.mock.calls[0]?.[2]).toMatchObject({ disableReasoning: true });
+		expect(completeSimpleMock.mock.calls[0]?.[2]).not.toHaveProperty("reasoning");
+	});
+
 	it("disables reasoning for title generation even when the default role has thinking", async () => {
 		const model = getModelOrThrow("claude-sonnet-4-5");
 		const settings = createSettings({

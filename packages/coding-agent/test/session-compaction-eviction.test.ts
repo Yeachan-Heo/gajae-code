@@ -590,6 +590,32 @@ describe("SessionManager compacted cold-spill eviction", () => {
 		expect(messageItem?.content?.[0]?.text).toBe(nestedText);
 	});
 
+	it("materializes resident kept codex image turns in replay context", () => {
+		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
+		const imageData = "A".repeat(4_096);
+		session.appendMessage({ role: "user", content: "old", timestamp: 1 });
+		const keptUserId = session.appendMessage({
+			role: "user",
+			content: [
+				{ type: "text", text: "look" },
+				{ type: "image", data: imageData, mimeType: "image/png" },
+			],
+			timestamp: 2,
+		});
+		session.appendCompaction("summary", "short", keptUserId, 123, undefined, undefined, {
+			openaiRemoteCompaction: {
+				provider: "openai-codex",
+				replacementHistory: [{ type: "compaction", encrypted_content: "enc_123" }],
+				compactionItem: { type: "compaction", encrypted_content: "enc_123" },
+			},
+		});
+
+		const context = session.buildSessionContext();
+		const serialized = JSON.stringify(context.messages);
+		expect(serialized).toContain(imageData);
+		expect(serialized).not.toContain("__gjcResidentBlob");
+	});
+
 	it("materializes resident branch summary text for replay context", () => {
 		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
 		const anchor = session.appendMessage({ role: "user", content: "anchor", timestamp: Date.now() });

@@ -1,18 +1,31 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import {
 	type GjcPluginRegistryEntry,
 	loadEffectiveGjcPluginRegistry,
 	readRegistry,
 	sortRegistryEntries,
 } from "../src/extensibility/gjc-plugins";
-import { updateRegistry, writeRegistry } from "../src/extensibility/gjc-plugins/registry";
+import {
+	readEffectiveRegistryUnpersisted,
+	updateRegistry,
+	writeRegistry,
+} from "../src/extensibility/gjc-plugins/registry";
 
 const tempDirs: string[] = [];
+const originalAgentDir = getAgentDir();
+
+beforeEach(async () => {
+	const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-agent-"));
+	tempDirs.push(agentDir);
+	setAgentDir(agentDir);
+});
 
 afterEach(async () => {
+	setAgentDir(originalAgentDir);
 	for (const dir of tempDirs.splice(0)) {
 		await fs.rm(dir, { recursive: true, force: true });
 	}
@@ -104,5 +117,51 @@ describe("GJC plugin registry", () => {
 		const effective = await loadEffectiveGjcPluginRegistry(cwd);
 		const projectNames = effective.filter(e => e.scope === "project").map(e => e.name);
 		expect(projectNames).toEqual(["p1", "p2"]);
+	});
+
+	test("loadEffectiveGjcPluginRegistry excludes project entries while preserving user entries", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-exclude-"));
+		tempDirs.push(cwd);
+		await fs.mkdir(path.join(cwd, ".gjc", "gjc-plugins"), { recursive: true });
+		await writeRegistry({ version: 1, scope: "user", plugins: [entry("u1", "user", "/u1")] }, cwd);
+		await writeRegistry({ version: 1, scope: "project", plugins: [entry("p1", "project", "/p1")] }, cwd);
+
+		const excluded = await loadEffectiveGjcPluginRegistry(cwd, { excludeProjectScope: true });
+		expect(excluded.map(e => `${e.scope}:${e.name}`)).toEqual(["user:u1"]);
+
+		const defaults = await loadEffectiveGjcPluginRegistry(cwd);
+		expect(defaults.map(e => `${e.scope}:${e.name}`)).toEqual(["user:u1", "project:p1"]);
+	});
+
+	test("excludeProjectScope skips project registry reads and legacy discovery before touching the project root", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-exclude-discovery-"));
+		tempDirs.push(cwd);
+		const projectRoot = path.join(cwd, ".gjc", "gjc-plugins");
+		await fs.mkdir(path.join(projectRoot, "broken-legacy"), { recursive: true });
+		await writeRegistry({ version: 1, scope: "user", plugins: [entry("u1", "user", "/u1")] }, cwd);
+		// A corrupt project registry would fail any read, and a broken legacy directory would be discovered.
+		await fs.writeFile(path.join(projectRoot, "registry.json"), "{not-json");
+
+		expect(await readRegistry("project", cwd, { excludeProjectScope: true })).toMatchObject({
+			scope: "project",
+			plugins: [],
+		});
+		const effective = await loadEffectiveGjcPluginRegistry(cwd, { excludeProjectScope: true });
+		expect(effective.map(e => `${e.scope}:${e.name}`)).toEqual(["user:u1"]);
+		await expect(loadEffectiveGjcPluginRegistry(cwd)).rejects.toThrow("Corrupt GJC plugin registry");
+	});
+
+	test("readEffectiveRegistryUnpersisted honors excludeProjectScope for project scope", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-registry-effective-exclude-"));
+		tempDirs.push(cwd);
+		const projectRoot = path.join(cwd, ".gjc", "gjc-plugins");
+		await fs.mkdir(projectRoot, { recursive: true });
+		await fs.writeFile(path.join(projectRoot, "registry.json"), "{not-json");
+
+		expect(await readEffectiveRegistryUnpersisted("project", cwd, { excludeProjectScope: true })).toMatchObject({
+			scope: "project",
+			plugins: [],
+		});
+		await expect(readEffectiveRegistryUnpersisted("project", cwd)).rejects.toThrow("Corrupt GJC plugin registry");
 	});
 });

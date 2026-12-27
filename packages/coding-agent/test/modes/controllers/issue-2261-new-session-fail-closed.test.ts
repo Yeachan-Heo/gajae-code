@@ -8,7 +8,7 @@ function createContext(success: boolean): InteractiveModeContext {
 		session: { newSession: vi.fn(async () => success) },
 		loadingAnimation: { stop: vi.fn() },
 		statusContainer: { clear: vi.fn() },
-		resetIrcSidebarSession: vi.fn(),
+		resetIrcSession: vi.fn(),
 		resetObserverRegistry: vi.fn(),
 		sessionManager: {
 			getSessionFile: () => "/old/session.jsonl",
@@ -45,7 +45,7 @@ describe("Issue #2261 CommandController fail-closed session replacement", () => 
 			expect(context.session.newSession).toHaveBeenCalledTimes(1);
 			expect(context.loadingAnimation?.stop).not.toHaveBeenCalled();
 			expect(context.statusContainer.clear).not.toHaveBeenCalled();
-			expect(context.resetIrcSidebarSession).not.toHaveBeenCalled();
+			expect(context.resetIrcSession).not.toHaveBeenCalled();
 			expect(context.resetAssistantTextPresentation).not.toHaveBeenCalled();
 			expect(context.chatContainer.clear).not.toHaveBeenCalled();
 			expect(context.pendingMessagesContainer.clear).not.toHaveBeenCalled();
@@ -64,7 +64,7 @@ describe("Issue #2261 CommandController fail-closed session replacement", () => 
 			expect(context.session.newSession).toHaveBeenCalledTimes(1);
 			expect(stopLoading).toHaveBeenCalledTimes(1);
 			expect(context.statusContainer.clear).toHaveBeenCalledTimes(1);
-			expect(context.resetIrcSidebarSession).toHaveBeenCalledTimes(1);
+			expect(context.resetIrcSession).toHaveBeenCalledTimes(1);
 			expect(context.resetAssistantTextPresentation).toHaveBeenCalledTimes(1);
 			expect(context.chatContainer.clear).toHaveBeenCalledTimes(1);
 			expect(context.pendingMessagesContainer.clear).toHaveBeenCalledTimes(1);

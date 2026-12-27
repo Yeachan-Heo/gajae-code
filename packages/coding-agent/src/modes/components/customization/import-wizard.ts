@@ -67,6 +67,7 @@ export class ImportWizard extends Container {
 	#cwd: string;
 	#homeDir: string;
 	#destinationScope: GjcScope;
+	#refuseInstallLoaders: boolean | undefined;
 	#step: WizardStep = "product";
 	#product: ImportProduct = "claude-code";
 	#sourceScope: ImportSourceScope = "project";
@@ -84,11 +85,12 @@ export class ImportWizard extends Container {
 	#bodyText: Text;
 	#footerText: Text;
 
-	constructor(cwd: string, destinationScope: GjcScope, homeDir?: string) {
+	constructor(cwd: string, destinationScope: GjcScope, homeDir?: string, refuseInstallLoaders?: boolean) {
 		super();
 		this.#cwd = cwd;
 		this.#destinationScope = destinationScope;
 		this.#homeDir = homeDir ?? os.homedir();
+		this.#refuseInstallLoaders = refuseInstallLoaders;
 
 		this.addChild(new DynamicBorder());
 		this.#headerText = new Text("", 0, 0);
@@ -134,6 +136,7 @@ export class ImportWizard extends Container {
 			collisionPolicy: this.#collisionPolicy,
 			cwd: this.#cwd,
 			homeDir: this.#homeDir,
+			refuseInstallLoaders: this.#refuseInstallLoaders,
 		};
 	}
 

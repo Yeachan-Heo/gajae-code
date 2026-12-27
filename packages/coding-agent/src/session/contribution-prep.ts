@@ -133,14 +133,14 @@ function redactAwsLabeledValues(text: string, state: RedactionState): string {
 function redactProviderLabeledValues(text: string, state: RedactionState): string {
 	const redacted = replaceRegex(
 		text,
-		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|TINYFISH|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)(\$?)(["'`])([^"'`\r\n]+)\4/gi,
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|TINYFISH|SEARCHAPI|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)(\$?)(["'`])([^"'`\r\n]+)\4/gi,
 		"$1$2$3$4[REDACTED_SECRET]$4",
 		state,
 		"provider_keys",
 	);
 	return replaceRegex(
 		redacted,
-		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|TINYFISH|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)[^\s"'`,;{}[\]()&<>#]+/gi,
+		/(^|[^A-Za-z0-9_-])(["']?(?:ANTHROPIC|OPENAI|GITHUB|GOOGLE|GEMINI|KAGI|TAVILY|EXA|PERPLEXITY|ZAI|KIMI|BRAVE|SEARXNG|SPECSTREAM|CONTEXT_DEV|TINYFISH|SEARCHAPI|AWS)_[A-Z0-9_]*(?:KEY|TOKEN|SECRET|COOKIE|PASSWORD)["']?\s*[=:]\s*)[^\s"'`,;{}[\]()&<>#]+/gi,
 		"$1$2[REDACTED_SECRET]",
 		state,
 		"provider_keys",

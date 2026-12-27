@@ -23,6 +23,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { $env, getTrustedHomeDir, isEnoent, logger } from "@gajae-code/utils";
 import { assertAwsRegionLabel } from "../adapter-internals/aws-region";
+import { credentialHelperCwd } from "../agent-cli-cwd";
 import {
 	type AwsIniFile,
 	classifyAwsProfileCapability,
@@ -263,6 +264,7 @@ async function readCredentialProcess(
 	const argv = buildCredentialProcessArgv(profile, command);
 
 	const child = Bun.spawn(argv, {
+		cwd: credentialHelperCwd(),
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",

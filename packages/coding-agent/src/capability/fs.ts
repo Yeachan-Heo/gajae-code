@@ -342,59 +342,6 @@ export async function capturePathIdentity(filePath: string): Promise<FileIdentit
 	}
 }
 
-/** Read one byte range through the same canonical authority as readFile. */
-export async function readFileSlice(
-	filePath: string,
-	start: number,
-	end: number,
-	options?: ReadFileOptions,
-): Promise<Uint8Array | null> {
-	let abs: string | null;
-	try {
-		abs = await resolveReadPath(filePath, options);
-	} catch {
-		return null;
-	}
-	if (abs === null || !(await isCurrentIsolatedPath(abs, options))) return null;
-	const opened = await openIsolatedFile(abs, options);
-	if (!opened) return null;
-	try {
-		if (!(await validateOpenedPath(opened.handle, abs, options, opened.authorized, "file"))) return null;
-		const length = Math.max(0, end - start);
-		const buffer = Buffer.alloc(length);
-		const { bytesRead } = await opened.handle.read(buffer, 0, length, start);
-		if (!(await validateOpenedPath(opened.handle, abs, options, opened.authorized, "file"))) return null;
-		return new Uint8Array(buffer.subarray(0, bytesRead));
-	} catch {
-		return null;
-	} finally {
-		await opened.handle.close();
-	}
-}
-
-/** Read file size through the same canonical authority as readFile. */
-export async function readFileSize(filePath: string, options?: ReadFileOptions): Promise<number | null> {
-	let abs: string | null;
-	try {
-		abs = await resolveReadPath(filePath, options);
-	} catch {
-		return null;
-	}
-	if (abs === null || !(await isCurrentIsolatedPath(abs, options))) return null;
-	const opened = await openIsolatedFile(abs, options);
-	if (!opened) return null;
-	try {
-		if (!(await validateOpenedPath(opened.handle, abs, options, opened.authorized, "file"))) return null;
-		const size = (await opened.handle.stat()).size;
-		if (!(await validateOpenedPath(opened.handle, abs, options, opened.authorized, "file"))) return null;
-		return size;
-	} catch {
-		return null;
-	} finally {
-		await opened.handle.close();
-	}
-}
-
 async function validateDirectoryPath(
 	abs: string,
 	options: ReadFileOptions | undefined,
@@ -466,32 +413,6 @@ export async function readDirEntries(dirPath: string, options?: ReadFileOptions)
 		return [];
 	} finally {
 		await handle?.close().catch(() => {});
-	}
-}
-
-export async function readDir(dirPath: string, options?: ReadFileOptions): Promise<string[]> {
-	const entries = await readDirEntries(dirPath, options);
-	return entries.map(entry => entry.name);
-}
-
-export async function walkUp(
-	startDir: string,
-	name: string,
-	opts: { file?: boolean; dir?: boolean } = {},
-): Promise<string | null> {
-	const { file = true, dir = true } = opts;
-	let current = resolvePath(startDir);
-
-	while (true) {
-		const entries = await readDirEntries(current);
-		const entry = entries.find(e => e.name === name);
-		if (entry) {
-			if (file && entry.isFile()) return path.join(current, name);
-			if (dir && entry.isDirectory()) return path.join(current, name);
-		}
-		const parent = path.dirname(current);
-		if (parent === current) return null;
-		current = parent;
 	}
 }
 

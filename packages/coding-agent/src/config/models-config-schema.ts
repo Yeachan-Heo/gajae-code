@@ -28,6 +28,7 @@ export const ModelCompatSchema = z.object({
 	supportsResponsesSessionAffinity: z.boolean().optional(),
 	supportsServiceTier: z.boolean().optional(),
 	supportsUltrafastTier: z.boolean().optional(),
+	supportsVideoRead: z.boolean().optional(),
 	supportsMultipleSystemMessages: z.boolean().optional(),
 	supportsReasoningEffort: z.boolean().optional(),
 	reasoningEffortMap: ReasoningEffortMapSchema.optional(),
@@ -87,6 +88,7 @@ const ModelThinkingSchema = z.object({
 	mode: ThinkingControlModeSchema,
 	defaultLevel: EffortSchema.optional(),
 	levels: z.array(EffortSchema).optional(),
+	supportsOff: z.boolean().optional(),
 });
 
 const RequestTransformSchema = z
@@ -152,7 +154,7 @@ const ModelDefinitionSchema = z
 		baseUrl: z.string().min(1).optional(),
 		reasoning: z.boolean().optional(),
 		thinking: ModelThinkingSchema.optional(),
-		input: z.array(z.enum(["text", "image"])).optional(),
+		input: z.array(z.enum(["text", "image", "audio"])).optional(),
 		output: z.array(z.enum(["text", "image"])).optional(),
 		cost: z
 			.object({
@@ -180,7 +182,7 @@ export const ModelOverrideSchema = z
 		name: z.string().min(1).optional(),
 		reasoning: z.boolean().optional(),
 		thinking: ModelThinkingSchema.optional(),
-		input: z.array(z.enum(["text", "image"])).optional(),
+		input: z.array(z.enum(["text", "image", "audio"])).optional(),
 		output: z.array(z.enum(["text", "image"])).optional(),
 		cost: z
 			.object({
@@ -217,7 +219,9 @@ export const ProviderDiscoverySchema = z.object({
 		"openai-models-list",
 		"models-dev",
 	]),
-	apiByModelPrefix: z.record(z.string().min(1), z.enum(["openai-completions", "anthropic-messages"])).optional(),
+	apiByModelPrefix: z
+		.record(z.string().min(1), z.enum(["openai-completions", "openai-responses", "anthropic-messages"]))
+		.optional(),
 	catalogFormat: z.enum(["impact-relay", "kunavo", "aigrow"]).optional(),
 	modelsDevProvider: z.string().min(1).optional(),
 	outputModalities: z.array(z.string().min(1)).min(1).optional(),
@@ -245,8 +249,29 @@ export type ProviderDiscovery = z.infer<typeof ProviderDiscoverySchema>;
 export const PROVIDER_CREDENTIAL_STORE = "store" as const;
 export type ProviderStoreCredential = typeof PROVIDER_CREDENTIAL_STORE;
 
+/** 1–120 visible Unicode code points, matching provider setup's display-name validation. */
+export const PROVIDER_DISPLAY_NAME_MAX_LENGTH = 120;
+export const PROVIDER_DISPLAY_NAME_PATTERN = /^(?![\s\S]*[\u0000-\u001f\u007f-\u009f])[^\s](?:[\s\S]*[^\s])?$/;
+
+/** Count Unicode code points, matching JSON Schema's `maxLength` unit. */
+function providerDisplayNameLength(value: string): number {
+	return Array.from(value).length;
+}
+
+export function isValidProviderDisplayName(value: string): boolean {
+	return (
+		providerDisplayNameLength(value) <= PROVIDER_DISPLAY_NAME_MAX_LENGTH && PROVIDER_DISPLAY_NAME_PATTERN.test(value)
+	);
+}
+
 const ProviderConfigSchema = z
 	.object({
+		displayName: z
+			.string()
+			.min(1)
+			.regex(PROVIDER_DISPLAY_NAME_PATTERN, "Provider display name must be 1 to 120 visible characters.")
+			.refine(isValidProviderDisplayName, "Provider display name must be 1 to 120 visible characters.")
+			.optional(),
 		baseUrl: z.string().min(1).optional(),
 		apiKey: z.string().min(1).optional(),
 		apiKeyEnv: z.string().min(1).optional(),

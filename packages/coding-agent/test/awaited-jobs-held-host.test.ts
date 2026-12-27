@@ -582,6 +582,84 @@ for (const gateOutcome of ["passes", "refuses"] as const) {
 	}, 30_000);
 }
 
+for (const ordinary of ["mcp-notification", "async-result"] as const) {
+	for (const admission of [1, 2]) {
+		for (const mode of ["control", "abort", "abort-refused"] as const) {
+			test(`awaited result co-drained with ordinary ${ordinary}: ${mode} at admission ${admission}`, async () => {
+				const h = await awaitedJobSession();
+				const queue = h.session.yieldQueue;
+				const gate = Promise.withResolvers<SessionReclaim>();
+				const atGate = Promise.withResolvers<void>();
+				let hold = false;
+				let attempts = 0;
+				const reclaim = vi
+					.spyOn(sessionClaimSetOf(h.session.sessionManager), "reclaimCurrent")
+					.mockImplementation(() => {
+						if (!hold) return undefined;
+						if (++attempts < admission) return Promise.reject(new Error("retry admission"));
+						atGate.resolve();
+						return gate.promise;
+					});
+				const unregister = queue.register<string>("mcp-notification", {
+					build: entries => ({
+						role: "user",
+						content: [{ type: "text", text: entries.join(" ") }],
+						attribution: "agent",
+						timestamp: Date.now(),
+					}),
+				});
+				// Wrap the real completion synchronously so all entries share one idle flush.
+				const enqueue = queue.enqueue.bind(queue);
+				const spy = vi.spyOn(queue, "enqueue").mockImplementation((kind, entry) => {
+					if (kind !== "async-result") return enqueue(kind, entry);
+					if (ordinary === "async-result") {
+						enqueue(kind, { job: { id: "first" }, generation: "", result: "ORDINARY-BEFORE" });
+					}
+					enqueue(kind, entry);
+					if (ordinary === "mcp-notification") enqueue(ordinary, "ORDINARY-MCP");
+					else enqueue(kind, { job: { id: "last" }, generation: "", result: "ORDINARY-AFTER" });
+				});
+				try {
+					await h.session.prompt("launch");
+					hold = true;
+					h.complete();
+					await atGate.promise;
+					expect(attempts).toBe(admission);
+					expect(queue.has()).toBe(false);
+					expect(h.session.isAwaitingJobs).toBe(true);
+
+					const aborted = mode === "control" ? undefined : h.session.abort();
+					hold = false;
+					h.finish();
+					if (mode === "abort-refused") gate.reject(new Error("held elsewhere"));
+					else gate.resolve({ status: "none" });
+					await aborted;
+					await h.session.waitForIdle();
+					expect(queue.has()).toBe(false);
+					expect(h.session.isAwaitingJobs).toBe(false);
+					expect(h.mock.calls).toHaveLength(mode === "abort-refused" ? 1 : 2);
+					const messages = JSON.stringify(h.mock.calls.map(call => call.context.messages));
+					const delivered =
+						messages.match(/ORDINARY-BEFORE|EXACT-ONCE-OUTCOME|ORDINARY-AFTER|ORDINARY-MCP/g) ?? [];
+					if (mode === "abort-refused") expect(delivered).toEqual([]);
+					else if (mode === "abort") expect(delivered).toEqual(["EXACT-ONCE-OUTCOME"]);
+					else if (ordinary === "mcp-notification")
+						expect(delivered).toEqual(["EXACT-ONCE-OUTCOME", "ORDINARY-MCP"]);
+					else expect(delivered).toEqual(["ORDINARY-BEFORE", "EXACT-ONCE-OUTCOME", "ORDINARY-AFTER"]);
+				} finally {
+					hold = false;
+					h.finish();
+					gate.resolve({ status: "none" });
+					spy.mockRestore();
+					reclaim.mockRestore();
+					unregister();
+					await h.dispose();
+				}
+			}, 30_000);
+		}
+	}
+}
+
 for (const route of ["prompt", "skill"] as const) {
 	test(`without hold opt-in a non-ACP ${route} still publishes the awaited pause`, async () => {
 		const h = await awaitedJobSession();
