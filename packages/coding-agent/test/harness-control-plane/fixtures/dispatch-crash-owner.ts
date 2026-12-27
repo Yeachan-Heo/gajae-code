@@ -4,6 +4,7 @@ import type { HarnessSessionTransport } from "../../../src/harness-control-plane
 
 const [root, sessionId, markerDir] = process.argv.slice(2);
 if (!root || !sessionId || !markerDir) throw new Error("missing crash fixture arguments");
+const keepAlive = Promise.withResolvers<never>();
 
 const transport: HarnessSessionTransport = {
 	async getState() {
@@ -24,7 +25,7 @@ const transport: HarnessSessionTransport = {
 			JSON.stringify({ clientRef, commandId: "sdk-command-executed", executions: 1 }),
 		);
 		await Bun.write(path.join(markerDir, "executed.flag"), clientRef);
-		await new Promise<void>(() => {});
+		await keepAlive.promise;
 		return { commandId: "sdk-command-executed", ack: true };
 	},
 	async waitForAgentStart() {
@@ -45,4 +46,4 @@ const owner = new RuntimeOwner({
 });
 const info = await owner.start();
 await Bun.write(path.join(markerDir, "ready.json"), JSON.stringify(info));
-await new Promise<void>(() => {});
+await keepAlive.promise;

@@ -42,12 +42,17 @@ let hostCapabilities = new Set<string>([TURN_PROMPT_CORRELATION_CAPABILITY]);
 let controlCalls: Array<{ operation: string; input: Record<string, unknown>; options?: unknown }> = [];
 let queryCalls: Array<{ query: string; input: unknown }> = [];
 let controlHandler: (() => Promise<unknown>) | null = null;
+let reconnectHandlers = new Set<() => void>();
 const client = {
 	onFrame: (listener: (frame: Record<string, unknown>) => void): (() => void) => {
 		frameListener = listener;
 		return () => {
 			if (frameListener === listener) frameListener = null;
 		};
+	},
+	onReconnect: (listener: () => void): (() => void) => {
+		reconnectHandlers.add(listener);
+		return () => reconnectHandlers.delete(listener);
 	},
 	onReconnectFailed: (_listener: () => void): void => {},
 	hasHostCapability: (capability: string): boolean => hostCapabilities.has(capability),
@@ -68,6 +73,9 @@ const client = {
 const emitFrame = (frame: Record<string, unknown>): void => {
 	frameListener?.(frame);
 };
+const triggerReconnect = (): void => {
+	for (const listener of [...reconnectHandlers]) listener();
+};
 
 beforeEach(() => {
 	responses = validResponses();
@@ -76,12 +84,14 @@ beforeEach(() => {
 	controlCalls = [];
 	queryCalls = [];
 	controlHandler = null;
+	reconnectHandlers = new Set();
 });
 
 afterEach(() => {
 	frameListener = null;
 	hostCapabilities = new Set<string>();
 	controlHandler = null;
+	reconnectHandlers = new Set();
 });
 
 async function transport() {
@@ -263,9 +273,57 @@ describe("SDK harness transport response validation", () => {
 			type: "query_response",
 			id: "query-id",
 			ok: true,
+			result: {
+				status: "admitted",
+				commandId: "command-id",
+				turnId: "turn-id",
+				clientRef: "client-ref",
+			},
+		};
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+			status: "admitted",
+			commandId: "command-id",
+			turnId: "turn-id",
+		});
+
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
+			result: {
+				status: "failed",
+				commandId: "command-id",
+				clientRef: "client-ref",
+				error: { code: "busy", admitted: false },
+			},
+		};
+		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({
+			status: "failed",
+			commandId: "command-id",
+			errorCode: "busy",
+			refusalNotAdmitted: true,
+		});
+
+		responses.turnResult = {
+			type: "query_response",
+			id: "query-id",
+			ok: true,
 			result: { status: "unknown", clientRef: "client-ref" },
 		};
 		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({ status: "unknown" });
+	});
+
+	it("forwards host reconnects to transport subscribers", async () => {
+		const sdkTransport = await transport();
+		let reconnects = 0;
+		const unsubscribe = sdkTransport.onReconnect?.(() => {
+			reconnects += 1;
+		});
+		triggerReconnect();
+		expect(reconnects).toBe(1);
+		unsubscribe?.();
+		triggerReconnect();
+		expect(reconnects).toBe(1);
 	});
 });
 describe("SDK harness child lifecycle", () => {

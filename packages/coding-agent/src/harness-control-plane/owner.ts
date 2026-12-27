@@ -172,6 +172,16 @@ function addBlockers(blockers: string[], additions: readonly string[]): string[]
 	return [...new Set([...blockers, ...additions])];
 }
 
+function isExplicitNonAdmission(error: unknown): boolean {
+	return typeof error === "object" && error !== null && (error as { admitted?: unknown }).admitted === false;
+}
+
+function errorCodeOf(error: unknown): string | undefined {
+	if (typeof error !== "object" || error === null) return undefined;
+	const code = (error as { code?: unknown }).code;
+	return typeof code === "string" && code.length > 0 ? code : undefined;
+}
+
 function removeDispatchBlockers(blockers: string[]): string[] {
 	return blockers.filter(blocker => blocker !== DISPATCH_UNKNOWN_BLOCKER && blocker !== DISPATCH_TARGET_BLOCKER);
 }
@@ -222,6 +232,7 @@ export class RuntimeOwner {
 	#finalizeChecks?: FinalizeChecks;
 	#validationCommands?: ValidationCommandSpec[];
 	#unsubscribeFrames: (() => void) | null = null;
+	#unsubscribeReconnect: (() => void) | null = null;
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
 	#coalesced = new Map<string, true>();
@@ -362,6 +373,11 @@ export class RuntimeOwner {
 		}
 		bufferingStartupFrames = false;
 		for (const frame of startupFrames) this.#handleFrame(frame);
+		if (this.#opts.transport.onReconnect) {
+			this.#unsubscribeReconnect = this.#opts.transport.onReconnect(() => {
+				void this.#reconcileAfterReconnect();
+			});
+		}
 		return { ownerId: this.ownerId, socketPath: this.#socketPath, leaseEpoch: this.#leaseEpoch };
 	}
 
@@ -394,6 +410,23 @@ export class RuntimeOwner {
 			if (!isTerminal(state.lifecycle)) state.lifecycle = "blocked";
 			state.blockers = addBlockers(state.blockers, [DISPATCH_UNKNOWN_BLOCKER]);
 		});
+	}
+
+	async #clearDispatchIntent(clientRef: string): Promise<SessionState> {
+		return await this.#persistPendingDispatch(clientRef, state => {
+			delete state.pendingDispatch;
+			state.blockers = removeDispatchBlockers(state.blockers);
+		});
+	}
+
+	async #reconcileAfterReconnect(): Promise<void> {
+		if (this.#stopPromise || this.#retiring) return;
+		try {
+			const event = await this.#reconcilePendingDispatch();
+			if (event) await this.#emit(event.severity, event.kind, event.evidence);
+		} catch {
+			// Keep the existing fence; a later reconnect or owner replacement can retry.
+		}
 	}
 
 	async #reconcilePendingDispatch(): Promise<{
@@ -446,7 +479,7 @@ export class RuntimeOwner {
 		}
 		if (reconciled.status === "unsupported") return await unresolved("host-unsupported");
 		if (reconciled.status === "unknown") return await unresolved("host-outcome-unknown");
-		if (reconciled.status === "accepted" || reconciled.status === "in_flight") {
+		if (reconciled.status === "admitted" || reconciled.status === "accepted" || reconciled.status === "in_flight") {
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				const target = current.pendingDispatch;
 				if (!target) return;
@@ -487,6 +520,23 @@ export class RuntimeOwner {
 					clientRef: pending.clientRef,
 					commandId: reconciled.commandId,
 					reconciledTerminal: true,
+				},
+			};
+		}
+		if (reconciled.refusalNotAdmitted) {
+			await this.#persistPendingDispatch(pending.clientRef, current => {
+				delete current.pendingDispatch;
+				current.blockers = removeDispatchBlockers(current.blockers);
+				if (current.lifecycle === "blocked" && current.blockers.length === 0) current.lifecycle = "observing";
+			});
+			return {
+				severity: "info",
+				kind: "dispatch_reconciled",
+				evidence: {
+					status: "failed",
+					refusalNotAdmitted: true,
+					clientRef: pending.clientRef,
+					commandId: reconciled.commandId,
 				},
 			};
 		}
@@ -584,25 +634,23 @@ export class RuntimeOwner {
 				// An unrelated host run or an uncorrelated frame cannot settle the
 				// harness-owned command. Only its exact accepted commandId may.
 				if (typeof commandId !== "string" || commandId !== pending.commandId) return;
-				await this.#withLifecycleMutation(async () => {
-					const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
-					if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
-					delete current.pendingDispatch;
-					current.blockers = removeDispatchBlockers(current.blockers);
-					if (mapped.kind === "rpc_agent_completed") {
+				// agent_failed is a diagnostic; the invocation remains active until agent_end.
+				if (mapped.kind === "rpc_agent_completed") {
+					await this.#withLifecycleMutation(async () => {
+						const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+						if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
+						delete current.pendingDispatch;
+						current.blockers = removeDispatchBlockers(current.blockers);
 						if (
 							current.lifecycle !== "completed" &&
 							current.lifecycle !== "retired" &&
 							current.lifecycle !== "finalizing"
 						)
 							current.lifecycle = "finalizing";
-					} else if (current.lifecycle !== "completed" && current.lifecycle !== "retired") {
-						current.lifecycle = "blocked";
-						current.blockers = addBlockers(current.blockers, [PROMPT_FAILED_BLOCKER]);
-					}
-					current.updatedAt = this.#nowIso();
-					await this.#framePersistence.writeSessionState(this.#opts.root, current);
-				});
+						current.updatedAt = this.#nowIso();
+						await this.#framePersistence.writeSessionState(this.#opts.root, current);
+					});
+				}
 			} else if (
 				mapped.kind === "rpc_agent_completed" &&
 				state &&
@@ -1294,6 +1342,25 @@ export class RuntimeOwner {
 				captured.clientRef !== null &&
 				latest.pendingDispatch.clientRef === captured.clientRef
 			) {
+				if (isExplicitNonAdmission(error)) {
+					state = await this.#clearDispatchIntent(captured.clientRef);
+					const errorCode = errorCodeOf(error);
+					await this.#emit("warn", "prompt_not_accepted", {
+						reason: "prompt-not-admitted",
+						...(errorCode === undefined ? {} : { errorCode }),
+					});
+					return this.#response(
+						state,
+						{
+							accepted: false,
+							submitted: false,
+							reason: "prompt-not-admitted",
+							...(errorCode === undefined ? {} : { errorCode }),
+						},
+						false,
+						null,
+					);
+				}
 				await this.#markDispatchUnresolved(captured.clientRef);
 				state = await this.#loadState();
 				await this.#emit("critical", "dispatch_reconcile_unresolved", {
@@ -1526,6 +1593,15 @@ export class RuntimeOwner {
 			try {
 				unsubscribe();
 				this.#unsubscribeFrames = null;
+			} catch (error) {
+				await recordFailure("owner_unsubscribe_failed", error);
+			}
+		}
+		const unsubscribeReconnect = this.#unsubscribeReconnect;
+		if (unsubscribeReconnect) {
+			try {
+				unsubscribeReconnect();
+				this.#unsubscribeReconnect = null;
 			} catch (error) {
 				await recordFailure("owner_unsubscribe_failed", error);
 			}

@@ -173,6 +173,7 @@ function promptReconciliation(value: unknown, expectedClientRef: string): Prompt
 	const result = record(response.result, "SDK turn.result response was missing a result.");
 	if (result.status === "unknown") return { status: "unknown" };
 	if (
+		result.status !== "admitted" &&
 		result.status !== "accepted" &&
 		result.status !== "in_flight" &&
 		result.status !== "terminal_ok" &&
@@ -191,11 +192,13 @@ function promptReconciliation(value: unknown, expectedClientRef: string): Prompt
 			? (result.error as Record<string, unknown>)
 			: undefined;
 	const errorCode = typeof error?.code === "string" && error.code.length > 0 ? error.code : undefined;
+	const refusalNotAdmitted = result.status === "failed" && error?.admitted === false;
 	return {
 		status: result.status,
 		commandId,
 		...(turnId === undefined ? {} : { turnId }),
 		...(errorCode === undefined ? {} : { errorCode }),
+		...(refusalNotAdmitted ? { refusalNotAdmitted: true } : {}),
 	};
 }
 
@@ -338,6 +341,19 @@ export async function createSdkSessionTransport(
 		lastFrameAt = new Date().toISOString();
 		deliver(frame);
 	});
+	const reconnectListeners = new Set<() => void>();
+	if (typeof client.onReconnect === "function") {
+		client.onReconnect(() => {
+			live = true;
+			for (const listener of [...reconnectListeners]) {
+				try {
+					listener();
+				} catch {
+					// A reconnect observer cannot break other observers or transport state.
+				}
+			}
+		});
+	}
 	client.onReconnectFailed(() => {
 		live = false;
 	});
@@ -375,6 +391,10 @@ export async function createSdkSessionTransport(
 
 	return {
 		supportsPromptCorrelation,
+		onReconnect(listener) {
+			reconnectListeners.add(listener);
+			return () => reconnectListeners.delete(listener);
+		},
 		async getState(): Promise<SessionStateSnapshot> {
 			const [metadata, context] = await Promise.all([client.query("session.metadata"), client.query("context.get")]);
 			metadataItem(metadata);

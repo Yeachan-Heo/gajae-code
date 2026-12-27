@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
@@ -24,6 +24,7 @@ class DurableHostTransport implements HarnessSessionTransport {
 	sendCalls = 0;
 	reconcileCalls = 0;
 	hostExecutions = 0;
+	nonAdmissionError: unknown = null;
 	capability = true;
 	startMode: "correlated" | "uncorrelated" = "correlated";
 	emitTerminalBeforeAck = false;
@@ -32,6 +33,7 @@ class DurableHostTransport implements HarnessSessionTransport {
 	records = new Map<string, PromptReconciliationResult>();
 	starts: Array<{ cursor: number; commandId: string }> = [];
 	listeners = new Set<(frame: Record<string, unknown>) => void>();
+	reconnectListeners = new Set<() => void>();
 	onSend: ((clientRef: string) => Promise<void> | void) | null = null;
 
 	async getState(): Promise<SessionStateSnapshot> {
@@ -45,6 +47,11 @@ class DurableHostTransport implements HarnessSessionTransport {
 	}
 	async sendPrompt(_prompt: string, options?: SendPromptOptions): Promise<PromptDispatchAck> {
 		this.sendCalls += 1;
+		if (this.nonAdmissionError !== null) {
+			const error = this.nonAdmissionError;
+			this.nonAdmissionError = null;
+			throw error;
+		}
 		const clientRef = options?.clientRef ?? "missing-client-ref";
 		if (this.onSend) await this.onSend(clientRef);
 		this.hostExecutions += 1;
@@ -81,7 +88,14 @@ class DurableHostTransport implements HarnessSessionTransport {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	}
-	emitLifecycle(type: "agent_start" | "agent_end", commandId?: string): void {
+	onReconnect(listener: () => void): () => void {
+		this.reconnectListeners.add(listener);
+		return () => this.reconnectListeners.delete(listener);
+	}
+	triggerReconnect(): void {
+		for (const listener of [...this.reconnectListeners]) listener();
+	}
+	emitLifecycle(type: "agent_start" | "agent_failed" | "agent_end", commandId?: string): void {
 		this.cursor += 1;
 		const event: Record<string, unknown> = { type, sessionId: SID, ...(commandId ? { commandId } : {}) };
 		const frame = { type: "event", payload: { event_type: type, event } };
@@ -133,7 +147,7 @@ async function waitFor(check: () => Promise<boolean> | boolean, timeoutMs = 1_50
 }
 
 beforeEach(async () => {
-	root = await mkdtemp(path.join(tmpdir(), "h"));
+	root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 	await writeSessionState(root, seedState(root));
 	owner = null;
 });
@@ -141,7 +155,7 @@ beforeEach(async () => {
 afterEach(async () => {
 	await owner?.stop().catch(() => undefined);
 	owner = null;
-	await rm(root, { recursive: true, force: true });
+	await fs.rm(root, { recursive: true, force: true });
 });
 
 describe("durable harness dispatch reconciliation", () => {
@@ -215,6 +229,74 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(state?.blockers).toEqual([]);
 		const events = await readEvents(root, SID, 0);
 		expect(events.map(event => event.kind)).toContain("rpc_agent_completed");
+	});
+
+	it("retains the dispatch fence across agent_failed until agent_end", async () => {
+		const transport = new DurableHostTransport();
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "work" },
+		})) as Record<string, unknown>;
+		expect(submitted.ok).toBe(true);
+
+		transport.emitLifecycle("agent_failed", "sdk-command-1");
+		await waitFor(async () => (await readEvents(root, SID, 0)).some(event => event.kind === "rpc_agent_failed"));
+		const failed = await readSessionState(root, SID);
+		expect(failed?.pendingDispatch?.commandId).toBe("sdk-command-1");
+		expect(failed?.lifecycle).toBe("observing");
+		const fenced = (await callEndpoint(info.socketPath, { verb: "observe", input: {} })) as Record<string, unknown>;
+		expect(fenced.nextAllowedActions).toContainEqual({
+			verb: "finalize",
+			available: false,
+			reason: "prompt-terminal-pending",
+		});
+
+		transport.emitLifecycle("agent_end", "sdk-command-1");
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const settled = await readSessionState(root, SID);
+		expect(settled?.lifecycle).toBe("finalizing");
+		expect(settled?.blockers).toEqual([]);
+		const observed = (await callEndpoint(info.socketPath, { verb: "observe", input: {} })) as Record<string, unknown>;
+		expect(observed.nextAllowedActions).toContainEqual({ verb: "finalize", available: true });
+	});
+
+	it("clears dispatch intent after an explicit non-admission refusal and allows retry", async () => {
+		const transport = new DurableHostTransport();
+		transport.nonAdmissionError = Object.assign(new Error("busy before admission"), {
+			admitted: false,
+			code: "busy",
+		});
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry me" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "prompt-not-admitted",
+			errorCode: "busy",
+		});
+		expect(refused.nextAllowedActions).toContainEqual({ verb: "submit", available: true });
+		const cleared = await readSessionState(root, SID);
+		expect(cleared?.pendingDispatch).toBeUndefined();
+		expect(cleared?.blockers).toEqual([]);
+		expect(cleared?.lifecycle).toBe("started");
+		expect(transport.hostExecutions).toBe(0);
+
+		const retried = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry me" },
+		})) as Record<string, unknown>;
+		expect(retried.ok).toBe(true);
+		expect((retried.evidence as Record<string, unknown>).accepted).toBe(true);
+		expect(transport.hostExecutions).toBe(1);
+		expect((await readSessionState(root, SID))?.pendingDispatch?.phase).toBe("acknowledged");
 	});
 
 	it("keeps busy preflight zero-send and retryable", async () => {
@@ -422,6 +504,68 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(observed.nextAllowedActions).toContainEqual({ verb: "finalize", available: true });
 	});
 
+	it("reconciles an admitted preflight record and later settles its exact command", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			pendingDispatch: pendingIntent("client-ref-admitted"),
+		});
+		const transport = new DurableHostTransport();
+		transport.records.set("client-ref-admitted", {
+			status: "admitted",
+			commandId: "sdk-command-admitted",
+			turnId: "turn-admitted",
+		});
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		await owner.start();
+
+		expect(transport.sendCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("submitted");
+		expect(state?.pendingDispatch).toMatchObject({
+			clientRef: "client-ref-admitted",
+			commandId: "sdk-command-admitted",
+			turnId: "turn-admitted",
+			phase: "acknowledged",
+		});
+		const events = await readEvents(root, SID, 0);
+		expect(events.find(event => event.kind === "dispatch_reconciled")).toMatchObject({
+			evidence: { status: "admitted", commandId: "sdk-command-admitted" },
+		});
+
+		transport.emitLifecycle("agent_end", "sdk-command-admitted");
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+	});
+
+	it("reconciles an acknowledged dispatch after transport reconnect", async () => {
+		const transport = new DurableHostTransport();
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "work" },
+		})) as Record<string, unknown>;
+		expect(submitted.ok).toBe(true);
+		const pending = await readSessionState(root, SID);
+		const clientRef = pending?.pendingDispatch?.clientRef;
+		expect(typeof clientRef).toBe("string");
+
+		transport.records.set(clientRef as string, {
+			status: "terminal_ok",
+			commandId: "sdk-command-1",
+		});
+		transport.triggerReconnect();
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const settled = await readSessionState(root, SID);
+		expect(settled?.lifecycle).toBe("finalizing");
+		expect(settled?.blockers).toEqual([]);
+		expect(transport.sendCalls).toBe(1);
+		const events = await readEvents(root, SID, 0);
+		expect(events.find(event => event.kind === "dispatch_reconciled")).toMatchObject({
+			evidence: { status: "terminal_ok", commandId: "sdk-command-1" },
+		});
+	});
+
 	it("reconciles an unacknowledged dispatch on restart against the same target and clientRef", async () => {
 		const now = new Date().toISOString();
 		await writeSessionState(root, {
@@ -535,7 +679,7 @@ describe("durable harness dispatch reconciliation", () => {
 	});
 
 	it("terminates a live owner after host execution but before ACK persistence and refuses duplicate dispatch", async () => {
-		const markerDir = await mkdtemp(path.join(tmpdir(), "m"));
+		const markerDir = await fs.mkdtemp(path.join(os.tmpdir(), "m"));
 		const fixture = path.join(import.meta.dir, "fixtures", "dispatch-crash-owner.ts");
 		const child = Bun.spawn([process.execPath, fixture, root, SID, markerDir], {
 			stdout: "pipe",
@@ -544,7 +688,7 @@ describe("durable harness dispatch reconciliation", () => {
 		let replacement: RuntimeOwner | null = null;
 		try {
 			await waitFor(() => Bun.file(path.join(markerDir, "ready.json")).exists(), 5_000);
-			const info = JSON.parse(await readFile(path.join(markerDir, "ready.json"), "utf8")) as {
+			const info = JSON.parse(await fs.readFile(path.join(markerDir, "ready.json"), "utf8")) as {
 				socketPath: string;
 			};
 			const submit = callEndpoint(
@@ -623,7 +767,7 @@ describe("durable harness dispatch reconciliation", () => {
 				reason: "dispatch-outcome-unknown",
 			});
 			expect(replacementSendCalls).toBe(0);
-			const hostRecord = JSON.parse(await readFile(path.join(markerDir, "host-record.json"), "utf8")) as {
+			const hostRecord = JSON.parse(await fs.readFile(path.join(markerDir, "host-record.json"), "utf8")) as {
 				executions: number;
 			};
 			expect(hostRecord.executions).toBe(1);
@@ -640,7 +784,7 @@ describe("durable harness dispatch reconciliation", () => {
 			} catch {}
 			await child.exited.catch(() => undefined);
 			if (replacement) await replacement.stop().catch(() => undefined);
-			await rm(markerDir, { recursive: true, force: true });
+			await fs.rm(markerDir, { recursive: true, force: true });
 		}
 	});
 });

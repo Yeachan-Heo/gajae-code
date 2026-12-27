@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import * as crypto from "node:crypto";
 
 export interface SessionStateSnapshot {
 	isStreaming: boolean;
@@ -20,10 +20,11 @@ export interface PromptDispatchAck {
 
 export type PromptReconciliationResult =
 	| {
-			status: "accepted" | "in_flight" | "terminal_ok" | "failed";
+			status: "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed";
 			commandId: string;
 			turnId?: string;
 			errorCode?: string;
+			refusalNotAdmitted?: boolean;
 	  }
 	| { status: "unknown" }
 	| { status: "unsupported" };
@@ -62,6 +63,8 @@ export interface HarnessSessionTransport {
 	supportsPromptCorrelation?(): boolean;
 	/** Durable host lookup for a previously dispatched clientRef after owner loss. */
 	reconcilePrompt?(clientRef: string): Promise<PromptReconciliationResult>;
+	/** Notify when the transport reconnects so the owner can reconcile an in-flight dispatch. */
+	onReconnect?(listener: () => void): () => void;
 	/**
 	 * Await every transport-owned cleanup step. close() MUST NOT call public
 	 * RuntimeOwner.stop(), which would circularly await this close and hang. A transport
@@ -119,8 +122,8 @@ export async function singleFlightAccept(
 				preSubmitState: pre,
 			};
 		}
-		const clientRef = randomUUID();
-		const promptDigest = createHash("sha256").update(prompt).digest("hex");
+		const clientRef = crypto.randomUUID();
+		const promptDigest = crypto.createHash("sha256").update(prompt).digest("hex");
 		if (hooks.beforeDispatch) await hooks.beforeDispatch({ clientRef, promptDigest });
 		const {
 			commandId,

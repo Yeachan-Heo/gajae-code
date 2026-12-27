@@ -708,17 +708,20 @@ The harness control plane requires the host capability `turn_prompt_correlation_
   `commandId`. An uncorrelated host-originated turn or a start frame without that exact `commandId`
   never counts as platform acceptance, including when the prompt ACK succeeded.
 - `turn.result` with `{ kind: "prompt", clientRef }` returns the durable host prompt record
-  (`accepted`, `in_flight`, `terminal_ok`, `failed`, or `unknown`) so a replacement harness owner can
-  reconcile after owner loss.
+  (`admitted`, `accepted`, `in_flight`, `terminal_ok`, `failed`, or `unknown`) so a replacement harness
+  owner can reconcile after owner loss or SDK reconnection. `admitted` carries the host-generated
+  command identity for preflight-in-progress submissions.
 
 Before sending, the owner persists a dispatch intent containing only the target session, `clientRef`,
 and prompt digest (never prompt text). The host `commandId` is written durably only after the ACK.
 If the owner terminates after host execution but before that write, or the host returns an `unknown`
 result, the replacement owner refuses a second dispatch and records an unresolved
 `dispatch-outcome-unknown` blocker instead of retrying work whose first execution cannot be proven or
-fabricating completion. Busy preflight rejects before intent persistence and remains retryable with
+fabricating completion. Explicit pre-admission refusals clear the invocation's own intent so the
+request remains retryable. Busy preflight rejects before intent persistence and remains retryable with
 zero sends. Hosts without the capability are rejected before dispatch when capability evidence is
-available.
+available. Acknowledged dispatches are reconciled again after transport reconnect, while correlated
+`agent_failed` diagnostics retain the fence until the actual `agent_end` terminal boundary.
 
 ### Correlated steer acknowledgement (Q31)
 
