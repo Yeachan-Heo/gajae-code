@@ -17561,6 +17561,13 @@ export class AgentSession {
 		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
 	}
 
+	#videoToolChangesFor(model: Model | undefined): boolean {
+		return (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		);
+	}
+
 	#toolNamesForModel(model: Model | undefined): string[] {
 		const names = this.getActiveToolNames().filter(name => name !== "video_read");
 		if (!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model)) names.push("video_read");
@@ -21790,9 +21797,6 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
-				const attached = videoReferences
-					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
-					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -21802,7 +21806,6 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
-							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -21820,6 +21823,7 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						videoReferences,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
 						admissionLease: admission,
 						admissionSignal,
@@ -22167,6 +22171,7 @@ export class AgentSession {
 			| "holdAwaitedJobs"
 			| "toolChoice"
 			| "images"
+			| "videoReferences"
 			| "skipCompactionCheck"
 			| "onPreflightAccepted"
 			| "onPreflightAcceptCommit"
@@ -22289,6 +22294,14 @@ export class AgentSession {
 			// Validate model
 			if (!this.model) {
 				throw new NoModelSelectedError();
+			}
+
+			// Only the admitted endpoint and resolved fallback determine whether to
+			// use native video references, prepare frames, or omit disabled media.
+			if (message.role === "user" && options?.videoReferences?.length) {
+				const attached = await this.#prepareVideoAttachments(options.videoReferences, preflightSignal);
+				this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+				if (attached) message.videoReferences = attached;
 			}
 
 			// Validate API key
@@ -28662,11 +28675,21 @@ export class AgentSession {
 				row = undefined;
 			}
 			throwIfCancelled();
+			// The same model ID may support video only on its official endpoint.
+			// Prepare the inventory before publishing either the model or its tools.
+			const promptGeneration = this.#baseSystemPromptGeneration;
+			const revision = this.#defaultModelSelectionMutationRevision;
+			const rebuild = !!row && this.#videoToolChangesFor(row);
+			const prepared = row && rebuild ? await cancellable(this.#prepareDefaultModelSelectionPrompt(row)) : undefined;
+			throwIfCancelled();
 			// The selection, the catalog or a commit moved during the awaits: decide on what is current now.
 			const currentBinding = this.#catalogBinding(current);
 			if (
 				typeof candidate === "string" ||
 				this.model !== current ||
+				(row && rebuild !== this.#videoToolChangesFor(row)) ||
+				promptGeneration !== this.#baseSystemPromptGeneration ||
+				revision !== this.#defaultModelSelectionMutationRevision ||
 				registry.savedModelCommitGeneration !== commitGeneration ||
 				registry.hasPendingSavedModelCommit() ||
 				typeof currentBinding === "string" ||
@@ -28677,6 +28700,7 @@ export class AgentSession {
 			}
 			if (!row) throw new ModelUnavailableError(current);
 			this.#setModelAuthoritatively(row, "temporary-operation");
+			this.#applyPreparedDefaultModelSelectionPrompt(prepared);
 			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);
 			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
 			return;
@@ -33781,10 +33805,7 @@ export class AgentSession {
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
 		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
-		if (
-			this.getActiveToolNames().includes("video_read") !==
-			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
-		) {
+		if (this.#videoToolChangesFor(model)) {
 			const tools = this.#toolNamesForModel(model)
 				.map(name => this.#toolRegistry.get(name))
 				.filter((tool): tool is AgentTool => !!tool);

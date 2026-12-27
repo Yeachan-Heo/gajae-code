@@ -1,14 +1,106 @@
 import { expect, test } from "bun:test";
 import * as path from "node:path";
+import type { Context } from "@gajae-code/ai";
 import { getBundledModel, type Model } from "@gajae-code/ai/core";
-import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { buildParams, streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
 import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { TempDir } from "@gajae-code/utils";
 import { $ } from "bun";
+import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { createAgentSession } from "../src/sdk/session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+
+for (const enableVideo of [true, false]) {
+	const direction = enableVideo ? "proxy to OpenAI" : "OpenAI to proxy";
+	test(`first direct Astra prompt rebinds video references and tool inventory from ${direction}`, async () => {
+		using tmp = TempDir.createSync("gjc-astra-rebind-");
+		const cwd = tmp.path();
+		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false });
+		const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), settings, {
+			agentDir: cwd,
+			automaticRefresh: false,
+		});
+		const official = "https://api.openai.com/v1";
+		const proxy = "https://proxy.invalid/v1";
+		const target = enableVideo ? official : proxy;
+		try {
+			modelRegistry.registerProvider("openai", { baseUrl: enableVideo ? proxy : official });
+			const model = modelRegistry.find("openai", "gpt-6.3-astra")!;
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir: cwd,
+				sessionManager: SessionManager.inMemory(cwd),
+				modelRegistry,
+				settings,
+				model,
+				toolNames: ["read", "video_read"],
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+			});
+			try {
+				const mock = createMockModel({ responses: [{ content: ["Done."] }] });
+				const requests: { active: Model; context: Context }[] = [];
+				session.agent.streamFn = (active, context, options) => {
+					requests.push({ active, context });
+					return mock.stream(active, context, options);
+				};
+				expect(session.getActiveToolNames().includes("video_read")).toBe(!enableVideo);
+				modelRegistry.registerProvider("openai", { baseUrl: target });
+				const videoId = "direct-astra-video";
+				await session.prompt("Inspect this clip", {
+					videoReferences: [
+						{ type: "video", videoId, mimeType: "video/mp4", sourcePath: path.join(cwd, "clip.mp4") },
+					],
+				});
+				expect(requests).toHaveLength(1);
+				const { active, context } = requests[0];
+				expect(active).toMatchObject({ baseUrl: target, api: "openai-responses", id: model.id });
+				expect(session.getActiveToolNames().includes("video_read")).toBe(enableVideo);
+				expect(context.tools?.some(tool => tool.name === "video_read")).toBe(enableVideo);
+				const { params } = buildParams(
+					active as Model<"openai-responses">,
+					context,
+					undefined,
+					undefined,
+					"none",
+					active.baseUrl,
+				);
+				if (enableVideo) {
+					const body = JSON.parse(JSON.stringify(params));
+					expect(body.input.at(-1).content).toContainEqual({
+						type: "input_video_reference",
+						video_id: videoId,
+						execution: "client",
+					});
+					expect(body.tools).toContainEqual({ type: "video_read", execution: "client" });
+				} else {
+					expect(JSON.stringify(params)).not.toMatch(
+						/direct-astra-video|input_video_reference|"type":"video_read"/,
+					);
+				}
+				const inventory = /<inventory>([\s\S]*?)<\/inventory>/.exec(context.systemPrompt?.join("\n") ?? "")?.[1];
+				expect(inventory).toMatch(/\bread\b/);
+				expect(inventory?.includes("video_read")).toBe(enableVideo);
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			await modelRegistry.dispose();
+			authStorage.close();
+		}
+	});
+}
 
 // Only the HTTP transport is substituted. Exercise prompt expansion, the native stream,
 // tool admission, the local decoder, result wrappers and the subsequent replay request.
