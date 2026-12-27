@@ -81,7 +81,7 @@ import type {
 	SessionState,
 	Severity,
 } from "./types";
-import { DEFAULT_RETRY_BUDGET, OBSERVED_SIGNALS } from "./types";
+import { DEFAULT_RETRY_BUDGET, OBSERVED_SIGNALS, SESSION_SCHEMA_VERSION } from "./types";
 
 function isStartupLivenessBlocker(blocker: string): boolean {
 	return blocker === "detached-owner-not-live";
@@ -146,6 +146,8 @@ export interface OwnerOptions {
 		appendEvent?: typeof appendEvent;
 		writeSessionState?: typeof writeSessionState;
 	};
+	/** Retry cadence for an admitted preflight awaiting acceptance or rejection. */
+	admissionReconcileMs?: number;
 	/** Test seams; production retries verified shutdown without a finite limit. */
 	cleanupRetryMs?: number;
 	cleanupRetryLimit?: number;
@@ -161,12 +163,26 @@ const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_HEARTBEAT_MS = 10_000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 const DEFAULT_CLEANUP_RETRY_MS = 500;
+const DEFAULT_ADMISSION_RECONCILE_MS = 250;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const DISPATCH_UNKNOWN_BLOCKER = "dispatch-outcome-unknown";
 const DISPATCH_TARGET_BLOCKER = "dispatch-target-mismatch";
 const PROMPT_FAILED_BLOCKER = "prompt-failed";
 const DISPATCH_UNSUPPORTED_REASON = "unsupported-host:turn-prompt-correlation";
 const PROMPT_TERMINAL_PENDING_REASON = "prompt-terminal-pending";
+const FINALIZE_IN_PROGRESS_REASON = "finalize-in-progress";
+const LEGACY_DISPATCH_AMBIGUOUS_REASON = "legacy-dispatch-ambiguous";
+
+class DispatchGateError extends Error {
+	constructor(readonly reason: string) {
+		super(reason);
+		this.name = "DispatchGateError";
+	}
+}
+
+function isSubmitReadyLifecycle(lifecycle: SessionState["lifecycle"]): boolean {
+	return lifecycle === "started" || lifecycle === "observing";
+}
 
 function addBlockers(blockers: string[], additions: readonly string[]): string[] {
 	return [...new Set([...blockers, ...additions])];
@@ -189,6 +205,7 @@ function removeDispatchBlockers(blockers: string[]): string[] {
 function dispatchFenceReason(state: SessionState): string | null {
 	if (state.blockers.includes(DISPATCH_TARGET_BLOCKER)) return DISPATCH_TARGET_BLOCKER;
 	if (state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER)) return DISPATCH_UNKNOWN_BLOCKER;
+	if (state.blockers.includes(PROMPT_FAILED_BLOCKER)) return PROMPT_FAILED_BLOCKER;
 	const pending = state.pendingDispatch;
 	if (!pending) return null;
 	return pending.phase === "intent" ? DISPATCH_UNKNOWN_BLOCKER : PROMPT_TERMINAL_PENDING_REASON;
@@ -233,6 +250,12 @@ export class RuntimeOwner {
 	#validationCommands?: ValidationCommandSpec[];
 	#unsubscribeFrames: (() => void) | null = null;
 	#unsubscribeReconnect: (() => void) | null = null;
+	#startupReconciling = false;
+	#reconnectPending = false;
+	#reconcileScheduled = false;
+	#reconcileChain: Promise<void> = Promise.resolve();
+	#admissionRetryTimer: NodeJS.Timeout | null = null;
+	#finalizationInProgress = false;
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
 	#coalesced = new Map<string, true>();
@@ -266,6 +289,7 @@ export class RuntimeOwner {
 			heartbeatMs: opts.heartbeatMs ?? DEFAULT_HEARTBEAT_MS,
 			acceptanceTimeoutMs: opts.acceptanceTimeoutMs ?? DEFAULT_ACCEPT_TIMEOUT_MS,
 			clock: opts.clock,
+			admissionReconcileMs: opts.admissionReconcileMs ?? DEFAULT_ADMISSION_RECONCILE_MS,
 			cleanupRetryMs: opts.cleanupRetryMs ?? DEFAULT_CLEANUP_RETRY_MS,
 			cleanupRetryLimit: opts.cleanupRetryLimit ?? Number.POSITIVE_INFINITY,
 			leaseRelease: opts.leaseRelease ?? releaseLease,
@@ -306,6 +330,7 @@ export class RuntimeOwner {
 	}
 
 	async #startOnce(): Promise<OwnerStartInfo> {
+		this.#startupReconciling = true;
 		const { root, sessionId } = this.#opts;
 		const eventsPath = sessionPaths(root, sessionId).events;
 		const existing = await readEvents(root, sessionId, 0);
@@ -347,8 +372,8 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
-		// Subscribe before reconciling so a host turn that finishes during owner
-		// replacement cannot be lost before the replacement can observe it.
+		// Subscribe before reconciling so a host turn that finishes and a transport
+		// reconnect that happens during owner replacement cannot be lost.
 		const startupFrames: Record<string, unknown>[] = [];
 		let bufferingStartupFrames = true;
 		if (this.#opts.transport.onEventFrame) {
@@ -361,23 +386,34 @@ export class RuntimeOwner {
 				}
 			});
 		}
-		const dispatchReconciliation = await this.#reconcilePendingDispatch();
+		if (this.#opts.transport.onReconnect) {
+			this.#unsubscribeReconnect = this.#opts.transport.onReconnect(() => {
+				void this.#requestReconcile();
+			});
+		}
+		const reconciliationEvents: Array<{
+			severity: Severity;
+			kind: string;
+			evidence: Record<string, unknown>;
+		}> = [];
+		const initialReconciliation = await this.#reconcilePendingDispatch();
+		if (initialReconciliation) reconciliationEvents.push(initialReconciliation);
+		// A reconnect observed during startup reconciliation must trigger a serialized
+		// recheck before startup declares the initial fence final.
+		while (this.#reconnectPending) {
+			this.#reconnectPending = false;
+			const rechecked = await this.#reconcilePendingDispatch();
+			if (rechecked) reconciliationEvents.push(rechecked);
+		}
 		await this.#server.listen();
 		await this.#emit("info", "owner_started", { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch });
-		if (dispatchReconciliation) {
-			await this.#emit(
-				dispatchReconciliation.severity,
-				dispatchReconciliation.kind,
-				dispatchReconciliation.evidence,
-			);
+		for (const event of reconciliationEvents) {
+			await this.#emit(event.severity, event.kind, event.evidence);
 		}
 		bufferingStartupFrames = false;
 		for (const frame of startupFrames) this.#handleFrame(frame);
-		if (this.#opts.transport.onReconnect) {
-			this.#unsubscribeReconnect = this.#opts.transport.onReconnect(() => {
-				void this.#reconcileAfterReconnect();
-			});
-		}
+		this.#startupReconciling = false;
+		if (this.#reconnectPending) await this.#requestReconcile();
 		return { ownerId: this.ownerId, socketPath: this.#socketPath, leaseEpoch: this.#leaseEpoch };
 	}
 
@@ -389,16 +425,66 @@ export class RuntimeOwner {
 		return dispatchFenceReason(state);
 	}
 
+	#requestReconcile(): Promise<void> {
+		if (this.#stopPromise || this.#retiring) return Promise.resolve();
+		this.#reconnectPending = true;
+		if (this.#startupReconciling) return Promise.resolve();
+		if (this.#reconcileScheduled) return this.#reconcileChain;
+		this.#reconcileScheduled = true;
+		const run = this.#reconcileChain.then(async () => {
+			try {
+				while (this.#reconnectPending && !this.#stopPromise && !this.#retiring) {
+					this.#reconnectPending = false;
+					await this.#reconcileAfterReconnect();
+				}
+			} finally {
+				this.#reconcileScheduled = false;
+			}
+		});
+		this.#reconcileChain = run.catch(() => undefined);
+		return this.#reconcileChain;
+	}
+
+	#scheduleAdmissionReconcile(): void {
+		if (this.#admissionRetryTimer !== null || this.#stopPromise || this.#retiring) return;
+		const timer = setTimeout(() => {
+			this.#admissionRetryTimer = null;
+			if (this.#stopPromise || this.#retiring) return;
+			void this.#requestReconcile();
+		}, this.#opts.admissionReconcileMs);
+		timer.unref?.();
+		this.#admissionRetryTimer = timer;
+	}
+
+	#clearAdmissionRetryTimer(): void {
+		if (this.#admissionRetryTimer === null) return;
+		clearTimeout(this.#admissionRetryTimer);
+		this.#admissionRetryTimer = null;
+	}
+
+	#isLegacyAmbiguousDispatchState(state: SessionState): boolean {
+		if (state.schemaVersion >= SESSION_SCHEMA_VERSION) return false;
+		if (state.pendingDispatch) return false;
+		if (!isSubmitReadyLifecycle(state.lifecycle)) return false;
+		return (
+			!state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER) &&
+			!state.blockers.includes(DISPATCH_TARGET_BLOCKER) &&
+			!state.blockers.includes(PROMPT_FAILED_BLOCKER)
+		);
+	}
+
 	async #persistPendingDispatch(
 		clientRef: string,
-		mutate: (state: SessionState, pending: DispatchIntent) => void,
+		mutate: (state: SessionState, pending: DispatchIntent) => boolean | undefined,
 	): Promise<SessionState> {
 		return await this.#withLifecycleMutation(async () => {
 			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 			if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
 			const pending = state.pendingDispatch;
 			if (!pending || pending.clientRef !== clientRef) throw new Error("dispatch-intent-lost");
-			mutate(state, pending);
+			const changed = mutate(state, pending);
+			if (changed === false) return state;
+			state.schemaVersion = SESSION_SCHEMA_VERSION;
 			state.updatedAt = this.#nowIso();
 			await this.#framePersistence.writeSessionState(this.#opts.root, state);
 			return state;
@@ -435,8 +521,28 @@ export class RuntimeOwner {
 		evidence: Record<string, unknown>;
 	} | null> {
 		const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-		const pending = state?.pendingDispatch;
-		if (!pending) return null;
+		if (!state) return null;
+		if (!state.pendingDispatch) {
+			if (!this.#isLegacyAmbiguousDispatchState(state)) return null;
+			let fenced = false;
+			await this.#withLifecycleMutation(async () => {
+				const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+				if (!current || !this.#isLegacyAmbiguousDispatchState(current)) return;
+				current.schemaVersion = SESSION_SCHEMA_VERSION;
+				if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
+				current.blockers = addBlockers(removeDispatchBlockers(current.blockers), [DISPATCH_UNKNOWN_BLOCKER]);
+				current.updatedAt = this.#nowIso();
+				await this.#framePersistence.writeSessionState(this.#opts.root, current);
+				fenced = true;
+			});
+			if (!fenced) return null;
+			return {
+				severity: "critical",
+				kind: "dispatch_reconcile_unresolved",
+				evidence: { reason: LEGACY_DISPATCH_AMBIGUOUS_REASON, schemaVersion: state.schemaVersion },
+			};
+		}
+		const pending = state.pendingDispatch;
 		const unresolved = async (reason: string, extra: Record<string, unknown> = {}) => {
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
@@ -480,22 +586,37 @@ export class RuntimeOwner {
 		if (reconciled.status === "unsupported") return await unresolved("host-unsupported");
 		if (reconciled.status === "unknown") return await unresolved("host-outcome-unknown");
 		if (reconciled.status === "admitted" || reconciled.status === "accepted" || reconciled.status === "in_flight") {
+			let changed = false;
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				const target = current.pendingDispatch;
-				if (!target) return;
+				if (!target) return false;
+				const blockers = removeDispatchBlockers(current.blockers);
+				let nextLifecycle = current.lifecycle;
+				if (
+					current.lifecycle === "started" ||
+					current.lifecycle === "new" ||
+					(current.lifecycle === "blocked" && blockers.length === 0)
+				)
+					nextLifecycle = reconciled.status === "in_flight" ? "observing" : "submitted";
+				const needsUpdate =
+					target.phase !== "acknowledged" ||
+					target.commandId !== reconciled.commandId ||
+					(reconciled.turnId !== undefined && target.turnId !== reconciled.turnId) ||
+					current.blockers.length !== blockers.length ||
+					nextLifecycle !== current.lifecycle;
+				if (!needsUpdate) return false;
 				target.phase = "acknowledged";
 				target.commandId = reconciled.commandId;
 				if (reconciled.turnId !== undefined) target.turnId = reconciled.turnId;
 				target.updatedAt = this.#nowIso();
-				current.blockers = removeDispatchBlockers(current.blockers);
-				if (
-					current.lifecycle === "started" ||
-					current.lifecycle === "new" ||
-					(current.lifecycle === "blocked" && current.blockers.length === 0)
-				)
-					current.lifecycle = reconciled.status === "in_flight" ? "observing" : "submitted";
+				current.blockers = blockers;
+				current.lifecycle = nextLifecycle;
+				changed = true;
+				return true;
 			});
+			if (reconciled.status === "admitted") this.#scheduleAdmissionReconcile();
 			await this.#drainBufferedTerminalFrames(reconciled.commandId);
+			if (!changed) return null;
 			return {
 				severity: "info",
 				kind: "dispatch_reconciled",
@@ -566,7 +687,10 @@ export class RuntimeOwner {
 				const latest = await readSessionState(this.#opts.root, this.#opts.sessionId);
 				if (!latest) throw new Error(`session_not_found:${this.#opts.sessionId}`);
 				const current = reconcileLiveOwnerState(latest);
-				if (current.reconciled) await this.#framePersistence.writeSessionState(this.#opts.root, current.state);
+				if (current.reconciled) {
+					current.state.schemaVersion = SESSION_SCHEMA_VERSION;
+					await this.#framePersistence.writeSessionState(this.#opts.root, current.state);
+				}
 				return current.state;
 			});
 		return state;
@@ -636,17 +760,24 @@ export class RuntimeOwner {
 				if (typeof commandId !== "string" || commandId !== pending.commandId) return;
 				// agent_failed is a diagnostic; the invocation remains active until agent_end.
 				if (mapped.kind === "rpc_agent_completed") {
+					const failedOutcome = mapped.evidence.outcomeKind === "failed";
 					await this.#withLifecycleMutation(async () => {
 						const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
 						if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
 						delete current.pendingDispatch;
-						current.blockers = removeDispatchBlockers(current.blockers);
-						if (
-							current.lifecycle !== "completed" &&
-							current.lifecycle !== "retired" &&
-							current.lifecycle !== "finalizing"
-						)
-							current.lifecycle = "finalizing";
+						if (failedOutcome) {
+							current.blockers = addBlockers(removeDispatchBlockers(current.blockers), [PROMPT_FAILED_BLOCKER]);
+							if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
+						} else {
+							current.blockers = removeDispatchBlockers(current.blockers);
+							if (
+								current.lifecycle !== "completed" &&
+								current.lifecycle !== "retired" &&
+								current.lifecycle !== "finalizing"
+							)
+								current.lifecycle = "finalizing";
+						}
+						current.schemaVersion = SESSION_SCHEMA_VERSION;
 						current.updatedAt = this.#nowIso();
 						await this.#framePersistence.writeSessionState(this.#opts.root, current);
 					});
@@ -659,6 +790,7 @@ export class RuntimeOwner {
 				state.lifecycle !== "finalizing"
 			) {
 				state.lifecycle = "finalizing";
+				state.schemaVersion = SESSION_SCHEMA_VERSION;
 				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 				await this.#framePersistence.writeSessionState(this.#opts.root, state);
 			}
@@ -761,6 +893,7 @@ export class RuntimeOwner {
 	#submitGateReason(state: SessionState, rpcState: SessionStateSnapshot | null): string | null {
 		const recoveryFence = this.#recoveryFence(state);
 		if (recoveryFence) return recoveryFence;
+		if (this.#finalizationInProgress) return FINALIZE_IN_PROGRESS_REASON;
 		if (this.#opts.transport.supportsPromptCorrelation?.() === false) return DISPATCH_UNSUPPORTED_REASON;
 		const rpcReason = rpcState
 			? rpcState.isStreaming || rpcState.steeringQueueDepth > 0 || rpcState.followupQueueDepth > 0
@@ -855,9 +988,17 @@ export class RuntimeOwner {
 				return { state, persisted: false };
 			}
 			if (state.lifecycle === "completed") return { state, persisted: lifecycle === "completed" };
+			if (
+				lifecycle === "completed" &&
+				this.#finalizationInProgress &&
+				(state.pendingDispatch || this.#recoveryFence(state) !== null)
+			) {
+				return { state, persisted: false };
+			}
 			state.lifecycle = lifecycle;
 			if (lifecycle === "completed" || lifecycle === "retired") delete state.pendingDispatch;
 			if (blockers) state.blockers = blockers;
+			state.schemaVersion = SESSION_SCHEMA_VERSION;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
 			return { state, persisted: true };
@@ -1129,6 +1270,7 @@ export class RuntimeOwner {
 		if (vanishReceiptId) {
 			state.blockers = state.blockers.filter(blocker => !isOwnerVanishedBlocker(blocker));
 			state.lifecycle = state.blockers.length === 0 ? "observing" : state.lifecycle;
+			state.schemaVersion = SESSION_SCHEMA_VERSION;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
 		}
@@ -1197,7 +1339,35 @@ export class RuntimeOwner {
 	}
 
 	async #finalizeOwned(input: Record<string, unknown>, signal: AbortSignal): Promise<PrimitiveResponse> {
-		const state = await this.#loadState();
+		const claim = await this.#withLifecycleMutation(async () => {
+			const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+			if (!current) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+			if (this.#finalizationInProgress) return { state: current, rejected: FINALIZE_IN_PROGRESS_REASON };
+			const fence = this.#recoveryFence(current);
+			if (fence) return { state: current, rejected: fence };
+			this.#finalizationInProgress = true;
+			return { state: current, rejected: null };
+		});
+		if (claim.rejected) {
+			return this.#response(
+				claim.state,
+				{ accepted: false, submitted: false, reason: claim.rejected },
+				false,
+				claim.rejected,
+			);
+		}
+		try {
+			return await this.#finalizeClaimed(input, signal, claim.state);
+		} finally {
+			this.#finalizationInProgress = false;
+		}
+	}
+
+	async #finalizeClaimed(
+		input: Record<string, unknown>,
+		signal: AbortSignal,
+		state: SessionState,
+	): Promise<PrimitiveResponse> {
 		const workspace = state.handle.workspace;
 		const checks = this.#finalizeChecksForOwner(this.#finalizeChecks ?? defaultFinalizeChecks(workspace), signal);
 		const reviewOnly = state.handle.mode === "review";
@@ -1262,9 +1432,10 @@ export class RuntimeOwner {
 				await this.#withLifecycleMutation(async () => {
 					const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 					if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+					if (this.#finalizationInProgress) throw new DispatchGateError(FINALIZE_IN_PROGRESS_REASON);
 					const fence = this.#recoveryFence(state);
-					if (fence) throw new Error(fence);
-					if (isTerminal(state.lifecycle)) throw new Error(`lifecycle-terminal:${state.lifecycle}`);
+					if (fence) throw new DispatchGateError(fence);
+					if (isTerminal(state.lifecycle)) throw new DispatchGateError(`lifecycle-terminal:${state.lifecycle}`);
 					const now = this.#nowIso();
 					state.pendingDispatch = {
 						clientRef,
@@ -1274,6 +1445,7 @@ export class RuntimeOwner {
 						createdAt: now,
 						updatedAt: now,
 					};
+					state.schemaVersion = SESSION_SCHEMA_VERSION;
 					await this.#framePersistence.writeSessionState(this.#opts.root, state);
 				});
 				onIntent?.(clientRef);
@@ -1318,6 +1490,14 @@ export class RuntimeOwner {
 				{ accepted: false, submitted: false, reason: lifecycleGate },
 				false,
 				lifecycleGate,
+			);
+		}
+		if (this.#finalizationInProgress) {
+			return this.#response(
+				state,
+				{ accepted: false, submitted: false, reason: FINALIZE_IN_PROGRESS_REASON },
+				false,
+				FINALIZE_IN_PROGRESS_REASON,
 			);
 		}
 		if (this.#opts.transport.supportsPromptCorrelation?.() === false) {
@@ -1375,6 +1555,14 @@ export class RuntimeOwner {
 					DISPATCH_UNKNOWN_BLOCKER,
 				);
 			}
+			if (error instanceof DispatchGateError) {
+				return this.#response(
+					latest,
+					{ accepted: false, submitted: false, reason: error.reason },
+					false,
+					error.reason,
+				);
+			}
 			throw error;
 		}
 		if (result.accepted) {
@@ -1387,6 +1575,7 @@ export class RuntimeOwner {
 					current.lifecycle !== "finalizing"
 				) {
 					current.lifecycle = "observing";
+					current.schemaVersion = SESSION_SCHEMA_VERSION;
 					current.updatedAt = this.#nowIso();
 					await this.#framePersistence.writeSessionState(this.#opts.root, current);
 				}
@@ -1492,6 +1681,7 @@ export class RuntimeOwner {
 			const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
 			if (!current) throw new Error(`session_not_found:${this.#opts.sessionId}`);
 			current.lifecycle = "retired";
+			current.schemaVersion = SESSION_SCHEMA_VERSION;
 			current.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, current);
 			return current;
@@ -1588,6 +1778,7 @@ export class RuntimeOwner {
 		// requests before transport/endpoint teardown can surrender the owner lease.
 		await this.#stopActiveValidationWork();
 		await this.#joinRetirementSensitiveWork();
+		this.#clearAdmissionRetryTimer();
 		const unsubscribe = this.#unsubscribeFrames;
 		if (unsubscribe) {
 			try {
