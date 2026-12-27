@@ -2,11 +2,11 @@ import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
+import { hasStrictSessionSchema } from "../session/internal/bounded-transcript";
 import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
 import {
 	buildSessionContext,
 	type FileEntry,
-	hasStrictSessionSchema,
 	migrateSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type SessionEntry,

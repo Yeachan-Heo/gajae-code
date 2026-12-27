@@ -9,6 +9,7 @@ import {
 	closeModelCache,
 	Effort,
 	getSupportedEfforts,
+	type Message,
 	type Model,
 	type ModelRefreshStrategy,
 	readModelCache,
@@ -22,6 +23,7 @@ import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/c
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
+import type { ForkContextSeed } from "../src/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/session/auth-storage";
 import {
 	formatModelOnboardingGuidance,
@@ -42,10 +44,13 @@ import {
 	redactSecret,
 	reloadAndRefreshDiscoveryCatalog,
 	validateModelApi,
+	validateModelContextWindow,
 	validateModelInput,
+	validateModelMaxTokens,
 	validateModelReasoningEfforts,
 } from "../src/setup/provider-onboarding";
 import { formatUnknownBuiltinSlashCommandDiagnostic } from "../src/slash-commands/builtin-registry";
+import { trimForkContextSeedForModel } from "../src/task/executor";
 
 let tempRoot: string | undefined;
 const originalAgentDir = getAgentDir();
@@ -1034,6 +1039,86 @@ describe("provider onboarding setup core", () => {
 		expect(result.modelIds).toEqual(seeded);
 		expect(provider?.models?.map(model => model.id)).toEqual(seeded);
 		expect(findProviderPreset("hopscotch-labs")?.id).toBe("hopscotch");
+	});
+
+	it("adds DropRouter with seeded text models and their listed context and output limits", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "droprouter", modelsPath });
+		const seeded = ["deepseek-v4.1-flash", "glm-5.4", "kimi-k3.1-pro"];
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { discovery?: unknown; models?: unknown }>;
+		};
+		const provider = parsed.providers?.droprouter;
+
+		expect(result.providerId).toBe("droprouter");
+		expect(result.presetName).toBe("DropRouter");
+		expect(provider).toMatchObject({
+			baseUrl: "https://droprouter.com/v1",
+			api: "openai-completions",
+			apiKeyEnv: "DROPROUTER_API_KEY",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(result.modelIds).toEqual(seeded);
+		expect(provider?.models).toEqual(
+			seeded.map(id => ({ id, input: ["text"], contextWindow: 128_000, maxTokens: 32_768 })),
+		);
+		expect(findProviderPreset("drop-router")?.id).toBe("droprouter");
+
+		// The bundled references advertise larger windows and output caps; the gateway limits must win.
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("droprouter", "test-key");
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			const message: Message = {
+				role: "user",
+				content: [{ type: "text", text: "parent context" }],
+				attribution: "user",
+				timestamp: 1,
+			};
+			const seed: ForkContextSeed = {
+				messages: [message],
+				agentMessages: [message],
+				metadata: {
+					sourceSessionId: "parent-session",
+					parentMessageCount: 1,
+					includedMessages: 1,
+					skippedMessages: 0,
+					approximateTokens: 1,
+					maxMessages: 50,
+					maxTokens: 10_000,
+					skippedReasons: {},
+				},
+			};
+			for (const id of seeded) {
+				const model = registry.find("droprouter", id);
+				expect(model).toMatchObject({ contextWindow: 128_000, maxTokens: 32_768, input: ["text"] });
+				// The task-fork child ceiling must retain inherited messages at this preset's 128K window.
+				const trimmed = trimForkContextSeedForModel(seed, model);
+				expect(trimmed.messages).toHaveLength(1);
+				expect(trimmed.metadata.maxTokens).toBeGreaterThan(0);
+				expect(trimmed.metadata.skippedReasons["child-context-ceiling"]).toBeUndefined();
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
+	it("rejects preset context windows for unknown models or invalid sizes", () => {
+		expect(() => validateModelContextWindow({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
+		for (const value of [0, -1, 1.5, Number.NaN]) {
+			expect(() => validateModelContextWindow({ model: value }, ["model"], "example")).toThrow(
+				"invalid modelContextWindow",
+			);
+		}
+	});
+
+	it("rejects preset output caps for unknown models or invalid sizes", () => {
+		expect(() => validateModelMaxTokens({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
+		for (const value of [0, -1, 1.5, Number.NaN]) {
+			expect(() => validateModelMaxTokens({ model: value }, ["model"], "example")).toThrow("invalid modelMaxTokens");
+		}
 	});
 
 	it("rejects cached mixed rows from a generic models list when switching to Kunavo offline", async () => {
@@ -3011,6 +3096,150 @@ describe("provider onboarding precommit cancellation", () => {
 				"sk-new-secret",
 			);
 			expect(await authStorage.peekApiKey(providerId, { baseUrl: move.baseUrl })).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("tells broker-backed sessions to use a different provider id instead of local logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "broker-move";
+		const oldBase = "https://old.broker-move.example/v1";
+		const newBase = "https://new.broker-move.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		const brokerStore = {
+			snapshotBacked: true,
+			exportSnapshot: () => ({ generation: 1, generatedAt: Date.now(), credentials: [] }),
+			set: async () => undefined,
+			remove: async () => undefined,
+			disableCredentialById: () => false,
+			reload: async () => undefined,
+		};
+		const failure = await addApiCompatibleProvider({
+			compatibility: "openai",
+			providerId,
+			baseUrl: newBase,
+			apiKey: "sk-new-secret",
+			models: ["new-model"],
+			modelsPath,
+			force: true,
+			authStorage: brokerStore,
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		const message = failure instanceof Error ? failure.message : String(failure);
+		expect(message).toContain("across origins");
+		expect(message).toContain("Use a different provider id for the new address");
+		expect(message).not.toContain("gjc accounts logout");
+		expect(message).not.toContain("auth-broker logout");
+		expect(await Bun.file(modelsPath).text()).toContain(oldBase);
+	});
+
+	it("tailors cross-origin refusal guidance to a runtime key instead of suggesting logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "runtime-move";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["old-model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.runtime.example/v1", apiKeyEnv: "OLD_KEY" });
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			authStorage.setRuntimeApiKey(providerId, "sk-runtime");
+			const failure = await addApiCompatibleProvider({
+				...setup,
+				baseUrl: "https://new.runtime.example/v1",
+				apiKey: "sk-new",
+				force: true,
+				authStorage,
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const message = failure instanceof Error ? failure.message : String(failure);
+			expect(message).toContain("across origins");
+			expect(message).toContain("runtime API key override");
+			expect(message).not.toContain("gjc accounts logout");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("pins legacy stored credentials to the old origin before a confirmed move", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "legacy-move";
+		const oldBase = "https://old.legacy.example/v1";
+		const newBase = "https://new.legacy.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			// Simulate a legacy row saved before origin bindings existed.
+			await authStorage.set(providerId, { type: "api_key", key: "sk-legacy" });
+			// A crash/failed rename after the credential fence must leave the old key bound
+			// to the old endpoint, never usable at the new one.
+			const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+				throw new Error("simulated crash after binding");
+			});
+			try {
+				await expect(
+					addApiCompatibleProvider({
+						compatibility: "openai",
+						providerId,
+						baseUrl: newBase,
+						keepStoredKey: true,
+						models: ["new-model"],
+						modelsPath,
+						force: true,
+						authStorage,
+						refuseOverSignIn: true,
+						beforeCommit: async () => undefined,
+						commit: renameFn => renameFn(),
+					}),
+				).rejects.toThrow("simulated crash");
+			} finally {
+				renameSpy.mockRestore();
+			}
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(
+				authStorage.exportSnapshot().credentials.find(row => row.provider === providerId)?.credential.origin,
+			).toBe("https://old.legacy.example");
+			// A successful move with no new key keeps the binding on the old endpoint only.
+			await addApiCompatibleProvider({
+				compatibility: "openai",
+				providerId,
+				baseUrl: newBase,
+				keepStoredKey: true,
+				models: ["new-model"],
+				modelsPath,
+				force: true,
+				authStorage,
+				refuseOverSignIn: true,
+				beforeCommit: async () => undefined,
+				commit: renameFn => renameFn(),
+			});
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
 		} finally {
 			authStorage.close();
 		}

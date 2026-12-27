@@ -599,6 +599,169 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		clientStorage.close();
 	});
 
+	test("legacy origin binding runs on the broker and preserves a concurrent credential added after the snapshot", async () => {
+		const provider = "legacy-broker-origin";
+		const oldBase = "https://old.broker.example/v1";
+		const oldOrigin = "https://old.broker.example";
+		const peerOrigin = "https://peer.broker.example";
+		serverStore!.saveApiKey(provider, "legacy-unbound");
+		await serverStorage!.reload();
+
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+			streamSnapshots: false,
+		});
+		const clientStorage = new AuthStorage(remoteStore);
+		await clientStorage.reload();
+
+		// Another client adds a credential after this client's snapshot was captured.
+		const peerClient = new AuthBrokerClient({ url: handle!.url, token });
+		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-concurrent", origin: peerOrigin });
+		const replace = vi.spyOn(brokerClient, "replaceCredentials");
+
+		expect(await clientStorage.bindUnboundCredentialsToOrigin(provider, oldBase)).toBe(1);
+		expect(replace).not.toHaveBeenCalled();
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+			{ type: "api_key", key: "peer-concurrent", origin: peerOrigin },
+		]);
+		expect(
+			clientStorage
+				.exportSnapshot()
+				.credentials.filter(row => row.provider === provider)
+				.map(row => row.credential),
+		).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+			{ type: "api_key", key: "peer-concurrent", origin: peerOrigin },
+		]);
+		// A second pass binds nothing and leaves the concurrent row alone.
+		expect(await clientStorage.bindUnboundCredentialsToOrigin(provider, oldBase)).toBe(0);
+		expect(replace).not.toHaveBeenCalled();
+		clientStorage.close();
+		remoteStore.close();
+	});
+
+	test("origin transition guard rejects concurrent originless broker uploads until released", async () => {
+		const provider = "guarded-broker-origin";
+		const oldBase = "https://old.guarded.example/v1";
+		const oldOrigin = "https://old.guarded.example";
+		serverStore!.saveApiKey(provider, "legacy-unbound");
+		await serverStorage!.reload();
+
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+			streamSnapshots: false,
+		});
+		const clientStorage = new AuthStorage(remoteStore);
+		await clientStorage.reload();
+		const peerClient = new AuthBrokerClient({ url: handle!.url, token });
+
+		const transition = await clientStorage.beginCredentialOriginTransition(provider, oldBase);
+		expect(transition.bound).toBe(1);
+		await expect(peerClient.uploadCredential(provider, { type: "api_key", key: "peer-race" })).rejects.toMatchObject({
+			status: 409,
+		});
+		await transition.verify();
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+		]);
+		await transition.release();
+		await expect(peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after" })).rejects.toMatchObject(
+			{
+				status: 400,
+			},
+		);
+		const newOrigin = "https://new.guarded.example";
+		await peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after", origin: newOrigin });
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+			{ type: "api_key", key: "peer-after", origin: newOrigin },
+		]);
+		clientStorage.close();
+		remoteStore.close();
+	});
+
+	test("origin transition releases the broker guard when the initial snapshot refresh fails", async () => {
+		const provider = "guard-refresh-failure";
+		const oldBase = "https://old.guard-failure.example/v1";
+		const oldOrigin = "https://old.guard-failure.example";
+		serverStore!.saveApiKey(provider, "legacy-unbound");
+		await serverStorage!.reload();
+
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+			streamSnapshots: false,
+		});
+		const clientStorage = new AuthStorage(remoteStore);
+		await clientStorage.reload();
+		const peerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const refresh = vi
+			.spyOn(remoteStore, "refreshSnapshot")
+			.mockRejectedValueOnce(new Error("snapshot refresh failed"));
+
+		await expect(clientStorage.beginCredentialOriginTransition(provider, oldBase)).rejects.toThrow(
+			"snapshot refresh failed",
+		);
+		refresh.mockRestore();
+		await expect(
+			peerClient.uploadCredential(provider, { type: "api_key", key: "peer-after-refresh-failure" }),
+		).rejects.toMatchObject({ status: 400 });
+		await peerClient.uploadCredential(provider, {
+			type: "api_key",
+			key: "peer-after-refresh-failure",
+			origin: oldOrigin,
+		});
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound", origin: oldOrigin },
+			{ type: "api_key", key: "peer-after-refresh-failure", origin: oldOrigin },
+		]);
+		clientStorage.close();
+		remoteStore.close();
+	});
+
+	test("refuses legacy origin binding on an older broker instead of replacing from the stale snapshot", async () => {
+		const provider = "legacy-old-broker";
+		serverStore!.saveApiKey(provider, "legacy-unbound");
+		await serverStorage!.reload();
+
+		const brokerClient = new AuthBrokerClient({ url: handle!.url, token });
+		const initialResult = await brokerClient.fetchSnapshot();
+		if (initialResult.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: initialResult.snapshot,
+			streamSnapshots: false,
+		});
+		const clientStorage = new AuthStorage(remoteStore);
+		await clientStorage.reload();
+		vi.spyOn(brokerClient, "bindCredentialsToOrigin").mockRejectedValue(
+			new AuthBrokerError("Auth broker request failed: 404 Not Found", { status: 404 }),
+		);
+		const replace = vi.spyOn(brokerClient, "replaceCredentials");
+
+		await expect(
+			clientStorage.bindUnboundCredentialsToOrigin(provider, "https://old.broker.example/v1"),
+		).rejects.toThrow("Upgrade the auth broker to support binding legacy credentials");
+		expect(replace).not.toHaveBeenCalled();
+		expect(serverStore!.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			{ type: "api_key", key: "legacy-unbound" },
+		]);
+		clientStorage.close();
+		remoteStore.close();
+	});
+
 	test("client AuthStorage.remove rejects broker-owned provider deletion", async () => {
 		serverStore!.saveApiKey("kagi", "k1");
 		await serverStorage!.reload();
