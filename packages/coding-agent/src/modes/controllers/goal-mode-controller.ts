@@ -323,34 +323,39 @@ export class GoalModeController {
 		sessionContext: SessionContext,
 		options?: { recoveryHydration?: boolean },
 	): Promise<boolean> {
+		const session = this.ctx.session;
+		const sessionId = this.ctx.sessionManager.getSessionId();
+		const cwd = this.ctx.sessionManager.getCwd();
 		const recoveryHydration = options?.recoveryHydration === true;
 		const savedGoal = normalizeGoal(sessionContext.modeData?.goal) ?? undefined;
-		if (await this.ctx.session.isGoalRunCancelled({ goal: savedGoal })) {
+		const cancelled = await session.isGoalRunCancelled({ goal: savedGoal });
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		if (cancelled) {
 			this.cancelContinuation();
 			if (sessionContext.mode !== "goal" && sessionContext.mode !== "goal_paused") return false;
 			this.#enabled = false;
 			this.#paused = false;
-			if (!(await this.ctx.session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal }))) {
+			const confirmedCancelled = await session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal });
+			if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+			if (!confirmedCancelled) {
 				const goal = savedGoal;
 				if (goal && (goal.status === "active" || goal.status === "paused")) {
-					await this.ctx.session.setGoalModeState({ enabled: false, mode: "active", goal });
+					await session.setGoalModeState({ enabled: false, mode: "active", goal });
 				}
+				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 				this.ctx.showWarning(
 					"Automatic continuation held. Confirm /goal drop --force interactively to abandon the goal.",
 				);
 			}
 			return true;
 		}
-		const goalEnabled = this.ctx.session.settings.get("goal.enabled");
+		const goalEnabled = session.settings.get("goal.enabled");
 		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {
 			if (recoveryHydration) return false;
-			this.ctx.session.appendModeChangeInBackground("none");
+			session.appendModeChangeInBackground("none");
 			return true;
 		}
 		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
-			const session = this.ctx.session;
-			const sessionId = this.ctx.sessionManager.getSessionId();
-			const cwd = this.ctx.sessionManager.getCwd();
 			const goal = normalizeGoal(sessionContext.modeData?.goal) ?? undefined;
 			if (!goal) {
 				if (recoveryHydration) throw new Error("Recovery hydration rejected an invalid persisted goal state.");
@@ -359,6 +364,7 @@ export class GoalModeController {
 			}
 			const inherited = isInheritedUltragoalGoal(goal, sessionId);
 			await session.setGoalModeState({ enabled: sessionContext.mode === "goal", mode: "active", goal });
+			if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 			if (recoveryHydration) {
 				this.#enabled = sessionContext.mode === "goal" && !inherited;
 				this.#paused = sessionContext.mode === "goal_paused" || inherited;
@@ -373,12 +379,18 @@ export class GoalModeController {
 				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 				this.#clearRestoredState();
 				const currentState = session.getGoalModeState();
+				const confirmedCancelled =
+					!currentState?.goal || (currentState.goal.status !== "active" && currentState.goal.status !== "paused")
+						? true
+						: await session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal });
+				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 				if (
+					!confirmedCancelled &&
 					currentState?.goal &&
-					(currentState.goal.status === "active" || currentState.goal.status === "paused") &&
-					!(await session.isGoalRunCancelled({ confirmedOnly: true, goal: savedGoal }))
+					(currentState.goal.status === "active" || currentState.goal.status === "paused")
 				) {
 					await session.setGoalModeState({ enabled: false, mode: "active", goal: currentState.goal });
+					if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 					this.ctx.showWarning(
 						"Automatic continuation held. Confirm /goal drop --force interactively to abandon the goal.",
 					);
@@ -417,11 +429,12 @@ export class GoalModeController {
 			return true;
 		}
 		if (recoveryHydration) return false;
-		if (this.ctx.session.isExplicitEmptyToolSelection()) return false;
-		const pendingGoal = goalEnabled
-			? await consumePendingGoalModeRequest(this.ctx.sessionManager.getCwd(), this.ctx.sessionManager.getSessionId())
-			: null;
-		if (!pendingGoal || (await this.ctx.session.isGoalRunCancelled())) return false;
+		if (session.isExplicitEmptyToolSelection()) return false;
+		const pendingGoal = goalEnabled ? await consumePendingGoalModeRequest(cwd, sessionId) : null;
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		if (!pendingGoal) return false;
+		const pendingCancelled = await session.isGoalRunCancelled();
+		if (!this.#isSameLogicalSession(session, sessionId, cwd) || pendingCancelled) return false;
 		await this.enter({ objective: pendingGoal.objective, provenance: pendingGoal.provenance, silent: true });
 		this.scheduleContinuation();
 		return true;

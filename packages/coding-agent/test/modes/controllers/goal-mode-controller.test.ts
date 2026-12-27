@@ -214,6 +214,7 @@ describe("GoalModeController", () => {
 	function restoreSessionMock(options: {
 		goal: Goal;
 		onThreadResumed: () => Promise<{ goal: Goal; enabled: boolean }>;
+		isGoalRunCancelled?: (args?: { confirmedOnly?: boolean; goal?: Goal }) => Promise<boolean>;
 		explicitEmptyTools?: boolean;
 		setActiveToolsByName?: () => Promise<void>;
 	}): AgentSession {
@@ -226,7 +227,7 @@ describe("GoalModeController", () => {
 					return undefined;
 				},
 			},
-			isGoalRunCancelled: async () => false,
+			isGoalRunCancelled: options.isGoalRunCancelled ?? (async () => false),
 			setGoalModeState: async (next: GoalModeState) => {
 				state = next;
 			},
@@ -271,6 +272,43 @@ describe("GoalModeController", () => {
 		});
 		return { controller, gate };
 	}
+
+	test("a restore pending on the initial cancellation check cannot overwrite a successor goal", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const checkEntered = Promise.withResolvers<void>();
+		const checkRelease = Promise.withResolvers<boolean>();
+		const sessionA = restoreSessionMock({
+			goal: goalA,
+			isGoalRunCancelled: async () => {
+				checkEntered.resolve();
+				return checkRelease.promise;
+			},
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+		});
+		const sessionB = restoreSessionMock({
+			goal: goalB,
+			onThreadResumed: async () => ({ goal: goalB, enabled: true }),
+		});
+		let active = "a";
+		const { controller, gate } = restoreHarness(
+			() => (active === "a" ? sessionA : sessionB),
+			() => active,
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await checkEntered.promise;
+		active = "b";
+		expect(await controller.restoreFromSession(restoreContext(goalB))).toBe(true);
+		expect(controller.enabled).toBe(true);
+		expect(sessionB.getGoalModeState()?.goal.id).toBe("goal-b");
+
+		checkRelease.resolve(false);
+		expect(await stale).toBe(false);
+		expect(controller.enabled).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+		expect(sessionB.getGoalModeState()?.goal.id).toBe("goal-b");
+	});
 
 	test("a stale restore cannot clear a successor session's restored goal state", async () => {
 		const goalA = restoreGoal("goal-a", "First");
