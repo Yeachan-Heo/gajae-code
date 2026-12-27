@@ -1505,9 +1505,6 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 				if (options?.signal?.aborted) throw cursorAbortError(options.signal);
 				return finalize;
 			};
-			// Refuse a stale send before opening a proxy tunnel or direct HTTP/2 session.
-			let finalizeProviderSend = await dispatchProviderSend();
-			remainingFirstEventTimeoutMs = assertFirstEventBudget();
 
 			// Cursor owns the first-event watchdog, so its budget starts before
 			// history/blob/protobuf serialization. Synchronous setup cannot be
@@ -1611,14 +1608,14 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 
 			options?.onStreamCreated?.();
 			if (options?.signal?.aborted) throw cursorAbortError(options.signal);
-			if (options?.onProviderDispatch) {
-				finalizeProviderSend = await dispatchProviderSend();
-				if (h2Settled) {
-					await h2Completion.promise;
-					return;
-				}
-				assertFirstEventBudget();
+			// Invoke the public dispatch hook once at the actual HTTP handoff (after
+			// connection setup), then run its synchronous finalizer before the request.
+			const finalizeProviderSend = await dispatchProviderSend();
+			if (h2Settled) {
+				await h2Completion.promise;
+				return;
 			}
+			assertFirstEventBudget();
 			finalizeProviderDispatch(finalizeProviderSend);
 			h2Request = h2Client.request(requestHeaders);
 			const writer = h2Request as CursorRequestWriter;

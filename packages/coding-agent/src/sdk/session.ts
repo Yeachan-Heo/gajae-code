@@ -7039,6 +7039,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						streamModel,
 						credentialScope,
 						credentialSnapshot,
+						providerOptions.signal ?? streamOptions?.signal,
 					);
 					const onProviderDispatch = composeProviderDispatchCallbacks(
 						providerOptions.onProviderDispatch,

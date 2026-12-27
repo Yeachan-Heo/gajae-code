@@ -43,6 +43,36 @@ export async function resolveProviderSendCredential<T>(
 	return { value, credentialSnapshot: snapshot };
 }
 
+function providerSendAbortReason(signal: AbortSignal): unknown {
+	return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+/** Settle a pending commit wait promptly when the request is cancelled, preserving its abort reason. */
+function awaitPendingSavedModelCommit(pending: Promise<void>, signal: AbortSignal | undefined): Promise<void> {
+	if (!signal) return pending;
+	if (signal.aborted) {
+		void pending.catch(() => {});
+		return Promise.reject(providerSendAbortReason(signal));
+	}
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => {
+			signal.removeEventListener("abort", onAbort);
+			reject(providerSendAbortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		pending.then(
+			() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve();
+			},
+			error => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
 /**
  * Build the per-send freshness guard for a captured model handle. Catalog-owned rows must still
  * resolve to an equivalent row for the same provider/id after any pending saved-model commit
@@ -55,6 +85,7 @@ export function createProviderSendFreshness(
 	model: Model<Api>,
 	credentialSessionId: string | undefined,
 	credentialSnapshot?: ProviderSendCredentialSnapshot,
+	signal?: AbortSignal,
 ): ProviderSendFreshness | undefined {
 	if (registry.isCatalogModel?.(model) !== true) return undefined;
 	const credentialCapture = credentialSnapshot ?? {};
@@ -98,12 +129,14 @@ export function createProviderSendFreshness(
 		// Up to three waits or retries; the verdict after the last is final.
 		for (let wait = decide(), attempt = 0; wait; attempt++) {
 			if (attempt === 3) throw new ModelUnavailableError(model);
-			await wait;
+			await awaitPendingSavedModelCommit(wait, signal);
+			if (signal?.aborted) throw providerSendAbortReason(signal);
 			wait = decide();
 		}
 		// Re-check synchronously at transport handoff so a commit queued after the async
 		// check above cannot send the old request while its reload is pending.
 		return () => {
+			if (signal?.aborted) throw providerSendAbortReason(signal);
 			if (decide() !== undefined) throw new ModelUnavailableError(model);
 		};
 	};

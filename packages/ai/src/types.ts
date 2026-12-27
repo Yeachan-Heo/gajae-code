@@ -409,8 +409,11 @@ export type FetchImpl = ((input: string | URL | Request, init?: RequestInit) => 
 };
 
 /**
- * Detached snapshot of one outbound provider HTTP request, handed to
+ * Detached snapshot of one outbound provider request, handed to
  * {@link StreamOptions.onProviderDispatch} immediately before it is sent.
+ * HTTP dispatches carry the wire method, headers, and body; ACP `session/prompt`
+ * dispatches use the provider's ACP base URL, method `PROMPT`, empty headers,
+ * and an omitted body.
  *
  * SENSITIVE: `url` (query included), `headers` (credentials) and `body`
  * (conversation content) must never be logged or persisted. `headers` and
@@ -604,11 +607,12 @@ export interface StreamOptions {
 	 */
 	onStreamCreated?: () => void;
 	/**
-	 * Observe/reject hook invoked immediately before each actual HTTP send of a
-	 * provider request, after every request transform (payload hooks, compression)
-	 * and after provider-local waits such as mutation locks. Every network attempt,
-	 * including SDK and provider retries and adapter-internal corrective resends, is
-	 * observed and awaited.
+	 * Observe/reject hook invoked immediately before each actual provider dispatch:
+	 * an HTTP send after every request transform (payload hooks, compression) and
+	 * provider-local wait such as a mutation lock, or an ACP `session/prompt`
+	 * submission after ACP setup awaits. Every network attempt, including SDK and
+	 * provider retries and adapter-internal corrective resends, is observed and
+	 * awaited.
 	 *
 	 * The hook has no authority to replace the request or the response: the
 	 * dispatch it receives is a detached copy, and mutating it does not change the

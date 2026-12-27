@@ -134,6 +134,11 @@ export async function invokeProviderDispatch(
 	return invokeProviderDispatchAdmission(onProviderDispatch, dispatch);
 }
 
+/** Detached descriptor for one ACP `session/prompt` handoff over stdio. */
+export function acpProviderDispatch(api: Api, url: string): ProviderDispatch {
+	return { api, url, method: "PROMPT", headers: new Headers(), body: undefined };
+}
+
 /**
  * Wraps a fetch implementation so `onProviderDispatch` observes every actual
  * network attempt immediately before it reaches `baseFetch`. A rejected hook

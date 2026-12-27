@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AssistantMessage } from "@gajae-code/ai";
+import type { AssistantMessage, Model } from "@gajae-code/ai";
+import { streamDevinAcp } from "@gajae-code/ai/providers/devin-acp";
 import { hookFetch, markLocalModelRefusal } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { providerFailureFromAgentEnd } from "../src/sdk/host/session-runtime";
@@ -94,6 +95,93 @@ describe("provider send freshness fence", () => {
 		expect(error).toBeInstanceOf(ModelUnavailableError);
 		expect(error).toMatchObject({ code: "model_unavailable", errorKind: "local_dispatch_refusal" });
 		expect(error.message).toContain(`${provider}/${modelId}`);
+	});
+
+	test("interrupts a pending saved-model commit wait when the request is aborted", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const controller = new AbortController();
+		const abortReason = new Error("request cancelled");
+		const freshness = createProviderSendFreshness(registry, model, undefined, undefined, controller.signal)!;
+
+		const gate = Promise.withResolvers<void>();
+		const pendingRefresh = registry.refresh("offline", undefined, gate.promise);
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+
+		let settled = false;
+		const verdict = Promise.resolve(freshness(dispatch)).then(
+			() => {
+				settled = true;
+				return undefined;
+			},
+			(error: unknown) => {
+				settled = true;
+				return error;
+			},
+		);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+
+		controller.abort(abortReason);
+		const error = await verdict;
+		expect(error).toBe(abortReason);
+		expect(settled).toBe(true);
+
+		gate.resolve();
+		await pendingRefresh;
+	});
+
+	test("refuses a catalog-backed Devin ACP prompt when the row changes during ACP setup", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-provider-freshness-acp-"));
+		dirs.push(dir);
+		const modelsPath = path.join(dir, "models.yml");
+		fs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					devin: {
+						baseUrl: "acp://devin-cli",
+						api: "devin-acp",
+						auth: "none",
+						models: [{ id: "adaptive" }],
+					},
+				},
+			}),
+		);
+		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+		authStorages.push(authStorage);
+		const registry = new ModelRegistry(authStorage, modelsPath);
+		await registry.refresh("offline");
+		const model = registry
+			.getAll()
+			.find(candidate => candidate.provider === "devin" && candidate.id === "adaptive") as
+			| Model<"devin-acp">
+			| undefined;
+		expect(model).toBeDefined();
+		expect(registry.isCatalogModel(model!)).toBe(true);
+		const freshness = createProviderSendFreshness(registry, model!, undefined)!;
+		const receipt = path.join(dir, "prompt-receipt.json");
+		const fixture = path.resolve(import.meta.dir, "../../ai/test/fixtures/devin-acp-agent.ts");
+
+		const result = streamDevinAcp(
+			model!,
+			{ messages: [{ role: "user", content: [{ type: "text", text: "hi" }], timestamp: Date.now() }] },
+			{
+				devinAcp: { cliPath: process.execPath, cliArgs: [fixture, "slow-session", receipt] },
+				providerSessionId: "freshness-acp-conversation",
+				onProviderDispatch: freshness,
+			},
+		).result();
+
+		await Bun.sleep(50);
+		fs.writeFileSync(modelsPath, JSON.stringify({ providers: {} }));
+		await registry.refresh("offline");
+
+		const message = await result;
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+		expect(fs.existsSync(receipt)).toBe(false);
 	});
 
 	test("refuses after a failed saved-model commit", async () => {

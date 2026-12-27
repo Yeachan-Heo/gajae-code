@@ -32009,6 +32009,7 @@ export class AgentSession {
 				model,
 				this.credentialSessionId,
 				handoffCredentialSnapshot,
+				handoffSignal,
 			);
 			const handoffText = await generateHandoff(
 				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
@@ -34545,6 +34546,7 @@ export class AgentSession {
 				candidate,
 				this.credentialSessionId,
 				resolved.credentialSnapshot,
+				signal,
 			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
@@ -35146,6 +35148,7 @@ export class AgentSession {
 								candidate,
 								this.credentialSessionId,
 								credentialSnapshot,
+								autoCompactionSignal,
 							);
 							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
 							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
@@ -39307,6 +39310,7 @@ export class AgentSession {
 				model,
 				this.credentialSessionId,
 				credentialSnapshot,
+				args.signal,
 			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
 			const streamOptions = onProviderDispatch ? { ...options, onProviderDispatch } : options;
@@ -39543,6 +39547,7 @@ export class AgentSession {
 				scope.model,
 				this.credentialSessionId,
 				credentialSnapshot,
+				requestSignal,
 			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
 			const scoped = withAcpWorkspace(
@@ -41539,6 +41544,7 @@ export class AgentSession {
 					model,
 					this.credentialSessionId,
 					branchCredentialSnapshot,
+					this.#branchSummaryAbortController.signal,
 				);
 				const result = await generateBranchSummary(entriesToSummarize, {
 					...this.#maintenanceProviderTransport(),

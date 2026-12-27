@@ -17,7 +17,7 @@ const cursorModel: Model<"cursor-agent"> = {
 };
 
 describe("Cursor provider dispatch fence", () => {
-	it("refuses before opening the HTTP/2 session and before the authenticated request", async () => {
+	it("refuses at the authenticated handoff before opening an HTTP/2 request stream", async () => {
 		const server = http2.createServer();
 		let streamCount = 0;
 		server.on("stream", () => {
@@ -59,7 +59,7 @@ describe("Cursor provider dispatch fence", () => {
 		}
 	});
 
-	it("rechecks freshness after connecting and refuses before opening the HTTP/2 stream", async () => {
+	it("invokes the dispatch callback once and runs its finalizer before the HTTP/2 request", async () => {
 		const server = http2.createServer();
 		let streamCount = 0;
 		server.on("stream", () => {
@@ -71,13 +71,13 @@ describe("Cursor provider dispatch fence", () => {
 		await listening.promise;
 		const address = server.address();
 		if (!address || typeof address === "string") throw new Error("Expected TCP server address");
-		const conversationId = `dispatch-recheck-${crypto.randomUUID()}`;
-		let dispatchCalls = 0;
-		const dispatch = vi.fn(async () => {
-			dispatchCalls++;
-			if (dispatchCalls === 2) {
+		const conversationId = `dispatch-finalizer-${crypto.randomUUID()}`;
+		let finalized = 0;
+		const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {
+			return () => {
+				finalized++;
 				throw Object.assign(new Error("Provider configuration changed."), { code: "model_unavailable" });
-			}
+			};
 		});
 
 		try {
@@ -88,7 +88,8 @@ describe("Cursor provider dispatch fence", () => {
 			).result();
 
 			expect(streamCount).toBe(0);
-			expect(dispatch).toHaveBeenCalledTimes(2);
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(finalized).toBe(1);
 			expect(message.stopReason).toBe("error");
 			expect(message.errorKind).toBe("local_dispatch_refusal");
 			expect(message.errorCode).toBe("model_unavailable");
