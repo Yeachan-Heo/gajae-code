@@ -75,6 +75,37 @@ async function exercise(isProcessTerminal: boolean, rebuild: boolean, prefix: st
 	}
 }
 
+describe("streaming across width changes", () => {
+	it("keeps the entire native history contiguous on each streaming frame", async () => {
+		const term = new VirtualTerminal(80, 12, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const chat = new Container();
+		const transcript = rows("history", 40);
+		const pinned = { render: () => footer, invalidate() {} };
+		chat.addChild({ render: () => transcript.slice(), invalidate() {} });
+		tui.addChild(chat);
+		tui.addChild(pinned);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(pinned);
+		tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			term.write("shell\r\n");
+			await term.flush();
+			tui.start();
+			await term.waitForRender();
+			for (const [tick, width] of [40, 40, 80, 80].entries()) {
+				if (width !== term.columns) term.resize(width, term.rows);
+				transcript.push(...rows(`stream-${tick}`, 6));
+				tui.setViewportOutputSource({ identity: "chat", revision: BigInt(tick + 1) });
+				await term.waitForRender();
+				expect(term.getScrollBuffer().map(row => row.trimEnd())).toEqual(["shell", ...transcript, ...footer]);
+			}
+		} finally {
+			tui.stop();
+		}
+	});
+});
+
 describe("live transcript after a rewind", () => {
 	for (const mode of ["overlay", "page before tool", "page during tool"]) {
 		const backed = mode === "overlay";

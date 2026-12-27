@@ -7,6 +7,33 @@ function lines(render: () => string[]): Component {
 }
 
 describe("folding completed output above the pinned composer", () => {
+	it("admits displaced rows when a new revision and a taller editor share a frame", async () => {
+		const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const chat = new Container();
+		const body = Array.from({ length: 30 }, (_, i) => `row-${i}`);
+		const draft = ["status", "editor"];
+		const footer = lines(() => draft.slice());
+		chat.addChild(lines(() => body.slice()));
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			// Keep body height constant so editor growth alone displaces two rows.
+			body[29] = "completed";
+			draft.push("second line", "third line");
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(row => row.trimEnd())).toEqual([...body, ...draft]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("admits a settled reply when tool expansion is requested before its first paint", async () => {
 		const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
 		const tui = new TUI(term);
@@ -74,6 +101,37 @@ describe("folding completed output above the pinned composer", () => {
 					.map(line => line.trimEnd())
 					.filter(Boolean),
 			).toEqual(["question", "answer", "command", ...output.slice(0, 22), "output-51", ...next, "status", "editor"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves repeated and blank rows across a fold above the visible suffix", async () => {
+		const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const chat = new Container();
+		let open = false;
+		const tail = ["before", "same", "", "same", "", "same", "", "same", "", "after", "end", "last"];
+		const footer = lines(() => ["status", "editor"]);
+		chat.addChild(lines(() => (open ? ["command", "detail", "detail", "", ""] : ["command"])));
+		chat.addChild(lines(() => tail));
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			for (open of [true, false]) {
+				tui.requestRender(false, "tools.expansion");
+				await term.waitForRender();
+				expect(term.getScrollBuffer().map(row => row.trimEnd())).toEqual(["command", ...tail, "status", "editor"]);
+			}
+			tail.push("reply");
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(row => row.trimEnd())).toEqual(["command", ...tail, "status", "editor"]);
 		} finally {
 			tui.stop();
 		}
