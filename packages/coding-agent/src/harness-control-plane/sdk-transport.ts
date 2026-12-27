@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { readSdkSessionEndpoint, SdkClient } from "../sdk/client";
+import { SdkClientError, SdkPreparedDispatchError } from "../sdk/client/client";
 import { classifyEndpoint } from "../sdk/client/liveness";
 import { isHarnessLoopbackEndpointUrl } from "./harness-endpoint-url";
-import type { HarnessSessionTransport, SessionStateSnapshot } from "./session-transport";
+import { type HarnessSessionTransport, PromptNotAdmittedError, type SessionStateSnapshot } from "./session-transport";
 
 const DISCOVERY_TIMEOUT_MS = 10_000;
 const DISCOVERY_POLL_MS = 50;
@@ -337,12 +338,24 @@ export async function createSdkSessionTransport(
 			lastLiveStart = undefined;
 			try {
 				const commandId = acceptedPrompt(
-					await client.control("turn.prompt", { text: prompt }, { idempotencyKey: randomUUID() }),
+					// Fail before sending rather than reconnect, so an unsent prompt is never mistaken for a lost reply.
+					await client.control(
+						"turn.prompt",
+						{ text: prompt },
+						{ idempotencyKey: randomUUID(), connectedOnly: true },
+					),
 				);
 				awaitingCommand = commandId;
 				const start = earlyStarts.get(commandId);
 				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
 				return { commandId, ack: true };
+			} catch (error) {
+				if (
+					error instanceof SdkPreparedDispatchError ||
+					(error instanceof SdkClientError && error.admitted === false)
+				)
+					throw new PromptNotAdmittedError(error);
+				throw error;
 			} finally {
 				earlyStarts = undefined;
 			}

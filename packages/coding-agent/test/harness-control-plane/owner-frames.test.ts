@@ -6,7 +6,11 @@ import { ControlServer, callEndpoint } from "../../src/harness-control-plane/con
 import type { FinalizeChecks } from "../../src/harness-control-plane/finalize";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { releaseLease } from "../../src/harness-control-plane/session-lease";
-import type { HarnessSessionTransport, SessionStateSnapshot } from "../../src/harness-control-plane/session-transport";
+import {
+	type HarnessSessionTransport,
+	PromptNotAdmittedError,
+	type SessionStateSnapshot,
+} from "../../src/harness-control-plane/session-transport";
 import * as storage from "../../src/harness-control-plane/storage";
 import {
 	readEvents,
@@ -826,6 +830,44 @@ describe("owner frame -> observability", () => {
 			expect(retry).not.toHaveBeenCalled();
 			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 		});
+	}
+
+	for (const verb of ["submit", "operate"]) {
+		for (const restart of [false, true]) {
+			it(`keeps the session usable after a refused ${verb}${restart ? " and a restart" : ""}`, async () => {
+				const transport = new FrameTransport();
+				let marked: true | undefined;
+				transport.sendPrompt = async () => {
+					marked = (await readSessionState(root, SID))?.promptDispatchPending;
+					throw new PromptNotAdmittedError(new Error("prompt refused"));
+				};
+				owner = finishingOwner(transport);
+				let { socketPath } = await owner.start();
+				const input = { goal: "finish", prompt: "finish", maxIterations: 0 };
+				expect(await callEndpoint(socketPath, { verb, input })).toMatchObject({ ok: false });
+				expect(marked).toBe(true);
+				expect((await readSessionState(root, SID))?.promptDispatchPending).toBeUndefined();
+
+				let next = transport;
+				if (restart) {
+					await owner.stop();
+					next = new FrameTransport();
+					owner = finishingOwner(next);
+					({ socketPath } = await owner.start());
+				}
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({
+					evidence: { observation: { readyForSubmit: true } },
+					nextAllowedActions: expect.arrayContaining(
+						["submit", "recover", "finalize"].map(action => ({ verb: action, available: true })),
+					),
+				});
+				next.sendPrompt = async () => ({ commandId: "retry", ack: true });
+				next.waitForAgentStart = async () => ({ cursor: 1 });
+				expect(await callEndpoint(socketPath, { verb: "submit", input })).toMatchObject({
+					evidence: { accepted: true, commandId: "retry" },
+				});
+			});
+		}
 	}
 
 	it("does not dispatch when the pre-dispatch marker cannot be persisted", async () => {

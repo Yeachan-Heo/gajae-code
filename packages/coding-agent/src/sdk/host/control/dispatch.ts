@@ -796,7 +796,8 @@ export function dispatchControl(
 		dispatchRequest = { ...request, input: identity.input };
 	}
 	const promptError = validateRequiredPromptText(row.sdkId, dispatchRequest.input as ControlInput);
-	if (promptError) return Promise.resolve(failure(request.id, promptError.code, promptError.message));
+	if (promptError)
+		return Promise.resolve(failure(request.id, promptError.code, promptError.message, undefined, undefined, false));
 	if ((row.sdkId === "context.clear" || row.sdkId === "session.delete") && request.confirm !== true)
 		return Promise.resolve(
 			failure(request.id, "invalid_input", "confirm: true is required for this destructive operation."),

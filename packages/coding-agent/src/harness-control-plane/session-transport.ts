@@ -15,9 +15,18 @@ export interface HarnessSessionTransportCloseContext {
 	acknowledgeDirectOwnerStopReentry(): Promise<void>;
 }
 
+/** The prompt definitely did not run: it was refused before admission or never left this process. */
+export class PromptNotAdmittedError extends Error {
+	constructor(cause: Error) {
+		super(cause.message, { cause });
+		this.name = "PromptNotAdmittedError";
+	}
+}
+
 /** SDK-backed transport contract for a live harness session. */
 export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
+	/** Throws PromptNotAdmittedError only with proof that the prompt did not run; any other error leaves it unknown. */
 	sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }>;
 	eventCursor(): number;
 	/** Require a live start strictly after the cursor and, when supplied, an exact command ID match. */

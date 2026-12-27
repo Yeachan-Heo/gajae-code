@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { createSdkSessionTransport, ownedHarnessSessionForTest } from "../../src/harness-control-plane/sdk-transport";
-import { singleFlightAccept } from "../../src/harness-control-plane/session-transport";
+import { PromptNotAdmittedError, singleFlightAccept } from "../../src/harness-control-plane/session-transport";
 import {
 	readEvents,
 	readReceiptIndex,
@@ -14,6 +14,7 @@ import {
 } from "../../src/harness-control-plane/storage";
 import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../../src/harness-control-plane/types";
 import type { SdkClient } from "../../src/sdk/client";
+import { SdkClientError, SdkPreparedDispatchError } from "../../src/sdk/client/client";
 
 type Responses = {
 	metadata: unknown;
@@ -123,6 +124,37 @@ describe("SDK harness transport response validation", () => {
 			result: { commandId: "command-id", accepted: "true" },
 		};
 		await expectInvalidResponse(() => sdkTransport.sendPrompt("hello"));
+	});
+
+	it("reports a prompt as not admitted only when the SDK proves it did not run", async () => {
+		responses = validResponses();
+		let failure!: Error;
+		let options: unknown;
+		const sdkTransport = await transport({
+			...client,
+			control: async (...args: unknown[]) => {
+				options = args[2];
+				throw failure;
+			},
+		});
+		for (const proven of [
+			new SdkClientError("invalid_input", "refused", { admitted: false }),
+			new SdkPreparedDispatchError(new SdkClientError("connection_closed", "not sent")),
+		]) {
+			failure = proven;
+			const error = await sdkTransport.sendPrompt("hello").catch(e => e);
+			expect(error).toBeInstanceOf(PromptNotAdmittedError);
+			expect(error).toMatchObject({ message: proven.message, cause: proven });
+		}
+		expect(options).toMatchObject({ connectedOnly: true });
+		for (const unproven of [
+			new SdkClientError("invalid_input", "refused without a marker", {}),
+			new SdkClientError("uncertain_after_send", "reply lost"),
+			new Error("socket failed"),
+		]) {
+			failure = unproven;
+			expect(await sdkTransport.sendPrompt("hello").catch(e => e)).toBe(unproven);
+		}
 	});
 
 	it("accepts well-formed SDK state and control responses", async () => {

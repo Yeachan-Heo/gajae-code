@@ -58,6 +58,7 @@ import {
 	type AcceptanceResult,
 	type HarnessSessionTransport,
 	type HarnessSessionTransportCloseContext,
+	PromptNotAdmittedError,
 	type SessionStateSnapshot,
 	singleFlightAccept,
 } from "./session-transport";
@@ -463,6 +464,7 @@ export class RuntimeOwner {
 		this.#pendingEnds = ends;
 		let result: AcceptanceResult | undefined;
 		let acknowledged = false;
+		let notAdmitted = false;
 		try {
 			// A prior turn may have finished while operate_started was being recorded.
 			await this.#drainOperateFrames();
@@ -527,6 +529,9 @@ export class RuntimeOwner {
 				},
 			);
 			return result;
+		} catch (error) {
+			notAdmitted = error instanceof PromptNotAdmittedError;
+			throw error;
 		} finally {
 			this.#pendingEnds = undefined;
 			// Enqueue before later frames. Even a failed preflight must deliver
@@ -535,7 +540,8 @@ export class RuntimeOwner {
 				const commandId = await this.#withLifecycleMutation(async () => {
 					const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 					if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return;
-					if (result?.reason === "no-ack" && state.promptDispatchPending) {
+					// Only proof that nothing ran lifts the fence; a timeout or lost reply keeps it.
+					if ((notAdmitted || result?.reason === "no-ack") && state.promptDispatchPending) {
 						delete state.promptDispatchPending;
 						await this.#framePersistence.writeSessionState(this.#opts.root, state);
 						this.#recoveryFence = undefined;
