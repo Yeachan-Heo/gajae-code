@@ -787,8 +787,77 @@ export interface ImageContent {
 	mimeType: string; // e.g., "image/jpeg", "image/png"
 }
 
+/** Local attachment. Only videoId is part of the Responses request. */
+export interface VideoReferenceContent {
+	type: "video";
+	videoId: string;
+	mimeType: string;
+	sourcePath: string;
+	/** Local file identity at attachment time. Required for local decoding, never sent to the provider. */
+	sourceIdentity?: string;
+	/** Private, sampled visual input for Codex Astra only. Never ordinary user images. */
+	codexPreview?:
+		| {
+				durationSeconds: number;
+				width: number;
+				height: number;
+				frames: NonNullable<VideoReadMediaWireOutput["frames"]>;
+		  }
+		| string;
+}
+
+// Responses client media shapes adapted from oh-my-pi (MIT), 180c1f056c8d.
+export interface VideoReadFrameOptions {
+	fps: number;
+	crop?: { x: number; y: number; width: number; height: number } | null;
+	size?: { width: number; height: number } | null;
+}
+
+export interface VideoMetadataToolCallMetadata {
+	type: "video_metadata";
+	providerItemId: string;
+	execution: "client";
+	videoId: string;
+}
+
+export interface VideoReadToolCallMetadata {
+	type: "video_read";
+	providerItemId: string;
+	execution: "client";
+	videoId: string;
+	startSeconds: number;
+	endSeconds: number;
+	modalities: ("frames" | "audio")[];
+	frames?: VideoReadFrameOptions | null;
+	compression?: number | null;
+}
+
+export type ToolCallProviderMetadata = VideoMetadataToolCallMetadata | VideoReadToolCallMetadata;
+
+export interface VideoMetadataWireOutput {
+	duration_seconds: number;
+	width: number;
+	height: number;
+	source_fps?: number | null;
+	has_audio: boolean;
+}
+
+export interface VideoReadMediaWireOutput {
+	frames?: { timestamp_seconds: number; image_url: string }[] | null;
+	audio?: { start_seconds: number; audio_url: string } | null;
+}
+
+export type ToolResultProviderMetadata = (
+	| { type: "video_metadata"; execution: "client"; output: VideoMetadataWireOutput | string }
+	| { type: "video_read"; execution: "client"; output: VideoReadMediaWireOutput | string }
+) & {
+	/** An ordinary Codex function result, not a native Responses item. */
+	codex?: true;
+};
+
 export interface ToolCall {
 	type: "toolCall";
+	providerMetadata?: ToolCallProviderMetadata;
 	id: string;
 	name: string;
 	arguments: Record<string, any>;
@@ -946,6 +1015,7 @@ export type ProviderPayload = OpenAIResponsesHistoryPayload | AnthropicCompactio
 
 export interface UserMessage {
 	role: "user";
+	videoReferences?: VideoReferenceContent[];
 	content: string | (TextContent | ImageContent)[];
 	/** True if the message was injected by the system (e.g., auto-continue). */
 	synthetic?: boolean;
@@ -1073,6 +1143,7 @@ export interface AssistantMessage {
 
 export interface ToolResultMessage<TDetails = any> {
 	role: "toolResult";
+	providerMetadata?: ToolResultProviderMetadata;
 	toolCallId: string;
 	toolName: string;
 	content: (TextContent | ImageContent)[]; // Supports text and images
@@ -1344,6 +1415,8 @@ export interface OpenAICompat extends ToolChoiceCompat {
 	 * Models: gpt-6-astra, gpt-6.1-sol, gpt-6.2-astra, and gpt-6.2-sol.
 	 */
 	supportsUltrafastTier?: boolean;
+	/** Allow client-side video_read only on first-party OpenAI Astra Responses. */
+	supportsVideoRead?: boolean;
 	/**
 	 * Tool names the provider reserves for its own built-ins and refuses to
 	 * accept as custom function declarations. A colliding tool is **dropped**
