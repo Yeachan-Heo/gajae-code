@@ -7758,6 +7758,11 @@ pub(crate) mod platform {
 		retire_or_publish(source, None, expected, std::fs::File::sync_all).map(|_| ())
 	}
 
+	#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+	thread_local! {
+		pub(super) static BEFORE_PUBLICATION_DETACH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+	}
+
 	/// With no destination this is compensation, not publication. In either
 	/// case, detach the verified name before removing it: an unlink at the
 	/// public name could delete a racing writer's replacement.
@@ -7882,6 +7887,10 @@ pub(crate) mod platform {
 				return None;
 			}
 			matches(fd, &staging)?;
+			#[cfg(test)]
+			if let Some(hook) = BEFORE_PUBLICATION_DETACH.take() {
+				hook();
+			}
 			// SAFETY: both directories are retained and the component is live.
 			if unsafe { libc::renameat(fd, staging.as_ptr(), dir, staging.as_ptr()) } != 0 {
 				return None;
@@ -20767,6 +20776,25 @@ mod exact_replace_path_tests {
 			drop(holder);
 			assert_eq!(platform::retire_publication(&source, &expected), Err("identity_mismatch"));
 			assert_eq!(fs::read(&source).unwrap(), b"updated");
+		}
+
+		#[test]
+		fn linked_retirement_excludes_replacement_at_the_detach_boundary() {
+			use std::os::fd::AsRawFd;
+			let (root, source, _, expected) = fixture();
+			let name = source.clone();
+			platform::BEFORE_PUBLICATION_DETACH.set(Some(Box::new(move || {
+				let writer = fs::File::open(&name).unwrap();
+				// SAFETY: a new open of the public name competes for the same inode lock.
+				assert_ne!(
+					unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+					0
+				);
+				assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock);
+			})));
+			platform::retire_publication(&source, &expected).unwrap();
+			assert!(platform::BEFORE_PUBLICATION_DETACH.take().is_none());
+			assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
 		}
 
 		#[test]
