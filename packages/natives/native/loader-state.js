@@ -868,6 +868,11 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 			`Loaded ${candidate} but it lacks required retained rename capability \`RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync\`.`,
 		);
 	}
+	for (const name of ["retireTranscript", "recoverTranscriptRetirements"]) {
+		if (typeof bindings[name] !== "function") {
+			throw new Error(`Loaded ${candidate} but it lacks required transcript retirement capability \`${name}\`.`);
+		}
+	}
 }
 
 function buildHelpMessage(ctx) {

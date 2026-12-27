@@ -220,6 +220,7 @@ import {
 	mayCleanManagedTreeStaging,
 	publicationIdentity,
 	publishManagedFileNoReplace,
+	recoverStagedTranscriptRetirements,
 	removePublishedFileExpected,
 	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
@@ -9403,7 +9404,7 @@ export class SessionManager {
 		return this.#memoryGuardCheckpointBlobs ? this.#residentImageBlobStore : this.#blobStore;
 	}
 
-	#residentCacheProfileAgentDir(): string {
+	#profileAgentDir(): string {
 		return this.destination.kind === "managed"
 			? this.destination.securityContext.profileAgentDir
 			: (explicitProfileAgentDirs.get(this.destination) ?? getAgentDir());
@@ -9421,7 +9422,7 @@ export class SessionManager {
 			this.#residentCacheWin32FallbackCount++;
 			return { store: this.#newCanonicalResidentTextStore(), ownsStore: false };
 		}
-		const cacheRoot = getResidentCacheRootDir(this.#residentCacheProfileAgentDir());
+		const cacheRoot = getResidentCacheRootDir(this.#profileAgentDir());
 		// Not a provisioning failure: retain-and-throw must still commit, with no file to stage.
 		if (!residentTextCacheRootAllowsDisk(cacheRoot)) {
 			this.#residentCacheAdoptFallbackCount++;
@@ -15369,10 +15370,8 @@ export class SessionManager {
 		this.#releaseManagedSidecarCache();
 		// Sweep abandoned pre-namespace sidecars from the resident root. The sweep
 		// only reaps stale owner leases, so the canonical resident store is untouched.
-		void sweepResidentCacheRoot(getResidentCacheRootDir(this.#residentCacheProfileAgentDir()));
-		const instanceDir = openVerifiedResidentCacheInstanceDir(
-			getSidecarCacheRootDir(this.#residentCacheProfileAgentDir()),
-		);
+		void sweepResidentCacheRoot(getResidentCacheRootDir(this.#profileAgentDir()));
+		const instanceDir = openVerifiedResidentCacheInstanceDir(getSidecarCacheRootDir(this.#profileAgentDir()));
 		const cacheParent = path.dirname(instanceDir);
 		let retainedAuthority: native.RecoveryFsRoot | undefined;
 		try {
@@ -26051,6 +26050,11 @@ export class SessionManager {
 			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
 				throw new Error("Staged session attempt already exists");
 		};
+		staged.managedParentStore?.assertBound();
+		staged.managedStagingStore?.assertBound();
+		const profile = this.#profileAgentDir();
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.finalSessionFile));
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.stagedSessionFile));
 		assertTranscriptAbsent();
 		const attempt = await parent.createAttemptStaging(staged.attemptId);
 		try {
@@ -26281,8 +26285,12 @@ export class SessionManager {
 			if (!expected) throw new Error("staged_session_publish_missing");
 			this.#assertDiscardTranscriptAllowed(expected.bytes);
 			if (staged.managedParentStore)
-				staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), expected);
-			else removePublishedFileExpected(staged.finalSessionFile, expected.identity);
+				staged.managedParentStore.removeExpected(
+					path.basename(staged.finalSessionFile),
+					expected,
+					"staged-transcript",
+				);
+			else removePublishedFileExpected(staged.finalSessionFile, expected.identity, this.#profileAgentDir());
 			if (fs.lstatSync(staged.finalSessionFile, { throwIfNoEntry: false }))
 				throw new Error("staged_session_identity_changed");
 		} catch (error) {
@@ -26394,8 +26402,10 @@ export class SessionManager {
 		// A failed move proves non-publication, not continued ownership of the staging name.
 		try {
 			if (!staged.moveSource) this.#removeIssuedTranscript();
-			else if (staged.managedStagingStore) staged.managedStagingStore.removeExpected(stagedName, staged.moveSource);
-			else removePublishedFileExpected(staged.stagedSessionFile, staged.moveSource.identity);
+			else if (staged.managedStagingStore)
+				staged.managedStagingStore.removeExpected(stagedName, staged.moveSource, "staged-transcript");
+			else
+				removePublishedFileExpected(staged.stagedSessionFile, staged.moveSource.identity, this.#profileAgentDir());
 		} catch (error) {
 			// An already absent source completes a failed move's cleanup, but a
 			// missing parent or any other generation/authority error does not.
@@ -26416,8 +26426,8 @@ export class SessionManager {
 		const current = this.#captureIssuedTranscript();
 		if (!current) return;
 		const { managedStagingStore: store, stagedSessionFile: file } = this.#stagedPublication!;
-		if (store) store.removeExpected(path.basename(file), current);
-		else removePublishedFileExpected(file, current.identity);
+		if (store) store.removeExpected(path.basename(file), current, "staged-transcript");
+		else removePublishedFileExpected(file, current.identity, this.#profileAgentDir());
 	}
 
 	#captureIssuedTranscript(): ManagedFileSnapshot | undefined {
@@ -28290,9 +28300,7 @@ export class SessionManager {
 		);
 		manager.#sessionMemoryMode = "enabled";
 		try {
-			const instanceDir = openVerifiedResidentCacheInstanceDir(
-				getSidecarCacheRootDir(manager.#residentCacheProfileAgentDir()),
-			);
+			const instanceDir = openVerifiedResidentCacheInstanceDir(getSidecarCacheRootDir(manager.#profileAgentDir()));
 			manager.#snapshotSidecarStore = EphemeralBlobStore.adoptVerifiedDir(instanceDir);
 			// Adopted instances are outside the resident-cache exit sweep.
 			manager.#snapshotSidecarUnregister = postmortem.register("session-snapshot-sidecars", () =>

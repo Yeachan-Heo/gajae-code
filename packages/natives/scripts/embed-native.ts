@@ -54,6 +54,8 @@ const requiredAddonExports = [
 	"__piNativesPublishOutcomeV3",
 	"publishLinkedFileNoReplace",
 	"publishLinkedFileNoReplaceAsync",
+	"retireTranscript",
+	"recoverTranscriptRetirements",
 ] as const;
 
 export function missingRequiredAddonExports(bindings: Record<string, unknown>): string[] {

@@ -118,6 +118,10 @@ describe("probeWindowsJobMemory", () => {
 				return Promise.resolve();
 			}
 		}
-		validate({ ...linked, RecoveryFsRoot });
+		const retained = { ...linked, RecoveryFsRoot };
+		expect(() => validate(retained)).toThrow("retireTranscript");
+		const retirement = { ...retained, retireTranscript: () => undefined };
+		expect(() => validate(retirement)).toThrow("recoverTranscriptRetirements");
+		validate({ ...retirement, recoverTranscriptRetirements: () => undefined });
 	});
 });

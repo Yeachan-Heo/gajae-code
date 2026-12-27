@@ -6,6 +6,8 @@ const publication = {
 	__piNativesPublishOutcomeV3: () => undefined,
 	publishLinkedFileNoReplace: () => undefined,
 	publishLinkedFileNoReplaceAsync: () => undefined,
+	retireTranscript: () => undefined,
+	recoverTranscriptRetirements: () => undefined,
 	RecoveryFsRoot: class {
 		renameManagedFileNoReplaceAsync() {
 			return Promise.resolve();
@@ -80,6 +82,8 @@ describe("memory-guard native build wiring", () => {
 			"__piNativesPublishOutcomeV3",
 			"publishLinkedFileNoReplace",
 			"publishLinkedFileNoReplaceAsync",
+			"retireTranscript",
+			"recoverTranscriptRetirements",
 			"RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync",
 		]);
 	});
