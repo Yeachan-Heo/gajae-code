@@ -3561,10 +3561,19 @@ export class TUI extends Container {
 			) {
 				this.#writeTerminal("\x1b[H\x1b[0J");
 			}
-			// Inserting a line breaks the soft-wrap chain of a cursor page.
-			const clearRow = pinnedHandoff && this.#needsCursorPage() ? `\x1b[${this.terminal.columns}X` : "\x1b[1L";
-			this.#writeTerminal(`\x1b[${bottomRow};1H${clearRow}`);
-			this.#hardwareCursorRow = this.#viewportTopRow + bottomRow - 1;
+			// Keep a cursor page joined, including the length of its last
+			// fragment on hosts that reflow it. Park at the top so a height
+			// reduction discards the bottom, not a page of old transcript.
+			const cursorPage = pinnedHandoff && (this.#manualPageCells !== undefined || this.#needsCursorPage());
+			let clearRow = "\x1b[1L";
+			if (cursorPage && this.#manualPageCells !== undefined && this.terminal.resizeReflow === "all") {
+				const columns = Math.max(1, this.terminal.columns);
+				clearRow = " ".repeat(1 + ((this.#manualPageCells - 1) % columns));
+			} else if (cursorPage) {
+				clearRow = `\x1b[${this.terminal.columns}X`;
+			}
+			this.#writeTerminal(`\x1b[${bottomRow};1H${clearRow}${cursorPage ? "\x1b[H" : ""}`);
+			this.#hardwareCursorRow = this.#viewportTopRow + (cursorPage ? 0 : bottomRow - 1);
 		} else if (displayedFrameLines > 0) {
 			// The latest logical frame can differ from the last painted frame when a
 			// semantic viewport retains its previous image.
@@ -3588,14 +3597,13 @@ export class TUI extends Container {
 		} catch {
 			this.#markTerminalUnavailable();
 		}
-		// A full, settled conversation is still on the primary screen. Keep
-		// its physical frame so a resize during handoff uses the same reflow
-		// and history mapping as one observed while the TUI was running.
+		// Keep both the physical frame and its history boundary across a
+		// foreground resize. A manual page is not a new transcript: follow
+		// must still map the last committed prefix at its original width.
 		if (
 			pinnedHandoff &&
 			this.#viewportOutputSource &&
 			!this.#liveTailActive &&
-			this.#manualViewportTop === undefined &&
 			!this.overlayStack.length &&
 			!this.#clearOnShrinkReplays()
 		) {
@@ -5560,7 +5568,10 @@ export class TUI extends Container {
 				physical.push({ row, column });
 			}
 		}
-		const first = Math.max(0, physical.length - height);
+		// On resume the repaint scrolls any added screen rows back into
+		// history. Don't count that extra capacity a second time here.
+		const capacity = this.#handoffHeight ? Math.min(oldHeight, height) : height;
+		const first = Math.max(0, physical.length - capacity);
 		const { row, column } = physical[first] ?? { row: top, column: 0 };
 		const prefix = column ? laneText(lines[row], column) : undefined;
 		// A background can wrap after the last glyph of a user message. The
@@ -5797,7 +5808,7 @@ export class TUI extends Container {
 				);
 			const suffixRow = screenRow - transcriptCapacity - noticeRows;
 			return paintManual && screenRow === transcriptCapacity && noticeRows > 0
-				? "New output — type to follow"
+				? truncateToWidth("New output — type to follow", width, Ellipsis.Omit)
 				: paintManual && suffixRow >= 0
 					? (lines[suffixStart + suffixRow] ?? "")
 					: paintManual && lineIndex >= transcriptLineCount
@@ -5927,6 +5938,9 @@ export class TUI extends Container {
 			lines.length,
 			() => {
 				contentWritten = true;
+				// Only the first successful paint owns the growth adjustment,
+				// even when admission requires several scrolling chunks.
+				this.#handoffHeight = 0;
 				this.#ownedTerminalRows = Math.max(this.#ownedTerminalRows, height);
 				this.#hardwareCursorRow = cursorToRow;
 				this.#committedTranscriptRows = committedTranscriptRows;
@@ -6488,6 +6502,16 @@ export class TUI extends Container {
 			// history. Count those in the old coordinates before mapping a fold
 			// or rebuild; never count leading padding or a transient preview.
 			const reviewingHistory = this.#manualViewportTop !== undefined || this.overlayStack.length > 0;
+			if (
+				this.#handoffHeight > height &&
+				this.#manualViewportTop !== undefined &&
+				this.#manualPageCells !== undefined &&
+				this.terminal.resizeReflow === "all"
+			) {
+				// The cursor was parked at the top: the host dropped the last
+				// fragment before rewrapping the remaining full-width rows.
+				this.#manualPageCells = height * frontierPreviousWidth;
+			}
 			// A terminal growing with its cursor at the bottom restores physical
 			// history rows first. Reconcile in old coordinates before width mapping.
 			if (

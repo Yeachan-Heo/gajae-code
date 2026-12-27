@@ -209,6 +209,85 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
+	for (const [profile, paging, height, narrow] of [
+		["all", "reading", 6, 17],
+		["all", "followed", 10, 20],
+		["except-cursor", "reading", 10, 17],
+		["except-cursor", "live", 10, 20],
+		["unknown", "live", 6, 20],
+		["unknown", "reading", 10, 17],
+		["clip", "reading", 6, 17],
+		["clip", "live", 10, 17],
+	] as const) {
+		it(`resumes a ${paging} page after 40×8 → ${narrow}×${height} → 40×8 (${profile})`, async () => {
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = profile === "all" || profile === "except-cursor" ? profile : undefined;
+			}
+			const term = new Host(40, 8, {
+				isProcessTerminal: true,
+				reflowCursorLine: profile === "all",
+				windowsMode: profile === "clip",
+			});
+			const tui = new TUI(term, undefined, { widthSettleMs: 10 });
+			const body = new Container();
+			const text = rows("row", 24).map(line => `${line}:`.padEnd(40, "x"));
+			body.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			const footer = { render: () => ["status", "editor"], invalidate() {} };
+			tui.addChild(body);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(body);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const check = () =>
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.join(""),
+				).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				if (paging !== "live") {
+					expect(tui.scrollViewportPages(-1)).toBe(true);
+					await term.flush();
+					if (paging === "followed") expect(tui.followLiveViewport()).toBe(true);
+				}
+				for (const [cols, lines] of [
+					[narrow, height],
+					[40, 8],
+				] as const) {
+					tui.suspend();
+					await term.flush();
+					term.resize(cols, lines);
+					text.push(`during-${cols}`);
+					tui.setViewportOutputSource({ identity: "chat", revision: BigInt(text.length) });
+					tui.start();
+					await term.waitForRender();
+					expect(tui.manualViewportActive).toBe(paging === "reading");
+					expect(visible(term).some(line => line.includes("editor"))).toBe(true);
+				}
+				if (paging === "reading") {
+					expect(tui.followLiveViewport()).toBe(true);
+					await term.waitForRender();
+				}
+				check();
+				text.push("next");
+				tui.setViewportOutputSource({ identity: "chat", revision: 99n });
+				await term.waitForRender();
+				check();
+				expect(term.getWriteLog().join("")).not.toMatch(/\x1b\[(?:3J|\?1049h)/);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const [manual, resize, reflowCursorLine] of [
 		[false, false, false],
 		[true, false, false],
