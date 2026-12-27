@@ -6693,7 +6693,7 @@ export function restorePreparedArtifactRoot(
 		directory: true,
 	});
 	if (!result.ok && result.code !== "cleanup_pending") throw new Error("durability_failed");
-	if (lock) {
+	if (result.ok && lock) {
 		fsyncManagedParent(quarantine.path);
 		retireSupersededMigrationReceipts(scope, source, lock, quarantine.detachedPath);
 	}

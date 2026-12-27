@@ -104,8 +104,8 @@ async function interruptedArtifactMigration(
 	const source = path.join(legacy, `${id}.jsonl`);
 	const artifacts = source.slice(0, -6);
 	await fs.mkdir(artifacts, { recursive: true });
-	await fs.writeFile(path.join(artifacts, "payload.txt"), "authoritative");
-	await fs.writeFile(source, transcript(id, cwd));
+	await Bun.write(path.join(artifacts, "payload.txt"), "authoritative");
+	await Bun.write(source, transcript(id, cwd));
 	const listed = listManagedCandidates(scope);
 	if (listed.kind !== "complete" || !listed.owned[0]) throw new Error("Missing legacy candidate");
 	const artifactSnapshot = native.snapshotDirectoryTree(artifacts);
@@ -171,7 +171,7 @@ describe("managed session Windows durability", () => {
 		temporaryDirectories.push(root);
 		const binding = path.join(root, "binding.json");
 		const expected = '{"version":2}\n';
-		await fs.writeFile(binding, expected);
+		await Bun.write(binding, expected);
 		const openSync = syncFs.openSync.bind(syncFs);
 		const fsyncSync = syncFs.fsyncSync.bind(syncFs);
 		const flags: number[] = [];
@@ -194,7 +194,7 @@ describe("managed session Windows durability", () => {
 			if (platform) Object.defineProperty(process, "platform", platform);
 		}
 		expect(flags).toContain(syncFs.constants.O_RDWR | syncFs.constants.O_NOFOLLOW);
-		expect(await fs.readFile(binding, "utf8")).toBe(expected);
+		expect(await Bun.file(binding).text()).toBe(expected);
 	});
 
 	it("preserves quarantine naming provenance when rebinding artifact trees across a Windows serial change", () => {
@@ -276,8 +276,8 @@ describe("managed session Windows durability", () => {
 		const artifacts = source.slice(0, -6);
 		await fs.mkdir(legacy, { recursive: true });
 		await fs.mkdir(artifacts, { recursive: true });
-		await fs.writeFile(path.join(artifacts, "payload.txt"), "payload");
-		await fs.writeFile(source, transcript("successive-cleanup-serial", cwd));
+		await Bun.write(path.join(artifacts, "payload.txt"), "payload");
+		await Bun.write(source, transcript("successive-cleanup-serial", cwd));
 		const listed = listManagedCandidates(scope);
 		if (listed.kind !== "complete" || !listed.owned[0]) throw new Error("Missing legacy candidate");
 		const candidate = listed.owned[0];
@@ -314,7 +314,7 @@ describe("managed session Windows durability", () => {
 		const tombstoneName = tombstoneNames.find(name => name.endsWith(".json") && !name.includes(".cleanup-"));
 		if (!tombstoneName) throw new Error("Missing tombstone");
 		const tombstonePath = path.join(tombstones, tombstoneName);
-		const tombstone = JSON.parse(await fs.readFile(tombstonePath, "utf8")) as {
+		const tombstone = JSON.parse(await Bun.file(tombstonePath).text()) as {
 			targets: Array<{
 				path: string;
 				sessionId: string;
@@ -337,7 +337,7 @@ describe("managed session Windows durability", () => {
 		if (!firstTarget) throw new Error("Missing tombstone target");
 		const originalTargetDev = firstTarget.identity.dev;
 		firstTarget.identity.dev = persistedDev.toString();
-		await fs.writeFile(tombstonePath, `${JSON.stringify(tombstone)}\n`);
+		await Bun.write(tombstonePath, `${JSON.stringify(tombstone)}\n`);
 		const receiptNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-"));
 		const operationCandidate = (dev: string) =>
 			({
@@ -372,7 +372,7 @@ describe("managed session Windows durability", () => {
 			| undefined;
 		for (const name of receiptNames) {
 			const receiptPath = path.join(tombstones, name);
-			const parsed = JSON.parse(await fs.readFile(receiptPath, "utf8")) as NonNullable<typeof latestPending>;
+			const parsed = JSON.parse(await Bun.file(receiptPath).text()) as NonNullable<typeof latestPending>;
 			if (parsed.target?.identity?.dev !== undefined) parsed.target.identity.dev = persistedDev.toString();
 			if (parsed.expectedArtifactsIdentity) parsed.expectedArtifactsIdentity.dev = persistedDev.toString();
 			if (parsed.expectedArtifactsTree) {
@@ -383,7 +383,7 @@ describe("managed session Windows durability", () => {
 				`${path.basename(tombstoneName, ".json")}.${operation}.`,
 				`${path.basename(tombstoneName, ".json")}.${anchoredOperation}.`,
 			);
-			await fs.writeFile(path.join(tombstones, anchoredName), `${JSON.stringify(parsed)}\n`);
+			await Bun.write(path.join(tombstones, anchoredName), `${JSON.stringify(parsed)}\n`);
 			if (anchoredName !== name) await fs.rm(receiptPath);
 			if (anchoredName.includes(".cleanup-pending-") && (!latestPending || parsed.attempt > latestPending.attempt)) {
 				latestPending = parsed;
@@ -405,7 +405,7 @@ describe("managed session Windows durability", () => {
 		const pendingRecords = await Promise.all(
 			pendingNames.map(
 				async name =>
-					JSON.parse(await fs.readFile(path.join(tombstones, name), "utf8")) as {
+					JSON.parse(await Bun.file(path.join(tombstones, name)).text()) as {
 						attempt: number;
 						target: { identity: { dev: string } };
 					},
@@ -529,7 +529,7 @@ describe("managed session Windows durability", () => {
 		const legacy = legacyDirectory(sessionsRoot, cwd);
 		await fs.mkdir(legacy, { recursive: true });
 		const candidate = path.join(legacy, "signed-windows-dev.jsonl");
-		await fs.writeFile(candidate, transcript("signed-windows-dev", cwd));
+		await Bun.write(candidate, transcript("signed-windows-dev", cwd));
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
 		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
 		const lstatSync = syncFs.lstatSync.bind(syncFs);
@@ -562,7 +562,7 @@ describe("managed session Windows durability", () => {
 		const nested = path.join(artifacts, "nested");
 		await fs.mkdir(nested, { recursive: true });
 		const payload = path.join(nested, "payload.txt");
-		await fs.writeFile(payload, "original");
+		await Bun.write(payload, "original");
 		const stat = syncFs.lstatSync(artifacts, { bigint: true });
 		const snapshot = native.snapshotDirectoryTree(artifacts);
 		if (!snapshot.ok || !snapshot.snapshot) throw new Error("Native snapshot unavailable");
@@ -602,7 +602,7 @@ describe("managed session Windows durability", () => {
 			mtimeNs: BigInt(nativeRoot.mtimeNs),
 		};
 		expect(matchesMigrationArtifactRoot(artifacts, identity, expectedTree, "win32")).toBe(true);
-		await fs.writeFile(payload, "modified");
+		await Bun.write(payload, "modified");
 		expect(matchesMigrationArtifactRoot(artifacts, identity, expectedTree, "win32")).toBe(false);
 	});
 
@@ -689,7 +689,7 @@ describe("managed session Windows durability", () => {
 		temporaryDirectories.push(root);
 		const originalPath = path.join(root, "artifacts");
 		await fs.mkdir(originalPath);
-		await fs.writeFile(path.join(originalPath, "kept.txt"), "kept");
+		await Bun.write(path.join(originalPath, "kept.txt"), "kept");
 
 		const tree = native.snapshotDirectoryTree(originalPath);
 		if (!tree.ok || !tree.snapshot) throw new Error("Native snapshot unavailable");
@@ -821,7 +821,7 @@ describe("managed session Windows durability", () => {
 
 	it("replays a genuinely clean detached receipt", async () => {
 		const interrupted = await interruptedArtifactMigration("clean-detached", "clean");
-		const record = JSON.parse(await fs.readFile(interrupted.receipt, "utf8")) as {
+		const record = JSON.parse(await Bun.file(interrupted.receipt).text()) as {
 			detachOutcome?: unknown;
 			sourceArtifactQuarantine?: { detachedPath?: string; tree?: NativeDirectoryTreeSnapshot };
 			sourceArtifactCleanup?: unknown;
@@ -851,9 +851,43 @@ describe("managed session Windows durability", () => {
 		expect((await fs.stat(interrupted.artifacts)).isDirectory()).toBe(true);
 	});
 
+	it("retains recovery receipts when restoration leaves cleanup pending", async () => {
+		const interrupted = await interruptedArtifactMigration("cleanup-pending-receipt", "clean");
+		const record = JSON.parse(await Bun.file(interrupted.receipt).text()) as {
+			sourceArtifactQuarantine?: { detachedPath?: string; tree?: NativeDirectoryTreeSnapshot };
+		};
+		const detachedPath = record.sourceArtifactQuarantine?.detachedPath;
+		const tree = record.sourceArtifactQuarantine?.tree;
+		if (!detachedPath || !tree) throw new Error("Missing detached artifact authority");
+		vi.restoreAllMocks();
+		const snapshotDirectoryTree = native.snapshotDirectoryTree;
+		vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(pathname =>
+			pathname === detachedPath ? { ok: true, snapshot: tree } : snapshotDirectoryTree(pathname),
+		);
+		vi.spyOn(native, "exactRestore").mockImplementation((source, destination) => {
+			syncFs.renameSync(source, destination);
+			syncFs.mkdirSync(source);
+			return { ok: false, code: "cleanup_pending", retainedPlaceholderPath: source } as NativeExactUnlinkResult;
+		});
+		const resolved = resolveManagedScope({
+			cwd: interrupted.cwd,
+			agentDir: interrupted.agentDir,
+			sessionsRoot: interrupted.sessionsRoot,
+		});
+		if (resolved.kind !== "resolved") throw new Error(resolved.message);
+		const restarted = listManagedCandidates(resolved.scope);
+		if (restarted.kind !== "complete") throw new Error("Could not list restarted candidates");
+		const listed = restarted.owned.find(candidate => candidate.provenance === "legacy");
+		const legacy = listed && bindManagedCandidateDigest(listed);
+		if (!legacy) throw new Error("Missing restarted legacy candidate");
+		expect(await openManagedCandidateForWrite(resolved.scope, legacy)).toMatchObject({ kind: "error" });
+		expect(syncFs.existsSync(interrupted.receipt)).toBe(true);
+		expect(syncFs.existsSync(detachedPath)).toBe(true);
+	});
+
 	it("reconciles a clean receipt left after restoration before a second restart", async () => {
 		const interrupted = await interruptedArtifactMigration("clean-restored-stale-receipt", "clean");
-		const record = JSON.parse(await fs.readFile(interrupted.receipt, "utf8")) as {
+		const record = JSON.parse(await Bun.file(interrupted.receipt).text()) as {
 			sourceArtifactQuarantine?: { detachedPath?: string; tree?: NativeDirectoryTreeSnapshot };
 		};
 		const detachedPath = record.sourceArtifactQuarantine?.detachedPath;
@@ -892,7 +926,7 @@ describe("managed session Windows durability", () => {
 		});
 		unlink.mockRestore();
 		expect((await fs.stat(interrupted.artifacts)).isDirectory()).toBe(true);
-		const stale = JSON.parse(await fs.readFile(interrupted.receipt, "utf8")) as {
+		const stale = JSON.parse(await Bun.file(interrupted.receipt).text()) as {
 			detachOutcome?: unknown;
 			sourceArtifactQuarantine?: { detachedPath?: string };
 		};
@@ -909,7 +943,7 @@ describe("managed session Windows durability", () => {
 		const interrupted = await interruptedArtifactMigration("clean-replaced-root", "clean");
 		vi.restoreAllMocks();
 		await fs.mkdir(interrupted.artifacts);
-		await fs.writeFile(path.join(interrupted.artifacts, "foreign.txt"), "foreign");
+		await Bun.write(path.join(interrupted.artifacts, "foreign.txt"), "foreign");
 		const restarted = await restartedLegacy(interrupted);
 		expect(() => restorePreparedArtifactRoot(restarted.scope, restarted.legacy)).toThrow("durability_failed");
 	});
@@ -920,9 +954,9 @@ describe("managed session Windows durability", () => {
 				`missing-detach-outcome-${detachOutcome}`,
 				detachOutcome,
 			);
-			const record = JSON.parse(await fs.readFile(interrupted.receipt, "utf8")) as Record<string, unknown>;
+			const record = JSON.parse(await Bun.file(interrupted.receipt).text()) as Record<string, unknown>;
 			delete record.detachOutcome;
-			await fs.writeFile(interrupted.receipt, `${JSON.stringify(record)}\n`);
+			await Bun.write(interrupted.receipt, `${JSON.stringify(record)}\n`);
 			vi.restoreAllMocks();
 			const restarted = await restartedLegacy(interrupted);
 			expect(() => restorePreparedArtifactRoot(restarted.scope, restarted.legacy)).toThrow("durability_failed");
@@ -931,10 +965,10 @@ describe("managed session Windows durability", () => {
 
 	it("fails closed when cleanup authority is deleted from a cleanup-pending receipt", async () => {
 		const interrupted = await interruptedArtifactMigration("deleted-cleanup-authority", "cleanup_pending");
-		const record = JSON.parse(await fs.readFile(interrupted.receipt, "utf8")) as Record<string, unknown>;
+		const record = JSON.parse(await Bun.file(interrupted.receipt).text()) as Record<string, unknown>;
 		expect(record.detachOutcome).toBe("cleanup_pending");
 		delete record.sourceArtifactCleanup;
-		await fs.writeFile(interrupted.receipt, `${JSON.stringify(record)}\n`);
+		await Bun.write(interrupted.receipt, `${JSON.stringify(record)}\n`);
 		vi.restoreAllMocks();
 		const resolved = resolveManagedScope({
 			cwd: interrupted.cwd,
@@ -976,7 +1010,7 @@ describe("managed session Windows durability", () => {
 			identity,
 			migrationState: "legacy_unmigrated" as const,
 		};
-		await fs.writeFile(
+		await Bun.write(
 			path.join(tombstoneDirectory, "base-tombstone.json"),
 			JSON.stringify({
 				schemaVersion: 2,
@@ -1031,7 +1065,7 @@ describe("managed session Windows durability", () => {
 			identity,
 			migrationState: "legacy_unmigrated" as const,
 		};
-		await fs.writeFile(
+		await Bun.write(
 			path.join(tombstoneDirectory, "base-serial-tombstone.json"),
 			JSON.stringify({
 				schemaVersion: 2,
@@ -1092,7 +1126,7 @@ describe("managed session Windows durability", () => {
 			identity,
 			migrationState: "legacy_unmigrated" as const,
 		};
-		await fs.writeFile(
+		await Bun.write(
 			path.join(tombstoneDirectory, "replacement-volume-tombstone.json"),
 			JSON.stringify({
 				schemaVersion: 2,
@@ -1130,8 +1164,8 @@ describe("managed session Windows durability", () => {
 		await fs.mkdir(legacy, { recursive: true });
 		await fs.mkdir(scope.directoryPath, { recursive: true });
 		const bytes = transcript("base-committed-receipt", cwd);
-		await fs.writeFile(sourcePath, bytes);
-		await fs.writeFile(destinationPath, bytes);
+		await Bun.write(sourcePath, bytes);
+		await Bun.write(destinationPath, bytes);
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
 		const lstatSync = syncFs.lstatSync.bind(syncFs);
 		const fstatSync = syncFs.fstatSync.bind(syncFs);
@@ -1172,7 +1206,7 @@ describe("managed session Windows durability", () => {
 			receiptFile = receipt;
 			await fs.mkdir(path.dirname(receipt), { recursive: true });
 			const legacyDev = "18446744073709551615";
-			await fs.writeFile(
+			await Bun.write(
 				receipt,
 				`${JSON.stringify({
 					schemaVersion: 2,
@@ -1352,7 +1386,7 @@ describe("managed session Windows durability", () => {
 			`${stableOperationName({ ...current, identity: { ...current.identity, dev: oldDev } })}.detached.json`,
 		);
 		await fs.rename(interrupted.receipt, oldReceipt);
-		const record = JSON.parse(await fs.readFile(oldReceipt, "utf8")) as {
+		const record = JSON.parse(await Bun.file(oldReceipt).text()) as {
 			source: { identity: { dev: string } };
 			sourceArtifactQuarantine?: { identity?: { dev?: string; parentDev?: string } };
 		};
@@ -1361,7 +1395,7 @@ describe("managed session Windows durability", () => {
 			record.sourceArtifactQuarantine.identity.dev = oldDev.toString();
 			record.sourceArtifactQuarantine.identity.parentDev = oldDev.toString();
 		}
-		await fs.writeFile(oldReceipt, `${JSON.stringify(record)}\n`);
+		await Bun.write(oldReceipt, `${JSON.stringify(record)}\n`);
 		const previousPlatform = ManagedSessionScopeTestHooks.platform;
 		ManagedSessionScopeTestHooks.platform = "win32";
 		try {
@@ -1546,7 +1580,7 @@ describe("managed session Windows durability", () => {
 		try {
 			const interrupted = await interruptedArtifactMigration("persisted-guid", "clean");
 			vi.restoreAllMocks();
-			const initialRecord = JSON.parse(await fs.readFile(interrupted.receipt, "utf8")) as {
+			const initialRecord = JSON.parse(await Bun.file(interrupted.receipt).text()) as {
 				sourceVolumeGuid?: string;
 			};
 			expect(initialRecord.sourceVolumeGuid).toBe(volume.toLowerCase());
@@ -1624,8 +1658,8 @@ describe("managed session Windows durability", () => {
 					identity: { ...interrupted.candidate.identity, dev: newDev },
 				});
 				if (!current) throw new Error("Missing bound legacy candidate");
-				const receiptBytes = await fs.readFile(interrupted.receipt, "utf8");
-				await fs.writeFile(
+				const receiptBytes = await Bun.file(interrupted.receipt).text();
+				await Bun.write(
 					interrupted.receipt,
 					`${JSON.stringify({
 						...initialRecord,
@@ -1633,7 +1667,7 @@ describe("managed session Windows durability", () => {
 					})}\n`,
 				);
 				expect(() => restorePreparedArtifactRoot(scope, current)).toThrow("durability_failed");
-				await fs.writeFile(interrupted.receipt, receiptBytes);
+				await Bun.write(interrupted.receipt, receiptBytes);
 				restorePreparedArtifactRoot(scope, current);
 				expect(syncFs.existsSync(interrupted.artifacts)).toBe(true);
 				expect(await Bun.file(path.join(interrupted.artifacts, "payload.txt")).text()).toBe("authoritative");
@@ -1889,7 +1923,7 @@ describe("managed session Windows durability", () => {
 			manager.appendMessage({ role: "user", content: "after-rebind", timestamp: Date.now() });
 			manager.appendMessage(makeAssistantMessage());
 			await manager.flush();
-			const bytes = await fs.readFile(sessionFile, "utf8");
+			const bytes = await Bun.file(sessionFile).text();
 			expect(bytes).toContain("before-rebind");
 			expect(bytes).toContain("after-rebind");
 			const expected = manager.captureState().managedPersistExpectedIdentity;
