@@ -1153,7 +1153,7 @@ export class SdkClient {
 			}
 		}
 		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
-		this.#notifyFrameHandlersOrdered(frame);
+		this.#notifyFrameHandlersOrdered(frame, correlated);
 	}
 
 	/**
@@ -1182,12 +1182,12 @@ export class SdkClient {
 		});
 	}
 
-	#notifyFrameHandlersOrdered(frame: Frame): void {
+	#notifyFrameHandlersOrdered(frame: Frame, correlated: boolean): void {
 		// Preserve wire order across a deferred response: the response's own observers
 		// can share its settlement macrotask, while later frames wait for the settlement
 		// continuations before their observers run.
 		if (this.#settlementFlushScheduled || this.#deferredSettlements.length > 0) {
-			if (frame.type === "control_response" || frame.type === "query_response") {
+			if (correlated) {
 				this.#deferMessageSettlement(() => this.#notifyFrameHandlers(frame));
 			} else {
 				this.#deferredFrameObservers.push(() => this.#notifyFrameHandlers(frame));
