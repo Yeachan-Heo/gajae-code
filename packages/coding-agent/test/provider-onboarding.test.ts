@@ -16,6 +16,7 @@ import {
 	writeModelCache,
 } from "@gajae-code/ai";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
@@ -1595,6 +1596,298 @@ describe("provider onboarding setup core", () => {
 		expect(findProviderPreset("flatkey-ai")?.id).toBe("flatkey");
 	});
 
+	it("adds GMI Cloud with automatic discovery and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "gmicloud",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+
+		expect(result.providerId).toBe("gmicloud");
+		expect(result.presetName).toBe("GMI Cloud");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		const provider = parsed.providers?.gmicloud as {
+			compat?: Record<string, unknown>;
+			modelOverrides?: Record<string, unknown>;
+		};
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.gmi-serving.com/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "GMI_API_KEY",
+			discovery: {
+				type: "openai-models-list",
+				apiByModelPrefix: {
+					claude: "openai-completions",
+					"anthropic/claude": "openai-completions",
+					"openai/gpt-6.2": "openai-responses",
+					"openai/gpt-6.3": "openai-responses",
+				},
+			},
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+			modelOverrides: {
+				"openai/gpt-5.5": {
+					compat: { supportsDeveloperRole: true, maxTokensField: "max_completion_tokens" },
+				},
+				"stepfun-ai/Step-5": {
+					reasoning: true,
+					compat: {
+						supportsReasoningEffort: true,
+						reasoningEffortMap: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+					},
+				},
+			},
+		});
+		expect(provider.compat).toEqual({ supportsStore: false, maxTokensField: "max_tokens" });
+		expect(provider.modelOverrides?.["Qwen/Qwen4-Max"]).toEqual({
+			compat: { maxTokensField: "max_completion_tokens" },
+		});
+		expect(provider.modelOverrides?.["deepseek-ai/DeepSeek-V4.1-Flash"]).not.toMatchObject({
+			compat: { maxTokensField: "max_completion_tokens" },
+		});
+		expect(findProviderPreset("gmi")?.id).toBe("gmicloud");
+		expect(findProviderPreset("gmi-cloud")?.id).toBe("gmicloud");
+	});
+
+	it("discovers GMI Cloud models and sends authenticated streaming tool calls and errors", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const requests: { url: string; authorization: string | null; body?: Record<string, unknown> }[] = [];
+		let rejectChat = false;
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			const authorization = request.headers.get("authorization");
+			if (request.url === "https://api.gmi-serving.com/v1/models") {
+				requests.push({ url: request.url, authorization });
+				return Response.json({
+					object: "list",
+					data: [
+						{ id: "deepseek-ai/DeepSeek-R1", object: "model" },
+						{ id: "meta-llama/Llama-3.3-70B-Instruct", object: "model" },
+						{ id: "anthropic/claude-sonnet-4.6", object: "model" },
+						{ id: "openai/gpt-5.5", object: "model" },
+						{ id: "stepfun-ai/Step-5", object: "model" },
+						{ id: "Qwen/Qwen4-Max", object: "model" },
+					],
+				});
+			}
+			if (request.url !== "https://api.gmi-serving.com/v1/chat/completions") {
+				throw new Error(`Unexpected URL: ${request.url}`);
+			}
+			requests.push({ url: request.url, authorization, body: (await request.json()) as Record<string, unknown> });
+			if (rejectChat) {
+				return Response.json({ error: { message: "Invalid API key" } }, { status: 401 });
+			}
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\\"path\\":"}}]},"finish_reason":null}]}\n\n' +
+					'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"a.txt\\"}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+					"data: [DONE]\n\n",
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			const context = {
+				systemPrompt: ["Be brief."],
+				messages: [
+					{ role: "developer" as const, content: "Follow the workspace rules.", timestamp: Date.now() },
+					{ role: "user" as const, content: "Read a.txt", timestamp: Date.now() },
+				],
+				tools: [
+					{
+						name: "read",
+						description: "Read a file",
+						parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+					},
+				],
+			};
+			const options = { apiKey: "test-key", reasoning: Effort.High, maxTokens: 512 };
+
+			for (const id of [
+				"deepseek-ai/DeepSeek-R1",
+				"meta-llama/Llama-3.3-70B-Instruct",
+				"anthropic/claude-sonnet-4.6",
+				"openai/gpt-5.5",
+				"stepfun-ai/Step-5",
+				"Qwen/Qwen4-Max",
+			]) {
+				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
+				expect(model.api).toBe("openai-completions");
+				const response = await streamOpenAICompletions(model, context, options).result();
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([
+					{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.txt" } },
+				]);
+				const body = requests.at(-1)!.body!;
+				const usesMaxCompletionTokens =
+					id === "anthropic/claude-sonnet-4.6" || id === "openai/gpt-5.5" || id === "Qwen/Qwen4-Max";
+				expect(body).toMatchObject(
+					usesMaxCompletionTokens
+						? { model: id, stream: true, max_completion_tokens: 512 }
+						: { model: id, stream: true, max_tokens: 512 },
+				);
+				expect(body).not.toHaveProperty(usesMaxCompletionTokens ? "max_tokens" : "max_completion_tokens");
+				expect(body.tools).toMatchObject([{ type: "function", function: { name: "read" } }]);
+				const messages = body.messages as { role: string; content: unknown }[];
+				expect(body).not.toHaveProperty("store");
+				if (id === "openai/gpt-5.5") {
+					expect(messages[0]?.role).toBe("developer");
+					expect(messages).toContainEqual({
+						role: "developer",
+						content: "Follow the workspace rules.",
+					});
+					expect(body).not.toHaveProperty("reasoning_effort");
+				} else if (id === "stepfun-ai/Step-5") {
+					expect(messages[0]?.role).toBe("system");
+					expect(messages).toContainEqual({ role: "user", content: "Follow the workspace rules." });
+					expect(body.reasoning_effort).toBe("high");
+				} else {
+					expect(messages[0]?.role).toBe("system");
+					expect(messages).toContainEqual({ role: "user", content: "Follow the workspace rules." });
+					expect(body).not.toHaveProperty("reasoning_effort");
+				}
+			}
+
+			rejectChat = true;
+			const model = registry.find("gmicloud", "deepseek-ai/DeepSeek-R1") as Model<"openai-completions">;
+			const failed = await streamOpenAICompletions(model, context, options).result();
+			expect(failed.stopReason).toBe("error");
+			expect(failed.errorMessage).toContain("Invalid API key");
+			expect(requests.map(request => request.authorization)).toEqual(requests.map(() => "Bearer test-key"));
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("routes GMI Cloud GPT-6.2 and GPT-6.3 tool calls through the Responses API", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const ids = ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.3-astra"];
+		const requests: { url: string; body: Record<string, unknown> }[] = [];
+		const events = [
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: "" },
+			},
+			{
+				type: "response.function_call_arguments.delta",
+				output_index: 0,
+				item_id: "fc_1",
+				delta: '{"path":"a.txt"}',
+			},
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "function_call",
+					id: "fc_1",
+					call_id: "call_1",
+					name: "read",
+					arguments: '{"path":"a.txt"}',
+				},
+			},
+			{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
+		];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.gmi-serving.com/v1/models") {
+				return Response.json({ object: "list", data: ids.map(id => ({ id, object: "model" })) });
+			}
+			requests.push({ url: request.url, body: (await request.json()) as Record<string, unknown> });
+			return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			for (const id of ids) {
+				const model = registry.find("gmicloud", id) as Model<"openai-responses">;
+				expect(model.api).toBe("openai-responses");
+				const response = await streamOpenAIResponses(
+					model,
+					{
+						messages: [{ role: "user", content: "Read a.txt", timestamp: Date.now() }],
+						tools: [
+							{
+								name: "read",
+								description: "Read a file",
+								parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+							},
+						],
+					},
+					{ apiKey: "test-key", reasoning: Effort.High, maxTokens: 512 },
+				).result();
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([{ type: "toolCall", name: "read", arguments: { path: "a.txt" } }]);
+				expect(requests.at(-1)!.url).toBe("https://api.gmi-serving.com/v1/responses");
+				expect(requests.at(-1)!.body).toMatchObject({
+					model: id,
+					max_output_tokens: 512,
+					reasoning: { effort: "high" },
+					tools: [{ type: "function", name: "read" }],
+				});
+			}
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("applies documented GMI Cloud model limits and effort levels", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const claudeIds = [
+			"anthropic/claude-haiku-4.5",
+			"anthropic/claude-opus-4.1",
+			"anthropic/claude-opus-4.5",
+			"anthropic/claude-opus-4.6",
+			"anthropic/claude-opus-4.7",
+			"anthropic/claude-sonnet-4",
+			"anthropic/claude-sonnet-4.5",
+			"anthropic/claude-sonnet-4.6",
+		];
+		using _hook = hookFetch(async () =>
+			Response.json({
+				object: "list",
+				data: [...claudeIds, "MiniMaxAI/MiniMax-M4"].map(id => ({ id, object: "model" })),
+			}),
+		);
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			for (const id of claudeIds) {
+				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
+				expect(model.api).toBe("openai-completions");
+				expect(model.compat?.maxTokensField).toBe("max_completion_tokens");
+			}
+			expect(getSupportedEfforts(registry.find("gmicloud", "MiniMaxAI/MiniMax-M4")!)).toEqual([
+				Effort.Low,
+				Effort.Medium,
+				Effort.High,
+				Effort.XHigh,
+				Effort.Max,
+			]);
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
 	it.each([
 		"xindu",
 		"custom-xindu-gateway",
@@ -3096,6 +3389,150 @@ describe("provider onboarding precommit cancellation", () => {
 				"sk-new-secret",
 			);
 			expect(await authStorage.peekApiKey(providerId, { baseUrl: move.baseUrl })).toBeUndefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("tells broker-backed sessions to use a different provider id instead of local logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "broker-move";
+		const oldBase = "https://old.broker-move.example/v1";
+		const newBase = "https://new.broker-move.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		const brokerStore = {
+			snapshotBacked: true,
+			exportSnapshot: () => ({ generation: 1, generatedAt: Date.now(), credentials: [] }),
+			set: async () => undefined,
+			remove: async () => undefined,
+			disableCredentialById: () => false,
+			reload: async () => undefined,
+		};
+		const failure = await addApiCompatibleProvider({
+			compatibility: "openai",
+			providerId,
+			baseUrl: newBase,
+			apiKey: "sk-new-secret",
+			models: ["new-model"],
+			modelsPath,
+			force: true,
+			authStorage: brokerStore,
+		}).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		const message = failure instanceof Error ? failure.message : String(failure);
+		expect(message).toContain("across origins");
+		expect(message).toContain("Use a different provider id for the new address");
+		expect(message).not.toContain("gjc accounts logout");
+		expect(message).not.toContain("auth-broker logout");
+		expect(await Bun.file(modelsPath).text()).toContain(oldBase);
+	});
+
+	it("tailors cross-origin refusal guidance to a runtime key instead of suggesting logout", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "runtime-move";
+		const setup = { compatibility: "openai" as const, providerId, modelsPath, models: ["old-model"] };
+		await addApiCompatibleProvider({ ...setup, baseUrl: "https://old.runtime.example/v1", apiKeyEnv: "OLD_KEY" });
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			authStorage.setRuntimeApiKey(providerId, "sk-runtime");
+			const failure = await addApiCompatibleProvider({
+				...setup,
+				baseUrl: "https://new.runtime.example/v1",
+				apiKey: "sk-new",
+				force: true,
+				authStorage,
+			}).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			const message = failure instanceof Error ? failure.message : String(failure);
+			expect(message).toContain("across origins");
+			expect(message).toContain("runtime API key override");
+			expect(message).not.toContain("gjc accounts logout");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("pins legacy stored credentials to the old origin before a confirmed move", async () => {
+		const modelsPath = await tempModelsPath();
+		const providerId = "legacy-move";
+		const oldBase = "https://old.legacy.example/v1";
+		const newBase = "https://new.legacy.example/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: oldBase,
+						api: "openai-responses",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		const authStorage = await AuthStorage.create(getAgentDbPath());
+		try {
+			// Simulate a legacy row saved before origin bindings existed.
+			await authStorage.set(providerId, { type: "api_key", key: "sk-legacy" });
+			// A crash/failed rename after the credential fence must leave the old key bound
+			// to the old endpoint, never usable at the new one.
+			const renameSpy = vi.spyOn(fsSync, "renameSync").mockImplementationOnce(() => {
+				throw new Error("simulated crash after binding");
+			});
+			try {
+				await expect(
+					addApiCompatibleProvider({
+						compatibility: "openai",
+						providerId,
+						baseUrl: newBase,
+						keepStoredKey: true,
+						models: ["new-model"],
+						modelsPath,
+						force: true,
+						authStorage,
+						refuseOverSignIn: true,
+						beforeCommit: async () => undefined,
+						commit: renameFn => renameFn(),
+					}),
+				).rejects.toThrow("simulated crash");
+			} finally {
+				renameSpy.mockRestore();
+			}
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(
+				authStorage.exportSnapshot().credentials.find(row => row.provider === providerId)?.credential.origin,
+			).toBe("https://old.legacy.example");
+			// A successful move with no new key keeps the binding on the old endpoint only.
+			await addApiCompatibleProvider({
+				compatibility: "openai",
+				providerId,
+				baseUrl: newBase,
+				keepStoredKey: true,
+				models: ["new-model"],
+				modelsPath,
+				force: true,
+				authStorage,
+				refuseOverSignIn: true,
+				beforeCommit: async () => undefined,
+				commit: renameFn => renameFn(),
+			});
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: newBase })).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: oldBase })).toBe("sk-legacy");
 		} finally {
 			authStorage.close();
 		}

@@ -18,7 +18,11 @@ import {
 	readGjcManagedCodexHooksStatus,
 } from "../hooks/codex-native-hooks-config";
 import { theme } from "../modes/theme/theme";
-import { formatCredentialAutoImportResult, runExternalCredentialAutoImport } from "../setup/credential-auto-import";
+import {
+	type AnthropicCredentialBaseUrlResolver,
+	formatCredentialAutoImportResult,
+	runExternalCredentialAutoImport,
+} from "../setup/credential-auto-import";
 import {
 	formatDiscoverySummary,
 	getAutoImportOAuthCredentialSkips,
@@ -38,6 +42,7 @@ import {
 	formatProviderPresetList,
 	formatProviderSetupResult,
 	parseProviderCompatibility,
+	resolveAnthropicCredentialBaseUrlForSetup,
 } from "../setup/provider-onboarding";
 
 export type SetupComponent =
@@ -775,6 +780,7 @@ export interface CredentialsSetupDependencies {
 	openStore?: typeof SqliteAuthCredentialStore.open;
 	createAuthStorage?: (store: SqliteAuthCredentialStore) => AuthStorage;
 	discover?: Parameters<typeof runExternalCredentialAutoImport>[0]["discover"];
+	resolveAnthropicCredentialBaseUrl?: AnthropicCredentialBaseUrlResolver;
 }
 
 export async function handleCredentialsSetup(
@@ -790,6 +796,8 @@ export async function handleCredentialsSetup(
 	const store = await (deps.openStore ?? SqliteAuthCredentialStore.open)(getAgentDbPath());
 	const authStorage = deps.createAuthStorage?.(store) ?? new AuthStorage(store);
 	await authStorage.reload();
+	const resolveAnthropicCredentialBaseUrl =
+		deps.resolveAnthropicCredentialBaseUrl ?? resolveAnthropicCredentialBaseUrlForSetup;
 	try {
 		const preview = await runExternalCredentialAutoImport({
 			authStorage: {
@@ -802,6 +810,7 @@ export async function handleCredentialsSetup(
 			},
 			discover: deps.discover,
 			discoveryOptions,
+			resolveAnthropicCredentialBaseUrl,
 			trigger: "setup-cli",
 		});
 		const result = preview.discovery ?? { importable: [], skipped: [], environment: [] };
@@ -868,6 +877,7 @@ export async function handleCredentialsSetup(
 			authStorage,
 			discover: deps.discover,
 			discoveryOptions,
+			resolveAnthropicCredentialBaseUrl,
 			trigger: "setup-cli",
 		});
 
@@ -961,6 +971,7 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset xindu
   ${APP_NAME} setup provider --preset droprouter
   ${APP_NAME} setup provider --preset flatkey
+  ${APP_NAME} setup provider --preset gmicloud
   ${APP_NAME} setup provider --preset litellm --base-url https://litellm.example.com/v1
   ${APP_NAME} setup provider --preset openai-compatible-proxy --base-url https://gateway.example.com/v1
   MY_PROVIDER_KEY=sk-... ${APP_NAME} setup provider --compat openai --provider my-oai --base-url https://api.example.com/v1 --api-key-env MY_PROVIDER_KEY --model gpt-example

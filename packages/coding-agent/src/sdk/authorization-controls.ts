@@ -15,6 +15,7 @@ import type { OAuthPrompt, OAuthPromptKind } from "@gajae-code/ai/utils/oauth/ty
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
+	alignAnthropicImportCredential,
 	type CredentialDiscoveryResult,
 	discoverExternalCredentials,
 	type ImportableCredential,
@@ -337,7 +338,15 @@ export class AuthorizationControls {
 
 	constructor(session: AgentSession, options: AuthorizationControlsOptions = {}) {
 		if (session.isDisposed || options.signal?.aborted) throw new Error("Authorization service is unavailable");
-		this.#discoverCredentials = options.discoverCredentials ?? (signal => discoverExternalCredentials({ signal }));
+		this.#discoverCredentials =
+			options.discoverCredentials ??
+			(signal => {
+				const anthropicCredentialBaseUrl = this.#session.modelRegistry.getCredentialBaseUrl("anthropic");
+				return discoverExternalCredentials({
+					signal,
+					...(anthropicCredentialBaseUrl !== undefined ? { anthropicCredentialBaseUrl } : {}),
+				});
+			});
 		this.#discoverMs = boundedDuration(options.discoverMs, 30_000, 120_000);
 		this.#deadlineMs = boundedDuration(options.deadlineMs, 300_000, 900_000);
 		this.#joinMs = boundedDuration(options.joinMs, 1000, 10_000);
@@ -657,7 +666,7 @@ export class AuthorizationControls {
 	#start(provider: string, manualCode: boolean): AuthorizationFlowState {
 		if (this.#active || this.#mutation) throw new AuthorizationBusyError();
 		if (!this.#status(provider).canEnroll) throw new Error("Provider enrollment is unavailable");
-		const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider);
+		const baseUrl = this.#session.modelRegistry.getCredentialBaseUrl(provider, { credentialType: "oauth" });
 		if (!baseUrl) throw new CredentialOriginRequiredError();
 		const flow: AuthorizationFlow = {
 			state: { id: crypto.randomUUID(), provider, status: "authorizing", stored: this.#status(provider).stored },
@@ -904,7 +913,7 @@ export class AuthorizationControls {
 			const registry = this.#session.modelRegistry;
 			const authStorage = registry.authStorage;
 			if (authStorage.snapshotBacked) {
-				const baseUrl = registry.getCredentialBaseUrl(provider);
+				const baseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 				if (!baseUrl) throw new CredentialOriginRequiredError();
 				const credential = bindCredentialToOrigin({ type: "api_key", key }, baseUrl);
 				await this.#validateStoredKey(provider, key);
@@ -922,7 +931,7 @@ export class AuthorizationControls {
 			await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
 			this.#assertCurrent();
 			let stamp = registry.getLoadedModelsConfigMtime();
-			let baseUrl = registry.getCredentialBaseUrl(provider);
+			let baseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 			if (!baseUrl) throw new CredentialOriginRequiredError();
 			await this.#validateStoredKey(provider, key);
 			this.#assertCurrent();
@@ -933,7 +942,7 @@ export class AuthorizationControls {
 				const outcome = authStorage.underCredentialWriteLock(() => {
 					this.#assertCurrent();
 					if (!registry.isModelsConfigUnchanged(stamp)) return { kind: "replaced" as const };
-					const lockedBaseUrl = registry.getCredentialBaseUrl(provider);
+					const lockedBaseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 					if (!lockedBaseUrl) throw new CredentialOriginRequiredError();
 					if (lockedBaseUrl !== baseUrl) return { kind: "changed" as const };
 					this.#assertCurrent();
@@ -956,7 +965,7 @@ export class AuthorizationControls {
 				retried = true;
 				await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
 				this.#assertCurrent();
-				const reloadedBaseUrl = registry.getCredentialBaseUrl(provider);
+				const reloadedBaseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "api_key" });
 				if (reloadedBaseUrl !== baseUrl) throw new AuthorizationBusyError();
 				stamp = registry.getLoadedModelsConfigMtime();
 				baseUrl = reloadedBaseUrl;
@@ -1039,9 +1048,15 @@ export class AuthorizationControls {
 		try {
 			const discovered = await Promise.race([worker, aborted.promise]);
 			this.#assertCurrent();
+			const anthropicCredentialBaseUrl = this.#session.modelRegistry.getCredentialBaseUrl("anthropic");
+			const alignedImportable: ImportableCredential[] = [];
+			for (const credential of discovered.importable) {
+				const aligned = alignAnthropicImportCredential(credential, anthropicCredentialBaseUrl);
+				if (!("reason" in aligned)) alignedImportable.push(aligned);
+			}
 			// A key under a provider that never reads a stored key (a Codex OPENAI_API_KEY filed under
 			// openai-codex) would replace its sign-ins and then go unused: it is not offered.
-			const usable = discovered.importable.filter(credential => isImportUsable(credential));
+			const usable = alignedImportable.filter(credential => isImportUsable(credential));
 			this.#imports = new Map(usable.map(credential => [crypto.randomUUID(), credential]));
 			return [...this.#imports].map(([id, credential]) => importCandidate(id, credential));
 		} finally {

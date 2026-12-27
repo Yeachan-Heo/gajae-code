@@ -28,6 +28,7 @@ import {
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
 import { codexToolCanonicalName, codexToolWireName } from "../codex-tools";
+import { modelSupportsCodexVideoFrames } from "../model-thinking";
 import { calculateCost, IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -60,6 +61,7 @@ import {
 	normalizeSystemPrompts,
 	sanitizeOpenAIResponsesHistoryItemsForReplay,
 } from "../utils";
+import { hasCodexVideo, projectCodexVideoFrames } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	SERVER_OVERLOADED_PROVIDER_CODE,
@@ -73,6 +75,8 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import { finalizeVideoInput } from "../utils/openai-responses-video";
+import { CODEX_NON_RETRYABLE_EVENT_MESSAGE, isExplicitCodexTerminalVeto } from "../utils/provider-session-helpers";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
 	adaptSchemaForStrict,
@@ -211,14 +215,9 @@ const CODEX_NON_RETRYABLE_EVENT_CODES = new Set([
 	// (the request-boundary sanitizer, not a provider retry, is the recovery path).
 	"invalid_prompt",
 ]);
-const CODEX_NON_RETRYABLE_EVENT_MESSAGE =
-	/invalid[_ -]function[_ -]parameters|invalid schema for function|invalid[_ -]tool[_ -]schema|schema must have type ["']?object["']?|request blocked[^\n]*invalid[_ -]prompt|code=invalid[_ -]prompt/i;
-const CODEX_EXPLICIT_TERMINAL_VETO_CODES = new Set([
-	"invalid_function_parameters",
-	"invalid_schema",
-	"invalid_tool_schema",
-	"invalid_prompt",
-]);
+
+export { isExplicitCodexTerminalVeto };
+
 const CODEX_RETRYABLE_EVENT_MESSAGE =
 	/processing your request|retry your request|temporar(?:y|ily)|overloaded|service.?unavailable|internal error|server error/i;
 const CODEX_ACCOUNT_MODEL_UNAVAILABLE_MESSAGE = /\bnot supported when using codex with a chatgpt account\b/i;
@@ -595,6 +594,7 @@ interface CodexRequestContext {
 	websocketState?: CodexWebSocketSessionState;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	omitVideoInput?: boolean;
 }
 
 async function retryCodexInitialTransportWithoutToolChoice(
@@ -632,7 +632,8 @@ async function retryCodexInitialTransportWithoutToolChoice(
 		options,
 		requestContext.websocketState,
 	);
-	requestContext.rawRequestDump = { ...requestContext.rawRequestDump, body: next.requestBodyForState };
+	if (!requestContext.omitVideoInput)
+		requestContext.rawRequestDump = { ...requestContext.rawRequestDump, body: next.requestBodyForState };
 	return { ...next, toolChoiceFallbackApplied: true };
 }
 
@@ -1074,6 +1075,7 @@ async function buildCodexRequestContext(
 	const baseUrl = model.baseUrl || CODEX_BASE_URL;
 	const url = resolveCodexResponsesUrl(baseUrl);
 	const promptCacheKey = normalizeOpenAIResponsesPromptCacheKey(options?.sessionId);
+	const withVideo = hasCodexVideo(model, context);
 	let transformedBody = await buildTransformedCodexRequestBody(model, context, options);
 	const replacementPayload = await options?.onPayload?.(
 		transformedBody,
@@ -1084,7 +1086,24 @@ async function buildCodexRequestContext(
 	if (replacementPayload !== undefined) {
 		transformedBody = replacementPayload as typeof transformedBody;
 	}
-	options?.onPayloadObserved?.(transformedBody, model, options?.attemptScope, options?.signal);
+	if (
+		withVideo &&
+		(transformedBody.model !== "gpt-6.3-astra" ||
+			!Array.isArray(transformedBody.tools) ||
+			!transformedBody.tools.some(t => t.type === "function" && t.name === "video_read"))
+	) {
+		throw new Error("A request hook changed the model or disabled the local video tool. Video frames were not sent.");
+	}
+	if (withVideo && Array.isArray(transformedBody.input)) {
+		transformedBody = { ...transformedBody, input: finalizeVideoInput(transformedBody.input, false, true) };
+	}
+	// Never hand an observer a mutable reference to the validated video request.
+	options?.onPayloadObserved?.(
+		withVideo ? structuredCloneJSON(transformedBody) : transformedBody,
+		model,
+		options?.attemptScope,
+		options?.signal,
+	);
 
 	const requestHeaders = { ...(model.headers ?? {}), ...(options?.headers ?? {}) };
 	const rawRequestDump: RawHttpRequestDump = {
@@ -1093,7 +1112,7 @@ async function buildCodexRequestContext(
 		model: model.id,
 		method: "POST",
 		url,
-		body: transformedBody,
+		body: withVideo ? { ...transformedBody, input: "[Video input omitted]" } : transformedBody,
 	};
 
 	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
@@ -1130,6 +1149,7 @@ async function buildCodexRequestContext(
 		providerSessionState,
 		websocketState,
 		transformedBody,
+		omitVideoInput: withVideo,
 		rawRequestDump,
 	};
 }
@@ -1174,7 +1194,7 @@ export async function buildTransformedCodexRequestBody(
 	const requestServiceTier = resolveCodexRequestServiceTier(model, options?.serviceTier);
 	if (requestServiceTier) params.service_tier = requestServiceTier;
 	if (context.tools && context.tools.length > 0) {
-		params.tools = convertOpenAICodexResponsesTools(context.tools, model);
+		params.tools = convertOpenAICodexResponsesTools(context.tools, model, hasCodexVideo(model, context));
 		if (options?.toolChoice) {
 			const resolvedToolChoice = resolveToolChoice(model, options.toolChoice);
 			if (resolvedToolChoice.degraded && resolvedToolChoice.supportSource === "runtime") {
@@ -2839,7 +2859,11 @@ async function tryRetryWithoutForcedToolChoice(
 	if (websocketState) {
 		websocketState.lastTransport = next.transport;
 	}
-	context.requestContext.rawRequestDump = { ...context.requestContext.rawRequestDump, body: next.requestBodyForState };
+	if (!context.requestContext.omitVideoInput)
+		context.requestContext.rawRequestDump = {
+			...context.requestContext.rawRequestDump,
+			body: next.requestBodyForState,
+		};
 	return true;
 }
 
@@ -4211,7 +4235,8 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 		return `${normalizedCallId}|${normalizedItemId}`;
 	};
 
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const source = hasCodexVideo(model, context) ? projectCodexVideoFrames(context.messages) : context.messages;
+	const transformedMessages = transformMessages(source, model, normalizeToolCallId);
 	let msgIndex = 0;
 	// Track call_ids that originated as custom tool calls so paired tool-result
 	// messages can be replayed as `custom_tool_call_output` rather than
@@ -4315,7 +4340,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	}
 	flushPendingToolResults();
 
-	return repairOrphanResponsesToolOutputs(messages);
+	return repairOrphanResponsesToolOutputs(finalizeVideoInput(messages, false));
 }
 
 function normalizeInputMessageContent(
@@ -4367,32 +4392,35 @@ type CodexToolPayload =
 export function convertOpenAICodexResponsesTools(
 	tools: Tool[],
 	model: Model<"openai-codex-responses">,
+	includeVideoFrames = false,
 ): CodexToolPayload[] {
 	const allowFreeform = supportsFreeformApplyPatchCodex(model);
-	const payloads = tools.map((tool): CodexToolPayload => {
-		if (allowFreeform && tool.customFormat) {
+	const payloads = tools
+		.filter(tool => tool.name !== "video_read" || (includeVideoFrames && modelSupportsCodexVideoFrames(model)))
+		.map((tool): CodexToolPayload => {
+			if (allowFreeform && tool.customFormat) {
+				return {
+					type: "custom",
+					name: tool.customWireName ?? tool.name,
+					description: tool.description || "",
+					format: {
+						type: "grammar",
+						syntax: tool.customFormat.syntax,
+						definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
+					},
+				};
+			}
+			const strict = !!(!NO_STRICT && tool.strict);
+			const baseParameters = sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool)));
+			const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
 			return {
-				type: "custom",
-				name: tool.customWireName ?? tool.name,
+				type: "function",
+				name: codexToolWireName(tool.name),
 				description: tool.description || "",
-				format: {
-					type: "grammar",
-					syntax: tool.customFormat.syntax,
-					definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
-				},
+				parameters,
+				strict: effectiveStrict,
 			};
-		}
-		const strict = !!(!NO_STRICT && tool.strict);
-		const baseParameters = sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool)));
-		const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
-		return {
-			type: "function",
-			name: codexToolWireName(tool.name),
-			description: tool.description || "",
-			parameters,
-			strict: effectiveStrict,
-		};
-	});
+		});
 	// Tool definitions bypass the `input`/`instructions` sanitizers, so a
 	// leaked Harmony marker in an MCP/skill tool description or schema string
 	// makes the gate reject every request (bare `Request blocked`).
@@ -4474,13 +4502,6 @@ function isCodexDeterministicVeto(code: string, message: string): boolean {
 	return (
 		(code && CODEX_NON_RETRYABLE_EVENT_CODES.has(code)) ||
 		(!!message && CODEX_NON_RETRYABLE_EVENT_MESSAGE.test(message))
-	);
-}
-
-export function isExplicitCodexTerminalVeto(code?: string, providerMessage?: string): boolean {
-	return (
-		CODEX_EXPLICIT_TERMINAL_VETO_CODES.has(code?.toLowerCase() ?? "") ||
-		CODEX_NON_RETRYABLE_EVENT_MESSAGE.test(providerMessage ?? "")
 	);
 }
 

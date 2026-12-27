@@ -15,6 +15,7 @@ import type {
 	Tool,
 	ToolChoice,
 	ToolResultMessage,
+	ToolResultProviderMetadata,
 	TransportFailureFacts,
 	TSchema,
 	UserMessage,
@@ -739,6 +740,9 @@ export interface AgentToolResult<T = any, _TInput = unknown> {
 	// Marks a non-throwing failure (e.g. an aggregator catching per-entry errors).
 	// agent-loop honors this and surfaces it as a tool error on the wire.
 	isError?: boolean;
+	// Provider-native metadata required to faithfully replay this result.
+	// Kept separate from sanitized content/details (e.g. client-executed video_read media).
+	providerMetadata?: ToolResultProviderMetadata;
 }
 
 // Callback for streaming tool execution updates

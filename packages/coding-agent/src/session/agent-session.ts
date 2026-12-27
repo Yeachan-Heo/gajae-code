@@ -135,31 +135,35 @@ import type {
 	Usage,
 	UsageReport,
 	UserMessage,
+	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	clearAnthropicFastModeFallback,
 	codexToolCanonicalName,
 	codexToolWireName,
 	getSupportedEfforts,
 	isContextOverflow,
+	isExplicitCodexTerminalVeto,
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
 	isSqliteError,
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
+	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
+	modelSupportsVideoAttachments,
 	modelsAreEqual,
+	normalizeAnthropicBaseUrl,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
+	resolveReservedToolNames,
 	resolveServiceTier,
 	shouldSendServiceTier,
 	streamSimple,
 } from "@gajae-code/ai/core";
-import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
-import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
-import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -370,16 +374,14 @@ import { getDefault, SETTINGS_SCHEMA, type SettingPath } from "../config/setting
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { loadCapability } from "../discovery";
-import { expandApplyPatchToEntries, normalizeDiff, normalizeToLF, ParseError, previewPatch, stripBom } from "../edit";
+import { normalizeDiff, ParseError } from "../edit/diff";
+import { expandApplyPatchToEntries } from "../edit/modes/apply-patch";
+import { previewPatch } from "../edit/modes/patch";
+import { normalizeToLF, stripBom } from "../edit/normalize";
 import { MAX_EDIT_FILE_BYTES } from "../edit/read-file";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import {
-	disposeKernelSessionsByOwner,
-	executePython as executePythonCommand,
-	type PythonResult,
-} from "../eval/py/executor";
+import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
+import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
-import { exportSessionToHtml } from "../export/html";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -603,7 +605,10 @@ import {
 	notifyWorkflowGateEmitterChanged,
 } from "../tools/ask-answer-registry";
 import { assertEditableFile } from "../tools/auto-generated-guard";
-import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
+import {
+	expireBrowserReleaseForOwnerIfLoaded as expireBrowserReleaseForOwner,
+	releaseTabsForOwnerIfLoaded as releaseTabsForOwner,
+} from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { githubPermissionIntent } from "../tools/github-side-effect";
@@ -623,6 +628,7 @@ import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { prepareCodexVideo } from "../utils/video-read";
 import {
 	buildWorkflowIntentDiff,
 	WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
@@ -1521,6 +1527,8 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Explicit local video attachments, separate from provider-independent content. */
+	videoReferences?: VideoReferenceContent[];
 	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
 	inputRewritten?: true;
 	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
@@ -2873,6 +2881,7 @@ interface BackgroundIrcExchange {
 }
 type QueuedFollowUpOwner = { cancel(): boolean };
 type QueueFollowUpOptions = {
+	videoReferences?: VideoReferenceContent[];
 	forceOneAtATime?: boolean;
 	claimsGenuineUserIntent?: boolean;
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
@@ -5518,6 +5527,7 @@ export class AgentSession {
 	#resolveMcpServerIdentity: ((serverName: string) => string | undefined) | undefined;
 	#reloadSshTool: (() => Promise<AgentTool | null>) | undefined;
 	#requestedToolNames: ReadonlySet<string> | undefined;
+	#videoReadExplicitlyDisabled = false;
 	#baseSystemPrompt: string[];
 	#initialWorkspaceTree: WorkspaceTree | undefined;
 	#skipIgnoreFiles: boolean;
@@ -15774,8 +15784,8 @@ export class AgentSession {
 				"Detaching retained Python kernel ownership during dispose while Python execution is still active",
 			);
 		}
-		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwner(this.#evalKernelOwnerId));
-		await awaitDisposeStep("VM contexts", disposeVmContextsByOwner(this.#evalKernelOwnerId));
+		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwnerIfLoaded(this.#evalKernelOwnerId));
+		await awaitDisposeStep("VM contexts", disposeVmContextsByOwnerIfLoaded(this.#evalKernelOwnerId));
 		this.#releasePowerAssertion();
 		// Disconnect the agent event listener BEFORE closing session resources so a late
 		// provider/tool message_end cannot append to the closing SessionManager.
@@ -15901,10 +15911,10 @@ export class AgentSession {
 			releaseTabsForOwner(sessionId, { kill: true }).catch((error: unknown) =>
 				logger.warn("signal teardown: releaseTabsForOwner failed", { error }),
 			),
-			disposeKernelSessionsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeKernelSessionsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeKernelSessionsByOwner failed", { error }),
 			),
-			disposeVmContextsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeVmContextsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeVmContextsByOwner failed", { error }),
 			),
 			// Tool-owned resources (e.g. the python tool's persistent per-session
@@ -16494,7 +16504,7 @@ export class AgentSession {
 	getToolForExecution(name: string, options?: { nestedToolScope?: NestedToolScope }): AgentTool | undefined {
 		if (!this.#isStrictToolInvocationAllowed(name)) return undefined;
 		const tool = this.getToolByName(name);
-		if (!tool) return undefined;
+		if (!tool || (name === "video_read" && !this.#canAttachVideo())) return undefined;
 		const prepared = this.#prepareToolForExecution(tool);
 		const scope = options?.nestedToolScope;
 		return scope ? this.#wrapNestedToolForTtsr(prepared, scope, name) : prepared;
@@ -17400,10 +17410,59 @@ export class AgentSession {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
+	#allowsVideoRead(model: Model | undefined): boolean {
+		const tool = this.#toolRegistry.get("video_read");
+		return (
+			!!tool &&
+			this.#builtinToolIdentities.has(tool) &&
+			(this.#requestedToolNames?.has(tool.name) ?? true) &&
+			modelSupportsVideoAttachments(model) &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined()
+		);
+	}
+
+	#canAttachVideo(): boolean {
+		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
+	}
+
+	// Select the transport only after the model-selection fence and admission. In
+	// particular a slow first decode must not let a later follow-up start the run.
+	async #prepareVideoAttachments(
+		refs: VideoReferenceContent[],
+		signal?: AbortSignal,
+	): Promise<VideoReferenceContent[] | undefined> {
+		if (!this.#canAttachVideo()) return undefined;
+		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		const prepared: VideoReferenceContent[] = [];
+		for (const ref of refs) {
+			this.#assertPromptAdmissionFence(fence);
+			prepared.push(
+				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareCodexVideo(ref, fence.signal)),
+			);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
+	#toolNamesForModel(model: Model | undefined): string[] {
+		const names = this.getActiveToolNames().filter(name => name !== "video_read");
+		if (!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model)) names.push("video_read");
+		return names;
+	}
+
 	async #prepareDefaultModelSelectionPrompt(model: Model): Promise<string[] | undefined> {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		if (!this.getActiveToolNames().includes("edit")) return undefined;
-		const built = await this.#rebuildSystemPrompt(this.getActiveToolNames(), this.#toolRegistry, model);
+		const names = this.#toolNamesForModel(model);
+		if (!names.includes("edit") && !names.includes("video_read") && !this.#canAttachVideo()) return undefined;
+		const built = await this.#rebuildSystemPrompt(names, this.#toolRegistry, model);
 		return built.systemPrompt;
 	}
 
@@ -17449,7 +17508,8 @@ export class AgentSession {
 				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
 				tools: omittedHostTools,
 			});
-		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
+		if (this.getActiveToolNames().includes("edit") || this.#toolRegistry.has("video_read"))
+			await this.refreshBaseSystemPrompt();
 	}
 
 	/** Whether the current context has committed persisted, constructor, or caller MCP selection authority. */
@@ -18094,6 +18154,7 @@ export class AgentSession {
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const name of toolNames) {
+			if (name === "video_read" && !this.#allowsVideoRead(this.model)) continue;
 			const tool = this.#toolRegistry.get(name);
 			if (tool) {
 				tools.push(tool);
@@ -18354,8 +18415,10 @@ export class AgentSession {
 				}
 			}
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
-				if (appliedRevision !== undefined) this.#commitExplicitMCPToolSelectionAuthority();
-				else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
+				if (appliedRevision !== undefined) {
+					this.#videoReadExplicitlyDisabled = !toolNames.some(name => name.toLowerCase() === "video_read");
+					this.#commitExplicitMCPToolSelectionAuthority();
+				} else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
 			}
 		} catch (error) {
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
@@ -21304,6 +21367,11 @@ export class AgentSession {
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
+		const videoReferences =
+			!options?.synthetic && options?.attribution !== "agent" && options?.videoReferences?.length
+				? options.videoReferences
+				: undefined;
+		if (videoReferences && !text.trim()) text = "[Video]";
 		const hasUsableImage =
 			options?.images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
 		if (typeof text !== "string" || (text.trim().length === 0 && !hasUsableImage))
@@ -21321,9 +21389,10 @@ export class AgentSession {
 		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
-			const invocation = claimsGenuineUserIntent
-				? this.resolvePromptSkillInvocation(text, options?.images)
-				: undefined;
+			const invocation =
+				claimsGenuineUserIntent && !videoReferences
+					? this.resolvePromptSkillInvocation(text, options?.images)
+					: undefined;
 			if (invocation) {
 				const sessionId = this.sessionManager.getSessionId();
 				let promptAdmissionFence: PromptAdmissionFence = {
@@ -21468,6 +21537,7 @@ export class AgentSession {
 				let queued: QueuedFollowUpOwner;
 				try {
 					queued = await this.#queueSteer(expandedText, options?.images, {
+						videoReferences,
 						claimsGenuineUserIntent,
 						forceOneAtATime: true,
 						expectedPromptHandle: pending.forcedRun,
@@ -21505,6 +21575,7 @@ export class AgentSession {
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			const queued = await this.#queueSteer(expandedText, options?.images, {
+				videoReferences,
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
 				reservationSignal: pending ? admissionSignal : options.preflightSignal,
@@ -21535,12 +21606,14 @@ export class AgentSession {
 			const queued =
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+							videoReferences,
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
 							reservationSignal,
 							onQueuedAfterAdmission,
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
+							videoReferences,
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
 							reservationSignal,
@@ -21574,12 +21647,14 @@ export class AgentSession {
 					const queued =
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+									videoReferences,
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
 									reservationSignal,
 									onQueuedAfterAdmission,
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
+									videoReferences,
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
 									reservationSignal,
@@ -21601,6 +21676,9 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+				const attached = videoReferences
+					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
+					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -21610,6 +21688,7 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
+							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -22278,11 +22357,29 @@ export class AgentSession {
 									recentlyShownPaths.add(resolveReadPath(resolved, cwd));
 							}
 						}
-						fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
-							autoResizeImages: this.settings.get("images.autoResize"),
-							maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
-							recentlyShownPaths,
-						});
+						fileMentionMessages = await generateFileMentionMessages(
+							fileMentions,
+							cwd,
+							{
+								autoResizeImages: this.settings.get("images.autoResize"),
+								maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
+								recentlyShownPaths,
+							},
+							promptMessage.role === "user" && promptMessage.attribution !== "agent" && this.#canAttachVideo(),
+						);
+						if (modelSupportsCodexVideoFrames(this.model)) {
+							for (const mention of fileMentionMessages) {
+								if (mention.role !== "fileMention") continue;
+								for (const file of mention.files) {
+									if (file.video)
+										file.video = await this.#awaitPromptPreflight(
+											generation,
+											preflightSignal,
+											prepareCodexVideo(file.video, preflightSignal),
+										);
+								}
+							}
+						}
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and
@@ -22860,10 +22957,13 @@ export class AgentSession {
 		}
 	}
 
+	#videoSteerTail?: Promise<void>;
+
 	async #queueSteer(
 		text: string,
 		images?: ImageContent[],
 		options?: {
+			videoReferences?: VideoReferenceContent[];
 			claimsGenuineUserIntent?: boolean;
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -22891,9 +22991,46 @@ export class AgentSession {
 		});
 		assertImagePlaceholdersHavePayload(text, images);
 		const displayText = text || (images && images.length > 0 ? "[Image]" : "");
+		// Keep steer order while an earlier video is decoding. Steers must still be
+		// able to interrupt the current run independently of the follow-up queue.
+		let videoReferences: VideoReferenceContent[] | undefined;
+		const prior = this.#videoSteerTail;
+		if (prior || options?.videoReferences) {
+			const ready = Promise.withResolvers<void>();
+			this.#videoSteerTail = ready.promise;
+			const sessionId = this.sessionId;
+			const cancellation = this.#promptPreflightCancellationGeneration;
+			try {
+				if (prior) await prior;
+				if (
+					options?.reservationSignal?.aborted ||
+					sessionId !== this.sessionId ||
+					cancellation !== this.#promptPreflightCancellationGeneration
+				)
+					throw promptPreflightCancelledError();
+				if (options?.videoReferences)
+					videoReferences = await this.#prepareVideoAttachments(
+						options.videoReferences,
+						options.reservationSignal,
+					);
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: options?.allowDuringSessionTransition,
+					allowCancelAndSubmit: options?.allowCancelAndSubmit,
+				});
+			} finally {
+				if (this.#videoSteerTail === ready.promise) this.#videoSteerTail = undefined;
+				ready.resolve();
+			}
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			...(videoReferences ? { videoReferences } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -23045,7 +23182,12 @@ export class AgentSession {
 		assertImagePlaceholdersHavePayload(text, images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), options);
 	}
 
@@ -23061,7 +23203,12 @@ export class AgentSession {
 		assertImagePlaceholdersHavePayload(text, images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		return this.#queueFollowUpAfterReservation(
 			message,
 			text || (images && images.length > 0 ? "[Image]" : ""),
@@ -23200,6 +23347,11 @@ export class AgentSession {
 					undefined,
 					transitionGeneration,
 				);
+			}
+			if (options?.videoReferences && message.role === "user") {
+				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
+				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				if (refs) message.videoReferences = refs;
 			}
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
@@ -33201,6 +33353,17 @@ export class AgentSession {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
+		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
+		if (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		) {
+			const tools = this.#toolNamesForModel(model)
+				.map(name => this.#toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => !!tool);
+			this.#setGuardedAgentTools(tools);
+			this.#invalidateDiscoveryCaches();
+		}
 	}
 
 	#setModelWithProviderSessionReset(model: Model | undefined): void {
@@ -34133,11 +34296,16 @@ export class AgentSession {
 		const sourceIdByMessage = new Map<AgentMessage, string>();
 		const sourceIdBySignature = new Map<string, string | null>();
 		const sourceIdByTimestamp = new Map<string, string | null>();
+		const sourceIdByContentSignature = new Map<string, string | null>();
 		const timestampKey = (message: AgentMessage): string | undefined => {
 			const timestamp = (message as { timestamp?: unknown }).timestamp;
 			return typeof timestamp === "number" && Number.isFinite(timestamp)
 				? `${message.role}:${timestamp}`
 				: undefined;
+		};
+		const contentKey = (message: AgentMessage): string | undefined => {
+			const content = (message as { content?: unknown }).content;
+			return content === undefined ? undefined : JSON.stringify({ role: message.role, content });
 		};
 		const messagesWithProvenance = messages.map(message => {
 			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
@@ -34145,6 +34313,11 @@ export class AgentSession {
 			if (key) {
 				const existing = sourceIdByTimestamp.get(key);
 				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			const contentSignature = contentKey(message);
+			if (contentSignature) {
+				const existing = sourceIdByContentSignature.get(contentSignature);
+				sourceIdByContentSignature.set(contentSignature, existing === undefined ? (entryId ?? null) : null);
 			}
 			if (!entryId) return message;
 			sourceIdByMessage.set(message, entryId);
@@ -34175,22 +34348,71 @@ export class AgentSession {
 		const converted = await this.#convertToLlm(transformedMessages);
 		// Retained Codex history is serialized from these transformed messages, so a context
 		// handler that rewrote or redacted a kept user turn is what later replay restores.
-		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
+		const retainedSourceMessages: AgentMessage[] = [];
+		const retainedSourceIndices: number[] = [];
+		for (let index = 0; index < transformedMessages.length; index++) {
+			const message = transformedMessages[index];
+			if (!message || !isUserAuthoredQueuedMessage(message)) continue;
+			retainedSourceMessages.push(message);
+			retainedSourceIndices.push(index);
+		}
 		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
 		// Carry source entry identity with the transformed messages: object identity survives
 		// reordering (including the built-in no-op), carried symbols survive spread clones,
-		// unique content matches unchanged clones, and a unique source timestamp covers
-		// security-boundary deep clones (such as function hooks) that drop symbols.
-		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
-		const retainedUserEntryIds = retainedSourceMessages.map(message => {
+		// and a unique source timestamp covers security-boundary deep clones (such as function
+		// hooks) that drop symbols. A role/content match is only used when the transformed turn
+		// still occupies its source slot and its content is unique, covering fresh clones that
+		// change only their timestamp without letting a rewritten turn borrow another turn's
+		// content match. Strong matches reserve their entry ids first, so two transformed turns
+		// can never share one source id; ambiguous, conflicting, or rewritten turns omit
+		// provenance instead of guessing by content or position alone.
+		const retainedUserEntryIds: Array<string | undefined> = retainedSourceMessages.map(() => undefined);
+		const reservedEntryIds = new Set<string>();
+		const contentFallbackIndices: number[] = [];
+		for (let index = 0; index < retainedSourceMessages.length; index++) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
 			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
-			if (direct) return direct;
+			if (direct) {
+				if (reservedEntryIds.has(direct)) continue;
+				reservedEntryIds.add(direct);
+				retainedUserEntryIds[index] = direct;
+				continue;
+			}
 			const signature = JSON.stringify(message);
 			const matched = sourceIdBySignature.get(signature);
-			if (matched !== undefined) return matched ?? undefined;
+			if (matched !== undefined) {
+				if (matched && !reservedEntryIds.has(matched)) {
+					reservedEntryIds.add(matched);
+					retainedUserEntryIds[index] = matched;
+				}
+				continue;
+			}
 			const key = timestampKey(message);
-			return key ? (sourceIdByTimestamp.get(key) ?? undefined) : undefined;
-		});
+			const matchedTimestamp = key ? sourceIdByTimestamp.get(key) : undefined;
+			if (matchedTimestamp !== undefined) {
+				if (matchedTimestamp && !reservedEntryIds.has(matchedTimestamp)) {
+					reservedEntryIds.add(matchedTimestamp);
+					retainedUserEntryIds[index] = matchedTimestamp;
+				}
+				continue;
+			}
+			contentFallbackIndices.push(index);
+		}
+		for (const index of contentFallbackIndices) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
+			const transformedIndex = retainedSourceIndices[index];
+			const sourceMessage = transformedIndex === undefined ? undefined : messagesWithProvenance[transformedIndex];
+			if (!sourceMessage) continue;
+			const contentSignature = contentKey(message);
+			if (!contentSignature || contentSignature !== contentKey(sourceMessage)) continue;
+			const matchedContent = sourceIdByContentSignature.get(contentSignature);
+			if (!matchedContent || matchedContent !== sourceIdByMessage.get(sourceMessage)) continue;
+			if (reservedEntryIds.has(matchedContent)) continue;
+			reservedEntryIds.add(matchedContent);
+			retainedUserEntryIds[index] = matchedContent;
+		}
 		return {
 			context: {
 				systemPrompt: [...this.agent.state.systemPrompt],
@@ -38194,19 +38416,22 @@ export class AgentSession {
 				result = hookResult?.result;
 			}
 
-			result ??= await executePythonCommand(code, {
-				cwd,
-				sessionId: kernelSessionId,
-				kernelOwnerId,
-				kernelMode,
-				settings,
-				onChunk: onChunk
-					? chunk => {
-							if (ownsSession()) onChunk(chunk);
-						}
-					: undefined,
-				signal,
-			});
+			if (!result) {
+				const { executePython: executePythonCommand } = await import("../eval/py/executor");
+				result = await executePythonCommand(code, {
+					cwd,
+					sessionId: kernelSessionId,
+					kernelOwnerId,
+					kernelMode,
+					settings,
+					onChunk: onChunk
+						? chunk => {
+								if (ownsSession()) onChunk(chunk);
+							}
+						: undefined,
+					signal,
+				});
+			}
 			// Keep tracking the backend until it settles, but never publish its
 			// result into a successor session or expose stale completion output.
 			if (!ownsSession()) return cancelledResult();
@@ -41810,6 +42035,7 @@ export class AgentSession {
 	 */
 	async exportToHtml(outputPath?: string): Promise<string> {
 		const themeName = getCurrentThemeName();
+		const { exportSessionToHtml } = await import("../export/html");
 		return exportSessionToHtml(this.sessionManager, this.state, { outputPath, themeName });
 	}
 
