@@ -42,6 +42,27 @@ function makeArtifactFixture(): ArtifactFixture {
 }
 
 describe("exact managed artifact cleanup", () => {
+	it.skipIf(process.platform === "win32")("refuses an extra source link before a receipted rename", async () => {
+		const { root } = makeArtifactFixture();
+		const destination = path.join(root, "destination.md");
+		const alias = path.join(root, "alias");
+		const rename = native.renameNoReplacePathAsync;
+		let source = "";
+		using _hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+			source = args[0];
+			fs.linkSync(source, alias);
+			return rename(...args);
+		});
+		const receipt = vi.fn();
+		await expect(
+			publishManagedFileNoReplace(destination, Buffer.from("payload"), undefined, undefined, "default", receipt),
+		).rejects.toThrow("identity_mismatch");
+		expect(receipt).not.toHaveBeenCalled();
+		expect(fs.existsSync(destination)).toBe(false);
+		expect(fs.statSync(source).ino).toBe(fs.statSync(alias).ino);
+		expect(await Bun.file(alias).text()).toBe("payload");
+	});
+
 	for (const state of ["committed", "unknown"] as const) {
 		it(`reports an unreceipted ${state} rename and compensates only prior receipts`, async () => {
 			const { root } = makeArtifactFixture();
@@ -57,11 +78,17 @@ describe("exact managed artifact cleanup", () => {
 			const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
 				targets.push(args[1]);
 				if (targets.length === 1) return rename(...args);
-				if (state === "committed" && process.platform !== "win32") fs.linkSync(args[0], alias);
+				if (state === "committed" && process.platform !== "win32") {
+					// Simulate an alias appearing *after* the native source check. Exercise
+					// the real commit and terminal identity failure without a second preflight.
+					expect(args[3]?.nlink).toBe(1n);
+					fs.linkSync(args[0], alias);
+					return rename(args[0], args[1], args[2]);
+				}
 				const result = await rename(...args);
 				if (state === "unknown") throw fault;
 				// Windows can lose the terminal identity even when rename succeeded.
-				return process.platform === "win32" ? { ...result, identity: undefined } : result;
+				return { ...result, identity: undefined };
 			});
 			try {
 				const failure = await manager.commitAttemptStaging(attempt, "terminal").catch((error: unknown) => error);

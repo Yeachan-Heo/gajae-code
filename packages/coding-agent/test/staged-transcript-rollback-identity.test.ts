@@ -127,7 +127,7 @@ for (const change of ["replacement", "ctime"] as const) {
 		await expect(SessionManager.openStaged(path.join(root, "final.jsonl"))).rejects.toThrow();
 		if (!survivor || !bytes) throw new Error("Header source mutation did not run");
 		await expect(stat(header)).rejects.toMatchObject({ code: "ENOENT" });
-		expect(await readFile(source)).toEqual(bytes);
+		expect((await readFile(source)).equals(bytes)).toBe(true);
 		expect(await stat(source, { bigint: true })).toMatchObject({ ino: survivor.ino, ctimeNs: survivor.ctimeNs });
 	});
 
