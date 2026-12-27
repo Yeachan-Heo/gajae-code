@@ -538,3 +538,220 @@ describe("native history after following a manual viewport", () => {
 		}
 	});
 });
+
+describe("host paging across a transcript rewind", () => {
+	it("keeps relative wheel movement and admitted output across a rewind that shrinks the prefix", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const pending = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				return offsets.length === 1 ? pending.promise : offset;
+			},
+		});
+		const body = new Container();
+		const original = rows("row", 60);
+		const retained = original.slice(0, 30);
+		const bodyText = new Text(original.join("\n"), 0, 0);
+		body.addChild(bodyText);
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			const beforeRewind = term.getScrollBuffer().map(line => line.trimEnd());
+			expect(beforeRewind).toHaveLength(62);
+			expect(beforeRewind.slice(0, -term.rows)).toEqual(original.slice(0, 50));
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			pending.resolve(9);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9]);
+
+			tui.prepareViewportAnchorForTranscriptRebuild();
+			bodyText.setText(retained.join("\n"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender();
+			await term.waitForRender();
+			const afterRewind = term.getScrollBuffer().map(line => line.trimEnd());
+			expect(afterRewind).toHaveLength(beforeRewind.length);
+			expect(afterRewind.slice(0, -term.rows)).toEqual(beforeRewind.slice(0, -term.rows));
+			expect(visible(term)).toEqual([...retained.slice(-10), "status", "editor"]);
+
+			tui.scrollViewportBy(-1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 10]);
+			tui.scrollViewportBy(1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 10, 9]);
+
+			const continuation = rows("next", 15);
+			body.addChild(new Text(continuation.join("\n"), 0, 0));
+			tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+			tui.requestRender();
+			await term.waitForRender();
+			const archivedAfter = term
+				.getScrollBuffer()
+				.map(line => line.trimEnd())
+				.slice(0, -term.rows);
+			expect(archivedAfter.slice(0, beforeRewind.length - term.rows)).toEqual(beforeRewind.slice(0, -term.rows));
+			expect(archivedAfter.slice(beforeRewind.length - term.rows)).toEqual(continuation.slice(0, 5));
+			expect(visible(term)).toEqual([...continuation.slice(5), "status", "editor"]);
+			tui.scrollViewportBy(-1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 10, 9, 15]);
+		} finally {
+			pending.resolve(9);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it("preserves a host offset above a smaller retained prefix", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const pending = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				return offsets.length === 1 ? pending.promise : offset;
+			},
+		});
+		const body = new Container();
+		const original = rows("row", 60);
+		const retained = original.slice(0, 5);
+		const bodyText = new Text(original.join("\n"), 0, 0);
+		body.addChild(bodyText);
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			pending.resolve(9);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9]);
+
+			tui.prepareViewportAnchorForTranscriptRebuild();
+			bodyText.setText(retained.join("\n"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender();
+			await term.waitForRender();
+
+			tui.scrollViewportBy(1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 8]);
+			tui.scrollViewportBy(-1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 8, 9]);
+		} finally {
+			pending.resolve(9);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it("rebases on a clamped host reply after a rewind", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const pending = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		let maxOffset = 50;
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offsets.length === 1) return pending.promise;
+				return Math.min(offset, maxOffset);
+			},
+		});
+		const body = new Container();
+		const original = rows("row", 60);
+		const retained = original.slice(0, 30);
+		const bodyText = new Text(original.join("\n"), 0, 0);
+		body.addChild(bodyText);
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			pending.resolve(9);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9]);
+
+			tui.prepareViewportAnchorForTranscriptRebuild();
+			bodyText.setText(retained.join("\n"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender();
+			await term.waitForRender();
+			maxOffset = 8;
+
+			tui.scrollViewportBy(-1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 10]);
+			tui.scrollViewportBy(1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 10, 7]);
+			expect(tui.manualViewportActive).toBe(true);
+		} finally {
+			pending.resolve(9);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it.each(["follow", "replace-source", "reset-anchor"])("returns to live on %s after a rewind", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const pending = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				return offsets.length === 1 ? pending.promise : offset;
+			},
+		});
+		const body = new Container();
+		const original = rows("row", 60);
+		const retained = original.slice(0, 30);
+		const bodyText = new Text(original.join("\n"), 0, 0);
+		body.addChild(bodyText);
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			pending.resolve(9);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9]);
+
+			tui.prepareViewportAnchorForTranscriptRebuild();
+			bodyText.setText(retained.join("\n"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender();
+			await term.waitForRender();
+
+			if (action === "follow") expect(tui.followLiveViewport()).toBe(true);
+			else if (action === "replace-source") tui.setViewportOutputSource({ identity: "other", revision: 0n });
+			else tui.resetViewportAnchorIntent();
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+			expect(tui.manualViewportActive).toBe(false);
+		} finally {
+			pending.resolve(9);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+});

@@ -2133,7 +2133,9 @@ export class TUI extends Container {
 	// A native pager owns only the scroll position. Keep rendering the live
 	// transcript behind it so a resize can never archive an old page again.
 	#moveHostHistory(offset: number): void {
-		this.#hostHistoryTop = offset ? Math.max(0, this.#nativeScrollbackViewportTop - offset) : undefined;
+		// Keep the anchor signed: a boundary rebase may shrink the logical
+		// frontier below an acknowledged host offset without moving the host.
+		this.#hostHistoryTop = offset ? this.#nativeScrollbackViewportTop - offset : undefined;
 		this.#pendingHostOffset = offset;
 		if (this.#inFlightHostOffset === undefined) void this.#drainHostScroll();
 	}
@@ -2178,7 +2180,7 @@ export class TUI extends Container {
 				if (actual !== undefined && (offset !== 0 || actual === 0)) {
 					// Rebase at acknowledgment. A preview can move the live screen
 					// without adding any rows to the host's scrollback.
-					this.#hostHistoryTop = actual ? Math.max(0, this.#nativeScrollbackViewportTop - actual) : undefined;
+					this.#hostHistoryTop = actual ? this.#nativeScrollbackViewportTop - actual : undefined;
 					this.#hostScrollNeedsReset = false;
 					continue;
 				}
@@ -2247,7 +2249,12 @@ export class TUI extends Container {
 			const frontier = this.#nativeScrollbackViewportTop;
 			const current =
 				this.#pendingHostOffset ?? this.#inFlightHostOffset ?? frontier - (this.#hostHistoryTop ?? frontier);
-			this.#moveHostHistory(Math.max(0, Math.min(frontier, current - delta)));
+			const target = current - delta;
+			// A boundary rebase can leave the acknowledged host offset above the
+			// logical frontier. Keep relative movement outbound there and let the
+			// host clamp instead of pulling the page back toward live.
+			const upper = current > frontier ? Math.max(current, target) : frontier;
+			this.#moveHostHistory(Math.max(0, Math.min(upper, target)));
 			return true;
 		}
 		return this.#scrollLocalViewportBy(delta, options?.pin);
@@ -5541,11 +5548,18 @@ export class TUI extends Container {
 	}
 
 	#resetAdmissionBoundary(shared: number): void {
+		// Rebase a live host page to the new logical frontier without turning its
+		// relative position into an absolute return to live.
+		const hostOffset =
+			this.#hostHistoryTop === undefined
+				? undefined
+				: Math.max(0, this.#nativeScrollbackViewportTop - this.#hostHistoryTop);
 		// This mapping already accounts for the header offset. Do not infer it
 		// again from the last editor contraction on the same frame.
 		this.#suffixContractionFrontier = false;
 		this.#durableLineCount = shared;
 		this.#nativeScrollbackViewportTop = shared;
+		if (hostOffset !== undefined) this.#hostHistoryTop = shared - hostOffset;
 		this.#scrollbackResumeViewportTop = shared;
 		this.#liveTailBaselineViewportTop = shared;
 		this.#liveOverlapEnd = 0;
