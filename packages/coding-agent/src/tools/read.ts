@@ -1542,7 +1542,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		});
 	}
 	readonly parameters = readSchema;
-	readonly nonAbortable = true;
+	readonly nonAbortable = false;
 	readonly strict = true;
 	readonly safeSummary = summarizeReadToolActivity;
 
@@ -2737,6 +2737,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			return textResult(`(audio not attached: audio file is unavailable; ${displayPath}, ${summaryDetails})`);
 		}
 		const prepared = await prepareAudio(reference, { signal, ...range });
+		throwIfAborted(signal);
 		if (typeof prepared === "string") {
 			return textResult(`(audio not attached: ${prepared}; ${displayPath}, ${summaryDetails})`);
 		}
@@ -2971,6 +2972,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			} catch {
 				audioOnlyWebm = false;
 			}
+			throwIfAborted(signal);
 		}
 		// A confined WebM must not be reopened by a media probe; summarize it without sending media.
 		if (audioFileMime !== undefined || audioOnlyWebm || (isWebmPath && !canReopenForAudio)) {

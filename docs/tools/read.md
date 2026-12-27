@@ -265,7 +265,7 @@ Notes: ...
   - Uses `session.internalRouter` for internal URLs.
   - Uses `session.allocateOutputArtifact()` for cached/truncated URL output.
 - Background work / cancellation
-  - Most branches honor `AbortSignal`; the tool itself is marked `nonAbortable = true`, but helper paths still call `throwIfAborted(signal)`.
+  - `read` receives the dispatch `AbortSignal`. Cancellation is cooperative: audio reads stop and reap the active `ffprobe` or `ffmpeg` process; synchronous operations may finish before observing the signal.
 
 ## Limits & Caps
 - Shared text truncation defaults from `packages/coding-agent/src/session/streaming-output.ts`:

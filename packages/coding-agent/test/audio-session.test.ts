@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import { type AudioAttachment, getBundledModel, type Model } from "@gajae-code/ai/core";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { streamOpenAICodexResponses } from "@gajae-code/ai/providers/openai-codex-responses";
 import { TempDir } from "@gajae-code/utils";
 import { Settings } from "../src/config/settings";
@@ -62,7 +63,7 @@ function installStream(session: AgentSession, requests: string[], getHold: () =>
 async function createSessionFixture(
 	cwd: string,
 	model: Model<"openai-codex-responses">,
-	options?: { trustedPromptOnly?: boolean },
+	options?: { trustedPromptOnly?: boolean; read?: boolean },
 ) {
 	const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 	authStorage.setRuntimeApiKey("openai-codex", "test-key");
@@ -75,7 +76,7 @@ async function createSessionFixture(
 		authStorage,
 		settings,
 		model,
-		toolNames: [],
+		toolNames: options?.read ? ["read"] : [],
 		disableExtensionDiscovery: true,
 		extensions: [],
 		skills: [],
@@ -90,6 +91,43 @@ async function createSessionFixture(
 	});
 	return { authStorage, settings, session };
 }
+
+test("aborting a dispatched read cancels in-flight audio preparation", async () => {
+	using tmp = TempDir.createSync("gjc-audio-read-abort-");
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	await Bun.write(path.join(tmp.path(), "clip.wav"), "fixture");
+	const { session, authStorage } = await createSessionFixture(tmp.path(), model, { read: true });
+	const started = Promise.withResolvers<AbortSignal | undefined>();
+	const release = Promise.withResolvers<void>();
+	using prepare = spyOn(audioUtils, "prepareAudio").mockImplementation(async (_, options) => {
+		const signal = options?.signal;
+		signal?.addEventListener("abort", () => release.resolve(), { once: true });
+		started.resolve(signal);
+		await release.promise;
+		return "cancelled";
+	});
+	try {
+		session.agent.streamFn = createMockModel({
+			responses: [{ content: [{ type: "toolCall", name: "read", arguments: { path: "clip.wav:0-1" } }] }],
+		}).stream;
+		const prompt = session.prompt("Read the first second of clip.wav");
+		const signal = await Promise.race([
+			started.promise,
+			prompt.then(() => {
+				throw new Error("read did not reach the audio decoder");
+			}),
+		]);
+		expect(signal?.aborted).toBe(false);
+		await session.abort({ cause: "user_interrupt" });
+		expect(signal?.aborted).toBe(true);
+		await prompt;
+		expect(prepare).toHaveBeenCalledTimes(1);
+	} finally {
+		release.resolve();
+		await session.dispose();
+		authStorage.close();
+	}
+}, 20_000);
 
 test("audio attachments are prepared only for eligible genuine prompts", async () => {
 	using tmp = TempDir.createSync("gjc-audio-session-");
