@@ -415,6 +415,44 @@ describe("AgentSession ephemeral context", () => {
 		expect(catalogModel.calls).toHaveLength(0);
 	});
 
+	it("accepts resolver aliases whose re-resolved headers use a fresh object", async () => {
+		type AliasedModel = MockModel & { headers?: Record<string, string> };
+		const clones: AliasedModel[] = [];
+		const makeAlias = (): MockModel => {
+			const clone = createMockModel({ handler: () => ({ content: ["alias reply"] }) });
+			(clone as AliasedModel).headers = { "X-Base": "v" };
+			clones.push(clone as AliasedModel);
+			return clone;
+		};
+		const { session } = createHarness({
+			registryOverrides: {
+				getApiKey: async (model: { headers?: Record<string, string> }) => {
+					model.headers = { ...(model.headers ?? {}), Authorization: "Bearer alias-key" };
+					return "alias-key";
+				},
+				isCatalogModel: () => true,
+				authStorage: {
+					getProviderConfigurationGeneration: () => 0,
+					releaseCredentialScope: () => {},
+				},
+				getAuthStorageOwner: () => undefined,
+				find: () => makeAlias(),
+				getCatalogGeneration: () => 0,
+				getRequestHeaders: (model: { headers?: Record<string, string> }, apiKey: string | undefined) => ({
+					...(model.headers ?? {}),
+					...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+				}),
+				reserveModelDispatch: () => () => {},
+			},
+		});
+		const turn = await session.runEphemeralTurn({ promptText: "alias headers" });
+		expect(turn.replyText).toBe("alias reply");
+		expect(clones).toHaveLength(2);
+		expect(clones[0]?.calls).toHaveLength(1);
+		expect(clones[0]?.headers?.Authorization).toBe("Bearer alias-key");
+		expect(clones[1]?.calls).toHaveLength(0);
+	});
+
 	it("marks tool-result images on a background ephemeral request and leaves user images", async () => {
 		const { session, providerContexts } = createHarness();
 		const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };

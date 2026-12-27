@@ -39898,7 +39898,7 @@ export class AgentSession {
 			// Message preparation yields to extension and context transforms. Acquire the dispatch
 			// lease first, then bind the selected model and its credential to one catalog
 			// generation before dispatch so a reloaded endpoint never receives the new provider key.
-			let effectiveModel = resolveCurrentModel(model);
+			const effectiveModel = resolveCurrentModel(model);
 			const ownsEffectiveModel = isRegistryModel(effectiveModel);
 			const generationBeforeCredential = ownsEffectiveModel
 				? this.#modelRegistry.getCatalogGeneration?.()
@@ -39915,6 +39915,12 @@ export class AgentSession {
 				? this.#modelRegistry.getCatalogGeneration?.()
 				: undefined;
 			const currentModel = resolveCurrentModel(effectiveModel);
+			// Compare headers with the resolved credential normalized into both sides: a resolver alias
+			// re-resolves to a fresh clone whose headers object is not the one getApiKey() bound.
+			const currentHeaders =
+				typeof this.#modelRegistry.getRequestHeaders === "function"
+					? this.#modelRegistry.getRequestHeaders(currentModel, apiKey)
+					: currentModel.headers;
 			if (
 				ownsEffectiveModel &&
 				((generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
@@ -39922,13 +39928,13 @@ export class AgentSession {
 						(currentModel.provider !== effectiveModel.provider ||
 							currentModel.api !== effectiveModel.api ||
 							currentModel.baseUrl !== effectiveModel.baseUrl ||
-							currentModel.headers !== effectiveModel.headers)))
+							!util.isDeepStrictEqual(effectiveModel.headers, currentHeaders))))
 			) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",
 				);
 			}
-			effectiveModel = currentModel;
+			// Keep effectiveModel: it carries the generated credential header bound to apiKey.
 			const context: Context = {
 				systemPrompt: this.systemPrompt,
 				messages: normalizeMessagesForProvider(llmMessages, effectiveModel),
