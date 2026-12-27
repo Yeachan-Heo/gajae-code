@@ -11,6 +11,7 @@ import {
 } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { SESSION_STAGING_DIRNAME } from "../src/session/session-staging-paths";
+import { MemorySessionStorage } from "../src/session/session-storage";
 import { expectedDirectoryRoot } from "./helpers/managed-directory-root";
 
 const roots: string[] = [];
@@ -64,6 +65,23 @@ for (const managed of [false, true]) {
 				)
 			: SessionManager.openStaged(final, undefined, attemptId, undefined, root, parent);
 	}
+
+	it(`rejects memory storage before creating staging files (managed=${managed})`, async () => {
+		const { parent, root, attemptId } = await fixture(managed);
+		const storage = new MemorySessionStorage();
+		const final = path.join(root, "final.jsonl");
+		const store = parent.getManagedStore();
+		// Retaining the managed destination can initialize its recovery directory on Linux.
+		const destination = store && SessionManager.nestedManagedDestination(store, root);
+		const open = (id: string) =>
+			store && destination
+				? SessionManager.openStagedNestedManaged(final, destination, store, storage, id)
+				: SessionManager.openStaged(final, storage, id);
+		const before = await fs.readdir(root);
+		await expect(open("../unsafe")).rejects.toThrow("Unsafe artifact attempt id");
+		await expect(open(attemptId)).rejects.toThrow("Staged sessions require FileSessionStorage");
+		expect(await fs.readdir(root)).toEqual(before);
+	});
 
 	it(`refuses a concurrent transcript at exclusive creation (managed=${managed})`, async () => {
 		const { parent, root } = await fixture(managed);

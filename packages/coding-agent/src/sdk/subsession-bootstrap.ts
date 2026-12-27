@@ -36,6 +36,8 @@ interface ServiceBootstrap extends Bootstrap {
 	onConnectionLost?: () => void;
 }
 
+const serviceConnections = new WeakMap<SubsessionService, () => Promise<void>>();
+
 export function createSubsessionService(
 	options: ServiceBootstrap,
 	createRouter: (options: SessionRouterOptions) => SessionRouter = config => new SessionRouter(config),
@@ -71,6 +73,10 @@ export function createSubsessionService(
 		},
 		options,
 	);
+	serviceConnections.set(service, async () => {
+		await owner.connect();
+		owner.assertCurrent();
+	});
 	return service;
 }
 
@@ -92,7 +98,7 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 	const rosterListeners = new Set<() => void>();
 	let detachRoster: (() => void) | undefined;
 
-	const makeService = (grant: ParentCapabilityGrant): SubsessionService => {
+	const makeService = (grant: ParentCapabilityGrant, onLost?: () => void): SubsessionService => {
 		const token = ++generation;
 		return createSubsessionService({
 			...options,
@@ -100,6 +106,7 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 			onConnectionLost: () => {
 				if (closed || token !== generation) return;
 				lost = true;
+				onLost?.();
 			},
 		});
 	};
@@ -118,10 +125,28 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 	let activeService = makeService(options.grant);
 	attachRoster(activeService);
 
-	const acceptRecoveredService = (service: SubsessionService, grant: ParentCapabilityGrant): void => {
+	const acceptRecoveredService = async (
+		service: SubsessionService,
+		grant: ParentCapabilityGrant,
+		candidateLost: () => boolean,
+	): Promise<void> => {
 		if (options.activateGrant && !options.activateGrant(grant)) {
 			grant.revoke();
-			void service.dispose().catch(() => {});
+			await service.dispose().catch(() => {});
+			return;
+		}
+		try {
+			const connect = serviceConnections.get(service);
+			if (!connect) throw new Error("Subsession service connection is unavailable.");
+			await connect();
+		} catch {
+			grant.revoke();
+			await service.dispose().catch(() => {});
+			return;
+		}
+		if (closed || candidateLost()) {
+			grant.revoke();
+			await service.dispose().catch(() => {});
 			return;
 		}
 		const previousService = activeService;
@@ -150,13 +175,16 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 					nextGrant.revoke();
 					return;
 				}
-				nextService = makeService(nextGrant);
+				let candidateLost = false;
+				nextService = makeService(nextGrant, () => {
+					candidateLost = true;
+				});
 				if (closed) {
 					nextGrant.revoke();
 					await nextService.dispose().catch(() => {});
 					return;
 				}
-				acceptRecoveredService(nextService, nextGrant);
+				await acceptRecoveredService(nextService, nextGrant, () => candidateLost);
 			} catch {
 				nextGrant?.revoke();
 				await nextService?.dispose().catch(() => {});
