@@ -48,7 +48,7 @@ describe("G2 gjc ACL gate", () => {
 		});
 	});
 
-	it("allows sanctioned gjc bash commands, bash mutations, and non-.gjc writes", async () => {
+	it("allows sanctioned gjc bash commands and non-.gjc writes, but blocks bash .gjc mutations", async () => {
 		await withTempCwd(async cwd => {
 			const gjcCommand = await getWorkflowMutationDecision({
 				cwd,
@@ -62,7 +62,15 @@ describe("G2 gjc ACL gate", () => {
 				tool: tool("bash"),
 				args: { command: "rm -rf .gjc/specs" },
 			});
-			expect(bashMutation.blocked).toBe(false);
+			expect(bashMutation.blocked).toBe(true);
+			expect(bashMutation.message).toContain("runtime-owned");
+
+			const bashProductMutation = await getWorkflowMutationDecision({
+				cwd,
+				tool: tool("bash"),
+				args: { command: "rm -rf src/generated" },
+			});
+			expect(bashProductMutation.blocked).toBe(false);
 
 			const productWrite = await getWorkflowMutationDecision({
 				cwd,
@@ -71,11 +79,12 @@ describe("G2 gjc ACL gate", () => {
 			});
 			expect(productWrite.blocked).toBe(false);
 
-			// Per #951 the mutation guard never blocks `bash`; `.gjc/**` is gated only
-			// through the dedicated write/edit/ast_edit tools, so bash targeting .gjc is allowed.
+			// Bash writes to runtime-owned `.gjc/**` state are blocked outside planning too,
+			// so model-controlled shell commands cannot forge workflow cancellation markers.
 			for (const command of ["echo x > .gjc/state/foo.json", "rm -rf .gjc/specs"]) {
 				const gjcBash = await getWorkflowMutationDecision({ cwd, tool: tool("bash"), args: { command } });
-				expect(gjcBash.blocked).toBe(false);
+				expect(gjcBash.blocked).toBe(true);
+				expect(gjcBash.message).toContain("runtime-owned");
 			}
 		});
 	});

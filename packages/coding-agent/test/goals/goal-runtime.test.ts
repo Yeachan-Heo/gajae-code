@@ -53,7 +53,14 @@ function cloneEvent(event: GoalRuntimeEvent): GoalRuntimeEvent {
 	return { ...event };
 }
 
-function createHarness(initial: { state?: GoalModeState; usage?: GoalTokenUsage; now?: number } = {}) {
+function createHarness(
+	initial: {
+		state?: GoalModeState;
+		usage?: GoalTokenUsage;
+		now?: number;
+		canContinue?: () => boolean | Promise<boolean>;
+	} = {},
+) {
 	let state = cloneState(initial.state);
 	let usage = createUsage(initial.usage);
 	let now = initial.now ?? 0;
@@ -62,6 +69,7 @@ function createHarness(initial: { state?: GoalModeState; usage?: GoalTokenUsage;
 	const hiddenMessages: Array<{ customType: string; content: string; deliverAs?: "steer" | "followUp" | "nextTurn" }> =
 		[];
 	const host: GoalRuntimeHost = {
+		canContinue: initial.canContinue,
 		getState: () => cloneState(state),
 		setState: next => {
 			state = cloneState(next);
@@ -235,6 +243,44 @@ describe("goal runtime", () => {
 		expect(state?.goal.tokensUsed).toBe(4);
 		expect(state?.goal.timeUsedSeconds).toBe(1);
 		expect(harness.persists.at(-1)?.mode).toBe("goal");
+	});
+
+	it("keeps the exported prompt builders synchronous and exposes hold-aware async variants", async () => {
+		let checks = 0;
+		const harness = createHarness({
+			state: { enabled: true, mode: "active", goal: createGoal() },
+			canContinue: async () => {
+				checks++;
+				return false;
+			},
+		});
+
+		// The exported contract stays synchronous: existing callers receive
+		// string | undefined and never await a prompt build.
+		expect(harness.runtime.buildActivePrompt()).toBeTypeOf("string");
+		expect(harness.runtime.buildContinuationPrompt()).toBeTypeOf("string");
+		expect(checks).toBe(0);
+
+		// Hold-aware surfaces opt into the asynchronous veto explicitly.
+		expect(await harness.runtime.buildActivePromptIfAllowed()).toBeUndefined();
+		expect(await harness.runtime.buildContinuationPromptIfAllowed()).toBeUndefined();
+		expect(checks).toBe(2);
+	});
+
+	it("awaits an asynchronous continuation veto during thread restore", async () => {
+		let checks = 0;
+		const harness = createHarness({
+			state: { enabled: true, mode: "active", goal: createGoal() },
+			canContinue: async () => {
+				checks++;
+				return false;
+			},
+		});
+
+		const resumed = await harness.runtime.onThreadResumed();
+		expect(checks).toBe(1);
+		expect(resumed).toBeUndefined();
+		expect(harness.events).toEqual([]);
 	});
 
 	it("keeps active goals active when a thread resumes", async () => {

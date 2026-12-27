@@ -3863,9 +3863,17 @@ test("bus btw.ask forwards caller exchanges to the session runner and advertises
 		const endpoint = await Bun.file(endpointFile).json();
 		client = await SdkClient.connect(endpoint.url, endpoint.token);
 		const capabilities = await client.query("runtime.capabilities", {});
-		const advertised = (capabilities as unknown as { page?: { items?: Array<{ btwAskExchangesVersion?: number }> } })
-			.page?.items?.[0];
+		const advertised = (
+			capabilities as unknown as {
+				page?: { items?: Array<{ btwAskExchangesVersion?: number; humanGoalStopVersion?: number }> };
+			}
+		).page?.items?.[0];
 		expect(advertised?.btwAskExchangesVersion).toBe(1);
+		expect(advertised?.humanGoalStopVersion).toBe(1);
+		await expect(client.control("mode.goal.operate", { op: "drop", force: true })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: "Confirm /goal drop --force in the owning terminal instead.",
+		});
 		const result = await client.control("btw.ask", {
 			question: "follow-up",
 			exchanges: [{ question: "earlier", reply: "earlier reply" }],
@@ -11102,6 +11110,34 @@ test("SDK endpoint applies typed skill, plan, goal, and config controls with obs
 			input: { op: "create", objective: "Ship it" },
 		}),
 	).toMatchObject({ ok: true });
+	expect(await request("q04", { type: "query_request", id: "q04", query: "Q04" })).toMatchObject({
+		ok: true,
+		page: { items: [{ enabled: true, goal: { objective: "Ship it", status: "active" } }] },
+	});
+	expect(
+		await request("goal-force", {
+			type: "control_request",
+			id: "goal-force",
+			operation: "mode.goal.operate",
+			input: { op: "drop", force: true },
+		}),
+	).toMatchObject({ ok: false, error: { code: "operation_prohibited" } });
+	expect(
+		await request("goal-force-field", {
+			type: "control_request",
+			id: "goal-force-field",
+			operation: "mode.goal.operate",
+			input: { op: "drop", forceDrop: true },
+		}),
+	).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+	expect(
+		await request("goal-force-op", {
+			type: "control_request",
+			id: "goal-force-op",
+			operation: "mode.goal.operate",
+			input: { op: "drop --force" },
+		}),
+	).toMatchObject({ ok: false, error: { code: "invalid_input" } });
 	expect(await request("q04", { type: "query_request", id: "q04", query: "Q04" })).toMatchObject({
 		ok: true,
 		page: { items: [{ enabled: true, goal: { objective: "Ship it", status: "active" } }] },

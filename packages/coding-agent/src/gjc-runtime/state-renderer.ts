@@ -273,8 +273,11 @@ export function renderUltragoalStatusMarkdown(summary: {
 	nudgeTargetKind?: string;
 }): string {
 	const goalsPath = terminalLine(summary.paths.goalsPath);
-	if (!summary.exists)
+	if (!summary.exists) {
+		if (summary.status === "held")
+			return `# ultragoal status\n\n- status: held\n- No ultragoal plan snapshot was found at ${goalsPath}, but a human cancellation marker holds this run from activating.\n`;
 		return `# ultragoal status\n\n- status: missing\n- No ultragoal plan found at ${goalsPath}. Run \`gjc ultragoal create-goals --brief "..."\` first.\n`;
+	}
 	const counts = Object.entries(summary.counts)
 		.map(([key, value]) => `${terminalLine(key)}=${value}`)
 		.join(" ");

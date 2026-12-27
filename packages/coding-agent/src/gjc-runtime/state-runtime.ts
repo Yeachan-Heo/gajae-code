@@ -115,6 +115,7 @@ import {
 	writeArtifact,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "./state-writer";
+import { isUltragoalRunHeld } from "./ultragoal-cancellation";
 import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "./ultragoal-runtime";
 import {
 	anchorInputFileArgs,
@@ -1536,6 +1537,9 @@ async function reconcileWorkflowSkillStateUnlocked(
 	sessionId: string,
 ): Promise<{ stateFile: string }> {
 	const { cwd, mode, threadId, turnId, active, payload } = options;
+	if (mode === "ultragoal" && active && (await isUltragoalRunHeld(cwd, sessionId))) {
+		throw new StateCommandError(2, "Ultragoal is on hold; refusing reactivation. Start a new run in a new session.");
+	}
 	const filePath = modeStateFile(cwd, mode, sessionId);
 	if (options.verifyUltragoalPlanAbsent) {
 		if (mode !== "ultragoal" || active || options.ultragoalPlanSha256) {
@@ -1848,6 +1852,12 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	const { gjcSessionId: sessionId, threadId, turnId, payload } = selectors;
 	if (!payload) throw new StateCommandError(2, "gjc state write requires --input '<json>'");
 	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
+	if (mode === "ultragoal" && (await isUltragoalRunHeld(cwd, sessionId))) {
+		throw new StateCommandError(
+			2,
+			"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
+		);
+	}
 	if (!mode)
 		throw new StateCommandError(
 			2,
@@ -5222,6 +5232,9 @@ async function handleHandoffUnlocked(
 ): Promise<StateCommandResult> {
 	const { selectors, caller, callee, calleeIsWorkflow, callerPath, calleePath } = resolved;
 	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
+	if (callee === "ultragoal" && (await isUltragoalRunHeld(cwd, sessionId))) {
+		throw new StateCommandError(2, "Ultragoal is on hold; refusing handoff. Start a new run in a new session.");
+	}
 	const forced = hasFlag(args, "--force");
 	const executionBoundaryFlag = parseRalplanExecutionBoundaryArgs(args);
 	let cliExecutionBoundary: RalplanExecutionBoundary | undefined;

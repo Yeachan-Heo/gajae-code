@@ -360,7 +360,7 @@ describe("GoalTool", () => {
 		);
 
 		// continuation is armed while the goal is active
-		expect(harness.runtime.buildContinuationPrompt()).toBeTypeOf("string");
+		expect(await harness.runtime.buildContinuationPrompt()).toBeTypeOf("string");
 
 		const result = await tool.execute("call-pause", { op: "pause" });
 		expect(result.details?.op).toBe("pause");
@@ -368,7 +368,7 @@ describe("GoalTool", () => {
 		expect(harness.getState()?.enabled).toBe(false);
 
 		// pausing suppresses the autonomous continuation steer
-		expect(harness.runtime.buildContinuationPrompt()).toBeUndefined();
+		expect(await harness.runtime.buildContinuationPrompt()).toBeUndefined();
 		// an active goal is persisted in the goal_paused mode when parked
 		expect(harness.persists).toContain("goal_paused");
 	});
@@ -387,12 +387,12 @@ describe("GoalTool", () => {
 		);
 
 		await tool.execute("call-pause", { op: "pause" });
-		expect(harness.runtime.buildContinuationPrompt()).toBeUndefined();
+		expect(await harness.runtime.buildContinuationPrompt()).toBeUndefined();
 
 		const resumed = await tool.execute("call-resume", { op: "resume" });
 		expect(resumed.details?.goal?.status).toBe("active");
 		expect(harness.getState()?.enabled).toBe(true);
-		expect(harness.runtime.buildContinuationPrompt()).toBeTypeOf("string");
+		expect(await harness.runtime.buildContinuationPrompt()).toBeTypeOf("string");
 	});
 	it("op=pause rejects a completed goal and leaves its lifecycle intact", async () => {
 		const harness = createRuntimeHarness({

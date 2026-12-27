@@ -192,6 +192,31 @@ test("SdkClient gates requests on hello and correlates success and typed errors"
 	});
 });
 
+test("SdkClient rejects force-shaped mode.goal.operate before wire dispatch", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token");
+		const socket = await connect(client);
+		const sentBefore = socket.sent.length;
+		await expect(client.control("mode.goal.operate", { op: "drop", force: true })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: "Confirm /goal drop --force in the owning terminal instead.",
+		});
+		expect(socket.sent).toHaveLength(sentBefore);
+		const ordinary = client.control("mode.goal.operate", { op: "pause" });
+		await flush();
+		const frame = sent(socket, sentBefore);
+		expect(frame).toMatchObject({
+			type: "control_request",
+			operation: "mode.goal.operate",
+			input: { op: "pause" },
+		});
+		if (typeof frame.id !== "string") throw new Error("ordinary goal request id missing");
+		socket.message({ type: "control_response", id: frame.id, ok: true, result: { paused: true } });
+		await expect(ordinary).resolves.toMatchObject({ result: { paused: true } });
+		await client.close();
+	});
+});
+
 test("SdkClient sends configured capabilities in the client hello", async () => {
 	await withFakeTransport(async () => {
 		const client = new SdkClient("ws://sdk.test", "token", {

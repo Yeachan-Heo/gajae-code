@@ -128,9 +128,68 @@ export async function asConfigDatabaseError(error: unknown, dbPath: string): Pro
 	return denial ? new ConfigDirectoryError(directory, denial.code, error) : undefined;
 }
 
-async function loadInstallationSecret(deps: MachineIdentityDeps): Promise<string> {
+function installationSecretPath(deps: MachineIdentityDeps): { directory: string; file: string } {
 	const directory = deps.configRootDir ?? getConfigRootDir();
-	const file = path.join(directory, "machine-identity.secret");
+	return { directory, file: path.join(directory, "machine-identity.secret") };
+}
+
+function hostEvidenceHmac(installationSecret: string, domain: string, payload: string): string {
+	return crypto
+		.createHmac("sha256", Buffer.from(installationSecret, "hex"))
+		.update(`gajae-code:host-evidence:v1:${domain}\0`)
+		.update(payload)
+		.digest("hex");
+}
+
+/** Public, non-secret identifier for the installation key that signed host evidence. */
+function hostEvidenceKeyId(installationSecret: string): string {
+	return crypto
+		.createHash("sha256")
+		.update("gajae-code:host-evidence-key-id:v1\0")
+		.update(Buffer.from(installationSecret, "hex"))
+		.digest("hex")
+		.slice(0, 32);
+}
+
+/**
+ * Read an existing installation secret without creating one. Verification must
+ * not mint a fresh key in another config root: a missing or unreadable secret
+ * leaves marker evidence unverifiable rather than silently re-keying it.
+ */
+async function readExistingInstallationSecret(deps: MachineIdentityDeps): Promise<string | undefined> {
+	if (deps.installationSecret !== undefined) return deps.installationSecret;
+	const { file } = installationSecretPath(deps);
+	let unsettledReads = 0;
+	for (;;) {
+		try {
+			const before = await fs.lstat(file);
+			if (!before.isFile() || before.isSymbolicLink())
+				throw new Error(`installation identity secret is not a regular file at ${file}`);
+			const handle = await fs.open(file, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+			let secret: string;
+			try {
+				const stat = await handle.stat();
+				if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino)
+					throw new Error(`installation identity secret changed while opening at ${file}`);
+				secret = (await Bun.file(handle.fd).text()).trim();
+			} finally {
+				await handle.close();
+			}
+			if (/^[0-9a-f]{64}$/.test(secret)) return secret;
+			if (unsettledReads++ < 4) {
+				await Bun.sleep(10);
+				continue;
+			}
+			throw new Error(`installation identity secret is malformed at ${file}`);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+			throw error;
+		}
+	}
+}
+
+async function loadInstallationSecret(deps: MachineIdentityDeps): Promise<string> {
+	const { directory, file } = installationSecretPath(deps);
 	const link = deps.link ?? fs.link;
 	const syncDirectory = async (): Promise<void> => {
 		if ((deps.platform ?? process.platform) === "win32") return;
@@ -171,7 +230,7 @@ async function loadInstallationSecret(deps: MachineIdentityDeps): Promise<string
 				if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino)
 					throw new Error(`installation identity secret changed while opening at ${file}`);
 				await handle.chmod(0o600);
-				secret = (await handle.readFile("utf8")).trim();
+				secret = (await Bun.file(handle.fd).text()).trim();
 			} finally {
 				await handle.close();
 			}
@@ -309,4 +368,85 @@ export async function loadInstallationHostId(deps: MachineIdentityDeps = {}): Pr
 /** @internal Recognizes owner records written before installation-keyed identities. */
 export async function loadLegacyInstallationHostId(deps: MachineIdentityDeps = {}): Promise<string> {
 	return legacyMachineIdentity(await loadRawMachineIdentity(deps));
+}
+
+/**
+ * Sign host-owned evidence with the installation secret. This authenticates
+ * runtime state written by the owning host process without persisting the raw
+ * secret in the evidence itself.
+ */
+export interface HostEvidenceEnvelope {
+	hostAuth: string;
+	hostAuthKeyId: string;
+}
+
+export type HostEvidenceVerification = "valid" | "invalid" | "unverifiable";
+
+/** Sign host-owned evidence and identify the installation key without exposing it. */
+export async function signHostEvidenceEnvelope(
+	domain: string,
+	payload: string,
+	deps: MachineIdentityDeps = {},
+): Promise<HostEvidenceEnvelope> {
+	const installationSecret = deps.installationSecret ?? (await loadInstallationSecret(deps));
+	if (!/^[0-9a-f]{64}$/.test(installationSecret)) throw new Error("installation identity secret is malformed");
+	return {
+		hostAuth: hostEvidenceHmac(installationSecret, domain, payload),
+		hostAuthKeyId: hostEvidenceKeyId(installationSecret),
+	};
+}
+
+export async function signHostEvidence(
+	domain: string,
+	payload: string,
+	deps: MachineIdentityDeps = {},
+): Promise<string> {
+	return (await signHostEvidenceEnvelope(domain, payload, deps)).hostAuth;
+}
+
+/**
+ * Verify host-owned evidence. A signature that does not match the current
+ * installation key is invalid; evidence whose key cannot be established
+ * (missing/unreadable secret, malformed key id, or a key id from another
+ * config root) is unverifiable so callers can fail closed instead of treating
+ * it as absent.
+ */
+export async function verifyHostEvidenceStatus(
+	domain: string,
+	payload: string,
+	signature: unknown,
+	keyId?: unknown,
+	deps: MachineIdentityDeps = {},
+): Promise<HostEvidenceVerification> {
+	if (typeof signature !== "string" || !/^[0-9a-f]{64}$/.test(signature)) return "invalid";
+	let installationSecret: string | undefined;
+	try {
+		installationSecret = await readExistingInstallationSecret(deps);
+	} catch {
+		return "unverifiable";
+	}
+	if (installationSecret === undefined) return "unverifiable";
+	if (!/^[0-9a-f]{64}$/.test(installationSecret)) return "unverifiable";
+	if (keyId !== undefined) {
+		if (typeof keyId !== "string" || !/^[0-9a-f]{32}$/.test(keyId)) return "unverifiable";
+		if (keyId !== hostEvidenceKeyId(installationSecret)) return "unverifiable";
+		const expected = hostEvidenceHmac(installationSecret, domain, payload);
+		return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex")) ? "valid" : "invalid";
+	}
+	// A marker without a key id cannot distinguish a different installation key
+	// from tampering; only an exact current-key match is trusted.
+	const expected = hostEvidenceHmac(installationSecret, domain, payload);
+	return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex"))
+		? "valid"
+		: "unverifiable";
+}
+
+/** Verify host-owned evidence; unreadable or invalid evidence is never trusted. */
+export async function verifyHostEvidence(
+	domain: string,
+	payload: string,
+	signature: unknown,
+	deps: MachineIdentityDeps = {},
+): Promise<boolean> {
+	return (await verifyHostEvidenceStatus(domain, payload, signature, undefined, deps)) === "valid";
 }

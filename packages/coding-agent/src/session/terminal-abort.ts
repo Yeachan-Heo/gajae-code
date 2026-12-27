@@ -50,6 +50,12 @@ export interface TurnRegistrationKey {
 	promptAttemptEpoch: number;
 	jobId: string;
 	jobGeneration: string;
+	/** Goal/run scope active when the tool call was bound. Used by the idle
+	 *  force-drop fallback so endpoint membership alone is never proof of
+	 *  causal ownership. */
+	goalId?: string;
+	goalSource?: "ultragoal" | "user";
+	goalRunId?: string;
 }
 
 /** Per-completion delivery key: registration tuple plus entry identity. */
@@ -179,7 +185,7 @@ const retainedAttemptPolicies = new Map<string, { ownedCompletionPolicy: "enable
  *  saturation skipped a registration under the 8192 cap). Bounded by the
  *  number of saturation events — fail-closed authority for those attempts.
  */
-const incompleteOwnedAttempts = new Set<string>();
+const incompleteOwnedAttempts = new Map<string, string | undefined>();
 /** Evicted call key → its attempt marker + retained lineage until that tool call settles. */
 const incompleteToolCallWindows = new Map<string, { incompleteKey: string; binding: LineageBinding }>();
 /** Number of evicted tool-call windows still capable of registering per attempt. */
@@ -353,13 +359,13 @@ export function registerOwnedRegistration(
  *  registration window that settles it at afterToolCall, so the set is bounded
  *  by the open-window map. Registry-saturation skips record the affected
  *  attempt through markAttemptSaturated instead (review thread P2). */
-function markAttemptRegistrationIncomplete(lineageIdHash: string, attemptEpoch: number): void {
+function markAttemptRegistrationIncomplete(lineageIdHash: string, attemptEpoch: number, endpointId?: string): void {
 	const incompleteKey = `${lineageIdHash}\u0000${attemptEpoch}`;
 	// A marker can be cleared only once its affected call is known unable to
 	// register. FIFO aging loses that authority while a delayed in-flight tool
 	// may still launch, allowing scope:"owned" to claim stopped_owned over a
 	// live unregistered job (review thread P2).
-	incompleteOwnedAttempts.add(incompleteKey);
+	incompleteOwnedAttempts.set(incompleteKey, endpointId);
 }
 
 /** Record a REGISTRY-SATURATION skip for an attempt: the new registration was
@@ -372,7 +378,7 @@ function markAttemptRegistrationIncomplete(lineageIdHash: string, attemptEpoch: 
  *  permanently disables owned aborts daemon-wide (review thread P2). */
 function markAttemptSaturated(key: TurnRegistrationKey): void {
 	const incompleteKey = `${key.lineageIdHash}\u0000${key.promptAttemptEpoch}`;
-	incompleteOwnedAttempts.add(incompleteKey);
+	incompleteOwnedAttempts.set(incompleteKey, key.endpointId);
 	saturatedAttemptEndpoints.set(incompleteKey, key.endpointId ?? "");
 }
 
@@ -540,6 +546,60 @@ export function findOwnedRegistrationsForTurn(lineageIdHash: string, attemptEpoc
 		}
 	}
 	return matches;
+}
+/**
+ * Enumerate every owned registration minted by one logical endpoint (session).
+ * Used by the human force-drop local abort when the foreground turn handle is
+ * already gone: the exact-turn lookup cannot run, but the endpoint-scoped
+ * registrations of the cancelled run are still authoritative owned work.
+ */
+export function findOwnedRegistrationsForEndpoint(endpointId: string): TurnRegistrationKey[] {
+	const matches: TurnRegistrationKey[] = [];
+	for (const key of ownedRegistrations.values()) {
+		if (key.endpointId === endpointId) matches.push(key);
+	}
+	for (const key of retainedOwnershipTuples.values()) {
+		if (key.endpointId === endpointId) matches.push(key);
+	}
+	return matches;
+}
+
+/**
+ * Enumerate endpoint registrations causally owned by one stopped goal/run.
+ * Endpoint membership alone is not proof: unrelated jobs registered to the
+ * same session endpoint must never be settled by an idle force-drop. The
+ * goal identity retained on the lineage binding is required.
+ */
+export function findOwnedRegistrationsForGoal(
+	endpointId: string,
+	identity: { goalId?: string; source?: "ultragoal" | "user"; runId?: string },
+): TurnRegistrationKey[] {
+	if (identity.goalId === undefined) return [];
+	const matches: TurnRegistrationKey[] = [];
+	const matchesIdentity = (key: TurnRegistrationKey) =>
+		key.endpointId === endpointId &&
+		key.goalId === identity.goalId &&
+		key.goalSource === identity.source &&
+		key.goalRunId === identity.runId;
+	for (const key of ownedRegistrations.values()) {
+		if (matchesIdentity(key)) matches.push(key);
+	}
+	for (const key of retainedOwnershipTuples.values()) {
+		if (matchesIdentity(key)) matches.push(key);
+	}
+	return matches;
+}
+
+/**
+ * Whether the endpoint has any attempt whose owned-registration set is KNOWN
+ * incomplete: an exact endpoint-scoped settlement can never prove that an
+ * unregistered job launched from such an attempt is stopped.
+ */
+export function isOwnedRegistrationIncompleteForEndpoint(endpointId: string): boolean {
+	for (const owner of incompleteOwnedAttempts.values()) {
+		if (owner === endpointId) return true;
+	}
+	return false;
 }
 export interface OwnedCompletionClassification {
 	lineageIdHash: string;
@@ -736,6 +796,10 @@ export interface LineageBinding {
 	endpointGeneration: number;
 	/** Endpoint (top-level session) identity that minted this binding. */
 	endpointId?: string;
+	/** Goal/run scope active when this tool call was bound. */
+	goalId?: string;
+	goalSource?: "ultragoal" | "user";
+	goalRunId?: string;
 }
 
 const MAX_LINEAGE_BINDINGS = 8192;
@@ -785,7 +849,7 @@ export function bindToolLineage(toolCallId: string, binding: LineageBinding): vo
 					// closed to uncertainty instead of reporting stopped_owned
 					// over an incomplete causal set.
 					const incompleteKey = `${evicted.lineageIdHash}\u0000${evicted.promptAttemptEpoch}`;
-					markAttemptRegistrationIncomplete(evicted.lineageIdHash, evicted.promptAttemptEpoch);
+					markAttemptRegistrationIncomplete(evicted.lineageIdHash, evicted.promptAttemptEpoch, evicted.endpointId);
 					// Retain the full lineage binding in the window: if this in-flight tool
 					// call still launches a background job, registerOwnedIfLineaged can
 					// register it under the retained lineage instead of leaving the
@@ -920,6 +984,9 @@ export function registerOwnedIfLineaged(
 				promptAttemptEpoch: lineage.promptAttemptEpoch,
 				jobId,
 				jobGeneration,
+				...(lineage.goalId !== undefined ? { goalId: lineage.goalId } : {}),
+				...(lineage.goalSource !== undefined ? { goalSource: lineage.goalSource } : {}),
+				...(lineage.goalRunId !== undefined ? { goalRunId: lineage.goalRunId } : {}),
 			},
 			{
 				// Only FINISHED jobs are evictable under the cap, so a long-lived

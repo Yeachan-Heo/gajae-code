@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { validateOrdinaryGoalOperateInput } from "../../../goals/state";
 import {
 	DEFAULT_MODEL_SELECTION_RECOVERY_MESSAGE,
 	parseDefaultModelSelectionRecovery,
@@ -742,6 +743,15 @@ export function dispatchControl(
 		);
 	if (!isInput(request.input))
 		return Promise.resolve(failure(request.id, "invalid_input", "Control input must be an object."));
+	if (row.sdkId === "mode.goal.operate") {
+		const goalInput = request.input;
+		if (Object.hasOwn(goalInput, "force"))
+			return Promise.resolve(
+				failure(request.id, "operation_prohibited", "Confirm /goal drop --force in the owning terminal instead."),
+			);
+		const goalError = validateOrdinaryGoalOperateInput(goalInput);
+		if (goalError) return Promise.resolve(failure(request.id, goalError.code, goalError.message));
+	}
 	if (
 		row.sdkId === "turn.steer" &&
 		Object.hasOwn(request.input, "expectedSdkRunToken") &&

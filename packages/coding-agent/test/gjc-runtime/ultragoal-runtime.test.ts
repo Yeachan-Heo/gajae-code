@@ -2706,7 +2706,7 @@ describe("native GJC ultragoal runtime", () => {
 		).toBe("active_stale_receipt");
 	});
 
-	it("hydrates a reviewed validation-batch final recovery and rejects stale, wrong, and multiple replacements", async () => {
+	describe("reviewed validation-batch final recovery", () => {
 		const prepareRecovery = async () => {
 			const root = await batchTempDir();
 			await writeStructuralArtifacts(root);
@@ -2798,108 +2798,116 @@ describe("native GJC ultragoal runtime", () => {
 				},
 			});
 
-		const validRoot = await prepareRecovery();
-		const validRecoveryGate = recoveryGate("G005");
-		expect(
-			await validateUltragoalQualityGateReadOnly({
+		it("hydrates a reviewed validation-batch final recovery", async () => {
+			const validRoot = await prepareRecovery();
+			const validRecoveryGate = recoveryGate("G005");
+			expect(
+				await validateUltragoalQualityGateReadOnly({
+					cwd: validRoot,
+					goalId: "G004",
+					qualityGateJson: validRecoveryGate,
+				}),
+			).toEqual({ valid: true, errors: [] });
+			const closed = await checkpointUltragoalGoal({
 				cwd: validRoot,
 				goalId: "G004",
+				status: "complete",
+				evidence: "hydrated normal batch close",
 				qualityGateJson: validRecoveryGate,
-			}),
-		).toEqual({ valid: true, errors: [] });
-		const closed = await checkpointUltragoalGoal({
-			cwd: validRoot,
-			goalId: "G004",
-			status: "complete",
-			evidence: "hydrated normal batch close",
-			qualityGateJson: validRecoveryGate,
+			});
+			expect(closed.goals[3]?.completionVerification?.validationBatch).toMatchObject({
+				role: "batch-close",
+				batchId: "VB001",
+				finalGoalId: "G004",
+			});
+			const closeLedger = (await readUltragoalLedger(validRoot)).at(-1);
+			expect((closeLedger?.qualityGateJson as Record<string, unknown>).validationBatchClose).toMatchObject({
+				kind: "validation-batch-close",
+				memberIds: ["G002", "G003", "G004"],
+			});
 		});
-		expect(closed.goals[3]?.completionVerification?.validationBatch).toMatchObject({
-			role: "batch-close",
-			batchId: "VB001",
-			finalGoalId: "G004",
-		});
-		const closeLedger = (await readUltragoalLedger(validRoot)).at(-1);
-		expect((closeLedger?.qualityGateJson as Record<string, unknown>).validationBatchClose).toMatchObject({
-			kind: "validation-batch-close",
-			memberIds: ["G002", "G003", "G004"],
-		});
-
-		const tamperedAggregateRoot = await prepareRecovery();
-		const tamperedAggregateGoalsPath = path.join(
-			sessionUltragoalDir(tamperedAggregateRoot, TEST_SESSION_ID),
-			"goals.json",
-		);
-		const tamperedAggregatePlan = JSON.parse(await Bun.file(tamperedAggregateGoalsPath).text());
-		tamperedAggregatePlan.goals[5].completionVerification.basis.requiredGoalSetHashBeforeCheckpoint = "f".repeat(64);
-		await fs.writeFile(tamperedAggregateGoalsPath, `${JSON.stringify(tamperedAggregatePlan, null, 2)}\n`);
-		const tamperedAggregateGate = recoveryGate("G005");
-		const tamperedAggregateValidation = await validateUltragoalQualityGateReadOnly({
-			cwd: tamperedAggregateRoot,
-			goalId: "G004",
-			qualityGateJson: tamperedAggregateGate,
-		});
-		expect(tamperedAggregateValidation.valid).toBe(false);
-		expect(
-			tamperedAggregateValidation.errors.some(error =>
-				error.message.includes("fresh final-aggregate receipt covering required goals"),
-			),
-		).toBe(true);
-		await expect(
-			checkpointUltragoalGoal({
+		it("rejects a tampered aggregate receipt", async () => {
+			const tamperedAggregateRoot = await prepareRecovery();
+			const tamperedAggregateGoalsPath = path.join(
+				sessionUltragoalDir(tamperedAggregateRoot, TEST_SESSION_ID),
+				"goals.json",
+			);
+			const tamperedAggregatePlan = JSON.parse(await Bun.file(tamperedAggregateGoalsPath).text());
+			tamperedAggregatePlan.goals[5].completionVerification.basis.requiredGoalSetHashBeforeCheckpoint = "f".repeat(
+				64,
+			);
+			await fs.writeFile(tamperedAggregateGoalsPath, `${JSON.stringify(tamperedAggregatePlan, null, 2)}\n`);
+			const tamperedAggregateGate = recoveryGate("G005");
+			const tamperedAggregateValidation = await validateUltragoalQualityGateReadOnly({
 				cwd: tamperedAggregateRoot,
 				goalId: "G004",
-				status: "complete",
-				evidence: "tampered aggregate receipt",
 				qualityGateJson: tamperedAggregateGate,
-			}),
-		).rejects.toThrow("fresh final-aggregate receipt covering required goals");
-
-		const wrongRoot = await prepareRecovery();
-		await expect(
-			checkpointUltragoalGoal({
-				cwd: wrongRoot,
-				goalId: "G004",
-				status: "complete",
-				evidence: "wrong replacement",
-				qualityGateJson: recoveryGate("G006"),
-			}),
-		).rejects.toThrow("exactly the declared replacement");
-
-		const staleRoot = await prepareRecovery();
-		const staleGoalsPath = path.join(sessionUltragoalDir(staleRoot, TEST_SESSION_ID), "goals.json");
-		const stalePlan = JSON.parse(await Bun.file(staleGoalsPath).text());
-		stalePlan.goals[4].updatedAt = new Date(Date.now() + 1_000).toISOString();
-		await fs.writeFile(staleGoalsPath, `${JSON.stringify(stalePlan, null, 2)}\n`);
-		await expect(
-			checkpointUltragoalGoal({
-				cwd: staleRoot,
-				goalId: "G004",
-				status: "complete",
-				evidence: "stale replacement",
-				qualityGateJson: recoveryGate("G005"),
-			}),
-		).rejects.toThrow("replacement close Ultragoal G005 receipt generation is stale.");
-
-		const multipleRoot = await prepareRecovery();
-		const multiplePlanPath = path.join(sessionUltragoalDir(multipleRoot, TEST_SESSION_ID), "goals.json");
-		const multiplePlan = JSON.parse(await Bun.file(multiplePlanPath).text());
-		multiplePlan.goals.push({
-			...multiplePlan.goals[4],
-			id: "G007",
-			status: "pending",
-			steering: { kind: "review_blocker", blockedGoalId: "G004" },
+			});
+			expect(tamperedAggregateValidation.valid).toBe(false);
+			expect(
+				tamperedAggregateValidation.errors.some(error =>
+					error.message.includes("fresh final-aggregate receipt covering required goals"),
+				),
+			).toBe(true);
+			await expect(
+				checkpointUltragoalGoal({
+					cwd: tamperedAggregateRoot,
+					goalId: "G004",
+					status: "complete",
+					evidence: "tampered aggregate receipt",
+					qualityGateJson: tamperedAggregateGate,
+				}),
+			).rejects.toThrow("fresh final-aggregate receipt covering required goals");
 		});
-		await fs.writeFile(multiplePlanPath, `${JSON.stringify(multiplePlan, null, 2)}\n`);
-		await expect(
-			checkpointUltragoalGoal({
-				cwd: multipleRoot,
-				goalId: "G004",
-				status: "complete",
-				evidence: "multiple replacements",
-				qualityGateJson: recoveryGate("G005"),
-			}),
-		).rejects.toThrow("exactly the declared replacement");
+		it("rejects a different replacement goal", async () => {
+			const wrongRoot = await prepareRecovery();
+			await expect(
+				checkpointUltragoalGoal({
+					cwd: wrongRoot,
+					goalId: "G004",
+					status: "complete",
+					evidence: "wrong replacement",
+					qualityGateJson: recoveryGate("G006"),
+				}),
+			).rejects.toThrow("exactly the declared replacement");
+		});
+		it("rejects stale replacement evidence", async () => {
+			const staleRoot = await prepareRecovery();
+			const staleGoalsPath = path.join(sessionUltragoalDir(staleRoot, TEST_SESSION_ID), "goals.json");
+			const stalePlan = JSON.parse(await Bun.file(staleGoalsPath).text());
+			stalePlan.goals[4].updatedAt = new Date(Date.now() + 1_000).toISOString();
+			await fs.writeFile(staleGoalsPath, `${JSON.stringify(stalePlan, null, 2)}\n`);
+			await expect(
+				checkpointUltragoalGoal({
+					cwd: staleRoot,
+					goalId: "G004",
+					status: "complete",
+					evidence: "stale replacement",
+					qualityGateJson: recoveryGate("G005"),
+				}),
+			).rejects.toThrow("replacement close Ultragoal G005 receipt generation is stale.");
+		});
+		it("rejects multiple replacement goals", async () => {
+			const multipleRoot = await prepareRecovery();
+			const multiplePlanPath = path.join(sessionUltragoalDir(multipleRoot, TEST_SESSION_ID), "goals.json");
+			const multiplePlan = JSON.parse(await Bun.file(multiplePlanPath).text());
+			multiplePlan.goals.push({
+				...multiplePlan.goals[4],
+				id: "G007",
+				status: "pending",
+				steering: { kind: "review_blocker", blockedGoalId: "G004" },
+			});
+			await fs.writeFile(multiplePlanPath, `${JSON.stringify(multiplePlan, null, 2)}\n`);
+			await expect(
+				checkpointUltragoalGoal({
+					cwd: multipleRoot,
+					goalId: "G004",
+					status: "complete",
+					evidence: "multiple replacements",
+					qualityGateJson: recoveryGate("G005"),
+				}),
+			).rejects.toThrow("exactly the declared replacement");
+		});
 	});
 
 	it("validation batch idempotent replay rejects stale durable metadata before early return", async () => {

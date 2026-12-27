@@ -327,12 +327,15 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
  * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
- * Generation 247 negotiates the provider human-reply capability so human-blocked
- * asks only accept provider-verified chat replies.
- * Generation 248 attests provider credential provenance bound to the exact
- * connection, replacing owners that only declare a client capability.
+ * Generation 246 reclaims scrubbed append lock files after release on Unix.
+ * Generation 247 combines headless notification gate bridging with the human-authoritative goal force-drop seam,
+ * and negotiates the provider human-reply capability so human-blocked asks only accept provider-verified chat replies.
+ * Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown,
+ * and attests provider credential provenance bound to the exact connection, replacing owners that only declare a client capability.
+ * Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
+ * Generation 251 carries the merged provider human-reply provenance and human-authoritative goal force-drop lifecycle contracts.
  */
-export const DAEMON_GENERATION = 251;
+export const DAEMON_GENERATION = 252;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

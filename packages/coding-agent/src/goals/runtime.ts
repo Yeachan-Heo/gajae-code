@@ -10,6 +10,8 @@ import {
 } from "./state";
 
 export interface GoalRuntimeHost {
+	assertCanActivate?(operation: "create" | "replace" | "resume", provenance?: Goal["provenance"]): Promise<void>;
+	canContinue?(): boolean | Promise<boolean>;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
 	getCurrentUsage(): GoalTokenUsage;
@@ -259,6 +261,7 @@ export class GoalRuntime {
 	}
 
 	async onThreadResumed(): Promise<GoalModeState | undefined> {
+		if ((await this.#host.canContinue?.()) === false) return undefined;
 		const state = this.#getStateClone();
 		if (!state) return undefined;
 		if (state.goal.status === "active") {
@@ -334,6 +337,7 @@ export class GoalRuntime {
 	async createGoal(input: { objective: string; provenance?: Goal["provenance"] }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "create");
 		return await this.#withAccounting(async () => {
+			await this.#host.assertCanActivate?.("create", input.provenance ?? { source: "user" });
 			const existing = this.#getStateClone();
 			if (existing?.goal && existing.goal.status !== "dropped" && existing.goal.status !== "complete") {
 				throw new Error("cannot create a new goal because this session already has a goal");
@@ -349,6 +353,7 @@ export class GoalRuntime {
 	async replaceGoal(input: { objective: string }): Promise<GoalModeState> {
 		const objective = validateGoalObjective(input.objective, "replace");
 		return await this.#withAccounting(async () => {
+			await this.#host.assertCanActivate?.("replace", { source: "user" });
 			const existing = this.#getStateClone();
 			if (!existing?.enabled || !isAccountingStatus(existing.goal)) {
 				throw new Error("cannot replace goal because no goal is active");
@@ -364,6 +369,7 @@ export class GoalRuntime {
 	async resumeGoal(): Promise<GoalModeState> {
 		return await this.#withAccounting(async () => {
 			const state = this.#getStateClone();
+			await this.#host.assertCanActivate?.("resume", state?.goal?.provenance);
 			if (!state?.goal) throw new Error("No paused goal.");
 			if (state.goal.status === "complete") throw new Error("Goal is already complete.");
 			state.enabled = true;
@@ -437,15 +443,29 @@ export class GoalRuntime {
 		});
 	}
 
+	/** Exported synchronous contract: callers must not need to await a prompt build. */
 	buildActivePrompt(): string | undefined {
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active" ? renderGoalPrompt("active", state.goal) : undefined;
 	}
 
+	/** Exported synchronous contract: callers must not need to await a prompt build. */
 	buildContinuationPrompt(): string | undefined {
 		const state = this.#getStateClone();
 		return state?.enabled && state.goal.status === "active"
 			? renderGoalPrompt("continuation", state.goal)
 			: undefined;
+	}
+
+	/** Hold-aware variant for admission/continuation surfaces that must honor an async veto. */
+	async buildActivePromptIfAllowed(): Promise<string | undefined> {
+		if ((await this.#host.canContinue?.()) === false) return undefined;
+		return this.buildActivePrompt();
+	}
+
+	/** Hold-aware variant for admission/continuation surfaces that must honor an async veto. */
+	async buildContinuationPromptIfAllowed(): Promise<string | undefined> {
+		if ((await this.#host.canContinue?.()) === false) return undefined;
+		return this.buildContinuationPrompt();
 	}
 }

@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -138,6 +139,16 @@ async function createGoalHarness(
 
 async function toolNamesFor(harness: GoalHarness): Promise<string[]> {
 	return (await createTools(harness.toolSession, harness.session.getActiveToolNames())).map(tool => tool.name);
+}
+
+/**
+ * Continuation scheduling awaits the goal hold check, so a fake-timer advance
+ * must let real I/O settle before the 800ms timer can install or fire.
+ */
+async function waitForContinuation(condition: () => boolean): Promise<void> {
+	for (let i = 0; i < 10_000 && !condition(); i++) {
+		await fs.lstat(".");
+	}
 }
 
 describe("InteractiveMode goal mode integration", () => {
@@ -909,7 +920,7 @@ describe("InteractiveMode goal mode integration", () => {
 	it("does not loop AgentBusyError when a busy/orphaned session triggers goal continuation", async () => {
 		await harness.mode.goalModeController.handleCommand("Ship the release");
 		expect(harness.mode.goalModeController.enabled).toBe(true);
-		expect(harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
+		expect(await harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
 
 		// Simulate a wedged/orphaned turn: the interactive loop is back at
 		// getUserInput() but the session still reports busy (isStreaming stuck true).
@@ -921,6 +932,7 @@ describe("InteractiveMode goal mode integration", () => {
 		try {
 			// getUserInput() arms the 800ms goal-continuation timer.
 			void harness.mode.getUserInput();
+			await waitForContinuation(() => vi.getTimerCount() > 0);
 
 			// While the session is busy, the continuation must never fire prompt()
 			// (which throws AgentBusyError and spams "Error: Agent is already
@@ -928,6 +940,7 @@ describe("InteractiveMode goal mode integration", () => {
 			// single continuation submission.
 			for (let i = 0; i < 5; i++) {
 				vi.advanceTimersByTime(800);
+				await waitForContinuation(() => vi.getTimerCount() > 0);
 			}
 			const busyCalls = startPending.mock.calls.filter(call => call[0]?.customType === "goal-continuation");
 			expect(busyCalls.length).toBe(0);
@@ -935,6 +948,9 @@ describe("InteractiveMode goal mode integration", () => {
 			// Once the session returns to idle, the re-armed continuation fires.
 			harness.session.agent.state.isStreaming = false;
 			vi.advanceTimersByTime(800);
+			await waitForContinuation(() =>
+				startPending.mock.calls.some(call => call[0]?.customType === "goal-continuation"),
+			);
 			const idleCalls = startPending.mock.calls.filter(call => call[0]?.customType === "goal-continuation");
 			expect(idleCalls.length).toBeGreaterThan(0);
 		} finally {
@@ -944,7 +960,7 @@ describe("InteractiveMode goal mode integration", () => {
 	it("does not loop AgentBusyError while compaction is in progress", async () => {
 		await harness.mode.goalModeController.handleCommand("Ship the release");
 		expect(harness.mode.goalModeController.enabled).toBe(true);
-		expect(harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
+		expect(await harness.session.goalRuntime.buildContinuationPrompt()).toBeTruthy();
 
 		// Compaction keeps the session busy without necessarily setting isStreaming.
 		// The continuation timer can fire mid-compaction; prompt() would then throw
@@ -960,9 +976,11 @@ describe("InteractiveMode goal mode integration", () => {
 		vi.useFakeTimers();
 		try {
 			void harness.mode.getUserInput();
+			await waitForContinuation(() => vi.getTimerCount() > 0);
 
 			for (let i = 0; i < 5; i++) {
 				vi.advanceTimersByTime(800);
+				await waitForContinuation(() => vi.getTimerCount() > 0);
 			}
 			const compactingCalls = startPending.mock.calls.filter(call => call[0]?.customType === "goal-continuation");
 			expect(compactingCalls.length).toBe(0);
@@ -970,6 +988,9 @@ describe("InteractiveMode goal mode integration", () => {
 			// Compaction finished: the re-armed continuation fires.
 			compacting = false;
 			vi.advanceTimersByTime(800);
+			await waitForContinuation(() =>
+				startPending.mock.calls.some(call => call[0]?.customType === "goal-continuation"),
+			);
 			const afterCompactionCalls = startPending.mock.calls.filter(
 				call => call[0]?.customType === "goal-continuation",
 			);

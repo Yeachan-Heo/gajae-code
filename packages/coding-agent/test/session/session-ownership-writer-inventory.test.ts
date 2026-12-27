@@ -115,6 +115,7 @@ type Kind = "managed" | "explicit";
 interface Context {
 	readonly first: string;
 	readonly cwd: string;
+	readonly agentDir: string;
 	readonly file: string;
 }
 type Invoke = (manager: SessionManager, context: Context) => unknown;
@@ -476,7 +477,7 @@ async function bound(kind: Kind, fresh = false) {
 		await manager.ensureOnDisk();
 		await manager.flush();
 	}
-	return { manager, root, context: { first, cwd, file: manager.getSessionFile()! } };
+	return { manager, root, context: { first, cwd, agentDir, file: manager.getSessionFile()! } };
 }
 
 /** Run `invoke` and report whether it changed transcript bytes and how many writes the detector saw. */
