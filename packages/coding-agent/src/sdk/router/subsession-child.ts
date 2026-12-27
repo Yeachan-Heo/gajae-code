@@ -527,7 +527,7 @@ class RouterSubsessionChild implements SubsessionChild {
 			),
 		);
 		if (response.accepted !== true) {
-			if (response.status === "uncertain")
+			if (response.status === "uncertain" || response.status === "unknown")
 				throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
 			throw new SubsessionError("unavailable", "Child steer was not accepted.");
 		}

@@ -8151,10 +8151,17 @@ export class AgentSession {
 				const identity = manager.getSessionIdentityGeneration();
 				const branch = this.#yieldBranchGeneration();
 				const transition = this.#sessionTransitionCompletion;
+				// An awaited batch already taken from the queue owns its delivery: an abort's
+				// queue drop must not clear it or cancel its ownership-gate wait before the
+				// gate settles (see awaited-jobs-held-host).
 				const deliverySignal = AbortSignal.any([
-					signal ?? this.#postPromptTasksAbortController.signal,
+					...(awaitedBatch
+						? []
+						: [
+								signal ?? this.#postPromptTasksAbortController.signal,
+								this.#promptPreflightAbortController.signal,
+							]),
 					this.#disposeAbortController.signal,
-					this.#promptPreflightAbortController.signal,
 				]);
 				// Mandated boundary comment (corrected turn semantics): same origin
 				// split as the streaming injector — an allowed owned-completion
@@ -20155,10 +20162,11 @@ export class AgentSession {
 				this.#restartCleanupCheckedOpen.warning = undefined;
 				changed = true;
 			}
+			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
+			return true;
 		}
-		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {

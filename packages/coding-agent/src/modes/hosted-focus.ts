@@ -86,6 +86,9 @@ export class HostedFocus {
 	running = false;
 	loaded = false;
 	turnState: "Running" | "Waiting" | "Finished" | "Error" | "Unavailable" = "Waiting";
+	get active(): boolean {
+		return !this.#disposed;
+	}
 	get idle(): boolean {
 		return this.loaded && !this.running && this.turnState !== "Unavailable" && this.turnState !== "Waiting";
 	}
@@ -160,7 +163,6 @@ export class HostedFocus {
 				timeout.promise,
 			]);
 			pending.delete(run);
-			service.assertFocus(target);
 			return status;
 		} catch (error) {
 			if (isDefiniteRejection(error)) {
