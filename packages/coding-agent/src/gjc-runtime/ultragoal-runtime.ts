@@ -6087,10 +6087,10 @@ async function dispatchUltragoalCommand(
 		const command = commandName(args);
 		if (command === "create" || command === "create-goals" || command === "review") {
 			return await publicationFence.run(publicationGeneration(cwd, sessionId), () =>
-				dispatchResolvedUltragoalCommand(args, cwd, sessionId, agentDir),
+				dispatchResolvedUltragoalCommand(args, cwd, sessionId, agentDir, skipProjectSettings),
 			);
 		}
-		return await dispatchResolvedUltragoalCommand(args, cwd, sessionId, agentDir);
+		return await dispatchResolvedUltragoalCommand(args, cwd, sessionId, agentDir, skipProjectSettings);
 	} catch (error) {
 		return { status: 1, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
 	}
@@ -6101,6 +6101,7 @@ async function dispatchResolvedUltragoalCommand(
 	cwd: string,
 	sessionId: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<UltragoalCommandResult> {
 	try {
 		const command = commandName(args);
@@ -6490,7 +6491,9 @@ export async function reconcileUltragoalState(
 			const paths = getUltragoalPaths(cwd, sessionId);
 			try {
 				if (!(await modeFile.exists())) return;
-				const summary = confirmedStop ? await getUltragoalStatus(cwd, sessionId, agentDir) : undefined;
+				const summary = confirmedStop
+					? await getUltragoalStatus(cwd, sessionId, agentDir, skipProjectSettings)
+					: undefined;
 				const phase = confirmedStop ? "cancelled" : "missing";
 				await reconcileWorkflowSkillState({
 					cwd,
