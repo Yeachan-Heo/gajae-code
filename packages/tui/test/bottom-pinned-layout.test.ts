@@ -964,7 +964,7 @@ describe("TUI bottom-pinned layout", () => {
 			}
 		});
 
-		it(`admits transcript rows inserted during a mixed stranded contraction (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+		const checkMixedStrandedContraction = async (anchored: boolean) => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
 			const seedRows = await seedShellHistory(term);
 			const tui = new TUI(term);
@@ -978,10 +978,21 @@ describe("TUI bottom-pinned layout", () => {
 			const working = new MutableLinesComponent(["working-0"]);
 			const status = new LinesComponent(["status"]);
 
-			tui.addChild(transcript);
+			const updateSource = (revision: bigint) => {
+				if (anchored) tui.setViewportOutputSource({ identity: "session:mixed-stranded-contraction", revision });
+			};
+			if (anchored) {
+				const chatContainer = new Container();
+				chatContainer.addChild(transcript);
+				tui.addChild(chatContainer);
+				tui.setViewportAnchorComponent(chatContainer);
+			} else {
+				tui.addChild(transcript);
+			}
 			tui.addChild(working);
 			tui.addChild(status);
 			tui.setBottomPinnedComponent(status);
+			updateSource(0n);
 
 			try {
 				tui.start();
@@ -989,6 +1000,7 @@ describe("TUI bottom-pinned layout", () => {
 
 				const initialRows = Array.from({ length: 14 }, (_value, index) => `transcript-${index}`);
 				transcript.setLines(initialRows);
+				updateSource(1n);
 				working.setLines(Array.from({ length: 12 }, (_value, index) => `working-${index}`));
 				tui.requestRender();
 				await term.waitForRender();
@@ -998,6 +1010,7 @@ describe("TUI bottom-pinned layout", () => {
 				term.clearWriteLog();
 				const insertedRows = Array.from({ length: 21 }, (_value, index) => `transcript-${index}`);
 				transcript.setLines(insertedRows);
+				updateSource(2n);
 				working.setLines([]);
 				tui.requestRender();
 				await term.waitForRender();
@@ -1013,6 +1026,7 @@ describe("TUI bottom-pinned layout", () => {
 				expect(nativeTranscriptRows()).toEqual(initialRows);
 
 				transcript.setLines(Array.from({ length: 27 }, (_value, index) => `transcript-${index}`));
+				updateSource(3n);
 				tui.requestRender();
 				await term.waitForRender();
 				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
@@ -1031,7 +1045,12 @@ describe("TUI bottom-pinned layout", () => {
 			} finally {
 				tui.stop();
 			}
-		});
+		};
+		for (const anchored of [false, true]) {
+			const layout = anchored ? "anchored chat" : "unanchored";
+			it(`admits transcript rows inserted during a mixed stranded contraction (${isProcessTerminal ? "process" : "virtual"} terminal, ${layout})`, () =>
+				checkMixedStrandedContraction(anchored));
+		}
 
 		it(`routes a restart append suffix through the stranded resume frontier (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal });

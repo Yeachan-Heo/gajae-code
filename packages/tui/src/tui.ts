@@ -7085,7 +7085,9 @@ export class TUI extends Container {
 					(reflow ||
 						mappedBody ||
 						this.#partialLaneRow ||
-						this.#scrollbackResumeViewportTop !== undefined ||
+						// A resume marker alone isn't a rebuild. Let the contraction repaint
+						// distinguish inserted chat rows from a shifted historical suffix.
+						(this.#scrollbackResumeViewportTop !== undefined && !strandedContraction) ||
 						this.#liveOverlapEnd > 0)));
 		if (wasLiveTailActive) {
 			const baseline = this.#liveTailBaselineViewportTop;
