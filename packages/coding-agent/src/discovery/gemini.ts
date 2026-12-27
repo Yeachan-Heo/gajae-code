@@ -36,6 +36,7 @@ import {
 	getProjectPath,
 	getReadOptions,
 	getUserPath,
+	readProjectSettingsFile,
 } from "./helpers";
 
 const PROVIDER_ID = "gemini";
@@ -229,7 +230,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 		? await canonicalizePathWithinHome(ctx, rawProjectPath, undefined, "project")
 		: null;
 	if (projectPath) {
-		const content = await readFile(projectPath, getReadOptions(ctx, "project"));
+		const content = await readProjectSettingsFile(ctx, projectPath);
 		if (content) {
 			const parsed = tryParseJson<Record<string, unknown>>(content);
 			if (parsed) {
