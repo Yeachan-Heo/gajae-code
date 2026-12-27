@@ -1011,7 +1011,8 @@ function getUsageTokens(usage: unknown): number {
 
 export function createSubagentSettings(baseSettings: Settings, inheritedServiceTier?: ServiceTier): Settings {
 	const snapshot: Partial<Record<SettingPath, unknown>> = {};
-	for (const key of Object.keys(SETTINGS_SCHEMA) as SettingPath[]) {
+	for (const key of Object.keys(SETTINGS_SCHEMA) as (SettingPath | "legacyFallbackTails")[]) {
+		if (key === "legacyFallbackTails") continue;
 		snapshot[key] = baseSettings.get(key);
 	}
 	// Subagent-scoped service-tier override: "inherit" uses the parent session's
