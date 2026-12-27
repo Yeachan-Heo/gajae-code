@@ -39824,7 +39824,12 @@ export class AgentSession {
 					);
 				}
 			}
+			// Registry rebinding and freshness checks apply only to models this registry published.
+			// Caller-owned models are authoritative as supplied and may have no catalog row (or may
+			// share a provider/id with one while keeping custom endpoint and model settings).
+			const isRegistryModel = (selected: Model): boolean => this.#modelRegistry.isCatalogModel?.(selected) === true;
 			const resolveCurrentModel = (selected: Model): Model => {
+				if (!isRegistryModel(selected)) return selected;
 				if (typeof this.#modelRegistry.find !== "function") return selected;
 				const current = this.#modelRegistry.find(selected.provider, selected.id, this.credentialSessionId);
 				if (!current) {
@@ -39838,7 +39843,10 @@ export class AgentSession {
 			// lease first, then bind the selected model and its credential to one catalog
 			// generation before dispatch so a reloaded endpoint never receives the new provider key.
 			let effectiveModel = resolveCurrentModel(model);
-			const generationBeforeCredential = this.#modelRegistry.getCatalogGeneration?.();
+			const ownsEffectiveModel = isRegistryModel(effectiveModel);
+			const generationBeforeCredential = ownsEffectiveModel
+				? this.#modelRegistry.getCatalogGeneration?.()
+				: undefined;
 			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
 				this.#modelRegistry,
 				effectiveModel,
@@ -39847,15 +39855,18 @@ export class AgentSession {
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
-			const generationAfterCredential = this.#modelRegistry.getCatalogGeneration?.();
+			const generationAfterCredential = ownsEffectiveModel
+				? this.#modelRegistry.getCatalogGeneration?.()
+				: undefined;
 			const currentModel = resolveCurrentModel(effectiveModel);
 			if (
-				(generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
-				(currentModel !== effectiveModel &&
-					(currentModel.provider !== effectiveModel.provider ||
-						currentModel.api !== effectiveModel.api ||
-						currentModel.baseUrl !== effectiveModel.baseUrl ||
-						currentModel.headers !== effectiveModel.headers))
+				ownsEffectiveModel &&
+				((generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
+					(currentModel !== effectiveModel &&
+						(currentModel.provider !== effectiveModel.provider ||
+							currentModel.api !== effectiveModel.api ||
+							currentModel.baseUrl !== effectiveModel.baseUrl ||
+							currentModel.headers !== effectiveModel.headers)))
 			) {
 				throw new Error(
 					"Provider configuration changed while preparing this background request; retry the request.",

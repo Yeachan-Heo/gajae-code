@@ -276,6 +276,12 @@ describe("AgentSession ephemeral context", () => {
 			},
 			registryOverrides: {
 				getApiKey: async () => currentKey,
+				isCatalogModel: () => true,
+				authStorage: {
+					getProviderConfigurationGeneration: () => generation,
+					releaseCredentialScope: () => {},
+				},
+				getAuthStorageOwner: () => undefined,
 				find: () => currentModel,
 				getCatalogGeneration: () => generation,
 				reserveModelDispatch: () => {
@@ -326,6 +332,12 @@ describe("AgentSession ephemeral context", () => {
 					await release.promise;
 					return "synthetic-new-key";
 				},
+				isCatalogModel: () => true,
+				authStorage: {
+					getProviderConfigurationGeneration: () => generation,
+					releaseCredentialScope: () => {},
+				},
+				getAuthStorageOwner: () => undefined,
 				find: () => currentModel,
 				getCatalogGeneration: () => generation,
 				reserveModelDispatch: () => () => {},
@@ -352,6 +364,55 @@ describe("AgentSession ephemeral context", () => {
 		await expect(turn).rejects.toThrow("Provider configuration changed while preparing this background request");
 		expect(initialModel.calls).toHaveLength(0);
 		expect(newModel.calls).toHaveLength(0);
+	});
+
+	it("preserves a caller-owned model that has no registry catalog row", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let generation = 0;
+		let dispatches = 0;
+		const { session, model } = createHarness({
+			onConvert: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+			registryOverrides: {
+				getApiKey: async () => "caller-owned-key",
+				isCatalogModel: () => false,
+				find: () => undefined,
+				getCatalogGeneration: () => generation,
+				reserveModelDispatch: () => {
+					dispatches++;
+					return () => {};
+				},
+			},
+		});
+		const turn = session.runEphemeralTurn({ promptText: "caller-owned model" });
+		await entered.promise;
+		generation++;
+		release.resolve();
+		await expect(turn).resolves.toMatchObject({ replyText: "ephemeral reply" });
+		expect(dispatches).toBe(1);
+		expect(model.calls).toHaveLength(1);
+		expect(model.calls[0]?.options?.apiKey).toBe("caller-owned-key");
+	});
+
+	it("does not rebind a caller-owned model to a catalog row sharing its provider and id", async () => {
+		const catalogModel = createMockModel({ handler: () => ({ content: ["catalog reply"] }) });
+		const { session, model: callerModel } = createHarness({
+			registryOverrides: {
+				getApiKey: async () => "caller-owned-key",
+				isCatalogModel: (candidate: unknown) => candidate === catalogModel,
+				find: () => catalogModel,
+				getCatalogGeneration: () => 0,
+			},
+		});
+		callerModel.calls.length = 0;
+		const turn = await session.runEphemeralTurn({ promptText: "shared provider id" });
+		expect(turn.replyText).toBe("ephemeral reply");
+		expect(callerModel.calls).toHaveLength(1);
+		expect(callerModel.calls[0]?.options?.apiKey).toBe("caller-owned-key");
+		expect(catalogModel.calls).toHaveLength(0);
 	});
 
 	it("marks tool-result images on a background ephemeral request and leaves user images", async () => {

@@ -774,7 +774,10 @@ export class ProviderSetupControls {
 		return {
 			hold: () => {
 				if (queued) return;
-				queued = registry.refresh("offline", this.#credentialSessionId, written.promise, this.#abort.signal);
+				// Publication is cancellation-independent because hold() runs immediately before the rename:
+				// once queued, the write is durable. Passing the retirement signal would reject the reload
+				// after the rename and latch the saved-model commit as failed, blocking dispatch admission.
+				queued = registry.refresh("offline", this.#credentialSessionId, written.promise);
 				queued.catch(() => undefined);
 			},
 			release: () => written.resolve(),
