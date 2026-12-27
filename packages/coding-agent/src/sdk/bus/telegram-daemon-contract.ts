@@ -344,9 +344,13 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 252 merges the provider human-reply and credential-attestation
  * contract into that opt-out lifecycle lineage while dev carries hosted subsession
  * parent lifecycle and notification authority changes.
- * Generation 253 is the first merged fence carrying both contracts.
+ * Generation 253 keeps Telegram notification subscriptions attached across slow
+ * frames while letting an idle host re-attach without displacing a live
+ * attachment, alongside the hosted subsession and opt-out lifecycle fences.
+ * Generation 254 is the first merged fence carrying both the opt-out lifecycle
+ * and slow-frame/idle re-attach contracts.
  */
-export const DAEMON_GENERATION = 253;
+export const DAEMON_GENERATION = 254;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

@@ -139,10 +139,12 @@ import type {
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	clearAnthropicFastModeFallback,
 	codexToolCanonicalName,
 	codexToolWireName,
 	getSupportedEfforts,
 	isContextOverflow,
+	isExplicitCodexTerminalVeto,
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
 	isSqliteError,
@@ -154,15 +156,14 @@ import {
 	modelSupportsUltrafastTier,
 	modelSupportsVideoAttachments,
 	modelsAreEqual,
+	normalizeAnthropicBaseUrl,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
+	resolveReservedToolNames,
 	resolveServiceTier,
 	shouldSendServiceTier,
 	streamSimple,
 } from "@gajae-code/ai/core";
-import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
-import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
-import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -373,16 +374,14 @@ import { getDefault, SETTINGS_SCHEMA, type SettingPath } from "../config/setting
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { loadCapability } from "../discovery";
-import { expandApplyPatchToEntries, normalizeDiff, normalizeToLF, ParseError, previewPatch, stripBom } from "../edit";
+import { normalizeDiff, ParseError } from "../edit/diff";
+import { expandApplyPatchToEntries } from "../edit/modes/apply-patch";
+import { previewPatch } from "../edit/modes/patch";
+import { normalizeToLF, stripBom } from "../edit/normalize";
 import { MAX_EDIT_FILE_BYTES } from "../edit/read-file";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import {
-	disposeKernelSessionsByOwner,
-	executePython as executePythonCommand,
-	type PythonResult,
-} from "../eval/py/executor";
+import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
+import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
-import { exportSessionToHtml } from "../export/html";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -606,7 +605,10 @@ import {
 	notifyWorkflowGateEmitterChanged,
 } from "../tools/ask-answer-registry";
 import { assertEditableFile } from "../tools/auto-generated-guard";
-import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
+import {
+	expireBrowserReleaseForOwnerIfLoaded as expireBrowserReleaseForOwner,
+	releaseTabsForOwnerIfLoaded as releaseTabsForOwner,
+} from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { githubPermissionIntent } from "../tools/github-side-effect";
@@ -15782,8 +15784,8 @@ export class AgentSession {
 				"Detaching retained Python kernel ownership during dispose while Python execution is still active",
 			);
 		}
-		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwner(this.#evalKernelOwnerId));
-		await awaitDisposeStep("VM contexts", disposeVmContextsByOwner(this.#evalKernelOwnerId));
+		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwnerIfLoaded(this.#evalKernelOwnerId));
+		await awaitDisposeStep("VM contexts", disposeVmContextsByOwnerIfLoaded(this.#evalKernelOwnerId));
 		this.#releasePowerAssertion();
 		// Disconnect the agent event listener BEFORE closing session resources so a late
 		// provider/tool message_end cannot append to the closing SessionManager.
@@ -15909,10 +15911,10 @@ export class AgentSession {
 			releaseTabsForOwner(sessionId, { kill: true }).catch((error: unknown) =>
 				logger.warn("signal teardown: releaseTabsForOwner failed", { error }),
 			),
-			disposeKernelSessionsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeKernelSessionsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeKernelSessionsByOwner failed", { error }),
 			),
-			disposeVmContextsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeVmContextsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeVmContextsByOwner failed", { error }),
 			),
 			// Tool-owned resources (e.g. the python tool's persistent per-session
@@ -38414,19 +38416,22 @@ export class AgentSession {
 				result = hookResult?.result;
 			}
 
-			result ??= await executePythonCommand(code, {
-				cwd,
-				sessionId: kernelSessionId,
-				kernelOwnerId,
-				kernelMode,
-				settings,
-				onChunk: onChunk
-					? chunk => {
-							if (ownsSession()) onChunk(chunk);
-						}
-					: undefined,
-				signal,
-			});
+			if (!result) {
+				const { executePython: executePythonCommand } = await import("../eval/py/executor");
+				result = await executePythonCommand(code, {
+					cwd,
+					sessionId: kernelSessionId,
+					kernelOwnerId,
+					kernelMode,
+					settings,
+					onChunk: onChunk
+						? chunk => {
+								if (ownsSession()) onChunk(chunk);
+							}
+						: undefined,
+					signal,
+				});
+			}
 			// Keep tracking the backend until it settles, but never publish its
 			// result into a successor session or expose stale completion output.
 			if (!ownsSession()) return cancelledResult();
@@ -42030,6 +42035,7 @@ export class AgentSession {
 	 */
 	async exportToHtml(outputPath?: string): Promise<string> {
 		const themeName = getCurrentThemeName();
+		const { exportSessionToHtml } = await import("../export/html");
 		return exportSessionToHtml(this.sessionManager, this.state, { outputPath, themeName });
 	}
 

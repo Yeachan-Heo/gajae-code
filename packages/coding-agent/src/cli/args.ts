@@ -2,12 +2,12 @@
  * CLI argument parsing
  */
 import * as path from "node:path";
-import { ThinkingLevel } from "@gajae-code/agent-core";
+import { ThinkingLevel } from "@gajae-code/agent-core/thinking";
 import { $pickenv, logger } from "@gajae-code/utils";
 import { CliParseError } from "@gajae-code/utils/cli";
 import { parseThinkingLevel } from "../thinking";
-import { BUILTIN_TOOLS } from "../tools";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
+import { BUILTIN_TOOLS } from "../tools/descriptors";
 import {
 	type ConsumerLaunchFlagName,
 	LAUNCH_PARSE_FLAGS,
