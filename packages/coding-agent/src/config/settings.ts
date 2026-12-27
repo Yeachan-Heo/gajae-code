@@ -1095,34 +1095,47 @@ export class Settings implements NotificationSettingsReader {
 		global: AtomicYamlConfigTransaction,
 		publish: (snapshot: Readonly<Record<string, unknown>>, enabledModels: string[]) => void,
 	): Promise<void> {
-		const apply = (project: RawSettings) => {
-			const snapshot = global.current;
-			const merged = this.#mergeSettingsLayers(snapshot as RawSettings, project, this.#overrides);
-			const value = getByPath(merged, ["enabledModels"]);
-			const patterns =
-				value === undefined
-					? getDefault("enabledModels")
-					: (resolvePathScopedStringArray("enabledModels", value, this.#cwd) ?? value);
-			publish(snapshot, structuredClone(patterns as string[]));
-		};
-		if (!this.#projectSettings) return apply({});
+		const snapshot = global.current;
+		// Discover against the durable global layer, not a project which might have
+		// disabled its own provider. Never publish a partial reload to other consumers.
+		const view = new Settings({ cwd: this.#cwd, agentDir: this.#agentDir, inMemory: true });
+		view.#global = snapshot as RawSettings;
+		view.#overrides = this.#overrides;
+		view.#rebuildMerged();
+		if (!this.#projectSettings) return publish(snapshot, view.get("enabledModels"));
 
-		// Use the normal discovery pipeline (including legacy settings.json) without
-		// publishing a partially refreshed Settings instance to unrelated consumers.
+		// Editors need not take the writer locks. Reject a change during the new
+		// asynchronous discovery window rather than appending against mixed evidence.
+		const watch = (file: string) => {
+			const before = readDurableModelProfileConfigFingerprint(file);
+			if (!before || before.startsWith("error:")) throw new Error("Cannot verify recovery settings");
+			return () => {
+				if (before !== readDurableModelProfileConfigFingerprint(file))
+					throw new Error("Settings changed during profile recovery");
+			};
+		};
+		const verifyGlobal = watch(this.#configPath ?? global.configPath);
 		const dir = path.resolve(this.#cwd, ".gjc");
 		const projectPath = path.join(dir, "config.yml");
 		const directory = fs.lstatSync(dir, { throwIfNoEntry: false });
-		if (!directory) {
-			// A read must not create a project configuration directory to store a lock.
-			const project = await this.#loadProjectSettings(true);
-			if (fs.lstatSync(dir, { throwIfNoEntry: false })) throw new Error("Project settings appeared during recovery");
-			return apply(project);
-		}
+		const refresh = async () => {
+			const verifyProject = watch(projectPath);
+			const verifyLegacy = watch(path.join(dir, "settings.json"));
+			view.#project = await view.#loadProjectSettings(true);
+			view.#rebuildMerged();
+			verifyGlobal();
+			verifyProject();
+			verifyLegacy();
+			if (!directory && fs.lstatSync(dir, { throwIfNoEntry: false }))
+				throw new Error("Project settings appeared during recovery");
+			publish(snapshot, view.get("enabledModels"));
+		};
+		// Never create a project configuration directory just to store a lock.
+		if (!directory) return refresh();
 		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(dir)))
 			throw new Error("Cannot verify the project configuration directory during recovery");
 		if (fs.lstatSync(projectPath, { throwIfNoEntry: false })?.isSymbolicLink())
 			throw new Error("Cannot lock a redirected project configuration during recovery");
-		const refresh = async () => apply(await this.#loadProjectSettings(true));
 		if (path.join(fs.realpathSync(dir), "config.yml") === global.configPath) return refresh();
 		await withAtomicYamlConfigTransaction(projectPath, refresh);
 	}

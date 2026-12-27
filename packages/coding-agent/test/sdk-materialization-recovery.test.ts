@@ -19,6 +19,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { type ConfiguredModelChain, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { YAML } from "bun";
 import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
 import { normalizeModelSelectorValue } from "../src/config/model-selector-value";
 import type { ExtensionFactory } from "../src/extensibility/extensions/types";
@@ -2323,30 +2324,60 @@ describe("SDK model-profile materialization recovery", () => {
 	});
 
 	for (const surface of ["startup", "switch"] as const) {
-		for (const write of ["in-process", "external", "project-only", "legacy-project"] as const) {
+		for (const write of [
+			"in-process",
+			"external",
+			"project-only",
+			"legacy-project",
+			"project-native-reenabled",
+			"global-during-project-lock",
+		] as const) {
 			it(`fails closed when enabledModels is narrowed during ${surface} recovery (${write} write)`, async () => {
 				const oldHead = model("old-head");
 				const newHead = model("new-head");
 				const oldChain = [selector(oldHead)];
 				const newChain = [selector(newHead)];
 				const initialPolicy = [...oldChain, ...newChain];
-				const projectWrite = write === "project-only" || write === "legacy-project";
+				const reenableNative = write === "project-native-reenabled";
+				const projectWrite = write === "project-only" || write === "legacy-project" || reenableNative;
+				const directWrite = write === "global-during-project-lock";
+				const rejection = directWrite ? /could not be validated|enabledModels policy/ : /enabledModels policy/;
 				const projectPath = path.join(
 					tempDir.path(),
 					".gjc",
 					write === "legacy-project" ? "settings.json" : "config.yml",
 				);
-				if (projectWrite) await Bun.write(projectPath, JSON.stringify({ enabledModels: initialPolicy }));
+				if (projectWrite) {
+					const policy = {
+						enabledModels: initialPolicy,
+						disabledProviders: reenableNative ? ["native"] : undefined,
+					};
+					await Bun.write(projectPath, JSON.stringify(policy));
+				} else if (directWrite) {
+					await Bun.write(projectPath, "{}");
+				}
 				const { settings, configPath } = await loadDurableRecoverySettings();
 				try {
 					const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
 					if (!projectWrite) settings.set("enabledModels", initialPolicy);
 					await settings.flushOrThrow();
 					expect(settings.get("enabledModels")).toEqual(initialPolicy);
+					if (reenableNative) expect(settings.get("disabledProviders")).toContain("native");
 					const configBefore = await Bun.file(configPath).text();
 					const targetBefore = await Bun.file(target.file).text();
 					let raced = false;
+					let editedGlobal = false;
 					const narrowEnabledModels = async (): Promise<void> => {
+						if (directWrite) {
+							const projectLock = durableConfigLockPath(projectPath);
+							FileLockTestHooks.afterParentMkdir = async candidate => {
+								if (candidate !== projectLock || editedGlobal) return;
+								const global = YAML.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
+								fs.writeFileSync(configPath, YAML.stringify({ ...global, enabledModels: oldChain }, null, 2));
+								editedGlobal = true;
+							};
+							return;
+						}
 						if (projectWrite) {
 							await Bun.write(projectPath, JSON.stringify({ enabledModels: oldChain }));
 							return;
@@ -2389,7 +2420,7 @@ describe("SDK model-profile materialization recovery", () => {
 									},
 								],
 							}),
-						).rejects.toThrow("enabledModels policy");
+						).rejects.toThrow(rejection);
 					} else {
 						const switching = await openRecoverySwitchSession(settings, oldHead);
 						const exactGrant = {
@@ -2409,7 +2440,7 @@ describe("SDK model-profile materialization recovery", () => {
 								return key;
 							});
 						try {
-							await expect(switching.switchSession(target.file)).rejects.toThrow("enabledModels policy");
+							await expect(switching.switchSession(target.file)).rejects.toThrow(rejection);
 						} finally {
 							getApiKeySpy.mockRestore();
 						}
@@ -2421,10 +2452,14 @@ describe("SDK model-profile materialization recovery", () => {
 					if (projectWrite) {
 						expect(await Bun.file(configPath).text()).toBe(configBefore);
 						expect(await Bun.file(projectPath).json()).toEqual({ enabledModels: oldChain });
+					} else if (directWrite) {
+						expect(editedGlobal).toBe(true);
+						expect(YAML.parse(await Bun.file(configPath).text())).toMatchObject({ enabledModels: oldChain });
 					} else {
 						expect(await Bun.file(configPath).text()).toContain(selector(oldHead));
 					}
 				} finally {
+					FileLockTestHooks.afterParentMkdir = undefined;
 					await settings.close();
 				}
 			});
