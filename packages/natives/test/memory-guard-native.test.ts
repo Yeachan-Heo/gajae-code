@@ -106,6 +106,7 @@ describe("probeWindowsJobMemory", () => {
 		expect(() => validate({ ...twoPass, pruneFileLock: undefined })).toThrow("two-pass");
 		expect(() => validate(twoPass)).toThrow("confined filesystem");
 		const current = { ...twoPass, __piNativesConfinedFsV1: () => undefined };
-		validate(current);
+		expect(() => validate(current)).toThrow("publishLinkedFileNoReplaceAsync");
+		validate({ ...current, publishLinkedFileNoReplaceAsync: () => undefined });
 	});
 });

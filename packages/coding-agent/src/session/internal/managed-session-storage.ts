@@ -55,6 +55,7 @@ type NativeManagedSessionStorage = Pick<
 	| "linkNoReplacePath"
 	| "linkNoReplacePathAsync"
 	| "openRecoveryFsRoot"
+	| "publishLinkedFileNoReplaceAsync"
 	| "renameNoReplacePath"
 	| "renameNoReplacePathAsync"
 	| "repairOwnerOnlyPathSecurityExpected"
@@ -4661,6 +4662,7 @@ export async function publishManagedFileNoReplace(
 	const parent = path.dirname(destination);
 	ensureManagedDirectory(parent, root, policy);
 	const staging = path.join(parent, `.${path.basename(destination)}.${randomUUID()}.staging`);
+	const receiptParent = onPublished ? managedDirectoryRoot(parent) : undefined;
 	const expectedDigest = onPublished ? createHash("sha256").update(bytes).digest("hex") : undefined;
 	let handle: fsp.FileHandle | undefined;
 	let stagingIdentity: fs.BigIntStats | undefined;
@@ -4695,25 +4697,52 @@ export async function publishManagedFileNoReplace(
 		secureFileDescriptor(staging, handle.fd, "verify");
 		stagingIdentity = await handle.stat({ bigint: true });
 		assertOwned?.();
+		if (root) assertManagedDirectoryRoot(root);
+		if (receiptParent) assertManagedDirectoryRoot(receiptParent);
 
 		renameAttempted = true;
 		outcome = classifyNativePublishOutcome(
 			await nativeSessionStorage().renameNoReplacePathAsync(staging, destination, !!onPublished),
 		);
-		// Dropping a staging link changes ctime after the native call. Without
-		// proof of the final generation a link cannot authorize compensation.
 		if (renameFlagsUnsupported(outcome)) {
-			if (onPublished) {
-				if (outcome.code === outcome.reason)
-					throw new Error("artifact_staging_requires_atomic_file_rename", { cause: outcome });
-				throw publishFailure(outcome);
+			if (receiptParent && expectedDigest) {
+				// not_found also maps to invalid_request, but is not an unsupported flag.
+				if (outcome.code !== outcome.reason) throw publishFailure(outcome);
+				// NFS can retain a silly-rename alias if any staging fd is still open.
+				// Only native code sees the terminal ctime after removing that alias.
+				await handle.close();
+				handle = undefined;
+				assertOwned?.();
+				if (root) assertManagedDirectoryRoot(root);
+				assertManagedDirectoryRoot(receiptParent);
+				// A rejected second call must never inherit the first call's non-commit proof.
+				outcome = undefined;
+				outcome = classifyNativePublishOutcome(
+					await nativeSessionStorage().publishLinkedFileNoReplaceAsync(staging, destination, {
+						dev: canonicalFileId(stagingIdentity.dev),
+						ino: canonicalFileId(stagingIdentity.ino),
+						nlink: stagingIdentity.nlink,
+						size: stagingIdentity.size,
+						mtimeNs: stagingIdentity.mtimeNs,
+						ctimeNs: stagingIdentity.ctimeNs,
+						parentDev: receiptParent.dev,
+						parentIno: receiptParent.ino,
+						sha256: expectedDigest,
+						quarantineName: `.gjc-remove-${process.pid}-${randomUUID()}`,
+					}),
+				);
+				if (outcome.ok && (outcome.primitive !== "linkat_noreplace" || outcome.identity?.sha256 !== expectedDigest))
+					throw new Error("managed_publish_identity_unavailable");
+			} else {
+				// Ordinary publication retains the caller's handle across the link.
+				assertOwned?.();
+				if (root) assertManagedDirectoryRoot(root);
+				outcome = undefined;
+				outcome = classifyNativePublishOutcome(
+					await nativeSessionStorage().linkNoReplacePathAsync(staging, destination),
+				);
+				linkPublished = outcome.ok;
 			}
-			// See publishManagedFileNoReplaceSync: the staging link outlives this
-			// publication and is removed only after the secured descriptor is closed.
-			outcome = classifyNativePublishOutcome(
-				await nativeSessionStorage().linkNoReplacePathAsync(staging, destination),
-			);
-			linkPublished = outcome.ok;
 		}
 
 		if (!outcome.ok) throw publishFailure(outcome);
@@ -4736,10 +4765,12 @@ export async function publishManagedFileNoReplace(
 			throw new Error("destination_identity_changed");
 		}
 		if (receipt && !sameIdentity(receipt, identity(named))) throw new Error("managed_publish_identity_mismatch");
-		secureFileDescriptor(destination, handle.fd, "verify");
-		await handle.close();
-		handle = undefined;
-
+		if (handle) {
+			secureFileDescriptor(destination, handle.fd, "verify");
+			await handle.close();
+			handle = undefined;
+		}
+		if (receiptParent) assertManagedDirectoryRoot(receiptParent);
 		await fsyncDirectoryAsync(parent);
 	} catch (error) {
 		failure =
@@ -4759,8 +4790,13 @@ export async function publishManagedFileNoReplace(
 			await fsp
 				.lstat(staging, { bigint: true })
 				.then(async stat => {
-					if (stat.dev !== stagingIdentity?.dev || stat.ino !== stagingIdentity.ino)
+					if (
+						stat.dev !== stagingIdentity?.dev ||
+						stat.ino !== stagingIdentity.ino ||
+						(receiptParent && !sameIdentity(identity(stat), identity(stagingIdentity)))
+					)
 						throw new Error("staging_identity_changed");
+					if (receiptParent) assertManagedDirectoryRoot(receiptParent);
 					await fsp.unlink(staging);
 					// A link-fallback publication is complete only once the staging name is
 					// durably gone; otherwise a crash can restore it and leave nlink=2.
