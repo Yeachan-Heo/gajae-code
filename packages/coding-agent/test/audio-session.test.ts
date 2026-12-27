@@ -1,0 +1,279 @@
+import { expect, spyOn, test } from "bun:test";
+import * as path from "node:path";
+import { type AudioAttachment, getBundledModel, type Model } from "@gajae-code/ai/core";
+import { streamOpenAICodexResponses } from "@gajae-code/ai/providers/openai-codex-responses";
+import { TempDir } from "@gajae-code/utils";
+import { Settings } from "../src/config/settings";
+import { createAgentSession } from "../src/sdk/session";
+import type { AgentSession } from "../src/session/agent-session";
+import { AuthStorage } from "../src/session/auth-storage";
+import { SessionManager } from "../src/session/session-manager";
+import * as audioUtils from "../src/utils/audio";
+
+type Holding = { started: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> };
+
+const PREPARED_AUDIO: AudioAttachment = {
+	audio_url: "data:audio/wav;base64,UklGRg==",
+	durationSeconds: 0.1,
+	codec: "pcm_s16le",
+	sampleRate: 16_000,
+	channels: 1,
+};
+
+function assistantResponseBody(turn: number): string {
+	const item = {
+		type: "message",
+		role: "assistant",
+		id: `msg_${turn}`,
+		status: "completed",
+		content: [{ type: "output_text", text: "Done.", annotations: [] }],
+	};
+	const response = { id: `resp_${turn}`, status: "completed", output: [item] };
+	return [
+		{ type: "response.created", response: { id: response.id } },
+		{ type: "response.output_item.added", output_index: 0, item },
+		{ type: "response.output_item.done", output_index: 0, item },
+		{ type: "response.completed", response },
+	]
+		.map(event => `data: ${JSON.stringify(event)}\n\n`)
+		.join("");
+}
+
+function installStream(session: AgentSession, requests: string[], getHold: () => Holding | undefined): void {
+	session.agent.streamFn = (streamModel, context) =>
+		streamOpenAICodexResponses(streamModel as Model<"openai-codex-responses">, context, {
+			apiKey: "test-key",
+			preferWebsockets: false,
+			requestMaxRetries: 0,
+			fetch: (async (_url: unknown, init?: RequestInit) => {
+				requests.push(String(init?.body));
+				const hold = getHold();
+				if (hold) {
+					hold.started.resolve();
+					await hold.release.promise;
+				}
+				return new Response(assistantResponseBody(requests.length), {
+					headers: { "content-type": "text/event-stream" },
+				});
+			}) as typeof fetch,
+		});
+}
+
+async function createSessionFixture(
+	cwd: string,
+	model: Model<"openai-codex-responses">,
+	options?: { trustedPromptOnly?: boolean },
+) {
+	const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+	authStorage.setRuntimeApiKey("openai-codex", "test-key");
+	authStorage.setRuntimeApiKey("openai", "test-key");
+	const settings = Settings.isolated({ "compaction.enabled": false });
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir: cwd,
+		sessionManager: SessionManager.inMemory(cwd),
+		authStorage,
+		settings,
+		model,
+		toolNames: [],
+		disableExtensionDiscovery: true,
+		extensions: [],
+		skills: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		enableMCP: false,
+		enableLsp: false,
+		...(options?.trustedPromptOnly ? { trustedPromptOnly: true, systemPrompt: ["Trusted system prompt."] } : {}),
+	});
+	return { authStorage, settings, session };
+}
+
+test("audio attachments are prepared only for eligible genuine prompts", async () => {
+	using tmp = TempDir.createSync("gjc-audio-session-");
+	const cwd = tmp.path();
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	const audioPath = path.join(cwd, "clip.wav");
+	await Bun.write(audioPath, new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]));
+	const reference = await audioUtils.createAudioReference(audioPath);
+	expect(reference).toBeDefined();
+	if (!reference) throw new Error("expected an audio reference");
+	const { authStorage, settings, session } = await createSessionFixture(cwd, model);
+	const requests: string[] = [];
+	installStream(session, requests, () => undefined);
+	let prepareCalls = 0;
+	const prepareSpy = spyOn(audioUtils, "prepareAudio").mockImplementation(async () => {
+		prepareCalls++;
+		return PREPARED_AUDIO;
+	});
+	try {
+		expect(session.getActiveToolNames()).not.toContain("video_read");
+		await session.prompt("Listen", { audioAttachments: [reference] });
+		expect(prepareCalls).toBe(1);
+		expect(requests.at(-1)).toContain("input_audio");
+		expect(requests.at(-1)).toContain("data:audio/wav");
+		expect(requests.at(-1)).not.toContain(reference.sourcePath);
+		expect(requests.at(-1)).not.toContain(reference.sourceIdentity);
+		const attachedMessage = session.messages.findLast(message => message.role === "user");
+		expect(attachedMessage?.role === "user" ? attachedMessage.audioAttachments : undefined).toEqual([PREPARED_AUDIO]);
+
+		prepareCalls = 0;
+		prepareSpy.mockImplementationOnce(async () => {
+			prepareCalls++;
+			return "The attached audio changed or is unavailable. Attach the file again.";
+		});
+		await session.prompt("Broken audio", { audioAttachments: [reference] });
+		expect(prepareCalls).toBe(1);
+		expect(requests.at(-1)).toContain("The attached audio changed or is unavailable. Attach the file again.");
+		// Only the first valid recording is replayed; the failed turn adds none.
+		expect(requests.at(-1)?.match(/"type":"input_audio"/g)).toHaveLength(1);
+		expect(requests.at(-1)).not.toContain(reference.sourcePath);
+
+		prepareCalls = 0;
+		settings.set("images.blockImages", true);
+		await session.prompt("Blocked", { audioAttachments: [reference] });
+		settings.set("images.blockImages", false);
+		expect(prepareCalls).toBe(0);
+		expect(requests.at(-1)).not.toContain("input_audio");
+		expect(requests.at(-1)).toContain("(audio not attached: native audio input is unavailable for this request)");
+
+		prepareCalls = 0;
+		await session.prompt("Synthetic", { synthetic: true, audioAttachments: [reference] });
+		expect(prepareCalls).toBe(0);
+		expect(requests.at(-1)?.match(/"type":"input_audio"/g)).toHaveLength(1);
+		expect(requests.at(-1)?.match(/audio not attached/g)).toHaveLength(1);
+
+		prepareCalls = 0;
+		const unsupported = {
+			...model,
+			input: model.input.filter(entry => entry !== "audio"),
+		} as Model<"openai-codex-responses">;
+		await session.setModelTemporary(unsupported, undefined, {
+			cause: "temporary-operation",
+			reason: "temporary-cycle",
+		});
+		await session.prompt("Unsupported", { audioAttachments: [reference] });
+		expect(prepareCalls).toBe(0);
+		expect(requests.at(-1)).not.toContain("input_audio");
+		expect(requests.at(-1)).toContain("(audio not attached: native audio input is unavailable for this request)");
+	} finally {
+		prepareSpy.mockRestore();
+		await session.dispose();
+		authStorage.close();
+	}
+});
+
+test("trusted-prompt-only sessions keep literal prompts without audio preparation", async () => {
+	using tmp = TempDir.createSync("gjc-audio-trusted-");
+	const cwd = tmp.path();
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	const audioPath = path.join(cwd, "clip.wav");
+	await Bun.write(audioPath, new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]));
+	const reference = await audioUtils.createAudioReference(audioPath);
+	expect(reference).toBeDefined();
+	if (!reference) throw new Error("expected an audio reference");
+	const { authStorage, session } = await createSessionFixture(cwd, model, { trustedPromptOnly: true });
+	const requests: string[] = [];
+	installStream(session, requests, () => undefined);
+	let prepareCalls = 0;
+	const prepareSpy = spyOn(audioUtils, "prepareAudio").mockImplementation(async () => {
+		prepareCalls++;
+		return PREPARED_AUDIO;
+	});
+	try {
+		await session.prompt("Literal", { audioAttachments: [reference] });
+		expect(prepareCalls).toBe(0);
+		expect(requests.at(-1)).not.toContain("input_audio");
+		expect(requests.at(-1)).not.toContain("audio not attached");
+		const lastMessage = session.messages.findLast(message => message.role === "user");
+		expect(lastMessage?.role === "user" ? lastMessage.audioAttachments : undefined).toBeUndefined();
+	} finally {
+		prepareSpy.mockRestore();
+		await session.dispose();
+		authStorage.close();
+	}
+});
+
+test("queued audio attachments and @audio mentions preserve FIFO and cancellation", async () => {
+	using tmp = TempDir.createSync("gjc-audio-queue-");
+	const cwd = tmp.path();
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	const audioPath = path.join(cwd, "clip.wav");
+	const mentionPath = path.join(cwd, "voice.wav");
+	const audioBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]);
+	await Bun.write(audioPath, audioBytes);
+	await Bun.write(mentionPath, audioBytes);
+	const reference = await audioUtils.createAudioReference(audioPath);
+	expect(reference).toBeDefined();
+	if (!reference) throw new Error("expected an audio reference");
+	const { authStorage, session } = await createSessionFixture(cwd, model);
+	const requests: string[] = [];
+	let hold: Holding | undefined;
+	installStream(session, requests, () => hold);
+	let prepareHold: Holding | undefined;
+	const prepareSpy = spyOn(audioUtils, "prepareAudio").mockImplementation(async () => {
+		if (prepareHold) {
+			prepareHold.started.resolve();
+			await prepareHold.release.promise;
+		}
+		return PREPARED_AUDIO;
+	});
+	try {
+		for (const behavior of ["followUp", "steer"] as const) {
+			hold = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			const active = session.prompt(`Hold ${behavior}`);
+			await hold.started.promise;
+			const first = session.prompt(`First ${behavior}`, {
+				streamingBehavior: behavior,
+				audioAttachments: [reference],
+			});
+			const second = session.prompt(`Second ${behavior} @voice.wav`, { streamingBehavior: behavior });
+			await Promise.all([first, second]);
+			const queue = behavior === "followUp" ? session.agent.snapshotFollowUp() : session.agent.snapshotSteering();
+			expect(queue).toHaveLength(2);
+			const firstQueued = queue[0];
+			const secondQueued = queue[1];
+			expect(firstQueued).toMatchObject({
+				role: "user",
+				content: [{ type: "text", text: `First ${behavior}` }],
+				attribution: "user",
+			});
+			expect(firstQueued?.role === "user" ? firstQueued.audioAttachments : undefined).toEqual([PREPARED_AUDIO]);
+			expect(secondQueued).toMatchObject({
+				role: "user",
+				content: [{ type: "text", text: `Second ${behavior} @voice.wav` }],
+				attribution: "user",
+			});
+			expect(secondQueued?.role === "user" ? secondQueued.audioAttachments : undefined).toEqual([PREPARED_AUDIO]);
+			hold.release.resolve();
+			hold = undefined;
+			await active;
+			await session.waitForIdle();
+		}
+
+		hold = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		const active = session.prompt("Hold cancel");
+		await hold.started.promise;
+		prepareHold = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+		const abort = new AbortController();
+		const cancelled = session.prompt("Cancelled audio", {
+			streamingBehavior: "followUp",
+			audioAttachments: [reference],
+			preflightSignal: abort.signal,
+		});
+		await prepareHold.started.promise;
+		abort.abort();
+		prepareHold.release.resolve();
+		await expect(cancelled).rejects.toThrow();
+		expect(session.agent.snapshotFollowUp()).toHaveLength(0);
+		prepareHold = undefined;
+		hold.release.resolve();
+		hold = undefined;
+		await active;
+		await session.waitForIdle();
+	} finally {
+		prepareSpy.mockRestore();
+		await session.dispose();
+		authStorage.close();
+	}
+});

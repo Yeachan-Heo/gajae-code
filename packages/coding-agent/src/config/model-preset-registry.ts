@@ -419,9 +419,9 @@ const RegistryPresetSchema = z
 		api: z.string().min(1).max(128).regex(PROFILE_ID_PATTERN),
 		reasoning: z.boolean(),
 		input: z
-			.array(z.enum(["text", "image"]))
+			.array(z.enum(["text", "image", "audio"]))
 			.min(1)
-			.max(2)
+			.max(3)
 			.refine(values => new Set(values).size === values.length, "Expected unique input modalities."),
 		output: z
 			.array(z.enum(["text", "image"]))
@@ -571,17 +571,15 @@ function isValidSafeText(value: unknown, maxLength: number): value is string {
 	return typeof value === "string" && value.length >= 1 && value.length <= maxLength && SAFE_TEXT_PATTERN.test(value);
 }
 
-function isValidModalities(value: unknown): boolean {
-	if (!Array.isArray(value)) return false;
-	const len = value.length;
-	if (len !== 1 && len !== 2) return false;
-	if (!Object.hasOwn(value, 0)) return false;
-	const first = value[0];
-	if (first !== "text" && first !== "image") return false;
-	if (len === 1) return true;
-	if (!Object.hasOwn(value, 1)) return false;
-	const second = value[1];
-	return (second === "text" || second === "image") && second !== first;
+function isValidModalities(value: unknown, allowAudio = false): boolean {
+	if (!Array.isArray(value) || value.length < 1 || value.length > (allowAudio ? 3 : 2)) return false;
+	for (let index = 0; index < value.length; index++) {
+		if (!Object.hasOwn(value, index)) return false;
+		const modality = value[index];
+		if (modality !== "text" && modality !== "image" && !(allowAudio && modality === "audio")) return false;
+		if (value.indexOf(modality) !== index) return false;
+	}
+	return true;
 }
 
 function isValidCost(value: unknown): boolean {
@@ -707,7 +705,7 @@ function isValidRegistryPreset(value: unknown): value is RegistryPresetEntry {
 		!isValidSafeText(value.name, 256) ||
 		!isValidProfileId(value.api, 128) ||
 		typeof value.reasoning !== "boolean" ||
-		!isValidModalities(value.input) ||
+		!isValidModalities(value.input, true) ||
 		!isValidCost(value.cost) ||
 		!isPositiveSafeInt(value.contextWindow) ||
 		!isPositiveSafeInt(value.maxTokens)

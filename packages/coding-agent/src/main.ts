@@ -177,6 +177,7 @@ import {
 	confinedUserConfigRefusal,
 	WorkspaceConfinement,
 } from "./tools/workspace-confine";
+import type { AudioFileReference } from "./utils/audio";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -1355,6 +1356,7 @@ export async function runInteractiveMode(
 		stopAfterFirstPaint?: boolean;
 		openModelSelectorWithFallback?: string;
 		initialVideos?: VideoReferenceContent[];
+		initialAudios?: AudioFileReference[];
 	},
 ): Promise<void> {
 	const mode = createInteractiveMode
@@ -1489,6 +1491,7 @@ export async function runInteractiveMode(
 	let deferredInitialMessage: string | undefined;
 	let deferredInitialImages: ImageContent[] | undefined;
 	let deferredInitialVideos: VideoReferenceContent[] | undefined;
+	let deferredInitialAudios: AudioFileReference[] | undefined;
 	const deferredInitialMessages: string[] = [];
 
 	// A startup turn enforce refused goes the way a typed one does (`submitInteractiveInput`).
@@ -1517,12 +1520,14 @@ export async function runInteractiveMode(
 				deferredInitialMessage = initialMessage;
 				deferredInitialImages = initialImages;
 				deferredInitialVideos = options?.initialVideos;
+				deferredInitialAudios = options?.initialAudios;
 			} else {
 				try {
 					maybeGenerateStartupTitle(initialMessage, initialImages);
 					await session.prompt(initialMessage, {
 						images: initialImages,
 						...(options?.initialVideos ? { videoReferences: options.initialVideos } : {}),
+						...(options?.initialAudios ? { audioAttachments: options.initialAudios } : {}),
 					});
 				} catch (error: unknown) {
 					reportStartupFailure(error, initialMessage, initialImages);
@@ -1592,14 +1597,17 @@ export async function runInteractiveMode(
 				const messageToSend = deferredInitialMessage;
 				const imagesToSend = deferredInitialImages;
 				const videosToSend = deferredInitialVideos;
+				const audiosToSend = deferredInitialAudios;
 				deferredInitialMessage = undefined;
 				deferredInitialImages = undefined;
 				deferredInitialVideos = undefined;
+				deferredInitialAudios = undefined;
 				try {
 					maybeGenerateStartupTitle(messageToSend, imagesToSend);
 					await session.prompt(messageToSend, {
 						images: imagesToSend,
 						...(videosToSend ? { videoReferences: videosToSend } : {}),
+						...(audiosToSend ? { audioAttachments: audiosToSend } : {}),
 					});
 				} catch (error: unknown) {
 					const errorMessage = operatorErrorMessage(error);
@@ -3087,28 +3095,44 @@ export async function runRootCommand(
 	modelRegistry.applyConfiguredModelBindings(settingsInstance);
 	applyTerminalControlFlagsToEnv(parsedArgs);
 	const hasPreparedInput = parsedArgs.messages.length > 0 || parsedArgs.fileArgs.length > 0;
-	const { pipedInput, fileText, fileImages, fileVideos } = await logger.time("prepareInitialMessage", async () => {
-		const pipedInput =
-			parsedArgs.mode === "acp"
-				? undefined
-				: deps.readPipedInput
-					? await deps.readPipedInput()
-					: hasPreparedInput
-						? await readPipedInputIfReady()
-						: await readPipedInput();
-		if (parsedArgs.fileArgs.length === 0) {
-			return { pipedInput, fileText: undefined, fileImages: undefined, fileVideos: undefined };
-		}
-		const processed = await processFileArguments(parsedArgs.fileArgs, {
-			autoResizeImages: settingsInstance.get("images.autoResize"),
-		});
-		return { pipedInput, fileText: processed.text, fileImages: processed.images, fileVideos: processed.videos };
-	});
-	const { initialMessage, initialImages, initialVideos } = buildInitialMessage({
+	const { pipedInput, fileText, fileImages, fileVideos, fileAudios } = await logger.time(
+		"prepareInitialMessage",
+		async () => {
+			const pipedInput =
+				parsedArgs.mode === "acp"
+					? undefined
+					: deps.readPipedInput
+						? await deps.readPipedInput()
+						: hasPreparedInput
+							? await readPipedInputIfReady()
+							: await readPipedInput();
+			if (parsedArgs.fileArgs.length === 0) {
+				return {
+					pipedInput,
+					fileText: undefined,
+					fileImages: undefined,
+					fileVideos: undefined,
+					fileAudios: undefined,
+				};
+			}
+			const processed = await processFileArguments(parsedArgs.fileArgs, {
+				autoResizeImages: settingsInstance.get("images.autoResize"),
+			});
+			return {
+				pipedInput,
+				fileText: processed.text,
+				fileImages: processed.images,
+				fileVideos: processed.videos,
+				fileAudios: processed.audios,
+			};
+		},
+	);
+	const { initialMessage, initialImages, initialVideos, initialAudios } = buildInitialMessage({
 		parsed: parsedArgs,
 		fileText,
 		fileImages,
 		fileVideos,
+		fileAudios,
 		stdinContent: pipedInput,
 	});
 	const disposition = resolveLaunchDisposition({
@@ -3775,6 +3799,7 @@ export async function runRootCommand(
 						{
 							openModelSelectorWithFallback: shouldOpenModelSelectorOnStartup ? modelFallbackMessage : undefined,
 							initialVideos,
+							initialAudios,
 						},
 					);
 				}
@@ -3838,6 +3863,7 @@ export async function runRootCommand(
 					initialMessage,
 					initialImages,
 					initialVideos,
+					initialAudios,
 					suppressProcessExit: deps.suppressProcessExit,
 				});
 				if ($pickenv("GJC_TIMING", "PI_TIMING")) {

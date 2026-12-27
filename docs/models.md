@@ -1269,6 +1269,18 @@ providers:
 
 Other Anthropic-side compatibility knobs such as `disableAdaptiveThinking` and `supportsEagerToolInputStreaming` remain built-in catalog metadata rather than `models.yml` fields. `disableStrictTools` stays a provider-level setting (below).
 
+### Local audio with GPT-6.3 Astra
+
+On official Codex login and OpenAI Responses, attach a recording with a workspace mention such as `@voice.wav` or `@"first take.wav"`, paste its workspace path in the TUI, or pass an explicit CLI file argument:
+
+```sh
+gjc --model openai-codex/gpt-6.3-astra -p @voice.wav 'Transcribe the speaker and describe the background sounds.'
+```
+
+Unlike video previews, **standalone audio sends the recording to OpenAI** as `input_audio`. The `video_read` tool is not required. Explicit CLI file arguments can be outside the workspace. In prompts use exact paths inside the workspace. For a long recording, ask the `read` tool for a specific interval such as `meeting.flac:90-120` instead of attaching the whole file. Use local paths, not remote URLs. ACP supports text mentions, not native audio blocks.
+
+Install `ffprobe` and `ffmpeg` on `PATH`. GJC can send verified WAV, MP3, M4A, Ogg/Opus and audio-only WebM directly. It converts clips, FLAC, AAC, AIFF, WMA and oversized inputs to mono MP3. Recordings and clips are limited to 20 minutes, and share the audio and inline limits below with video extracts. A local session can replay the recording from its blob store. HTML, text dumps and JSON print events omit hidden audio. Remote compaction omits standalone audio; attach it again when needed. Blocking images or running in confinement disables audio attachments. Declaring `audio` on an unsupported model or a gateway does not enable transmission.
+
 ### Local video with GPT-6.3 Astra
 
 With `ffprobe` and `ffmpeg` on `PATH`, mention `@recording.mp4` in a prompt inside the workspace, or pass an explicit file argument:
@@ -1280,7 +1292,7 @@ gjc --model openai/gpt-6.3-astra -p @recording.mp4 "When does the demo start?"
 
 On Windows, both binaries must support the `fd` input protocol (check `ffprobe -protocols` and `ffmpeg -protocols`). GJC passes a verified, seekable file handle to each decoder instead of letting it reopen the attachment path.
 
-**Codex login (`openai-codex/gpt-6.3-astra`).** The official ChatGPT Codex backend does not accept the native video tool. GJC automatically sends up to eight timestamped JPEG samples as images, not the MP4. For events between samples, Astra can request another interval from the original file through a local `video_read` function (up to 12 frames per read). This mode is visual only: it does not send audio. Short events can be missed; specify the time range of interest. Only the official ChatGPT Codex endpoint for Astra gets these samples.
+**Codex login (`openai-codex/gpt-6.3-astra`).** The official ChatGPT Codex backend does not accept the native video tool. GJC automatically sends up to eight timestamped JPEG samples as images, not the MP4. For events between samples, Astra can request another interval from the original file through a local `video_read` function (up to 12 frames per read). Previews are silent. When the task needs sound, Astra can request an audio interval alone or together with frames. GJC sends only that extracted audio as `input_audio`. Short events can be missed; specify the time range of interest. Only the official ChatGPT Codex endpoint for Astra gets these samples.
 
 **OpenAI API (`openai/gpt-6.3-astra`).** GJC sends an opaque video ID. Astra requests metadata, frames and audio intervals using [native client-side `video_read`](https://developers.openai.com/api/docs/guides/tools-video-understanding). This requires `compat.supportsVideoRead: true`, `openai-responses` and the default or official `https://api.openai.com` endpoint. Setting the flag cannot enable the native tool on Codex login, Azure, a proxy, or another model.
 

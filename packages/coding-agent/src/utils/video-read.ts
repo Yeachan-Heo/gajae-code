@@ -1,8 +1,6 @@
 /** Client video decoding adapted from oh-my-pi (MIT), 180c1f056c8d.
  * https://developers.openai.com/api/docs/guides/tools-video-understanding
  */
-import * as nodeFs from "node:fs";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type {
 	VideoMetadataWireOutput,
@@ -11,14 +9,21 @@ import type {
 	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import {
+	MAX_AUDIO_DURATION_SECONDS,
 	MAX_VIDEO_FRAMES,
 	MAX_VIDEO_INLINE_BYTES,
 	MAX_VIDEO_MEDIA_BYTES,
 	VIDEO_LIMIT_DIAGNOSTIC,
 } from "@gajae-code/ai/video-limits";
 import { TempDir } from "@gajae-code/utils/temp";
-import { $which } from "@gajae-code/utils/which";
-import { videoFileIdentity } from "./video";
+import {
+	decodeMedia,
+	type MediaDecoderConfig,
+	MediaDiagnostic,
+	type MediaDiagnosticMessages,
+	type MediaInput,
+	withVerifiedMediaFile,
+} from "./media-input";
 
 const AUDIO_RATE = 24_000;
 const CANCELLED = "The video read was cancelled.";
@@ -33,21 +38,27 @@ const CODEX_FOLLOWUP_MAX_FRAMES = 12;
 const CODEX_FOLLOWUP_MAX_SIDE = 1280;
 const CODEX_FOLLOWUP_MAX_INLINE_BYTES = 8 * 1024 * 1024;
 const CODEX_PREVIEW_UNAVAILABLE = "The video preview is unavailable. Attach the video again.";
-const CODEX_FRAMES_ONLY = "The Codex video reader only returns frames.";
 const CODEX_FRAME_LIMIT =
 	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
+const CODEX_AUDIO_LIMIT = "The Codex audio reader supports at most 20 minutes of audio. Use a shorter interval.";
 // Never let a file masquerade as a playlist, concat script or network stream.
-const INPUT_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
+const VIDEO_PROBE_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
+const VIDEO_FFMPEG_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
 
-/** Only locally authored, path-free diagnostics may be sent back to the model. */
-class VideoDiagnostic extends Error {}
+const VIDEO_MESSAGES: MediaDiagnosticMessages = {
+	cancelled: CANCELLED,
+	reattach: REATTACH,
+	probeFailed: PROBE_FAILED,
+	readFailed: READ_FAILED,
+	timeout: "The video decoder timed out. Try a shorter interval.",
+};
+const VIDEO_DECODER: MediaDecoderConfig = {
+	label: "Video",
+	formats: { ffprobe: VIDEO_PROBE_FORMATS, ffmpeg: VIDEO_FFMPEG_FORMATS },
+	messages: VIDEO_MESSAGES,
+};
 
-interface VideoInput {
-	arg: string;
-	fd: number;
-	windowsSource?: { file: string; sourceIdentity: string };
-	signal?: AbortSignal;
-}
+type VideoInput = MediaInput;
 
 interface ProbeStream {
 	index: number;
@@ -82,102 +93,36 @@ export interface VideoReadExecutionOptions {
 	readonly remainingAudioBytes?: number;
 }
 
-async function matchesVideoFile(file: string, sourceIdentity: string, handle: fs.FileHandle): Promise<boolean> {
-	if ((await fs.realpath(file)) !== file) return false;
-	const current = await fs.lstat(file, { bigint: true });
-	if (!current.isFile() || !current.size || videoFileIdentity(current) !== sourceIdentity) return false;
-	// Compare devices only within this live snapshot, never across APFS boots.
-	const opened = await handle.stat({ bigint: true });
-	return (
-		opened.isFile() &&
-		opened.size > 0n &&
-		opened.dev === current.dev &&
-		opened.ino === current.ino &&
-		videoFileIdentity(opened) === sourceIdentity
-	);
-}
-
 async function withVideo<T>(
-	{ sourcePath: file, sourceIdentity }: VideoReferenceContent,
+	reference: VideoReferenceContent,
 	signal: AbortSignal | undefined,
 	run: (input: VideoInput, info: VideoInfo) => Promise<T>,
 ): Promise<T | string> {
 	if (signal?.aborted) return CANCELLED;
-	let handle: fs.FileHandle | undefined;
 	try {
-		// Attachments already store canonical paths. Do not follow a replacement symlink.
-		if (!sourceIdentity || !path.isAbsolute(file) || (await fs.realpath(file)) !== file) return REATTACH;
-		const { constants } = nodeFs;
-		const flags = process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK;
-		handle = await fs.open(file, constants.O_RDONLY | flags);
-		if (!(await matchesVideoFile(file, sourceIdentity, handle))) return REATTACH;
-		const windowsSource = process.platform === "win32" ? { file, sourceIdentity } : undefined;
-		const arg = windowsSource ? "fd:" : process.platform === "linux" ? "/proc/self/fd/0" : "/dev/fd/0";
-		const input = { arg, fd: handle.fd, windowsSource, signal };
-		const info = await probe(input);
-		const output = await run(input, info);
-		// Discard media if a writer modified the file during the decode.
-		if (!(await matchesVideoFile(file, sourceIdentity, handle))) return REATTACH;
-		return signal?.aborted ? CANCELLED : output;
+		return await withVerifiedMediaFile(
+			reference,
+			signal,
+			VIDEO_MESSAGES,
+			async input => {
+				const info = await probe(input);
+				return await run(input, info);
+			},
+			{ allowEmpty: false },
+		);
 	} catch (error) {
 		if (signal?.aborted) return CANCELLED;
-		return error instanceof VideoDiagnostic ? error.message : handle ? PROBE_FAILED : REATTACH;
-	} finally {
-		await handle?.close().catch(() => {});
+		return error instanceof MediaDiagnostic ? error.message : PROBE_FAILED;
 	}
 }
 
-/** Consume stdout with backpressure. On cancellation, timeout or overflow, reap the
- * decoder before closing its file descriptor or removing temporary output. */
 async function decode(
 	input: VideoInput,
 	name: "ffprobe" | "ffmpeg",
 	args: string[],
 	consume: (chunk: Uint8Array) => void,
 ): Promise<void> {
-	const { signal } = input;
-	if (signal?.aborted) throw new VideoDiagnostic(CANCELLED);
-	const binary = $which(name);
-	if (!binary) throw new VideoDiagnostic(`Video reading requires ${name} on PATH.`);
-	const failure = name === "ffprobe" ? PROBE_FAILED : READ_FAILED;
-	// Windows has no /dev/fd. FFmpeg's seekable fd: consumes the inherited file
-	// offset, so give each process its own verified handle, never the pathname.
-	const source = input.windowsSource;
-	await using handle = source ? await fs.open(source.file, "r") : undefined;
-	if (source && handle && !(await matchesVideoFile(source.file, source.sourceIdentity, handle))) {
-		throw new VideoDiagnostic(REATTACH);
-	}
-	if (signal?.aborted) throw new VideoDiagnostic(CANCELLED);
-	const options = ["-protocol_whitelist", source ? "fd" : "file", "-format_whitelist", INPUT_FORMATS];
-	const child = Bun.spawn([binary, "-v", "error", ...options, ...args], {
-		stdin: handle?.fd ?? input.fd,
-		stdout: "pipe",
-		stderr: "ignore",
-	});
-	const stop = () => {
-		if (child.exitCode === null) child.kill("SIGKILL");
-	};
-	let timedOut = false;
-	const timer = setTimeout(
-		() => {
-			timedOut = true;
-			stop();
-		},
-		name === "ffprobe" ? 15_000 : 120_000,
-	);
-	signal?.addEventListener("abort", stop, { once: true });
-	try {
-		for await (const chunk of child.stdout) consume(chunk);
-		if ((await child.exited) !== 0) throw new VideoDiagnostic(failure);
-	} catch (error) {
-		stop();
-		await child.exited;
-		if (timedOut) throw new VideoDiagnostic("The video decoder timed out. Try a shorter interval.");
-		throw error instanceof VideoDiagnostic ? error : new VideoDiagnostic(failure);
-	} finally {
-		clearTimeout(timer);
-		signal?.removeEventListener("abort", stop);
-	}
+	return decodeMedia(input, name, args, consume, VIDEO_DECODER);
 }
 
 function ratio(value?: string): number {
@@ -203,7 +148,7 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 	let bytes = 0;
 	await decode(input, "ffprobe", ["-print_format", "json", "-show_format", "-show_streams", input.arg], chunk => {
 		bytes += chunk.length;
-		if (bytes > 8 * 1024 * 1024) throw new VideoDiagnostic(PROBE_FAILED);
+		if (bytes > 8 * 1024 * 1024) throw new MediaDiagnostic(PROBE_FAILED);
 		chunks.push(chunk);
 	});
 	const { streams, format }: { streams: ProbeStream[]; format: { duration?: string } } = JSON.parse(
@@ -211,22 +156,22 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 	);
 	const videos = streams.filter(s => s.codec_type === "video" && s.disposition?.attached_pic !== 1);
 	const video = videos.find(s => s.disposition?.default === 1) ?? videos[0];
-	if (!video) throw new VideoDiagnostic("The file has no video stream.");
+	if (!video) throw new MediaDiagnostic("The file has no video stream.");
 	const duration = Number(format.duration) || Number(video.duration);
 	const fps = ratio(video.avg_frame_rate) || ratio(video.r_frame_rate);
 	if (!Number.isFinite(duration) || duration <= 0 || !fps)
-		throw new VideoDiagnostic("The file needs a positive duration and measurable frame rate.");
+		throw new MediaDiagnostic("The file needs a positive duration and measurable frame rate.");
 	const rotation = Number(
 		video.side_data_list?.find(s => s.rotation !== undefined)?.rotation ?? video.tags?.rotate ?? 0,
 	);
 	if (!Number.isFinite(rotation) || rotation % 90 !== 0)
-		throw new VideoDiagnostic("Only right-angle display rotations are supported.");
+		throw new MediaDiagnostic("Only right-angle display rotations are supported.");
 	const aspect = ratio(video.sample_aspect_ratio) || 1;
 	let width = Math.round(video.width * aspect),
 		height = video.height;
 	if (rotation % 180 !== 0) [width, height] = [height, width];
 	if (!validSize(video.width, video.height) || !validSize(width, height))
-		throw new VideoDiagnostic("The file has invalid video dimensions.");
+		throw new MediaDiagnostic("The file has invalid video dimensions.");
 	return {
 		metadata: {
 			duration_seconds: duration,
@@ -258,9 +203,9 @@ async function readFrames(
 	singleFrameMaxSide?: number,
 ) {
 	const { fps, crop, size } = options;
-	if (!Number.isFinite(fps) || fps <= 0) throw new VideoDiagnostic("Choose a positive frame rate.");
+	if (!Number.isFinite(fps) || fps <= 0) throw new MediaDiagnostic("Choose a positive frame rate.");
 	const count = singleFrameMaxSide ? 1 : Math.ceil((end - start) * fps);
-	if (count > MAX_VIDEO_FRAMES || remaining <= 0) throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+	if (count > MAX_VIDEO_FRAMES || remaining <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 	const { width, height } = info.metadata;
 	const filters = singleFrameMaxSide ? [] : [`fps=${fps}:start_time=0:round=near`];
 	if (info.scalePixels) filters.push(`scale=${width}:${height}:flags=bilinear`);
@@ -275,7 +220,7 @@ async function readFrames(
 			x + w > width ||
 			y + h > height
 		)
-			throw new VideoDiagnostic("Choose a crop inside the display dimensions.");
+			throw new MediaDiagnostic("Choose a crop inside the display dimensions.");
 		filters.push(`crop=${w}:${h}:${x}:${y}:exact=1`);
 	}
 	if (size) {
@@ -285,8 +230,8 @@ async function readFrames(
 			size.width <= 0 ||
 			size.height <= 0
 		)
-			throw new VideoDiagnostic("Choose positive frame dimensions.");
-		if (!validSize(size.width, size.height)) throw new VideoDiagnostic("Choose smaller frame dimensions.");
+			throw new MediaDiagnostic("Choose positive frame dimensions.");
+		if (!validSize(size.width, size.height)) throw new MediaDiagnostic("Choose smaller frame dimensions.");
 	}
 	const original = size ?? crop ?? info.metadata;
 	const target = singleFrameMaxSide ? (fitWithin(original.width, original.height, singleFrameMaxSide) ?? size) : size;
@@ -326,13 +271,13 @@ async function readFrames(
 			while (cursor < chunk.length) {
 				if (!jpeg) {
 					header += String.fromCharCode(chunk[cursor++]!);
-					if (header.length > 512) throw new VideoDiagnostic(READ_FAILED);
+					if (header.length > 512) throw new MediaDiagnostic(READ_FAILED);
 					if (!header.endsWith("\r\n\r\n")) continue;
 					const length = Number(/Content-length: (\d+)\r\n/i.exec(header)?.[1]);
-					if (!Number.isSafeInteger(length) || length <= 0) throw new VideoDiagnostic(READ_FAILED);
+					if (!Number.isSafeInteger(length) || length <= 0) throw new MediaDiagnostic(READ_FAILED);
 					remaining -= JPEG_PREFIX.length + 4 * Math.ceil(length / 3);
 					if (length > MAX_VIDEO_MEDIA_BYTES || remaining < 0 || frames.length >= count)
-						throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+						throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 					jpeg = Buffer.allocUnsafe(length);
 					header = "";
 					offset = 0;
@@ -351,7 +296,7 @@ async function readFrames(
 		},
 	);
 	if (jpeg || (!frames.length && !singleFrameMaxSide))
-		throw new VideoDiagnostic("No complete frame falls inside this interval. Try a wider interval.");
+		throw new MediaDiagnostic("No complete frame falls inside this interval. Try a wider interval.");
 	return { frames, remaining };
 }
 
@@ -393,7 +338,7 @@ async function sampleCodexFrames(
 		remaining = result.remaining;
 		frames.push(...result.frames);
 	}
-	if (!frames.length) throw new VideoDiagnostic("No complete frame falls inside this interval. Try a wider interval.");
+	if (!frames.length) throw new MediaDiagnostic("No complete frame falls inside this interval. Try a wider interval.");
 	return frames;
 }
 
@@ -426,7 +371,7 @@ export async function prepareCodexVideo(
 	return { ...reference, codexPreview };
 }
 
-/** Explicit Codex frames follow-up. Never decodes audio and never resolves model paths. */
+/** Explicit Codex follow-up for sampled frames and/or audio. Never resolves model paths. */
 export function readCodexVideoFrames(
 	reference: VideoReferenceContent,
 	request: VideoReadSegmentRequest,
@@ -437,28 +382,51 @@ export function readCodexVideoFrames(
 	return withVideo(reference, options?.signal, async (input, info) => {
 		const { startSeconds: start, endSeconds: requestedEnd, modalities, frames } = request;
 		if (!Number.isFinite(start) || !Number.isFinite(requestedEnd))
-			throw new VideoDiagnostic("Specify a finite start and end time.");
+			throw new MediaDiagnostic("Specify a finite start and end time.");
 		const end = Math.min(requestedEnd, info.metadata.duration_seconds);
-		if (start < 0 || start >= end) throw new VideoDiagnostic("Choose a nonempty interval inside the video.");
+		if (start < 0 || start >= end) throw new MediaDiagnostic("Choose a nonempty interval inside the video.");
 		const wantsFrames = modalities.includes("frames");
 		const wantsAudio = modalities.includes("audio");
 		if (!modalities.length || modalities.length !== Number(wantsFrames) + Number(wantsAudio))
-			throw new VideoDiagnostic("Invalid modalities or frame options.");
-		if (wantsAudio) throw new VideoDiagnostic(CODEX_FRAMES_ONLY);
-		if (!wantsFrames || !frames) throw new VideoDiagnostic("Invalid modalities or frame options.");
-		const { fps } = frames;
-		if (!Number.isFinite(fps) || fps <= 0) throw new VideoDiagnostic("Choose a positive frame rate.");
-		const count = Math.ceil((end - start) * fps);
-		if (count > CODEX_FOLLOWUP_MAX_FRAMES) throw new VideoDiagnostic(CODEX_FRAME_LIMIT);
-		const remaining = Math.min(
-			options?.remainingInlineBytes ?? CODEX_FOLLOWUP_MAX_INLINE_BYTES,
-			CODEX_FOLLOWUP_MAX_INLINE_BYTES,
-		);
-		if (!Number.isFinite(remaining) || remaining <= 0) throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
-		const timestamps = Array.from({ length: count }, (_, i) => start + i / fps);
-		return {
-			frames: await sampleCodexFrames(input, info, timestamps, end, frames, remaining, CODEX_FOLLOWUP_MAX_SIDE),
-		};
+			throw new MediaDiagnostic("Invalid modalities or frame options.");
+		if (wantsFrames !== !!frames) throw new MediaDiagnostic("Invalid modalities or frame options.");
+		let remainingInline = Math.min(options?.remainingInlineBytes ?? MAX_VIDEO_INLINE_BYTES, MAX_VIDEO_INLINE_BYTES);
+		if (!Number.isFinite(remainingInline) || remainingInline <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+		const output: VideoReadMediaWireOutput = {};
+		if (wantsFrames && frames) {
+			const { fps } = frames;
+			if (!Number.isFinite(fps) || fps <= 0) throw new MediaDiagnostic("Choose a positive frame rate.");
+			const count = Math.ceil((end - start) * fps);
+			if (count > CODEX_FOLLOWUP_MAX_FRAMES) throw new MediaDiagnostic(CODEX_FRAME_LIMIT);
+			const frameBudget = Math.min(remainingInline, CODEX_FOLLOWUP_MAX_INLINE_BYTES);
+			if (frameBudget <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+			const timestamps = Array.from({ length: count }, (_, i) => start + i / fps);
+			const sampled = await sampleCodexFrames(
+				input,
+				info,
+				timestamps,
+				end,
+				frames,
+				frameBudget,
+				CODEX_FOLLOWUP_MAX_SIDE,
+			);
+			output.frames = sampled;
+			remainingInline -= sampled.reduce((sum, frame) => sum + frame.image_url.length, 0);
+		}
+		if (wantsAudio) {
+			if (end - start > MAX_AUDIO_DURATION_SECONDS) throw new MediaDiagnostic(CODEX_AUDIO_LIMIT);
+			if (info.metadata.has_audio) {
+				const audioBudget = Math.min(options?.remainingAudioBytes ?? MAX_VIDEO_MEDIA_BYTES, MAX_VIDEO_MEDIA_BYTES);
+				if (!Number.isFinite(audioBudget) || audioBudget <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+				output.audio = {
+					start_seconds: start,
+					audio_url: await readAudio(input, start, end, remainingInline, audioBudget),
+				};
+			} else if (!wantsFrames) {
+				throw new MediaDiagnostic("This video has no audio track.");
+			}
+		}
+		return output;
 	});
 }
 
@@ -470,13 +438,13 @@ async function readAudio(
 	audioBudget = MAX_VIDEO_MEDIA_BYTES,
 ): Promise<string> {
 	const duration = end - start;
-	if (duration < 0.0125) throw new VideoDiagnostic("Request at least 12.5 milliseconds of audio.");
+	if (duration < 0.0125) throw new MediaDiagnostic("Request at least 12.5 milliseconds of audio.");
 	const limit = Math.min(remaining, MAX_VIDEO_MEDIA_BYTES);
 	const wavBytes = 44 + 2 * Math.round(duration * AUDIO_RATE);
 	const m4a = wavBytes > audioBudget || 4 * Math.ceil(wavBytes / 3) + "data:audio/wav;base64,".length > limit;
 	const prefix = m4a ? "data:audio/mp4;base64," : "data:audio/wav;base64,";
 	const maxBytes = Math.min(audioBudget, 3 * Math.floor((limit - prefix.length) / 4));
-	if (maxBytes <= 0 || (m4a && duration * 12_000 > maxBytes)) throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+	if (maxBytes <= 0 || (m4a && duration * 12_000 > maxBytes)) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 	// Use a seekable, private output so ffmpeg can finalize WAV/M4A headers.
 	using tmp = TempDir.createSync("gjc-video-audio-");
 	const output = path.join(tmp.path(), m4a ? "slice.m4a" : "slice.wav");
@@ -508,8 +476,8 @@ async function readAudio(
 		() => {},
 	);
 	const audio = Bun.file(output);
-	if (audio.size > maxBytes) throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
-	if (audio.size < 600) throw new VideoDiagnostic("The decoder produced too little audio for this interval.");
+	if (audio.size > maxBytes) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+	if (audio.size < 600) throw new MediaDiagnostic("The decoder produced too little audio for this interval.");
 	return prefix + (await audio.bytes()).toBase64();
 }
 
@@ -521,9 +489,9 @@ export function executeVideoRead(
 	return withVideo(reference, options?.signal, async (input, info) => {
 		const { startSeconds: start, endSeconds: requestedEnd, modalities, frames } = request;
 		if (!Number.isFinite(start) || !Number.isFinite(requestedEnd))
-			throw new VideoDiagnostic("Specify a finite start and end time.");
+			throw new MediaDiagnostic("Specify a finite start and end time.");
 		const end = Math.min(requestedEnd, info.metadata.duration_seconds);
-		if (start < 0 || start >= end) throw new VideoDiagnostic("Choose a nonempty interval inside the video.");
+		if (start < 0 || start >= end) throw new MediaDiagnostic("Choose a nonempty interval inside the video.");
 		const wantsFrames = modalities.includes("frames"),
 			wantsAudio = modalities.includes("audio");
 		if (
@@ -531,9 +499,9 @@ export function executeVideoRead(
 			modalities.length !== Number(wantsFrames) + Number(wantsAudio) ||
 			wantsFrames !== !!frames
 		)
-			throw new VideoDiagnostic("Invalid modalities or frame options.");
+			throw new MediaDiagnostic("Invalid modalities or frame options.");
 		let remaining = Math.min(options?.remainingInlineBytes ?? MAX_VIDEO_INLINE_BYTES, MAX_VIDEO_INLINE_BYTES);
-		if (!Number.isFinite(remaining) || remaining <= 0) throw new VideoDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
+		if (!Number.isFinite(remaining) || remaining <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 		const output: VideoReadMediaWireOutput = {};
 		if (frames) {
 			const read = await readFrames(input, info, start, end, frames, remaining);
@@ -545,7 +513,7 @@ export function executeVideoRead(
 				start_seconds: start,
 				audio_url: await readAudio(input, start, end, remaining, options?.remainingAudioBytes),
 			};
-		if (!output.frames && !output.audio) throw new VideoDiagnostic("This video has no audio track.");
+		if (!output.frames && !output.audio) throw new MediaDiagnostic("This video has no audio track.");
 		return output;
 	});
 }

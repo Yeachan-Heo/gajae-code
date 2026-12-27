@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "bun:test";
+import { getBundledModel } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
 import { InputController } from "../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../src/modes/types";
@@ -51,6 +52,21 @@ function createController(options: { fileUrls?: string[]; text?: string }) {
 }
 
 describe("InputController Ctrl+V smart paste", () => {
+	it("requires confirmation for a pasted audio path, unlike a Finder selection", async () => {
+		const model = getBundledModel("openai-codex", "gpt-6.3-astra");
+		const audio = "/workspace/voice.wav";
+		const finder = createController({ fileUrls: [audio] });
+		Object.assign(finder.ctx, { session: { model } });
+		await finder.controller.handleImagePaste();
+		expect(finder.inserted).toEqual(["@voice.wav "]);
+		expect(finder.showHookSelector).not.toHaveBeenCalled();
+		const paste = createController({ text: audio });
+		Object.assign(paste.ctx, { session: { model } });
+		paste.showHookSelector.mockResolvedValueOnce("Paste paths literally");
+		await paste.controller.handleImagePaste();
+		expect(paste.showHookSelector).toHaveBeenCalledTimes(1);
+		expect(paste.inserted).toEqual([audio]);
+	});
 	it("inserts clipboard text when the clipboard holds no image", async () => {
 		const { controller, inserted, showStatus } = createController({ text: "just some text" });
 

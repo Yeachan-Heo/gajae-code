@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
-import type { ImageContent } from "@gajae-code/ai/core";
+import { type ImageContent, modelSupportsAudioInput } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
 import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
@@ -42,6 +42,7 @@ import {
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
+import { audioFilePathsFromList, formatPastedAudioMention, parsePastedAudioPaths } from "../../utils/pasted-audio-path";
 import { loadPastedImageBatch, PastedImageBatchError } from "../../utils/pasted-image-loading";
 import {
 	decodePastedPathCandidate,
@@ -2625,17 +2626,104 @@ export class InputController {
 		// Cmd+V on an image-only clipboard arrives as an empty bracketed paste in some
 		// terminals: read the image from the clipboard instead of inserting nothing.
 		if (text.length === 0) return this.handleImagePaste();
-		const parsed = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-		if (!parsed) return false;
-		if (parsed.kind === "too-many") {
-			this.ctx.showStatus(`Cannot attach more than ${parsed.maxCandidates} pasted images.`);
+		const parsedImages = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		if (parsedImages) {
+			if (parsedImages.kind === "too-many") {
+				this.ctx.showStatus(`Cannot attach more than ${parsedImages.maxCandidates} pasted images.`);
+				return false;
+			}
+			return this.#attachPastedImagePaths(
+				parsedImages.paths,
+				parsedImages.requiresConfirmation ? "confirm" : "clipboard-temp",
+				context,
+			);
+		}
+		const parsedAudio = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		if (!parsedAudio) return false;
+		return this.#attachPastedAudioPaths(parsedAudio.paths, context);
+	}
+
+	#canAttachPastedAudio(): boolean {
+		const imagesBlocked =
+			(isSettingsInitialized() && settings.get("images.blockImages") === true) ||
+			this.ctx.settings?.get("images.blockImages") === true;
+		return (
+			modelSupportsAudioInput(this.ctx.session?.model) &&
+			this.ctx.sessionManager.isFilesystemConfined?.() !== true &&
+			!imagesBlocked
+		);
+	}
+
+	#formatPastedAudioMentions(audioPaths: readonly string[]): string[] | undefined {
+		const cwd = this.ctx.sessionManager.getCwd();
+		const mentions: string[] = [];
+		for (const audioPath of audioPaths) {
+			const mention = formatPastedAudioMention(audioPath, { cwd });
+			if (!mention) return undefined;
+			mentions.push(mention);
+		}
+		return mentions;
+	}
+
+	#showPastedAudioStatus(audioPaths: readonly string[], count: number): void {
+		try {
+			this.ctx.showStatus(
+				count === 1
+					? `Attached audio: ${sanitizeText(path.basename(audioPaths[0] ?? ""))}`
+					: `Attached ${count} audio files`,
+				{ dim: true },
+			);
+		} catch (error) {
+			logger.warn("Pasted audio prepared but status rendering failed", { error: String(error) });
+		}
+		this.ctx.ui.requestRender();
+	}
+
+	async #attachPastedAudioPaths(audioPaths: readonly string[], context: PasteTextContext): Promise<boolean> {
+		if (!this.#canAttachPastedAudio()) return false;
+		const cwd = this.ctx.sessionManager.getCwd();
+		const mentions = this.#formatPastedAudioMentions(audioPaths);
+		if (!mentions) return false;
+		const editor = this.ctx.editor;
+		const editorText = editor.getText();
+		const signal = context.signal;
+		try {
+			const selection = await this.ctx.showHookSelector(
+				`Attach ${audioPaths.length} pasted audio ${audioPaths.length === 1 ? "file" : "files"}?\nOnly attach files you intend to send to the model.`,
+				["Attach audio", "Paste paths literally"],
+				{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+			);
+			signal.throwIfAborted();
+			if (selection !== "Attach audio") return false;
+			return context.commit(() => {
+				if (
+					this.ctx.editor !== editor ||
+					editor.getText() !== editorText ||
+					cwd !== this.ctx.sessionManager.getCwd() ||
+					!this.#canAttachPastedAudio()
+				)
+					return false;
+				this.ctx.editor.insertText(`${editorText ? " " : ""}${mentions.join(" ")} `);
+				this.#showPastedAudioStatus(audioPaths, mentions.length);
+				return true;
+			});
+		} catch {
+			if (signal.aborted) return false;
+			this.ctx.showStatus("Failed to attach pasted audio");
 			return false;
 		}
-		return this.#attachPastedImagePaths(
-			parsed.paths,
-			parsed.requiresConfirmation ? "confirm" : "clipboard-temp",
-			context,
-		);
+	}
+
+	#insertFinderAudioPaths(audioPaths: readonly string[]): boolean {
+		const mentions = this.#canAttachPastedAudio() ? this.#formatPastedAudioMentions(audioPaths) : undefined;
+		if (!mentions) {
+			this.ctx.editor.insertText(audioPaths.join(" "));
+			this.ctx.ui.requestRender();
+			return true;
+		}
+		this.ctx.editor.insertText(`${this.ctx.editor.getText() ? " " : ""}${mentions.join(" ")} `);
+		this.#showPastedAudioStatus(audioPaths, mentions.length);
+		return true;
 	}
 
 	/**
@@ -3128,14 +3216,17 @@ export class InputController {
 
 	/**
 	 * Ctrl+V / Cmd+V smart paste. Order matters: macOS pasteboard file URLs first (a Finder-copied
-	 * image also carries a generic file-icon bitmap), then the bitmap, then clipboard text, inserted
-	 * verbatim.
+	 * image also carries a generic file-icon bitmap; audio files become @mentions or literal paths),
+	 * then the bitmap, then clipboard text, inserted verbatim.
 	 */
 	async handleImagePaste(): Promise<boolean> {
 		try {
-			const filePaths = imageFilePathsFromList(await this.#clipboard.readMacFileUrls());
+			const fileUrls = await this.#clipboard.readMacFileUrls();
+			const filePaths = imageFilePathsFromList(fileUrls);
 			if (filePaths.length > 0)
 				return await this.#attachPastedImagePaths(filePaths, "user-selected", this.#unguardedPasteContext());
+			const audioFilePaths = audioFilePathsFromList(fileUrls);
+			if (audioFilePaths.length > 0) return this.#insertFinderAudioPaths(audioFilePaths);
 
 			// Start the text bridge alongside the image bridge: either can shell out, so serial awaits
 			// would stall an empty clipboard by their sum. Settle-mark it so an image-read throw that
@@ -3152,6 +3243,10 @@ export class InputController {
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
+			}
+			const parsedAudio = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+			if (parsedAudio && (await this.#attachPastedAudioPaths(parsedAudio.paths, this.#unguardedPasteContext()))) {
+				return true;
 			}
 			this.ctx.editor.insertText(text);
 			this.ctx.ui.requestRender();

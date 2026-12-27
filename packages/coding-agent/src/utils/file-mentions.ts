@@ -8,7 +8,8 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import type { ImageContent } from "@gajae-code/ai/core";
+import type { AudioAttachment, ImageContent } from "@gajae-code/ai/core";
+import { VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import type { glob as globFn } from "@gajae-code/natives";
 import { fuzzyMatch } from "@gajae-code/tui";
 import { formatAge, formatBytes, pathIsWithin, readImageMetadata, resolveEquivalentPath } from "@gajae-code/utils";
@@ -21,6 +22,7 @@ import {
 	truncateHeadBytes,
 } from "../session/streaming-output";
 import { resolveReadPath } from "../tools/path-utils";
+import { type AudioFileReference, audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "./audio";
 import { formatDimensionNote, resizeImage } from "./image-resize";
 import { createVideoReference, videoMimeType } from "./video";
 
@@ -32,7 +34,7 @@ async function fileMentionGlob(): Promise<typeof globFn> {
 }
 
 /** Regex to match @filepath patterns in text */
-const FILE_MENTION_REGEX = /@([^\s@]+)/g;
+const FILE_MENTION_REGEX = /@(?:"([^"@\r\n]+)"|([^\s@]+))/g;
 const LEADING_PUNCTUATION_REGEX = /^[`"'([{<]+/;
 const TRAILING_PUNCTUATION_REGEX = /[)\]}>.,;:!?"'`]+$/;
 const MENTION_BOUNDARY_REGEX = /[\s([{<"'`]/;
@@ -152,6 +154,10 @@ function matchesSegmentPrefixes(query: string, segments: string[]): boolean {
 
 type ResolvedMentionPath = { path: string; exact: boolean };
 
+function isMediaMentionPath(filePath: string): boolean {
+	return videoMimeType(filePath) !== undefined || audioMimeType(filePath) !== undefined;
+}
+
 async function resolveMentionPath(
 	filePath: string,
 	cwd: string,
@@ -161,8 +167,8 @@ async function resolveMentionPath(
 	if (await pathExists(absolutePath)) {
 		return { path: filePath, exact: true };
 	}
-	// Video mentions are attached by exact path only; never fuzzy-resolve a video.
-	if (videoMimeType(filePath)) {
+	// Video and audio mentions are attached by exact path only; never fuzzy-resolve media.
+	if (isMediaMentionPath(filePath)) {
 		return null;
 	}
 
@@ -171,7 +177,7 @@ async function resolveMentionPath(
 	const prefixMatches = candidates.filter(candidate => candidate.pathLower.startsWith(queryLower));
 	if (prefixMatches.length === 1) {
 		const matchPath = prefixMatches[0]?.path ?? null;
-		return matchPath && !videoMimeType(matchPath) ? { path: matchPath, exact: false } : null;
+		return matchPath && !isMediaMentionPath(matchPath) ? { path: matchPath, exact: false } : null;
 	}
 	if (prefixMatches.length > 1) {
 		return null;
@@ -199,7 +205,12 @@ async function resolveMentionPath(
 
 	const best = scored[0];
 	const bestPath = best?.candidate.path ?? null;
-	return bestPath && !videoMimeType(bestPath) ? { path: bestPath, exact: false } : null;
+	return bestPath && !isMediaMentionPath(bestPath) ? { path: bestPath, exact: false } : null;
+}
+
+function formatAudioDuration(seconds: number | undefined): string | undefined {
+	if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return undefined;
+	return `${Number(seconds.toFixed(2))}s`;
 }
 
 /**
@@ -312,7 +323,8 @@ export function extractFileMentions(text: string): string[] {
 		const index = match.index ?? 0;
 		if (!isMentionBoundary(text, index)) continue;
 
-		const cleaned = sanitizeMentionPath(match[1]);
+		const quoted = match[1];
+		const cleaned = quoted && isMediaMentionPath(quoted) ? quoted : sanitizeMentionPath(quoted ?? match[2]);
 		if (!cleaned) continue;
 
 		mentions.push(cleaned);
@@ -358,12 +370,19 @@ export async function generateFileMentionMessages(
 		 * instead of re-injecting the full body.
 		 */
 		recentlyShownPaths?: ReadonlySet<string>;
+		/** Attach exact audio mentions as inline audio input for the active model. */
+		supportsAudioInput?: boolean;
+		/** Gate signal propagated to audio probing and preparation. */
+		signal?: AbortSignal;
 	},
 	supportsVideoRead = false,
 ): Promise<AgentMessage[]> {
 	if (filePaths.length === 0) return [];
 
 	const autoResizeImages = options?.autoResizeImages ?? true;
+	const supportsAudioInput = options?.supportsAudioInput === true;
+	const mediaBudget = new VideoMediaBudget();
+	const signal = options?.signal;
 	const canonicalWindowsCwd = process.platform === "win32" ? await fs.realpath(cwd).catch(() => undefined) : undefined;
 	if (process.platform === "win32" && canonicalWindowsCwd === undefined) return [];
 
@@ -376,6 +395,7 @@ export async function generateFileMentionMessages(
 
 	const shownInBatch = new Set<string>();
 	for (const filePath of filePaths) {
+		if (signal?.aborted) break;
 		const resolved = await resolveMentionPath(filePath, cwd, getMentionCandidates);
 		if (!resolved) {
 			continue;
@@ -400,14 +420,29 @@ export async function generateFileMentionMessages(
 		if (!staysWithinSession) {
 			continue;
 		}
+		const extensionAudioMime = audioMimeType(canonicalPath);
+		let audioOnlyWebm = false;
+		if (
+			supportsAudioInput &&
+			exact &&
+			extensionAudioMime === undefined &&
+			videoMimeType(canonicalPath) === "video/webm"
+		) {
+			try {
+				audioOnlyWebm = await isAudioOnlyWebm(canonicalPath, signal);
+			} catch {
+				audioOnlyWebm = false;
+			}
+		}
+		if (signal?.aborted) break;
+		const audioMimeLabel = extensionAudioMime ?? (audioOnlyWebm ? "audio/webm" : undefined);
+		const isAudioMention = audioMimeLabel !== undefined;
+		const isVideoMention = !isAudioMention && videoMimeType(canonicalPath) !== undefined;
+		const mediaReattach = exact && ((supportsVideoRead && isVideoMention) || (supportsAudioInput && isAudioMention));
 		// Duplicate suppression, keyed by absolute path: same path shown earlier this
 		// batch or recently in the conversation → compact note, no re-read (the path
 		// stays referenced so the model can re-fetch via the read tool).
-		if (
-			shownInBatch.has(absolutePath) ||
-			(options?.recentlyShownPaths?.has(absolutePath) &&
-				!(supportsVideoRead && exact && videoMimeType(canonicalPath)))
-		) {
+		if (shownInBatch.has(absolutePath) || (options?.recentlyShownPaths?.has(absolutePath) && !mediaReattach)) {
 			files.push({
 				path: resolvedPath,
 				content: `(already shown in this conversation; not re-read — use the read tool to fetch \`${resolvedPath}\` again)`,
@@ -421,6 +456,64 @@ export async function generateFileMentionMessages(
 			if (stat.isDirectory()) {
 				const { output, lineCount } = await buildDirectoryListing(canonicalPath);
 				files.push({ path: resolvedPath, content: output, lineCount });
+				continue;
+			}
+
+			if (audioMimeLabel) {
+				const sizeNote = formatBytes(stat.size);
+				if (supportsAudioInput && exact) {
+					let reference: AudioFileReference | undefined;
+					try {
+						reference = audioOnlyWebm
+							? await createAudioReference(canonicalPath, { mimeType: "audio/webm" })
+							: await createAudioReference(canonicalPath);
+					} catch {
+						reference = undefined;
+					}
+					if (reference && reference.sourcePath === canonicalPath) {
+						let prepared: AudioAttachment | string;
+						try {
+							prepared = await prepareAudio(reference, {
+								signal,
+								remainingAudioBytes: mediaBudget.remainingAudioBytes,
+								remainingInlineBytes: mediaBudget.remainingInlineBytes,
+							});
+							if (typeof prepared !== "string" && !mediaBudget.consume(prepared.audio_url, true))
+								prepared = "audio budget exceeded";
+						} catch {
+							prepared = "audio preparation failed";
+						}
+						if (typeof prepared !== "string") {
+							const duration = formatAudioDuration(prepared.durationSeconds);
+							const details = [audioMimeLabel, sizeNote, duration].filter(Boolean).join(", ");
+							files.push({
+								path: resolvedPath,
+								content: `Audio attached: ${resolvedPath} (${details})`,
+								byteSize: stat.size,
+								audio: prepared,
+							});
+							continue;
+						}
+						files.push({
+							path: resolvedPath,
+							content: `(audio not attached: ${prepared}; ${resolvedPath}, ${audioMimeLabel}, ${sizeNote})`,
+							byteSize: stat.size,
+						});
+						continue;
+					}
+					files.push({
+						path: resolvedPath,
+						content: `(audio not attached: audio file is unavailable; ${resolvedPath}, ${audioMimeLabel}, ${sizeNote})`,
+						byteSize: stat.size,
+					});
+					continue;
+				}
+				// Never read an audio container as text, even when native audio input is unavailable.
+				files.push({
+					path: resolvedPath,
+					content: `(audio not attached: native audio input is unavailable for this request; ${resolvedPath}, ${audioMimeLabel}, ${sizeNote})`,
+					byteSize: stat.size,
+				});
 				continue;
 			}
 
