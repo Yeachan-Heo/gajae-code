@@ -3474,6 +3474,62 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			}
 		});
 
+		test("a commit reload timed out behind a held catalog queue rejects promptly and never publishes", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-queued-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 40,
+			});
+			const writeBounded = (host: string) => {
+				fs.writeFileSync(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			const blocker = Promise.withResolvers<void>();
+			let held: Promise<void> | undefined;
+			let releaseHolder: (() => void) | undefined;
+			try {
+				using _fetch = hookFetch(() => Response.json({ data: [] }));
+				writeBounded(OLD);
+				await bounded.refresh("offline");
+				held = bounded.refresh("online", undefined, blocker.promise);
+				releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
+				const written = Promise.withResolvers<void>();
+				const reload = bounded.refresh("offline", commitScope, written.promise);
+				writeBounded(NEW);
+				written.resolve();
+				const started = Date.now();
+				await expect(reload).rejects.toThrow(/timed out after 40ms/);
+				expect(Date.now() - started).toBeLessThan(1_000);
+				expect(bounded.hasPendingSavedModelCommit()).toBe(false);
+				expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				releaseHolder();
+				releaseHolder = undefined;
+				// Releasing the earlier queue entry cannot let the cancelled commit publish later.
+				writeBounded(OLD);
+				blocker.resolve();
+				await held;
+				await Bun.sleep(20);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+			} finally {
+				releaseHolder?.();
+				blocker.resolve();
+				await held?.catch(() => undefined);
+				await bounded.dispose();
+			}
+		});
+
 		test("without a restore, a refresh started right before a settings swap runs under the swapped settings", async () => {
 			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": NEW });
 			using hosts = recordHosts();

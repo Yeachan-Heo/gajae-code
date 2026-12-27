@@ -4089,6 +4089,12 @@ export class ModelRegistry {
 		if (this.#disposed) return;
 		const commitGate =
 			strategy === "offline" && after !== undefined ? this.#commitReloadGate(after, signal) : undefined;
+		// Observe the gate immediately: if a catalog mutation is still ahead of this reload,
+		// its timeout/cancellation must not become an unhandled rejection or wait for that mutation.
+		const commitGateOutcome = commitGate?.then(
+			() => ({ ok: true as const }),
+			(error: unknown) => ({ ok: false as const, error }),
+		);
 		// A full reload can reintroduce last-known disk rows before online discovery,
 		// even in the restoring scope. Only scoped provider discovery may proceed.
 		for (let wait = commitGate ? undefined : this.#foreignSavedModelRestore(undefined); wait; ) {
@@ -4099,8 +4105,10 @@ export class ModelRegistry {
 		// models.yml read/parse failures do not throw: they leave a config error instead.
 		let configFailed = false;
 		const run = this.#enqueueCatalogMutation(async () => {
-			if (commitGate) await commitGate;
-			else await after?.catch(() => undefined);
+			if (commitGateOutcome) {
+				const outcome = await commitGateOutcome;
+				if (!outcome.ok) return;
+			} else await after?.catch(() => undefined);
 			if (this.#disposed) {
 				// A commit reload that disposal skipped never applied the saved configuration.
 				if (commitGate) configFailed = true;
@@ -4133,8 +4141,14 @@ export class ModelRegistry {
 			// A later complete reload republished the config a failed commit reload left unapplied.
 			if (!configFailed && this.#savedModelCommit?.failed) this.#savedModelCommit = undefined;
 		});
-		if (commitGate) this.#trackSavedModelCommit(run, () => configFailed);
-		await run;
+		const committed = commitGateOutcome
+			? commitGateOutcome.then(outcome => {
+					if (!outcome.ok) throw outcome.error;
+					return run;
+				})
+			: run;
+		if (commitGateOutcome) this.#trackSavedModelCommit(committed, () => configFailed);
+		await committed;
 	}
 
 	/**
