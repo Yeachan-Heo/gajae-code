@@ -2650,6 +2650,45 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("retry cannot mutate a successor session when a hold check expires after a session switch", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.manager.ensureOnDisk();
+		const sourceUser = { role: "user", content: "source turn", timestamp: 1 } as const;
+		const sourceAborted = { ...createAssistantMessage("cancelled"), stopReason: "aborted" } as const;
+		h.session.agent.replaceMessages([sourceUser, sourceAborted]);
+
+		const holdEntered = Promise.withResolvers<void>();
+		const holdRelease = Promise.withResolvers<void>();
+		const hold = humanCancellationPath(cwd, sessionId);
+		const realLstat = fs.lstat;
+		const lstatSpy = vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof realLstat>) => {
+			if (String(args[0]) === hold) {
+				holdEntered.resolve();
+				await holdRelease.promise;
+			}
+			return realLstat(...args);
+		}) as typeof fs.lstat);
+
+		const destinationUser = { role: "user", content: "successor turn", timestamp: 2 } as const;
+		const destinationAborted = { ...createAssistantMessage("successor cancelled"), stopReason: "aborted" } as const;
+		try {
+			const retried = h.session.retry();
+			await holdEntered.promise;
+			expect(await h.session.fork()).toBe(true);
+			h.session.agent.replaceMessages([destinationUser, destinationAborted]);
+			const successorMessages = h.session.agent.state.messages;
+			holdRelease.resolve();
+			expect(await retried).toBe(false);
+			expect(h.session.agent.state.messages).toEqual(successorMessages);
+			expect(h.manager.getSessionId()).not.toBe(sessionId);
+		} finally {
+			holdRelease.resolve();
+			lstatSpy.mockRestore();
+		}
+	});
+
 	test("retry preserves a stopped tail after restart even when a fresh user goal is active", async () => {
 		const h = await harness();
 		await h.drop();

@@ -38819,6 +38819,25 @@ export class AgentSession {
 		// A handoff transition owns the session; retrying would mutate the tail and
 		// schedule a continuation against the session being handed off.
 		if (this.isGeneratingHandoff || this.#handoffTransitionActive) return false;
+		const sessionManager = this.sessionManager;
+		const sessionId = sessionManager.getSessionId();
+		const cwd = sessionManager.getCwd();
+		const sessionIdentityGeneration = sessionManager.getSessionIdentityGeneration();
+		const generation = this.#promptGeneration;
+		const sessionTransitionGeneration = this.#sessionTransitionGeneration;
+		const retryOwnershipUnchanged = () =>
+			this.sessionManager === sessionManager &&
+			sessionManager.getSessionId() === sessionId &&
+			sessionManager.getCwd() === cwd &&
+			sessionManager.getSessionIdentityGeneration() === sessionIdentityGeneration &&
+			this.#promptGeneration === generation &&
+			this.#sessionTransitionGeneration === sessionTransitionGeneration &&
+			this.#sessionTransitionKind === undefined &&
+			!this.isStreaming &&
+			!this.isCompacting &&
+			!this.isRetrying &&
+			!this.isGeneratingHandoff &&
+			!this.#handoffTransitionActive;
 		// A reopened session has no live abort lineage. Check the durable session hold
 		// independently of the current goal's provenance so a fresh user goal cannot
 		// replay a stopped transcript tail. Independently admitted root turns after
@@ -38827,6 +38846,7 @@ export class AgentSession {
 			const goal = this.#goalModeState?.goal;
 			if (goal && (await this.#isGoalHeld(goal))) return false;
 		} else if ((await this.#goalSessionHeld()) || (await this.#goalContinuationHeld())) return false;
+		if (!retryOwnershipUnchanged()) return false;
 
 		const messages = this.agent.state.messages;
 		let tailIndex = messages.length - 1;
