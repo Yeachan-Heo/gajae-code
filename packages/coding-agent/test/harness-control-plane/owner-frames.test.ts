@@ -1054,6 +1054,84 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
 
+	for (const history of [
+		"verified",
+		"missing",
+		"command-bound",
+		"error",
+		"aborted",
+		"rpc_agent_started",
+		"prompt_accepted",
+		"rpc_agent_failed",
+		"rpc_agent_completed",
+	]) {
+		it(`resumes legacy finalizing only with unambiguous completion evidence (${history})`, async () => {
+			owner = finishingOwner(new FrameTransport());
+			await owner.start();
+			await owner.stop();
+			const [started] = await readEvents(root, SID, 0);
+			if (started?.kind !== "owner_started") throw new Error("missing original owner event");
+			await storage.appendEvent(root, SID, {
+				...started,
+				eventId: "legacy-start",
+				cursor: started.cursor + 1,
+				kind: "rpc_agent_started",
+				evidence: { signal: "SessionStart" },
+			});
+			await storage.appendEvent(root, SID, {
+				...started,
+				eventId: "legacy-accepted",
+				cursor: started.cursor + 2,
+				kind: "prompt_accepted",
+				evidence: { agentStartCursor: 1 },
+			});
+			// The old owner persisted finalizing before appending the commandless agent_end.
+			const state = seed(root);
+			state.lifecycle = "finalizing";
+			delete state.promptCommandId;
+			await writeSessionState(root, state);
+			const completion: EventEnvelope = {
+				...started,
+				eventId: "legacy-end",
+				cursor: started.cursor + 3,
+				createdAt: state.updatedAt,
+				kind: "rpc_agent_completed",
+				state: { ...started.state, lifecycle: "finalizing" },
+				evidence: {
+					signal: "completed",
+					stopReason: history === "error" || history === "aborted" ? history : "completed",
+					...(history === "command-bound" ? { commandId: "foreign" } : {}),
+				},
+			};
+			if (history !== "missing") await storage.appendEvent(root, SID, completion);
+			if (history.startsWith("rpc_") || history === "prompt_accepted") {
+				await storage.appendEvent(root, SID, {
+					...completion,
+					eventId: "later-event",
+					cursor: completion.cursor + 1,
+					kind: history,
+					evidence: history === "rpc_agent_completed" ? completion.evidence : {},
+				});
+			}
+			const restarted = new FrameTransport();
+			const send = spyOn(restarted, "sendPrompt");
+			owner = finishingOwner(restarted);
+			const info = await owner.start();
+			const result = await callEndpoint(info.socketPath, {
+				verb: "operate",
+				input: { goal: "finish", maxIterations: 1 },
+			});
+			expect(send).not.toHaveBeenCalled();
+			if (history === "verified") {
+				expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+			} else {
+				expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+			}
+		});
+	}
+
 	it.each([
 		"absent",
 		"different",

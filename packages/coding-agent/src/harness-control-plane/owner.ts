@@ -217,6 +217,50 @@ function hasCommandCompletion(state: SessionState, events: EventEnvelope[]): boo
 	);
 }
 
+function hasFinalizingCompletion(state: SessionState, events: EventEnvelope[]): boolean {
+	if (state.promptCommandId !== undefined || state.completionEventId !== undefined)
+		return hasCommandCompletion(state, events);
+	// Legacy owners wrote finalizing before appending the unbound agent_end.
+	// Only resume a single unambiguous turn, never infer identity from a signal.
+	if (
+		state.lifecycle !== "finalizing" ||
+		state.promptDispatchPending !== undefined ||
+		state.promptStartPending !== undefined ||
+		state.promptDigest !== undefined
+	)
+		return false;
+	let completed = false;
+	let accepted = false;
+	let started = false;
+	for (const event of events) {
+		if (event.state?.sessionId !== state.sessionId || event.evidence?.commandId !== undefined) return false;
+		if (completed && (event.state.lifecycle !== "finalizing" || event.kind === "prompt_not_accepted")) return false;
+		if (event.kind === "rpc_agent_completed") {
+			if (
+				completed ||
+				!event.eventId ||
+				event.state.lifecycle !== "finalizing" ||
+				event.evidence?.signal !== "completed" ||
+				event.evidence.stopReason !== "completed"
+			)
+				return false;
+			completed = true;
+		} else if (event.kind === "prompt_accepted" || event.evidence?.signal === "prompt-accepted") {
+			if (completed || accepted) return false;
+			accepted = true;
+		} else if (event.kind === "rpc_agent_started") {
+			if (completed || started) return false;
+			started = true;
+		} else if (
+			event.kind === "rpc_agent_failed" ||
+			event.kind === "rpc_agent_end_pending" ||
+			event.evidence?.signal === "completed"
+		)
+			return false;
+	}
+	return completed;
+}
+
 export class RuntimeOwner {
 	readonly ownerId: string;
 	#opts: Required<
@@ -991,7 +1035,7 @@ export class RuntimeOwner {
 		// Sticky semantic signals come from the persisted owner event log -> survive polling gaps.
 		if (forOperate) await this.#drainOperateFrames();
 		const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
-		if (forOperate && state.lifecycle === "finalizing" && !hasCommandCompletion(state, events))
+		if (forOperate && state.lifecycle === "finalizing" && !hasFinalizingCompletion(state, events))
 			throw new Error("frame-persistence-failed");
 		const recent = events.slice(-200);
 		// Sticky completion is useful to observers, but cannot authorize a new turn.
@@ -1183,7 +1227,7 @@ export class RuntimeOwner {
 			return this.#response(state, { reason: FAILED_PROMPT }, false, FAILED_PROMPT);
 		if (
 			state.lifecycle === "finalizing" &&
-			!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
+			!hasFinalizingCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
 		)
 			throw new Error("frame-persistence-failed");
 		if (state.promptStartPending)
