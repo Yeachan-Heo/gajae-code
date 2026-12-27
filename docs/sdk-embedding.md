@@ -364,7 +364,7 @@ try {
 
 Every storage variant refuses a transcript whose recorded directory does not match `cwd` (`Session project does not match catalog`) and runs the applicable managed `local://` migration barrier before constructing the session. Only managers the factory builds are opened or claimed under `owner` (default `sdk`); a supplied `file` is opened under that surface. `createSession` can be injected to replace the SDK constructor in integration tests.
 
-Embedded roots have separate IRC registries by default. To let trusted roots communicate, pass the same `agentRegistry` and a distinct `agentId` for each root. Use `AgentRegistry.global()` to join the process-wide SDK registry. Each session unregisters its own ID on teardown; the host retains the registry.
+Embedded roots have separate IRC registries by default. To let trusted roots communicate, pass the same `agentRegistry` and a distinct `agentId` for each root. Use `AgentRegistry.global()` to join the process-wide SDK registry. The ID defaults to `parentTaskPrefix` when supplied, otherwise `0-Main`. An embedded root rejects an ID already registered or starting in another embedded factory on the same registry (`Agent ID "<id>" is already in use in this registry`). A failed factory releases its reservation. Each session unregisters its own ID on teardown, after which you can reuse it; the host retains the registry.
 
 With a supplied `authStorage`, discovery runs after credential replay. An explicit provider or pinned account restricts even offline discovery to that provider. A missing OAuth `modelPattern` is discovered through its selected account, not through the workspace default.
 
