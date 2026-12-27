@@ -1752,7 +1752,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 	}
 	// Pin authority before startup yields; callers can reuse the options object.
-	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager, requireProjectMcpOptIn } = options;
+	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager } = options;
+	const requireProjectMcpOptIn =
+		options.requireProjectMcpOptIn === true || options.inheritedContext?.requireProjectMcpOptIn === true;
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -5202,6 +5204,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
 						credentialRowId,
 						enableMcpAutoload,
+						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
 						modelId: `${session.model.provider}/${session.model.id}`,
 						tools: activeToolNames,
 						mcpTools: Object.fromEntries(mcpToolEntries),

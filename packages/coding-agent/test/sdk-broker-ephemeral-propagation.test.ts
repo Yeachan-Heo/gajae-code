@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
 import {
 	prepareSpawnChildHostLaunch,
+	readSessionLifecycleLaunchRequest,
 	setLifecycleCommandResolverForTest,
 	setLifecycleTimingForTest,
 	setProcessIncarnationForTest,
@@ -14,6 +15,14 @@ import { resolveSdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
 import type { SessionLocatorV2 } from "../src/sdk/broker/session-index";
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { SdkClient } from "../src/sdk/client";
+import {
+	credentialStoreFingerprint,
+	type InheritedContext,
+	InheritedContextGate,
+	inheritedContextFrame,
+	inheritedLaunchPolicy,
+	isInheritedLaunchBinding,
+} from "../src/sdk/inherited-context";
 
 describe("Broker ephemeral session propagation and filtering", () => {
 	let tmpDir: string;
@@ -146,6 +155,52 @@ describe("Broker ephemeral session propagation and filtering", () => {
 				await broker.stop();
 				if (previous === undefined) delete process.env.GJC_SDK_SESSION_COMMAND;
 				else process.env.GJC_SDK_SESSION_COMMAND = previous;
+			}
+		});
+
+		it("pins the SDK parent's signed project MCP restriction without a Desktop environment flag", () => {
+			const agentDir = path.join(tmpDir, "agent");
+			const broker = new Broker({ agentDir });
+			const key = "ab".repeat(32);
+			const lease = { leaseId: "lease-01234567890ab", grantEpoch: "epoch-01234567890ab" };
+			const baseline: InheritedContext = {
+				version: 1,
+				agentDir,
+				auth: "persisted",
+				authStore: credentialStoreFingerprint("fixture"),
+				credentialRowId: 3,
+				enableMcpAutoload: true,
+				modelId: "fixture/model",
+				tools: ["read"],
+				mcpTools: {},
+				readOnly: true,
+				plan: false,
+			};
+			const parent: InheritedContext = { ...baseline, requireProjectMcpOptIn: true };
+			const flag = "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN";
+			const previous = process.env[flag];
+			try {
+				delete process.env[flag];
+				const launch = prepareSpawnChildHostLaunch(broker, {
+					cwd: tmpDir,
+					modelId: parent.modelId,
+					inheritedContext: { ...lease, ...inheritedLaunchPolicy(parent) },
+				});
+				expect(launch.env).not.toHaveProperty(flag);
+				const { inheritedContext } = readSessionLifecycleLaunchRequest(launch.env.GJC_SDK_LIFECYCLE_REQUEST);
+				if (!inheritedContext) throw new Error("Missing child launch binding");
+				expect(isInheritedLaunchBinding({ ...inheritedContext, requireProjectMcpOptIn: false })).toBe(false);
+				const gate = new InheritedContextGate(key, inheritedContext, agentDir, parent.modelId);
+				expect(gate.requireProjectMcpOptIn).toBe(true);
+				gate.bindCredentialStore("fixture");
+				const binding = { ...lease, childId: launch.childId };
+				const unrestricted = inheritedContextFrame(key, binding, baseline);
+				expect(gate.install(unrestricted)).toBe(false);
+				expect(gate.install({ ...unrestricted, context: parent })).toBe(false);
+				expect(gate.install(inheritedContextFrame(key, binding, parent))).toBe(true);
+			} finally {
+				if (previous === undefined) delete process.env[flag];
+				else process.env[flag] = previous;
 			}
 		});
 
