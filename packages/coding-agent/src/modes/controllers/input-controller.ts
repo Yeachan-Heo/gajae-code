@@ -2816,13 +2816,13 @@ export class InputController {
 			});
 		} catch (error) {
 			if (signal.aborted) return false;
-			if (error instanceof ImageInputTooLargeError || error instanceof PastedImageBatchError) {
-				this.ctx.showStatus(error.message);
-				return false;
-			}
-			this.ctx.showStatus(
-				imagePaths.length === 1 ? "Failed to attach pasted image" : "Failed to attach pasted images",
-			);
+			const reason =
+				error instanceof ImageInputTooLargeError || error instanceof PastedImageBatchError
+					? error.message
+					: imagePaths.length === 1
+						? "Failed to attach pasted image"
+						: "Failed to attach pasted images";
+			this.ctx.showStatus(finderAudio.length ? `${reason} · Audio not attached: ${finderAudio.length}` : reason);
 			return false;
 		}
 	}

@@ -121,6 +121,16 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(paste.readText).not.toHaveBeenCalled();
 	});
 
+	it("reports omitted audio when a mixed Finder image fails to load", async () => {
+		const paste = createController({ fileUrls: ["/workspace/broken.png", "/workspace/voice.wav"] });
+		Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
+		paste.loadPastedImageBatch.mockRejectedValueOnce(new Error("private details"));
+		expect(await paste.controller.handleImagePaste()).toBe(false);
+		expect(paste.inserted).toEqual([]);
+		expect(paste.ctx.pendingImages).toHaveLength(0);
+		expect(paste.showStatus).toHaveBeenCalledWith("Failed to attach pasted image · Audio not attached: 1");
+	});
+
 	it("keeps valid Finder mentions without inserting out-of-workspace paths", async () => {
 		const image = "/workspace/scene.png";
 		const paste = createController({ fileUrls: [image, "/workspace/voice.wav", "/other/secret.wav"] });
