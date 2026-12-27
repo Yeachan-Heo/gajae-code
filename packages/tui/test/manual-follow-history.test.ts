@@ -971,6 +971,51 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
+	it("preserves queued wheel navigation while a lost page's recovery reset is in flight", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const page = Promise.withResolvers<number | undefined>();
+		const reset = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offsets.length === 1) return page.promise;
+				if (offsets.length === 2) return reset.promise;
+				return offset;
+			},
+		});
+		const body = new Container();
+		const text = rows("row", 60);
+		body.addChild(new Text(text.join("\n"), 0, 0));
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			expect(offsets).toEqual([9]);
+			page.resolve(undefined);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+
+			term.sendInput("\x1b[<65;1;1M"); // Wheel down three rows during recovery.
+			expect(offsets).toEqual([9, 0]);
+			reset.resolve(0);
+			await Bun.sleep(0);
+			await term.flush();
+			expect(offsets).toEqual([9, 0]);
+			expect(visible(term)).toEqual([...text.slice(44, 54), "status", "editor"]);
+		} finally {
+			page.resolve(0);
+			reset.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
 	it("falls back locally instead of sending a queued wheel target after a lost host reply", async () => {
 		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
 		const page = Promise.withResolvers<number | undefined>();

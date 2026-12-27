@@ -1533,6 +1533,7 @@ export class TUI extends Container {
 	#inFlightHostOffset: number | undefined;
 	#hostScrollUnavailable = false;
 	#hostScrollNeedsReset = false;
+	#hostRecoveryTarget: number | undefined;
 	#manualTranscriptLineCount = 0;
 	#manualSuffixLineCount = 0;
 	#manualFrontierSpacerLineCount = 0;
@@ -2205,15 +2206,22 @@ export class TUI extends Container {
 				// so replay it locally at that row instead of sending it blind.
 				const localTarget = this.#pendingHostOffset ?? offset;
 				this.#pendingHostOffset = undefined;
+				this.#hostRecoveryTarget = localTarget;
 				this.#inFlightHostOffset = 0;
-				this.#hostScrollNeedsReset = (await this.#sendHostOffset(0)) !== 0;
-				if (this.#pendingHostOffset !== undefined) continue;
+				const resetResult = await this.#sendHostOffset(0);
+				this.#hostScrollNeedsReset = resetResult !== 0;
+				const queuedTarget = this.#pendingHostOffset;
+				this.#pendingHostOffset = undefined;
+				this.#hostRecoveryTarget = undefined;
 				this.#hostHistoryTop = undefined;
+				if (queuedTarget === 0) continue;
 				this.#hostScrollUnavailable = true;
-				if (!this.#stopped && localTarget) this.#scrollLocalViewportBy(-localTarget);
+				const target = queuedTarget ?? localTarget;
+				if (!this.#stopped && target) this.#scrollLocalViewportBy(-target);
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
+			this.#hostRecoveryTarget = undefined;
 			if (this.#hostScrollNeedsReset) {
 				// Replaying into the input gate would retry indefinitely while offline.
 				if (this.#stopped) this.#hostInput = [];
@@ -2271,7 +2279,10 @@ export class TUI extends Container {
 			// streamed in the meantime. After acknowledgment the page stays put.
 			const frontier = this.#nativeScrollbackViewportTop;
 			const current =
-				this.#pendingHostOffset ?? this.#inFlightHostOffset ?? frontier - (this.#hostHistoryTop ?? frontier);
+				this.#pendingHostOffset ??
+				this.#hostRecoveryTarget ??
+				this.#inFlightHostOffset ??
+				frontier - (this.#hostHistoryTop ?? frontier);
 			const target = current - delta;
 			// A boundary rebase can leave the acknowledged host offset above the
 			// logical frontier. Keep relative movement outbound there and let the
