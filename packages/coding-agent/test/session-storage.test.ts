@@ -3044,16 +3044,21 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 	}
 
 	for (const scrubSlot of [false, true] as const) {
-		it(`accepts a signed Windows device id during canonical receipt retirement: ${scrubSlot ? "scrubbed" : "retained"} slot`, () => {
+		it(`accepts a signed Windows device id during canonical receipt retirement: ${scrubSlot ? "scrubbed" : "retained"} slot`, async () => {
 			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
 			const platform = Object.getOwnPropertyDescriptor(process, "platform");
 			const rawLstat = fs.lstatSync.bind(fs);
 			const rawFstat = fs.fstatSync.bind(fs);
 			const rawOpen = fs.openSync.bind(fs);
 			const rawRead = fs.readSync.bind(fs);
+			const writePrivate = async (pathname: string, content: string) => {
+				await Bun.write(pathname, content);
+				await fsp.chmod(pathname, 0o600);
+			};
 			const descriptors = new Map<number, string>();
 			let receipt = "";
 			let slot = "";
+			let placeholder = "";
 			let receiptFstatCount = 0;
 			let raced = false;
 			const signedDev = -1n;
@@ -3078,7 +3083,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 					if (receiptFstatCount === 2) {
 						raced = true;
 						fs.renameSync(receipt, slot);
-						fs.writeFileSync(receipt, "", { mode: 0o600 });
+						fs.renameSync(placeholder, receipt);
 					}
 				}
 				const stat = rawFstat(descriptor, options) as fs.BigIntStats;
@@ -3086,16 +3091,16 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			}) as typeof fs.fstatSync);
 			try {
 				const file = path.join(root, "session.jsonl");
-				fs.writeFileSync(file, "before\n", { mode: 0o600 });
+				await writePrivate(file, "before\n");
 				const expected = store.captureBoundedAppendExpectation("session.jsonl")!;
 				const predecessorPath = path.join(root, "predecessor");
-				fs.writeFileSync(predecessorPath, "predecessor\n", { mode: 0o600 });
+				await writePrivate(predecessorPath, "predecessor\n");
 				const predecessor = rawLstat(predecessorPath, { bigint: true });
 				const receiptDevHex = canonicalDeviceId(signedDev, "win32").toString(16);
 				const predecessorDevHex = BigInt.asUintN(64, predecessor.dev).toString(16);
 				const predecessorInoHex = BigInt.asUintN(64, predecessor.ino).toString(16);
 				const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
-				fs.writeFileSync(pending, "peer receipt\n", { mode: 0o600 });
+				await writePrivate(pending, "peer receipt\n");
 				const receiptIno = rawLstat(pending, { bigint: true }).ino;
 				const receiptInoHex = BigInt.asUintN(64, receiptIno).toString(16);
 				receipt = path.join(
@@ -3107,6 +3112,8 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 					root,
 					`.gjc-receipt-remove-${receiptDevHex}-${receiptInoHex}-${predecessorDevHex}-${predecessorInoHex}`,
 				);
+				placeholder = path.join(root, `receipt-placeholder-${randomUUID()}`);
+				await writePrivate(placeholder, "");
 				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
 				let scrubbed = false;
 				vi.spyOn(fs, "readSync").mockImplementation(((
@@ -3123,7 +3130,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 					return rawRead(descriptor, buffer, offset, length, position);
 				}) as typeof fs.readSync);
 				store.appendExpectedSync("session.jsonl", Buffer.from("after\n"), expected);
-				expect(fs.readFileSync(file, "utf8")).toBe("before\nafter\n");
+				expect(await Bun.file(file).text()).toBe("before\nafter\n");
 				expect(fs.existsSync(receipt)).toBe(true);
 				expect(fs.lstatSync(slot, { bigint: true }).size).toBe(scrubSlot ? 0n : BigInt("peer receipt\n".length));
 			} finally {
