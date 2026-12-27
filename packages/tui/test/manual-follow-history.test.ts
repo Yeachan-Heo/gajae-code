@@ -136,12 +136,15 @@ describe("native history after following a manual viewport", () => {
 		"disconnect",
 		"replace",
 		"interrupt",
+		"click",
+		"queued click",
 	])("rebases wheel input on the host clamp and gates focused input on %s", async action => {
 		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
 		const page = Promise.withResolvers<number>();
 		const live = Promise.withResolvers<number>();
 		const offsets: number[] = [];
 		const received: string[] = [];
+		let clicks = 0;
 		const tui = new TUI(term, undefined, {
 			scrollHistory: async offset => {
 				offsets.push(offset);
@@ -155,6 +158,9 @@ describe("native history after following a manual viewport", () => {
 		const footer = Object.assign(new Text("status\neditor", 0, 0), {
 			handleInput(data: string) {
 				received.push(data);
+			},
+			handleMouse() {
+				clicks++;
 			},
 		});
 		tui.addChild(body);
@@ -177,6 +183,21 @@ describe("native history after following a manual viewport", () => {
 			await Bun.sleep(0);
 			expect(offsets).toEqual([9, 1]);
 
+			if (action.endsWith("click")) {
+				if (action === "click") tui.followLiveViewport();
+				else term.sendInput("x");
+				expect(offsets).toEqual([9, 1, 0]);
+				term.sendInput("\x1b[<0;2;2M");
+				term.sendInput("\x1b[<0;2;2m");
+				expect(clicks).toBe(0);
+				live.resolve(0);
+				await Bun.sleep(0);
+				expect(clicks).toBe(0);
+				expect(received).toEqual(action === "click" ? [] : ["x"]);
+				term.sendInput("\x1b[<0;2;2M");
+				expect(clicks).toBe(1);
+				return;
+			}
 			const input = ["x", "\x1b[200~pasted text\x1b[201~", "\r"];
 			for (const data of input) term.sendInput(data);
 			await Bun.sleep(0);

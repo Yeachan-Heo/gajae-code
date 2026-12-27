@@ -4003,19 +4003,19 @@ export class TUI extends Container {
 	}
 
 	#handleInput(data: string): void {
+		const hostPaging = this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined;
+		// Native history coordinates don't identify live cells, even while a
+		// return is pending. Never deliver them now or replay them after typing.
+		if (hostPaging && data.startsWith("\x1b[<") && parseSgrMouseEvent(data)?.kind !== "wheel") return;
 		// An interrupt cancels a pending submission, not just the visible draft.
 		// Dispatch it immediately even if the host has not answered PageUp yet.
-		if (
-			(this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined) &&
-			!isKeyRelease(data) &&
-			matchesKey(data, "ctrl+c")
-		) {
+		if (hostPaging && !isKeyRelease(data) && matchesKey(data, "ctrl+c")) {
 			this.#hostInput = [];
 			this.#followHostHistory();
 		} else if (
 			// Gate input before listeners: a listener may submit the command itself.
 			this.#hostInput.length ||
-			((this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined) &&
+			(hostPaging &&
 				!data.startsWith("\x1b[<") &&
 				!DEVICE_REPORT_PATTERN.test(data) &&
 				!isKeyRelease(data) &&
@@ -4074,8 +4074,7 @@ export class TUI extends Container {
 					this.#resetClickCount();
 					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
 				} else if (mouse.kind === "click") {
-					// A native scrollback click cannot be mapped to the live transcript.
-					if (this.#hostHistoryTop !== undefined) return;
+					if (hostPaging) return; // A listener may have translated a key into a click.
 					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
 					if (focusedOverlay) {
 						if (!this.#isOverlayVisible(focusedOverlay)) {
