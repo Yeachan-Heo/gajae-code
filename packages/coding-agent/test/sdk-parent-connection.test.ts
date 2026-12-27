@@ -4,13 +4,20 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
 import * as ensure from "../src/sdk/broker/ensure";
-import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../src/sdk/broker/parent-capability";
+import {
+	createParentCapabilityGrant,
+	type ParentCapabilityChallenge,
+	type ParentCapabilityGrant,
+} from "../src/sdk/broker/parent-capability";
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
 import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import * as discovery from "../src/sdk/client/discovery";
 import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
+import { bindSessionSubsessions, sessionSubsessions } from "../src/sdk/subsession-bootstrap";
+import { readSubsessionLinks, SPAWN_RELATION_VERSION, type SpawnRelationV1 } from "../src/sdk/subsession-relation";
 import { type SubsessionChild, SubsessionService } from "../src/sdk/subsession-service";
+import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
@@ -394,6 +401,97 @@ describe("persistent parent Broker connection", () => {
 		} finally {
 			await old.close();
 			await next.close();
+			revoke.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("reconciles a durable relation through a fresh service and grant after Broker loss", async () => {
+		const f = await fixture();
+		const parent = SessionManager.create(
+			f.root,
+			SessionManager.explicitDestination(path.join(f.root, "parent-sessions")),
+		);
+		const parentId = spyOn(parent, "getSessionId").mockReturnValue("parent");
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const durable: SpawnRelationV1 = {
+			version: SPAWN_RELATION_VERSION,
+			relationId: "relation-broker-child",
+			childSessionId: "broker-child",
+			parentSessionId: "parent",
+			rootSessionId: "parent",
+			label: "Broker child",
+			createdAt: 1_000,
+			workspace: { cwd: path.join(f.cwd, "child"), worktreeRoot: null },
+		};
+		let brokerRelations: { ok: true; result: { relations: { relation: SpawnRelationV1; closeState: string }[] } } = {
+			ok: true,
+			result: { relations: [] },
+		};
+		const relations = spyOn(PersistentParentBrokerConnection.prototype, "relations").mockImplementation(
+			async () => brokerRelations,
+		);
+		const revoked = Promise.withResolvers<void>();
+		const originalRevoke = f.grant.revoke.bind(f.grant);
+		const revoke = spyOn(f.grant, "revoke").mockImplementation(() => {
+			originalRevoke();
+			revoked.resolve();
+		});
+		let activeGrant: ParentCapabilityGrant = f.grant;
+		const fakeSession = {
+			isDisposed: false,
+			registerToolSessionTransitionCleanup: () => () => {},
+		};
+		const cleanup = bindSessionSubsessions(fakeSession as never, {
+			agentDir: f.root,
+			cwd: f.cwd,
+			sessionManager: parent,
+			allowPersistedChildren: true,
+			grant: f.grant,
+			jobs: { manager: {} as never, ownerId: "graph-recovery" },
+			renewGrant: async () => await createParentCapabilityGrant("parent", f.cwd),
+			activateGrant: grant => {
+				activeGrant = grant;
+				f.setVerify(input => activeGrant.verify(input));
+				return true;
+			},
+		});
+		try {
+			const bound = sessionSubsessions(fakeSession as never);
+			expect(bound).toBeDefined();
+			expect(await bound!.loadRetainedChildren()).toEqual([]);
+			expect(f.enrolled).toHaveLength(1);
+
+			brokerRelations = { ok: true, result: { relations: [{ relation: durable, closeState: "closed" }] } };
+			f.broker.parentConnections.close(f.enrolled[0]!.connection);
+			await revoked.promise;
+			expect(() => f.grant.capability).toThrow("revoked");
+
+			const loaded = await bound!.loadRetainedChildren();
+			expect(f.enrolled).toHaveLength(2);
+			expect(f.enrolled[0]!.lease.signal.aborted).toBe(true);
+			expect(f.enrolled[1]!.lease.signal.aborted).toBe(false);
+			expect(f.enrolled[0]!.connection).not.toBe(f.enrolled[1]!.connection);
+			expect(activeGrant).not.toBe(f.grant);
+			expect(() => activeGrant.capability).not.toThrow();
+			expect(loaded).toEqual([
+				{
+					sessionId: "broker-child",
+					label: "Broker child",
+					cwd: durable.workspace.cwd,
+					hostState: "unavailable",
+					relation: durable,
+				},
+			]);
+			expect(readSubsessionLinks(parent.getEntries()).map(link => link.childSessionId)).toEqual(["broker-child"]);
+			expect(bound!.knownChildLinks().map(link => link.sessionId)).toEqual(["broker-child"]);
+		} finally {
+			await cleanup();
+			relations.mockRestore();
+			scoped.mockRestore();
+			inventory.mockRestore();
+			parentId.mockRestore();
 			revoke.mockRestore();
 			await f.dispose();
 		}

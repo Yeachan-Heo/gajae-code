@@ -801,9 +801,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (this.#detail) {
 			const sameTarget = Boolean(
 				child &&
-				"handle" in child &&
-				child.hostState === "open" &&
-				child.turn.clientRef === this.#detail.target.turn.clientRef,
+					"handle" in child &&
+					child.hostState === "open" &&
+					child.turn.clientRef === this.#detail.target.turn.clientRef,
 			);
 			if (sameTarget && this.#detail.active) return;
 			if (sameTarget) {
