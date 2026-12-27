@@ -2319,4 +2319,23 @@ describe("crash redaction apostrophe credential containers", () => {
 			expect(output).toContain("«redacted»");
 		}
 	});
+
+	it("ignores escaped apostrophes when looking for a closing quote", () => {
+		const input = "password: [\n  O'Brien\\']\nError: usefulDiagnostic\n    at main (app.ts:2:3)";
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("O'Brien");
+			expect(output).toContain("Error: usefulDiagnostic");
+			expect(output).toContain("at main (app.ts:2:3)");
+		}
+	});
+
+	it("preserves an enclosing quoted credential before redacting nested container-like text", () => {
+		const input = 'password: "outer\n token: [\n x"\nError: unexpected ]\n    at main (app.ts:2:3)';
+		const output = redactCrashSecretsPreservingLines(input);
+		expect(output).not.toContain("outer");
+		expect(output).not.toContain("token");
+		expect(output).toContain("Error: unexpected ]");
+		expect(output).toContain("at main (app.ts:2:3)");
+	});
 });

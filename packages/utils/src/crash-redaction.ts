@@ -718,11 +718,25 @@ function opensQuotedValue(text: string, index: number, start: number): boolean {
  * an apostrophe in a following diagnostic (`can't load x`) cannot extend the value.
  */
 function ambiguousApostropheOpensQuote(text: string, index: number, closing: string, limit: number): boolean {
-	const nextQuote = text.indexOf("'", index + 1);
-	if (nextQuote < 0 || nextQuote >= limit) return false;
-	let after = nextQuote + 1;
-	while (after < limit && (text[after] === " " || text[after] === "\t")) after++;
-	return text[after] === closing;
+	let cursor = index + 1;
+	while (cursor < limit) {
+		const character = text[cursor];
+		if (character === "\\") {
+			// Match the container scanner: an odd backslash run escapes the next character.
+			let backslashEnd = cursor;
+			while (backslashEnd + 1 < limit && text[backslashEnd + 1] === "\\") backslashEnd++;
+			const backslashCount = backslashEnd - cursor + 1;
+			cursor = backslashEnd + (backslashCount % 2 === 1 ? 2 : 1);
+			continue;
+		}
+		if (character === "'") {
+			let after = cursor + 1;
+			while (after < limit && (text[after] === " " || text[after] === "\t")) after++;
+			return text[after] === closing;
+		}
+		cursor++;
+	}
+	return false;
 }
 
 /**
@@ -2867,11 +2881,14 @@ function redactEscapedAuthorizationContinuations(text: string): string {
  */
 function redactCrashSecretsWithRulesPreservingLines(text: string, rules: CredentialRedactionRules): string {
 	let redacted: string = redactEscapedAuthorizationContinuations(text);
+	// Mask enclosing multiline quoted credentials before container rules can misinterpret
+	// embedded assignments like `token: [` inside the quoted value.
+	redacted = redactMultilineQuotedCredentials(redacted, rules);
 	// Container redaction must see the original brackets before folded-header line rules
 	// rewrite their structure into placeholders.
 	redacted = redactCredentialContainersPreservingLines(redacted, rules);
 	// Redact folded headers next (already works line-by-line)
-	redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
+	redacted = redactFoldedHeaders(redacted, rules);
 	// Block scalar bodies (already works line-by-line, preserving structure)
 	redacted = redactYamlBlockScalars(redacted, rules);
 
