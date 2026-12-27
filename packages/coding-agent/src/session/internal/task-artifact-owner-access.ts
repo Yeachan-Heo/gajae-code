@@ -200,12 +200,6 @@ function resolveOwnerLocatorManifest(
 	const manifestMatchesLive = persistedOwnerDeviceMatchesSerial(captured.dev, manifest.directoryDev, platform);
 	if (!locatorMatchesLive || !manifestMatchesLive) {
 		if (platform !== "win32") throw new Error("task_artifact_owner_manifest_mismatch");
-		if (
-			!locatorMatchesLive &&
-			!manifestMatchesLive &&
-			!persistedOwnerDeviceMatchesSerial(locator.directoryDev, manifest.directoryDev, platform)
-		)
-			throw new Error("task_artifact_owner_manifest_mismatch");
 		const observed = observeOwnerVolumeIdentity(context, ownerPath);
 		if (
 			!observed ||

@@ -785,6 +785,50 @@ describe("task artifact owner read-only access", () => {
 		}
 	});
 
+	it("accepts successive serial rebinds with a locator returned by an earlier restore", async () => {
+		const fixture = await makeOwnerFixture();
+		const liveDev = BigInt(fixture.locator.directoryDev);
+		const manifestDev = (liveDev + 1n).toString();
+		const previousReboundDev = (liveDev + 2n).toString();
+		const returnedLocator: TaskArtifactOwnerLocator = {
+			...fixture.locator,
+			directoryDev: previousReboundDev,
+		};
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		await replaceManifest(
+			fixture,
+			Buffer.from(
+				`${JSON.stringify({
+					...fixture.locator,
+					directoryDev: manifestDev,
+					sessionId: fixture.sessionId,
+					directoryVolumeGuid: volumeGuid,
+				})}\n`,
+				"utf8",
+			),
+		);
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = () => ({
+			ok: true,
+			platform: "win32",
+			canonicalPath: "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\owner",
+			dev: fixture.locator.directoryDev,
+			ino: fixture.locator.directoryIno,
+		});
+		const rootStore = newSessionRootStore(fixture.context);
+		let ownerStore: ManagedSessionDescendantStore | undefined;
+		try {
+			const opened = openOwnerStoreWithLocator(fixture.context, rootStore, returnedLocator, fixture.sessionId);
+			ownerStore = opened.store;
+			expect(opened.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		} finally {
+			ownerStore?.close();
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
 	it("rejects owner rebinding when the persisted volume GUID differs from the current volume", async () => {
 		const fixture = await makeOwnerFixture();
 		const staleLocator: TaskArtifactOwnerLocator = {
