@@ -543,6 +543,53 @@ describe("post-migration ordinary saves", () => {
 		expect(durable.retry).toBeUndefined();
 		expect(durable.legacyFallbackTails).toBeUndefined();
 	});
+
+	test("preserves fallbackRevertPolicy when a role write replaces a migrated chain with another fallback", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: ["new/head", "manual/tail"] } },
+		]);
+
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: ["new/head", "manual/tail"] });
+		expect(durable.retry).toEqual({ fallbackRevertPolicy: "never" });
+		expect(durable.legacyFallbackTails).toBeUndefined();
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		expect(restarted.getModelRole("default")).toEqual(["new/head", "manual/tail"]);
+		expect(restarted.get("retry.fallbackRevertPolicy")).toBe("never");
+	});
+
+	test("preserves fallbackRevertPolicy when setModelRole replaces a migrated chain with another fallback", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		settings.setModelRole("default", ["new/head", "manual/tail"]);
+		await settings.flush();
+
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: ["new/head", "manual/tail"] });
+		expect(durable.retry).toEqual({ fallbackRevertPolicy: "never" });
+		expect(durable.legacyFallbackTails).toBeUndefined();
+	});
 });
 
 describe("base-version partial migration upgrade", () => {
@@ -645,6 +692,35 @@ describe("legacy fallback provenance patch ingress", () => {
 		expect(validateSettingPatch({ "legacyFallbackTails.default": ["global/tail"] })).toEqual([
 			{ path: "legacyFallbackTails.default", detail },
 		]);
+	});
+
+	test("rejects direct Settings mutation of legacyFallbackTails at every public ingress", async () => {
+		await writeGlobal({ modelRoles: { default: "global/head" } });
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		const provenance = { default: ["global/tail"] };
+		const error =
+			"Setting legacyFallbackTails is internal to settings migration and cannot be modified through the public Settings API.";
+
+		expect(() => settings.set("legacyFallbackTails" as never, provenance as never)).toThrow(error);
+		expect(() => settings.set("legacyFallbackTails.default" as never, ["global/tail"] as never)).toThrow(
+			"Setting legacyFallbackTails.default is internal to settings migration and cannot be modified through the public Settings API.",
+		);
+		expect(() => settings.unset("legacyFallbackTails" as never)).toThrow(error);
+		expect(() => settings.override("legacyFallbackTails" as never, provenance as never)).toThrow(error);
+		expect(() => settings.clearOverride("legacyFallbackTails" as never)).toThrow(error);
+		expect(() => Settings.isolated({ legacyFallbackTails: provenance } as never)).toThrow(error);
+		expect(() => Settings.isolated({}, { overrides: { legacyFallbackTails: provenance } as never })).toThrow(error);
+		await expect(
+			settings.commitAtomicBatch([{ path: "legacyFallbackTails" as never, op: "set", value: provenance }]),
+		).rejects.toThrow(error);
+		await expect(
+			settings.commitAtomicBatchWithCurrent(() => [
+				{ path: "legacyFallbackTails" as never, op: "set", value: provenance },
+			]),
+		).rejects.toThrow(error);
+		await settings.flush();
+
+		expect((await readGlobal()).legacyFallbackTails).toBeUndefined();
 	});
 });
 

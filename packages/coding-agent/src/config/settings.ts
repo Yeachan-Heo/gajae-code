@@ -370,6 +370,16 @@ function isNotificationSettingsPath(path: string): boolean {
 	);
 }
 
+const LEGACY_FALLBACK_TAILS_SETTING_PATH = "legacyFallbackTails";
+
+function assertPublicSettingPathWritable(path: string): void {
+	if (path !== LEGACY_FALLBACK_TAILS_SETTING_PATH && !path.startsWith(`${LEGACY_FALLBACK_TAILS_SETTING_PATH}.`))
+		return;
+	throw new Error(
+		`Setting ${path} is internal to settings migration and cannot be modified through the public Settings API.`,
+	);
+}
+
 function isAtomicSettingsPath(path: string): boolean {
 	return (
 		typeof path === "string" &&
@@ -403,6 +413,7 @@ function stageAtomicSettingsPatches(patches: readonly SettingsAtomicPatch[]): Se
 		} catch {
 			throw new TypeError("Could not read settings atomic patch.");
 		}
+		if (typeof path === "string") assertPublicSettingPathWritable(path);
 		if (!isAtomicSettingsPath(path)) {
 			throw new Error(
 				typeof path === "string"
@@ -850,7 +861,9 @@ function reconcileLegacyRoleTails(
 		mergeLegacyTailSelectors(policyTails, role, selectorChain(tail));
 	}
 	for (const [role, selectors] of removedTails) mergeLegacyTailSelectors(policyTails, role, selectors);
-	const preservePolicy = hasPolicy && activeRoleDependsOnLegacyTail(resultingActiveModelRoles, policyTails);
+	const hasActiveDefaultFallback = new Set(selectorChain(resultingActiveModelRoles.default)).size > 1;
+	const preservePolicy =
+		hasPolicy && (activeRoleDependsOnLegacyTail(resultingActiveModelRoles, policyTails) || hasActiveDefaultFallback);
 	const clearPolicy = hasPolicy && !preservePolicy;
 	const requestedRetryPaths = [...requestedPaths].filter(path => path === "retry" || path.startsWith("retry."));
 	const pushCleanupPatch = (patch: AtomicYamlPatch): void => {
@@ -1154,6 +1167,7 @@ export class Settings implements NotificationSettingsReader {
 
 		if (options.overrides) {
 			for (const [key, value] of Object.entries(options.overrides)) {
+				assertPublicSettingPathWritable(key);
 				if (isNotificationSettingsPath(key)) throw new NotificationSettingsOverrideError(key as SettingPath);
 				setByPath(this.#overrides, key.split("."), structuredClone(value));
 			}
@@ -1251,6 +1265,7 @@ export class Settings implements NotificationSettingsReader {
 	): Settings {
 		const instance = new Settings({ inMemory: true, overrides: options.overrides });
 		for (const [key, value] of Object.entries(globalSettings)) {
+			assertPublicSettingPathWritable(key);
 			setByPath(instance.#global, key.split("."), structuredClone(value));
 		}
 		normalizeSessionDirectoryMigration(instance.#global);
@@ -1823,6 +1838,7 @@ export class Settings implements NotificationSettingsReader {
 	 * returning, so later durable batches cannot overtake this mutation.
 	 */
 	set<P extends SettingPath>(path: P, value: SettingValue<P> | undefined): void {
+		assertPublicSettingPathWritable(path);
 		if (value === undefined) {
 			this.unset(path);
 			return;
@@ -1943,6 +1959,7 @@ export class Settings implements NotificationSettingsReader {
 	 * `undefined` value. Defaults/project settings become visible immediately.
 	 */
 	unset<P extends SettingPath>(path: P): void {
+		assertPublicSettingPathWritable(path);
 		this.#assertDurableConfigWritable();
 		const prev = this.get(path);
 		const previousGlobalValue = getByPath(this.#global, path.split("."));
@@ -2274,6 +2291,7 @@ export class Settings implements NotificationSettingsReader {
 	 * @param revision Internal ownership token, installed before synchronous publication.
 	 */
 	override<P extends SettingPath>(path: P, value: SettingValue<P>, revision = Symbol()): void {
+		assertPublicSettingPathWritable(path);
 		if (isNotificationSettingsPath(path)) throw new NotificationSettingsOverrideError(path);
 		const previous = this.get(path);
 		const clonedValue = structuredClone(value);
@@ -2316,6 +2334,7 @@ export class Settings implements NotificationSettingsReader {
 	 * Clear a runtime override.
 	 */
 	clearOverride(path: SettingPath): void {
+		assertPublicSettingPathWritable(path);
 		const previous = this.get(path);
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.

@@ -464,6 +464,7 @@ export const SETTINGS_SCHEMA = {
 	lastChangelogVersion: { type: "string", default: undefined },
 	// Internal migration provenance: role -> legacy retry.fallbackChains selectors
 	// persisted into modelRoles. Hidden from the UI; maintained by Settings only.
+	// Excluded from SettingPath: public Settings mutation is rejected.
 	legacyFallbackTails: { type: "record", default: {} as Record<string, string[]> },
 
 	// Auth broker — credentials proxied through a remote `gjc auth-broker serve`
@@ -4446,8 +4447,8 @@ export const SETTINGS_SCHEMA = {
 
 type Schema = typeof SETTINGS_SCHEMA;
 
-/** All valid setting paths */
-export type SettingPath = keyof Schema;
+/** All valid public setting paths */
+export type SettingPath = Exclude<keyof Schema, "legacyFallbackTails">;
 
 /** Infer the value type for a setting path */
 export type SettingValue<P extends SettingPath> = Schema[P] extends { type: "boolean"; default: boolean }

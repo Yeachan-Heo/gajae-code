@@ -118,8 +118,19 @@ describe("config CLI schema coverage", () => {
 			throw new Error("process.exit");
 		}) as never);
 		const provenance = { default: ["global/tail"] } as const;
+		await fs.writeFile(
+			path.join(testAgentDir, "config.yml"),
+			YAML.stringify(
+				{
+					modelRoles: { default: ["global/head", "global/tail"] },
+					retry: { fallbackRevertPolicy: "never" },
+					legacyFallbackTails: provenance,
+				},
+				null,
+				2,
+			),
+		);
 		await Settings.init();
-		settings.set("legacyFallbackTails", provenance as never);
 
 		await runConfigCommand({ action: "list", flags: { json: true } });
 		const listed = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as Record<string, unknown>;
@@ -139,7 +150,7 @@ describe("config CLI schema coverage", () => {
 		await expect(
 			runConfigCommand({ action: "reset", key: "legacyFallbackTails", flags: { json: true } }),
 		).rejects.toThrow("process.exit");
-		expect(settings.getGlobal("legacyFallbackTails") as unknown).toEqual(provenance);
+		expect(settings.getGlobal("legacyFallbackTails" as never) as unknown).toEqual(provenance);
 	});
 
 	it("hides the internal model-profile role-write record from config CLI operations", async () => {
