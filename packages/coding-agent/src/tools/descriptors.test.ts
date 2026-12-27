@@ -3,6 +3,7 @@ import type { AgentTool } from "@gajae-code/agent-core";
 import { normalizeTools } from "@gajae-code/agent-core";
 import { validateToolArguments } from "@gajae-code/ai/core";
 import { toolWireSchema } from "@gajae-code/ai/utils/schema";
+import { SubsessionService } from "../sdk/subsession-service";
 import { isComputerLoadablePlatform, isComputerSupportedPlatform } from "./computer";
 import {
 	BUILTIN_TOOL_DESCRIPTORS,
@@ -115,6 +116,7 @@ describe("tool descriptor compatibility gate", () => {
 			"rewind",
 			"task",
 			"subagent",
+			"subsession",
 			"job",
 			"monitor",
 			"cron",
@@ -283,9 +285,8 @@ describe("tool descriptor compatibility gate", () => {
 	test("availability predicates retain every createTools settings branch", () => {
 		const session = makeSession();
 		const context = availabilityContext();
-		// `ask`, `irc` and `github` need session capabilities the bare fixture never provides:
-		// a UI or workflow gate, an agent registry, and an installed `gh`.
-		const unavailableByDefault = new Set(["ask", "debug", "github", "irc", "search_tool_bm25", "goal"]);
+		// The bare fixture lacks a UI or workflow gate, a hosted subsession service, an agent registry and `gh`.
+		const unavailableByDefault = new Set(["ask", "debug", "github", "subsession", "irc", "search_tool_bm25", "goal"]);
 		if (!isComputerSupportedPlatform()) unavailableByDefault.add("computer");
 		if (process.env.CLAUDE_CODE_DISABLE_CRON === "1") unavailableByDefault.add("cron");
 		for (const [name, descriptor] of Object.entries(BUILTIN_TOOL_DESCRIPTORS)) {
@@ -342,6 +343,25 @@ describe("tool descriptor compatibility gate", () => {
 		expect(BUILTIN_TOOL_DESCRIPTORS.todo_write.isAvailable(session, yieldContext)).toBe(false);
 		expect(BUILTIN_TOOL_DESCRIPTORS.todo_write.isAvailable(session, context)).toBe(true);
 		expect(BUILTIN_TOOL_DESCRIPTORS.eval.isAvailable(session, availabilityContext({ allowEval: false }))).toBe(false);
+	});
+
+	test("subsession availability and loading require a live service from the session", async () => {
+		const descriptor = BUILTIN_TOOL_DESCRIPTORS.subsession;
+		let service: SubsessionService | undefined;
+		const session = { ...makeSession(), getSubsessions: () => service };
+		expect(descriptor.isAvailable(session)).toBe(false);
+		expect(await descriptor.load(session)).toBeNull();
+
+		const unexpectedTransport = (): never => {
+			throw new Error("Tool discovery must not contact the parent or spawn a child");
+		};
+		service = new SubsessionService(
+			{ spawn: unexpectedTransport },
+			{ connect: unexpectedTransport, assertCurrent: unexpectedTransport, close: unexpectedTransport },
+			{ allowPersistedChildren: true },
+		);
+		expect(descriptor.isAvailable(session)).toBe(true);
+		expect((await descriptor.load(session))?.name).toBe("subsession");
 	});
 
 	test("conditional descriptors mirror their factory guards", () => {

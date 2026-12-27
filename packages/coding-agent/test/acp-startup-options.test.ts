@@ -722,6 +722,15 @@ test("ACP rejects unknown flags instead of silently ignoring them", () => {
 	);
 });
 
+test("ACP rejects --allow-persisted-children instead of silently dropping its consent", () => {
+	const parsed = parseArgs(["--allow-persisted-children"], "acp");
+	expect(parsed.unknownFlags.size).toBe(0);
+	expect(parsed.allowPersistedChildren).toBe(true);
+	expect(() => resolveAcpStartupOptions(parsed, {})).toThrow(
+		"Unsupported under SDK-backed ACP: --allow-persisted-children",
+	);
+});
+
 test("ACP accepts --no-extensions and still names every unsupported discovery flag", () => {
 	const accepted = parseArgs(["--no-extensions"], "acp");
 	expect(accepted.unknownFlags.size).toBe(0);

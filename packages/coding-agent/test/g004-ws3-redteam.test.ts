@@ -1,5 +1,4 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { TasksPaneComponent } from "../src/modes/components/tasks-pane";
 import { InputController } from "../src/modes/controllers/input-controller";
 import { TasksAggregator } from "../src/modes/tasks-aggregator";
 import { initTheme } from "../src/modes/theme/theme";
@@ -99,7 +98,7 @@ function controllerContext(overrides: Record<string, unknown> = {}) {
 		skillCommands: new Map(),
 		clearEditor: () => {},
 		updatePendingMessagesDisplay: () => {},
-		showTasksPane: () => {},
+		showSessionObserver: () => {},
 		...overrides,
 	};
 }
@@ -192,21 +191,12 @@ describe("G004 WS3 red-team: task aggregation and pane boundaries", () => {
 		aggregator.dispose();
 	});
 
-	it("renders zero-source panes safely and reports manager-only resumability", () => {
-		const empty = sources();
-		const aggregator = new TasksAggregator(empty.manager as never, empty.observer as never, empty.sessions as never);
-		const pane = new TasksPaneComponent(aggregator, { close: () => {}, requestRender: () => {} });
-		expect(() => pane.getFocus()).not.toThrow();
-		expect(pane.render(80).join("\n")).toContain("No tasks");
-		aggregator.dispose();
-	});
-
-	it("routes alt+t repeatedly without controller-owned stacking; task opening is not blocked by a transcript viewer", async () => {
-		let opens = 0;
+	it("routes Jobs repeatedly even with a transcript viewer open", async () => {
+		const opens: string[] = [];
 		const controller = new InputController(
 			controllerContext({
-				showTasksPane: () => {
-					opens++;
+				showSessionObserver: (tab: string) => {
+					opens.push(tab);
 				},
 				isTranscriptViewerOpen: () => true,
 			}) as never,
@@ -214,7 +204,7 @@ describe("G004 WS3 red-team: task aggregation and pane boundaries", () => {
 		await controller.actionRegistry.execute("app.tasks.toggle");
 		await controller.actionRegistry.execute("app.tasks.toggle");
 		await controller.actionRegistry.execute("app.tasks.toggle");
-		expect(opens).toBe(3);
+		expect(opens).toEqual(["Jobs", "Jobs", "Jobs"]);
 	});
 });
 
