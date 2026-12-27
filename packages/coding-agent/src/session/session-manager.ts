@@ -212,6 +212,7 @@ import {
 	publicationIdentity,
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
+	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
@@ -18961,15 +18962,23 @@ export class SessionManager {
 				const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
 				const store = this.#managedTranscriptStore(sessionFile);
 				const relativePath = path.basename(sessionFile);
+				const staged = this.#stagedPublication?.stagedSessionFile === sessionFile;
+				let terminal: ManagedFileIdentity | undefined;
 				try {
+					if (staged && !this.#managedPersistExpectedIdentity) throw new Error("staged_session_identity_changed");
 					if (this.#managedPersistExpectedIdentity) {
 						try {
-							store.replaceExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
+							terminal = store.replaceExpectedIdentitySync(
+								relativePath,
+								bytes,
+								this.#managedPersistExpectedIdentity,
+								staged ? "staged" : undefined,
+							);
 						} catch (err) {
 							// A confirmed missing predecessor can be recreated from the complete
 							// resident transcript. Any present-but-different identity still fails
 							// closed so a concurrent successor is never overwritten.
-							if (!isEnoent(err)) throw err;
+							if (staged || !isEnoent(err)) throw err;
 							this.#managedPersistExpectedIdentity = undefined;
 							store.replaceSync(relativePath, bytes);
 						}
@@ -18996,11 +19005,11 @@ export class SessionManager {
 				}
 				const descriptor = store.descriptorExpected(relativePath);
 				if (!descriptor) throw new Error("managed_replace_identity_unavailable");
-				// The replace returns no identity, so it is read back: only the bytes just written may
-				// become this manager's identity. An append that landed in between is another writer's,
-				// and adopting it would let the next rewrite drop it.
+				// A staged rewrite must still name the native successor, even when a
+				// concurrent replacement installed identical bytes.
 				const written = this.#captureManagedPersistIdentity(sessionFile);
 				if (
+					(staged && (terminal?.nlink !== 1n || !sameSessionStorageStat(written, terminal))) ||
 					written.size !== bytes.byteLength ||
 					written.sha256 !== crypto.createHash("sha256").update(bytes).digest("hex")
 				)
@@ -19011,6 +19020,22 @@ export class SessionManager {
 				return;
 			}
 			const dir = path.resolve(sessionFile, "..");
+			if (this.#stagedPublication?.stagedSessionFile === sessionFile) {
+				const previous = this.#captureIssuedTranscript();
+				if (!previous) throw new Error("staged_session_missing");
+				const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
+				const terminal = replaceManagedFileSync(
+					sessionFile,
+					bytes,
+					managedDirectoryRoot(dir),
+					"default",
+					undefined,
+					previous.identity,
+					"staged",
+				);
+				this.#rememberPlainTranscriptStat(sessionFile, plainTranscriptStatFromIdentity(terminal), terminal.sha256);
+				return;
+			}
 			const tempPath = path.join(dir, `.${path.basename(sessionFile)}.${Snowflake.next()}.tmp`);
 			// A disk-full repair holds the append lock from its check through the replace, so no
 			// serialized append lands between them.
@@ -26256,6 +26281,7 @@ export class SessionManager {
 						staged.stagedSessionFile,
 						staged.finalSessionFile,
 						true,
+						{ ...source.identity, size: BigInt(source.identity.size) },
 					),
 				);
 				if (!outcome.ok) {

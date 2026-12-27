@@ -709,9 +709,9 @@ export declare function __piNativesConfinedFsV1(): void
  *
  * The loader requires this in addition to the release sentinel, so a
  * same-version addon cannot rename a file before the caller discovers that
- * it lacks the terminal identity receipt required for compensation.
+ * it ignores the expected source or lacks a terminal replacement receipt.
  */
-export declare function __piNativesPublishOutcomeV2(): void
+export declare function __piNativesPublishOutcomeV3(): void
 
 /**
  * Distinguishes mark-before-remove pruning from the same-signature one-pass
@@ -2577,6 +2577,8 @@ export interface NativeExactFileIdentity {
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
 export interface NativeExactUnlinkResult {
+  /** Terminal generation of a verified replacement, after staging cleanup. */
+  identity?: RecoveryFsIdentity
   ok: boolean
   code?: string
   /**
@@ -3297,9 +3299,10 @@ export declare function renameNoReplacePath(sourcePath: string, destinationPath:
  * subagents, and watchdogs keep running, and a hung publication degrades to
  * one unresolved receipt rather than a frozen process.
  * When requested, success requires a terminal single-link regular file
- * identity.
+ * identity. An expected source binds the worker to the caller's single-link
+ * generation, independently of whether a terminal identity is requested.
  */
-export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string, captureIdentity?: boolean | undefined | null): Promise<NativeNoReplaceResult>
+export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string, captureIdentity?: boolean | undefined | null, expectedSource?: NativeExactFileIdentity | undefined | null): Promise<NativeNoReplaceResult>
 
 /**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or

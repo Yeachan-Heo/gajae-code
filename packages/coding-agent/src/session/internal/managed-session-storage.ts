@@ -2943,16 +2943,30 @@ export class ManagedSessionDescendantStore {
 		this.#assertBound();
 	}
 
-	replaceExpectedIdentitySync(relativePath: string, bytes: Uint8Array, expected: ManagedFileIdentity): void {
+	replaceExpectedIdentitySync(
+		relativePath: string,
+		bytes: Uint8Array,
+		expected: ManagedFileIdentity,
+		mode?: "staged",
+	): ManagedFileIdentity {
 		this.#beforeMutation();
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (!this.#authority) {
 			const current = captureManagedFileIdentityStreamingNoFollow(resolved);
 			if (!sameManagedIdentity(current, expected)) throw new Error("managed_replace_identity_mismatch");
-			replaceManagedFileSync(resolved, bytes, this.#subtreeRoot, this.#policy, undefined, current);
+			if (mode && expected.sha256 !== current.sha256) throw new Error("managed_replace_identity_mismatch");
+			const written = replaceManagedFileSync(
+				resolved,
+				bytes,
+				this.#subtreeRoot,
+				this.#policy,
+				undefined,
+				current,
+				mode,
+			);
 			this.#assertBound();
-			return;
+			return written;
 		}
 		const relative = this.#relative(resolved);
 		const observed = this.#authority.stat(relative);
@@ -2972,7 +2986,8 @@ export class ManagedSessionDescendantStore {
 				? observed.identity.sha256.toLowerCase()
 				: this.readExpected(relativePath)?.identity.sha256;
 		if (!expectedSha256) throw new Error("managed_replace_identity_unavailable");
-		const replaced = (this.#authority as RecoveryFsRoot & RetainedManagedReplacer).replaceManaged(
+		if (mode && expected.sha256 !== expectedSha256) throw new Error("managed_replace_identity_mismatch");
+		const replaced = this.#authority.replaceManaged(
 			relative,
 			bytes,
 			observed.identity.dev,
@@ -2984,6 +2999,8 @@ export class ManagedSessionDescendantStore {
 		);
 		if (!replaced.ok) throw new Error(replaced.code ?? "managed_replace_failed");
 		this.#assertBound();
+		if (!replaced.identity) throw new Error("managed_replace_identity_unavailable");
+		return managedFileIdentityFromNative(replaced.identity);
 	}
 
 	replaceExpected(
@@ -4213,7 +4230,10 @@ export class ManagedSessionDescendantStore {
 					expected.identity.ctimeNs.toString(),
 					expected.identity.sha256,
 				)
-			: await nativeSessionStorage().renameNoReplacePathAsync(sourceResolved, destinationResolved, true);
+			: await nativeSessionStorage().renameNoReplacePathAsync(sourceResolved, destinationResolved, true, {
+					...expected.identity,
+					size: BigInt(expected.identity.size),
+				});
 		const outcome = classifyNativePublishOutcome(moved, this.#authority ? "retained_file" : "direct_rename");
 		if (!outcome.ok)
 			throw new ManagedTreeMoveOutcomeError(publishFailure(outcome).message, mayCleanCurrentStaging(outcome));
@@ -5045,6 +5065,7 @@ function replaceManagedFileGeneratedSync(
 	let publicationDurable = false;
 	let publicationCommitted = false;
 	let expectedSuccessor: ManagedFileSnapshot["identity"] | undefined;
+	let terminal: ManagedFileIdentity | undefined;
 	// The exact replacement refused at its destination lock, its first step: nothing was checked or
 	// renamed, so no recovery needs this attempt's staging copy or receipt. Every other uncommitted
 	// outcome keeps them, as its state is not known.
@@ -5169,6 +5190,10 @@ function replaceManagedFileGeneratedSync(
 				throw new ManagedReplaceError(replaced, receiptCleanup.path, "replacement");
 			}
 			publicationCommitted = true;
+			if (control === "staged") {
+				if (!replaced.identity) throw new Error("managed_replace_identity_unavailable");
+				terminal = managedFileIdentityFromNative(replaced.identity);
+			}
 			fsyncDirectory(parent);
 		} else {
 			fs.renameSync(staging, destination);
@@ -5187,7 +5212,10 @@ function replaceManagedFileGeneratedSync(
 		}
 		fsyncDirectory(parent);
 		const verifiedIdentity = captureManagedFileIdentityStreamingNoFollow(destination, expectedSuccessor.size);
-		if (!sameReplacementIdentity(verifiedIdentity, expectedSuccessor))
+		if (
+			!sameReplacementIdentity(verifiedIdentity, expectedSuccessor) ||
+			(terminal && !sameManagedIdentity(verifiedIdentity, terminal))
+		)
 			throw new Error("destination_identity_changed");
 		publishedIdentity = verifiedIdentity;
 		publicationDurable = true;
@@ -5299,10 +5327,10 @@ export function replaceManagedFileSync(
 	policy: ManagedSessionSecurityPolicy = "default",
 	assertFence?: () => void,
 	expectedDestination?: ManagedFileSnapshot["identity"],
-	control?: "artifact-id-control",
-): void {
+	control?: "artifact-id-control" | "staged",
+): ManagedFileSnapshot["identity"] {
 	if (bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("content_too_large");
-	replaceManagedFileGeneratedSync(
+	return replaceManagedFileGeneratedSync(
 		destination,
 		fd => {
 			const hash = createHash("sha256");

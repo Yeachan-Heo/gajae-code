@@ -51,6 +51,56 @@ async function replaceWithCopy(final: string) {
 	return bytes;
 }
 
+for (const change of ["replacement", "ctime"] as const) {
+	it(`checks the original staging generation inside the move worker after ${change}`, async () => {
+		const { manager, final } = await candidate(false);
+		const staged = manager.getSessionFile();
+		if (!staged) throw new Error("Missing staging path");
+		const move = native.renameNoReplacePathAsync;
+		let survivor: Buffer | undefined;
+		using _hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+			if (args[1] === final) {
+				survivor = await readFile(staged);
+				if (change === "replacement") await replaceWithCopy(staged);
+				else {
+					const before = await stat(staged, { bigint: true });
+					await Bun.sleep(10);
+					await chmod(staged, 0o400);
+					await chmod(staged, 0o600);
+					expect((await stat(staged, { bigint: true })).ctimeNs).not.toBe(before.ctimeNs);
+				}
+			}
+			return move(...args);
+		});
+		await expect(manager.commitStaged(deferred)).rejects.toThrow();
+		expect(survivor).toBeDefined();
+		await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(staged)).toEqual(survivor);
+	});
+}
+
+it.skipIf(process.platform !== "darwin")("does not adopt ctime drift after a managed append exchange", async () => {
+	const { manager, final, payload } = await candidate(true);
+	await manager.commitStaged(deferred);
+	const replace = native.exactReplaceOwnerOnlyPath;
+	let changed = false;
+	using _hook = spyOn(native, "exactReplaceOwnerOnlyPath").mockImplementation((...args) => {
+		const outcome = replace(...args);
+		if (outcome.ok && args[1] === final) {
+			Bun.sleepSync(10);
+			fs.chmodSync(final, 0o400);
+			fs.chmodSync(final, 0o600);
+			changed = true;
+		}
+		return outcome;
+	});
+	expect(() => manager.appendSessionInit(metadata)).toThrow();
+	expect(changed).toBe(true);
+	await expect(manager.rollbackCommittedStaged()).rejects.toThrow();
+	expect(fs.existsSync(final)).toBe(true);
+	expect(await payload()).toBe("candidate payload");
+});
+
 it("keeps only the collision error when the unpublished staging name is already absent", async () => {
 	const { manager, final, payload } = await candidate(false);
 	const staged = manager.getSessionFile();
@@ -149,6 +199,40 @@ it("revokes managed writes and artifact access before withdrawal can re-enter", 
 
 for (const managed of [false, true]) {
 	describe(managed ? "managed staged transcript" : "path staged transcript", () => {
+		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+			"refuses an identical replacement before remap can bind its successor",
+			async () => {
+				const { manager, final } = await candidate(managed);
+				const staged = manager.getSessionFile();
+				if (!staged) throw new Error("Missing staging path");
+				let survivor: Buffer | undefined;
+				function substitute() {
+					survivor = fs.readFileSync(staged!);
+					fs.writeFileSync(`${staged}.next`, survivor, { flag: "wx", mode: 0o600 });
+					fs.renameSync(`${staged}.next`, staged!);
+				}
+				const replace = native.exactReplaceOwnerOnlyPath;
+				const retained = native.RecoveryFsRoot.prototype.replaceManaged;
+				using _path = spyOn(native, "exactReplaceOwnerOnlyPath").mockImplementation((...args) => {
+					const outcome = replace(...args);
+					if (outcome.ok && args[1] === staged) substitute();
+					return outcome;
+				});
+				using _retained = spyOn(native.RecoveryFsRoot.prototype, "replaceManaged").mockImplementation(function (
+					this: native.RecoveryFsRoot,
+					...args
+				) {
+					const outcome = retained.apply(this, args);
+					if (outcome.ok && path.basename(args[0]) === path.basename(staged)) substitute();
+					return outcome;
+				});
+				await expect(manager.commitStaged(deferred)).rejects.toThrow();
+				expect(survivor).toBeDefined();
+				expect(await readFile(staged)).toEqual(survivor);
+				await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+			},
+		);
+
 		for (const collision of [false, true]) {
 			it(`refuses an identical staging successor before ${collision ? "collision" : "publication"}`, async () => {
 				const { manager, final, payload } = await candidate(managed);

@@ -29,7 +29,7 @@ describe("native runtime installation", () => {
 	it("refuses same-version renames without terminal identity receipts before publication", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
-			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesPublishOutcomeV2: () => undefined,
 			__gjcInstallTokioRuntime: () => undefined,
 			renameNoReplacePath: () => ({ ok: true }),
 		};
@@ -39,13 +39,13 @@ describe("native runtime installation", () => {
 				bindings,
 				"stale-receipts.node",
 			),
-		).toThrow("__piNativesPublishOutcomeV2");
+		).toThrow("__piNativesPublishOutcomeV3");
 	});
 
 	it("rejects otherwise-current bindings without the runtime installer", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
-			__piNativesPublishOutcomeV2: () => undefined,
+			__piNativesPublishOutcomeV3: () => undefined,
 			__piNativesConfinedFsV1: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
