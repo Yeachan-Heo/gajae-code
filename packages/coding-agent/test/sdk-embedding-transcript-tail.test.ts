@@ -8,6 +8,7 @@ import { STRICT_SESSION_MAX_EMPTY_LINES, STRICT_SESSION_MAX_RECORDS } from "../s
 import {
 	ManagedAppendRepairUnavailableError,
 	ManagedCommittedMutationError,
+	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 } from "../src/session/internal/managed-session-storage";
 import {
@@ -171,13 +172,20 @@ test("a refused append followed by failed recovery preparation never reaches rep
 	}
 });
 
-test.each(["confirmation failure", "peer append"])("keeps a queued replacement uncertain after %s", async cause => {
+test.each([
+	"confirmation failure",
+	"receipt mismatch",
+	"peer append",
+])("keeps a queued replacement uncertain after %s", async cause => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);
 	sessionManager.appendMessage(user("first"));
 	await sessionManager.ensureOnDisk();
 	await sessionManager.flush();
-	const failure = new Error("replacement confirmation failed");
+	const failure =
+		cause === "receipt mismatch"
+			? new ManagedReplaceError({ ok: false, code: "identity_mismatch" }, "receipt", "receipt_cleanup")
+			: new Error("replacement confirmation failed");
 	const prototype = ManagedSessionDescendantStore.prototype;
 	const replace = prototype.replaceExpectedIdentitySync;
 	const spy = vi.spyOn(prototype, "replaceExpectedIdentitySync").mockImplementationOnce(function (
@@ -185,14 +193,14 @@ test.each(["confirmation failure", "peer append"])("keeps a queued replacement u
 		...args
 	) {
 		replace.apply(this, args);
-		if (cause === "confirmation failure") throw failure;
+		if (cause !== "peer append") throw failure;
 		fsSync.appendFileSync(
 			sessionManager.getSessionFile()!,
 			`${JSON.stringify({ type: "custom", id: "foreign", parentId: null, timestamp: "0", customType: "peer" })}\n`,
 		);
 	});
 	try {
-		const message = cause === "confirmation failure" ? failure.message : "managed_append_identity_mismatch";
+		const message = cause === "peer append" ? "managed_append_identity_mismatch" : failure.message;
 		await expect(sessionManager.rewriteEntries()).rejects.toThrow(message);
 		expect(isEmbeddedAppendRefused({ sessionManager })).toBe(false);
 		expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);

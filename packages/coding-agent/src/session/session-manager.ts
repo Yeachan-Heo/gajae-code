@@ -2049,6 +2049,7 @@ const MANAGED_PRE_WRITE_REFUSAL_MESSAGES = new Set([
 function isPreWriteIdentityRefusal(error: unknown): boolean {
 	if (error instanceof ManagedAppendIdentityMismatchError) return true;
 	if (error instanceof ManagedCommittedMutationError) return false;
+	if (error instanceof ManagedReplaceError && error.stage !== "replacement") return false;
 	return error instanceof Error && MANAGED_PRE_WRITE_REFUSAL_MESSAGES.has(error.message);
 }
 

@@ -396,13 +396,16 @@ describe("SessionManager managed append overflow recovery", () => {
 		try {
 			manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
 			await manager.ensureOnDisk();
-			if (!manager.getSessionFile()) throw new Error("Expected managed session file");
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
 
 			// Second chain into the same near-limit condition: the append lane reports
 			// the transcript missing (ENOENT), so #appendManagedRecordsSync falls back
 			// to recreating the file from the resident entries — and that rewrite
 			// overflows the cap as well.
 			vi.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync").mockImplementation(() => {
+				// Lose the predecessor after the identity check but before the append.
+				fs.unlinkSync(file);
 				const missing = new Error("ENOENT: no such file or directory") as NodeJS.ErrnoException;
 				missing.code = "ENOENT";
 				throw missing;
