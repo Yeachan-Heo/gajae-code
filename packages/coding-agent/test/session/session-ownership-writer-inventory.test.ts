@@ -151,36 +151,25 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 	appendCompaction: (m, { first }) => m.appendCompaction("summary", undefined, first, 1),
 	appendCustomEntry: m => m.appendCustomEntry("inventory", { v: 1 }),
 	appendModelProfileOwnershipMarker: m => m.appendModelProfileOwnershipMarker({ kind: "cleared" }),
-	appendContextClearEntry: m => m.appendContextClearEntry({ sessionId: m.getSessionId() }),
-	applyEntryMessageUpdates: (m, { first }) =>
-		m.applyEntryMessageUpdates([{ ...m.getEntry(first), message: user("rewritten") } as never]),
-	applyCustomMessageEntryUpdates: {
-		setup: m => m.appendCustomMessageEntry("inventory", "before", true),
-		run: (m, _context, id) =>
-			m.applyCustomMessageEntryUpdates([{ ...m.getEntry(id as string), content: "after" } as never]),
-	},
-	rewriteEntries: m => m.rewriteEntries(),
-	_persist: { setup: (m, { first }) => m.getEntry(first), run: (m, _context, entry) => m._persist(entry as never) },
-	appendCustomMessageEntry: m => m.appendCustomMessageEntry("inventory", "content", true),
 	appendRestartCleanupWarning: {
-		setup: async (m, { cwd }) => {
-			const agentDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-inventory-restart-")));
-			roots.push(agentDir);
+		setup: async (m, { cwd, agentDir }) => {
+			const sourceSessionId = m.getSessionId();
+			const successorSessionId = crypto.randomUUID();
 			const intent: FreshAuditRestartCleanupIntent = {
 				version: 1,
 				kind: "fresh_audit_restart_cleanup",
-				sourceSessionId: m.getSessionId(),
+				sourceSessionId,
 				sourceArtifact: "artifact://1",
-				successorSessionId: "inventory-successor",
-				seedId: "00000000-0000-4000-8000-000000000001",
+				successorSessionId,
+				seedId: crypto.randomUUID(),
 				createdAt: new Date().toISOString(),
-				runs: [],
+				runs: "unknown",
 				status: "pending",
 			};
-			const entry = { id: "inventory-restart-seed", parentId: null, timestamp: intent.createdAt };
+			const entry = { id: "seed", parentId: null, timestamp: new Date().toISOString() };
 			const content = "restart seed";
 			const sessionFile = await writeRestartCleanupSeed(cwd, intent, entry, content);
-			await recordRestartSeedProvenance(agentDir, intent, intent.successorSessionId, entry, content, undefined, {
+			await recordRestartSeedProvenance(agentDir, intent, successorSessionId, entry, content, undefined, {
 				intentDigest: restartCleanupDigest(cwd, intent),
 				sessionFile,
 			});
@@ -192,9 +181,20 @@ const CURRENT_WRITERS: Record<string, Writer> = {
 				agentDir: string;
 				cwd: string;
 			};
-			return m.appendRestartCleanupWarning(intent, agentDir, cwd);
+			m.appendRestartCleanupWarning(intent, agentDir, cwd);
 		},
 	},
+	appendContextClearEntry: m => m.appendContextClearEntry({ sessionId: m.getSessionId() }),
+	applyEntryMessageUpdates: (m, { first }) =>
+		m.applyEntryMessageUpdates([{ ...m.getEntry(first), message: user("rewritten") } as never]),
+	applyCustomMessageEntryUpdates: {
+		setup: m => m.appendCustomMessageEntry("inventory", "before", true),
+		run: (m, _context, id) =>
+			m.applyCustomMessageEntryUpdates([{ ...m.getEntry(id as string), content: "after" } as never]),
+	},
+	rewriteEntries: m => m.rewriteEntries(),
+	_persist: { setup: (m, { first }) => m.getEntry(first), run: (m, _context, entry) => m._persist(entry as never) },
+	appendCustomMessageEntry: m => m.appendCustomMessageEntry("inventory", "content", true),
 	appendIrcObservationDurably: m =>
 		m.appendIrcObservationDurably(
 			{ role: "custom", customType: "irc:incoming", content: "observed", display: true, timestamp: Date.now() },
