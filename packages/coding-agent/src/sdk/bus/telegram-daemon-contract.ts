@@ -326,10 +326,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 242 starts the daemon outside the project and without the `.env` of
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
- * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
- * Generation 245 keeps headless notification asks on durable workflow gates when
+ * Generation 244 keeps headless notification asks on durable workflow gates when
  * the interactive source bridges them.
- * Generation 246 reclaims scrubbed append lock files after release on Unix.
+ * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 246 reclaims scrubbed append lock files after release on Unix and
+ * carries hosted subsession parent lifecycle and notification authority changes.
  * Generation 247 retires daemons for host tool capability changes and negotiates the provider human-reply
  * capability so human-blocked asks only accept provider-verified chat replies.
  * Generation 248 forwards conditional turn.abort through the broker and attests provider credential provenance
@@ -341,9 +342,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * capability and conditional turn.abort contracts, and the #8819 native
  * process/resident-cache hot-path port.
  * Generation 252 merges the provider human-reply and credential-attestation
- * contract into that opt-out lifecycle lineage.
+ * contract into that opt-out lifecycle lineage while dev carries hosted subsession
+ * parent lifecycle and notification authority changes.
+ * Generation 253 is the first merged fence carrying both contracts.
  */
-export const DAEMON_GENERATION = 252;
+export const DAEMON_GENERATION = 253;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

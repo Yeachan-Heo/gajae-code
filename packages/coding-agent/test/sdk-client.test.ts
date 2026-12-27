@@ -192,6 +192,41 @@ test("SdkClient gates requests on hello and correlates success and typed errors"
 	});
 });
 
+test("SdkClient defers hello and response settlement out of the WebSocket message callback", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 0 });
+		const connecting = client.connect();
+		const socket = FakeWebSocket.instances[0];
+		let connected = false;
+		const markedConnection = connecting.then(() => {
+			connected = true;
+		});
+		socket.open();
+		await flush();
+		socket.message({ type: "hello", connectionId: "connection" });
+		for (let index = 0; index < 8; index++) await flush();
+		expect(connected).toBe(false);
+		await markedConnection;
+		expect(connected).toBe(true);
+
+		const request = client.control("turn.prompt", { text: "hello" });
+		await flush();
+		const frame = sent(socket);
+		if (typeof frame.id !== "string") throw new Error("request id missing");
+		let settled = false;
+		const markedResponse = request.then(value => {
+			settled = true;
+			return value;
+		});
+		socket.message({ type: "control_response", id: frame.id, ok: true, result: { accepted: true } });
+		for (let index = 0; index < 8; index++) await flush();
+		expect(settled).toBe(false);
+		await expect(markedResponse).resolves.toMatchObject({ result: { accepted: true } });
+		expect(settled).toBe(true);
+		await client.close();
+	});
+});
+
 test("SdkClient sends configured capabilities in the client hello", async () => {
 	await withFakeTransport(async () => {
 		const client = new SdkClient("ws://sdk.test", "token", {
