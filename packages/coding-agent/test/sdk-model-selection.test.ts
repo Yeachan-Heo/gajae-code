@@ -3443,6 +3443,86 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.afterHold).toEqual([]);
 		});
 
+			test("a shared registry waits for a post-commit provider listing before rejecting a saved model", async () => {
+			await seedProviders({ "fixture-commit": OLD });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			using _hook = hookFetch(async input => {
+				const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+				if (host === NEW) {
+					entered.resolve();
+					await release.promise;
+				}
+				return Response.json({ data: [{ id: commitModel }] });
+			});
+			await modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+			using invalidate = vi.spyOn(modelRegistry, "invalidateUnscopedSavedModels");
+			using reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore");
+			using refresh = vi.spyOn(modelRegistry, "refreshProvider");
+			const waiting = Promise.withResolvers<void>();
+			const waitListings = modelRegistry.waitForSavedModelListings.bind(modelRegistry);
+			using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((first, next) => {
+				waiting.resolve();
+				return waitListings(first, next);
+			});
+			let commit: Promise<void> | undefined;
+			let listing: Promise<void> | undefined;
+			let armed = false;
+			const waitCommit = modelRegistry.waitForSavedModelCommit.bind(modelRegistry);
+			using _waitCommit = vi.spyOn(modelRegistry, "waitForSavedModelCommit").mockImplementation(async () => {
+				await waitCommit();
+				if (armed && !listing) {
+					// Provider setup starts the changed provider's listing after the commit reload.
+					listing = modelRegistry.refreshProvider("fixture-commit", "online", commitScope);
+					await entered.promise;
+				}
+			});
+			let session: AgentSession | undefined;
+			const sessionPromise = createAgentSession({
+				...sharedRegistrySessionOptions(commitSession(`fixture-commit/${commitModel}`)),
+				extensions: [
+					async () => {
+						commit = queueCommit({ "fixture-commit": NEW });
+						await commit;
+						armed = true;
+					},
+				],
+			});
+			try {
+				const outcome = await Promise.race([
+					waiting.promise.then(() => ({ kind: "waiting" as const })),
+					sessionPromise.then(
+						result => {
+							session = result.session;
+							return { kind: "session" as const };
+						},
+						error => ({ kind: "error" as const, error }),
+					),
+				]);
+				expect(outcome.kind).toBe("waiting");
+				release.resolve();
+				await listing;
+				const result = await sessionPromise;
+				session = result.session;
+				expect(result.session.model).toMatchObject({ provider: "fixture-commit", id: commitModel });
+				expect(result.session.model?.baseUrl).toContain(NEW);
+				expect(refresh).toHaveBeenCalledTimes(1);
+				expect(invalidate).not.toHaveBeenCalled();
+				expect(reserve).not.toHaveBeenCalled();
+			} finally {
+				release.resolve();
+				await listing?.catch(() => undefined);
+				await commit?.catch(() => undefined);
+				await sessionPromise.then(
+					result => {
+						session ??= result.session;
+					},
+					() => undefined,
+				);
+				await session?.dispose();
+			}
+		});
+
 		for (const removed of [false, true])
 			test(`a shared registry waits for an unawaited extension commit (${removed ? "removed provider" : "unverified new endpoint"})`, async () => {
 				const DROPPED = "dropped.commit.example.test";

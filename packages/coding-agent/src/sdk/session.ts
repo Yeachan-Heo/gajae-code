@@ -7122,6 +7122,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (!isCredentialPinBlocking(provider)) {
 						rebound = findRebound();
 						if (rebound && rebound.api !== api) selectedModelApiChanged = true;
+						if (
+							!savedModelProviderMutationAllowed &&
+							(!rebound || !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)))
+						) {
+							// A provider setup commit starts its listing right after the reload. Wait for it
+							// without refreshing or taking a restore reservation: only a settled listing may verify or exclude the saved model.
+							await modelRegistry.waitForSavedModelListings(provider, provider);
+							rebound = findRebound();
+							if (rebound && rebound.api !== api) selectedModelApiChanged = true;
+						}
 						if (!rebound) selectedModelRemoved = await isSelectedModelRemoved();
 						// A discovered row may be a previous endpoint's cache entry: list the current endpoint first.
 						if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
