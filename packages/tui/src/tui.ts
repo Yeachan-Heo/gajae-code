@@ -3985,9 +3985,17 @@ export class TUI extends Container {
 	}
 
 	#handleInput(data: string): void {
-		// Do this before key listeners: a listener may submit or dispatch a
-		// command itself. Further input stays ordered behind that same return.
+		// An interrupt cancels a pending submission, not just the visible draft.
+		// Dispatch it immediately even if the host has not answered PageUp yet.
 		if (
+			(this.#hostHistoryTop !== undefined || this.#movingHostHistory) &&
+			!isKeyRelease(data) &&
+			matchesKey(data, "ctrl+c")
+		) {
+			this.#hostInput = [];
+			this.#followHostHistory();
+		} else if (
+			// Gate input before listeners: a listener may submit the command itself.
 			this.#hostInput.length ||
 			((this.#hostHistoryTop !== undefined || this.#movingHostHistory) &&
 				!data.startsWith("\x1b[<") &&

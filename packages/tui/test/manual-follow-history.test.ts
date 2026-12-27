@@ -96,6 +96,7 @@ describe("native history after following a manual viewport", () => {
 		"stop",
 		"disconnect",
 		"replace",
+		"interrupt",
 	])("rebases wheel input on the host clamp and gates focused input on %s", async action => {
 		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
 		const page = Promise.withResolvers<number>();
@@ -142,6 +143,18 @@ describe("native history after following a manual viewport", () => {
 			await Bun.sleep(0);
 			expect(offsets).toEqual(action === "disconnect" ? [9, 1, 0, 0] : [9, 1, 0]);
 			expect(received).toEqual([]);
+			if (action === "interrupt") {
+				// Cancel before the host returns. A pending Enter must not be
+				// replayed when the slow reply eventually arrives.
+				term.sendInput("\x03");
+				expect(received).toEqual(["\x03"]);
+				term.sendInput("y");
+				expect(received).toEqual(["\x03"]);
+				live.resolve(0);
+				await Bun.sleep(0);
+				expect(received).toEqual(["\x03", "y"]);
+				return;
+			}
 			if (action === "stop") tui.stop();
 			if (action === "replace") tui.setViewportOutputSource({ identity: "other", revision: 0n });
 			if (action === "disconnect") live.reject(new Error("offline"));
