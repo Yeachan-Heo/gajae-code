@@ -1337,6 +1337,67 @@ describe("SDK secure-local authorization controls", () => {
 		}
 	});
 
+	it("stores a Kiro API key when the loaded OAuth catalog uses CodeWhisperer hosts", async () => {
+		const savedEnv = {
+			KIRO_BASE_URL: process.env.KIRO_BASE_URL,
+			KIRO_REGION: process.env.KIRO_REGION,
+			KIRO_API_REGION: process.env.KIRO_API_REGION,
+			KIRO_API_KEY: process.env.KIRO_API_KEY,
+		};
+		delete process.env.KIRO_BASE_URL;
+		delete process.env.KIRO_API_KEY;
+		process.env.KIRO_REGION = "us-east-1";
+		process.env.KIRO_API_REGION = "us-east-1";
+		const oauthOrigin = "https://codewhisperer.us-east-1.amazonaws.com";
+		const apiOrigin = "https://q.us-east-1.amazonaws.com";
+		const modelsPath = path.join(dir, "kiro-oauth-models.json");
+		await Bun.write(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					kiro: {
+						baseUrl: `${apiOrigin}/`,
+						api: "kiro-codewhisperer-stream",
+						credential: "store",
+						models: [{ id: "auto", baseUrl: `${oauthOrigin}/` }],
+					},
+				},
+			}),
+		);
+		await auth.set("kiro", {
+			type: "oauth",
+			access: "social-access",
+			refresh: "social-refresh",
+			expires: Date.now() + 3_600_000,
+			origin: oauthOrigin,
+		});
+		const settings = Settings.isolated();
+		const registry = new ModelRegistry(auth, modelsPath, settings);
+		const kiroSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(dir),
+			settings,
+			modelRegistry: registry,
+		});
+		const kiroControls = new AuthorizationControls(kiroSession);
+		const refresh = spyOn(registry, "refreshProvider").mockResolvedValue(undefined);
+		try {
+			expect(registry.getError()).toBeUndefined();
+			await kiroControls.execute("auth.apiKey.store", { provider: "kiro", key: "ksk_oauth_catalog_key" });
+			expect(auth.get("kiro")).toEqual({ type: "api_key", key: "ksk_oauth_catalog_key", origin: apiOrigin });
+		} finally {
+			refresh.mockRestore();
+			await kiroControls.close();
+			await kiroSession.dispose();
+			await registry.dispose();
+			await settings.close();
+			for (const [name, value] of Object.entries(savedEnv)) {
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+		}
+	});
+
 	it("binds a first-time split-region Kiro OAuth login to the OAuth endpoint and resolves it at runtime", async () => {
 		const savedEnv = {
 			KIRO_BASE_URL: process.env.KIRO_BASE_URL,

@@ -9673,10 +9673,17 @@ export class ModelRegistry {
 						? CODEX_BASE_URL
 						: modelCredentialBaseUrl(model);
 				// Kiro OAuth lookups normalize any official Kiro origin to the effective OAuth
-				// endpoint. API keys keep the model URL and require an exact origin match.
+				// endpoint. API-key lookups normalize an OAuth catalog host to the API host in the
+				// same region so a prior OAuth catalog does not block API-key enrollment; other
+				// API-key destinations keep exact origin matching.
+				const destinationKiroOrigin = storageProvider === "kiro" ? parseKiroOriginBaseUrl(destination) : undefined;
 				const effectiveDestination =
-					storageProvider === "kiro" && kiroCredentialType === "oauth" && isKiroOriginBaseUrl(destination)
-						? kiroOAuthBaseUrl(kiroOAuthRegion())
+					storageProvider === "kiro" && destinationKiroOrigin
+						? kiroCredentialType === "oauth"
+							? kiroOAuthBaseUrl(kiroOAuthRegion())
+							: kiroCredentialType === "api_key" && destinationKiroOrigin.kind === "oauth"
+								? kiroApiBaseUrl(destinationKiroOrigin.region)
+								: destination
 						: destination;
 				const url = new URL(effectiveDestination);
 				if (url.protocol === protocol && url.origin === origin) continue;
