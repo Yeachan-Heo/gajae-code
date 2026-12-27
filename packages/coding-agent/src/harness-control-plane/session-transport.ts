@@ -1,7 +1,43 @@
+import { createHash, randomUUID } from "node:crypto";
+
 export interface SessionStateSnapshot {
 	isStreaming: boolean;
 	steeringQueueDepth: number;
 	followupQueueDepth: number;
+}
+
+export interface SendPromptOptions {
+	/** Durable caller-chosen correlation identity sent as turn.prompt clientRef. */
+	clientRef?: string;
+}
+
+export interface PromptDispatchAck {
+	commandId: string;
+	turnId?: string;
+	clientRef?: string;
+	ack: boolean;
+}
+
+export type PromptReconciliationResult =
+	| {
+			status: "accepted" | "in_flight" | "terminal_ok" | "failed";
+			commandId: string;
+			turnId?: string;
+			errorCode?: string;
+	  }
+	| { status: "unknown" }
+	| { status: "unsupported" };
+
+export interface SingleFlightAcceptHooks {
+	/** Persist durable dispatch intent after idle preflight and before sendPrompt. */
+	beforeDispatch?: (dispatch: { clientRef: string; promptDigest: string }) => Promise<void>;
+	/** Persist the host acknowledgement before waiting for a correlated agent_start. */
+	onAcknowledged?: (ack: {
+		clientRef: string;
+		commandId: string;
+		turnId?: string;
+		preSubmitCursor: number;
+	}) => Promise<void>;
 }
 
 export interface HarnessSessionTransportCloseContext {
@@ -18,9 +54,14 @@ export interface HarnessSessionTransportCloseContext {
 /** SDK-backed transport contract for a live harness session. */
 export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
-	sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }>;
+	sendPrompt(prompt: string, options?: SendPromptOptions): Promise<PromptDispatchAck>;
 	eventCursor(): number;
-	waitForAgentStart(afterCursor: number, timeoutMs: number): Promise<{ cursor: number } | null>;
+	/** Require a live start strictly after the cursor carrying the accepted commandId. */
+	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId: string): Promise<{ cursor: number } | null>;
+	/** Host capability evidence; false rejects dispatch before sending. */
+	supportsPromptCorrelation?(): boolean;
+	/** Durable host lookup for a previously dispatched clientRef after owner loss. */
+	reconcilePrompt?(clientRef: string): Promise<PromptReconciliationResult>;
 	/**
 	 * Await every transport-owned cleanup step. close() MUST NOT call public
 	 * RuntimeOwner.stop(), which would circularly await this close and hang. A transport
@@ -44,51 +85,92 @@ export interface AcceptanceResult {
 	preSubmitState: SessionStateSnapshot;
 }
 
+// Reserve the transport before polling idle state so one live start cannot acknowledge two prompts.
+const accepting = new WeakSet<HarnessSessionTransport>();
+
 export async function singleFlightAccept(
 	transport: HarnessSessionTransport,
 	prompt: string,
 	timeoutMs: number,
+	hooks: SingleFlightAcceptHooks = {},
 ): Promise<AcceptanceResult> {
-	const pre = await transport.getState();
-	const preSubmitCursor = transport.eventCursor();
-	if (pre.isStreaming || pre.steeringQueueDepth > 0 || pre.followupQueueDepth > 0) {
+	const busy = accepting.has(transport);
+	if (!busy) accepting.add(transport);
+	try {
+		const pre = await transport.getState();
+		const preSubmitCursor = transport.eventCursor();
+		if (busy || pre.isStreaming || pre.steeringQueueDepth > 0 || pre.followupQueueDepth > 0) {
+			return {
+				accepted: false,
+				reason: "pre-state-not-idle",
+				commandId: null,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
+		if (transport.supportsPromptCorrelation?.() === false) {
+			return {
+				accepted: false,
+				reason: "unsupported-host:turn-prompt-correlation",
+				commandId: null,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
+		const clientRef = randomUUID();
+		const promptDigest = createHash("sha256").update(prompt).digest("hex");
+		if (hooks.beforeDispatch) await hooks.beforeDispatch({ clientRef, promptDigest });
+		const {
+			commandId,
+			turnId,
+			clientRef: acknowledgedClientRef,
+			ack,
+		} = await transport.sendPrompt(prompt, { clientRef });
+		if (ack !== true || !commandId) {
+			return {
+				accepted: false,
+				reason: "no-ack",
+				commandId: commandId ?? null,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
+		if (acknowledgedClientRef !== undefined && acknowledgedClientRef !== clientRef) {
+			return {
+				accepted: false,
+				reason: "no-ack",
+				commandId,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
+		if (hooks.onAcknowledged) {
+			await hooks.onAcknowledged({ clientRef, commandId, turnId, preSubmitCursor });
+		}
+		const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs, commandId);
+		if (!started) {
+			return {
+				accepted: false,
+				reason: "no-agent-start-within-timeout",
+				commandId,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
 		return {
-			accepted: false,
-			reason: "pre-state-not-idle",
-			commandId: null,
-			preSubmitCursor,
-			agentStartCursor: null,
-			preSubmitState: pre,
-		};
-	}
-	const { commandId, ack } = await transport.sendPrompt(prompt);
-	if (!ack) {
-		return {
-			accepted: false,
-			reason: "no-ack",
+			accepted: true,
+			reason: "protocol-ack-single-flight",
 			commandId,
 			preSubmitCursor,
-			agentStartCursor: null,
+			agentStartCursor: started.cursor,
 			preSubmitState: pre,
 		};
+	} finally {
+		if (!busy) accepting.delete(transport);
 	}
-	const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs);
-	if (!started) {
-		return {
-			accepted: false,
-			reason: "no-agent-start-within-timeout",
-			commandId,
-			preSubmitCursor,
-			agentStartCursor: null,
-			preSubmitState: pre,
-		};
-	}
-	return {
-		accepted: true,
-		reason: "protocol-ack-single-flight",
-		commandId,
-		preSubmitCursor,
-		agentStartCursor: started.cursor,
-		preSubmitState: pre,
-	};
 }

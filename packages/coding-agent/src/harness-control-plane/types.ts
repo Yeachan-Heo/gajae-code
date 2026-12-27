@@ -164,12 +164,30 @@ export interface SessionHandle {
 }
 
 /** Persisted per-session record (state.json). */
+/**
+ * Durable pre-send dispatch record. The prompt body is never stored here; `clientRef` is
+ * the caller-chosen correlation identity and `commandId` is the host-assigned identity,
+ * which is never inferred from `clientRef`.
+ */
+export interface DispatchIntent {
+	clientRef: string;
+	targetSessionId: string;
+	promptDigest: string;
+	phase: "intent" | "acknowledged";
+	commandId?: string;
+	turnId?: string;
+	createdAt: string;
+	updatedAt: string;
+}
+
 export interface SessionState {
 	schemaVersion: number;
 	sessionId: string;
 	lifecycle: HarnessLifecycle;
 	harness: Harness;
 	handle: SessionHandle;
+	/** Durable dispatch awaiting acknowledgement or terminal evidence; blocks duplicate sends. */
+	pendingDispatch?: DispatchIntent;
 	/** Per-classification retry counters consumed by the recovery policy. */
 	retries: Record<string, number>;
 	blockers: string[];

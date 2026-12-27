@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { type PlanRequest, planTmuxOwnerIsolationSync } from "../../src/gjc-runtime/tmux-owner-isolation";
 import { resolveOwner } from "../../src/harness-control-plane/owner";
 import { readSessionState } from "../../src/harness-control-plane/storage";
+import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../../src/sdk/prompt-status";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 import { createHarnessCliEnvWithFixtureBroker, type HarnessCliBrokerFixture } from "./cli-workspace-env";
 
@@ -43,7 +44,14 @@ async function startSdkFixture(): Promise<void> {
 		},
 		websocket: {
 			open(ws) {
-				ws.send(JSON.stringify({ type: "hello", connectionId: "fixture" }));
+				ws.send(
+					JSON.stringify({
+						type: "hello",
+						protocolVersion: 3,
+						connectionId: "fixture",
+						capabilities: [TURN_PROMPT_CORRELATION_CAPABILITY],
+					}),
+				);
 			},
 			message(ws, message) {
 				const frame = JSON.parse(String(message)) as Record<string, unknown>;
@@ -72,16 +80,33 @@ async function startSdkFixture(): Promise<void> {
 					return;
 				}
 				if (frame.type === "control_request") {
+					const input = (frame.input ?? {}) as Record<string, unknown>;
+					const clientRef = typeof input.clientRef === "string" ? input.clientRef : undefined;
 					ws.send(
 						JSON.stringify({
 							type: "control_response",
 							id,
 							ok: true,
-							result: { commandId: "fixture-command", accepted: true },
+							result: {
+								commandId: "fixture-command",
+								turnId: "fixture-turn",
+								accepted: true,
+								...(clientRef === undefined ? {} : { clientRef }),
+							},
 						}),
 					);
 					for (const type of ["agent_start", "tool_execution_start", "agent_end"])
-						ws.send(JSON.stringify({ type: "event", payload: { type } }));
+						ws.send(
+							JSON.stringify({
+								type: "event",
+								payload: {
+									type,
+									sessionId: SID,
+									commandId: "fixture-command",
+									turnId: "fixture-turn",
+								},
+							}),
+						);
 				}
 			},
 		},

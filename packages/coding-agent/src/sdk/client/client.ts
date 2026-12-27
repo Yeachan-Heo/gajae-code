@@ -257,6 +257,7 @@ type Cycle = {
 };
 type Incarnation = {
 	idleReleaseV1?: boolean;
+	capabilities?: ReadonlySet<string>;
 	readonly generation: number;
 	readonly cycle: Cycle;
 	readonly socket: WebSocket;
@@ -516,6 +517,12 @@ export class SdkClient {
 	get supportsIdleRelease(): boolean {
 		const current = this.#currentSocketRecord;
 		return current?.idleReleaseV1 === true && this.#isActive(current);
+	}
+
+	/** Whether the current authenticated host hello advertised a capability. */
+	hasHostCapability(capability: string): boolean {
+		const current = this.#currentSocketRecord;
+		return this.#isActive(current) && current?.capabilities?.has(capability) === true;
 	}
 
 	async control(
@@ -1309,8 +1316,13 @@ export class SdkClient {
 			typeof frame.connectionId === "string" && frame.connectionId.length > 0 ? frame.connectionId : undefined;
 		const reconnecting = this.connectionId !== undefined && this.connectionId !== connectionId;
 		incarnation.connectionId = connectionId;
-		incarnation.idleReleaseV1 =
-			Array.isArray(frame.capabilities) && frame.capabilities.includes("session.release_idle.v1");
+		const capabilities = new Set(
+			Array.isArray(frame.capabilities)
+				? frame.capabilities.filter((value): value is string => typeof value === "string")
+				: [],
+		);
+		incarnation.capabilities = capabilities;
+		incarnation.idleReleaseV1 = capabilities.has("session.release_idle.v1");
 		this.connectionId = connectionId;
 		incarnation.phase = "active";
 		this.#currentSocketRecord = incarnation;

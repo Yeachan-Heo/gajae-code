@@ -54,12 +54,14 @@ import {
 	type SessionLease,
 } from "./session-lease";
 import {
+	type AcceptanceResult,
 	type HarnessSessionTransport,
 	type HarnessSessionTransportCloseContext,
+	type PromptReconciliationResult,
 	type SessionStateSnapshot,
 	singleFlightAccept,
 } from "./session-transport";
-import { buildStateView, nextAllowedActions, submitUnavailableReason } from "./state-machine";
+import { buildStateView, isTerminal, nextAllowedActions, submitUnavailableReason } from "./state-machine";
 import {
 	appendEvent,
 	controlSocketPath,
@@ -70,7 +72,15 @@ import {
 	writeReceiptImmutable,
 	writeSessionState,
 } from "./storage";
-import type { EventEnvelope, GitDelta, Observation, PrimitiveResponse, SessionState, Severity } from "./types";
+import type {
+	DispatchIntent,
+	EventEnvelope,
+	GitDelta,
+	Observation,
+	PrimitiveResponse,
+	SessionState,
+	Severity,
+} from "./types";
 import { DEFAULT_RETRY_BUDGET, OBSERVED_SIGNALS } from "./types";
 
 function isStartupLivenessBlocker(blocker: string): boolean {
@@ -152,6 +162,42 @@ const DEFAULT_HEARTBEAT_MS = 10_000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
+const DISPATCH_UNKNOWN_BLOCKER = "dispatch-outcome-unknown";
+const DISPATCH_TARGET_BLOCKER = "dispatch-target-mismatch";
+const PROMPT_FAILED_BLOCKER = "prompt-failed";
+const DISPATCH_UNSUPPORTED_REASON = "unsupported-host:turn-prompt-correlation";
+const PROMPT_TERMINAL_PENDING_REASON = "prompt-terminal-pending";
+
+function addBlockers(blockers: string[], additions: readonly string[]): string[] {
+	return [...new Set([...blockers, ...additions])];
+}
+
+function removeDispatchBlockers(blockers: string[]): string[] {
+	return blockers.filter(blocker => blocker !== DISPATCH_UNKNOWN_BLOCKER && blocker !== DISPATCH_TARGET_BLOCKER);
+}
+
+function dispatchFenceReason(state: SessionState): string | null {
+	if (state.blockers.includes(DISPATCH_TARGET_BLOCKER)) return DISPATCH_TARGET_BLOCKER;
+	if (state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER)) return DISPATCH_UNKNOWN_BLOCKER;
+	const pending = state.pendingDispatch;
+	if (!pending) return null;
+	return pending.phase === "intent" ? DISPATCH_UNKNOWN_BLOCKER : PROMPT_TERMINAL_PENDING_REASON;
+}
+
+function ownerFrameCommandId(frame: Record<string, unknown>): string | undefined {
+	const payload = frame.payload;
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		return typeof frame.commandId === "string" ? frame.commandId : undefined;
+	}
+	const recordPayload = payload as Record<string, unknown>;
+	const nested =
+		recordPayload.event && typeof recordPayload.event === "object" && !Array.isArray(recordPayload.event)
+			? (recordPayload.event as Record<string, unknown>)
+			: undefined;
+	if (typeof nested?.commandId === "string") return nested.commandId;
+	if (typeof recordPayload.commandId === "string") return recordPayload.commandId;
+	return typeof frame.commandId === "string" ? frame.commandId : undefined;
+}
 
 export class RuntimeOwner {
 	readonly ownerId: string;
@@ -289,12 +335,161 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
+		const dispatchReconciliation = await this.#reconcilePendingDispatch();
 		await this.#server.listen();
 		await this.#emit("info", "owner_started", { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch });
+		if (dispatchReconciliation) {
+			await this.#emit(
+				dispatchReconciliation.severity,
+				dispatchReconciliation.kind,
+				dispatchReconciliation.evidence,
+			);
+		}
 		if (this.#opts.transport.onEventFrame) {
 			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(frame => this.#handleFrame(frame));
 		}
 		return { ownerId: this.ownerId, socketPath: this.#socketPath, leaseEpoch: this.#leaseEpoch };
+	}
+
+	#nowIso(): string {
+		return new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+	}
+
+	#recoveryFence(state: SessionState): string | null {
+		return dispatchFenceReason(state);
+	}
+
+	async #persistPendingDispatch(
+		clientRef: string,
+		mutate: (state: SessionState, pending: DispatchIntent) => void,
+	): Promise<SessionState> {
+		return await this.#withLifecycleMutation(async () => {
+			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+			if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+			const pending = state.pendingDispatch;
+			if (!pending || pending.clientRef !== clientRef) throw new Error("dispatch-intent-lost");
+			mutate(state, pending);
+			state.updatedAt = this.#nowIso();
+			await this.#framePersistence.writeSessionState(this.#opts.root, state);
+			return state;
+		});
+	}
+
+	async #markDispatchUnresolved(clientRef: string): Promise<SessionState> {
+		return await this.#persistPendingDispatch(clientRef, state => {
+			if (!isTerminal(state.lifecycle)) state.lifecycle = "blocked";
+			state.blockers = addBlockers(state.blockers, [DISPATCH_UNKNOWN_BLOCKER]);
+		});
+	}
+
+	async #reconcilePendingDispatch(): Promise<{
+		severity: Severity;
+		kind: string;
+		evidence: Record<string, unknown>;
+	} | null> {
+		const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+		const pending = state?.pendingDispatch;
+		if (!pending) return null;
+		const unresolved = async (reason: string, extra: Record<string, unknown> = {}) => {
+			await this.#persistPendingDispatch(pending.clientRef, current => {
+				if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
+				current.blockers = addBlockers(current.blockers, [DISPATCH_UNKNOWN_BLOCKER]);
+			});
+			return {
+				severity: "critical" as const,
+				kind: "dispatch_reconcile_unresolved",
+				evidence: { reason, clientRef: pending.clientRef, ...extra },
+			};
+		};
+		if (pending.targetSessionId !== this.#opts.sessionId) {
+			await this.#persistPendingDispatch(pending.clientRef, current => {
+				if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
+				current.blockers = addBlockers(current.blockers, [DISPATCH_TARGET_BLOCKER, DISPATCH_UNKNOWN_BLOCKER]);
+			});
+			return {
+				severity: "critical",
+				kind: "dispatch_reconcile_unresolved",
+				evidence: {
+					reason: "target-mismatch",
+					clientRef: pending.clientRef,
+					targetSessionId: pending.targetSessionId,
+				},
+			};
+		}
+		if (this.#opts.transport.supportsPromptCorrelation?.() === false) {
+			return await unresolved("host-unsupported");
+		}
+		if (!this.#opts.transport.reconcilePrompt) {
+			return await unresolved("reconcile-unavailable");
+		}
+		let reconciled: PromptReconciliationResult;
+		try {
+			reconciled = await this.#opts.transport.reconcilePrompt(pending.clientRef);
+		} catch (error) {
+			return await unresolved("reconcile-query-failed", {
+				errorName: error instanceof Error ? error.name : "Error",
+			});
+		}
+		if (reconciled.status === "unsupported") return await unresolved("host-unsupported");
+		if (reconciled.status === "unknown") return await unresolved("host-outcome-unknown");
+		if (reconciled.status === "accepted" || reconciled.status === "in_flight") {
+			await this.#persistPendingDispatch(pending.clientRef, current => {
+				const target = current.pendingDispatch;
+				if (!target) return;
+				target.phase = "acknowledged";
+				target.commandId = reconciled.commandId;
+				if (reconciled.turnId !== undefined) target.turnId = reconciled.turnId;
+				target.updatedAt = this.#nowIso();
+				current.blockers = removeDispatchBlockers(current.blockers);
+				if (
+					current.lifecycle === "started" ||
+					current.lifecycle === "new" ||
+					(current.lifecycle === "blocked" && current.blockers.length === 0)
+				)
+					current.lifecycle = reconciled.status === "in_flight" ? "observing" : "submitted";
+			});
+			return {
+				severity: "info",
+				kind: "dispatch_reconciled",
+				evidence: {
+					status: reconciled.status,
+					clientRef: pending.clientRef,
+					commandId: reconciled.commandId,
+				},
+			};
+		}
+		if (reconciled.status === "terminal_ok") {
+			await this.#persistPendingDispatch(pending.clientRef, current => {
+				delete current.pendingDispatch;
+				current.blockers = removeDispatchBlockers(current.blockers);
+				if (!isTerminal(current.lifecycle) && current.lifecycle !== "finalizing") current.lifecycle = "finalizing";
+			});
+			return {
+				severity: "info",
+				kind: "dispatch_reconciled",
+				evidence: {
+					status: "terminal_ok",
+					clientRef: pending.clientRef,
+					commandId: reconciled.commandId,
+					reconciledTerminal: true,
+				},
+			};
+		}
+		await this.#persistPendingDispatch(pending.clientRef, current => {
+			delete current.pendingDispatch;
+			current.blockers = addBlockers(removeDispatchBlockers(current.blockers), [PROMPT_FAILED_BLOCKER]);
+			if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
+		});
+		return {
+			severity: "critical",
+			kind: "dispatch_reconciled",
+			evidence: {
+				status: "failed",
+				clientRef: pending.clientRef,
+				commandId: reconciled.commandId,
+				...(reconciled.errorCode === undefined ? {} : { errorCode: reconciled.errorCode }),
+			},
+		};
 	}
 
 	async #loadState(): Promise<SessionState> {
@@ -317,11 +512,12 @@ export class RuntimeOwner {
 		const mapped = observeAgentWireFrame(frame);
 		if (!mapped) return;
 		if (mapped.semantic || (mapped.signal && !mapped.coalesceKey)) {
+			const commandId = ownerFrameCommandId(frame);
 			this.#framePump = this.#framePump
 				.then(async () => {
 					if (this.#framePumpFailure !== null) return;
 					await this.#flushCoalesced();
-					await this.#emitMapped(mapped);
+					await this.#emitMapped(mapped, commandId);
 				})
 				.catch(error => {
 					if (this.#framePumpFailure === null) this.#framePumpFailure = error;
@@ -344,10 +540,34 @@ export class RuntimeOwner {
 		await this.#emit("info", "rpc_activity", { coalescedFrames }, true);
 	}
 
-	async #emitMapped(mapped: AgentWireOwnerObservation): Promise<void> {
-		if (mapped.kind === "rpc_agent_completed") {
+	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: string | undefined): Promise<void> {
+		const isTerminalFrame = mapped.kind === "rpc_agent_completed" || mapped.kind === "rpc_agent_failed";
+		if (isTerminalFrame) {
 			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-			if (
+			if (state?.pendingDispatch) {
+				// An unrelated host run or an uncorrelated frame cannot settle the
+				// harness-owned command. Only its exact accepted commandId may.
+				if (typeof commandId !== "string" || commandId !== state.pendingDispatch.commandId) return;
+				await this.#withLifecycleMutation(async () => {
+					const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+					if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
+					delete current.pendingDispatch;
+					if (mapped.kind === "rpc_agent_completed") {
+						if (
+							current.lifecycle !== "completed" &&
+							current.lifecycle !== "retired" &&
+							current.lifecycle !== "finalizing"
+						)
+							current.lifecycle = "finalizing";
+					} else if (current.lifecycle !== "completed" && current.lifecycle !== "retired") {
+						current.lifecycle = "blocked";
+						current.blockers = addBlockers(current.blockers, [PROMPT_FAILED_BLOCKER]);
+					}
+					current.updatedAt = this.#nowIso();
+					await this.#framePersistence.writeSessionState(this.#opts.root, current);
+				});
+			} else if (
+				mapped.kind === "rpc_agent_completed" &&
 				state &&
 				state.lifecycle !== "completed" &&
 				state.lifecycle !== "retired" &&
@@ -413,6 +633,7 @@ export class RuntimeOwner {
 					blockers: [],
 				};
 		const submitGateReason = this.#eventSubmitGateReason(kind, evidence);
+		const recoveryFence = state ? this.#recoveryFence(state) : null;
 		const envelope: EventEnvelope = {
 			eventId: randomUUID(),
 			cursor: ++this.#cursor,
@@ -421,7 +642,10 @@ export class RuntimeOwner {
 			kind,
 			state: view,
 			evidence,
-			nextAllowedActions: nextAllowedActions(view.lifecycle, true, { submitUnavailableReason: submitGateReason }),
+			nextAllowedActions: nextAllowedActions(view.lifecycle, true, {
+				submitUnavailableReason: recoveryFence ?? submitGateReason,
+				recoveryFence,
+			}),
 			writer: { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch },
 		};
 		await (framePersistence ? this.#framePersistence.appendEvent : appendEvent)(
@@ -437,15 +661,22 @@ export class RuntimeOwner {
 		ok = true,
 		submitGateReason: string | null = null,
 	): PrimitiveResponse {
+		const recoveryFence = this.#recoveryFence(state);
 		return {
 			ok,
 			state: buildStateView(state, true),
 			evidence,
-			nextAllowedActions: nextAllowedActions(state.lifecycle, true, { submitUnavailableReason: submitGateReason }),
+			nextAllowedActions: nextAllowedActions(state.lifecycle, true, {
+				submitUnavailableReason: recoveryFence ?? submitGateReason,
+				recoveryFence,
+			}),
 		};
 	}
 
 	#submitGateReason(state: SessionState, rpcState: SessionStateSnapshot | null): string | null {
+		const recoveryFence = this.#recoveryFence(state);
+		if (recoveryFence) return recoveryFence;
+		if (this.#opts.transport.supportsPromptCorrelation?.() === false) return DISPATCH_UNSUPPORTED_REASON;
 		const rpcReason = rpcState
 			? rpcState.isStreaming || rpcState.steeringQueueDepth > 0 || rpcState.followupQueueDepth > 0
 				? "rpc-not-idle"
@@ -540,6 +771,7 @@ export class RuntimeOwner {
 			}
 			if (state.lifecycle === "completed") return { state, persisted: lifecycle === "completed" };
 			state.lifecycle = lifecycle;
+			if (lifecycle === "completed" || lifecycle === "retired") delete state.pendingDispatch;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
@@ -592,6 +824,17 @@ export class RuntimeOwner {
 				req.verb === "operate")
 		) {
 			return { ok: false, error: this.#retiring ? "owner_retiring" : "owner_stopping" };
+		}
+		if (
+			req.verb === "submit" ||
+			req.verb === "recover" ||
+			req.verb === "validate" ||
+			req.verb === "finalize" ||
+			req.verb === "operate"
+		) {
+			const state = await this.#loadState();
+			const fence = this.#recoveryFence(state);
+			if (fence) return this.#response(state, { accepted: false, submitted: false, reason: fence }, false, fence);
 		}
 		switch (req.verb) {
 			case "ping":
@@ -846,6 +1089,7 @@ export class RuntimeOwner {
 			workspace: state.handle.workspace,
 			branch: state.handle.branch ?? "",
 			transport: this.#opts.transport,
+			acceptPrompt: (transport, prompt, timeout) => this.#acceptPrompt(transport, prompt, timeout),
 			observe: () => this.#observeGit(),
 			finalizeChecks,
 			validationCommands: this.#validationCommands,
@@ -922,15 +1166,61 @@ export class RuntimeOwner {
 		return this.#response(persisted.state, { finalize: fin }, fin.completed);
 	}
 
+	async #acceptPrompt(
+		transport: HarnessSessionTransport,
+		prompt: string,
+		timeoutMs: number,
+	): Promise<AcceptanceResult> {
+		return await singleFlightAccept(transport, prompt, timeoutMs, {
+			beforeDispatch: async ({ clientRef, promptDigest }) => {
+				await this.#withLifecycleMutation(async () => {
+					const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+					if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+					const fence = this.#recoveryFence(state);
+					if (fence) throw new Error(fence);
+					if (isTerminal(state.lifecycle)) throw new Error(`lifecycle-terminal:${state.lifecycle}`);
+					const now = this.#nowIso();
+					state.pendingDispatch = {
+						clientRef,
+						targetSessionId: this.#opts.sessionId,
+						promptDigest,
+						phase: "intent",
+						createdAt: now,
+						updatedAt: now,
+					};
+					await this.#framePersistence.writeSessionState(this.#opts.root, state);
+				});
+			},
+			onAcknowledged: async ({ clientRef, commandId, turnId }) => {
+				await this.#persistPendingDispatch(clientRef, (state, pending) => {
+					pending.phase = "acknowledged";
+					pending.commandId = commandId;
+					if (turnId !== undefined) pending.turnId = turnId;
+					pending.updatedAt = this.#nowIso();
+					if (state.lifecycle === "started" || state.lifecycle === "new") state.lifecycle = "submitted";
+				});
+			},
+		});
+	}
+
 	async #submit(input: Record<string, unknown>): Promise<PrimitiveResponse> {
 		const prompt = typeof input.prompt === "string" ? input.prompt : "";
-		const state = await this.#loadState();
+		let state = await this.#loadState();
 		if (!prompt) {
 			return this.#response(
 				state,
 				{ accepted: false, submitted: false, reason: "empty-prompt" },
 				false,
 				"empty-prompt",
+			);
+		}
+		const recoveryFence = this.#recoveryFence(state);
+		if (recoveryFence) {
+			return this.#response(
+				state,
+				{ accepted: false, submitted: false, reason: recoveryFence },
+				false,
+				recoveryFence,
 			);
 		}
 		const lifecycleGate = submitUnavailableReason(state.lifecycle, true);
@@ -942,19 +1232,81 @@ export class RuntimeOwner {
 				lifecycleGate,
 			);
 		}
-		const result = await singleFlightAccept(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs);
+		if (this.#opts.transport.supportsPromptCorrelation?.() === false) {
+			await this.#emit("warn", "prompt_not_accepted", { reason: DISPATCH_UNSUPPORTED_REASON });
+			return this.#response(
+				state,
+				{ accepted: false, submitted: false, reason: DISPATCH_UNSUPPORTED_REASON },
+				false,
+				DISPATCH_UNSUPPORTED_REASON,
+			);
+		}
+		let result: AcceptanceResult;
+		try {
+			result = await this.#acceptPrompt(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs);
+		} catch (error) {
+			const latest = await this.#loadState();
+			if (latest.pendingDispatch) {
+				const clientRef = latest.pendingDispatch.clientRef;
+				await this.#markDispatchUnresolved(clientRef);
+				state = await this.#loadState();
+				await this.#emit("critical", "dispatch_reconcile_unresolved", {
+					reason: "dispatch-send-failed",
+					clientRef,
+					errorName: error instanceof Error ? error.name : "Error",
+				});
+				return this.#response(
+					state,
+					{ accepted: false, submitted: false, reason: DISPATCH_UNKNOWN_BLOCKER },
+					false,
+					DISPATCH_UNKNOWN_BLOCKER,
+				);
+			}
+			throw error;
+		}
 		if (result.accepted) {
-			state.lifecycle = "observing";
-			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
-			await writeSessionState(this.#opts.root, state);
+			state = await this.#withLifecycleMutation(async () => {
+				const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+				if (!current) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+				if (
+					current.lifecycle !== "completed" &&
+					current.lifecycle !== "retired" &&
+					current.lifecycle !== "finalizing"
+				) {
+					current.lifecycle = "observing";
+					current.updatedAt = this.#nowIso();
+					await this.#framePersistence.writeSessionState(this.#opts.root, current);
+				}
+				return current;
+			});
 			await this.#emit("info", "prompt_accepted", {
 				reason: result.reason,
 				agentStartCursor: result.agentStartCursor,
+				...(result.commandId === null ? {} : { commandId: result.commandId }),
 			});
 		} else {
-			await this.#emit("warn", "prompt_not_accepted", { reason: result.reason });
+			state = await this.#loadState();
+			if (state.pendingDispatch && result.reason !== "no-agent-start-within-timeout") {
+				const clientRef = state.pendingDispatch.clientRef;
+				await this.#markDispatchUnresolved(clientRef);
+				state = await this.#loadState();
+				await this.#emit("critical", "dispatch_reconcile_unresolved", {
+					reason: result.reason,
+					clientRef,
+				});
+			}
+			await this.#emit("warn", "prompt_not_accepted", {
+				reason: result.reason,
+				...(result.commandId === null ? {} : { commandId: result.commandId }),
+			});
 		}
-		const submitGateReason = result.accepted ? null : result.reason === "pre-state-not-idle" ? "rpc-not-idle" : null;
+		const submitGateReason = result.accepted
+			? null
+			: result.reason === "pre-state-not-idle"
+				? "rpc-not-idle"
+				: result.reason === DISPATCH_UNSUPPORTED_REASON || this.#recoveryFence(state) !== null
+					? (this.#recoveryFence(state) ?? result.reason)
+					: null;
 		return this.#response(
 			state,
 			{

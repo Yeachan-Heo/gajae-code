@@ -2,8 +2,14 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { readSdkSessionEndpoint, SdkClient } from "../sdk/client";
 import { classifyEndpoint } from "../sdk/client/liveness";
+import { PROMPT_CLIENT_REF_MAX_LENGTH, TURN_PROMPT_CORRELATION_CAPABILITY } from "../sdk/prompt-status";
 import { isHarnessLoopbackEndpointUrl } from "./harness-endpoint-url";
-import type { HarnessSessionTransport, SessionStateSnapshot } from "./session-transport";
+import type {
+	HarnessSessionTransport,
+	PromptReconciliationResult,
+	SendPromptOptions,
+	SessionStateSnapshot,
+} from "./session-transport";
 
 const DISCOVERY_TIMEOUT_MS = 10_000;
 const DISCOVERY_POLL_MS = 50;
@@ -12,7 +18,7 @@ const KILL_VERIFY_MS = 1_000;
 
 export class HarnessSdkTransportError extends Error {
 	constructor(
-		readonly code: "endpoint_unavailable" | "invalid_response",
+		readonly code: "endpoint_unavailable" | "invalid_response" | "unsupported_host",
 		message: string,
 		readonly cause?: unknown,
 	) {
@@ -142,7 +148,7 @@ function replayEvents(value: unknown): Record<string, unknown>[] {
 	return response.events.map(event => record(event, "SDK event replay response contained a malformed event."));
 }
 
-function acceptedPrompt(value: unknown): string {
+function acceptedPrompt(value: unknown, expectedClientRef: string): { commandId: string; turnId?: string } {
 	const response = record(value, "SDK control response was not an object.");
 	if (response.type !== "control_response" || response.ok !== true || typeof response.id !== "string")
 		invalidResponse("SDK control response had an invalid envelope.");
@@ -150,7 +156,77 @@ function acceptedPrompt(value: unknown): string {
 	// Only a literal accepted:true acknowledges the prompt; false, missing, or
 	// any non-boolean value is a contract violation, never a silent acceptance.
 	if (result.accepted !== true) invalidResponse("SDK control response did not accept the prompt.");
-	return stringAt(result, "commandId", "SDK control response was missing commandId.");
+	const commandId = stringAt(result, "commandId", "SDK control response was missing commandId.");
+	if (result.clientRef !== expectedClientRef)
+		invalidResponse("SDK control response did not echo the submitted clientRef.");
+	const turnId =
+		result.turnId === undefined
+			? undefined
+			: stringAt(result, "turnId", "SDK control response had an invalid turnId.");
+	return { commandId, ...(turnId === undefined ? {} : { turnId }) };
+}
+
+function promptReconciliation(value: unknown, expectedClientRef: string): PromptReconciliationResult {
+	const response = record(value, "SDK turn.result response was not an object.");
+	if (response.type !== "query_response" || response.ok !== true || typeof response.id !== "string")
+		invalidResponse("SDK turn.result response had an invalid envelope.");
+	const result = record(response.result, "SDK turn.result response was missing a result.");
+	if (result.status === "unknown") return { status: "unknown" };
+	if (
+		result.status !== "accepted" &&
+		result.status !== "in_flight" &&
+		result.status !== "terminal_ok" &&
+		result.status !== "failed"
+	)
+		invalidResponse("SDK turn.result response had an invalid status.");
+	if (result.clientRef !== undefined && result.clientRef !== expectedClientRef)
+		invalidResponse("SDK turn.result response returned a different clientRef.");
+	const commandId = stringAt(result, "commandId", "SDK turn.result response was missing commandId.");
+	const turnId =
+		result.turnId === undefined
+			? undefined
+			: stringAt(result, "turnId", "SDK turn.result response had an invalid turnId.");
+	const error =
+		result.error && typeof result.error === "object" && !Array.isArray(result.error)
+			? (result.error as Record<string, unknown>)
+			: undefined;
+	const errorCode = typeof error?.code === "string" && error.code.length > 0 ? error.code : undefined;
+	return {
+		status: result.status,
+		commandId,
+		...(turnId === undefined ? {} : { turnId }),
+		...(errorCode === undefined ? {} : { errorCode }),
+	};
+}
+
+function wireEventInfo(frame: Record<string, unknown>): { eventType?: string; commandId?: string } {
+	const payload = frame.payload;
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {};
+	const recordPayload = payload as Record<string, unknown>;
+	const nested =
+		recordPayload.event && typeof recordPayload.event === "object" && !Array.isArray(recordPayload.event)
+			? (recordPayload.event as Record<string, unknown>)
+			: undefined;
+	const event = nested ?? recordPayload;
+	const eventType =
+		typeof recordPayload.event_type === "string"
+			? recordPayload.event_type
+			: typeof event.type === "string"
+				? event.type
+				: typeof recordPayload.kind === "string"
+					? recordPayload.kind
+					: typeof frame.kind === "string"
+						? frame.kind
+						: undefined;
+	const commandId =
+		typeof event.commandId === "string"
+			? event.commandId
+			: typeof recordPayload.commandId === "string"
+				? recordPayload.commandId
+				: typeof frame.commandId === "string"
+					? frame.commandId
+					: undefined;
+	return { eventType, commandId };
 }
 
 function sdkEventToAgentWire(frame: Record<string, unknown>): Record<string, unknown> {
@@ -235,12 +311,32 @@ export async function createSdkSessionTransport(
 	let lastFrameAt: string | null = null;
 	let live = true;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
-	client.onFrame(frame => {
-		if (frame.type === "hello" || frame.type === "server_hello") return;
-		cursor += 1;
-		lastFrameAt = new Date().toISOString();
+	const starts: Array<{ cursor: number; commandId?: string }> = [];
+	let correlationUnsupportedReason: string | null = null;
+	const supportsPromptCorrelation = (): boolean => {
+		const candidate = client as unknown as { hasHostCapability?: unknown };
+		return (
+			typeof candidate.hasHostCapability === "function" &&
+			candidate.hasHostCapability(TURN_PROMPT_CORRELATION_CAPABILITY) === true
+		);
+	};
+	const deliver = (frame: Record<string, unknown>): void => {
+		const info = wireEventInfo(frame);
+		if (info.eventType === "agent_start") {
+			starts.push({ cursor, commandId: info.commandId });
+			while (starts.length > 256) starts.shift();
+		}
 		const normalized = sdkEventToAgentWire(frame);
 		for (const listener of frames) listener(normalized);
+	};
+	client.onFrame(frame => {
+		if (frame.type === "hello" || frame.type === "server_hello") {
+			if (!supportsPromptCorrelation()) correlationUnsupportedReason = "hello-capability-absent";
+			return;
+		}
+		cursor += 1;
+		lastFrameAt = new Date().toISOString();
+		deliver(frame);
 	});
 	client.onReconnectFailed(() => {
 		live = false;
@@ -256,8 +352,7 @@ export async function createSdkSessionTransport(
 		for (const event of replayEvents(response)) {
 			cursor += 1;
 			lastFrameAt = new Date().toISOString();
-			const normalized = sdkEventToAgentWire(event);
-			for (const listener of frames) listener(normalized);
+			deliver(event);
 		}
 	};
 	try {
@@ -279,33 +374,56 @@ export async function createSdkSessionTransport(
 	}
 
 	return {
+		supportsPromptCorrelation,
 		async getState(): Promise<SessionStateSnapshot> {
 			const [metadata, context] = await Promise.all([client.query("session.metadata"), client.query("context.get")]);
 			metadataItem(metadata);
 			return contextItem(context);
 		},
-		async sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }> {
+		async sendPrompt(prompt: string, options?: SendPromptOptions) {
+			if (!supportsPromptCorrelation()) {
+				throw new HarnessSdkTransportError(
+					"unsupported_host",
+					`SDK host does not advertise ${TURN_PROMPT_CORRELATION_CAPABILITY}` +
+						(correlationUnsupportedReason === null ? "." : ` (${correlationUnsupportedReason}).`),
+				);
+			}
+			const clientRef = options?.clientRef ?? randomUUID();
+			if (clientRef.length === 0 || clientRef.length > PROMPT_CLIENT_REF_MAX_LENGTH) {
+				throw new HarnessSdkTransportError(
+					"invalid_response",
+					"Harness prompt clientRef must be a non-empty string of at most 128 characters.",
+				);
+			}
+			const accepted = acceptedPrompt(await client.control("turn.prompt", { text: prompt, clientRef }), clientRef);
 			return {
-				commandId: acceptedPrompt(
-					await client.control("turn.prompt", { text: prompt }, { idempotencyKey: randomUUID() }),
-				),
+				commandId: accepted.commandId,
+				...(accepted.turnId === undefined ? {} : { turnId: accepted.turnId }),
+				clientRef,
 				ack: true,
 			};
 		},
+		async reconcilePrompt(clientRef: string): Promise<PromptReconciliationResult> {
+			if (!supportsPromptCorrelation()) return { status: "unsupported" };
+			return promptReconciliation(await client.query("turn.result", { kind: "prompt", clientRef }), clientRef);
+		},
 		eventCursor: () => cursor,
-		async waitForAgentStart(afterCursor: number, timeout: number): Promise<{ cursor: number } | null> {
+		async waitForAgentStart(
+			afterCursor: number,
+			timeout: number,
+			commandId: string,
+		): Promise<{ cursor: number } | null> {
+			if (typeof commandId !== "string" || commandId.length === 0) return null;
+			const matchingStart = () => starts.find(start => start.cursor > afterCursor && start.commandId === commandId);
+			const early = matchingStart();
+			if (early) return { cursor: early.cursor };
 			return await new Promise(resolve => {
-				const listener = (frame: Record<string, unknown>): void => {
-					const payload = frame.payload;
-					const event =
-						payload && typeof payload === "object" && !Array.isArray(payload)
-							? (payload as Record<string, unknown>)
-							: {};
-					if (cursor > afterCursor && event.event_type === "agent_start") {
-						clearTimeout(timer);
-						frames.delete(listener);
-						resolve({ cursor });
-					}
+				const listener = (): void => {
+					const start = matchingStart();
+					if (!start) return;
+					clearTimeout(timer);
+					frames.delete(listener);
+					resolve({ cursor: start.cursor });
 				};
 				frames.add(listener);
 				const timer = setTimeout(() => {

@@ -19,7 +19,7 @@ import {
 	type VanishEvidence,
 	validateReceipt,
 } from "./receipts";
-import { type HarnessSessionTransport, singleFlightAccept } from "./session-transport";
+import { type AcceptanceResult, type HarnessSessionTransport, singleFlightAccept } from "./session-transport";
 import { writeReceiptImmutable } from "./storage";
 import {
 	DEFAULT_RETRY_BUDGET,
@@ -38,6 +38,8 @@ export interface OperateOptions {
 	transport: HarnessSessionTransport;
 	/** Factory used to recreate an SDK transport on restart recovery. Defaults to reusing `transport`. */
 	transportFactory?: () => HarnessSessionTransport;
+	/** Owner-supplied acceptance path that persists durable dispatch intent/acknowledgement. */
+	acceptPrompt?: (transport: HarnessSessionTransport, prompt: string, timeoutMs: number) => Promise<AcceptanceResult>;
 	/** Bounded observation provider (scripted in tests; real = git + SDK session state). */
 	observe: () => Promise<Observation>;
 	/** Real dirty-worktree preservation; injectable for tests. Defaults to git stash/diff capture. */
@@ -118,7 +120,7 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 	};
 
 	const submit = async (): Promise<boolean> => {
-		const acc = await singleFlightAccept(transport, goal, acceptanceTimeoutMs);
+		const acc = await (opts.acceptPrompt ?? singleFlightAccept)(transport, goal, acceptanceTimeoutMs);
 		await emit(acc.accepted ? "info" : "warn", acc.accepted ? "prompt_accepted" : "prompt_not_accepted", {
 			reason: acc.reason,
 		});

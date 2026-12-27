@@ -35,6 +35,18 @@
 
 export const PROMPT_CLIENT_REF_MAX_LENGTH = 128;
 
+/**
+ * Minimum host contract required by harness prompt dispatch:
+ * - `turn.prompt` accepts `clientRef` and returns `accepted: true` with the host-generated
+ *   `commandId` (never assumed equal to `clientRef`) and echoed `clientRef`;
+ * - live `agent_start`/`agent_end` frames for the invocation carry that `commandId`; and
+ * - `turn.result` with `{ kind: "prompt", clientRef }` reports the durable prompt record so
+ *   a replacement harness owner can reconcile after owner loss.
+ *
+ * Harness dispatch rejects a host that does not advertise this capability before sending.
+ */
+export const TURN_PROMPT_CORRELATION_CAPABILITY = "turn_prompt_correlation_v1";
+
 export interface TurnPromptImageInput {
 	data: string;
 	mimeType?: string;

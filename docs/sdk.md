@@ -696,6 +696,30 @@ alias that injects the same `kind`. Kind-scoped indexes mean prompt and skill `c
 values never collide. Skill records use the same capacity and retention limits, but an
 active skill record at restart settles with `error.code = process_restart`.
 
+### Harness prompt correlation contract
+
+The harness control plane requires the host capability `turn_prompt_correlation_v1` in the SDK hello
+`capabilities` list before dispatching a prompt. A compatible host must provide the minimum contract:
+
+- `turn.prompt` accepts `clientRef` and returns `{ accepted: true, commandId, turnId?, clientRef }`.
+  `clientRef` is the harness-chosen idempotency identity; `commandId` is host-assigned and is never
+  assumed equal to `clientRef`.
+- Live `agent_start` (and terminal) lifecycle frames for that invocation carry the accepted
+  `commandId`. An uncorrelated host-originated turn or a start frame without that exact `commandId`
+  never counts as platform acceptance, including when the prompt ACK succeeded.
+- `turn.result` with `{ kind: "prompt", clientRef }` returns the durable host prompt record
+  (`accepted`, `in_flight`, `terminal_ok`, `failed`, or `unknown`) so a replacement harness owner can
+  reconcile after owner loss.
+
+Before sending, the owner persists a dispatch intent containing only the target session, `clientRef`,
+and prompt digest (never prompt text). The host `commandId` is written durably only after the ACK.
+If the owner terminates after host execution but before that write, or the host returns an `unknown`
+result, the replacement owner refuses a second dispatch and records an unresolved
+`dispatch-outcome-unknown` blocker instead of retrying work whose first execution cannot be proven or
+fabricating completion. Busy preflight rejects before intent persistence and remains retryable with
+zero sends. Hosts without the capability are rejected before dispatch when capability evidence is
+available.
+
 ### Correlated steer acknowledgement (Q31)
 
 `turn.steer` accepts an optional `clientRef` (trimmed, non-empty, at most 128
