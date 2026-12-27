@@ -768,7 +768,7 @@ describe.if(supported)("enforce refusals (5a)", () => {
 				settings: { get: () => undefined, getAgentDir },
 				showHookSelector: async () => fork,
 				showStatus: (message: string) => statuses.push(message),
-				resetIrcSidebarSession: () => {},
+				resetIrcSession: () => {},
 				resetAssistantTextPresentation: () => {},
 				updateEditorBorderColor: () => {},
 				rebuildInitialMessages: () => {},
@@ -1185,30 +1185,36 @@ describe.if(supported)("turn start re-attempts the current session's claim", () 
 	it("observe: a turn never waits on a stalled lock; the re-attempt runs beside it and claims once the lock recovers", async () => {
 		const place = await workspace();
 		const { id, file } = await committed(place);
-		const STALL_MS = 1_500;
-		const stall = { on: true };
-		SessionOwnershipTestHooks.lockBackend = {
-			tryAcquire: async (sidecar, timeoutMs) => {
-				if (!stall.on) return tryAcquireFileLock(sidecar, timeoutMs);
-				await Bun.sleep(STALL_MS);
-				return { status: FileLockAcquireStatus.TimedOut, code: "timed_out" };
-			},
-			probe: probeFileLock,
-		};
+		SessionOwnershipTestHooks.lockBackend = stallingLocks({ on: true });
 		const manager = keep(await SessionManager.open(file, place.destination));
 		const claims = sessionClaimSetOf(manager);
 		expect(await claims.settled()).toBe("none");
 		const failOpen = sessionOwnershipCounters().fail_open;
 		const { session, turns } = await turnSession(manager);
 
+		// The retry must actually start, and the turn must finish before we let it time out.
+		const entered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		SessionOwnershipTestHooks.lockBackend = {
+			tryAcquire: async () => {
+				entered.resolve();
+				await gate.promise;
+				return { status: FileLockAcquireStatus.TimedOut, code: "timed_out" };
+			},
+			probe: probeFileLock,
+		};
 		setSystemTime(Date.now() + RECLAIM_BACKOFF_BASE_MS + 1);
-		const started = performance.now();
-		await session.prompt("beside a stall");
-		expect(performance.now() - started).toBeLessThan(STALL_MS - 500);
-		expect(turns()).toBe(1);
+		try {
+			const started = performance.now();
+			await Promise.all([session.prompt("beside a stall"), entered.promise]);
+			expect(performance.now() - started).toBeLessThan(1_000);
+			expect(turns()).toBe(1);
+		} finally {
+			gate.resolve();
+		}
 		expect(await claims.settled()).toBe("none");
 		expect(sessionOwnershipCounters().fail_open).toBe(failOpen);
-		stall.on = false;
+		SessionOwnershipTestHooks.lockBackend = stallingLocks({ on: false });
 		setSystemTime(Date.now() + 2 * RECLAIM_BACKOFF_BASE_MS + 1);
 		await session.prompt("after the stall");
 		expect([turns(), await claims.settled(), await ownedHere(id)]).toEqual([2, "claimed", true]);
@@ -1982,7 +1988,7 @@ async function resumeOwnFile(session: AgentSession, manager: SessionManager, fil
 			showStatus: (message: string) => {
 				status = message;
 			},
-			resetIrcSidebarSession: () => {},
+			resetIrcSession: () => {},
 			resetAssistantTextPresentation: () => {},
 			updateEditorBorderColor: () => {},
 			rebuildInitialMessages: () => {},

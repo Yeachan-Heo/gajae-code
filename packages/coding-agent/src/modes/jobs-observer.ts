@@ -75,6 +75,8 @@ export interface CronJobView {
 export interface JobsSnapshot {
 	monitors: MonitorJobView[];
 	crons: CronJobView[];
+	/** Full owner-scoped retained async work, including ordinary and delivered jobs. */
+	jobs?: AsyncJobSnapshotEntry[];
 	/** Backgrounded work and undeliverable terminal work that must stay visible. */
 	foldedJobs?: FoldedJobView[];
 	/** Scalar dead-letter evidence retained for diagnostics and red-drill-in. */
@@ -88,6 +90,7 @@ export interface JobsSnapshot {
 export const EMPTY_JOBS_SNAPSHOT: JobsSnapshot = {
 	monitors: [],
 	crons: [],
+	jobs: [],
 	foldedJobs: [],
 	deadLettered: [],
 	activeMonitorCount: 0,
@@ -269,15 +272,16 @@ export class JobsObserver {
 				firing: snapshot.firing,
 			}))
 			.sort((a, b) => b.createdAt - a.createdAt);
-		const hasRunningFoldedJob = foldedJobs.some(job => job.status === "running");
+		const hasRunningJob = asyncSnapshot.jobs.some(job => job.status === "running");
 		const worstState: JobsWorstState = this.#failedUnacknowledged
 			? "failed"
-			: activeMonitors.length > 0 || crons.length > 0 || hasRunningFoldedJob
+			: activeMonitors.length > 0 || crons.length > 0 || hasRunningJob
 				? "running"
 				: "none";
 		this.#snapshot = {
 			monitors,
 			crons,
+			jobs: asyncSnapshot.jobs.map(entry => ({ ...entry })),
 			foldedJobs,
 			deadLettered: asyncSnapshot.deadLettered.map(entry => ({ ...entry })),
 			activeMonitorCount: activeMonitors.length,
