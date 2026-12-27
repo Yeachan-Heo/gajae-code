@@ -74,6 +74,7 @@ import {
 } from "../utils/openai-responses-video";
 import { isLoopbackHostname } from "../utils/parse-bind";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { resolveReservedToolNames } from "../utils/provider-session-helpers";
 import { callWithCopilotModelRetry } from "../utils/retry";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
@@ -1072,15 +1073,8 @@ function isForcedOpenAIResponsesToolChoice(choice: unknown): boolean {
  * it — trading a loud 400 for a silent unresolvable call. Dropping leaves the
  * agent in the same state as any provider that simply has no web search.
  */
-const PROVIDER_RESERVED_TOOL_NAMES: Record<string, readonly string[]> = {
-	"opencode-go": ["web_search"],
-	"opencode-zen": ["web_search"],
-};
+export { resolveReservedToolNames };
 
-/** @internal Exported for tests. */
-export function resolveReservedToolNames(model: Model<"openai-responses">): readonly string[] {
-	return model.compat?.reservedToolNames ?? PROVIDER_RESERVED_TOOL_NAMES[model.provider] ?? [];
-}
 /** @internal Exported for tests. */
 export function convertTools(tools: Tool[], strictMode: boolean, model: Model<"openai-responses">): OpenAITool[] {
 	const allowFreeform = supportsFreeformApplyPatch(model);
