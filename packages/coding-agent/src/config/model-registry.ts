@@ -4167,7 +4167,7 @@ export class ModelRegistry {
 	 * file. Wait only for existing dispatches, never for the commit queued behind us.
 	 * Pending commits refuse new leases; disposal also releases every dispatch.
 	 */
-	#pendingCommitDispatchDrain(): Promise<void[]> | undefined {
+	#pendingCommitDispatchDrain(): Promise<unknown> | undefined {
 		if (!this.hasPendingSavedModelCommit() || !this.#modelDispatchLeases.size) return undefined;
 		return Promise.all([...this.#modelDispatchLeases].map(lease => lease.promise));
 	}
