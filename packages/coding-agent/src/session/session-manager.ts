@@ -179,6 +179,14 @@ import {
 	sweepResidentCacheRoot,
 } from "./blob-store";
 import {
+	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
+	type BoundedLineScanFailure,
+	createBoundedLineChunkConsumer,
+	decodeBoundedJsonLine,
+	hasStrictSessionSchema,
+	normalizeConfiguredModelChainEntry,
+} from "./internal/bounded-transcript";
+import {
 	deleteManagedSessionCandidate,
 	isRecoverableOwnerOnlyModeDrift,
 	type ManagedCandidateWriteAuthority,
@@ -209,6 +217,7 @@ import {
 	managedDirectoryRoot,
 	mayCleanManagedTreeStaging,
 	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 	retainManagedDirectoryAuthority,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
@@ -449,9 +458,10 @@ type ResidentBlobMissingPolicy = "throw" | "placeholder";
 
 const MAX_STAGED_ATTEMPT_ID_LENGTH = 128;
 
-function assertSafeStagedAttemptId(attemptId: string): void {
+function assertStagedSessionInputs(attemptId: string, storage: SessionStorage): void {
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) || attemptId.length > MAX_STAGED_ATTEMPT_ID_LENGTH)
 		throw new Error("Unsafe artifact attempt id");
+	if (!(storage instanceof FileSessionStorage)) throw new Error("Staged sessions require FileSessionStorage");
 }
 
 const ATTEMPT_REMAP_STRUCTURAL_KEYS = new Set(["id", "parentId", "timestamp"]);
@@ -1499,11 +1509,8 @@ function tailRecordKindForEntry(entry: SessionEntry): TailRecordKind {
 	}
 }
 
-/**
- * Bounded first-open transcript scan limits. The eager authoritative path handles
- * anything outside these bounds; the bounded path only ever fails closed to it.
- */
-export const BOUNDED_FIRST_OPEN_MAX_LINE_BYTES = 8 * 1024 * 1024;
+export { BOUNDED_FIRST_OPEN_MAX_LINE_BYTES };
+
 const FORK_PATCH_OVERLAY_BUDGET_BYTES = 8 * 1024 * 1024;
 const COLD_ID_HASH_CAPACITY = 1_250_003;
 const COLD_ID_HASH_BYTES = COLD_ID_HASH_CAPACITY * 3;
@@ -1756,25 +1763,6 @@ interface BoundedFirstOpenDiscovery {
 	indexDigest: string;
 }
 
-type BoundedLineScanFailure = "read_failed" | "oversized_line" | "unterminated" | "aborted";
-
-/**
- * Stream a JSONL transcript in bounded 64 KiB range reads without materializing
- * the whole file or building an entry graph. `visit(lineStart, lineBytes)` is
- * invoked for every newline-terminated line with its exact absolute byte offset
- * and exact bytes including the trailing "\n"; returning `false` aborts with
- * `"aborted"`. Returns a failure reason when the file is not exactly
- * newline-terminated, any line exceeds `BOUNDED_FIRST_OPEN_MAX_LINE_BYTES`, or a
- * range read fails — the caller then fails closed to the eager authoritative
- * path. Returns `undefined` only after every byte was consumed as a complete
- * newline-terminated line.
- */
-const boundedJsonLineDecoder = new TextDecoder("utf-8", { fatal: true });
-function decodeBoundedJsonLine(lineBytes: Uint8Array): string {
-	const length = lineBytes.at(-1) === 0x0a ? lineBytes.byteLength - 1 : lineBytes.byteLength;
-	return boundedJsonLineDecoder.decode(lineBytes.subarray(0, length));
-}
-
 function bytesStartWith(bytes: Uint8Array, prefix: Uint8Array): boolean {
 	if (bytes.byteLength < prefix.byteLength) return false;
 	for (let index = 0; index < prefix.byteLength; index++) if (bytes[index] !== prefix[index]) return false;
@@ -1808,57 +1796,6 @@ function updateBoundedTranscriptHash(
 	}
 	state.hashedOffset = lineStart + lineBytes.byteLength;
 	return true;
-}
-
-function createBoundedLineChunkConsumer(visit: (lineStart: number, lineBytes: Uint8Array) => boolean | undefined): {
-	consume(chunk: Buffer, chunkStart: number): BoundedLineScanFailure | undefined;
-	hasLargePendingLine(): boolean;
-	finish(includeUnterminated?: boolean): BoundedLineScanFailure | undefined;
-} {
-	let pendingChunks: Buffer[] = [];
-	let pendingBytes = 0;
-	let pendingStart = 0;
-	return {
-		consume(chunk, chunkStart) {
-			let consumed = 0;
-			for (;;) {
-				const newline = chunk.indexOf(0x0a, consumed);
-				if (newline < 0) break;
-				const segment = chunk.subarray(consumed, newline + 1);
-				const lineStart = pendingChunks.length === 0 ? chunkStart + consumed : pendingStart;
-				const lineBytes = pendingBytes + segment.byteLength;
-				if (lineBytes > BOUNDED_FIRST_OPEN_MAX_LINE_BYTES) return "oversized_line";
-				let line = segment;
-				if (pendingChunks.length > 0) {
-					pendingChunks.push(segment);
-					line = Buffer.concat(pendingChunks, lineBytes);
-				}
-				pendingChunks = [];
-				pendingBytes = 0;
-				if (visit(lineStart, line) === false) return "aborted";
-				consumed = newline + 1;
-			}
-			if (consumed < chunk.byteLength) {
-				if (pendingChunks.length === 0) pendingStart = chunkStart + consumed;
-				const remainder = chunk.subarray(consumed);
-				pendingBytes += remainder.byteLength;
-				if (pendingBytes > BOUNDED_FIRST_OPEN_MAX_LINE_BYTES) return "oversized_line";
-				pendingChunks.push(remainder);
-			}
-			return undefined;
-		},
-		hasLargePendingLine() {
-			return pendingBytes >= 256 * 1024;
-		},
-		finish(includeUnterminated = false) {
-			if (pendingBytes === 0) return undefined;
-			if (!includeUnterminated) return "unterminated";
-			const line = Buffer.concat(pendingChunks, pendingBytes);
-			pendingChunks = [];
-			pendingBytes = 0;
-			return visit(pendingStart, line) === false ? "aborted" : undefined;
-		},
-	};
 }
 
 function createReusableBoundedLineChunkConsumer(
@@ -2753,7 +2690,10 @@ function isDiskFull(error: unknown): boolean {
 }
 
 /** Whether two transcript identities name the same file state. */
-function sameSessionStorageStat(left: SessionStorageStat, right: SessionStorageStat): boolean {
+function sameSessionStorageStat(
+	left: SessionStorageStat | ManagedFileIdentity,
+	right: SessionStorageStat | ManagedFileIdentity,
+): boolean {
 	return (
 		left.dev === right.dev &&
 		left.ino === right.ino &&
@@ -3516,31 +3456,6 @@ function canonicalizeThroughExistingAncestor(target: string): string {
 /** Native entry typing over the shared stored-record parser. */
 export function parseSessionEntries(content: string): FileEntry[] {
 	return parseStoredSessionEntries<FileEntry>(content);
-}
-
-function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredModelChain | undefined {
-	if (!entry || typeof entry !== "object") return undefined;
-	const candidate = entry as Partial<ConfiguredModelChainEntry>;
-	if (typeof candidate.role !== "string" || candidate.role.length === 0) return undefined;
-	if (candidate.cleared === true) {
-		return {
-			role: candidate.role,
-			entries: [],
-			origin: typeof candidate.origin === "string" ? candidate.origin : "session",
-			explicitHead: candidate.explicitHead === true,
-			cleared: true,
-		};
-	}
-	if (!Array.isArray(candidate.entries)) return undefined;
-	const entries = candidate.entries.filter((model): model is string => typeof model === "string" && model.length > 0);
-	if (entries.length === 0) return undefined;
-	return {
-		role: candidate.role,
-		entries,
-		origin: typeof candidate.origin === "string" ? candidate.origin : "session",
-		...(typeof candidate.identity === "string" ? { identity: candidate.identity } : {}),
-		explicitHead: candidate.explicitHead === true,
-	};
 }
 
 export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
@@ -4926,119 +4841,6 @@ function resumeReadFailure(error: unknown, storage: SessionStorage, path: string
 		}
 	}
 	return { kind: "error", reason: missing ? "missing" : "read-failed" };
-}
-
-function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
-	for (const entry of entries) {
-		const value = entry as unknown as Record<string, unknown>;
-		if (typeof value.type !== "string") return false;
-		if (value.type === "session") {
-			if (typeof value.id !== "string" || typeof value.cwd !== "string" || typeof value.timestamp !== "string")
-				return false;
-			continue;
-		}
-		if (
-			typeof value.id !== "string" ||
-			(value.parentId !== null && typeof value.parentId !== "string") ||
-			typeof value.timestamp !== "string"
-		) {
-			return false;
-		}
-		switch (value.type) {
-			case "message": {
-				if (typeof value.message !== "object" || value.message === null) return false;
-				const message = value.message as Record<string, unknown>;
-				if (typeof message.role !== "string") return false;
-				break;
-			}
-			case "model_change":
-				if (
-					typeof value.model !== "string" &&
-					!(typeof value.provider === "string" && typeof value.modelId === "string")
-				)
-					return false;
-				break;
-			case "configured_model_chain":
-				if (!normalizeConfiguredModelChainEntry(value)) return false;
-				break;
-			case "compaction":
-				if (
-					typeof value.summary !== "string" ||
-					typeof value.firstKeptEntryId !== "string" ||
-					typeof value.tokensBefore !== "number"
-				)
-					return false;
-				break;
-			case "branch_summary":
-				if (typeof value.fromId !== "string" || typeof value.summary !== "string") return false;
-				break;
-			case "custom":
-				if (typeof value.customType !== "string") return false;
-				break;
-			case "custom_message":
-				if (
-					typeof value.customType !== "string" ||
-					(typeof value.content !== "string" && !Array.isArray(value.content)) ||
-					typeof value.display !== "boolean"
-				)
-					return false;
-				break;
-			case "label":
-				if (typeof value.targetId !== "string" || (value.label !== undefined && typeof value.label !== "string"))
-					return false;
-				break;
-			case "ttsr_injection":
-				if (!Array.isArray(value.injectedRules) || !value.injectedRules.every(rule => typeof rule === "string"))
-					return false;
-				break;
-			case "mcp_tool_selection":
-				if (
-					!Array.isArray(value.selectedToolNames) ||
-					!value.selectedToolNames.every(name => typeof name === "string") ||
-					(value.selectedDiscoveredBuiltinToolNames !== undefined &&
-						(!Array.isArray(value.selectedDiscoveredBuiltinToolNames) ||
-							!value.selectedDiscoveredBuiltinToolNames.every(name => typeof name === "string"))) ||
-					(value.mutationCorrelationId !== undefined && typeof value.mutationCorrelationId !== "string")
-				)
-					return false;
-				break;
-			case "discovered_builtin_tool_selection":
-				if (
-					!Array.isArray(value.selectedToolNames) ||
-					!value.selectedToolNames.every(name => typeof name === "string") ||
-					(value.mutationCorrelationId !== undefined && typeof value.mutationCorrelationId !== "string")
-				)
-					return false;
-				break;
-			case "session_init":
-				if (
-					typeof value.systemPrompt !== "string" ||
-					typeof value.task !== "string" ||
-					!Array.isArray(value.tools) ||
-					!value.tools.every(tool => typeof tool === "string")
-				)
-					return false;
-				break;
-			case "mode_change":
-				if (typeof value.mode !== "string") return false;
-				break;
-			case "thinking_level_change":
-				if (
-					value.thinkingLevel !== undefined &&
-					value.thinkingLevel !== null &&
-					typeof value.thinkingLevel !== "string"
-				)
-					return false;
-				if (value.operatorIntent !== undefined && typeof value.operatorIntent !== "boolean") return false;
-				break;
-			case "service_tier_change":
-				if (value.serviceTier !== null && typeof value.serviceTier !== "string") return false;
-				break;
-			default:
-				return false;
-		}
-	}
-	return true;
 }
 
 function inspectResumeSessionFile(
@@ -9216,8 +9018,9 @@ export class SessionManager {
 				preservedUnproven?: boolean;
 		  }
 		| undefined;
-	#stagedArtifactParent: ArtifactManager | null = null;
-	#stagedCommitArtifactParent: ArtifactManager | null = null;
+	#stagedArtifactOwner?: { parent: ArtifactManager; attempt: ArtifactManager };
+	#stagedCommitArtifacts: { parent: ArtifactManager; attempt: ArtifactManager } | undefined;
+	#stagedCommitInProgress = false;
 	#preparedNewSessionCleanupInProgress = false;
 	/** Active cold-sidecar runtime (retirement + lazy resolution). Undefined when disabled. */
 	#sidecarRuntime: SessionMemorySidecarRuntime | undefined = undefined;
@@ -11792,7 +11595,7 @@ export class SessionManager {
 	 * missing-file and empty-transcript outcomes of `#initSessionFile`. Callers refuse a
 	 * staged rollback candidate before calling.
 	 */
-	async #initializeFreshTranscriptAt(resolvedSessionFile: string): Promise<void> {
+	async #initializeFreshTranscriptAt(resolvedSessionFile: string, exclusiveStaging = false): Promise<void> {
 		const fresh = this.#freshSessionState(undefined, resolvedSessionFile);
 		const prepared = this.#prepareFreshSessionTransition(fresh, "memory-fallback");
 		this.#applyFreshSessionMetadata(fresh);
@@ -11801,7 +11604,33 @@ export class SessionManager {
 		// Before the breadcrumb, the first write: a factory's claim refuses here in enforce.
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(fresh.sessionId);
 		this.#writeTerminalBreadcrumb(resolvedSessionFile);
-		await this.#rewriteFile();
+		if (exclusiveStaging) {
+			const store = this.#stagedPublication?.managedStagingStore;
+			const name = path.basename(resolvedSessionFile);
+			const bytes = Buffer.from(
+				`${JSON.stringify(prepareEntryForPersistenceSync(fresh.header, this.#blobStore))}\n`,
+			);
+			this.#ownershipClaims.checkWrite("open create");
+			SessionManagerTestHooks.beforeStrictMissingCheck?.(resolvedSessionFile, this.#storage);
+			const created = store
+				? store.publishNewFileSync(name, bytes)
+				: publishManagedFileNoReplaceSync(resolvedSessionFile, bytes);
+			const published = store ? store.readExpected(name) : captureManagedFileNoFollow(resolvedSessionFile);
+			if (!published || !sameManagedTranscript(published.identity, created) || !published.bytes.equals(bytes))
+				throw new Error("staged_session_identity_changed");
+			if (store) this.#managedPersistExpectedIdentity = published.identity;
+			else
+				this.#rememberPlainTranscriptStat(
+					resolvedSessionFile,
+					plainTranscriptStatFromIdentity(published.identity),
+					published.identity.sha256,
+				);
+			if (store) this.#publishCommitMarkerFromCurrentTranscriptSync();
+			if (this.#effectiveSessionMemoryMode() !== "off") {
+				this.#buildDisposableSidecars(this.#fileEntries);
+				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
+			}
+		} else await this.#rewriteFile();
 		this.#flushed = true;
 		this.#ensuredOnDisk = true;
 	}
@@ -20899,7 +20728,7 @@ export class SessionManager {
 		this.#assertArtifactOpen();
 		if (this.#adoptedArtifactManager !== manager) this.#artifactLifecycle = Symbol("artifact-adoption");
 		this.#adoptedArtifactManager = manager;
-		if (parent) this.#stagedArtifactParent = parent;
+		if (parent) this.#stagedArtifactOwner ??= { parent, attempt: manager };
 	}
 
 	/** Release only the matching externally adopted manager. */
@@ -21040,7 +20869,7 @@ export class SessionManager {
 	/**
 	 * Allocate a new artifact path and ID for the current session.
 	 * Returns an empty object when the session is not persisted, or when its
-	 * artifacts live in a managed store, which never hands out a writable path.
+	 * artifacts live in a managed store or a staged attempt. Neither grants writable paths.
 	 * An ID is reserved only together with a path: callers write through the
 	 * path, so an ID alone would name an artifact that is never written.
 	 * Use `saveArtifact` or `captureArtifactPublication` to publish content.
@@ -21048,7 +20877,7 @@ export class SessionManager {
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const manager = this.#getOrCreateArtifactManager();
-		if (!manager || manager.getManagedStore()) return {};
+		if (!manager || manager.getManagedStore() || manager.getAttemptId() !== undefined) return {};
 		const token = this.#syncArtifactLifecycle();
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
@@ -21083,10 +20912,7 @@ export class SessionManager {
 		const published = truncated
 			? `${truncated.text}\n[artifact truncated after ${truncated.bytes} bytes; omitted at least ${contentBytes - truncated.bytes} bytes]\n`
 			: content;
-		const filename = `${id}.${toolType}.log`;
-		const store = manager.getManagedStore();
-		if (store) store.publishNoReplaceSync(filename, Buffer.from(published, "utf8"));
-		else publishManagedFileNoReplaceSync(path.join(manager.dir, filename), Buffer.from(published, "utf8"));
+		manager.publishAllocatedSync(id, toolType, Buffer.from(published, "utf8"));
 		return id;
 	}
 
@@ -25946,12 +25772,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Open a specific session file.
-	 * @param path Path to session file
-	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
-	 */
-	/**
 	 * Open an unpublished candidate transcript below the reserved staging directory.
+	 * Requires FileSessionStorage so appends target the same file as the staged header.
 	 * `filesystemScope` is set before the staged header is written; confinement
 	 * cannot be added once the candidate transcript exists. `cwd` is the candidate's
 	 * session root, which a confined candidate is confined to.
@@ -25962,12 +25784,12 @@ export class SessionManager {
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
+		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
-		assertSafeStagedAttemptId(attemptId);
+		assertStagedSessionInputs(attemptId, storage);
 
 		if (isStagedSessionPath(finalSessionFile)) throw new Error("Final session path cannot be staged");
-		const finalPath =
-			storage instanceof FileSessionStorage ? canonicalizeTrustedPath(finalSessionFile) : finalSessionFile;
+		const finalPath = canonicalizeTrustedPath(finalSessionFile);
 		const finalDestination = explicitDestination(path.dirname(finalPath));
 		const stagingDir = path.join(path.dirname(finalPath), SESSION_STAGING_DIRNAME);
 		await fs.promises.mkdir(stagingDir, { recursive: true, mode: 0o700 });
@@ -25994,26 +25816,12 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		if (fs.existsSync(stagedSessionFile)) throw new Error("Staged session attempt already exists");
-		try {
-			await manager.#initSessionFile(stagedSessionFile, true);
-			const parentArtifacts = new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
-			return manager;
-		} catch (error) {
-			try {
-				await manager.discardStaged();
-			} catch (cleanupError) {
-				throw new AggregateError(
-					[toError(error), toError(cleanupError)],
-					"Staged session open and cleanup both failed.",
-				);
-			}
-			throw error;
-		}
+		const parentArtifacts =
+			artifactParent ?? new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
+		return manager.#initializeStagedSession(parentArtifacts);
 	}
 
-	/** Managed-authority variant of {@link openStaged}. */
+	/** Managed-authority variant of {@link openStaged}; also requires FileSessionStorage. */
 	static async stagedNestedManaged(
 		finalSessionFile: string,
 		destination: SessionDestination,
@@ -26022,11 +25830,14 @@ export class SessionManager {
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
+		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
-		assertSafeStagedAttemptId(attemptId);
+		assertStagedSessionInputs(attemptId, storage);
 
 		if (destination.kind !== "managed" || !trustedSessionDestinations.has(destination))
 			throw new Error("Nested managed session authority is unavailable");
+		if (artifactParent && artifactParent.getManagedStore() !== store)
+			throw new Error("Artifact staging ownership mismatch");
 		if (isStagedSessionPath(finalSessionFile)) throw new Error("Final session path cannot be staged");
 		store.assertBound();
 		const finalPath = path.resolve(finalSessionFile);
@@ -26059,17 +25870,34 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		if (fs.existsSync(stagedSessionFile)) throw new Error("Staged session attempt already exists");
+		return manager.#initializeStagedSession(artifactParent ?? new ArtifactManager(store));
+	}
+
+	async #initializeStagedSession(parent: ArtifactManager): Promise<SessionManager> {
+		const staged = this.#stagedPublication!;
+		const assertTranscriptAbsent = (): void => {
+			staged.managedParentStore?.assertBound();
+			staged.managedStagingStore?.assertBound();
+			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
+				throw new Error("Staged session attempt already exists");
+		};
+		assertTranscriptAbsent();
+		const attempt = await parent.createAttemptStaging(staged.attemptId);
 		try {
-			await manager.#initSessionFile(stagedSessionFile, true);
-			const parentArtifacts = new ArtifactManager(store);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
-			store.assertBound();
-			return manager;
+			// Issuance reserves only the artifact root. A transcript that appeared while
+			// waiting belongs to another writer and must never enter discardStaged.
+			assertTranscriptAbsent();
+			await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
+			this.adoptArtifactManager(attempt, parent);
+			staged.managedParentStore?.assertBound();
+			return this;
 		} catch (error) {
 			try {
-				await manager.discardStaged();
+				// No successful handoff: never infer authority to delete a transcript
+				// from the fact that initialization started, even on a late error.
+				await attempt.discardAttemptStaging();
 			} catch (cleanupError) {
+				if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
 				throw new AggregateError(
 					[toError(error), toError(cleanupError)],
 					"Staged session open and cleanup both failed.",
@@ -26078,7 +25906,7 @@ export class SessionManager {
 			throw error;
 		}
 	}
-	/** Publish the candidate-owned staged transcript and artifacts at the real accept fence. */
+	/** Open a managed candidate with {@link stagedNestedManaged}; requires FileSessionStorage. */
 	static async openStagedNestedManaged(
 		finalSessionFile: string,
 		destination: SessionDestination,
@@ -26099,34 +25927,44 @@ export class SessionManager {
 		);
 	}
 
+	/** Publish the candidate-owned staged transcript and artifacts at the real accept fence. */
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
+		if (this.#stagedCommitInProgress) throw new Error("staged_commit_in_progress");
+		this.#stagedCommitInProgress = true;
+		try {
+			await this.#commitStaged(options);
+		} finally {
+			this.#stagedCommitInProgress = false;
+		}
+	}
+
+	async #commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged || staged.discarded) throw new Error("Staged session is unavailable");
+		if (!staged || staged.discarded || staged.preservedUnproven) throw new Error("Staged session is unavailable");
 		if (staged.committed) return;
 		staged.deferArtifactFinalize = options?.deferArtifactFinalize === true;
 		await this.flush();
 		await this.#closePersistWriter();
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
+		const stagedManager = this.#adoptedArtifactManager;
+		const parentArtifacts = this.#stagedArtifactOwner?.parent;
 		// Lifecycle invariant: while a staged publication is uncommitted, the session must
 		// carry exactly the attempt-rooted staging manager it opened with. openStaged,
 		// stagedNestedManaged, and openStagedSession all pre-adopt an attempt-rooted
 		// manager, so an adopted manager that is absent or foreign means a second root
 		// replaced the first — orphaning the original from commit/discard cleanup.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId)
+		if (
+			!stagedManager ||
+			stagedManager !== this.#stagedArtifactOwner?.attempt ||
+			!parentArtifacts?.ownsAttemptStaging(stagedManager, staged.attemptId)
+		)
 			throw new Error("Staged session artifact root does not match the staged attempt.");
-		const parentArtifacts =
-			this.#stagedArtifactParent ??
-			new ArtifactManager(
-				staged.finalSessionFile.endsWith(".jsonl") ? staged.finalSessionFile.slice(0, -6) : staged.finalSessionFile,
-			);
-		this.#stagedCommitArtifactParent = parentArtifacts;
+		let artifactsPublished = false;
 		let published = false;
 		try {
-			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-					beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-				});
-			}
+			await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+				beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+			});
+			artifactsPublished = true;
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
 				const relative = path.posix.join(SESSION_STAGING_DIRNAME, stagedName);
@@ -26160,10 +25998,11 @@ export class SessionManager {
 			this.#artifactManager = parentArtifacts;
 			this.#artifactManagerSessionFile = staged.finalSessionFile;
 			this.#adoptedArtifactManager = parentArtifacts;
+			this.#stagedCommitArtifacts = { parent: parentArtifacts, attempt: stagedManager };
 			staged.committed = true;
 			if (!staged.deferArtifactFinalize) {
 				writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
-				parentArtifacts.finalizeLastAttemptCommit(staged.attemptId);
+				parentArtifacts.finalizeLastAttemptCommit(stagedManager);
 			}
 		} catch (error) {
 			const cleanupErrors: Error[] = [];
@@ -26204,7 +26043,7 @@ export class SessionManager {
 				}
 			}
 			try {
-				await parentArtifacts.rollbackLastAttemptCommit(staged.attemptId);
+				if (artifactsPublished) await parentArtifacts.rollbackLastAttemptCommit(stagedManager);
 			} catch (cleanupError) {
 				cleanupErrors.push(toError(cleanupError));
 			}
@@ -26223,7 +26062,8 @@ export class SessionManager {
 	finalizeStagedCommit(): void {
 		const staged = this.#stagedPublication;
 		if (!staged?.committed || !staged.deferArtifactFinalize) return;
-		this.#stagedCommitArtifactParent?.finalizeLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
 		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 		staged.deferArtifactFinalize = false;
 	}
@@ -26242,8 +26082,8 @@ export class SessionManager {
 				current.identity.dev === staged.publishedFinalSnapshot.identity.dev &&
 				current.identity.ino === staged.publishedFinalSnapshot.identity.ino
 			) {
-				if (this.#stagedCommitArtifactParent) {
-					const removed = await this.#stagedCommitArtifactParent.removeNamedBestEffort(
+				if (this.#stagedCommitArtifacts) {
+					const removed = await this.#stagedCommitArtifacts.parent.removeNamedBestEffort(
 						path.basename(staged.finalSessionFile),
 					);
 					if (!removed) throw new Error("staged_final_cleanup_failed");
@@ -26254,7 +26094,8 @@ export class SessionManager {
 			if (current?.equals(staged.publishedFinalBytes))
 				await fs.promises.rm(staged.finalSessionFile, { force: true });
 		}
-		await this.#stagedCommitArtifactParent?.rollbackLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
 		staged.discarded = true;
 		staged.deferArtifactFinalize = false;
@@ -26284,7 +26125,13 @@ export class SessionManager {
 		const cleanupErrors: Error[] = [];
 		// Same strict single-root invariant as commitStaged: an absent or foreign adopted
 		// manager means the publication's own attempt root was replaced or released.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId) {
+		const stagedManager = this.#adoptedArtifactManager;
+		const owner = this.#stagedArtifactOwner;
+		const owned =
+			stagedManager &&
+			owner?.attempt === stagedManager &&
+			owner.parent.ownsAttemptStaging(stagedManager, staged.attemptId);
+		if (!owned) {
 			cleanupErrors.push(new Error("Staged session artifact root does not match the staged attempt."));
 		}
 		const captureCleanupError = (error: unknown): void => {
@@ -26300,37 +26147,43 @@ export class SessionManager {
 		const currentTranscript = staged.managedStagingStore?.readExpected(stagedName);
 		if (currentTranscript) this.#assertDiscardTranscriptAllowed(currentTranscript.bytes);
 
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
-		if (stagedManager?.getAttemptId() === staged.attemptId) {
+		if (owned && stagedManager) {
 			try {
 				await stagedManager.discardAttemptStaging();
 			} catch (error) {
 				captureCleanupError(error);
 			}
 		}
-		if (staged.managedParentStore) {
-			const stagedName = path.basename(staged.stagedSessionFile);
-			try {
-				const stagingStore = staged.managedStagingStore;
-				if (stagingStore) {
-					const expected = stagingStore.readExpected(stagedName);
-					if (expected) stagingStore.removeExpected(stagedName, expected);
-				}
-			} catch (error) {
-				captureCleanupError(error);
-			}
-			// The directory is shared by concurrent attempts. Neither a new name nor a
-			// protocol-looking suffix grants authority to remove a sibling's recovery files.
-		} else {
-			try {
-				await fs.promises.rm(staged.stagedSessionFile, { force: true });
-			} catch (error) {
-				captureCleanupError(error);
-			}
+		try {
+			this.#removeIssuedTranscript();
+		} catch (error) {
+			captureCleanupError(error);
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
 	}
+	#removeIssuedTranscript(): void {
+		const staged = this.#stagedPublication!;
+		const file = staged.stagedSessionFile;
+		const store = staged.managedStagingStore;
+		if (!store && !fs.lstatSync(file, { throwIfNoEntry: false })) return;
+		const current = store ? store.readExpected(path.basename(file)) : captureManagedFileNoFollow(file);
+		if (!current) return;
+		// Reuse the last successful write's baseline, never the current name alone.
+		const plain = this.#plainKnownTranscriptStat;
+		const expected = store
+			? this.#managedPersistExpectedIdentity
+			: plain?.sessionFile === path.resolve(file)
+				? plain.stat
+				: undefined;
+		if (!expected || !sameSessionStorageStat(current.identity, expected))
+			throw new Error("staged_session_identity_changed");
+		const digest = store ? this.#managedPersistExpectedIdentity?.sha256 : plain?.sha256;
+		if (digest && current.identity.sha256 !== digest) throw new Error("staged_session_identity_changed");
+		if (store) store.removeExpected(path.basename(file), current);
+		else removePublishedFileExpected(file, current.identity);
+	}
+
 	async commitStagedNestedManaged(): Promise<void> {
 		return this.commitStaged();
 	}

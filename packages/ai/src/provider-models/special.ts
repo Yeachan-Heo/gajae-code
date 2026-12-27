@@ -3,7 +3,13 @@ import { once, sanitizeText } from "@gajae-code/utils";
 
 import type { ModelManagerOptions } from "../model-manager";
 import { buildZCodeSourceHeaders, resolveGlmZcodeAnthropicBaseUrl } from "../providers/anthropic";
-import { fetchKiroApiModels, fetchKiroOAuthModels, isKiroApiKey, kiroApiStaticModels } from "../providers/kiro-api-key";
+import {
+	fetchKiroApiModels,
+	fetchKiroOAuthModels,
+	isKiroApiKey,
+	kiroApiStaticModels,
+	kiroOAuthStaticModels,
+} from "../providers/kiro-api-key";
 import { fetchOpenCodexModels, OPENCODEX_MODEL_CACHE_TTL_MS } from "../providers/openai-opencodex-responses";
 import type { Model } from "../types";
 import { fetchCodexModels } from "../utils/discovery/codex";
@@ -258,7 +264,7 @@ export function kiroModelManagerOptions(
 				}
 			: oauth
 				? {
-						staticModels: kiroApiStaticModels(),
+						staticModels: kiroOAuthStaticModels(),
 						fetchDynamicModels: () => fetchKiroOAuthModels(oauth.accessToken, oauth.profileArn),
 					}
 				: undefined),
