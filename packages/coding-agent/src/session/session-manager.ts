@@ -7554,6 +7554,12 @@ function boundEditSnapshotFieldsForEntry(entry: FileEntry): FileEntry {
 	return { ...entry, message: { ...(message as object), details: bounded } } as FileEntry;
 }
 
+// One operation can publish multiple records. Once any reaches the live store,
+// a subsequent preparation failure cannot rule out a partial publication.
+interface TranscriptWriteAttempt {
+	handedOff: boolean;
+}
+
 class NdjsonFileWriter {
 	#writer: SessionStorageWriter;
 	#closed = false;
@@ -7634,11 +7640,12 @@ class NdjsonFileWriter {
 	 * queue. Use only when no concurrent async write is in flight (the session-manager
 	 * persist path enforces this via `#flushed`/`#needsFullRewriteOnNextPersist`).
 	 */
-	writeSync(entry: FileEntry | SessionPatchRecord): void {
+	writeSync(entry: FileEntry | SessionPatchRecord, attempt?: TranscriptWriteAttempt): void {
 		if (this.#closed || this.#closing) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
 		const line = `${JSON.stringify(entry)}\n`;
 		try {
+			if (attempt) attempt.handedOff = true;
 			this.#writer.writeLineSync(line);
 		} catch (err) {
 			throw this.#recordError(err);
@@ -8972,7 +8979,10 @@ export class SessionManager {
 	#persistWriter: NdjsonFileWriter | undefined;
 	#persistWriterPath: string | undefined;
 	#persistChain: Promise<void> = Promise.resolve();
-	#persistError: Error | undefined;
+	#persistFailure: { error: Error; handedOff: boolean } | undefined;
+	get #persistError(): Error | undefined {
+		return this.#persistFailure?.error;
+	}
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
 	/** Observer for persistence errors; returning false declines the error so the notice latch stays open. */
@@ -10342,7 +10352,7 @@ export class SessionManager {
 	#applyFreshSessionMetadata(state: FreshSessionState): void {
 		if (state.adoptsLifecycleId) this.#lifecycleIdAdopted = true;
 		this.#persistChain = Promise.resolve();
-		this.#persistError = undefined;
+		this.#persistFailure = undefined;
 		this.#closeRetryOriginError = undefined;
 		this.#persistErrorReported = false;
 		this.#bindSessionId(state.sessionId);
@@ -11957,7 +11967,7 @@ export class SessionManager {
 						installedGeneration = this.#artifactLifecycle;
 						installedSessionId = this.#sessionId;
 						installedSessionFile = this.#sessionFile;
-						this.#persistError = undefined;
+						this.#persistFailure = undefined;
 						this.#closeRetryOriginError = undefined;
 						this.#persistErrorReported = false;
 						if (!options?.deferEphemeralArtifactRetirement) this.#retireEphemeralArtifacts();
@@ -12102,7 +12112,7 @@ export class SessionManager {
 				this.#artifactManagerSessionFile = null;
 				this.#artifactLifecycle = Symbol("session-artifact-adoption");
 				this.#commitResidentTextStoreTransition(prepared);
-				this.#persistError = undefined;
+				this.#persistFailure = undefined;
 				this.#closeRetryOriginError = undefined;
 				this.#persistErrorReported = false;
 				entries.length = 0;
@@ -12138,7 +12148,7 @@ export class SessionManager {
 			const previous = {
 				lifecycleIdAdopted: this.#lifecycleIdAdopted,
 				persistChain: this.#persistChain,
-				persistError: this.#persistError,
+				persistFailure: this.#persistFailure,
 				closeRetryOriginError: this.#closeRetryOriginError,
 				persistErrorReported: this.#persistErrorReported,
 				sessionId: this.#sessionId,
@@ -12167,7 +12177,7 @@ export class SessionManager {
 				managedTransition?.rollback();
 				this.#lifecycleIdAdopted = previous.lifecycleIdAdopted;
 				this.#persistChain = previous.persistChain;
-				this.#persistError = previous.persistError;
+				this.#persistFailure = previous.persistFailure;
 				this.#closeRetryOriginError = previous.closeRetryOriginError;
 				this.#persistErrorReported = previous.persistErrorReported;
 				this.#bindSessionId(previous.sessionId);
@@ -12655,7 +12665,7 @@ export class SessionManager {
 		if (!this.#lifecycleIdAdopted && stage.sessionId === lifecyclePreallocatedSessionId())
 			this.#lifecycleIdAdopted = true;
 		this.#persistChain = Promise.resolve();
-		this.#persistError = undefined;
+		this.#persistFailure = undefined;
 		this.#closeRetryOriginError = undefined;
 		this.#persistErrorReported = false;
 		this.#bindSessionId(stage.sessionId);
@@ -12933,7 +12943,7 @@ export class SessionManager {
 
 		await this.#closePersistWriter();
 		this.#persistChain = Promise.resolve();
-		this.#persistError = undefined;
+		this.#persistFailure = undefined;
 		this.#closeRetryOriginError = undefined;
 		this.#persistErrorReported = false;
 		let forkArtifactPublication: ForkArtifactPublication | undefined;
@@ -13937,7 +13947,7 @@ export class SessionManager {
 				throw error;
 			}
 			this.#persistChain = Promise.resolve();
-			this.#persistError = undefined;
+			this.#persistFailure = undefined;
 			this.#closeRetryOriginError = undefined;
 			this.#persistErrorReported = false;
 
@@ -14265,7 +14275,7 @@ export class SessionManager {
 			residentTransition?.dispose();
 			await this.#closePersistWriter().catch(() => {});
 			this.#persistChain = Promise.resolve();
-			this.#persistError = undefined;
+			this.#persistFailure = undefined;
 			this.#closeRetryOriginError = undefined;
 			this.#persistErrorReported = false;
 			if (rollbackManagedMove) {
@@ -14468,6 +14478,11 @@ export class SessionManager {
 		return this.#persistError;
 	}
 
+	/** @internal Whether the first latched failure could follow a transcript mutation. */
+	hasUncertainTranscriptWrite(): boolean {
+		return this.#persistFailure?.handedOff === true && this.getLatchedPersistenceFailure() !== undefined;
+	}
+
 	/** Ownership loss remains observable even when an agent event listener aborts the turn. */
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
@@ -14582,7 +14597,7 @@ export class SessionManager {
 		// baseline; keep the stat fence and let the next repair hash the current own bytes.
 		this.#rememberPlainTranscriptStat(sessionFile, stat);
 	}
-	#recordPersistError(err: unknown): Error {
+	#recordPersistError(err: unknown, handedOff = true): Error {
 		const normalized = toError(err);
 		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
 		// so nothing latches and the next write is judged on its own.
@@ -14597,7 +14612,7 @@ export class SessionManager {
 				this.#sessionFile ?? "",
 				"identity_unavailable",
 			);
-			if (!this.#persistError) this.#persistError = unavailable;
+			this.#persistFailure ??= { error: unavailable, handedOff };
 			if (!this.#persistErrorReported) {
 				this.#persistErrorReported = true;
 				logger.error("Session persistence error.", {
@@ -14705,7 +14720,7 @@ export class SessionManager {
 			this.#flushed = false;
 			return normalized;
 		}
-		if (!this.#persistError) this.#persistError = normalized;
+		this.#persistFailure ??= { error: normalized, handedOff };
 		if (!this.#persistErrorReported) {
 			this.#persistErrorReported = true;
 			logger.error("Session persistence error.", {
@@ -14722,21 +14737,22 @@ export class SessionManager {
 		const closeRetryOriginError = this.#closeRetryOriginError;
 		this.#closeRetryOriginError = undefined;
 		if (closeRetryOriginError && this.#persistError === closeRetryOriginError) {
-			this.#persistError = undefined;
+			this.#persistFailure = undefined;
 			this.#persistErrorReported = false;
 		}
 	}
 
 	#queuePersistTask(
-		task: () => Promise<void>,
+		task: (write: TranscriptWriteAttempt) => Promise<void>,
 		options?: { ignoreError?: boolean; shouldRecordError?: () => boolean },
 	): Promise<void> {
+		const write = { handedOff: false };
 		const next = this.#persistChain.then(async () => {
 			if (this.#persistError && !options?.ignoreError) throw this.#persistError;
-			await task();
+			await task(write);
 		});
 		this.#persistChain = next.catch(err => {
-			if (options?.shouldRecordError?.() !== false) this.#recordPersistError(err);
+			if (options?.shouldRecordError?.() !== false) this.#recordPersistError(err, write.handedOff);
 		});
 		return next;
 	}
@@ -14860,7 +14876,7 @@ export class SessionManager {
 					this.#closeRetryOriginError = closeError;
 					// Record the error immediately so the identity check in close() will pass
 					// when the retry succeeds, even if toError() is called again later.
-					if (!this.#persistError) this.#persistError = closeError;
+					this.#persistFailure ??= { error: closeError, handedOff: true };
 				}
 				throw error;
 			}
@@ -14880,7 +14896,8 @@ export class SessionManager {
 
 	async #closePersistWriter(): Promise<void> {
 		await this.#queuePersistTask(
-			async () => {
+			async write => {
+				write.handedOff = true;
 				await this.#closePersistWriterInternal();
 			},
 			{ ignoreError: true },
@@ -18778,7 +18795,7 @@ export class SessionManager {
 		}
 	}
 
-	#writeEntriesAtomicallySync(entries: FileEntry[]): void {
+	#writeEntriesAtomicallySync(entries: FileEntry[], write?: TranscriptWriteAttempt): void {
 		// Preparation can yield while strict disposal gives up publication and releases ownership.
 		if (this.#terminalRewriteError) throw this.#terminalRewriteError;
 		this.#assertPersistedHeaderScope(entries);
@@ -18793,6 +18810,7 @@ export class SessionManager {
 				const bytes = Buffer.from(`${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`, "utf8");
 				const store = this.#managedTranscriptStore(sessionFile);
 				const relativePath = path.basename(sessionFile);
+				if (write) write.handedOff = true;
 				try {
 					if (this.#managedPersistExpectedIdentity) {
 						try {
@@ -18866,6 +18884,7 @@ export class SessionManager {
 						for (const entry of entries) staged.writeLine(Buffer.from(JSON.stringify(entry), "utf8"));
 						staged.fsync();
 						staged.closeSync();
+						if (write) write.handedOff = true;
 						staged.publishNoReplace();
 					} catch (err) {
 						try {
@@ -18890,6 +18909,7 @@ export class SessionManager {
 						// outside this lock namespace changes the destination identity and is refused.
 						if (!this.#storage.replaceExactSync)
 							throw new SessionTranscriptRepairUnavailableError(sessionFile, "identity_unavailable");
+						if (write) write.handedOff = true;
 						if (!this.#storage.replaceExactSync(tempPath, sessionFile, repairLock.expectation))
 							throw new SessionTranscriptChangedError(sessionFile);
 						try {
@@ -18899,6 +18919,7 @@ export class SessionManager {
 						}
 						tempConsumed = true;
 					} else {
+						if (write) write.handedOff = true;
 						const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
 						if (replacement.kind === "restored_previous") throw replacement.error;
 						tempConsumed = true;
@@ -19097,7 +19118,11 @@ export class SessionManager {
 		}
 	}
 
-	async #rewriteFileContents(options?: { check?: () => void; start?: () => void }): Promise<void> {
+	async #rewriteFileContents(options?: {
+		check?: () => void;
+		start?: () => void;
+		write?: TranscriptWriteAttempt;
+	}): Promise<void> {
 		if (!this.persist || !this.#sessionFile) return;
 		// Bounded freshness loop: prepare whole-session bytes, then enter the
 		// non-yielding fence with a live-token check. A revision change discards the
@@ -19124,7 +19149,7 @@ export class SessionManager {
 					this.#refreshManagedTranscriptRelocation();
 					if (!this.#persistenceInputTokenMatches(token)) return false;
 					options?.start?.();
-					this.#writeEntriesAtomicallySync(entries);
+					this.#writeEntriesAtomicallySync(entries, options?.write);
 					return true;
 				});
 			}
@@ -19147,12 +19172,12 @@ export class SessionManager {
 	}
 
 	async #rewriteFile(): Promise<void> {
-		await this.#queuePersistTask(async () => {
-			await this.#rewriteFileContents();
+		await this.#queuePersistTask(async write => {
+			await this.#rewriteFileContents({ write });
 		});
 	}
 
-	#rewriteFileSync(): void {
+	#rewriteFileSync(write?: TranscriptWriteAttempt): void {
 		if (!this.persist || !this.#sessionFile) return;
 		this.#refreshManagedTranscriptRelocation();
 		this.#withSessionPersistenceFenceSync(() => {
@@ -19166,7 +19191,7 @@ export class SessionManager {
 				this.#fileEntries,
 				this.#residentBlobStores(),
 			).map(entry => prepareEntryForPersistenceSync(entry, this.#blobStore));
-			this.#writeEntriesAtomicallySync(entries);
+			this.#writeEntriesAtomicallySync(entries, write);
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
@@ -19661,13 +19686,13 @@ export class SessionManager {
 		if (this.#strictCloseAttempt && !this.#ownsCwdTransition() && !this.#cwdReaderCount) {
 			return this.#joinStrictClose(this.#strictCloseAttempt);
 		}
-		await this.#queuePersistTask(async () => {
+		await this.#queuePersistTask(async write => {
 			// Neither a deferred first message nor a pending migration alone requires publication.
 			if (
 				this.#strictResumeMutationPending ||
 				(this.#needsFullRewriteOnNextPersist === true && !this.#readOnlyResume)
 			) {
-				await this.#rewriteFileContents();
+				await this.#rewriteFileContents({ write });
 				if (this.#strictResumeMutationPending && this.#readOnlyResume && this.#sessionFile) {
 					writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
 					this.#readOnlyResume = false;
@@ -19675,6 +19700,7 @@ export class SessionManager {
 				this.#strictResumeMutationPending = false;
 			}
 			if (this.#persistWriter) {
+				write.handedOff = true;
 				await this.#persistWriter.flush();
 				await this.#persistWriter.fsync();
 			}
@@ -19844,10 +19870,11 @@ export class SessionManager {
 		const closeRetryOriginError = this.#closeRetryOriginError;
 		try {
 			await this.#queuePersistTask(
-				async () => {
+				async write => {
 					taskStarted = true;
 					let deferredDiskFullError: Error | undefined;
 					if (this.#persistWriter) {
+						write.handedOff = true;
 						deferredDiskFullError = await this.#closePersistWriterInternal({ returnStoredDiskFull: true });
 						this.#flushed = true;
 					}
@@ -19858,7 +19885,7 @@ export class SessionManager {
 						// A strictly resumed session owes this rewrite only once it has mutated, for
 						// example a write a full disk tore; repair it before releasing session state.
 						try {
-							await this.#rewriteFileContents();
+							await this.#rewriteFileContents({ write });
 						} catch (error) {
 							const repairError = toError(error);
 							if (deferredDiskFullError && repairError !== deferredDiskFullError) {
@@ -19886,7 +19913,7 @@ export class SessionManager {
 			) {
 				// Only the original certified writer-close failure becomes obsolete
 				// after closure. Lifecycle/publication errors must remain observable.
-				this.#persistError = undefined;
+				this.#persistFailure = undefined;
 				this.#persistErrorReported = false;
 				this.#closeRetryOriginError = undefined;
 			}
@@ -19899,7 +19926,7 @@ export class SessionManager {
 		}
 		const terminalError = closeError ?? this.#persistError ?? this.#abandonedPublicationError;
 		if (terminalError) throw terminalError;
-		this.#persistError = undefined;
+		this.#persistFailure = undefined;
 		this.#persistErrorReported = false;
 		this.#releaseResidentTextStore();
 		if (this.#preparedNewSessions.size === 0) this.#releaseOwnedManagedAuthority();
@@ -20004,7 +20031,7 @@ export class SessionManager {
 				{ cause: priorError ?? error },
 			);
 			this.#terminalRewriteError = failure;
-			this.#persistError = failure;
+			this.#persistFailure = { error: failure, handedOff: false };
 			const cleanupError = await this.#releaseStrictCloseResources();
 			this.#disposeSnapshotSidecarsBestEffort();
 			const errors = [failure];
@@ -20013,12 +20040,12 @@ export class SessionManager {
 				errors.push(new Error("Session cache cleanup did not complete"));
 			}
 			if (errors.length > 1) {
-				this.#persistError = new AggregateError(errors, failure.message);
-				this.#terminalRewriteError = this.#persistError;
+				this.#persistFailure.error = new AggregateError(errors, failure.message);
+				this.#terminalRewriteError = this.#persistFailure.error;
 			} else {
 				this.#releasedRewriteFailure = failure;
 			}
-			return { kind: "close_unknown", error: this.#persistError };
+			return { kind: "close_unknown", error: this.#persistFailure.error };
 		}
 		this.#strictWriterSettled = false;
 		return { kind: "close_failed_retryable", error: priorError ?? error };
@@ -20056,7 +20083,7 @@ export class SessionManager {
 			this.#plainDiskFullRepairPending = false;
 			this.#strictResumeMutationPending = false;
 			this.#managedPersistExpectedIdentity = undefined;
-			this.#persistError = undefined;
+			this.#persistFailure = undefined;
 			this.#closeRetryOriginError = undefined;
 			this.#persistErrorReported = false;
 		}
@@ -21779,7 +21806,10 @@ export class SessionManager {
 		}
 	}
 
-	#appendManagedRecordsSync(records: readonly (FileEntry | SessionPatchRecord)[]): void {
+	#appendManagedRecordsSync(
+		records: readonly (FileEntry | SessionPatchRecord)[],
+		write: TranscriptWriteAttempt,
+	): void {
 		this.#refreshManagedTranscriptRelocation();
 		if (!this.#sessionFile) throw new Error("Managed transcript path is unavailable");
 		this.#ownershipClaims.checkWrite("managed append");
@@ -21789,6 +21819,7 @@ export class SessionManager {
 			const relativePath = path.basename(sessionFile);
 			const bytes = Buffer.from(`${records.map(record => JSON.stringify(record)).join("\n")}\n`, "utf8");
 			let receipt: ManagedAppendReceipt;
+			write.handedOff = true;
 			try {
 				if (this.#managedPersistExpectedIdentity) {
 					try {
@@ -21833,7 +21864,7 @@ export class SessionManager {
 		try {
 			this.#refreshManagedTranscriptRelocation();
 		} catch (error) {
-			this.#recordPersistError(error);
+			this.#recordPersistError(error, false);
 			throw this.#persistError ?? toError(error);
 		}
 		if (!this.persist || !this.#sessionFile || !this.#storage.existsSync(this.#sessionFile)) {
@@ -21850,7 +21881,7 @@ export class SessionManager {
 			persistenceStarted = true;
 		};
 		const publication = this.#queuePersistTask(
-			async () => {
+			async write => {
 				if (onPersistenceCheck) await SessionManagerTestHooks.beforeTitlePatchPersistence?.();
 				for (let attempt = 0; attempt <= 2; attempt++) {
 					onPersistenceCheck?.();
@@ -21865,7 +21896,7 @@ export class SessionManager {
 						(header?.version ?? 1) < sessionVersionForScope(header?.filesystemScope)
 					) {
 						// A full rewrite records the whole header as committed (#writeEntriesAtomicallySync).
-						await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart });
+						await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart, write });
 						sessionFile = this.#sessionFile!;
 						if (publishResumeBreadcrumb) writeTerminalBreadcrumb(this.cwd, sessionFile);
 						this.#readOnlyResume = false;
@@ -21892,7 +21923,7 @@ export class SessionManager {
 						if (!this.#persistenceInputTokenMatches(token)) return false;
 						if (this.destination.kind === "managed") {
 							markPersistenceStart();
-							this.#appendManagedRecordsSync(persistedRecords);
+							this.#appendManagedRecordsSync(persistedRecords, write);
 							persisted = true;
 							return true;
 						}
@@ -21903,7 +21934,7 @@ export class SessionManager {
 						}
 						markPersistenceStart();
 						for (const persistedRecord of persistedRecords) {
-							writer.writeSync(persistedRecord);
+							writer.writeSync(persistedRecord, write);
 							this.#rememberPlainTranscriptAfterAppend(sessionFile, writer);
 						}
 						persisted = true;
@@ -21912,7 +21943,7 @@ export class SessionManager {
 					if (written) {
 						if (persisted) onCommitted?.();
 						if (rewriteRequired) {
-							await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart });
+							await this.#rewriteFileContents({ check: onPersistenceCheck, start: markPersistenceStart, write });
 							persisted = true;
 							sessionFile = this.#sessionFile!;
 						}
@@ -21947,7 +21978,7 @@ export class SessionManager {
 		try {
 			this.#refreshManagedTranscriptRelocation();
 		} catch (error) {
-			this.#recordPersistError(error);
+			this.#recordPersistError(error, false);
 			throw this.#persistError ?? toError(error);
 		}
 		const publishResumeBreadcrumb = this.#readOnlyResume;
@@ -21966,6 +21997,7 @@ export class SessionManager {
 			}
 		}
 
+		const write = { handedOff: false };
 		if (this.#needsFullRewriteOnNextPersist || !this.#flushed) {
 			// Cold path: rewrite the whole file atomically. Async — the writer is
 			// closed/reopened and every entry is re-prepared. Errors flow through
@@ -21973,11 +22005,11 @@ export class SessionManager {
 			// here to avoid an unhandled rejection when the persist dir races with
 			// test-level tempDir cleanup.
 			try {
-				this.#rewriteFileSync();
+				this.#rewriteFileSync(write);
 				if (publishResumeBreadcrumb) writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
 				this.#readOnlyResume = false;
 			} catch (err) {
-				this.#recordPersistError(err);
+				this.#recordPersistError(err, write.handedOff);
 				throw this.#persistError ?? toError(err);
 			}
 			return;
@@ -21998,7 +22030,7 @@ export class SessionManager {
 						new Map(),
 					);
 					const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
-					this.#appendManagedRecordsSync([persistedEntry]);
+					this.#appendManagedRecordsSync([persistedEntry], write);
 					persisted = true;
 					return;
 				}
@@ -22017,7 +22049,7 @@ export class SessionManager {
 					new Map(),
 				);
 				const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
-				writer.writeSync(persistedEntry);
+				writer.writeSync(persistedEntry, write);
 				if (this.#sessionFile) this.#rememberPlainTranscriptAfterAppend(this.#sessionFile, writer);
 				persisted = true;
 			});
@@ -22100,7 +22132,7 @@ export class SessionManager {
 				}
 				return;
 			}
-			this.#recordPersistError(err);
+			this.#recordPersistError(err, write.handedOff);
 			throw this.#persistError ?? toError(err);
 		}
 	}

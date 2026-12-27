@@ -62,6 +62,102 @@ test("reports the committed tail and the tail this session holds once another pr
 	expect(isEmbeddedWriteUncertain({ sessionManager: app })).toBe(false);
 });
 
+test.each([
+	"relocation",
+	"serialization",
+	"plain serialization",
+	"queued rewrite",
+])("does not report a latched %s failure before storage handoff as a possible write", async phase => {
+	const { cwd, destination } = await store();
+	const serializing = phase.endsWith("serialization");
+	const sessionManager = SessionManager.create(
+		cwd,
+		phase === "plain serialization" ? path.join(cwd, "sessions") : destination,
+	);
+	const session = { sessionManager };
+	const leaf = sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = Bun.file(sessionManager.getSessionFile()!);
+	const before = await file.text();
+	const failure = new Error("preparation failed");
+	const artifacts = sessionManager.getArtifactManager()!;
+	let relocating = false;
+	const unregister = serializing
+		? undefined
+		: sessionManager.registerManagedTranscriptRelocationResolver(() => {
+				if (relocating) throw failure;
+				return artifacts;
+			});
+	const append = vi.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedIdentitySync");
+	const replace = vi.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync");
+	try {
+		relocating = true;
+		if (phase === "queued rewrite") {
+			await expect(sessionManager.rewriteEntries()).rejects.toBe(failure);
+		} else if (serializing) {
+			expect(() =>
+				sessionManager.appendMessage({
+					role: "toolResult",
+					toolCallId: "call",
+					toolName: "example",
+					content: [],
+					details: { count: 1n },
+					isError: false,
+					timestamp: 2,
+				}),
+			).toThrow(/BigInt/i);
+		} else {
+			expect(() => sessionManager.appendMessage(user("not written"))).toThrow(failure.message);
+		}
+		const latched = sessionManager.getLatchedPersistenceFailure();
+		if (serializing) expect(latched).toBeInstanceOf(TypeError);
+		else expect(latched).toBe(failure);
+		unregister?.();
+		await expect(sessionManager.flush()).rejects.toBe(latched);
+		expect(append).not.toHaveBeenCalled();
+		expect(replace).not.toHaveBeenCalled();
+		expect(sessionManager.getLeafId()).toBe(leaf);
+		expect(await file.text()).toBe(before);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	} finally {
+		append.mockRestore();
+		replace.mockRestore();
+		unregister?.();
+		const latched = sessionManager.getLatchedPersistenceFailure();
+		if (latched) await expect(sessionManager.close()).rejects.toBe(latched);
+		else await sessionManager.close();
+	}
+});
+
+test("keeps an unconfirmed queued replacement uncertain across subsequent flushes", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const failure = new Error("replacement confirmation failed");
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const replace = prototype.replaceExpectedIdentitySync;
+	const spy = vi.spyOn(prototype, "replaceExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		replace.apply(this, args);
+		throw failure;
+	});
+	try {
+		await expect(sessionManager.rewriteEntries()).rejects.toBe(failure);
+		await expect(sessionManager.flush()).rejects.toBe(failure);
+		expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
+		expect(spy).toHaveBeenCalledTimes(1);
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(failure);
+	}
+});
+
 test("distinguishes a committed write with failed confirmation from a refused append", async () => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);

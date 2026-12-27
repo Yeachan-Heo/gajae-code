@@ -423,12 +423,11 @@ export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["
 
 /**
  * True once a write failed in a way that may still have taken effect. Reopen the transcript and
- * reconcile before retrying. Writes refused before touching the file are not latched, except for
- * the change by another process that `isEmbeddedAppendRefused` reports, so every other latched
- * failure is uncertain.
+ * reconcile before retrying. A preparation failure can disable later writes without ever
+ * reaching the store. Neither that nor an append identity refusal implies a possible write.
  */
 export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
-	return session.sessionManager.getLatchedPersistenceFailure() !== undefined && !isEmbeddedAppendRefused(session);
+	return session.sessionManager.hasUncertainTranscriptWrite() && !isEmbeddedAppendRefused(session);
 }
