@@ -137,7 +137,8 @@ describe("SDK harness prompt acceptance", () => {
 				emit = listener;
 			},
 			control: async () => {
-				emit(event("agent_start"));
+				emit({ type: "event", payload: { type: "agent_start", commandId: "command-id" } });
+				emit({ type: "event", payload: { type: "agent_start", commandId: "other-command" } });
 				emit(event("tool_execution_start"));
 				emit(event("agent_end"));
 				return responses.control;
@@ -148,7 +149,7 @@ describe("SDK harness prompt acceptance", () => {
 			preSubmitCursor: 0,
 			agentStartCursor: 1,
 		});
-		expect(sdk.eventCursor()).toBe(3);
+		expect(sdk.eventCursor()).toBe(4);
 		await expect(sdk.waitForAgentStart(1, 5)).resolves.toBeNull();
 	});
 
@@ -207,6 +208,7 @@ describe("SDK harness prompt acceptance", () => {
 			},
 			control: async () => {
 				emit({ ...event("agent_start"), commandId: "another-command" });
+				emit({ type: "event", payload: { type: "agent_start", commandId: "another-command" } });
 				return responses.control;
 			},
 		});

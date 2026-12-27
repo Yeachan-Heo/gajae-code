@@ -36,6 +36,8 @@ export interface OperateOptions {
 	workspace: string;
 	branch: string;
 	transport: HarnessSessionTransport;
+	/** Finish an already completed turn without submitting the goal a second time. */
+	finalizing?: boolean;
 	/** Factory used to recreate an SDK transport on restart recovery. Defaults to reusing `transport`. */
 	transportFactory?: () => HarnessSessionTransport;
 	/** Bounded observation provider (scripted in tests; real = git + SDK session state). */
@@ -126,11 +128,11 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 	};
 
 	await emit("info", "operate_started", { goal });
-	let accepted = await submit();
-	lifecycle = accepted ? "observing" : "submitted";
+	let accepted = opts.finalizing || (await submit());
+	lifecycle = opts.finalizing ? "finalizing" : accepted ? "observing" : "submitted";
 	let iterations = 0;
 
-	while (iterations < maxIterations) {
+	while (lifecycle !== "finalizing" && iterations < maxIterations) {
 		iterations++;
 		const obs = await opts.observe();
 		const decision = classifyRecoveryLocal(obs, budget, accepted);

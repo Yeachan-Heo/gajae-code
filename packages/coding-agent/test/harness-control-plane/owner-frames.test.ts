@@ -205,6 +205,44 @@ describe("owner frame -> observability", () => {
 		});
 	}
 
+	it("refuses operate while submit is waiting for completion persistence", async () => {
+		const transport = new FrameTransport();
+		const writing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let sends = 0;
+		transport.sendPrompt = async () => {
+			sends++;
+			transport.emit({ type: "agent_start" });
+			transport.emit({ type: "agent_end" });
+			return { commandId: "c", ack: true };
+		};
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			framePersistence: {
+				writeSessionState: async (dir, state) => {
+					writing.resolve();
+					await release.promise;
+					await writeSessionState(dir, state);
+				},
+			},
+		});
+		const info = await owner.start();
+		const first = callEndpoint(info.socketPath, { verb: "submit", input: { prompt: "first" } });
+		try {
+			await Promise.race([writing.promise, first]);
+			const overlap = await callEndpoint(info.socketPath, { verb: "operate", input: { goal: "overlap" } });
+			expect(overlap).toMatchObject({ ok: false, evidence: { submitted: false, reason: "rpc-not-idle" } });
+			expect(sends).toBe(1);
+		} finally {
+			release.resolve();
+			await first;
+		}
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+	});
+
 	it("maps real partial/error tool frames without persisting raw args or output", async () => {
 		const transport = new FrameTransport();
 		owner = new RuntimeOwner({ root, sessionId: SID, transport });

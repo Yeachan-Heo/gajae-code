@@ -232,7 +232,10 @@ export async function createSdkSessionTransport(
 		throw error;
 	}
 	let cursor = 0;
-	let lastLiveStart: { cursor: number; commandId: unknown } | undefined;
+	// Only the outstanding control request needs to collect a batch of starts.
+	let earlyStarts: Map<string | undefined, number> | undefined;
+	let awaitingCommand: string | undefined;
+	let lastLiveStart: { cursor: number; commandId: string | undefined } | undefined;
 	let lastFrameAt: string | null = null;
 	let live = true;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
@@ -251,7 +254,14 @@ export async function createSdkSessionTransport(
 			"event_type" in payload &&
 			payload.event_type === "agent_start"
 		) {
-			lastLiveStart = { cursor, commandId: frame.commandId };
+			const raw = frame.payload;
+			const commandId = raw && typeof raw === "object" && "commandId" in raw ? raw.commandId : frame.commandId;
+			if (commandId === undefined || typeof commandId === "string") {
+				if (earlyStarts && !earlyStarts.has(commandId)) earlyStarts.set(commandId, cursor);
+				if (awaitingCommand === undefined || commandId === undefined || commandId === awaitingCommand) {
+					lastLiveStart = { cursor, commandId };
+				}
+			}
 		}
 		for (const listener of frames) listener(normalized);
 	});
@@ -298,12 +308,20 @@ export async function createSdkSessionTransport(
 			return contextItem(context);
 		},
 		async sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }> {
-			return {
-				commandId: acceptedPrompt(
+			earlyStarts = new Map();
+			awaitingCommand = undefined;
+			lastLiveStart = undefined;
+			try {
+				const commandId = acceptedPrompt(
 					await client.control("turn.prompt", { text: prompt }, { idempotencyKey: randomUUID() }),
-				),
-				ack: true,
-			};
+				);
+				awaitingCommand = commandId;
+				const start = earlyStarts.get(commandId) ?? earlyStarts.get(undefined);
+				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
+				return { commandId, ack: true };
+			} finally {
+				earlyStarts = undefined;
+			}
 		},
 		eventCursor: () => cursor,
 		async waitForAgentStart(
@@ -322,6 +340,7 @@ export async function createSdkSessionTransport(
 				return { cursor: lastLiveStart.cursor };
 			};
 			const early = matchingStart();
+			awaitingCommand = undefined;
 			if (early) return early;
 			const pending = Promise.withResolvers<{ cursor: number } | null>();
 			const listener = (): void => {

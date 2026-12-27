@@ -185,6 +185,7 @@ export class RuntimeOwner {
 	#retirePromise: Promise<PrimitiveResponse> | null = null;
 	#lifecycleMutation: Promise<void> = Promise.resolve();
 	#activeRetirementSensitiveWork = new Set<Promise<void>>();
+	#promptOperationActive = false;
 	#activeValidationWork = new Set<{
 		controller: AbortController;
 		done: Promise<void>;
@@ -599,7 +600,25 @@ export class RuntimeOwner {
 			case "ping":
 				return { ok: true, ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch };
 			case "submit":
-				return this.#withRetirementSensitiveWork(() => this.#submit(req.input));
+			case "operate": {
+				// The transport ACK is not the end of the operation: already received
+				// completion frames must settle before another prompt can enter.
+				if (this.#promptOperationActive) {
+					return this.#response(
+						await this.#loadState(),
+						{ accepted: false, submitted: false, reason: "rpc-not-idle" },
+						false,
+						"rpc-not-idle",
+					);
+				}
+				this.#promptOperationActive = true;
+				try {
+					if (req.verb === "submit") return await this.#withRetirementSensitiveWork(() => this.#submit(req.input));
+					return await this.#withReceiptSpoolFromInput(req.input, () => this.#operate(req.input, req.signal));
+				} finally {
+					this.#promptOperationActive = false;
+				}
+			}
 			case "observe":
 				return this.#withRetirementSensitiveWork(() => this.#observe());
 			case "retire":
@@ -612,8 +631,6 @@ export class RuntimeOwner {
 				);
 			case "validate":
 				return this.#withReceiptSpoolFromInput(req.input, () => this.#validate(req.signal));
-			case "operate":
-				return this.#withReceiptSpoolFromInput(req.input, () => this.#operate(req.input, req.signal));
 			default:
 				return { ok: false, error: `owner_unsupported_verb:${req.verb}` };
 		}
@@ -816,7 +833,10 @@ export class RuntimeOwner {
 
 	async #operateOwned(input: Record<string, unknown>, signal: AbortSignal): Promise<PrimitiveResponse> {
 		const goal = typeof input.goal === "string" ? input.goal : "";
+		await this.#framePump;
 		const state = await this.#loadState();
+		if (this.#framePumpFailure !== null)
+			return this.#response(state, { reason: "frame-persistence-failed" }, false, "frame-persistence-failed");
 		if (!goal) return this.#response(state, { error: "empty-goal" }, false);
 		const baseChecks = this.#finalizeChecks ?? defaultFinalizeChecks(state.handle.workspace);
 		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal);
@@ -848,7 +868,11 @@ export class RuntimeOwner {
 			workspace: state.handle.workspace,
 			branch: state.handle.branch ?? "",
 			transport: this.#opts.transport,
-			observe: () => this.#observeGit(),
+			finalizing: state.lifecycle === "finalizing",
+			observe: async () => {
+				await this.#framePump;
+				return this.#observeGit();
+			},
 			finalizeChecks,
 			validationCommands: this.#validationCommands,
 			maxIterations: typeof input.maxIterations === "number" ? input.maxIterations : 5,

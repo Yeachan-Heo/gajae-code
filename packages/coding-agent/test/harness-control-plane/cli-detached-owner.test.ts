@@ -33,6 +33,8 @@ let cliEnv: HarnessCliBrokerFixture;
 
 let sdkServer: ReturnType<typeof Bun.serve>;
 let disableSdkHost = false;
+let completeBeforeAck = false;
+let completeTurn: (() => void) | undefined;
 
 async function startSdkFixture(): Promise<void> {
 	sdkServer = Bun.serve<{ token: string }>({
@@ -72,6 +74,13 @@ async function startSdkFixture(): Promise<void> {
 					return;
 				}
 				if (frame.type === "control_request") {
+					const emit = (type: string) =>
+						ws.send(JSON.stringify({ type: "event", payload: { type, commandId: "fixture-command" } }));
+					if (completeBeforeAck) {
+						emit("agent_start");
+						emit("tool_execution_start");
+						emit("agent_end");
+					}
 					ws.send(
 						JSON.stringify({
 							type: "control_response",
@@ -80,8 +89,11 @@ async function startSdkFixture(): Promise<void> {
 							result: { commandId: "fixture-command", accepted: true },
 						}),
 					);
-					for (const type of ["agent_start", "tool_execution_start", "agent_end"])
-						ws.send(JSON.stringify({ type: "event", payload: { type } }));
+					if (!completeBeforeAck) {
+						emit("agent_start");
+						emit("tool_execution_start");
+						completeTurn = () => emit("agent_end");
+					}
 				}
 			},
 		},
@@ -232,6 +244,8 @@ beforeEach(async () => {
 	tmuxCommand = await createFakeTmuxBin(root);
 
 	disableSdkHost = false;
+	completeBeforeAck = false;
+	completeTurn = undefined;
 	await startSdkFixture();
 });
 
@@ -255,7 +269,11 @@ afterEach(async () => {
 // which left CI as the only place they ran and made a red `dev` undiagnosable (#5399).
 // One case below is genuinely Linux-bound and is gated individually.
 describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
-	it("spawns a tmux-resident owner; submit + finalize route to it cross-process; retire stops it", async () => {
+	it.each([
+		"observing",
+		"finalizing",
+	])("spawns a tmux-resident owner; submit + finalize route to it cross-process; retire stops it (%s)", async lifecycle => {
+		completeBeforeAck = lifecycle === "finalizing";
 		const started = await runHarness([
 			"start",
 			"--input",
@@ -287,7 +305,11 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		await writeFile(promptPath, "go", "utf8");
 		const sub = await runHarness(["submit", "--session", SID, "--prompt-file", promptPath]);
 		expect((sub.json?.evidence as Record<string, unknown>).accepted).toBe(true);
-		expect((sub.json?.state as Record<string, unknown>).lifecycle).toBe("observing");
+		expect((sub.json?.state as Record<string, unknown>).lifecycle).toBe(lifecycle);
+		if (lifecycle === "observing") {
+			expect(completeTurn).toBeDefined();
+			completeTurn?.();
+		}
 		await assertOnlyOwnerSocket();
 
 		// AC-9: the detached owner maps the real RPC frame stream -> observe surfaces tool-call -> completed.
