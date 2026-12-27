@@ -2570,6 +2570,11 @@ export interface NativeExactFileIdentity {
   requireHardLink?: boolean
   /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
   reclaimLock?: boolean
+  /**
+   * Retire an owner-only publication through an exclusive private directory
+   * without requiring rename flags. Requires a complete single-link receipt.
+   */
+  retirePublication?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
