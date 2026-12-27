@@ -1104,6 +1104,12 @@ describe("owner frame -> observability", () => {
 
 	for (const history of [
 		"verified",
+		"validated",
+		"validated then restarted",
+		"direct verified",
+		"direct cancelled",
+		"direct no SDK success",
+		"direct disconnect during validation",
 		"multiple turns",
 		"newer host",
 		"turn before agent start",
@@ -1179,10 +1185,9 @@ describe("owner frame -> observability", () => {
 			// The old owner persisted finalizing before appending the commandless agent_end.
 			state.lifecycle = "finalizing";
 			await writeSessionState(root, state);
-			const outcome =
-				history === "cancelled"
-					? { kind: "stopped", reason: "cancelled", provenance: "client_cancel" }
-					: { kind: "stopped", reason: "end_turn", provenance: "agent" };
+			const outcome = history.endsWith("cancelled")
+				? { kind: "stopped", reason: "cancelled", provenance: "client_cancel" }
+				: { kind: "stopped", reason: "end_turn", provenance: "agent" };
 			const end = history === "maintenance" ? {} : { commandId: "original", outcome };
 			if (history === "error" || history === "aborted") await rpc("agent_end", { stopReason: history });
 			else if (history !== "missing") await rpc("agent_end", end);
@@ -1199,14 +1204,14 @@ describe("owner frame -> observability", () => {
 				: "complete";
 			if (history === "multiple turns") restarted.legacyReplayGeneration = Date.parse(started.createdAt) - 1;
 			if (history === "newer host") restarted.legacyReplayGeneration = Date.parse(started.createdAt) + 1;
-			if (!["cancelled", "maintenance", "no SDK success"].includes(history)) {
+			if (!["cancelled", "maintenance", "no SDK success"].some(reason => history.endsWith(reason))) {
 				restarted.legacyCompletedCommandId = "original";
 			}
 			const send = spyOn(restarted, "sendPrompt");
 			owner = finishingOwner(restarted, {
 				...passingChecks,
 				async prOrIssue() {
-					if (history === "disconnect during validation") {
+					if (history.endsWith("disconnect during validation")) {
 						restarted.live = false;
 						restarted.legacyCompletedCommandId = undefined;
 					} else if (history === "new command during validation") {
@@ -1216,10 +1221,23 @@ describe("owner frame -> observability", () => {
 					return passingChecks.prOrIssue();
 				},
 			});
-			const info = await owner.start();
+			let info = await owner.start();
+			if (history.startsWith("validated")) {
+				expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({ ok: true });
+				if (history === "validated then restarted") {
+					await owner.stop();
+					const next = new FrameTransport();
+					next.initialReplay = "complete";
+					next.legacyCompletedCommandId = "original";
+					next.sendPrompt = restarted.sendPrompt;
+					owner = finishingOwner(next);
+					info = await owner.start();
+				}
+			}
+			const direct = history.startsWith("direct ");
 			const result = await callEndpoint(info.socketPath, {
-				verb: "operate",
-				input: { goal: history === "different goal" ? "other" : "finish", maxIterations: 1 },
+				verb: direct ? "finalize" : "operate",
+				input: direct ? {} : { goal: history === "different goal" ? "other" : "finish", maxIterations: 1 },
 			});
 			expect(send).not.toHaveBeenCalled();
 			if (history.endsWith("during validation")) {
@@ -1229,6 +1247,9 @@ describe("owner frame -> observability", () => {
 			if (
 				[
 					"verified",
+					"validated",
+					"validated then restarted",
+					"direct verified",
 					"multiple turns",
 					"turn before agent start",
 					"turn before acceptance",
@@ -1238,7 +1259,7 @@ describe("owner frame -> observability", () => {
 				expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 				const kinds = (await readEvents(root, SID, 0)).map(event => event.kind);
 				expect(kinds.filter(kind => kind === "operate_started")).toHaveLength(submitted ? 0 : 1);
-				expect(kinds).toContain("operate_resumed");
+				expect(kinds.includes("operate_resumed")).toBe(!direct);
 				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 			} else {
 				if (history === "different goal")

@@ -221,7 +221,7 @@ function finalizingCompletion(
 	state: SessionState,
 	events: EventEnvelope[],
 	transport: HarnessSessionTransport,
-	goal: string,
+	goal?: string,
 ): "verified" | "goal-mismatch" | "invalid" {
 	if (state.promptCommandId !== undefined || state.completionEventId !== undefined)
 		return hasCommandCompletion(state, events) ? "verified" : "invalid";
@@ -282,7 +282,13 @@ function finalizingCompletion(
 			return "invalid";
 		if (completed) {
 			// Old operate_started always preceded a dispatch, even while finalizing.
-			if (kind !== "operate_resumed" && kind !== "classified:continue" && kind !== "rpc_activity") return "invalid";
+			if (
+				kind !== "operate_resumed" &&
+				kind !== "classified:continue" &&
+				kind !== "rpc_activity" &&
+				kind !== "validated"
+			)
+				return "invalid";
 			continue;
 		}
 		switch (kind) {
@@ -323,7 +329,7 @@ function finalizingCompletion(
 		}
 	}
 	if (!completed) return "invalid";
-	return originalGoal && originalGoal !== goal ? "goal-mismatch" : "verified";
+	return goal !== undefined && originalGoal && originalGoal !== goal ? "goal-mismatch" : "verified";
 }
 
 export class RuntimeOwner {
@@ -992,7 +998,7 @@ export class RuntimeOwner {
 				return null;
 			// A disconnect or a new live event can invalidate the replay during validation.
 			if (
-				family === "completion" &&
+				family !== "validation" &&
 				legacyCommandId &&
 				(state.lifecycle !== "finalizing" ||
 					state.promptCommandId !== undefined ||
@@ -1411,8 +1417,31 @@ export class RuntimeOwner {
 		const reason = state.blockers.includes(FAILED_PROMPT) ? FAILED_PROMPT : pendingSubmitReason(state);
 		if (reason) return this.#response(state, { reason }, false, reason);
 		const workspace = state.handle.workspace;
-		const checks = this.#finalizeChecksForOwner(this.#finalizeChecks ?? defaultFinalizeChecks(workspace), signal);
 		const reviewOnly = state.handle.mode === "review";
+		let legacyCommandId: string | undefined;
+		if (state.lifecycle === "finalizing" && state.promptCommandId === undefined) {
+			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
+			// A manual review can start in finalizing without ever dispatching a turn.
+			const manualReview = reviewOnly && events.every(event => event.kind === "owner_started");
+			if (!manualReview) {
+				const transport = this.#opts.transport;
+				const rpc = await transport.getState();
+				if (
+					transport.isLive?.() === false ||
+					rpc.isStreaming ||
+					rpc.steeringQueueDepth ||
+					rpc.followupQueueDepth ||
+					finalizingCompletion(state, events, transport) !== "verified"
+				)
+					throw new Error("frame-persistence-failed");
+				legacyCommandId = transport.legacyCompletedCommandId;
+			}
+		}
+		const checks = this.#finalizeChecksForOwner(
+			this.#finalizeChecks ?? defaultFinalizeChecks(workspace),
+			signal,
+			legacyCommandId,
+		);
 		const inputVerdict = reviewOnly ? (typeof input.verdict === "string" ? input.verdict : null) : undefined;
 		// Review-only finalize with no explicit verdict pulls the final assistant text from the live
 		// RPC owner so the verdict can be extracted deterministically instead of demanded from the operator.
