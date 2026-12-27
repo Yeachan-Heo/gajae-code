@@ -1156,7 +1156,7 @@ export async function commitModelAssignments(
 	for (const role of clearRoles) {
 		const { settingsPath } = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 		const overrides = settings.getOverride(settingsPath);
-		if (!overrides || (settingsPath === "modelRoles" && !Object.hasOwn(overrides, role))) continue;
+		if (!overrides) continue;
 		const next = { ...overrides };
 		delete next[role];
 		settings.override(settingsPath, next, Symbol(), { claimedKeys: [role] });
@@ -2856,7 +2856,9 @@ export function restoreConcurrentProfileOverrides(
 	previousEntryRevisions: ReadonlyMap<string, symbol> = new Map(),
 	currentEntryRevisions: ReadonlyMap<string, symbol> = new Map(),
 	activatedEntryRevisions?: ReadonlyMap<string, symbol>,
-	ownsOmissions = true,
+	{ ownsOmissions, removedKeys }: { ownsOmissions: boolean; removedKeys?: ReadonlySet<string> } = {
+		ownsOmissions: true,
+	},
 ): {
 	override: Readonly<Record<string, ModelSelectorValue>> | undefined;
 	entryRevisions: ReadonlyMap<string, symbol> | undefined;
@@ -2891,7 +2893,13 @@ export function restoreConcurrentProfileOverrides(
 			entryRevisions.set(key, currentToken ?? Symbol());
 			continue;
 		}
-		if (ownsOmissions && !wasActivated && previous !== undefined && Object.hasOwn(previous, key)) {
+		if (
+			ownsOmissions &&
+			!removedKeys?.has(key) &&
+			!wasActivated &&
+			previous !== undefined &&
+			Object.hasOwn(previous, key)
+		) {
 			restored[key] = previous[key]!;
 			entryRevisions.set(key, previousEntryRevisions.get(key) ?? Symbol());
 		}

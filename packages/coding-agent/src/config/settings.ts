@@ -1108,6 +1108,9 @@ export class Settings implements NotificationSettingsReader {
 	#runtimeGeneration = 0;
 	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol; replacement: symbol | undefined }>();
 	#overrideEntryRevisions = new Map<SettingPath, Map<string, symbol>>();
+	// A profile may omit an entry that a later single-role edit explicitly clears.
+	// Its replacement token lives only as long as the publication or a pending rollback.
+	#removedOverrideKeys = new WeakMap<symbol, Set<string>>();
 	#pathRevisions = new Map<string, number>();
 	#pendingDurableReservations = new Map<string, DurableBatchRevision>();
 	#nextRevision = 0;
@@ -2332,6 +2335,17 @@ export class Settings implements NotificationSettingsReader {
 		this.#overrideEntryRevisions.set(path, nextEntries);
 		const previousReplacement = this.#overrideRevisions.get(path)?.replacement;
 		const replacement = claimed === undefined || options?.claimOmissions ? revision : previousReplacement;
+		if (options?.claimOmissions) {
+			this.#removedOverrideKeys.set(revision, new Set());
+		} else if (claimed && replacement && !options?.entryRevisions) {
+			const removed = this.#removedOverrideKeys.get(replacement);
+			if (removed) {
+				for (const key of claimed) {
+					if (nextEntries.has(key)) removed.delete(key);
+					else removed.add(key);
+				}
+			}
+		}
 		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision, replacement });
 		setByPath(this.#overrides, path.split("."), clonedValue);
 		this.#rebuildMerged();
@@ -2360,15 +2374,21 @@ export class Settings implements NotificationSettingsReader {
 		return this.#overrideRevisions.get(path)?.replacement;
 	}
 
-	/** Return ownership even when the restored map needs no write. Never retain a chain of publications. */
+	/** Return omission ownership even when the restored map needs no write. */
 	rollbackOverrideReplacement(
 		path: SettingPath,
 		publication: { revision: symbol; previousReplacement: symbol | undefined } | undefined,
-	): boolean {
+	): { ownsOmissions: boolean; removedKeys?: ReadonlySet<string> } {
 		const current = this.#overrideRevisions.get(path);
-		if (!current || !publication || current.replacement !== publication.revision) return false;
-		this.#overrideRevisions.set(path, { ...current, replacement: publication.previousReplacement });
-		return true;
+		if (!current || !publication || current.replacement !== publication.revision) return { ownsOmissions: false };
+		const removedKeys = this.#removedOverrideKeys.get(publication.revision);
+		const previous = publication.previousReplacement;
+		const inherited = previous && this.#removedOverrideKeys.get(previous);
+		if (inherited && removedKeys) {
+			for (const key of removedKeys) inherited.add(key);
+		}
+		this.#overrideRevisions.set(path, { ...current, replacement: previous });
+		return { ownsOmissions: true, removedKeys };
 	}
 
 	/** Runtime ownership token, including newer writes to an ancestor or descendant. */

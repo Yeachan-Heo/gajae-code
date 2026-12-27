@@ -2196,7 +2196,7 @@ export class ModelSelectorComponent extends Container {
 	#syncRoleRuntimeOverride(role: ModelRoleTarget, value: ModelSelectorValue | undefined): void {
 		const overrides = this.#settings.getOverride(role.path);
 		if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return;
-		if (role.path === "modelRoles" && !Object.hasOwn(overrides, role.name)) return;
+		if (value !== undefined && role.path === "modelRoles" && !Object.hasOwn(overrides, role.name)) return;
 		const next: Record<string, ModelSelectorValue> = { ...(overrides as Record<string, ModelSelectorValue>) };
 		if (value !== undefined) next[role.name] = value;
 		else delete next[role.name];
