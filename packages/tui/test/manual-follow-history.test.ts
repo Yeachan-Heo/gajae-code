@@ -269,7 +269,7 @@ describe("native history after following a manual viewport", () => {
 			rect: { column, row: 0, width: 2, height: 1 },
 			erase: { type: "raster-erase", bytes: bytes("PET_ERASE") },
 		});
-		const blocked = { status: "rejected", reason: "manual-viewport" };
+		const blocked = { status: "rejected", reason: "manual-viewport" } as const;
 		try {
 			tui.start();
 			await term.waitForRender();
