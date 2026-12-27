@@ -3895,6 +3895,10 @@ function projectSessionContext(
 					}
 					continue;
 				}
+				// A provenance vector produced by current compaction marks unknown turn identity
+				// explicitly. Replay must not infer ownership or suppress a kept turn by content
+				// for those entries; legacy content matching is only for metadata-less records.
+				if (rawEntryIds !== undefined) continue;
 				// Legacy ID-less items have no turn identity; only an exact content correspondence
 				// establishes that a kept entry is already present in replacement history. A marker
 				// suffix alone is user-controlled and cannot establish truncation provenance.

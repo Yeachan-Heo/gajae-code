@@ -34185,16 +34185,24 @@ export class AgentSession {
 		const converted = await this.#convertToLlm(transformedMessages);
 		// Retained Codex history is serialized from these transformed messages, so a context
 		// handler that rewrote or redacted a kept user turn is what later replay restores.
-		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
+		const retainedSourceMessages: AgentMessage[] = [];
+		const retainedSourceIndices: number[] = [];
+		for (let index = 0; index < transformedMessages.length; index++) {
+			const message = transformedMessages[index];
+			if (!message || !isUserAuthoredQueuedMessage(message)) continue;
+			retainedSourceMessages.push(message);
+			retainedSourceIndices.push(index);
+		}
 		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
 		// Carry source entry identity with the transformed messages: object identity survives
 		// reordering (including the built-in no-op), carried symbols survive spread clones,
-		// unique content matches unchanged clones, and a unique source timestamp covers
-		// security-boundary deep clones (such as function hooks) that drop symbols. A unique
-		// role/content match also covers rewritten clones that change only their timestamp.
-		// Strong matches reserve their entry ids before content-only fallback runs, so two
-		// transformed turns can never share one source id; ambiguous, conflicting, or
-		// rewritten turns omit provenance instead of guessing by position.
+		// and a unique source timestamp covers security-boundary deep clones (such as function
+		// hooks) that drop symbols. A role/content match is only used when the transformed turn
+		// still occupies its source slot and its content is unique, covering fresh clones that
+		// change only their timestamp without letting a rewritten turn borrow another turn's
+		// content match. Strong matches reserve their entry ids first, so two transformed turns
+		// can never share one source id; ambiguous, conflicting, or rewritten turns omit
+		// provenance instead of guessing by content or position alone.
 		const retainedUserEntryIds: Array<string | undefined> = retainedSourceMessages.map(() => undefined);
 		const reservedEntryIds = new Set<string>();
 		const contentFallbackIndices: number[] = [];
@@ -34231,9 +34239,14 @@ export class AgentSession {
 		for (const index of contentFallbackIndices) {
 			const message = retainedSourceMessages[index];
 			if (!message) continue;
+			const transformedIndex = retainedSourceIndices[index];
+			const sourceMessage = transformedIndex === undefined ? undefined : messagesWithProvenance[transformedIndex];
+			if (!sourceMessage) continue;
 			const contentSignature = contentKey(message);
-			const matchedContent = contentSignature ? sourceIdByContentSignature.get(contentSignature) : undefined;
-			if (!matchedContent || reservedEntryIds.has(matchedContent)) continue;
+			if (!contentSignature || contentSignature !== contentKey(sourceMessage)) continue;
+			const matchedContent = sourceIdByContentSignature.get(contentSignature);
+			if (!matchedContent || matchedContent !== sourceIdByMessage.get(sourceMessage)) continue;
+			if (reservedEntryIds.has(matchedContent)) continue;
 			reservedEntryIds.add(matchedContent);
 			retainedUserEntryIds[index] = matchedContent;
 		}

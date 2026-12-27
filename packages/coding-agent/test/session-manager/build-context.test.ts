@@ -320,6 +320,32 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[4] as { content: string }).content).toBe("after compact");
 		});
 
+		it("does not content-suppress a kept turn when a current provenance vector marks the item unknown", () => {
+			const remoteCompaction: CompactionEntry = {
+				...compaction("3", "2", "Remote summary", "1"),
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai-codex",
+						replacementHistory: [
+							{ type: "message", role: "user", content: [{ type: "input_text", text: "same request" }] },
+							{ type: "compaction", encrypted_content: "enc_123" },
+						],
+						retainedUserEntryIds: [null, null],
+						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
+					},
+				},
+			};
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "same request"),
+				msg("2", "1", "assistant", "response"),
+				remoteCompaction,
+			];
+			const ctx = buildSessionContext(entries);
+
+			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "user", "assistant"]);
+			expect((ctx.messages[1] as { content: string }).content).toBe("same request");
+		});
+
 		it("suppresses the newest kept legacy duplicate occurrence", () => {
 			const remoteCompaction: CompactionEntry = {
 				...compaction("4", "3", "Remote summary", "1"),

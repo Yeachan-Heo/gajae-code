@@ -1367,9 +1367,10 @@ async function runCodexInlineCompactionAttempt(
 			);
 		}
 		const retained = retainCodexCompactionUserMessages(finalRetainedCandidates);
-		const retainedUserEntryIds = retained.entryIds.some(entryId => entryId !== null)
-			? [...retained.entryIds, null]
-			: undefined;
+		// Persist an explicit provenance vector whenever a user turn is retained, including
+		// unknown (null) ids, so replay never treats a current vector's unknowns as legacy
+		// content-matched entries.
+		const retainedUserEntryIds = retained.entryIds.length > 0 ? [...retained.entryIds, null] : undefined;
 		return {
 			provider: model.provider,
 			replacementHistory: [...retained.history, compactionItem],
