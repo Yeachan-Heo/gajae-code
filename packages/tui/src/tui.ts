@@ -2158,7 +2158,13 @@ export class TUI extends Container {
 				const offset = this.#pendingHostOffset;
 				this.#pendingHostOffset = undefined;
 				this.#inFlightHostOffset = offset;
-				const result = await this.#sendHostOffset(offset);
+				let result = await this.#sendHostOffset(offset);
+				// A queued delta needs the host's clamp, not the requested offset.
+				// Repeat the absolute page once; keep coalescing while it settles.
+				if (offset && result === undefined && this.#pendingHostOffset) {
+					this.#hostScrollNeedsReset = true;
+					result = await this.#sendHostOffset(offset);
+				}
 				// The requested top is optimistic. Track possible host movement even
 				// across coalesced requests; an unsent request cannot undo it.
 				if (result !== "unsent") this.#hostScrollNeedsReset = result !== 0;
@@ -2173,12 +2179,11 @@ export class TUI extends Container {
 					if (!this.#stopped && distance) this.#scrollLocalViewportBy(-distance);
 					continue;
 				}
-				if (this.#pendingHostOffset !== undefined) {
+				// Zero is an explicit return to live and always wins.
+				if (this.#pendingHostOffset === 0) continue;
+				if (this.#pendingHostOffset !== undefined && actual !== undefined) {
 					// Preserve a queued wheel delta, not a guessed absolute offset.
-					// Zero is an explicit return to live and always wins.
-					if (this.#pendingHostOffset && actual !== undefined) {
-						this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
-					}
+					this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
 					continue;
 				}
 				if (actual !== undefined && (offset !== 0 || actual === 0)) {
@@ -2190,10 +2195,13 @@ export class TUI extends Container {
 				// A lost reply does not mean the host did not move. Restore its
 				// live viewport before handing the page back to the local pager.
 				this.#hostScrollNeedsReset = (await this.#sendHostOffset(0)) !== 0;
-				if (this.#pendingHostOffset !== undefined) continue;
+				// The reset also satisfies a follow queued during recovery. Never
+				// send an unanchored wheel target after repeated lost replies.
+				const distance = this.#pendingHostOffset ?? offset;
+				this.#pendingHostOffset = undefined;
 				this.#hostHistoryTop = undefined;
 				this.#hostScrollUnavailable = true;
-				if (!this.#stopped && offset) this.#scrollLocalViewportBy(-offset);
+				if (!this.#stopped && distance) this.#scrollLocalViewportBy(-distance);
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
@@ -2222,7 +2230,13 @@ export class TUI extends Container {
 
 	#followHostHistory(): boolean {
 		const paged = this.#hostHistoryTop !== undefined;
-		if (paged || (this.#hostScrollNeedsReset && this.#inFlightHostOffset === undefined)) this.#moveHostHistory(0);
+		if (paged && this.#inFlightHostOffset === 0) {
+			// Cancel a newer page without reissuing the outstanding return.
+			this.#pendingHostOffset = undefined;
+			this.#hostHistoryTop = undefined;
+		} else if (paged || (this.#hostScrollNeedsReset && this.#inFlightHostOffset === undefined)) {
+			this.#moveHostHistory(0);
+		}
 		return paged || this.#hostScrollNeedsReset;
 	}
 
@@ -3483,7 +3497,7 @@ export class TUI extends Container {
 
 	#stop(temporary: boolean): void {
 		this.#hostInput = [];
-		if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) this.#moveHostHistory(0);
+		this.#followHostHistory();
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after
