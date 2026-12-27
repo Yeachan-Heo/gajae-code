@@ -21,6 +21,11 @@ describe("native history after following a manual viewport", () => {
 		"disconnect",
 		"clamp",
 		"lost return",
+		"empty host",
+		"empty host queued",
+		"empty host follow",
+		"stream",
+		"stream queued",
 	])("orders host scrolling and recovery on %s", async action => {
 		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
 		const pending = Promise.withResolvers<number | undefined>();
@@ -59,6 +64,28 @@ describe("native history after following a manual viewport", () => {
 				expect(offsets.at(-1)).toBe(0);
 				return;
 			}
+			if (action.startsWith("empty host")) {
+				if (action === "empty host queued") tui.scrollViewportPages(-1);
+				if (action === "empty host follow") tui.followLiveViewport();
+				pending.resolve(0);
+				await Bun.sleep(0);
+				await term.flush();
+				if (action === "empty host follow") {
+					expect(tui.manualViewportActive).toBe(false);
+				} else {
+					const end = action === "empty host queued" ? 42 : 51;
+					expect(visible(term)).toEqual([...text.slice(end - 10, end), "status", "editor"]);
+					expect(tui.scrollViewportPages(-1)).toBe(true);
+					await term.flush();
+					expect(visible(term)).toEqual([...text.slice(end - 19, end - 9), "status", "editor"]);
+					expect(tui.followLiveViewport()).toBe(true);
+					await term.flush();
+				}
+				expect(offsets).toEqual([9]);
+				expect(visible(term)).toEqual([...text.slice(-10), "status", "editor"]);
+				expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([...text, "status", "editor"]);
+				return;
+			}
 			if (action === "disconnect") {
 				pending.resolve(undefined);
 				await Bun.sleep(0);
@@ -70,12 +97,24 @@ describe("native history after following a manual viewport", () => {
 				expect(offsets).toEqual([9, 0]);
 				return;
 			}
-			tui.scrollViewportPages(-1);
+			if (!action.startsWith("stream")) tui.scrollViewportPages(-1);
 			const more = rows("result", 25);
 			body.addChild(new Text(more.join("\n"), 0, 0));
 			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
 			await term.waitForRender();
 			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([...text, ...more, "status", "editor"]);
+			if (action.startsWith("stream")) {
+				if (action === "stream queued") tui.scrollViewportBy(3);
+				pending.resolve(4);
+				await Bun.sleep(0);
+				if (action === "stream") tui.scrollViewportBy(3);
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 1]);
+				tui.scrollViewportPages(1);
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 1, 0]);
+				return;
+			}
 			if (action === "stop") tui.stop();
 			else if (action === "reset") tui.resetViewportAnchorIntent();
 			else if (action === "overlay") tui.showOverlay(new Text("choose", 0, 0));

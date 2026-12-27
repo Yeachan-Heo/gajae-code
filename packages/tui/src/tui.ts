@@ -1519,7 +1519,7 @@ export class TUI extends Container {
 	#hostHistoryTop: number | undefined;
 	#pendingHostOffset: number | undefined;
 	#hostInput: string[] = [];
-	#movingHostHistory = false;
+	#inFlightHostOffset: number | undefined;
 	#hostScrollUnavailable = false;
 	#hostScrollNeedsReset = false;
 	#manualTranscriptLineCount = 0;
@@ -2125,35 +2125,42 @@ export class TUI extends Container {
 
 	// A native pager owns only the scroll position. Keep rendering the live
 	// transcript behind it so a resize can never archive an old page again.
-	#moveHostHistory(top: number | undefined): void {
-		this.#hostHistoryTop = top;
-		this.#pendingHostOffset = top === undefined ? 0 : Math.max(0, this.#viewportTopRow - top);
-		if (!this.#movingHostHistory) void this.#drainHostScroll();
+	#moveHostHistory(offset: number): void {
+		this.#hostHistoryTop = offset ? Math.max(0, this.#viewportTopRow - offset) : undefined;
+		this.#pendingHostOffset = offset;
+		if (this.#inFlightHostOffset === undefined) void this.#drainHostScroll();
 	}
 
 	async #drainHostScroll(): Promise<void> {
-		this.#movingHostHistory = true;
 		try {
 			// Coalesce rapid wheel events. A return to the bottom must be sent
 			// after any outstanding PageUp, never raced against it.
 			while (this.#pendingHostOffset !== undefined) {
 				const offset = this.#pendingHostOffset;
 				this.#pendingHostOffset = undefined;
-				const liveTop = this.#viewportTopRow;
+				this.#inFlightHostOffset = offset;
 				const actual = await this.#sendHostOffset(offset);
+				if (actual === 0 && offset > 0) {
+					// A live pane with no history cannot page. Keep the full
+					// movement unless the user explicitly returned to live.
+					const distance = this.#pendingHostOffset ?? offset;
+					this.#pendingHostOffset = undefined;
+					this.#hostHistoryTop = undefined;
+					this.#hostScrollNeedsReset = false;
+					if (!this.#stopped && distance) this.#scrollLocalViewportBy(-distance);
+					continue;
+				}
 				if (this.#pendingHostOffset !== undefined) {
 					// Preserve a queued wheel delta, not a guessed absolute offset.
 					// Zero is an explicit return to live and always wins.
-					if (this.#pendingHostOffset && actual !== undefined && actual !== offset) {
-						const corrected = Math.max(0, this.#pendingHostOffset + actual - offset);
-						this.#pendingHostOffset = corrected;
-						this.#hostHistoryTop = corrected ? Math.max(0, this.#viewportTopRow - corrected) : undefined;
+					if (this.#pendingHostOffset && actual !== undefined) {
+						this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
 					}
 					continue;
 				}
 				if (actual !== undefined && (offset !== 0 || actual === 0)) {
-					// The panel may retain less history than the application.
-					this.#hostHistoryTop = actual ? Math.max(0, liveTop - actual) : undefined;
+					// Streaming may have moved the live edge since the request.
+					this.#hostHistoryTop = actual ? Math.max(0, this.#viewportTopRow - actual) : undefined;
 					this.#hostScrollNeedsReset = false;
 					continue;
 				}
@@ -2161,13 +2168,12 @@ export class TUI extends Container {
 				// live viewport before handing the page back to the local pager.
 				this.#hostScrollNeedsReset = (await this.#sendHostOffset(0)) !== 0;
 				if (this.#pendingHostOffset !== undefined) continue;
-				const top = this.#hostHistoryTop;
 				this.#hostHistoryTop = undefined;
 				this.#hostScrollUnavailable = true;
-				if (!this.#stopped && top !== undefined) this.scrollViewportBy(top - this.#viewportTopRow);
+				if (!this.#stopped && offset) this.#scrollLocalViewportBy(-offset);
 			}
 		} finally {
-			this.#movingHostHistory = false;
+			this.#inFlightHostOffset = undefined;
 			// Release input only after acknowledgment or a bounded reset and
 			// handoff to local paging. An offline host cannot freeze the editor.
 			const queued = this.#hostInput;
@@ -2190,7 +2196,7 @@ export class TUI extends Container {
 
 	#followHostHistory(): boolean {
 		const active = this.#hostHistoryTop !== undefined;
-		if (active) this.#moveHostHistory(undefined);
+		if (active) this.#moveHostHistory(0);
 		return active;
 	}
 
@@ -2218,10 +2224,23 @@ export class TUI extends Container {
 			(this.#hostHistoryTop !== undefined ||
 				(delta < 0 && this.#nativeScrollbackViewportTop > 0 && this.#viewportTopRow > 0))
 		) {
-			const top = Math.max(0, (this.#hostHistoryTop ?? this.#viewportTopRow) + delta);
-			this.#moveHostHistory(top >= this.#viewportTopRow ? undefined : top);
+			// Pending navigation is relative to the request, not to any rows
+			// streamed in the meantime. After acknowledgment the page stays put.
+			const current =
+				this.#pendingHostOffset ??
+				this.#inFlightHostOffset ??
+				this.#viewportTopRow - (this.#hostHistoryTop ?? this.#viewportTopRow);
+			this.#moveHostHistory(Math.max(0, Math.min(this.#viewportTopRow, current - delta)));
 			return true;
 		}
+		return this.#scrollLocalViewportBy(delta, options?.pin);
+	}
+
+	#scrollLocalViewportBy(delta: number, pin: "edge" | "stable" = "stable"): boolean {
+		const height = this.terminal.rows;
+		const width = this.terminal.columns;
+		// A host reply or raster suspension may outlive the original frame.
+		if (height <= 0 || width <= 0 || this.#previousLines.length === 0) return false;
 		const previousManualViewportTop = this.#manualViewportTop;
 		const previousManualViewportAnchor = this.#manualViewportAnchor;
 		const previousManualViewportFallbackAnchors = this.#manualViewportFallbackAnchors;
@@ -2229,7 +2248,6 @@ export class TUI extends Container {
 		const previousManualResumeViewportTop = this.#manualResumeViewportTop;
 
 		const direction: -1 | 1 = delta < 0 ? -1 : 1;
-		const pin = options?.pin ?? "stable";
 		const transcriptCapacity = this.#manualTranscriptCapacity(height);
 		const maxViewportTop = Math.max(0, this.#manualTranscriptLineCount - transcriptCapacity);
 		let currentViewportTop = Math.max(0, Math.min(maxViewportTop, this.#manualViewportTop ?? this.#viewportTopRow));
@@ -2250,7 +2268,7 @@ export class TUI extends Container {
 		}
 		if (
 			this.#manualViewportTop === undefined &&
-			this.#suspendRasterLeasesForManualViewport(() => this.scrollViewportBy(delta, options))
+			this.#suspendRasterLeasesForManualViewport(() => this.#scrollLocalViewportBy(delta, pin))
 		)
 			return true;
 		if (frame !== null) {
@@ -3431,7 +3449,7 @@ export class TUI extends Container {
 
 	#stop(temporary: boolean): void {
 		this.#hostInput = [];
-		if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) this.#moveHostHistory(undefined);
+		if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) this.#moveHostHistory(0);
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after
@@ -3988,7 +4006,7 @@ export class TUI extends Container {
 		// An interrupt cancels a pending submission, not just the visible draft.
 		// Dispatch it immediately even if the host has not answered PageUp yet.
 		if (
-			(this.#hostHistoryTop !== undefined || this.#movingHostHistory) &&
+			(this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined) &&
 			!isKeyRelease(data) &&
 			matchesKey(data, "ctrl+c")
 		) {
@@ -3997,7 +4015,7 @@ export class TUI extends Container {
 		} else if (
 			// Gate input before listeners: a listener may submit the command itself.
 			this.#hostInput.length ||
-			((this.#hostHistoryTop !== undefined || this.#movingHostHistory) &&
+			((this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined) &&
 				!data.startsWith("\x1b[<") &&
 				!DEVICE_REPORT_PATTERN.test(data) &&
 				!isKeyRelease(data) &&
