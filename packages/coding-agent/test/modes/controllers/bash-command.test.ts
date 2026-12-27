@@ -153,6 +153,19 @@ async function settle(): Promise<void> {
 }
 
 describe("deferred shell command display", () => {
+	it("ends tool-output inspection when a manual command enters the transcript", async () => {
+		const harness = createHarness({ isStreaming: false });
+		const seen: number[] = [];
+		harness.ctx.recordVisibleTranscriptMutation = () => seen.push(harness.chatContainer.children.length);
+		const controller = new CommandController(harness.ctx);
+		const result = { exitCode: 0, cancelled: false, output: "ok", truncated: false };
+		harness.bashGate.resolve(result);
+		await controller.handleBashCommand("printf ok");
+		harness.evalGate.resolve(result);
+		await controller.handlePythonCommand("print('ok')");
+		expect(seen).toEqual([1, 2]);
+	});
+
 	it("keeps a mid-turn bash command parented and rendered while it streams", async () => {
 		const harness = createHarness({ isStreaming: true });
 		const run = new CommandController(harness.ctx).handleBashCommand("printf hello");
