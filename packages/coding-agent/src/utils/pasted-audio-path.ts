@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { audioMimeType } from "./audio";
 import { type DecodePastedPathOptions, decodePastedPathCandidates } from "./pasted-image-path";
+import { videoMimeType } from "./video";
 
 export const MAX_PASTED_AUDIO_COUNT = 16;
 
@@ -27,12 +28,17 @@ function hasUnsupportedUrlScheme(candidate: string): boolean {
 	return /^[a-z][a-z0-9+.-]*:\/\//iu.test(candidate);
 }
 
+/** The exact-path mention probe distinguishes audio-only WebM from video at submission, not on paste. */
+export function isPastedWebm(filePath: string): boolean {
+	return videoMimeType(filePath) === "video/webm";
+}
+
 function isAudioPath(filePath: string): boolean {
-	return audioMimeType(filePath) !== undefined;
+	return audioMimeType(filePath) !== undefined || isPastedWebm(filePath);
 }
 
 /**
- * Audio files among absolute paths (macOS pasteboard file list), in order.
+ * Audio candidates among absolute paths (macOS pasteboard file list), in order.
  * Purely extension-based: never touches the filesystem.
  */
 export function audioFilePathsFromList(
@@ -46,7 +52,7 @@ export function audioFilePathsFromList(
 /**
  * Parse a complete pasted audio path list without filesystem access.
  *
- * Every token must decode to an audio path, so prose or non-audio path pastes
+ * Every token must decode to an audio candidate, so prose or non-audio path pastes
  * keep their existing literal-text behavior. Terminal pastes require explicit
  * confirmation before any mention token is inserted.
  */

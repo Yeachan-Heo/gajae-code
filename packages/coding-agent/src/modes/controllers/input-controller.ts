@@ -42,7 +42,12 @@ import {
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
-import { audioFilePathsFromList, formatPastedAudioMention, parsePastedAudioPaths } from "../../utils/pasted-audio-path";
+import {
+	audioFilePathsFromList,
+	formatPastedAudioMention,
+	isPastedWebm,
+	parsePastedAudioPaths,
+} from "../../utils/pasted-audio-path";
 import { loadPastedImageBatch, PastedImageBatchError } from "../../utils/pasted-image-loading";
 import {
 	decodePastedPathCandidate,
@@ -2663,11 +2668,12 @@ export class InputController {
 	}
 
 	#showPastedAudioStatus(audioPaths: readonly string[], count: number): void {
+		const kind = audioPaths.some(isPastedWebm) ? "media" : "audio";
 		try {
 			this.ctx.showStatus(
 				count === 1
-					? `Attached audio: ${sanitizeText(path.basename(audioPaths[0] ?? ""))}`
-					: `Attached ${count} audio files`,
+					? `Attached ${kind}: ${sanitizeText(path.basename(audioPaths[0] ?? ""))}`
+					: `Attached ${count} ${kind} files`,
 				{ dim: true },
 			);
 		} catch (error) {
@@ -2685,13 +2691,18 @@ export class InputController {
 		const editorText = editor.getText();
 		const signal = context.signal;
 		try {
+			const hasWebm = audioPaths.some(isPastedWebm);
+			const action = hasWebm ? "Attach media" : "Attach audio";
+			const notice = hasWebm
+				? "WebM may send audio or video frames to the model."
+				: "Only attach files you intend to send to the model.";
 			const selection = await this.ctx.showHookSelector(
-				`Attach ${audioPaths.length} pasted audio ${audioPaths.length === 1 ? "file" : "files"}?\nOnly attach files you intend to send to the model.`,
-				["Attach audio", "Paste paths literally"],
+				`Attach ${audioPaths.length} pasted ${hasWebm ? "media" : "audio"} ${audioPaths.length === 1 ? "file" : "files"}?\n${notice}`,
+				[action, "Paste paths literally"],
 				{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
 			);
 			signal.throwIfAborted();
-			if (selection !== "Attach audio") return false;
+			if (selection !== action) return false;
 			return context.commit(() => {
 				if (
 					this.ctx.editor !== editor ||
@@ -2736,6 +2747,7 @@ export class InputController {
 		context: PasteTextContext,
 		finderAudio: readonly string[] = [],
 	): Promise<boolean> {
+		const mediaLabel = finderAudio.some(isPastedWebm) ? "Media" : "Audio";
 		const audioCwd =
 			finderAudio.length && this.#canAttachPastedAudio() ? this.ctx.sessionManager.getCwd() : undefined;
 		const signal = context.signal;
@@ -2805,8 +2817,8 @@ export class InputController {
 							? `Attached image: ${path.basename(loaded.sourcePaths[0] ?? "")}`
 							: `Attached ${loaded.images.length} images`;
 					const omitted = finderAudio.length - attachedAudio;
-					const audioStatus = attachedAudio ? ` · Attached audio: ${attachedAudio}` : "";
-					const warning = omitted ? ` · Audio not attached: ${omitted}` : "";
+					const audioStatus = attachedAudio ? ` · Attached ${mediaLabel.toLowerCase()}: ${attachedAudio}` : "";
+					const warning = omitted ? ` · ${mediaLabel} not attached: ${omitted}` : "";
 					this.ctx.showStatus(imageStatus + audioStatus + warning, { dim: !omitted });
 					this.ctx.ui.requestRender();
 				} catch (error) {
@@ -2822,7 +2834,9 @@ export class InputController {
 					: imagePaths.length === 1
 						? "Failed to attach pasted image"
 						: "Failed to attach pasted images";
-			this.ctx.showStatus(finderAudio.length ? `${reason} · Audio not attached: ${finderAudio.length}` : reason);
+			this.ctx.showStatus(
+				finderAudio.length ? `${reason} · ${mediaLabel} not attached: ${finderAudio.length}` : reason,
+			);
 			return false;
 		}
 	}

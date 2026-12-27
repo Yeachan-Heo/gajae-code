@@ -72,6 +72,36 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(blocked.showHookSelector).not.toHaveBeenCalled();
 		expect(blocked.inserted).toEqual([audio]);
 	});
+	it("asks for media consent before turning pasted WebM into a mention", async () => {
+		const text = '"/workspace/voice note.WEBM"';
+		const paste = createController({ text });
+		Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
+		paste.showHookSelector.mockResolvedValueOnce("Attach media");
+		await paste.controller.handleImagePaste();
+		expect(paste.showHookSelector).toHaveBeenCalledWith(
+			expect.stringContaining("audio or video"),
+			["Attach media", "Paste paths literally"],
+			expect.anything(),
+		);
+		expect(paste.inserted).toEqual(['@"voice note.WEBM" ']);
+		const declined = createController({ text });
+		Object.assign(declined.ctx, { session: { canReadAudio: () => true } });
+		declined.showHookSelector.mockResolvedValueOnce("Paste paths literally");
+		await declined.controller.handleImagePaste();
+		expect(declined.inserted).toEqual([text]);
+	});
+
+	it("uses Finder WebM URLs as media mentions instead of falling back to the generic file icon", async () => {
+		const finder = createController({ fileUrls: ["/workspace/take.webm"] });
+		Object.assign(finder.ctx, { session: { canReadAudio: () => true } });
+		expect(await finder.controller.handleImagePaste()).toBe(true);
+		expect(finder.inserted).toEqual(["@take.webm "]);
+		expect(finder.showHookSelector).not.toHaveBeenCalled();
+		expect(finder.readImage).not.toHaveBeenCalled();
+		expect(finder.readText).not.toHaveBeenCalled();
+		expect(finder.showStatus).toHaveBeenCalledWith("Attached media: take.webm", expect.anything());
+	});
+
 	it("inserts clipboard text when the clipboard holds no image", async () => {
 		const { controller, inserted, showStatus } = createController({ text: "just some text" });
 

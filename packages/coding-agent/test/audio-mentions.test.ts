@@ -83,6 +83,23 @@ const canEncodeWebm = canEncodeFixture([
 	"-f",
 	"webm",
 ]);
+const videoWebmArgs = [
+	"-f",
+	"lavfi",
+	"-i",
+	"color=c=black:s=16x16:r=5:d=0.25",
+	"-f",
+	"lavfi",
+	"-i",
+	"sine=frequency=440:duration=0.25",
+	"-c:v",
+	"libvpx",
+	"-c:a",
+	"libopus",
+	"-shortest",
+	"-f",
+	"webm",
+];
 const canCreateSymlink = symlinkCreationAllowed();
 
 function writeWav(filePath: string): void {
@@ -187,15 +204,28 @@ describe("audio file mentions", () => {
 
 	test.skipIf(!hasFfmpeg || !canEncodeWebm)("attaches an audio-only WebM mention", async () => {
 		const cwd = await createTempDir();
-		const filePath = path.join(cwd, "voice.webm");
-		writeAudioOnlyWebm(filePath);
-
-		const messages = await generateFileMentionMessages(["voice.webm"], cwd, { supportsAudioInput: true });
-		const files = mentionFiles(messages);
+		writeAudioOnlyWebm(path.join(cwd, "voice.webm"));
+		const files = mentionFiles(
+			await generateFileMentionMessages(["voice.webm"], cwd, { supportsAudioInput: true }, true),
+		);
 		expect(files).toHaveLength(1);
-		expect(files[0]?.audio?.audio_url.startsWith("data:audio/")).toBe(true);
+		expect(files[0]?.audio?.audio_url.startsWith("data:audio/webm;base64,")).toBe(true);
 		expect(files[0]?.content).toContain("Audio attached: voice.webm");
 		expect(files[0]?.content).toContain("audio/webm");
+		expect(files[0]?.video).toBeUndefined();
+	});
+
+	test.skipIf(!canEncodeFixture(videoWebmArgs))("keeps WebM with a video track on the video path", async () => {
+		const cwd = await createTempDir();
+		const videoPath = path.join(cwd, "clip.webm");
+		runFfmpeg([...videoWebmArgs, videoPath]);
+		const files = mentionFiles(
+			await generateFileMentionMessages(["clip.webm"], cwd, { supportsAudioInput: true }, true),
+		);
+		expect(files[0]?.audio).toBeUndefined();
+		expect(files[0]?.video?.mimeType).toBe("video/webm");
+		expect(files[0]?.video?.sourcePath).toBe(await fs.realpath(videoPath));
+		expect(files[0]?.content).toContain("Video attached: clip.webm");
 	});
 });
 

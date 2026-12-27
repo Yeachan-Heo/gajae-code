@@ -1281,6 +1281,8 @@ On official Codex login and OpenAI Responses, attach a recording with a workspac
 gjc --model openai-codex/gpt-6.3-astra -p @voice.wav 'Transcribe the speaker and describe the background sounds.'
 ```
 
+For a pasted `.webm` path, choose **Attach media** or paste the path literally. A Finder file selection counts as confirmation. GJC checks the tracks on submission: audio-only WebM is a recording, while WebM with a video track follows the video path and may send frames.
+
 Unlike video previews, **standalone audio sends the recording to OpenAI** as `input_audio`. The `video_read` tool is not required. Explicit CLI file arguments can be outside the workspace. In prompts use exact paths inside the workspace. For a long recording, ask the `read` tool for a specific interval such as `meeting.flac:90-120` instead of attaching the whole file. Use local paths, not remote URLs. ACP supports text mentions, not native audio blocks.
 
 Install `ffprobe` and `ffmpeg` on `PATH`. GJC can send verified WAV, MP3, M4A, Ogg/Opus and audio-only WebM directly, including any embedded tags. Extracted clips omit source tags and chapters. It converts clips, FLAC, AAC, AIFF, WMA and oversized inputs to mono MP3. Recordings and clips are limited to 20 minutes, and share the audio and inline limits below with video extracts. A local session can replay the recording from its blob store. HTML, text dumps and JSON print events omit hidden audio. Remote compaction omits standalone audio; attach it again when needed. Blocking images or running in confinement disables audio attachments. Declaring `audio` on an unsupported model or a gateway does not enable transmission.
