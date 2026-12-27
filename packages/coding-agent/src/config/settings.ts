@@ -34,7 +34,6 @@ import { getShellConfig as resolveShellConfig } from "@gajae-code/utils/shell-co
 import { YAML } from "bun";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
-import { loadCapability } from "../discovery";
 import { extractWorkflowSetting, type WorkflowSettingKey } from "../gjc-runtime/workflow-settings";
 import { isLightTheme, setAutoThemeMapping, setColorBlindMode, setSymbolPreset } from "../modes/theme/theme";
 import {
@@ -3101,6 +3100,7 @@ export class Settings implements NotificationSettingsReader {
 	async #loadProjectSettings(bypassCache = false): Promise<RawSettings> {
 		if (!this.#projectSettings) return {};
 		try {
+			const { loadCapability } = await import("../discovery");
 			const result = await loadCapability(settingsCapability.id, {
 				cwd: this.#cwd,
 				agentDir: this.#agentDir,
