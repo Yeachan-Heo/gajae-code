@@ -1195,7 +1195,14 @@ export class Settings implements NotificationSettingsReader {
 								const content = await pinned.read();
 								return file === projectPath && content === "" ? "{}" : content;
 							}
-							const input = watch(file, projectTargetFor(file));
+							const target = canonicalConfigPath(file);
+							if (!projectRoot || !isWithinOrEqual(projectRoot, target)) {
+								// Ordinary discovery ignores out-of-repository provider links.
+								// A link redirected back into scope requires fresh discovery.
+								providerChecks.push(() => canonicalConfigPath(file) === target);
+								return null;
+							}
+							const input = watch(file, target);
 							const initial = input.version();
 							providerChecks.push(() => input.version(true) === initial);
 							return input.pinned ? await input.pinned.read() : null;

@@ -149,6 +149,39 @@ for (const [id, name] of [
 	});
 }
 
+for (const change of ["absent", "external", "redirected inside"]) {
+	test.skipIf(process.platform === "win32")(`excludes a linked external Cursor policy: ${change}`, async () => {
+		const provider = settingsCapability.providers.find(candidate => candidate.id === "cursor");
+		if (!provider) throw new Error("Missing cursor settings provider");
+		const dir = path.join(path.dirname(path.dirname(projectPath)), ".cursor");
+		const external = TempDir.createSync("@external-cursor-policy-");
+		const load = provider.load.bind(provider);
+		const spy = spyOn(provider, "load").mockImplementation(async ctx => {
+			const result = await load(ctx);
+			if (change === "redirected inside" && (await fs.lstat(dir)).isSymbolicLink()) {
+				await fs.unlink(dir);
+				await Bun.write(path.join(dir, "settings.json"), JSON.stringify(policy));
+			}
+			return result;
+		});
+		try {
+			if (change !== "absent")
+				await Bun.write(
+					path.join(external.path(), "settings.json"),
+					JSON.stringify({ enabledModels: ["external"] }),
+				);
+			await fs.symlink(external.path(), dir);
+			const published: string[][] = [];
+			await recover((_, models) => published.push(models));
+			expect(published).toEqual([change === "redirected inside" ? policy.enabledModels : []]);
+			expect(spy).toHaveBeenCalledTimes(change === "redirected inside" ? 2 : 1);
+		} finally {
+			spy.mockRestore();
+			external.removeSync();
+		}
+	});
+}
+
 test("does not publish when a provider atomically replaces its policy on every discovery", async () => {
 	const provider = settingsCapability.providers.find(candidate => candidate.id === "opencode");
 	if (!provider) throw new Error("Missing opencode settings provider");
