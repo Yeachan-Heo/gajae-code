@@ -2014,6 +2014,8 @@ export class TUI extends Container {
 		this.#partialLaneRow = undefined;
 		this.#foldedHistory = undefined;
 		this.#manualResumeViewportTop = undefined;
+		this.#manualAnchoredResume = undefined;
+		this.#anchoredHandoff = undefined;
 		this.#leadingToolRows = 0;
 		this.#latestBodyStart = 0;
 		this.#latestBodyRows = 0;

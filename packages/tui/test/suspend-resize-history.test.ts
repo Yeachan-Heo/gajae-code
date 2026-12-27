@@ -315,6 +315,45 @@ describe("suspend and pane resize history handoff", () => {
 		}
 	});
 
+	it("drops a pending manual handoff when replacing the transcript identity", async () => {
+		const { term, tui, textRows, replyRows } = createAnchoredTui(48, 12);
+		try {
+			await startAnchored(term, tui);
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			tui.suspend();
+			await term.flush();
+			tui.start();
+			await settleRender(term);
+
+			tui.resetViewportAnchorIntent();
+			const nextRows = makeRows(48).map(row => row.replace("R", "N"));
+			textRows.splice(0, textRows.length, ...nextRows);
+			replyRows.length = 0;
+			tui.setViewportOutputSource({ identity: "other-chat", revision: 1n });
+			tui.requestRender();
+			await settleRender(term);
+
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			replyRows.push("N72:extra".padEnd(48, "q"));
+			tui.setViewportOutputSource({ identity: "other-chat", revision: 2n });
+			tui.requestRender();
+			await settleRender(term);
+			expect(tui.followLiveViewport()).toBe(true);
+			await settleRender(term);
+
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.join(""),
+			).toBe([...nextRows, ...replyRows, ...FOOTER].join(""));
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("preserves appended text after a supplementary Unicode boundary on resume", async () => {
 		const textRows = makeRows(80);
 		textRows[49] = "A😀";
