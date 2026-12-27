@@ -1,42 +1,15 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { BashExecutionComponent } from "@gajae-code/coding-agent/modes/components/bash-execution";
-import { IrcSplitViewComponent } from "@gajae-code/coding-agent/modes/components/irc-sidebar";
+import { getIrcHistorySemanticProjection } from "@gajae-code/coding-agent/modes/components/irc-history";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { IrcObservationLedger } from "@gajae-code/coding-agent/modes/irc-observation-ledger";
-import { initTheme, setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
+import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import type { CustomMessage } from "@gajae-code/coding-agent/session/messages";
-import { Container, ImageProtocol, TERMINAL, type TUI } from "@gajae-code/tui";
-import { loadTestTheme } from "./helpers/test-theme";
+import { Container } from "@gajae-code/tui";
 
-const SIXEL_START = "\x1bPq";
-const SIXEL_END = "\x1b\\";
-const SIXEL_PLACEHOLDER = "[SIXEL image hidden while IRC sidebar is visible]";
-const artifactDir = path.join(os.tmpdir(), `gjc-irc-red-team-artifacts-${process.pid}`);
-await fs.mkdir(artifactDir, { recursive: true });
-const terminal = TERMINAL as unknown as { imageProtocol: ImageProtocol | null };
-const originalProtocol = TERMINAL.imageProtocol;
-const originalForceProtocol = Bun.env.PI_FORCE_IMAGE_PROTOCOL;
-const originalAllowPassthrough = Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH;
-
-beforeAll(async () => {
-	await initTheme();
-	const theme = await loadTestTheme();
-	setThemeInstance(theme);
-});
-
-afterEach(async () => {
-	vi.useRealTimers();
-	terminal.imageProtocol = originalProtocol;
-	if (originalForceProtocol === undefined) delete Bun.env.PI_FORCE_IMAGE_PROTOCOL;
-	else Bun.env.PI_FORCE_IMAGE_PROTOCOL = originalForceProtocol;
-	if (originalAllowPassthrough === undefined) delete Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH;
-	else Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = originalAllowPassthrough;
-});
+beforeAll(() => initTheme());
+afterEach(() => vi.useRealTimers());
 
 function ircMessage(observationId: string, timestamp: number, text: string): CustomMessage {
 	return {
@@ -50,7 +23,7 @@ function ircMessage(observationId: string, timestamp: number, text: string): Cus
 	};
 }
 
-function eventContext(setting: { enabled: boolean }) {
+function eventContext() {
 	const chatContainer = new Container();
 	const ledger = new IrcObservationLedger();
 	const ctx = {
@@ -59,13 +32,7 @@ function eventContext(setting: { enabled: boolean }) {
 		updateEditorTopBorder: vi.fn(),
 		ui: { requestRender: vi.fn() },
 		chatContainer,
-		settings: { get: () => setting.enabled },
-		captureIrcArrivalSnapshot: () => ({
-			panelVisible: setting.enabled,
-			panelRequestedVisible: setting.enabled,
-			sidebarAvailable: true,
-			resolvedToggleKey: "Alt+I",
-		}),
+		captureIrcArrivalSnapshot: () => ({ resolvedToggleKey: "Alt+I" }),
 		ircLedger: ledger,
 		session: {},
 		sessionManager: { getLeafId: () => null, getBranch: () => [] },
@@ -73,119 +40,69 @@ function eventContext(setting: { enabled: boolean }) {
 	const helpers = new UiHelpers(ctx);
 	ctx.removeRenderedIrcInlineComponents = observationId => helpers.removeRenderedIrcInlineComponents(observationId);
 	ctx.resetRenderedIrcInlineComponents = () => helpers.resetRenderedIrcInlineComponents();
-	const addMessageToChat = vi.fn((message: CustomMessage) => helpers.addMessageToChat(message));
-	ctx.addMessageToChat = addMessageToChat;
+	ctx.addMessageToChat = message => helpers.addMessageToChat(message);
 	const addLiveIrcObservationToChat = vi.fn((message, arrival) =>
 		helpers.addLiveIrcObservationToChat(message, arrival),
 	);
 	ctx.addLiveIrcObservationToChat = addLiveIrcObservationToChat;
-	return { ctx, chatContainer, ledger, addMessageToChat, addLiveIrcObservationToChat };
+	return { ctx, chatContainer, ledger, addLiveIrcObservationToChat };
 }
 
-function visibleSplit(component: BashExecutionComponent): IrcSplitViewComponent {
-	const split = new IrcSplitViewComponent(component, new IrcObservationLedger(), theme);
-	split.setVisible(true);
-	return split;
+function history(ledger: IrcObservationLedger): string {
+	return getIrcHistorySemanticProjection(ledger, 100)
+		.lines.map(line => line.text)
+		.join("\n");
 }
 
 describe("IRC visualization red-team", () => {
-	it("keeps same-millisecond/same-customType observations distinct, dedupes persisted delivery, and records both", async () => {
-		const setting = { enabled: false };
-		const { ctx, chatContainer, ledger, addLiveIrcObservationToChat } = eventContext(setting);
+	it("keeps same-millisecond observations distinct and deduplicates persisted delivery without leaking bodies", async () => {
+		const { ctx, chatContainer, ledger, addLiveIrcObservationToChat } = eventContext();
 		const controller = new EventController(ctx);
-		const first = ircMessage("red-one", 1234, "first");
-		const second = ircMessage("red-two", 1234, "second");
-
+		const first = ircMessage("red-one", 1234, "first private body");
+		const second = ircMessage("red-two", 1234, "second private body");
 		await controller.handleEvent({ type: "irc_message", message: first });
 		await controller.handleEvent({ type: "irc_message", message: second });
 		await controller.handleEvent({ type: "message_start", message: first });
-
 		expect(addLiveIrcObservationToChat).toHaveBeenCalledTimes(2);
-		expect(chatContainer.children).toHaveLength(4);
-		expect(ledger.getSidebarRecords().map(record => record.text)).toEqual(["first", "second"]);
-	});
-
-	it("removes rendered IRC components on a sidebar-session reset and allows a fresh observation", async () => {
-		const setting = { enabled: false };
-		const { ctx, chatContainer, ledger } = eventContext(setting);
-		const controller = new EventController(ctx);
-		const split = new IrcSplitViewComponent(chatContainer, ledger, theme);
-		split.setVisible(true);
-		const resetIrcSidebarSession = () => {
-			ledger.reset();
-			controller.resetIrcObservations();
-			split.setVisible(false);
-		};
-
-		await controller.handleEvent({ type: "irc_message", message: ircMessage("before-reset", 1, "before reset") });
 		expect(chatContainer.children).toHaveLength(2);
-
-		resetIrcSidebarSession();
-		expect(chatContainer.children).toHaveLength(0);
-		expect(ledger.getSidebarRecords()).toEqual([]);
-
-		await controller.handleEvent({ type: "irc_message", message: ircMessage("after-reset", 2, "after reset") });
-		expect(chatContainer.children).toHaveLength(2);
-		expect(ledger.getSidebarRecords().map(record => record.text)).toEqual(["after reset"]);
-	});
-
-	it("captures immutable event-time policy across a live setting flip", async () => {
-		vi.useFakeTimers({ now: 0 });
-		const setting = { enabled: false };
-		const { ctx, chatContainer, ledger } = eventContext(setting);
-		const controller = new EventController(ctx);
-		await controller.handleEvent({ type: "irc_message", message: ircMessage("before", 0, "persistent") });
-		setting.enabled = true;
-		await controller.handleEvent({ type: "irc_message", message: ircMessage("after", 1, "ephemeral") });
-
-		expect(ledger.getSidebarRecords().map(record => record.mode)).toEqual(["persistent", "ephemeral"]);
-		vi.advanceTimersByTime(10_000);
-		expect(ledger.getInlineProjection(Date.now()).map(record => record.observationId)).toEqual(["before"]);
-		expect(chatContainer.children).toHaveLength(2);
-	});
-
-	it("replaces a SIXEL sequence whose visible collapsed slice starts inside it exactly once, with footer and no DCS", async () => {
-		terminal.imageProtocol = ImageProtocol.Sixel;
-		Bun.env.PI_FORCE_IMAGE_PROTOCOL = "sixel";
-		Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = "1";
-		const ui = { requestRender: () => {} } as unknown as TUI;
-		const component = new BashExecutionComponent("emit sixel", ui, false);
-		const output = [
-			...Array.from({ length: 18 }, (_, index) => `ordinary ${index}`),
-			`${SIXEL_START}payload-begins`,
-			"payload-continues",
-			`payload-ends${SIXEL_END}`,
-			...Array.from({ length: 5 }, (_, index) => `tail ${index}`),
-		].join("\n");
-		component.setComplete(0, false, { output });
-		const raw = visibleSplit(component).render(160).join("\n");
-		await fs.writeFile(path.join(artifactDir, "collapsed-sixel-visible.ansi"), raw);
-		const plain = Bun.stripANSI(raw);
-
-		expect(plain.split(SIXEL_PLACEHOLDER).length - 1).toBe(1);
-		expect(plain).toMatch(/more lines/u);
-		expect(raw).not.toContain("\x1bP");
-	});
-
-	it("with rapid visibility toggles, never leaks raw DCS into visible renders or stale cached output", async () => {
-		terminal.imageProtocol = ImageProtocol.Sixel;
-		Bun.env.PI_FORCE_IMAGE_PROTOCOL = "sixel";
-		Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = "1";
-		const ui = { requestRender: () => {} } as unknown as TUI;
-		const component = new BashExecutionComponent("emit sixel", ui, false);
-		component.setComplete(0, false, { output: `${SIXEL_START}cached${SIXEL_END}` });
-		const split = new IrcSplitViewComponent(component, new IrcObservationLedger(), theme);
-		const frames: string[] = [];
-		for (let index = 0; index < 20; index++) {
-			split.setVisible(true);
-			frames.push(split.render(100).join("\n"));
-			split.setVisible(false);
-			frames.push(split.render(100).join("\n"));
+		const transcript = Bun.stripANSI(chatContainer.render(100).join("\n"));
+		expect(transcript.match(/\[IRC\]/g)).toHaveLength(2);
+		for (const body of ["first private body", "second private body"]) {
+			expect(transcript).not.toContain(body);
+			expect(history(ledger)).toContain(body);
 		}
-		await fs.writeFile(path.join(artifactDir, "toggle-spam.ansi"), frames.join("\n---FRAME---\n"));
-		expect(frames.filter((_, index) => index % 2 === 0).every(frame => !frame.includes("\x1bP"))).toBe(true);
-		expect(frames.filter((_, index) => index % 2 === 1).every(frame => frame.includes("\x1bP"))).toBe(true);
+		expect(ledger.getHistoryRecords().map(record => record.text)).toEqual([
+			"first private body",
+			"second private body",
+		]);
+	});
+
+	it("removes notices on session reset and accepts a fresh observation", async () => {
+		const { ctx, chatContainer, ledger } = eventContext();
+		const controller = new EventController(ctx);
+		await controller.handleEvent({ type: "irc_message", message: ircMessage("before-reset", 1, "before reset") });
+		expect(chatContainer.children).toHaveLength(1);
+		ledger.reset();
+		controller.resetIrcSession();
+		expect(chatContainer.children).toHaveLength(0);
+		expect(history(ledger)).toBe("");
+		await controller.handleEvent({ type: "irc_message", message: ircMessage("after-reset", 2, "after reset") });
+		expect(chatContainer.children).toHaveLength(1);
+		expect(history(ledger)).toContain("after reset");
+		expect(history(ledger)).not.toContain("before reset");
+	});
+
+	it("retains compact notices and history bodies beyond the former expiry deadline", async () => {
+		vi.useFakeTimers({ now: 0 });
+		const { ctx, chatContainer, ledger } = eventContext();
+		const controller = new EventController(ctx);
+		await controller.handleEvent({ type: "irc_message", message: ircMessage("persistent", 0, "retained body") });
+		const notice = chatContainer.render(100).join("\n");
+		vi.advanceTimersByTime(60_000);
+		expect(chatContainer.render(100).join("\n")).toBe(notice);
+		expect(chatContainer.children).toHaveLength(1);
+		expect(Bun.stripANSI(notice)).toContain("[IRC]");
+		expect(notice).not.toContain("retained body");
+		expect(history(ledger)).toContain("retained body");
 	});
 });
-
-export const ircRedTeamArtifactDir = artifactDir;

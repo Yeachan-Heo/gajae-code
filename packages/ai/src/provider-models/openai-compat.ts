@@ -2327,7 +2327,6 @@ export const GITHUB_COPILOT_REVIEWED_REASONING_MODELS = {
 interface CopilotAdvertisedCapability {
 	api: Api;
 	advertisedEndpoints: boolean;
-	overrideReasoning: boolean;
 	reasoningSupported: boolean;
 	efforts: Effort[];
 	supportsOff: boolean;
@@ -2435,9 +2434,6 @@ function resolveCopilotEntryCapability(
 	return {
 		api,
 		advertisedEndpoints: advertisedApi !== undefined,
-		// Reviewed levels require live confirmation. Older models (e.g. GPT-5.4 mini)
-		// retain their bundled policy on limits-only rows without an effort field.
-		overrideReasoning: reasoning !== undefined || Object.hasOwn(GITHUB_COPILOT_REVIEWED_REASONING_MODELS, modelId),
 		reasoningSupported,
 		efforts,
 		supportsOff: reasoning !== undefined && reasoningSupported && reasoning.supportsOff,
@@ -2487,20 +2483,18 @@ function buildCopilotCompat(
 	if (api === "openai-completions") {
 		base.supportsStore = false;
 		base.supportsDeveloperRole = false;
-		base.supportsReasoningEffort = base.supportsReasoningEffort === true;
 	}
-	if (capability.overrideReasoning) base.supportsReasoningEffort = capability.reasoningSupported;
-	return Object.keys(base).length > 0 ? (base as Model<Api>["compat"]) : undefined;
+	base.supportsReasoningEffort = capability.reasoningSupported;
+	return base as Model<Api>["compat"];
 }
 
 function applyCopilotReasoning(model: Model<Api>, capability: CopilotAdvertisedCapability): void {
-	if (capability.overrideReasoning) {
-		model.reasoning = capability.reasoningSupported;
-		if (model.reasoning) {
-			model.thinking = buildCopilotThinking(model.api, model.id, capability.efforts, capability.supportsOff);
-		} else {
-			delete model.thinking;
-		}
+	// A live row without an effort list must not inherit bundled reasoning controls.
+	model.reasoning = capability.reasoningSupported;
+	if (model.reasoning) {
+		model.thinking = buildCopilotThinking(model.api, model.id, capability.efforts, capability.supportsOff);
+	} else {
+		delete model.thinking;
 	}
 	const compat = buildCopilotCompat(model.api, model.compat, capability);
 	if (compat) (model as { compat?: unknown }).compat = compat;
@@ -2561,6 +2555,10 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 					baseUrl,
 					apiKey,
 					headers: OPENCODE_HEADERS,
+					filterModel: entry => {
+						const type = isRecord(entry.capabilities) ? entry.capabilities.type : undefined;
+						return type === undefined || type === "chat";
+					},
 					mapModel: (
 						entry: OpenAICompatibleModelRecord,
 						defaults: Model<Api>,
@@ -2623,9 +2621,7 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 									headers: { ...OPENCODE_HEADERS },
 								};
 						applyCopilotReasoning(model, capability);
-						if (capability.advertisedEndpoints || capability.overrideReasoning) {
-							model.advertisedCapabilities = true;
-						}
+						model.advertisedCapabilities = true;
 						return model;
 					},
 				}),

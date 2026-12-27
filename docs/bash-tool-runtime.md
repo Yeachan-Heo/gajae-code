@@ -16,6 +16,12 @@ There are two different bash execution surfaces in coding-agent:
 
 Both eventually use `executeBash()` in `src/exec/bash-executor.ts` for non-PTY execution, but only the tool-call path runs normalization/interception, optional managed background-job handling, and tool renderer logic.
 
+## Scheduling and timeouts
+
+Bash is exclusive within an agent's tool-call batch. The scheduler waits for earlier calls before dispatching Bash and holds later calls until the Bash tool returns. A pending card is not evidence that a command started. Independent subagents and already-backgrounded jobs can still run concurrently.
+
+The `[Timeout: …]` footer shows the configured limit, not a timeout error. For local non-PTY commands the execution timer does not cover time queued behind another tool, shell startup or publication of the completed output.
+
 ## End-to-end tool-call pipeline
 
 ## 1) Input handling and parameter merge
@@ -65,10 +71,9 @@ Timeout is clamped to `[1, 3600]` seconds and converted to milliseconds.
 
 ## 4) Artifact allocation
 
-Before execution, the tool allocates an artifact path/id (best-effort) for truncated output storage.
+Bash captures the session's artifact publisher before preparation. When the completed output needs storage, the first writer scans top-level log and claim names for the next ID. Concurrent writers sharing that manager wait for the same scan. Ordinary Bash output allocation still requires an atomic no-replace claim. Bounded retries refresh the starting ID on the first conflict and again if contention persists. Allocation and individual managed reads do not require a full snapshot of unrelated outputs.
 
-- artifact allocation failure is non-fatal (execution continues without artifact spill file),
-- artifact id/path are passed into execution path for full-output persistence on truncation.
+Publication failure leaves the bounded output and a diagnostic, not a reference to an unpublished artifact.
 
 ## 5) PTY vs non-PTY execution selection
 

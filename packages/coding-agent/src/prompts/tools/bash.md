@@ -1,6 +1,7 @@
 Executes commands in a bash-compatible shell session (or an ACP client terminal) for terminal operations like git, bun, cargo, python.
 
 <instruction>
+- Bash is exclusive within a tool-call batch. Later calls wait for it to return; use shared tools such as `read` and `search` for parallel inspections.
 - Use `cwd` to set working directory, not `cd dir && …`
 - Always use bash syntax for local commands, even on Windows where the local shell is bash-compatible, not PowerShell or cmd: use `VAR=value cmd`, `rm`, `ls`, `cat` (not `$env:VAR=…`, `set VAR=…`, `Remove-Item`, `dir`, `type`). Local non-PTY calls always run in the embedded bash-mode shell, even when `shellPath` is configured. Exceptions: a local PTY call (`pty: true`) uses the configured `shellPath` shell when set, and commands forwarded to an ACP client terminal run in the client's shell; use the syntax of that shell instead.
 {{#when restrictionProfile "==" "read-only"}}

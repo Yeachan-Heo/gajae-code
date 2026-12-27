@@ -153,7 +153,9 @@ function managedOwnerSupervisorArgv(platform: NodeJS.Platform): string[] {
 	// The macOS pane process must stay the pinned supervisor PID. Bun's cwd `.env`
 	// autoload could reintroduce the malloc variables the pane scrubs and make the
 	// CLI malloc guard re-exec below the pane PID; a compiled binary never loads it.
-	return platform === "darwin" ? [process.execPath, "--no-env-file", entry] : [process.execPath, entry];
+	return platform === "darwin"
+		? [process.execPath, "--config=/dev/null", "--no-env-file", entry]
+		: [process.execPath, entry];
 }
 
 function validManagedLaunchSpec(spec: ManagedTmuxLaunchSpec, platform: NodeJS.Platform): boolean {
@@ -1310,6 +1312,49 @@ function cleanupCreatedManagedGjcTmuxSession(
 		session.ownerGeneration,
 		proof?.psmuxIncarnation ?? session.psmuxIncarnation,
 	);
+}
+
+/**
+ * Finds the exact managed launch proof for a Broker child session id. Used only
+ * for crash recovery when the Broker crashed before persisting the proof; throws
+ * when the matching session cannot be proven exactly.
+ */
+export function findManagedGjcTmuxLaunchProofBySessionId(
+	sessionId: string,
+	env: NodeJS.ProcessEnv = process.env,
+): ManagedTmuxLaunchProof | "ambiguous" | undefined {
+	const sessions = listGjcTmuxSessions(env).filter(session => session.sessionId === sessionId);
+	if (sessions.length === 0) return undefined;
+	if (sessions.length > 1) return "ambiguous";
+	const session = sessions[0]!;
+	const sessionEnv =
+		effectiveSessionEnvironments.get(session) ?? environmentForProviderAuthority(env, session.providerAuthority);
+	const identity = proveGjcTmuxSessionMutationTarget(session.name, sessionEnv, session.providerAuthority);
+	if (
+		!session.nativeSessionId ||
+		session.nativeSessionId !== identity.nativeSessionId ||
+		!session.ownerGeneration ||
+		!session.sessionStateFile ||
+		session.panePids.length !== 1
+	)
+		throw new Error("gjc_tmux_managed_launch_proof_unavailable");
+	const proof: ManagedTmuxLaunchProof = {
+		name: session.name,
+		nativeSessionId: identity.nativeSessionId,
+		serverPid: identity.serverPid,
+		serverStartTime: identity.serverStartTime,
+		ownerGeneration: session.ownerGeneration,
+		sessionId,
+		sessionStateFile: session.sessionStateFile,
+		pid: session.panePids[0]!,
+		providerIdentity: providerIdentity(
+			session.providerAuthority ?? resolveGjcTmuxProviderContext({ env: sessionEnv }),
+		),
+		psmuxIncarnation: identity.psmuxIncarnation,
+	};
+	if (verifyManagedGjcTmuxSession(proof, sessionEnv) !== "verified")
+		throw new Error("gjc_tmux_managed_launch_proof_mismatch");
+	return proof;
 }
 
 /** Launches one Broker-owned child through the managed owner path and returns only re-proof inputs. */

@@ -25,6 +25,7 @@ import { logger } from "@gajae-code/utils";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { PS_COMMAND } from "../utils/ps-command";
 
 const LOCK_INFO_ENTRY = "info";
 const LOCK_FENCED_OWNER_NAME = "owner";
@@ -838,7 +839,7 @@ export function processStartTime(pid: number): string | null {
 		}
 	} else {
 		try {
-			const result = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], {
+			const result = Bun.spawnSync([PS_COMMAND, "-o", "lstart=", "-p", String(pid)], {
 				stdout: "pipe",
 				stderr: "ignore",
 				env: { ...projectSafeSpawnEnv(), LC_ALL: "C", LANG: "C", TZ: "UTC" },

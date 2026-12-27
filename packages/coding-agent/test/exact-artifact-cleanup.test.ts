@@ -243,7 +243,7 @@ describe("exact managed artifact cleanup", () => {
 		const displacedRoot = path.join(fixture.root, ".staging", `${attemptId}.owned`);
 		const replacementPayload = path.join(staging.dir, "foreign-sentinel");
 		fixtureStores.push(stagingStore);
-		await staging.publishNamedNoReplace("2.bash.log", Buffer.from("owned staged artifact", "utf8"));
+		const filename = `${await staging.save("owned staged artifact", "bash")}.bash.log`;
 		const closeStore = stagingStore.close.bind(stagingStore);
 		const closeSpy = vi.spyOn(stagingStore, "close").mockImplementation(() => closeStore());
 
@@ -267,9 +267,9 @@ describe("exact managed artifact cleanup", () => {
 			expect(closeSpy).toHaveBeenCalled();
 			expect(() => stagingStore.assertBound()).toThrow();
 			expect(fs.readFileSync(replacementPayload, "utf8")).toBe("foreign replacement root");
-			expect(fs.readFileSync(path.join(displacedRoot, "2.bash.log"), "utf8")).toBe("owned staged artifact");
-			expect(fs.existsSync(path.join(fixture.root, "2.bash.log"))).toBe(false);
-			expect(await fixture.manager.save("rollback reused the available ID", "bash")).toBe("0");
+			expect(fs.readFileSync(path.join(displacedRoot, filename), "utf8")).toBe("owned staged artifact");
+			expect(fs.existsSync(path.join(fixture.root, filename))).toBe(false);
+			expect(await fixture.manager.save("rollback kept the failed ID claimed", "bash")).toBe("1");
 		} finally {
 			captureSpy.mockRestore();
 			closeSpy.mockRestore();
@@ -338,15 +338,18 @@ describe("exact managed artifact cleanup", () => {
 		fixtureStores.push(stagingStore);
 		await staging.save("must not publish", "tool");
 
-		const publishSpy = vi.spyOn(fixture.store, "publishNoReplace").mockImplementation(async () => {
+		const publish = fixture.store.publishNoReplace.bind(fixture.store);
+		const publishSpy = vi.spyOn(fixture.store, "publishNoReplace").mockImplementation(async (name, bytes) => {
+			if (name.startsWith(".artifact-id-")) return publish(name, bytes);
 			throw new Error("cleanup_pending");
 		});
 		try {
 			await expect(fixture.manager.commitAttemptStaging(staging, attemptId)).rejects.toThrow("cleanup_pending");
-			expect(publishSpy).toHaveBeenCalledTimes(1);
+			expect(publishSpy.mock.calls.map(([name]) => name)).toEqual([".artifact-id-0", "0.tool.log"]);
 			publishSpy.mockRestore();
-			expect(await fixture.manager.save("publication error remained a failure", "tool")).toBe("0");
-			expect(await fixture.manager.exists("0")).toBe(true);
+			expect(await fixture.manager.save("publication error remained a failure", "tool")).toBe("1");
+			expect(await fixture.manager.exists("0")).toBe(false);
+			expect(await fixture.manager.exists("1")).toBe(true);
 		} finally {
 			publishSpy.mockRestore();
 		}

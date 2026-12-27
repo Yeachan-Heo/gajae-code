@@ -25,14 +25,11 @@ describe("sticky viewport PR1 structural benchmark", () => {
 		}
 		const output = result.workloads.find(workload => workload.name === "equal-output-source-1000");
 		expect(output?.hard).toEqual({ equalNoops: 1_000, renderRequests: 0 });
-		const sidebar = result.workloads.find(workload => workload.name === "irc-sidebar-near-cap-cache");
-		expect(sidebar?.hard.ledgerEpochAdvances).toBe(10_000);
-		expect(sidebar?.hard.unchangedProjectionMisses).toBe(1);
-		expect(sidebar?.hard.unchangedProjectionHits).toBe(99);
-		expect(sidebar?.hard.unchangedStyledMisses).toBe(1);
-		expect(sidebar?.hard.unchangedStyledHits).toBe(99);
-		expect(sidebar?.hard.mutationProjectionMisses).toBe(2);
-		expect(sidebar?.hard.mutationStyledMisses).toBe(2);
-		expect(Number(sidebar?.hard.mutationWrapCalls)).toBeGreaterThan(Number(sidebar?.hard.unchangedWrapCalls));
+		const history = result.workloads.find(workload => workload.name === "irc-history-near-cap-cache");
+		expect(history?.hard.ledgerEpochAdvances).toBe(10_000);
+		expect(history?.hard.unchangedProjectionMisses).toBe(1);
+		expect(history?.hard.unchangedProjectionHits).toBe(99);
+		expect(history?.hard.mutationProjectionMisses).toBe(2);
+		expect(Number(history?.hard.mutationWrapCalls)).toBeGreaterThan(Number(history?.hard.unchangedWrapCalls));
 	});
 });

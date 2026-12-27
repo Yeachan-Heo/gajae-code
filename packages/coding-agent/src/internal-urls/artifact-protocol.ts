@@ -10,9 +10,11 @@
  *
  * Pagination is handled by the read tool via offset/limit parameters.
  */
+import type { Dir } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@gajae-code/utils";
+import { findArtifactFilename } from "../session/artifact-filename";
 import { authorizedArtifactsDirsFromContext } from "./registry-helpers";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext } from "./types";
 
@@ -35,37 +37,44 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			throw new Error("No session - artifacts unavailable");
 		}
 
-		let foundPath: string | undefined;
-		let anyDirExists = false;
+		const managed = context?.managedArtifactReader;
+		const root = managed && path.resolve(managed.root);
+		const assertAuthority = () => {
+			if (!managed || !root || !dirs.includes(root) || !authorizedArtifactsDirsFromContext(context).includes(root)) {
+				throw new Error("Session artifact read is not authorized");
+			}
+			managed.assertAuthorized();
+		};
+		if (managed) assertAuthority();
+		const captured = managed ? await managed.capture(id) : null;
+		let foundPath = captured && root ? path.join(root, captured.filename) : undefined;
+		let anyDirExists = !!managed;
 
+		// Other roots can make a managed ID ambiguous, never supply its bytes.
 		for (const dir of dirs) {
-			let files: string[];
+			if (dir === root) continue;
+			let directory: Dir;
 			try {
-				files = await fs.readdir(dir);
+				directory = await fs.opendir(dir);
 				anyDirExists = true;
 			} catch (err) {
 				if (isEnoent(err)) continue;
 				throw err;
 			}
-			for (const f of files) {
-				if (f.endsWith(".meta.json")) continue;
-				if (f.startsWith(`${id}.`)) {
-					if (foundPath) throw new Error(`artifact://${id} ambiguous id in authorized artifacts`);
-					foundPath = path.join(dir, f);
-				}
-			}
+			const filename = await findArtifactFilename(directory, id, { alreadyFound: foundPath !== undefined });
+			if (filename) foundPath = path.join(dir, filename);
 		}
 
 		if (!anyDirExists) {
 			throw new Error("No artifacts directory found");
 		}
 
-		if (!foundPath) {
+		if (!foundPath || (managed && !captured)) {
 			throw new Error(`artifact://${id} not found`);
 		}
 
-		const file = Bun.file(foundPath);
-		const fullSize = file.size;
+		const source = captured ?? Bun.file(foundPath);
+		const fullSize = source.size;
 		const range = url.searchParams.get("range");
 		let start = 0;
 		let end = fullSize;
@@ -83,14 +92,18 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		// unexpectedly allocate an unbounded string in the protocol handler.
 		const boundedEnd = Math.min(fullSize, end);
 		const MAX_ARTIFACT_READ_BYTES = 16 * 1024 * 1024;
+		const truncated = range === null && fullSize > MAX_ARTIFACT_READ_BYTES;
+		const endExclusive = truncated ? MAX_ARTIFACT_READ_BYTES : boundedEnd;
 		let content: string;
-		if (range !== null) {
-			content = await file.slice(start, boundedEnd).text();
-		} else if (fullSize > MAX_ARTIFACT_READ_BYTES) {
-			const prefix = await file.slice(0, MAX_ARTIFACT_READ_BYTES).text();
-			content = `${prefix}\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${fullSize} bytes shown; use ?range=start-end for a bounded slice.]`;
+		if ("readRange" in source) {
+			assertAuthority();
+			content = source.readRange({ start, endExclusive });
+			assertAuthority();
 		} else {
-			content = await file.text();
+			content = await source.slice(start, endExclusive).text();
+		}
+		if (truncated) {
+			content += `\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${fullSize} bytes shown; use ?range=start-end for a bounded slice.]`;
 		}
 		return {
 			url: url.href,

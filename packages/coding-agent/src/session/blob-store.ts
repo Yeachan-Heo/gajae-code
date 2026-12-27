@@ -12,6 +12,7 @@ import {
 import { isEnoent, logger, postmortem } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { readLinuxProcStartTimeSync } from "../gjc-runtime/linux-proc";
+import { PS_COMMAND } from "../utils/ps-command";
 
 const BLOB_PREFIX = "blob:sha256:";
 const CANONICAL_BLOB_NAME = /^[0-9a-f]{64}$/;
@@ -312,7 +313,7 @@ function residentCacheUtcProcessStart(pid: number): ResidentCacheProcessStart {
 	// side; the explicit GMT suffix fixes the parsing side.
 	let startTimeMs: number | null = null;
 	try {
-		const result = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], {
+		const result = Bun.spawnSync([PS_COMMAND, "-o", "lstart=", "-p", String(pid)], {
 			stdout: "pipe",
 			stderr: "ignore",
 			env: { ...projectSafeSpawnEnv(), LC_ALL: "C", LANG: "C", TZ: "UTC" },
