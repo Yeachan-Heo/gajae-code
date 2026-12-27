@@ -4,6 +4,7 @@ import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-respon
 import { streamGoogle } from "../src/providers/google";
 import { streamGoogleVertex } from "../src/providers/google-vertex";
 import { streamKiroCodeWhisperer } from "../src/providers/kiro-codewhisperer";
+import { streamOllama } from "../src/providers/ollama";
 import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
 import { streamOpenAIResponses } from "../src/providers/openai-responses";
 import { streamPiNative } from "../src/providers/pi-native-client";
@@ -119,6 +120,19 @@ const bedrockModel: Model<"bedrock-converse-stream"> = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 200_000,
 	maxTokens: 8_192,
+};
+
+const ollamaModel: Model<"ollama-chat"> = {
+	id: "llama",
+	name: "Llama",
+	api: "ollama-chat",
+	provider: "ollama",
+	baseUrl: "http://127.0.0.1:11434",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 4096,
+	maxTokens: 1024,
 };
 
 async function withBedrockFetch<T>(fetchImpl: typeof globalThis.fetch, run: () => Promise<T>): Promise<T> {
@@ -487,6 +501,62 @@ describe("provider send dispatch fence", () => {
 		}
 	});
 
+	it("runs the Codex WebSocket dispatch finalizer before connect and before socket send", async () => {
+		const originalWebSocket = global.WebSocket;
+		const constructed: string[] = [];
+		const sends: string[] = [];
+		let finalizeCalls = 0;
+		class RecordingWebSocket {
+			static readonly CONNECTING = 0;
+			static readonly OPEN = 1;
+			static readonly CLOSING = 2;
+			static readonly CLOSED = 3;
+			readyState = RecordingWebSocket.CONNECTING;
+			binaryType = "nodebuffer";
+			onopen: ((event: Event) => void) | null = null;
+			onmessage: ((event: MessageEvent) => void) | null = null;
+			onerror: ((event: Event) => void) | null = null;
+			onclose: ((event: CloseEvent) => void) | null = null;
+			constructor(url: string) {
+				constructed.push(url);
+				setTimeout(() => {
+					this.readyState = RecordingWebSocket.OPEN;
+					this.onopen?.(new Event("open"));
+				}, 0);
+			}
+			send(data: string): void {
+				sends.push(data);
+			}
+			close(): void {
+				this.readyState = RecordingWebSocket.CLOSED;
+			}
+		}
+		global.WebSocket = RecordingWebSocket as unknown as typeof WebSocket;
+		try {
+			const fetchImpl = vi.fn(async () => createSseResponse());
+			const message = await streamOpenAICodexResponses(codexModel, context, {
+				apiKey: codexToken,
+				preferWebsockets: true,
+				sessionId: "codex-ws-dispatch-finalizer",
+				providerSessionState: new Map<string, ProviderSessionState>(),
+				fetch: fetchImpl as unknown as FetchImpl,
+				onProviderDispatch: () => () => {
+					finalizeCalls++;
+					if (finalizeCalls === 2) throw refusalError();
+				},
+			}).result();
+
+			expect(constructed).toHaveLength(1);
+			expect(sends).toEqual([]);
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(message.stopReason).toBe("error");
+			expect(message.errorKind).toBe("local_dispatch_refusal");
+			expect(message.errorCode).toBe("model_unavailable");
+		} finally {
+			global.WebSocket = originalWebSocket;
+		}
+	});
+
 	it("disables automatic redirects for dispatch-gated Google sends", async () => {
 		const inits: RequestInit[] = [];
 		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
@@ -578,6 +648,91 @@ describe("provider send dispatch fence", () => {
 		expect(fetchImpl).not.toHaveBeenCalled();
 		expect(error).toBe(rejection);
 		expect(isLocalDispatchRefusalError(error)).toBe(true);
+	});
+
+	it("runs the synchronous Bedrock dispatch finalizer immediately before fetch", async () => {
+		const fetchImpl = vi.fn(async () => createSseResponse());
+		const message = await withBedrockFetch(fetchImpl as unknown as typeof globalThis.fetch, () =>
+			streamBedrock(bedrockModel, context, {
+				apiKey: "bedrock-test-key",
+				onProviderDispatch: () => {
+					let stale = false;
+					queueMicrotask(() => {
+						stale = true;
+					});
+					return () => {
+						if (stale) throw refusalError();
+					};
+				},
+			}).result(),
+		);
+
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+	});
+
+	it("runs the synchronous Ollama dispatch finalizer immediately before fetch", async () => {
+		const fetchImpl = vi.fn(async () => new Response(""));
+		const message = await streamOllama(ollamaModel, context, {
+			apiKey: "ollama-key",
+			fetch: fetchImpl as unknown as FetchImpl,
+			onProviderDispatch: () => {
+				let stale = false;
+				queueMicrotask(() => {
+					stale = true;
+				});
+				return () => {
+					if (stale) throw refusalError();
+				};
+			},
+		}).result();
+
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+	});
+
+	it("runs the synchronous Codex SSE dispatch finalizer before fetch and rejects redirects", async () => {
+		const inits: RequestInit[] = [];
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			inits.push(init ?? {});
+			return createSseResponse();
+		}) as FetchImpl;
+		const message = await streamOpenAICodexResponses(codexModel, context, {
+			apiKey: codexToken,
+			preferWebsockets: false,
+			fetch: fetchImpl,
+			onProviderDispatch: () => {
+				let stale = false;
+				queueMicrotask(() => {
+					stale = true;
+				});
+				return () => {
+					if (stale) throw refusalError();
+				};
+			},
+		}).result();
+
+		expect(inits).toHaveLength(0);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
+
+		const redirects: Array<RequestInit["redirect"]> = [];
+		const redirectFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			redirects.push(init?.redirect);
+			return createSseResponse();
+		}) as FetchImpl;
+		await streamOpenAICodexResponses(codexModel, context, {
+			apiKey: codexToken,
+			preferWebsockets: false,
+			fetch: redirectFetch,
+			onProviderDispatch: () => {},
+		}).result();
+		expect(redirects).toEqual(["error"]);
 	});
 
 	it("disables automatic redirects for dispatch-gated generic fetch wrappers", async () => {

@@ -121,16 +121,17 @@ export function finalizeProviderDispatch(finalizer: ProviderDispatchFinalizer | 
 }
 
 /**
- * Invokes the neutral per-send dispatch hook. Any thrown or rejected error is
- * normalized to an Error and marked so provider adapters can surface it as a
- * terminal local dispatch refusal instead of classifying it as provider
- * transport evidence.
+ * Invokes the neutral per-send dispatch hook and returns its synchronous final
+ * admission check. Direct transports must run the returned finalizer via
+ * `finalizeProviderDispatch` immediately before their network handoff. Any
+ * thrown or rejected error is normalized and marked as a terminal local
+ * dispatch refusal instead of provider transport evidence.
  */
 export async function invokeProviderDispatch(
 	onProviderDispatch: ProviderDispatchCallback | undefined,
 	dispatch: ProviderDispatch,
-): Promise<void> {
-	await invokeProviderDispatchAdmission(onProviderDispatch, dispatch);
+): Promise<ProviderDispatchFinalizer | undefined> {
+	return invokeProviderDispatchAdmission(onProviderDispatch, dispatch);
 }
 
 /**

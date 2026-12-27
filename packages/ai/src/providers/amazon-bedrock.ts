@@ -42,7 +42,12 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { appendRawHttpRequestDumpFor400, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
-import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	markLocalDispatchRefusal,
+	type ProviderDispatchFinalizer,
+} from "../utils/provider-dispatch";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import { flattenToolRootCombinators, toolWireSchema } from "../utils/schema";
 import {
@@ -342,6 +347,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				const retryBody = new TextEncoder().encode(retryBodyText);
 				const retryHeaders = await buildRequestHeaders(retryBody);
 				if (rawRequestDump) rawRequestDump.body = commandInput;
+				let finalizeDispatch: ProviderDispatchFinalizer | undefined;
 				return fetchWithRetry(url, {
 					method: "POST",
 					headers: retryHeaders,
@@ -350,7 +356,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 					signal: options.signal,
 					maxAttempts: 1,
 					prepareInit: async () => {
-						await invokeProviderDispatch(options.onProviderDispatch, {
+						finalizeDispatch = await invokeProviderDispatch(options.onProviderDispatch, {
 							api: model.api,
 							url,
 							method: "POST",
@@ -359,9 +365,14 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 						});
 						return {};
 					},
+					beforeFetch: () => {
+						finalizeProviderDispatch(finalizeDispatch);
+						finalizeDispatch = undefined;
+					},
 				});
 			};
 
+			let finalizeDispatch: ProviderDispatchFinalizer | undefined;
 			let response = await fetchWithRetry(url, {
 				method: "POST",
 				headers: requestHeaders,
@@ -370,7 +381,7 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				signal: options.signal,
 				maxAttempts: resolveRetryBudget(options.requestMaxRetries, 4) + 1,
 				prepareInit: async () => {
-					await invokeProviderDispatch(options.onProviderDispatch, {
+					finalizeDispatch = await invokeProviderDispatch(options.onProviderDispatch, {
 						api: model.api,
 						url,
 						method: "POST",
@@ -378,6 +389,10 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 						body: bodyText,
 					});
 					return {};
+				},
+				beforeFetch: () => {
+					finalizeProviderDispatch(finalizeDispatch);
+					finalizeDispatch = undefined;
 				},
 			});
 

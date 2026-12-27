@@ -19,7 +19,12 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
 import { captureUnicodeEscapeEvidence, isCompleteJson, parseStreamingJson } from "../utils/json-parse";
-import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	markLocalDispatchRefusal,
+	type ProviderDispatchFinalizer,
+} from "../utils/provider-dispatch";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import { flattenToolRootCombinators, toolWireSchema } from "../utils/schema";
 import {
@@ -447,6 +452,7 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 				"Content-Type": "application/json",
 			};
 			const requestBody = JSON.stringify(body);
+			let finalizeDispatch: ProviderDispatchFinalizer | undefined;
 			let response = await fetchWithRetry(requestUrl, {
 				method: "POST",
 				headers: requestHeaders,
@@ -457,7 +463,7 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 				fetch: options.fetch,
 				...(options.onProviderDispatch ? { redirect: "error" as const } : {}),
 				prepareInit: async () => {
-					await invokeProviderDispatch(options.onProviderDispatch, {
+					finalizeDispatch = await invokeProviderDispatch(options.onProviderDispatch, {
 						api: model.api,
 						url: requestUrl,
 						method: "POST",
@@ -465,6 +471,10 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 						body: requestBody,
 					});
 					return {};
+				},
+				beforeFetch: () => {
+					finalizeProviderDispatch(finalizeDispatch);
+					finalizeDispatch = undefined;
 				},
 			});
 			if (!response.ok && sentForcedToolChoice) {
@@ -494,6 +504,7 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 					rawRequestDump = { ...rawRequestDump, body };
 					options?.onStreamCreated?.();
 					const retryBody = JSON.stringify(body);
+					let retryFinalizeDispatch: ProviderDispatchFinalizer | undefined;
 					response = await fetchWithRetry(requestUrl, {
 						method: "POST",
 						headers: requestHeaders,
@@ -504,7 +515,7 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 						fetch: options.fetch,
 						...(options.onProviderDispatch ? { redirect: "error" as const } : {}),
 						prepareInit: async () => {
-							await invokeProviderDispatch(options.onProviderDispatch, {
+							retryFinalizeDispatch = await invokeProviderDispatch(options.onProviderDispatch, {
 								api: model.api,
 								url: requestUrl,
 								method: "POST",
@@ -512,6 +523,10 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 								body: retryBody,
 							});
 							return {};
+						},
+						beforeFetch: () => {
+							finalizeProviderDispatch(retryFinalizeDispatch);
+							retryFinalizeDispatch = undefined;
 						},
 					});
 				} else {

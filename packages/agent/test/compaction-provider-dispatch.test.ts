@@ -7,7 +7,9 @@ import {
 	markLocalDispatchRefusal,
 	markLocalDispatchRefusalError,
 } from "@gajae-code/ai/utils/provider-dispatch";
+import { hookFetch } from "@gajae-code/utils";
 import { generateBranchSummary } from "../src/compaction/branch-summarization";
+import { requestOpenAiRemoteCompaction, requestRemoteCompaction } from "../src/compaction/openai";
 import { generateHandoff, generateSummary } from "../src/compaction/compaction";
 import type { AgentMessage } from "../src/types";
 
@@ -22,6 +24,19 @@ const MODEL: Model = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 200_000,
 	maxTokens: 32_768,
+};
+
+const OPENAI_MODEL: Model<"openai-responses"> = {
+	id: "gpt-5",
+	name: "GPT-5",
+	api: "openai-responses",
+	provider: "openai",
+	baseUrl: "https://api.openai.com/v1",
+	reasoning: true,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 400_000,
+	maxTokens: 128_000,
 };
 
 const dispatch: ProviderDispatch = {
@@ -145,6 +160,52 @@ describe("compaction provider dispatch forwarding", () => {
 
 		expect(hook).toHaveBeenCalledTimes(1);
 		expect(isLocalDispatchRefusalError(error)).toBe(true);
+	});
+
+	it("runs the remote compaction finalizer before its direct fetch", async () => {
+		let fetchCalls = 0;
+		using _hook = hookFetch(async () => {
+			fetchCalls++;
+			return Response.json({ output: [{ type: "compaction_summary", summary: "unexpected" }] });
+		});
+		let stale = false;
+		const hook = vi.fn(() => {
+			queueMicrotask(() => {
+				stale = true;
+			});
+			return () => {
+				if (stale) throw Object.assign(new Error("Provider configuration changed."), { code: "model_unavailable" });
+			};
+		});
+
+		const error = await requestOpenAiRemoteCompaction(OPENAI_MODEL, "k", [], "compact", undefined, {
+			onProviderDispatch: hook,
+		}).catch(caught => caught);
+
+		expect(hook).toHaveBeenCalledTimes(1);
+		expect(fetchCalls).toBe(0);
+		expect(isLocalDispatchRefusalError(error)).toBe(true);
+	});
+
+	it("rejects redirects for dispatch-gated remote compaction fetches", async () => {
+		const redirects: Array<RequestInit["redirect"]> = [];
+		using _hook = hookFetch(async (_input, init) => {
+			redirects.push(init?.redirect);
+			return Response.json({ summary: "ok" });
+		});
+
+		await requestRemoteCompaction(
+			"https://compact.example.test/v1/compact",
+			{ systemPrompt: "system", prompt: "prompt" },
+			undefined,
+			{ api: "openai-responses", onProviderDispatch: () => {} },
+		);
+		await requestRemoteCompaction("https://compact.example.test/v1/compact", {
+			systemPrompt: "system",
+			prompt: "prompt",
+		});
+
+		expect(redirects).toEqual(["error", undefined]);
 	});
 
 	it("treats an unauthenticated local_dispatch_refusal label as an ordinary provider error", async () => {

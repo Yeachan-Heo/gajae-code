@@ -68,7 +68,12 @@ import {
 	videoInputParts,
 	videoResultItem,
 } from "@gajae-code/ai/utils/openai-responses-video";
-import { invokeProviderDispatch, isLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	isLocalDispatchRefusalError,
+	type ProviderDispatchFinalizer,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "@gajae-code/ai/utils/retry-after";
 import {
 	assertEndpointConfiguration,
@@ -593,8 +598,8 @@ async function dispatchRemoteRequest(
 	url: string,
 	headers: Headers,
 	body: string,
-): Promise<void> {
-	if (!options?.onProviderDispatch) return;
+): Promise<ProviderDispatchFinalizer | undefined> {
+	if (!options?.onProviderDispatch) return undefined;
 	const dispatch: ProviderDispatch = {
 		api: options.api,
 		url,
@@ -602,7 +607,7 @@ async function dispatchRemoteRequest(
 		headers,
 		body,
 	};
-	await invokeProviderDispatch(options.onProviderDispatch, dispatch);
+	return invokeProviderDispatch(options.onProviderDispatch, dispatch);
 }
 
 export interface OpenAiRemoteCompactionOptions {
@@ -686,17 +691,19 @@ export async function requestOpenAiRemoteCompaction(
 	}
 
 	const requestBody = JSON.stringify(request);
-	await dispatchRemoteRequest(
+	const finalizeDispatch = await dispatchRemoteRequest(
 		{ api: model.api, onProviderDispatch: options?.onProviderDispatch },
 		endpoint,
 		new Headers(headers),
 		requestBody,
 	);
+	finalizeProviderDispatch(finalizeDispatch);
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers,
 		body: requestBody,
 		signal,
+		...(options?.onProviderDispatch ? { redirect: "error" as const } : {}),
 	});
 
 	if (!response.ok) {
@@ -1224,12 +1231,19 @@ async function runCodexInlineCompactionAttempt(
 	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
 	try {
 		const requestBody = JSON.stringify(outboundBody);
-		await dispatchRemoteRequest(dispatchOptions, endpoint, new Headers(headers), requestBody);
+		const finalizeDispatch = await dispatchRemoteRequest(
+			dispatchOptions,
+			endpoint,
+			new Headers(headers),
+			requestBody,
+		);
+		finalizeProviderDispatch(finalizeDispatch);
 		const response = await fetch(endpoint, {
 			method: "POST",
 			headers,
 			body: requestBody,
 			signal: requestSignal,
+			...(dispatchOptions?.onProviderDispatch ? { redirect: "error" as const } : {}),
 		});
 		if (!response.ok) {
 			const retryAfterMs = getRetryAfterMsFromHeaders(response.headers);
@@ -1383,12 +1397,19 @@ export async function requestRemoteCompaction(
 	};
 	const genericHeaders = { "content-type": "application/json" };
 	const genericBody = JSON.stringify(sanitizedRequest);
-	await dispatchRemoteRequest(dispatchOptions, endpoint, new Headers(genericHeaders), genericBody);
+	const finalizeDispatch = await dispatchRemoteRequest(
+		dispatchOptions,
+		endpoint,
+		new Headers(genericHeaders),
+		genericBody,
+	);
+	finalizeProviderDispatch(finalizeDispatch);
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers: genericHeaders,
 		body: genericBody,
 		signal,
+		...(dispatchOptions?.onProviderDispatch ? { redirect: "error" as const } : {}),
 	});
 
 	if (!response.ok) {

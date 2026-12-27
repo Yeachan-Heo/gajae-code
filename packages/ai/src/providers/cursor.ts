@@ -32,9 +32,11 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { FirstEventTimeoutError, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
 import {
+	finalizeProviderDispatch,
 	invokeProviderDispatch,
 	isLocalDispatchRefusalError,
 	markLocalDispatchRefusal,
+	type ProviderDispatchFinalizer,
 } from "../utils/provider-dispatch";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
 import { formatErrorMessageWithRetryAfter } from "../utils/retry-after";
@@ -1486,14 +1488,14 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 				"x-cursor-client-type": "cli",
 				"x-request-id": crypto.randomUUID(),
 			};
-			const dispatchProviderSend = async (): Promise<void> => {
-				if (!options?.onProviderDispatch) return;
+			const dispatchProviderSend = async (): Promise<ProviderDispatchFinalizer | undefined> => {
+				if (!options?.onProviderDispatch) return undefined;
 				const dispatchHeaders = new Headers();
 				for (const [name, value] of Object.entries(requestHeaders)) {
 					if (name.startsWith(":")) continue;
 					dispatchHeaders.set(name, value);
 				}
-				await invokeProviderDispatch(options.onProviderDispatch, {
+				const finalize = await invokeProviderDispatch(options.onProviderDispatch, {
 					api: model.api,
 					url: `${targetUrl.origin}/agent.v1.AgentService/Run`,
 					method: "POST",
@@ -1501,9 +1503,10 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 					body: new Uint8Array(requestBytes),
 				});
 				if (options?.signal?.aborted) throw cursorAbortError(options.signal);
+				return finalize;
 			};
 			// Refuse a stale send before opening a proxy tunnel or direct HTTP/2 session.
-			await dispatchProviderSend();
+			let finalizeProviderSend = await dispatchProviderSend();
 			remainingFirstEventTimeoutMs = assertFirstEventBudget();
 
 			// Cursor owns the first-event watchdog, so its budget starts before
@@ -1609,13 +1612,14 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 			options?.onStreamCreated?.();
 			if (options?.signal?.aborted) throw cursorAbortError(options.signal);
 			if (options?.onProviderDispatch) {
-				await dispatchProviderSend();
+				finalizeProviderSend = await dispatchProviderSend();
 				if (h2Settled) {
 					await h2Completion.promise;
 					return;
 				}
 				assertFirstEventBudget();
 			}
+			finalizeProviderDispatch(finalizeProviderSend);
 			h2Request = h2Client.request(requestHeaders);
 			const writer = h2Request as CursorRequestWriter;
 			writer.isActive = () => !h2Settled && !transportTerminalized && !isClosedCursorRequest(writer);

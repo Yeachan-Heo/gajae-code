@@ -77,9 +77,11 @@ import {
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
 import { finalizeVideoInput } from "../utils/openai-responses-video";
 import {
+	finalizeProviderDispatch,
 	invokeProviderDispatch,
 	isLocalDispatchRefusalError,
 	markLocalDispatchRefusal,
+	type ProviderDispatchFinalizer,
 } from "../utils/provider-dispatch";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
@@ -1344,9 +1346,11 @@ async function openCodexWebSocketTransport(
 		retry,
 		retryBudget: getCodexWebSocketRetryBudget(options),
 	});
-	const dispatchWebSocketRequest = async (request: Record<string, unknown>): Promise<void> => {
-		if (!options?.onProviderDispatch) return;
-		await invokeProviderDispatch(options.onProviderDispatch, {
+	const dispatchWebSocketRequest = async (
+		request: Record<string, unknown>,
+	): Promise<ProviderDispatchFinalizer | undefined> => {
+		if (!options?.onProviderDispatch) return undefined;
+		return invokeProviderDispatch(options.onProviderDispatch, {
 			api: model.api,
 			url: toWebSocketUrl(requestContext.url),
 			method: "POST",
@@ -1356,7 +1360,7 @@ async function openCodexWebSocketTransport(
 	};
 	// Fence the WebSocket handshake and payload before any network I/O. A local
 	// refusal is terminal and must not fall back to SSE.
-	await dispatchWebSocketRequest(websocketRequest);
+	let finalizeWebSocketDispatch = await dispatchWebSocketRequest(websocketRequest);
 	// Get the WebSocket connection. If it reconnects (closed, idle eviction, token
 	// refresh, or routing-hint change), canAppend will be reset to false.
 	const connection = await getOrCreateCodexWebSocketConnection(
@@ -1366,6 +1370,7 @@ async function openCodexWebSocketTransport(
 		websocketHeaders,
 		requestSetup.requestSignal,
 		options,
+		() => finalizeProviderDispatch(finalizeWebSocketDispatch),
 	);
 	// If the socket reconnected, discard any delta built against the old socket
 	// and replay the full transformed body instead.
@@ -1373,7 +1378,7 @@ async function openCodexWebSocketTransport(
 		websocketRequest = buildCodexWebSocketRequestWithoutStats(requestContext.transformedBody, websocketState);
 		// A reconnect occurred, so the final request was NOT built with canAppend.
 		canAppendBeforeRequest = false;
-		await dispatchWebSocketRequest(websocketRequest);
+		finalizeWebSocketDispatch = await dispatchWebSocketRequest(websocketRequest);
 	}
 	// Record stats for the final request that will be sent, including whether a reconnect occurred.
 	recordCodexWebSocketRequestStats(websocketState, websocketRequest, canAppendBeforeRequest);
@@ -1384,6 +1389,7 @@ async function openCodexWebSocketTransport(
 		requestSetup.firstEventTimeoutMs,
 		getCodexWebSocketIdleTimeoutMs(model, options?.streamIdleTimeoutMs, options?.reasoning === "persistent"),
 		options?.onStreamCreated,
+		() => finalizeProviderDispatch(finalizeWebSocketDispatch),
 	);
 	return { eventStream, requestBodyForState, transport: "websocket", sentPreviousResponseId };
 }
@@ -3912,6 +3918,7 @@ class CodexWebSocketConnection {
 		firstEventTimeoutMs?: number,
 		idleTimeoutMs = this.#idleTimeoutMs,
 		onStreamCreated?: () => void,
+		beforeSend?: () => void,
 	): AsyncGenerator<Record<string, unknown>> {
 		if (!this.#socket || this.#socket.readyState !== WebSocket.OPEN) {
 			throw createCodexWebSocketTransportError("websocket connection is unavailable");
@@ -3934,6 +3941,7 @@ class CodexWebSocketConnection {
 
 		try {
 			onStreamCreated?.();
+			beforeSend?.();
 			this.#socket.send(JSON.stringify(withCodexRoutingFieldsFirst(request)));
 			let sawFirstProgress = false;
 			const startedAt = Date.now();
@@ -4044,6 +4052,7 @@ async function getOrCreateCodexWebSocketConnection(
 	headers: Headers,
 	signal?: AbortSignal,
 	options?: Pick<OpenAICodexResponsesOptions, "streamFirstEventTimeoutMs" | "streamIdleTimeoutMs" | "reasoning">,
+	beforeConnect?: () => void,
 ): Promise<CodexWebSocketConnection> {
 	const headerRecord = headersToRecord(headers);
 	if (state.connection?.isOpen()) {
@@ -4069,6 +4078,7 @@ async function getOrCreateCodexWebSocketConnection(
 		options?.streamIdleTimeoutMs,
 		options?.reasoning === "persistent",
 	);
+	beforeConnect?.();
 	state.connection = new CodexWebSocketConnection(url, headerRecord, {
 		idleTimeoutMs,
 		onHandshakeHeaders: handshakeHeaders => {
@@ -4107,6 +4117,7 @@ async function openCodexSseEventStream(
 	options?.onStreamCreated?.();
 	const serializedBody = JSON.stringify(body);
 	const dispatch = options?.onProviderDispatch;
+	let finalizeDispatch: ProviderDispatchFinalizer | undefined;
 	const response = await fetchWithRetry(url, {
 		method: "POST",
 		headers,
@@ -4119,9 +4130,10 @@ async function openCodexSseEventStream(
 				: CODEX_RETRY_DELAY_MS * (attempt + 1),
 		maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
 		fetch: fetchOverride,
+		...(dispatch ? { redirect: "error" as const } : {}),
 		prepareInit: dispatch
 			? async () => {
-					await invokeProviderDispatch(dispatch, {
+					finalizeDispatch = await invokeProviderDispatch(dispatch, {
 						api,
 						url,
 						method: "POST",
@@ -4129,6 +4141,12 @@ async function openCodexSseEventStream(
 						body: serializedBody,
 					});
 					return {};
+				}
+			: undefined,
+		beforeFetch: dispatch
+			? () => {
+					finalizeProviderDispatch(finalizeDispatch);
+					finalizeDispatch = undefined;
 				}
 			: undefined,
 	});
