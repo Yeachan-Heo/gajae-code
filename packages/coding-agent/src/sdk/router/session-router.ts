@@ -421,6 +421,12 @@ type AttachedSession = {
 	notificationCancelled: boolean;
 	/** Consecutive refused notification publications; reset by the next delivered frame. */
 	notificationFailures: number;
+	/** Provider frame callbacks that have not settled, including timed-out ones. */
+	notificationInFlight: number;
+	/** Consecutive replacement-subscription setup attempts; reset by a ready replacement. */
+	notificationResubscribeAttempts: number;
+	/** Deduplicates the saturation warning while outstanding callbacks stay at the limit. */
+	notificationWorkSaturated: boolean;
 	readonly notificationCursor: { generation: number; seq: number };
 	published: boolean;
 	initializingPublication: boolean;
@@ -498,6 +504,12 @@ const NOTIFICATION_WORK_TIMEOUT = Symbol("notification_work_timeout");
  * restarted. Mirrors {@link DELIVERY_ATTEMPT_LIMIT} on the ordered path.
  */
 const NOTIFICATION_LOCAL_FAILURE_LIMIT = 5;
+/** Bound on provider frame callbacks still outstanding after timeouts or resubscription. */
+const NOTIFICATION_WORK_IN_FLIGHT_LIMIT = NOTIFICATION_LOCAL_FAILURE_LIMIT;
+/** Bound on consecutive replacement-subscription setup failures before notification recovery stops. */
+const NOTIFICATION_RESUBSCRIBE_ATTEMPT_LIMIT = 5;
+/** Bound on retained subscription cleanup receipts; oldest terminal entries are pruned first. */
+const NOTIFICATION_RECEIPT_LIMIT = 128;
 /**
  * Client-message types the native session server authorizes with the
  * per-session endpoint token (`tokens_match` in crates/gjc-sdk server.rs).
@@ -2086,6 +2098,9 @@ export class SessionRouter {
 			notificationSubscription,
 			notificationCancelled: false,
 			notificationFailures: 0,
+			notificationInFlight: 0,
+			notificationResubscribeAttempts: 0,
+			notificationWorkSaturated: false,
 			notificationCursor,
 			published: false,
 			publication,
@@ -2131,6 +2146,7 @@ export class SessionRouter {
 				.catch(error => {
 					this.#detachNotification(attached!, "cancelled", {
 						detail: `admission hook failed: ${String(error)}`,
+						resubscribe: true,
 					});
 				});
 		} catch (error) {
@@ -2397,6 +2413,11 @@ export class SessionRouter {
 			state,
 			...(reason ? { reason: reason.slice(0, 256) } : {}),
 		});
+		if (this.#notificationReceipts.size <= NOTIFICATION_RECEIPT_LIMIT) return;
+		for (const [subscriptionId, receipt] of this.#notificationReceipts) {
+			if (this.#notificationReceipts.size <= NOTIFICATION_RECEIPT_LIMIT) break;
+			if (receipt.state !== "pending") this.#notificationReceipts.delete(subscriptionId);
+		}
 	}
 
 	async #boundedNotificationWork<T>(
@@ -2513,6 +2534,13 @@ export class SessionRouter {
 			attached.notificationSubscription !== previousSubscription
 		)
 			return;
+		if (attached.notificationResubscribeAttempts >= NOTIFICATION_RESUBSCRIBE_ATTEMPT_LIMIT) {
+			logger.warn(
+				`SDK notification subscription ${previousSubscription.subscriptionId} for session ${attached.sessionId} reached the resubscription attempt limit (${NOTIFICATION_RESUBSCRIBE_ATTEMPT_LIMIT}); notifications remain cancelled.`,
+			);
+			return;
+		}
+		attached.notificationResubscribeAttempts += 1;
 		const subscription = this.#createNotificationSubscription(
 			attached.sessionId,
 			() => attached,
@@ -2528,6 +2556,14 @@ export class SessionRouter {
 				if (!this.#attachmentLive(attached) || attached.notificationSubscription !== subscription) return;
 				await this.#deps.onNotificationSubscriptionReady?.(subscription);
 			})
+			.then(() => {
+				if (
+					this.#attachmentLive(attached) &&
+					attached.notificationSubscription === subscription &&
+					!attached.notificationCancelled
+				)
+					attached.notificationResubscribeAttempts = 0;
+			})
 			.catch(error => {
 				if (
 					this.#attachmentLive(attached) &&
@@ -2536,6 +2572,7 @@ export class SessionRouter {
 				)
 					this.#detachNotification(attached, "cancelled", {
 						detail: `resubscribe failed: ${error instanceof Error ? error.message : String(error)}`,
+						resubscribe: true,
 					});
 			});
 		void setup;
@@ -2556,11 +2593,27 @@ export class SessionRouter {
 		if (attached.notificationCancelled || !this.#attachmentLive(attached)) return;
 		const callback = this.#deps.onNotificationFrame;
 		if (!callback) return;
+		if (attached.notificationInFlight >= NOTIFICATION_WORK_IN_FLIGHT_LIMIT) {
+			if (!attached.notificationWorkSaturated) {
+				attached.notificationWorkSaturated = true;
+				logger.warn(
+					`SDK notification subscription ${attached.notificationSubscription.subscriptionId} for session ${attached.sessionId} reached ${NOTIFICATION_WORK_IN_FLIGHT_LIMIT} outstanding frame callbacks; dropping frames until callbacks settle.`,
+				);
+			}
+			return;
+		}
+		attached.notificationInFlight += 1;
 		const subscription = attached.notificationSubscription;
 		const timeoutMs = this.#deps.notificationWorkTimeoutMs ?? NOTIFICATION_WORK_TIMEOUT_MS;
 		const work = this.#boundedNotificationWork(async control => {
-			await callback(subscription, frame, control);
-			return true;
+			try {
+				await callback(subscription, frame, control);
+				return true;
+			} finally {
+				attached.notificationInFlight = Math.max(0, attached.notificationInFlight - 1);
+				if (attached.notificationInFlight < NOTIFICATION_WORK_IN_FLIGHT_LIMIT)
+					attached.notificationWorkSaturated = false;
+			}
 		}).then(
 			result => {
 				if (attached.notificationSubscription !== subscription || attached.notificationCancelled) return;
