@@ -179,7 +179,7 @@ import {
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import masterModeTemplate from "../prompts/system/master-mode.md" with { type: "text" };
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { AgentRegistry } from "../registry/agent-registry";
 import { createLazyService } from "../runtime/lazy-service";
 import {
 	createOptionalRuntimeServices,
@@ -298,6 +298,7 @@ import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
 import type { WorkspaceTree } from "../workspace-tree";
+import { type AgentRegistration, beginAgentRegistration } from "./agent-registration";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
 import { credentialStoreFingerprint, type InheritedContextGate } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
@@ -1885,6 +1886,18 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	const registration = beginAgentRegistration(options);
+	try {
+		return await createRegisteredSession(options, registration);
+	} finally {
+		registration.finishStartup();
+	}
+}
+
+async function createRegisteredSession(
+	options: CreateAgentSessionOptions,
+	registration: AgentRegistration,
+): Promise<CreateAgentSessionResult> {
 	// Capture the surface before the trustedPromptOnly clone: the WeakMap lookup is keyed by
 	// object identity and the shallow clone would otherwise lose the CLI tag.
 	const primaryControlSurface = primaryControlSurfaceFor(options);
@@ -2186,7 +2199,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
 	let releaseExtensionResources: (() => Promise<void>) | undefined;
 	let processCwdClaimed = false;
-	let hasRegistered = false;
 	let asyncJobManager: AsyncJobManager | undefined;
 	let asyncJobManagerOwned = false;
 	let asyncJobManagerAdmitted = false;
@@ -2218,8 +2230,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		cleanupOwnedMcpManagerOwner = owned;
 		return cleanup;
 	};
-	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
-	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
+	const { registry: agentRegistry, id: resolvedAgentId } = registration;
 	const resolvedAgentDisplayName = options.agentDisplayName ?? (isCanonicalSubSession ? "sub" : "main");
 	const resolvedAgentRosterLabel = resolveAgentRosterLabel(
 		options.agentRosterLabel,
@@ -6681,8 +6692,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// so that subagents launched in the same parallel batch can see each other in
 		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
 		// The session reference is attached after construction below.
-		agentRegistry.register({
-			id: resolvedAgentId,
+		registration.register({
 			displayName: resolvedAgentDisplayName,
 			rosterLabel: resolvedAgentRosterLabel,
 			kind: isCanonicalSubSession ? "sub" : "main",
@@ -6691,7 +6701,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running",
 		});
-		hasRegistered = true;
 
 		const { systemPrompt } = await logger.time(
 			"buildSystemPrompt",
@@ -7695,10 +7704,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			build: buildMcpNotificationBatchMessage,
 		});
 
-		// Attach the live session to the pre-registered ref so peers can route IRC
-		// messages here. Refresh sessionFile in case it was unavailable at pre-register
-		// time. The registered terminal cleanup below unregisters on teardown.
-		agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null);
 		{
 			let cleanupPromise: Promise<void> | undefined;
 			const finishCleanup = async (): Promise<void> => {
@@ -7706,7 +7711,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const cleanup = (async () => {
 					const failures: unknown[] = [];
 					try {
-						agentRegistry.unregister(resolvedAgentId);
+						registration.unregister();
 						releaseCredentialDisabledSubscription();
 						releaseLocalProtocolOverride();
 					} catch (error) {
@@ -7741,6 +7746,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			};
 			session.registerToolSessionCleanup(finishCleanup);
 		}
+		// Install cleanup before checking that we still own the pre-registered ref.
+		registration.attach(session, sessionManager.getSessionFile() ?? null);
 
 		if (model?.api === "openai-codex-responses") {
 			const codexModel = model;
@@ -8397,11 +8404,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			});
 			await attemptCleanup(() => startupPythonCleanup);
-		} else {
-			if (hasRegistered)
-				await attemptCleanup(() => {
-					agentRegistry.unregister(resolvedAgentId);
-				});
+		}
+		// Startup can fail before terminal cleanup is installed, even after construction.
+		await attemptCleanup(() => registration.unregister());
+		if (!hasSession) {
 			// Admission happens before session construction. Any later startup failure
 			// must release this manager's endpoint mapping; a failed restoration cannot
 			// prevent disposal of the owned manager or other startup resources.

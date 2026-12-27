@@ -7,13 +7,14 @@ import { Settings } from "../config/settings";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import { initializeLocalRoot } from "../internal-urls";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../modes/runtime-init";
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { AgentRegistry } from "../registry/agent-registry";
 import { type PrimaryControlSurface, setPrimaryControlSurface } from "../session/primary-control-surface";
 import { assertConfinementSupported } from "../session/session-confinement";
 import { SessionManager } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { type SessionOwnershipMode, sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
+import { startEmbeddedRoot } from "./agent-registration";
 import { createSdkPreferenceControls } from "./preference-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
 
@@ -65,25 +66,6 @@ function embeddedOwnership(
 	return {
 		surface: owner?.surface ?? sessionOwnerSurface(),
 		mode: sessionOwnershipModeFor(settings.getGlobal("session.ownership.mode")),
-	};
-}
-
-// The SDK registers only after asynchronous startup work. Bridge that gap without
-// publishing a placeholder peer or taking over the session's unregister callback.
-const startingAgents = new WeakMap<AgentRegistry, Set<string>>();
-
-function reserveAgentId(registry: AgentRegistry, id: string): () => void {
-	let starting = startingAgents.get(registry);
-	if (starting?.has(id) || registry.get(id)) {
-		throw new Error(`Agent ID "${id}" is already in use in this registry`);
-	}
-	if (!starting) {
-		starting = new Set();
-		startingAgents.set(registry, starting);
-	}
-	starting.add(id);
-	return () => {
-		starting.delete(id);
 	};
 }
 
@@ -346,15 +328,7 @@ export async function createEmbeddedAgentSession(
 			sessionOptions.model !== undefined ||
 			sessionOptions.modelPattern !== undefined ||
 			sessionOptions.activeModelProfile !== undefined;
-		const agentId = sessionOptions.agentId ?? sessionOptions.parentTaskPrefix ?? MAIN_AGENT_ID;
-		const releaseReservation = sessionOptions.agentRegistry
-			? reserveAgentId(sessionOptions.agentRegistry, agentId)
-			: undefined;
-		try {
-			result = await createSession(factoryOptions);
-		} finally {
-			releaseReservation?.();
-		}
+		result = await startEmbeddedRoot(factoryOptions, createSession);
 		const created = result;
 		const loadSessionSlashCommands = (cwd: string) =>
 			loadSlashCommands({
