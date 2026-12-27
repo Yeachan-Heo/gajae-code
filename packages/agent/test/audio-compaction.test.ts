@@ -398,6 +398,7 @@ describe("audio remote compaction", () => {
 			retainedUserTurnIds: ["turn-retained-1", "turn-retained-2"],
 			previousReplacementHistory,
 			previousReplacementHistoryEntryIds: ["turn-previous"],
+			previousReplacementHistoryTruncatedEntryIds: ["turn-previous"],
 			sessionId: "audio-session",
 		});
 		if (!requestBody) throw new Error("Codex compaction request was not sent");
@@ -429,6 +430,7 @@ describe("audio remote compaction", () => {
 		expect(replacementSerialized).not.toContain("audio_read_call");
 		expectNoPrivateAudio(replacementSerialized, forbidden);
 		expect(result.retainedUserEntryIds).toEqual(["turn-previous", "turn-retained-1", "turn-retained-2", null]);
+		expect(result.truncatedRetainedUserEntryIds).toEqual(["turn-previous"]);
 	});
 
 	test("Codex compaction validates and strips audio introduced by a payload hook", async () => {
