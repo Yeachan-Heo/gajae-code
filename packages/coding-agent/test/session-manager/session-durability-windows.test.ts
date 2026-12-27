@@ -873,9 +873,17 @@ describe("managed session Windows durability", () => {
 			restored = true;
 			return exactRestore(...args);
 		});
-		const unlinkOriginal = syncFs.promises.unlink.bind(syncFs.promises);
-		const unlink = vi.spyOn(syncFs.promises, "unlink").mockImplementation(pathname => {
-			if (restored) return Promise.reject(new Error("injected unlink failure"));
+		const unlinkOriginal = syncFs.unlinkSync.bind(syncFs);
+		const unlink = vi.spyOn(syncFs, "unlinkSync").mockImplementation(pathname => {
+			if (
+				restored &&
+				path
+					.resolve(String(pathname))
+					.startsWith(
+						`${path.resolve(first.scope.directoryPath, ".gjc-managed-session-internal", "receipts")}${path.sep}`,
+					)
+			)
+				throw new Error("durability_failed");
 			return unlinkOriginal(pathname);
 		});
 		expect(await openManagedCandidateForWrite(first.scope, first.legacy)).toMatchObject({
@@ -1635,6 +1643,149 @@ describe("managed session Windows durability", () => {
 				fstat.mockRestore();
 				snapshot.mockRestore();
 				restore.mockRestore();
+			}
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+		}
+	});
+
+	it("recovers successive verified Windows serial rebinds after restoring historical migration receipts", async () => {
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = syncFs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			const interrupted = await interruptedArtifactMigration("successive-windows-rebind", "clean");
+			vi.restoreAllMocks();
+			const resolved = resolveManagedScope({
+				cwd: interrupted.cwd,
+				agentDir: interrupted.agentDir,
+				sessionsRoot: interrupted.sessionsRoot,
+			});
+			if (resolved.kind !== "resolved") throw new Error(resolved.message);
+			const scope = resolved.scope;
+			const originalDev = syncFs.lstatSync(scope.directoryPath, { bigint: true }).dev;
+			const sessionsRoot = path.resolve(interrupted.sessionsRoot);
+			const underShiftedPath = (target: unknown): boolean => {
+				const candidate = path.resolve(String(target));
+				return candidate === sessionsRoot || candidate.startsWith(`${sessionsRoot}${path.sep}`);
+			};
+			let shift = 0n;
+			const shifted = (stat: syncFs.BigIntStats): syncFs.BigIntStats =>
+				Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: stat.dev + shift });
+			const rawLstat = syncFs.lstatSync.bind(syncFs);
+			const rawFstat = syncFs.fstatSync.bind(syncFs);
+			const rawOpen = syncFs.openSync.bind(syncFs);
+			const descriptors = new Map<number, string>();
+			const open = vi.spyOn(syncFs, "openSync").mockImplementation(((
+				target: syncFs.PathLike,
+				flags: syncFs.OpenMode,
+				mode?: syncFs.Mode,
+			) => {
+				const descriptor = rawOpen(target, flags, mode);
+				descriptors.set(descriptor, path.resolve(String(target)));
+				return descriptor;
+			}) as typeof syncFs.openSync);
+			const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+				target: syncFs.PathLike,
+				options?: syncFs.StatSyncOptions,
+			) => {
+				const stat = rawLstat(target, options) as syncFs.BigIntStats;
+				return shift !== 0n && typeof stat.dev === "bigint" && underShiftedPath(target) ? shifted(stat) : stat;
+			}) as typeof syncFs.lstatSync);
+			const fstat = vi.spyOn(syncFs, "fstatSync").mockImplementation(((
+				descriptor: number,
+				options?: syncFs.StatSyncOptions,
+			) => {
+				const stat = rawFstat(descriptor, options) as syncFs.BigIntStats;
+				return shift !== 0n && typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(descriptor) ?? "")
+					? shifted(stat)
+					: stat;
+			}) as typeof syncFs.fstatSync);
+			const snapshotDirectoryTree = native.snapshotDirectoryTree;
+			const snapshot = vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(pathname => {
+				const observed = snapshotDirectoryTree(pathname);
+				if (!observed.ok || !observed.snapshot || shift === 0n) return observed;
+				return {
+					ok: true,
+					snapshot: {
+						...observed.snapshot,
+						rootDev: (BigInt(observed.snapshot.rootDev) + shift).toString(),
+						entries: observed.snapshot.entries.map(entry => ({
+							...entry,
+							dev: (BigInt(entry.dev) + shift).toString(),
+						})),
+					},
+				};
+			});
+			const restore = vi.spyOn(native, "exactRestore").mockImplementation((source, destination) => {
+				syncFs.renameSync(source, destination);
+				return { ok: true } as NativeExactUnlinkResult;
+			});
+			const originalUnlink = native.exactUnlink;
+			let interruptDetach = true;
+			const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+				if (!identity?.detachOnly) return originalUnlink(pathname, identity);
+				if (interruptDetach) {
+					interruptDetach = false;
+					throw new Error("test_migration_interruption");
+				}
+				const detachedPath = path.join(path.dirname(String(pathname)), identity.quarantineName!);
+				syncFs.renameSync(String(pathname), detachedPath);
+				return { ok: true, detachedPath } as NativeExactUnlinkResult;
+			});
+			try {
+				shift = 1n;
+				expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+				const device8 = originalDev + 1n;
+				const candidate8 = bindManagedCandidateDigest({
+					...interrupted.candidate,
+					identity: { ...interrupted.candidate.identity, dev: device8 },
+				});
+				if (!candidate8) throw new Error("Missing device-8 legacy candidate");
+				expect(await openManagedCandidateForWrite(scope, candidate8)).toMatchObject({ kind: "error" });
+				expect(syncFs.existsSync(interrupted.artifacts)).toBe(true);
+				const receiptsDirectory = path.dirname(interrupted.receipt);
+				const preparedDevices = await Promise.all(
+					(await fs.readdir(receiptsDirectory))
+						.filter(name => name.endsWith(".prepared.json"))
+						.map(async name => {
+							const record = JSON.parse(await fs.readFile(path.join(receiptsDirectory, name), "utf8")) as {
+								source?: { identity?: { dev?: unknown } };
+							};
+							return record.source?.identity?.dev;
+						}),
+				);
+				expect(preparedDevices).toContain(device8.toString());
+				shift = 2n;
+				expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+				const device9 = originalDev + 2n;
+				const candidate9 = bindManagedCandidateDigest({
+					...interrupted.candidate,
+					identity: { ...interrupted.candidate.identity, dev: device9 },
+				});
+				if (!candidate9) throw new Error("Missing device-9 legacy candidate");
+				expect(() => restorePreparedArtifactRoot(scope, candidate9)).not.toThrow();
+				expect(syncFs.existsSync(interrupted.artifacts)).toBe(true);
+				expect(await Bun.file(path.join(interrupted.artifacts, "payload.txt")).text()).toBe("authoritative");
+			} finally {
+				unlink.mockRestore();
+				restore.mockRestore();
+				snapshot.mockRestore();
+				fstat.mockRestore();
+				lstat.mockRestore();
+				open.mockRestore();
 			}
 		} finally {
 			ManagedSessionScopeTestHooks.platform = undefined;

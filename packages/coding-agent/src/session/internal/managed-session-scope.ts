@@ -5909,19 +5909,44 @@ function cleanupCompletedRecordMatches(
 		const pending = pendingCleanupReceipt(scope, tombstone, target);
 		if (record.taskArtifactOwnerTranscriptDeleted !== true || !pending?.taskArtifactOwnerTranscriptDeleted)
 			return false;
-		const evidence = parseTaskArtifactOwnerDeletionEvidence(record.taskArtifactOwnerDeletionEvidence);
+		const context = taskArtifactOwnerStorageContextForScope(scope);
+		const persistedEvidence = parseTaskArtifactOwnerDeletionEvidence(record.taskArtifactOwnerDeletionEvidence);
 		const outcome = parseTaskArtifactOwnerRetirementOutcome(
-			taskArtifactOwnerStorageContextForScope(scope),
-			evidence,
+			context,
+			persistedEvidence,
 			record.taskArtifactOwnerRetirementOutcome,
 		);
-		if (
-			record.taskArtifactOwnerRetired !== true ||
-			outcome.kind !== "completed" ||
-			!deepSame(evidence, ownerReceipt.taskArtifactOwnerDeletionEvidence) ||
-			!deepSame(outcome, ownerReceipt.taskArtifactOwnerRetirementOutcome)
-		)
-			return false;
+		const ownerEvidence = ownerReceipt.taskArtifactOwnerDeletionEvidence;
+		const ownerOutcome = ownerReceipt.taskArtifactOwnerRetirementOutcome;
+		const reconciled = deepSame(persistedEvidence, ownerEvidence) && deepSame(outcome, ownerOutcome);
+		if (reconciled) {
+			if (record.taskArtifactOwnerRetired !== true || outcome.kind !== "completed") return false;
+		} else {
+			const platform = managedScopePlatform(scope);
+			if (
+				record.taskArtifactOwnerRetired !== true ||
+				outcome.kind !== "completed" ||
+				platform !== "win32" ||
+				ownerEvidence.volumeGuid === undefined ||
+				target.persistedDev === undefined ||
+				target.persistedDev === target.identity.dev ||
+				target.volumeGuid !== ownerEvidence.volumeGuid
+			)
+				return false;
+			try {
+				const reboundEvidence = rebindTaskArtifactOwnerDeletionEvidence(
+					persistedEvidence,
+					canonicalPersistedDeviceId(target.persistedDev, platform),
+					canonicalPersistedDeviceId(target.identity.dev, platform),
+					platform,
+					ownerEvidence.volumeGuid,
+				);
+				const reboundOutcome = { ...outcome, evidence: reboundEvidence };
+				if (!deepSame(reboundEvidence, ownerEvidence) || !deepSame(reboundOutcome, ownerOutcome)) return false;
+			} catch {
+				return false;
+			}
+		}
 	}
 	return (
 		record.schemaVersion === 1 &&
@@ -6229,6 +6254,7 @@ interface MigrationReceiptSourceRecord {
 	readonly policy: unknown;
 	readonly scope: unknown;
 	readonly sourceVolumeGuid?: unknown;
+	readonly sourceArtifactQuarantine?: { readonly detachedPath?: unknown };
 	readonly source: {
 		readonly path?: unknown;
 		readonly sessionId?: unknown;
@@ -6467,6 +6493,46 @@ function reconcileReboundTreeDevices(
 	return rebindArtifactTreeDevices(tree, rebinding.persistedDev, rebinding.liveDev, platform);
 }
 
+function retireSupersededMigrationReceipts(
+	scope: ManagedScope,
+	source: ManagedCandidate,
+	lock: ManagedStorageLock,
+	settledDetachedPath?: string,
+): void {
+	const receiptsDirectory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
+	let names: string[];
+	try {
+		names = fs.readdirSync(receiptsDirectory);
+	} catch (error) {
+		if (hasFsCode(error, "ENOENT")) return;
+		throw error;
+	}
+	let fsyncPath: string | undefined;
+	for (const name of names) {
+		if (!/^[a-f0-9]{64}\.(prepared|detached|published)\.json$/u.test(name)) continue;
+		const pathname = path.join(receiptsDirectory, name);
+		const record = parseMigrationReceiptSource(pathname);
+		if (
+			!record ||
+			record.source.path !== source.path ||
+			record.source.sessionId !== source.sessionId ||
+			record.source.sha256 !== source.identity.sha256
+		)
+			continue;
+		const detachedPath = record.sourceArtifactQuarantine?.detachedPath;
+		if (typeof detachedPath === "string" && detachedPath !== settledDetachedPath && fs.existsSync(detachedPath))
+			continue;
+		lock.assertOwned();
+		try {
+			fs.unlinkSync(pathname);
+			fsyncPath ??= pathname;
+		} catch (error) {
+			if (!hasFsCode(error, "ENOENT")) throw error;
+		}
+	}
+	if (fsyncPath !== undefined) fsyncManagedParent(fsyncPath);
+}
+
 export function restorePreparedArtifactRoot(
 	scope: ManagedScope,
 	source: ManagedCandidate,
@@ -6549,11 +6615,7 @@ export function restorePreparedArtifactRoot(
 			if (originalExists) {
 				if (detachedExists) throw new Error("durability_failed");
 				assertPreparedTree(quarantine.path);
-				if (lock) {
-					lock.assertOwned();
-					fs.unlinkSync(receipt);
-					fsyncManagedParent(receipt);
-				}
+				if (lock) retireSupersededMigrationReceipts(scope, source, lock);
 				return;
 			}
 		} else if (record.detachOutcome === "cleanup_pending") {
@@ -6613,6 +6675,7 @@ export function restorePreparedArtifactRoot(
 			)
 		) {
 			assertPreparedTree(quarantine.path);
+			if (lock && !fs.existsSync(quarantine.detachedPath)) retireSupersededMigrationReceipts(scope, source, lock);
 		}
 		// A changed source pathname is independent retained authority. Do not replace
 		// it with the detached original; retain both roots for recovery.
@@ -6624,6 +6687,7 @@ export function restorePreparedArtifactRoot(
 		directory: true,
 	});
 	if (!result.ok && result.code !== "cleanup_pending") throw new Error("durability_failed");
+	if (lock) retireSupersededMigrationReceipts(scope, source, lock, quarantine.detachedPath);
 }
 
 function restoreDetachedArtifactRoot(detached: DetachedArtifactRoot, cleanup?: SourceArtifactCleanup): void {

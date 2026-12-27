@@ -2096,12 +2096,12 @@ export class ManagedSessionDescendantStore {
 		if (!this.#authority) {
 			const platform = managedStoragePlatform();
 			const named = fs.lstatSync(this.#baseDir, { bigint: true });
-			if (
-				!named.isDirectory() ||
-				named.isSymbolicLink() ||
-				canonicalDeviceId(named.dev, platform) !== this.#subtreeRoot.dev ||
-				canonicalFileId(named.ino) !== this.#subtreeRoot.ino
-			) {
+			const numericMatch =
+				named.isDirectory() &&
+				!named.isSymbolicLink() &&
+				canonicalDeviceId(named.dev, platform) === this.#subtreeRoot.dev &&
+				canonicalFileId(named.ino) === this.#subtreeRoot.ino;
+			if (!numericMatch || (platform === "win32" && this.#subtreeRoot.volumeGuid !== undefined)) {
 				if (!named.isDirectory() || named.isSymbolicLink())
 					throw new Error("Managed descendant root binding changed");
 				const validation = validateManagedDirectoryIdentity(
@@ -2115,6 +2115,7 @@ export class ManagedSessionDescendantStore {
 					platform,
 					managedStorageIdentityResolver(),
 				);
+				if (validation.match === "same") return;
 				if (validation.match !== "volume_renumbered") throw new Error("Managed descendant root binding changed");
 				const previousDev = this.#subtreeRoot.dev;
 				const volumeGuid = validation.identity.volumeGuid ?? this.#subtreeRoot.volumeGuid;

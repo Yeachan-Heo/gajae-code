@@ -173,7 +173,15 @@ export function validateManagedDirectoryIdentity(
 	if (!current.isDirectory() || current.isSymbolicLink()) return { match: "changed", identity: expected };
 	const dev = canonicalDeviceId(current.dev, platform);
 	const ino = canonicalFileId(current.ino);
-	if (dev === expected.dev && ino === expected.ino) return { match: "same", identity: expected };
+	if (dev === expected.dev && ino === expected.ino) {
+		if (platform === "win32" && expected.volumeGuid !== undefined) {
+			const observed = observeManagedDirectoryIdentity(pathname, platform, resolve);
+			if (!observed || observed.volumeGuid !== expected.volumeGuid)
+				return { match: "volume_changed", identity: expected };
+			if (observed.dev !== dev || observed.ino !== ino) return { match: "changed", identity: expected };
+		}
+		return { match: "same", identity: expected };
+	}
 	if (ino !== expected.ino) return { match: "changed", identity: expected };
 	if (platform === "win32" && expected.volumeGuid !== undefined) {
 		const observed = observeManagedDirectoryIdentity(pathname, platform, resolve);

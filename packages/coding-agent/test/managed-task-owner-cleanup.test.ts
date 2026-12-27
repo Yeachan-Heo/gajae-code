@@ -1,12 +1,16 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { NativeExactUnlinkResult, NativeOwnerOnlySecurityResult } from "@gajae-code/natives";
+import * as native from "@gajae-code/natives";
+import { captureManagedFileNoFollow } from "../src/sdk/session-readonly/inspection";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
 	MANAGED_RECEIPTS_DIRECTORY,
+	MANAGED_SESSION_BINDING_FILE,
 	type ManagedCandidate,
 	type ManagedScope,
 	ManagedSessionScopeTestHooks,
@@ -23,6 +27,7 @@ import {
 	deleteManagedSessionCandidate,
 	type ManagedDeleteCandidateResult,
 	managedDirectoryIdentityForScope,
+	managedGcProtocolScopeInspectorForScope,
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceipt,
@@ -30,7 +35,10 @@ import {
 	resolveManagedScopeForWrite,
 	taskArtifactOwnerStorageContextForScope,
 } from "../src/session/internal/managed-session-scope";
-import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import {
+	ManagedSessionDescendantStore,
+	ManagedSessionStorageTestHooks,
+} from "../src/session/internal/managed-session-storage";
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootStore,
@@ -73,6 +81,8 @@ afterEach(() => {
 	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
 	TaskArtifactOwnerAccessTestHooks.platform = undefined;
 	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+	ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+	vi.restoreAllMocks();
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -329,6 +339,7 @@ async function serialRenumberedFixture(
 		const recordPath = path.join(
 			managedInternalDirectory(fixture.scope),
 			MANAGED_RECEIPTS_DIRECTORY,
+			MANAGED_SESSION_BINDING_FILE,
 			`gc-retirement-${transcriptKey}-prepared.json`,
 		);
 		await Bun.write(recordPath, `${JSON.stringify(record)}\n`);
@@ -354,6 +365,117 @@ describe("managed task-artifact owner cleanup", () => {
 		if (receipt) {
 			expect(receipt.taskArtifactOwnerLocator.directoryDev).toBe(fixture.locator.directoryDev);
 			expect(receipt.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(fixture.locator.directoryDev);
+		}
+	});
+
+	it("reconciles completed cleanup owner evidence after a verified Windows serial renumbering", async () => {
+		installWindowsOwnerHooks();
+		const fixture = makeFixture();
+		const originalRemove = native.exactRemoveDirectoryTree;
+		vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (pathname === fixture.ownerPath || pathname === `${fixture.ownerPath}.removing`) {
+				fs.rmSync(String(pathname), { recursive: true, force: true });
+				return { ok: true } as NativeExactUnlinkResult;
+			}
+			return originalRemove(pathname, tree, options);
+		});
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		expect(result.kind).not.toBe("error");
+		const receipt = await ownerReceipt(fixture);
+		expect(receipt?.state).toBe("owner_retired");
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const verifyExpected = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const verifyPath = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurity")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const sessionsRoot = path.resolve(fixture.sessionsRoot);
+		const underShiftedPath = (target: unknown): boolean => {
+			const resolved = path.resolve(String(target));
+			return resolved === sessionsRoot || resolved.startsWith(`${sessionsRoot}${path.sep}`);
+		};
+		const shiftedStat = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: stat.dev + 1n });
+		const open = vi.spyOn(fs, "openSync").mockImplementation(((
+			target: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(target) ? shiftedStat(stat) : stat;
+		}) as typeof fs.lstatSync);
+		const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(descriptor) ?? "")
+				? shiftedStat(stat)
+				: stat;
+		}) as typeof fs.fstatSync);
+		try {
+			const bindingPath = path.join(fixture.scope.directoryPath, MANAGED_SESSION_BINDING_FILE);
+			const protocolPath = managedInternalDirectory(fixture.scope);
+			const binding = captureManagedFileNoFollow(bindingPath);
+			const bindingStat = fs.lstatSync(bindingPath, { bigint: true });
+			const scopeStat = fs.lstatSync(fixture.scope.directoryPath, { bigint: true });
+			const protocolStat = fs.lstatSync(protocolPath, { bigint: true });
+			await expect(
+				managedGcProtocolScopeInspectorForScope(fixture.scope)([
+					{
+						scopePath: fixture.scope.directoryPath,
+						scopeIdentity: {
+							path: fixture.scope.directoryPath,
+							dev: scopeStat.dev.toString(),
+							ino: scopeStat.ino.toString(),
+						},
+						bindingIdentity: {
+							name: MANAGED_SESSION_BINDING_FILE,
+							dev: binding.identity.dev.toString(),
+							ino: binding.identity.ino.toString(),
+							nlink: binding.identity.nlink.toString(),
+							size: binding.identity.size,
+							mtimeNs: binding.identity.mtimeNs.toString(),
+							ctimeNs: binding.identity.ctimeNs.toString(),
+							mode: Number(bindingStat.mode & 0o777n),
+							sha256: binding.identity.sha256,
+						},
+						protocolIdentity: {
+							path: protocolPath,
+							dev: protocolStat.dev.toString(),
+							ino: protocolStat.ino.toString(),
+							mtimeNs: protocolStat.mtimeNs.toString(),
+							ctimeNs: protocolStat.ctimeNs.toString(),
+							mode: Number(protocolStat.mode & 0o777n),
+						},
+					},
+				]),
+			).resolves.toHaveLength(1);
+		} finally {
+			fstat.mockRestore();
+			lstat.mockRestore();
+			open.mockRestore();
+			verifyPath.mockRestore();
+			verifyExpected.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
 		}
 	});
 

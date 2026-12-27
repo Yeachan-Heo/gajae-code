@@ -125,6 +125,33 @@ describe("Windows managed directory volume identity", () => {
 		).toBe("volume_changed");
 	});
 
+	it("refuses equal dev and ino when the stable Windows volume identity differs", () => {
+		const identity = captureManagedDirectoryIdentity(
+			"C:\\sessions",
+			directoryStat(1n, 42n),
+			"win32",
+			resolveVolume(`${VOLUME_A}\\sessions`),
+		);
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				identity,
+				"win32",
+				resolveVolume(`${VOLUME_B}\\sessions`, 1n, 42n),
+			),
+		).toBe("volume_changed");
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				identity,
+				"win32",
+				resolveVolume(`${VOLUME_A}\\sessions`, 1n, 42n),
+			),
+		).toBe("same");
+	});
+
 	it("keeps the cross-platform refusal for a same-inode dev mismatch", () => {
 		const stat = directoryStat(1n, 42n);
 		const identity = captureManagedDirectoryIdentity("C:\\sessions", stat, "linux", resolveVolume(VOLUME_A));
@@ -163,6 +190,29 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 
 			const result = prepareManagedSessionScopeForWriteSync(scope);
 			expect(result.kind).toBe("resolved");
+		});
+
+		it("refuses equal dev and ino when the Windows volume identity moved", () => {
+			ManagedSessionScopeTestHooks.platform = "win32";
+			let canonicalPath = `${VOLUME_A}\\sessions`;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			const scope = preparedScope();
+			canonicalPath = `${VOLUME_B}\\sessions`;
+
+			const result = prepareManagedSessionScopeForWriteSync(scope);
+			expect(result.kind).toBe("error");
+			if (result.kind !== "error") return;
+			expect(result.message).toBe("volume_identity_changed");
 		});
 
 		it("refuses the same-inode dev change when the Windows volume identity moved", () => {
