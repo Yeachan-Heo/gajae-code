@@ -435,6 +435,36 @@ describe("video_read decoder", () => {
 			).resolves.toBe("This video has no audio track.");
 		});
 
+		it("rejects a soundtrack request over 20 minutes on both routes before extracting audio", async () => {
+			const file = path.join(testDir.path(), "long-gap.mp4");
+			// Two frames separated by a timestamp gap avoid encoding a twenty-minute fixture.
+			runFfmpeg([
+				"-f",
+				"lavfi",
+				"-i",
+				"color=black:size=16x16:rate=1:duration=2",
+				"-f",
+				"lavfi",
+				"-i",
+				"anullsrc=r=8000:cl=mono:d=1",
+				"-vf",
+				"setpts=PTS*1202",
+				"-fps_mode",
+				"vfr",
+				"-c:v",
+				"mpeg4",
+				"-c:a",
+				"aac",
+				file,
+			]);
+			const reference = await prepareCodexVideo(await attach(file));
+			for (const read of [executeVideoRead, readCodexVideoFrames]) {
+				await expect(
+					read(reference, { startSeconds: 0, endSeconds: 1201, modalities: ["audio"] }),
+				).resolves.toContain("20 minutes");
+			}
+		});
+
 		it("enforces frame-count and inline-budget limits", async () => {
 			await expect(
 				executeVideoRead(video, {
@@ -627,7 +657,7 @@ describe("video_read decoder", () => {
 				expect(jpegDimensionsFromBase64(cropped.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
 			});
 
-			it("enforces the 12-frame cap, inline budget, frames-only modality, and preview marker", async () => {
+			it("enforces the 12-frame cap, audio and inline budgets, and preview marker", async () => {
 				const prepared = await prepareCodexVideo(video);
 				const request = {
 					startSeconds: 0,
@@ -645,8 +675,16 @@ describe("video_read decoder", () => {
 					...request,
 					modalities: ["frames", "audio"],
 				});
-				expect(typeof audio).toBe("string");
-				expect(audio as string).not.toContain(testDir.path());
+				if (typeof audio === "string") throw new Error(audio);
+				expect(audio.frames).toHaveLength(1);
+				expect(audio.audio?.audio_url).toStartWith("data:audio/wav;base64,");
+				await expect(
+					readCodexVideoFrames(
+						prepared,
+						{ startSeconds: 0, endSeconds: 1, modalities: ["audio"] },
+						{ remainingAudioBytes: 100 },
+					),
+				).resolves.toBe(VIDEO_LIMIT_DIAGNOSTIC);
 				await expect(readCodexVideoFrames(video, request)).resolves.toBe(
 					"The video preview is unavailable. Attach the video again.",
 				);
