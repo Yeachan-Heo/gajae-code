@@ -46,6 +46,7 @@ export const MODEL_NOT_SELECTED_PUBLIC_MESSAGE =
  */
 export class NoModelSelectedError extends Error {
 	readonly code = MODEL_NOT_SELECTED_CODE;
+	readonly admitted = false as const;
 
 	constructor() {
 		super(formatNoModelOnboardingError());

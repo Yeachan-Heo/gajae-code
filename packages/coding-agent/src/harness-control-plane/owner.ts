@@ -782,6 +782,10 @@ export class RuntimeOwner {
 					if (typeof commandId === "string") {
 						this.#bufferedTerminalFrames.push({ mapped, commandId });
 						if (this.#bufferedTerminalFrames.length > 16) this.#bufferedTerminalFrames.shift();
+						if (state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER)) {
+							this.#admissionReconcileActive = true;
+							void this.#requestReconcile();
+						}
 					}
 					return;
 				}
@@ -1610,6 +1614,8 @@ export class RuntimeOwner {
 				latest.pendingDispatch.clientRef === captured.clientRef
 			) {
 				await this.#markDispatchUnresolved(captured.clientRef);
+				this.#admissionReconcileActive = true;
+				void this.#requestReconcile();
 				state = await this.#loadState();
 				await this.#emit("critical", "dispatch_reconcile_unresolved", {
 					reason: "dispatch-send-failed",

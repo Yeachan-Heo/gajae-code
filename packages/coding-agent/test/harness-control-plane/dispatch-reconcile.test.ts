@@ -1107,6 +1107,95 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.reconcileCalls).toBeGreaterThanOrEqual(2);
 	});
 
+	it("starts reconciliation after an ambiguous send timeout and records a later terminal outcome", async () => {
+		const transport = new DurableHostTransport();
+		transport.onSend = async clientRef => {
+			transport.records.set(clientRef, {
+				status: "admitted",
+				commandId: "sdk-command-timeout",
+				turnId: "turn-timeout",
+			});
+			throw Object.assign(new Error("turn.prompt timed out after send"), { code: "timeout" });
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			admissionReconcileMs: 20,
+		});
+		const info = await owner.start();
+
+		const timedOut = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "timeout after send" },
+		})) as Record<string, unknown>;
+		expect(timedOut.ok).toBe(false);
+		await waitFor(
+			async () => (await readSessionState(root, SID))?.pendingDispatch?.commandId === "sdk-command-timeout",
+		);
+		const reconciled = await readSessionState(root, SID);
+		expect(reconciled?.pendingDispatch).toMatchObject({
+			phase: "acknowledged",
+			commandId: "sdk-command-timeout",
+		});
+		expect(reconciled?.lifecycle).toBe("submitted");
+		expect(reconciled?.blockers).toEqual([]);
+		expect(transport.reconcileCalls).toBeGreaterThanOrEqual(1);
+
+		transport.emitLifecycle("agent_end", "sdk-command-timeout");
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+	});
+
+	it("drains a buffered terminal frame after an ambiguous timeout recovers its commandId", async () => {
+		const transport = new DurableHostTransport();
+		let failReconcile = true;
+		transport.reconcilePrompt = async clientRef => {
+			transport.reconcileCalls += 1;
+			if (failReconcile) throw new Error("host reconnect in progress");
+			return transport.records.get(clientRef) ?? { status: "unknown" };
+		};
+		transport.onSend = async clientRef => {
+			transport.records.set(clientRef, {
+				status: "admitted",
+				commandId: "sdk-command-buffer-timeout",
+				turnId: "turn-buffer-timeout",
+			});
+			throw Object.assign(new Error("turn.prompt timed out after send"), { code: "timeout" });
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			admissionReconcileMs: 20,
+		});
+		const info = await owner.start();
+
+		await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "buffer terminal during timeout" },
+		});
+		await waitFor(async () => {
+			const current = await readSessionState(root, SID);
+			return (
+				current?.pendingDispatch?.phase === "intent" &&
+				current.blockers.includes("dispatch-outcome-unknown") &&
+				transport.reconcileCalls >= 1
+			);
+		});
+
+		transport.emitLifecycle("agent_end", "sdk-command-buffer-timeout");
+		await Bun.sleep(20);
+		expect((await readSessionState(root, SID))?.pendingDispatch?.phase).toBe("intent");
+		failReconcile = false;
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("finalizing");
+		expect(transport.reconcileCalls).toBeGreaterThanOrEqual(2);
+	});
+
 	it("preserves a failed prompt fence across an empty operate observation window", async () => {
 		const transport = new DurableHostTransport();
 		transport.terminalOutcomeBeforeAck = { kind: "failed", code: "prompt_failed", message: "provider failed" };

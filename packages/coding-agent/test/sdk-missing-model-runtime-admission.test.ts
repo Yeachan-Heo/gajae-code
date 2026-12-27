@@ -31,7 +31,7 @@ const EXPECTED_MESSAGE = "No model is selected for this session. Select a model 
 
 interface ControlResponse {
 	ok?: boolean;
-	error?: { code?: string; message?: string };
+	error?: { code?: string; message?: string; admitted?: boolean };
 	result?: Record<string, unknown>;
 }
 
@@ -175,19 +175,28 @@ test("the SDK runtime refuses a no-model prompt and releases the clientRef admis
 	const harness = await startRuntimeHarness();
 
 	const first = await harness.control("turn.prompt", { text: "first attempt", clientRef: "runtime-ref" });
-	expect(first).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
+	expect(first).toMatchObject({
+		ok: false,
+		error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE, admitted: false },
+	});
 	// Pre-acceptance refusal: no result, so no commandId/turnId/clientRef is published.
 	expect(first.result).toBeUndefined();
 	expect(JSON.stringify(first)).not.toContain("commandId");
 
-	// No accepted record exists for the refused submission...
+	// The refusal is retained as a reconciliation-visible non-admission for this clientRef...
 	const status = await harness.query("turn.prompt_status", { clientRef: "runtime-ref" });
-	expect(status).toMatchObject({ ok: true, result: { status: "unknown" } });
+	expect(status).toMatchObject({
+		ok: true,
+		result: {
+			status: "failed",
+			clientRef: "runtime-ref",
+			error: { code: EXPECTED_CODE, admitted: false },
+		},
+	});
 
-	// ...and `unknown` alone cannot tell a released reservation from a retained
-	// one, so re-drive the SAME clientRef on a FRESH request. The reservation was
-	// released iff this reaches the live producer again and fails the same way
-	// instead of answering `client_ref_conflict`.
+	// ...without retaining a reservation, so re-drive the SAME clientRef on a FRESH
+	// request. This reaches the live producer again and fails the same way instead of
+	// answering `client_ref_conflict`.
 	const second = await harness.control("turn.prompt", { text: "second attempt", clientRef: "runtime-ref" });
 	expect(second).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
 	expect(second.result).toBeUndefined();
