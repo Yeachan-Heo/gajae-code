@@ -1181,6 +1181,28 @@ describe("session derived artifact cleanup", () => {
 		});
 	}
 
+	it("ignores a neighboring transcript's artifact directory under the spill prefix", async () => {
+		const fixture = makeFixture();
+		const owned = writeSpill(fixture, "idx", "owned");
+		const neighborTranscript = `${fixture.transcriptPath}.spill.dict-neighbor.jsonl`;
+		const neighborArtifacts = neighborTranscript.slice(0, -6);
+		fs.writeFileSync(neighborTranscript, '{"type":"session"}\n');
+		fs.mkdirSync(neighborArtifacts);
+		fs.writeFileSync(path.join(neighborArtifacts, "inner.bin"), "inner\n");
+
+		const authorization = await authorize(fixture, [owned]);
+		expect(authorization.spillFiles.map(spill => spill.path)).toEqual([owned]);
+		removeTranscript(fixture);
+
+		expect(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization)).toEqual({
+			kind: "cleaned",
+		});
+		expect(pathExists(owned)).toBe(false);
+		expect(fs.lstatSync(neighborArtifacts).isDirectory()).toBe(true);
+		expect(fs.readFileSync(path.join(neighborArtifacts, "inner.bin"), "utf8")).toBe("inner\n");
+		expect(fs.readFileSync(neighborTranscript, "utf8")).toBe('{"type":"session"}\n');
+	});
+
 	it("rejects a modified authorization snapshot and preserves a replacement spill", async () => {
 		const fixture = makeFixture();
 		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");

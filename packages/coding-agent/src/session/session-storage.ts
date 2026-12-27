@@ -957,6 +957,29 @@ function derivedPathPresent(pathname: string): boolean {
 	}
 }
 
+function isLiveNeighborTranscriptArtifactsDirectory(pathname: string): boolean {
+	let candidate: fs.BigIntStats;
+	try {
+		candidate = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError("stat", "Derived artifact could not be inspected", {
+			cause: toError(error),
+		});
+	}
+	if (candidate.isSymbolicLink() || !candidate.isDirectory()) return false;
+	let neighbor: fs.BigIntStats;
+	try {
+		neighbor = fs.lstatSync(`${pathname}.jsonl`, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError("stat", "Derived artifact could not be inspected", {
+			cause: toError(error),
+		});
+	}
+	return !neighbor.isSymbolicLink() && neighbor.isFile();
+}
+
 function captureRegularFileIdentity(pathname: string): SessionStorageFileIdentity | undefined {
 	let pre: fs.BigIntStats;
 	try {
@@ -3377,6 +3400,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				!isDerivedSessionMemoryFile(resolvedCandidate, transcriptBase)
 			)
 				continue;
+			// A neighboring transcript's artifact directory (`<other>.jsonl` stripped)
+			// can share our spill prefix; it belongs to that live transcript.
+			if (isLiveNeighborTranscriptArtifactsDirectory(resolvedCandidate)) continue;
 			const identity = captureRegularFileIdentity(resolvedCandidate);
 			if (!identity) continue;
 			const plannedQuarantinePath = allocatePlannedQuarantinePath();
