@@ -100,6 +100,19 @@ test("rejects a skipped legacy input, but respects a disabled native provider", 
 	expect(published).toEqual([[]]);
 });
 
+for (const source of ["global", "legacy"]) {
+	test(`a readable empty project YAML keeps the ${source} model policy`, async () => {
+		await Bun.write(
+			source === "global" ? globalPath : path.join(path.dirname(projectPath), "settings.json"),
+			JSON.stringify(policy),
+		);
+		await Bun.write(projectPath, "");
+		const published: string[][] = [];
+		await recover((_, models) => published.push(models));
+		expect(published).toEqual([policy.enabledModels]);
+	});
+}
+
 for (const alias of ["shared", "global"]) {
 	test.skipIf(process.platform === "win32")(`locks the ${alias} symlink target exactly once`, async () => {
 		const target = alias === "global" ? globalPath : path.join(path.dirname(globalPath), "shared.yml");

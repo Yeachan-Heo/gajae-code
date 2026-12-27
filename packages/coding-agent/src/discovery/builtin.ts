@@ -1032,7 +1032,10 @@ async function readSettingsFile(ctx: LoadContext, file: string, scope: ReadScope
 	const root = await fs.realpath(ctx.repoRoot ?? ctx.cwd);
 	const relative = path.relative(root, pinned.target);
 	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
-	return pinned.read();
+	const content = await pinned.read();
+	// An empty YAML document was successfully read and contributes no settings.
+	// Keep missing files and invalid legacy JSON distinct from that case.
+	return content === "" && path.basename(file) === "config.yml" ? "{}" : content;
 }
 
 async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
