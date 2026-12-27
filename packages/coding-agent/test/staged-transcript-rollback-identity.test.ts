@@ -1,5 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import * as fs from "node:fs";
+import { appendFile, chmod, mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as native from "@gajae-code/natives";
@@ -109,6 +110,23 @@ it("uses the recorded move source rather than a later policy read for managed co
 	expect(await payload()).toBeUndefined();
 });
 
+it("keeps the managed predecessor through the second append check", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	if (!store) throw new Error("Missing managed store");
+	await manager.commitStaged(deferred);
+	const bytes = await readFile(final);
+	const append = store.appendExpectedSync.bind(store);
+	using hook = spyOn(store, "appendExpectedSync").mockImplementation((...args) => {
+		fs.chmodSync(final, 0o400);
+		fs.chmodSync(final, 0o600);
+		return append(...args);
+	});
+	expect(() => manager.appendSessionInit(metadata)).toThrow();
+	expect(hook).toHaveBeenCalledTimes(1);
+	expect(await readFile(final)).toEqual(bytes);
+	expect(await payload()).toBe("candidate payload");
+});
+
 it("revokes managed writes and artifact access before withdrawal can re-enter", async () => {
 	const { manager, store, final, payload } = await candidate(true);
 	if (!store) throw new Error("Missing managed store");
@@ -131,6 +149,56 @@ it("revokes managed writes and artifact access before withdrawal can re-enter", 
 
 for (const managed of [false, true]) {
 	describe(managed ? "managed staged transcript" : "path staged transcript", () => {
+		for (const collision of [false, true]) {
+			it(`refuses an identical staging successor before ${collision ? "collision" : "publication"}`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				const staged = manager.getSessionFile();
+				if (!staged) throw new Error("Missing staging path");
+				if (collision) await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+				const remap = manager.remapStagedArtifactReferences.bind(manager);
+				let successor: Buffer | undefined;
+				using _hook = spyOn(manager, "remapStagedArtifactReferences").mockImplementation(async map => {
+					await remap(map);
+					successor = await replaceWithCopy(staged);
+				});
+				await expect(manager.commitStaged(deferred)).rejects.toThrow("Staged publication and cleanup both failed");
+				if (!successor) throw new Error("Artifact remap did not run");
+				await expect(manager.discardStaged()).rejects.toThrow("Staged session cleanup failed");
+				expect(await readFile(staged)).toEqual(successor);
+				if (collision) expect(await readFile(final, "utf8")).toBe("other");
+				else await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
+				expect(await payload()).toBeUndefined();
+			});
+		}
+
+		for (const change of ["rewrite", "ctime only", "ctime after refresh"]) {
+			it(`refuses a same-inode predecessor change before session_init: ${change}`, async () => {
+				const { manager, final, payload } = await candidate(managed);
+				await manager.commitStaged(deferred);
+				if (change === "ctime after refresh") {
+					manager.appendSessionInit(metadata);
+					await manager.refreshStagedCommitSnapshot();
+				}
+				const bytes = await readFile(final);
+				const before = await stat(final, { bigint: true });
+				if (change === "rewrite") {
+					await writeFile(final, bytes);
+					await utimes(final, before.atime, before.mtime);
+				} else {
+					// utimes can round nanoseconds. Isolate ctime drift with the exact original mtime.
+					await chmod(final, 0o400);
+					await chmod(final, 0o600);
+				}
+				const after = await stat(final, { bigint: true });
+				expect(after.ino).toBe(before.ino);
+				if (change !== "rewrite") expect(after.mtimeNs).toBe(before.mtimeNs);
+				expect(after.ctimeNs).not.toBe(before.ctimeNs);
+				expect(() => manager.appendSessionInit(metadata)).toThrow();
+				expect(await readFile(final)).toEqual(bytes);
+				expect(await payload()).toBe("candidate payload");
+			});
+		}
+
 		it("withdraws the same file after the executor's session_init append", async () => {
 			const { manager, final, payload } = await candidate(managed);
 			await manager.commitStaged(deferred);

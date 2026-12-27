@@ -14951,6 +14951,11 @@ export class SessionManager {
 			this.#managedTranscriptStore();
 			return undefined;
 		}
+		const staged = this.#stagedPublication;
+		const deferred = staged?.committed && staged.deferArtifactFinalize;
+		// A plain writer consumes its predecessor check on the first append. Reopen
+		// for each deferred write so a cached descriptor cannot bypass the fence.
+		if (deferred && this.#persistWriter?.isOpen()) this.#closePersistWriterInternalSync();
 		if (this.#persistWriter && this.#persistWriterPath === this.#sessionFile) {
 			// Every append through an open writer, not only its open, passes enforce's write gate.
 			this.#ownershipClaims.refuseWriteIfRefused();
@@ -14971,8 +14976,6 @@ export class SessionManager {
 				? this.#plainKnownTranscriptStat
 				: undefined;
 		const known = knownBaseline?.stat;
-		const staged = this.#stagedPublication;
-		const deferred = staged?.committed && staged.deferArtifactFinalize;
 		const expectedFirstAppend = deferred ? staged?.publishedFinalSnapshot?.identity : undefined;
 		if (deferred && (!expectedFirstAppend || !(this.#storage instanceof FileSessionStorage)))
 			throw new Error("staged_session_write_refused");
@@ -21958,13 +21961,21 @@ export class SessionManager {
 			const relativePath = path.basename(sessionFile);
 			const bytes = Buffer.from(`${records.map(record => JSON.stringify(record)).join("\n")}\n`, "utf8");
 			let receipt: ManagedAppendReceipt;
-			const predecessor = this.#managedPersistExpectedIdentity;
+			const staged = this.#stagedPublication;
+			const deferred = staged?.committed && staged.deferArtifactFinalize;
+			const predecessor = deferred ? staged.publishedFinalSnapshot?.identity : this.#managedPersistExpectedIdentity;
+			if (deferred && !predecessor) throw new Error("staged_session_write_refused");
 			try {
-				if (this.#managedPersistExpectedIdentity) {
+				if (predecessor) {
 					try {
-						receipt = store.appendExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
+						receipt = store.appendExpectedIdentitySync(
+							relativePath,
+							bytes,
+							predecessor,
+							deferred ? "staged" : undefined,
+						);
 					} catch (err) {
-						if (this.#stagedPublication?.committed && this.#stagedPublication.deferArtifactFinalize) throw err;
+						if (deferred) throw err;
 						let predecessorMissing = false;
 						try {
 							predecessorMissing = store.descriptorExpected(relativePath) === null;
@@ -21987,13 +21998,7 @@ export class SessionManager {
 				throw isPreWriteIdentityRefusal(err) ? new ManagedAppendIdentityMismatchError(relativePath) : err;
 			}
 			this.#managedPersistExpectedIdentity = receipt.identity;
-			const staged = this.#stagedPublication;
-			if (
-				staged?.committed &&
-				staged.deferArtifactFinalize &&
-				records.length === 1 &&
-				records[0]?.type === "session_init"
-			)
+			if (deferred && records.length === 1 && records[0]?.type === "session_init")
 				staged.pendingInit = { line: bytes, receipt: receipt.identity, predecessor };
 			this.#publishSessionCommitMarkerSync(receipt.descriptor);
 		});
@@ -26231,22 +26236,20 @@ export class SessionManager {
 			// Empty attempts skip beforePublish. Never write the staging name once the move can start.
 			staged.stagingSealed = true;
 			artifactsPublished = true;
+			const source = this.#captureIssuedTranscript();
+			if (!source) throw new Error("staged_session_missing");
+			staged.moveSource = source;
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
 				const relative = path.posix.join(SESSION_STAGING_DIRNAME, stagedName);
-				const expected = staged.managedStagingStore.readExpected(stagedName);
-				if (!expected) throw new Error("staged_session_missing");
-				staged.moveSource = expected;
 				publication = "unknown";
 				staged.publishedFinalSnapshot = await staged.managedParentStore.moveFileNoReplace(
 					relative,
 					path.basename(staged.finalSessionFile),
-					expected,
+					source,
 					{ sourceStore: staged.managedStagingStore, sourceStoreRelativePath: stagedName },
 				);
 			} else {
-				const source = captureManagedFileNoFollow(staged.stagedSessionFile);
-				staged.moveSource = source;
 				publication = "unknown";
 				const outcome = classifyNativePublishOutcome(
 					await nativeSessionManager().renameNoReplacePathAsync(
@@ -26410,8 +26413,7 @@ export class SessionManager {
 				identity.dev !== previous.identity.dev ||
 				// Path-backed managed append replaces the inode. Accept its new inode only
 				// if the exact append was bound to our original publication snapshot.
-				(identity.ino !== previous.identity.ino &&
-					(!staged.managedParentStore || predecessor !== previous.identity)) ||
+				(staged.managedParentStore ? predecessor !== previous.identity : identity.ino !== previous.identity.ino) ||
 				identity.dev !== receipt.dev ||
 				identity.ino !== receipt.ino ||
 				identity.nlink !== 1n ||
@@ -26499,6 +26501,14 @@ export class SessionManager {
 		staged.discarded = true;
 	}
 	#removeIssuedTranscript(): void {
+		const current = this.#captureIssuedTranscript();
+		if (!current) return;
+		const { managedStagingStore: store, stagedSessionFile: file } = this.#stagedPublication!;
+		if (store) store.removeExpected(path.basename(file), current);
+		else removePublishedFileExpected(file, current.identity);
+	}
+
+	#captureIssuedTranscript(): ManagedFileSnapshot | undefined {
 		const staged = this.#stagedPublication!;
 		const file = staged.stagedSessionFile;
 		const store = staged.managedStagingStore;
@@ -26516,8 +26526,7 @@ export class SessionManager {
 			throw new Error("staged_session_identity_changed");
 		const digest = store ? this.#managedPersistExpectedIdentity?.sha256 : plain?.sha256;
 		if (digest && current.identity.sha256 !== digest) throw new Error("staged_session_identity_changed");
-		if (store) store.removeExpected(path.basename(file), current);
-		else removePublishedFileExpected(file, current.identity);
+		return current;
 	}
 
 	async commitStagedNestedManaged(): Promise<void> {

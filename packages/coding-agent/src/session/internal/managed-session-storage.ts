@@ -3069,6 +3069,7 @@ export class ManagedSessionDescendantStore {
 		relativePath: string,
 		bytes: Uint8Array,
 		expected: ManagedBoundedAppendExpectation,
+		mode?: "staged",
 	): ManagedAppendReceipt {
 		this.#beforeMutation();
 		this.#assertBound();
@@ -3080,6 +3081,8 @@ export class ManagedSessionDescendantStore {
 				current.ino.toString() === expected.ino &&
 				current.nlink.toString() === expected.nlink &&
 				current.size.toString() === expected.size &&
+				(!mode ||
+					(current.mtimeNs.toString() === expected.mtimeNs && current.ctimeNs.toString() === expected.ctimeNs)) &&
 				current.sha256 === expected.sha256;
 			if (!identityMatches) {
 				throw new ManagedAppendIdentityMismatchError(relativePath);
@@ -3092,6 +3095,7 @@ export class ManagedSessionDescendantStore {
 				this.#subtreeRoot,
 				this.#policy,
 				current,
+				mode,
 			);
 			this.#assertBound();
 			return managedAppendReceiptFromIdentity(appended);
@@ -3114,7 +3118,10 @@ export class ManagedSessionDescendantStore {
 			current.mtimeNs === expected.mtimeNs &&
 			current.ctimeNs === expected.ctimeNs &&
 			current.sha256 === expected.sha256;
-		if (!descriptorMatches) appendExpectation = current;
+		if (!descriptorMatches) {
+			if (mode) throw new ManagedAppendIdentityMismatchError(relativePath);
+			appendExpectation = current;
+		}
 		const relative = this.#relative(this.#resolve(relativePath));
 		const appended = this.#authority.appendManaged(
 			relative,
@@ -3137,6 +3144,7 @@ export class ManagedSessionDescendantStore {
 		relativePath: string,
 		bytes: Uint8Array,
 		expected: ManagedFileIdentity,
+		mode?: "staged",
 	): ManagedAppendReceipt {
 		const bounded = this.captureBoundedAppendExpectation(relativePath);
 		if (!bounded) throw new ManagedAppendIdentityMismatchError(relativePath);
@@ -3147,6 +3155,8 @@ export class ManagedSessionDescendantStore {
 			bounded.size === String(expected.size) &&
 			bounded.mtimeNs === expected.mtimeNs.toString() &&
 			bounded.ctimeNs === expected.ctimeNs.toString();
+		if (mode && (!descriptorMatches || bounded.sha256 !== expected.sha256))
+			throw new ManagedAppendIdentityMismatchError(relativePath);
 		if (!descriptorMatches) {
 			// Metadata-only drift is safe only when the same unlinked file object and
 			// byte-exact predecessor are independently proven. Never accept a changed
@@ -3161,7 +3171,7 @@ export class ManagedSessionDescendantStore {
 			)
 				throw new ManagedAppendIdentityMismatchError(relativePath);
 		}
-		return this.appendExpectedSync(relativePath, bytes, bounded);
+		return this.appendExpectedSync(relativePath, bytes, bounded, mode);
 	}
 
 	appendSync(relativePath: string, bytes: Uint8Array): ManagedAppendReceipt {
@@ -5007,7 +5017,7 @@ function replaceManagedFileGeneratedSync(
 	expectedDestination?: ManagedFileSnapshot["identity"],
 	acceptCommittedCleanupFailure = false,
 	operation: "replace" | "append" = "replace",
-	control?: "artifact-id-control",
+	control?: "artifact-id-control" | "staged",
 ): ManagedFileSnapshot["identity"] {
 	const parent = path.dirname(destination);
 	ensureManagedDirectory(parent, root, policy);
@@ -5124,7 +5134,10 @@ function replaceManagedFileGeneratedSync(
 			// returns, any failure that carries a detached/retained path is
 			// post-mutation evidence and must surface unchanged for receipt recovery.
 			const native = nativeSessionStorage();
-			const replace = control ? native.exactReplaceOwnerOnlyPath : native.exactReplacePath;
+			// Windows exact replacement checks ChangeTime on the retained handle. Unix
+			// needs the owner-only variant to recheck ctime immediately before exchange.
+			const ownerOnly = control === "artifact-id-control" || (control === "staged" && process.platform !== "win32");
+			const replace = ownerOnly ? native.exactReplaceOwnerOnlyPath : native.exactReplacePath;
 			const replaced = replace(
 				staging,
 				destination,
@@ -5326,6 +5339,7 @@ function appendManagedFileStreamingSync(
 	root: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy,
 	predecessor = captureManagedFileIdentityStreamingNoFollow(destination),
+	mode?: "staged",
 ): ManagedFileSnapshot["identity"] {
 	if (predecessor.size > MANAGED_ARTIFACT_MAX_FILE_BYTES - appendedBytes.byteLength)
 		throw new Error("content_too_large");
@@ -5383,6 +5397,7 @@ function appendManagedFileStreamingSync(
 		predecessor,
 		true,
 		"append",
+		mode,
 	);
 }
 
