@@ -1112,6 +1112,49 @@ describe("SDK same-session native prompt revision", () => {
 			await manager.close();
 		}
 	});
+
+	it("caches direct children without mutating the topology during nested projection", async () => {
+		const manager = SessionManager.inMemory(dir.path());
+		try {
+			const assistantMessage = (text: string, timestamp: number) =>
+				manager.appendMessage({
+					role: "assistant",
+					content: [{ type: "text", text }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "test",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp,
+				});
+			const first = manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+			const wrapperA = manager.appendCustomEntry("metadata", {});
+			manager.branch(first);
+			manager.appendCustomEntry("metadata", {});
+			manager.appendMessage({ role: "user", content: "answered", timestamp: 2 });
+			assistantMessage("answered reply", 3);
+			await Bun.sleep(10);
+			manager.branch(wrapperA);
+			const pending = manager.appendMessage({ role: "user", content: "pending", timestamp: 4 });
+			manager.resetLeaf();
+			const second = manager.appendMessage({ role: "user", content: "second", timestamp: 5 });
+			assistantMessage("second answer", 6);
+			const lifecycle = { generation: 0, transitioning: false, disposed: false };
+			const view = { sessionLifecycle: lifecycle, sessionManager: manager } as unknown as AgentSession;
+
+			expect(getEmbeddedPromptRevision(view, pending)).toBeUndefined();
+			expect(getEmbeddedPromptRevision(view, second)).toEqual({ index: 1, count: 2, previous: first });
+		} finally {
+			await manager.close();
+		}
+	});
 });
 
 it("applies a revision whose turn stops to wait for a background job it launched with await", async () => {

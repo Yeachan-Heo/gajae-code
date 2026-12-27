@@ -335,8 +335,9 @@ export function getEmbeddedPromptRevision(session: AgentSession, entryId: string
 		anchor = parent.parentId;
 	}
 	const prompts: SessionRevisionNode[] = [];
-	const pending = revisionChildren(manager, anchor, children);
-	if (!pending) return undefined;
+	const initialPending = revisionChildren(manager, anchor, children);
+	if (!initialPending) return undefined;
+	const pending = [...initialPending];
 	const visited = new Set<string>();
 	for (let index = 0; index < pending.length; index++) {
 		const candidate = pending[index]!;
