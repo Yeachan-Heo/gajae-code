@@ -2690,14 +2690,15 @@ export class InputController {
 		const editor = this.ctx.editor;
 		const editorText = editor.getText();
 		const signal = context.signal;
+		const kind = audioPaths.some(isPastedWebm) ? "media" : "audio";
 		try {
-			const hasWebm = audioPaths.some(isPastedWebm);
-			const action = hasWebm ? "Attach media" : "Attach audio";
-			const notice = hasWebm
-				? "WebM may send audio or video frames to the model."
-				: "Only attach files you intend to send to the model.";
+			const action = `Attach ${kind}`;
+			const notice =
+				kind === "media"
+					? "WebM may send audio or video frames to the model."
+					: "Only attach files you intend to send to the model.";
 			const selection = await this.ctx.showHookSelector(
-				`Attach ${audioPaths.length} pasted ${hasWebm ? "media" : "audio"} ${audioPaths.length === 1 ? "file" : "files"}?\n${notice}`,
+				`Attach ${audioPaths.length} pasted ${kind} ${audioPaths.length === 1 ? "file" : "files"}?\n${notice}`,
 				[action, "Paste paths literally"],
 				{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
 			);
@@ -2717,7 +2718,7 @@ export class InputController {
 			});
 		} catch {
 			if (signal.aborted) return false;
-			this.ctx.showStatus("Failed to attach pasted audio");
+			this.ctx.showStatus(`Failed to attach pasted ${kind}`);
 			return false;
 		}
 	}

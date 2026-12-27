@@ -91,6 +91,16 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(declined.inserted).toEqual([text]);
 	});
 
+	it("keeps the literal WebM path when media confirmation fails", async () => {
+		const text = "/workspace/clip.webm";
+		const paste = createController({ text });
+		Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
+		paste.showHookSelector.mockRejectedValueOnce(new Error("private details"));
+		await paste.controller.handleImagePaste();
+		expect(paste.inserted).toEqual([text]);
+		expect(paste.showStatus).toHaveBeenCalledWith("Failed to attach pasted media");
+	});
+
 	it("uses Finder WebM URLs as media mentions instead of falling back to the generic file icon", async () => {
 		const finder = createController({ fileUrls: ["/workspace/take.webm"] });
 		Object.assign(finder.ctx, { session: { canReadAudio: () => true } });
