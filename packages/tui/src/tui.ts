@@ -2214,7 +2214,12 @@ export class TUI extends Container {
 				this.#pendingHostOffset = undefined;
 				this.#hostRecoveryTarget = undefined;
 				this.#hostHistoryTop = undefined;
-				if (queuedTarget === 0) continue;
+				if (queuedTarget === 0) {
+					// A confirmed reset already satisfied the live request; otherwise
+					// keep it queued so the drain retries the return to live.
+					if (resetResult !== 0) this.#pendingHostOffset = 0;
+					continue;
+				}
 				this.#hostScrollUnavailable = true;
 				const target = queuedTarget ?? localTarget;
 				if (!this.#stopped && target) this.#scrollLocalViewportBy(-target);

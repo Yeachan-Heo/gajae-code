@@ -1016,6 +1016,54 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
+	it.each([
+		"acknowledged",
+		"failed",
+	] as const)("retains a queued live request when a recovery reset is %s", async outcome => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const reset = Promise.withResolvers<number | undefined>();
+		const offsets: number[] = [];
+		const received: string[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offsets.length === 1) return undefined;
+				if (offsets.length === 2) return reset.promise;
+				return 0;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = Object.assign(new Text("status\neditor", 0, 0), {
+			handleInput(data: string) {
+				received.push(data);
+			},
+		});
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		tui.setFocus(footer);
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+
+			term.sendInput("x"); // Queue input while the recovery reset is pending.
+			expect(offsets).toEqual([9, 0]);
+			reset.resolve(outcome === "acknowledged" ? 0 : undefined);
+			await Bun.sleep(0);
+			expect(offsets).toEqual(outcome === "acknowledged" ? [9, 0] : [9, 0, 0]);
+			expect(received).toEqual(["x"]);
+		} finally {
+			reset.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
 	it("falls back locally instead of sending a queued wheel target after a lost host reply", async () => {
 		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
 		const page = Promise.withResolvers<number | undefined>();
