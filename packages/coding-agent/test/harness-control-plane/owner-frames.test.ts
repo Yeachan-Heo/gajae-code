@@ -504,11 +504,13 @@ describe("owner frame -> observability", () => {
 			expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
 			expect((await readSessionState(root, SID))?.lifecycle).not.toBe("finalizing");
 			const restarted = new FrameTransport();
+			const retried = spyOn(restarted, "sendPrompt");
 			owner = finishingOwner(restarted);
 			const next = await owner.start();
 			restarted.emit({ type: "agent_end", commandId: "other" });
 			const retry = await callEndpoint(next.socketPath, { verb: "operate", input: { ...input, maxIterations: 1 } });
 			expect(retry).toMatchObject({ ok: false });
+			if (race === "busy") expect(retried).toHaveBeenCalledTimes(1);
 			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 		});
 	}

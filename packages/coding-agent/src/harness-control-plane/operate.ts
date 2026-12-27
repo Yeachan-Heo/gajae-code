@@ -130,7 +130,10 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		});
 		// A missing start does not undo the SDK ACK. Yield to observation;
 		// the recovery loop must not re-inject an already owned command.
-		if (acc.reason === "no-agent-start-within-timeout") maxIterations = 0;
+		// Busy preflight and a negative ACK never transferred a command to the SDK.
+		// Persisting submitted for either would look like an unidentifiable legacy ACK.
+		lifecycle = acc.reason === "no-agent-start-within-timeout" ? "submitted" : "observing";
+		if (lifecycle === "submitted") maxIterations = 0;
 		return acc.accepted;
 	};
 
@@ -138,7 +141,7 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 	let accepted = opts.finalizing || (await submit());
 	// A turn can finish before the ACK. Classify it once even without a polling budget.
 	if (maxIterations <= 0 && accepted && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
-	lifecycle = accepted ? "observing" : "submitted";
+	if (opts.finalizing) lifecycle = "observing";
 	let iterations = 0;
 
 	while (iterations < maxIterations) {
@@ -153,7 +156,6 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 				lifecycle = "finalizing";
 				break;
 			}
-			lifecycle = accepted ? "observing" : "submitted";
 			continue;
 		}
 

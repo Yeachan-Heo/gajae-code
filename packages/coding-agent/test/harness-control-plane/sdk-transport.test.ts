@@ -197,6 +197,10 @@ describe("SDK harness prompt acceptance", () => {
 						: "prompt-replay-gap";
 				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({
 					evidence: { observation: { readyForSubmit: false, submitUnavailableReason: reason } },
+					nextAllowedActions: expect.arrayContaining([
+						...["submit", "recover", "validate", "finalize"].map(verb => ({ verb, available: false, reason })),
+						{ verb: "retire", available: true },
+					]),
 				});
 				for (const verb of ["operate", "submit", "validate", "finalize", "recover"]) {
 					const result = await callEndpoint(socketPath, {

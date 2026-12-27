@@ -585,7 +585,10 @@ export class RuntimeOwner {
 			kind,
 			state: view,
 			evidence,
-			nextAllowedActions: nextAllowedActions(view.lifecycle, true, { submitUnavailableReason: submitGateReason }),
+			nextAllowedActions: nextAllowedActions(view.lifecycle, true, {
+				submitUnavailableReason: submitGateReason,
+				recoveryFence: this.#recoveryFence,
+			}),
 			writer: { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch },
 		};
 		await (framePersistence ? this.#framePersistence.appendEvent : appendEvent)(
@@ -605,7 +608,10 @@ export class RuntimeOwner {
 			ok,
 			state: buildStateView(state, true),
 			evidence,
-			nextAllowedActions: nextAllowedActions(state.lifecycle, true, { submitUnavailableReason: submitGateReason }),
+			nextAllowedActions: nextAllowedActions(state.lifecycle, true, {
+				submitUnavailableReason: submitGateReason,
+				recoveryFence: this.#recoveryFence,
+			}),
 		};
 	}
 
