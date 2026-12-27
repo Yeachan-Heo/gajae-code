@@ -1307,6 +1307,7 @@ export class TUI extends Container {
 	// Tool expansion and editor popups are views of the current output revision.
 	// Neither is a new turn whose rows should be appended to native history.
 	#inspectionSource: ViewportOutputSource | undefined;
+	#paintedOutputSource: ViewportOutputSource | null = null;
 	#latestRenderedPlacementOwners = new Map<string, KittyPlacementOwner>();
 	#kittyPlacementSpans: KittyPlacementSpan[] = [];
 	#latestRaw: string[] = [];
@@ -1987,6 +1988,7 @@ export class TUI extends Container {
 		this.#latestBodyStart = 0;
 		this.#latestBodyRows = 0;
 		this.#inspectionSource = undefined;
+		this.#paintedOutputSource = null;
 		this.#transcriptIdentityResetPending = true;
 		this.#manualOutputNotice = false;
 		this.#paintedManualOutputNotice = false;
@@ -2330,6 +2332,7 @@ export class TUI extends Container {
 				this.#manualSuffixLineCount = liveSuffixLineCount;
 				this.#manualFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				this.#latestRenderedLines = liveLines.slice();
+				this.#paintedOutputSource = this.#viewportOutputSource;
 				this.#latestRenderedFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				if (
 					!this.#inspectionSource &&
@@ -3457,6 +3460,7 @@ export class TUI extends Container {
 		this.#latestBodyStart = 0;
 		this.#latestBodyRows = 0;
 		this.#inspectionSource = undefined;
+		this.#paintedOutputSource = null;
 		this.#manualFrontierSpacerLineCount = 0;
 		this.#resizeRenderQueued = false;
 		this.#resizeRenderMutationQueued = false;
@@ -3745,7 +3749,9 @@ export class TUI extends Container {
 		}
 		if (renderMetrics.enabled) renderMetrics.recordRequest(source);
 		if (source === "tools.expansion" && this.#viewportOutputSource && this.#viewportAnchorComponent) {
-			this.#inspectionSource = this.#viewportOutputSource;
+			// A queued append and Ctrl+O can share a frame. Inspect only the
+			// revision already painted, never the as-yet unseen append.
+			this.#inspectionSource = this.#paintedOutputSource ?? undefined;
 		}
 		const widthSettleRequest = source.startsWith("resize.width-settled");
 		const mutationRequest = source !== "resize" && !widthSettleRequest;
@@ -5660,6 +5666,7 @@ export class TUI extends Container {
 	}
 
 	#refreshPaintedLiveViewportObservation(height: number): void {
+		this.#paintedOutputSource = this.#viewportOutputSource;
 		const selectableStart = Math.max(this.#leadingToolRows, this.#liveOverlapEnd);
 		this.#committedTranscriptRows = Array.from({ length: height }, (_, screenRow) => {
 			const transcriptRow = this.#viewportTopRow + screenRow;
@@ -6600,6 +6607,7 @@ export class TUI extends Container {
 		if (
 			anchoredBody &&
 			this.#viewportOutputSource &&
+			this.#paintedOutputSource === this.#viewportOutputSource &&
 			!initialRender &&
 			sameWidth &&
 			frontierPreviousHeight === height &&

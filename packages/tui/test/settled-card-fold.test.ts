@@ -7,6 +7,37 @@ function lines(render: () => string[]): Component {
 }
 
 describe("folding completed output above the pinned composer", () => {
+	it("admits a settled reply when tool expansion is requested before its first paint", async () => {
+		const term = new VirtualTerminal(40, 12, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const chat = new Container();
+		const original = Array.from({ length: 30 }, (_, i) => `old-${i}`);
+		const reply = Array.from({ length: 24 }, (_, i) => `reply-${i}`);
+		const footer = lines(() => ["status", "editor"]);
+		chat.addChild(lines(() => original));
+		tui.addChild(chat);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			chat.addChild(lines(() => reply));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender(false, "tools.expansion");
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([
+				...original,
+				...reply,
+				"status",
+				"editor",
+			]);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("admits the next reply after folding a card that completed while expanded", async () => {
 		const term = new VirtualTerminal(80, 32, { isProcessTerminal: true });
 		const tui = new TUI(term);
