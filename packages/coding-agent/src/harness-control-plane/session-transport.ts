@@ -29,8 +29,8 @@ export interface HarnessSessionTransport {
 	 * `context.acknowledgeDirectOwnerStopReentry()` before its first await.
 	 */
 	close(context?: HarnessSessionTransportCloseContext): Promise<void>;
-	/** Return a synchronous disposer that fully severs this event subscription. */
-	onEventFrame?(listener: (frame: Record<string, unknown>) => void): () => void;
+	/** Deliver a missed terminal only for the persisted command, never replay start evidence. */
+	onEventFrame?(listener: (frame: Record<string, unknown>) => void, resumeCommandId?: string): () => void;
 	isLive?(): boolean;
 	lastFrameAt?(): string | null;
 	getLastAssistantText?(): Promise<string | null>;

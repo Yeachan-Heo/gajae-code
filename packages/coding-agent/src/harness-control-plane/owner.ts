@@ -306,11 +306,16 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
+		if (this.#opts.transport.onEventFrame) {
+			const previous = await readSessionState(root, sessionId);
+			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(
+				frame => this.#handleFrame(frame),
+				previous?.promptCommandId ?? undefined,
+			);
+			await this.#drainOperateFrames();
+		}
 		await this.#server.listen();
 		await this.#emit("info", "owner_started", { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch });
-		if (this.#opts.transport.onEventFrame) {
-			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(frame => this.#handleFrame(frame));
-		}
 		return { ownerId: this.ownerId, socketPath: this.#socketPath, leaseEpoch: this.#leaseEpoch };
 	}
 
@@ -392,7 +397,7 @@ export class RuntimeOwner {
 		const ends = new Map<string, { cursor: number; mapped: AgentWireOwnerObservation; failed: boolean }>();
 		this.#pendingEnds = ends;
 		let result: AcceptanceResult | undefined;
-		let acknowledgedAt: number | undefined;
+		let acknowledged = false;
 		try {
 			// A prior turn may have finished while operate_started was being recorded.
 			await this.#drainOperateFrames();
@@ -410,7 +415,10 @@ export class RuntimeOwner {
 						throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
 				},
 				async (commandId, cursor) => {
-					acknowledgedAt = cursor;
+					// From this point the frame pump knows the command. Never defer
+					// a correlated terminal until the start deadline expires.
+					acknowledged = true;
+					this.#pendingEnds = undefined;
 					this.#enqueueFrame(
 						() =>
 							this.#withLifecycleMutation(async () => {
@@ -426,6 +434,9 @@ export class RuntimeOwner {
 							}),
 						"admission",
 					);
+					const early = ends.get(commandId);
+					if (early && early.cursor > cursor)
+						this.#enqueueFrame(() => this.#emitMapped(early.mapped, commandId, early.failed), "admission");
 					await this.#drainOperateFrames();
 				},
 			);
@@ -445,9 +456,8 @@ export class RuntimeOwner {
 					}
 					return state.promptCommandId;
 				});
-				const end = commandId && ends.get(commandId);
-				if (end && end.cursor > (result?.agentStartCursor ?? acknowledgedAt ?? -1))
-					await this.#emitMapped(end.mapped, commandId, end.failed);
+				const end = !acknowledged && commandId && ends.get(commandId);
+				if (end) await this.#emitMapped(end.mapped, commandId, end.failed);
 			}, "admission");
 			await this.#drainOperateFrames();
 		}
@@ -695,6 +705,8 @@ export class RuntimeOwner {
 				signal.aborted ||
 				this.#retiring ||
 				this.#stopPromise ||
+				state.promptStartPending ||
+				state.blockers.includes(FAILED_PROMPT) ||
 				state.lifecycle === "retired" ||
 				state.lifecycle === "completed"
 			) {

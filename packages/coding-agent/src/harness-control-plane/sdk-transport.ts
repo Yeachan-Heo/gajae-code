@@ -239,6 +239,24 @@ export async function createSdkSessionTransport(
 	let lastFrameAt: string | null = null;
 	let live = true;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
+	// Initial replay and live traffic can both precede owner attachment. Retain
+	// only the terminal fields needed to settle a persisted command, never text.
+	let missedEnds: Map<string, Record<string, unknown>> | undefined = new Map();
+	function deliver(frame: Record<string, unknown>, normalized: Record<string, unknown>): void {
+		if (missedEnds && frame.type === "event" && frame.payload && typeof frame.payload === "object") {
+			const event = frame.payload as Record<string, unknown>;
+			const id = event.commandId;
+			if ((event.type ?? event.kind) === "agent_end" && typeof id === "string" && !missedEnds.has(id)) {
+				const outcome = event.outcome as { kind?: unknown; reason?: unknown } | undefined;
+				missedEnds.set(id, {
+					type: "agent_end",
+					commandId: id,
+					outcome: { kind: outcome?.kind, reason: outcome?.reason },
+				});
+			}
+		}
+		for (const listener of frames) listener(normalized);
+	}
 	client.onFrame(frame => {
 		if (frame.type === "hello" || frame.type === "server_hello") return;
 		cursor += 1;
@@ -266,7 +284,7 @@ export async function createSdkSessionTransport(
 				}
 			}
 		}
-		for (const listener of frames) listener(normalized);
+		deliver(frame, normalized);
 	});
 	client.onReconnectFailed(() => {
 		live = false;
@@ -282,8 +300,7 @@ export async function createSdkSessionTransport(
 		for (const event of replayEvents(response)) {
 			cursor += 1;
 			lastFrameAt = new Date().toISOString();
-			const normalized = sdkEventToAgentWire(event);
-			for (const listener of frames) listener(normalized);
+			deliver(event, sdkEventToAgentWire(event));
 		}
 	};
 	try {
@@ -354,7 +371,10 @@ export async function createSdkSessionTransport(
 				frames.delete(listener);
 			}
 		},
-		onEventFrame(listener) {
+		onEventFrame(listener, resumeCommandId) {
+			const missed = resumeCommandId && missedEnds?.get(resumeCommandId);
+			missedEnds = undefined;
+			if (missed) listener(sdkEventToAgentWire({ type: "event", payload: missed }));
 			frames.add(listener);
 			return () => frames.delete(listener);
 		},
@@ -365,6 +385,7 @@ export async function createSdkSessionTransport(
 			return typeof value.text === "string" ? value.text : typeof value.content === "string" ? value.content : null;
 		},
 		async close(): Promise<void> {
+			missedEnds = undefined;
 			live = false;
 			const failures: unknown[] = [];
 			try {

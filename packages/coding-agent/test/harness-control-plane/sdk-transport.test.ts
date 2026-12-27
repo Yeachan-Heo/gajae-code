@@ -1,6 +1,13 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
+import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { createSdkSessionTransport, ownedHarnessSessionForTest } from "../../src/harness-control-plane/sdk-transport";
 import { singleFlightAccept } from "../../src/harness-control-plane/session-transport";
+import { readEvents, readSessionState, writeSessionState } from "../../src/harness-control-plane/storage";
+import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../../src/harness-control-plane/types";
 import type { SdkClient } from "../../src/sdk/client";
 
 type Responses = {
@@ -131,6 +138,98 @@ describe("SDK harness prompt acceptance", () => {
 		type: "event",
 		payload: { type: "agent_start", sessionId: "session", commandId: "command-id", turnId: "turn-id" },
 	});
+
+	for (const scenario of ["replayed completion", "replayed failure", "early live completion", "foreign end only"]) {
+		it(`recovers a submitted ACK across owner attachment: ${scenario}`, async () => {
+			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const sessionId = "session";
+			const commandId = "command-id";
+			const failed = scenario === "replayed failure";
+			let owner: RuntimeOwner | undefined;
+			try {
+				const now = new Date().toISOString();
+				await writeSessionState(root, {
+					schemaVersion: SESSION_SCHEMA_VERSION,
+					sessionId,
+					lifecycle: "submitted",
+					promptStartPending: true,
+					promptCommandId: commandId,
+					harness: "gajae-code",
+					handle: { sessionId, harness: "gajae-code", workspace: root, branch: "feat/test" } as SessionHandle,
+					retries: {},
+					blockers: [],
+					createdAt: now,
+					updatedAt: now,
+				});
+				const end = {
+					type: "event",
+					payload: { type: "agent_end", sessionId, commandId, ...(failed ? { outcome: { kind: "failed" } } : {}) },
+				};
+				const foreign = { type: "event", payload: { type: "agent_end", sessionId, commandId: "other" } };
+				const events: Record<string, unknown>[] = [foreign, promptStart()];
+				if (scenario === "replayed completion" || failed) events.push(end, end);
+				responses = validResponses();
+				responses.replay = {
+					type: "event_replay_result",
+					id: "r",
+					ok: true,
+					generation: 0,
+					lastSeq: events.length,
+					events,
+				};
+				let sends = 0;
+				let emit!: (frame: Record<string, unknown>) => void;
+				const sdk = await transport({
+					...client,
+					onFrame: listener => {
+						emit = listener;
+					},
+					control: async () => {
+						sends++;
+						return responses.control;
+					},
+				});
+				if (scenario === "early live completion") emit(end);
+				owner = new RuntimeOwner({ root, sessionId, transport: sdk });
+				const { socketPath } = await owner.start();
+				await expect(sdk.waitForAgentStart(0, 5, commandId)).resolves.toBeNull();
+				await callEndpoint(socketPath, { verb: "observe", input: {} });
+				expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "finish" } })).toMatchObject({
+					ok: false,
+				});
+				expect(sends).toBe(0);
+				const state = await readSessionState(root, sessionId);
+				expect(state?.promptCommandId).toBe(commandId);
+				const ends = (await readEvents(root, sessionId, 0)).filter(
+					event => event.kind === "rpc_agent_completed" || event.kind === "rpc_agent_failed",
+				);
+				if (scenario === "foreign end only") {
+					expect(ends).toHaveLength(0);
+					expect(state).toMatchObject({ lifecycle: "submitted", promptStartPending: true });
+					return;
+				}
+				expect(ends).toHaveLength(1);
+				expect(ends[0]).toMatchObject({
+					kind: failed ? "rpc_agent_failed" : "rpc_agent_completed",
+					evidence: { commandId },
+				});
+				expect(state?.promptStartPending).toBeUndefined();
+				if (failed) {
+					expect(state?.lifecycle).toBe("blocked");
+					expect(state?.blockers).toContain("prompt-terminal-failed");
+					expect(state?.completionEventId).toBeUndefined();
+				} else {
+					expect(state).toMatchObject({ lifecycle: "finalizing", completionEventId: ends[0]?.eventId });
+				}
+			} finally {
+				try {
+					await owner?.stop();
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			}
+		});
+	}
 
 	it("retains the live start cursor when the entire turn arrives before control resolves", async () => {
 		responses = validResponses();

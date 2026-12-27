@@ -600,6 +600,58 @@ describe("owner frame -> observability", () => {
 		});
 	}
 
+	for (const timing of ["before ACK", "during start wait"]) {
+		it(`persists an acknowledged end ${timing} without waiting for start timeout`, async () => {
+			const transport = new FrameTransport();
+			const end = () => transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
+			transport.sendPrompt = async () => {
+				if (timing === "before ACK") end();
+				return { commandId: "c", ack: true };
+			};
+			const release = Promise.withResolvers<void>();
+			transport.waitForAgentStart = async () => {
+				if (timing === "during start wait") end();
+				await release.promise;
+				return null;
+			};
+			owner = finishingOwner(transport);
+			const info = await owner.start();
+			const submit = callEndpoint(info.socketPath, { verb: "submit", input: { prompt: "quick" } });
+			try {
+				const events = await waitForEventKind("rpc_agent_failed");
+				expect(events.filter(event => event.kind === "rpc_agent_failed")).toHaveLength(1);
+				expect((await readSessionState(root, SID))?.blockers).toContain("prompt-terminal-failed");
+			} finally {
+				release.resolve();
+				await submit;
+			}
+		});
+	}
+
+	it("does not commit a completion receipt after a concurrent prompt failure", async () => {
+		await bindTurn("c");
+		const transport = new FrameTransport();
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			validationCommands: [{ name: "test", command: "bun test" }],
+			finalizeChecks: {
+				...passingChecks,
+				async resolveCommit() {
+					transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
+					await waitForEventKind("rpc_agent_failed");
+					return "abc123";
+				},
+			},
+		});
+		const info = await owner.start();
+		const result = await callEndpoint(info.socketPath, { verb: "finalize", input: {} });
+		expect((await readSessionState(root, SID))?.blockers).toContain("prompt-terminal-failed");
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+		expect(result).toMatchObject({ ok: false });
+	});
+
 	it("records the ACK before waiting for start and never finalizes a preflight failure", async () => {
 		const transport = new FrameTransport();
 		const send = spyOn(transport, "sendPrompt");
