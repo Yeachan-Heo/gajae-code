@@ -84,7 +84,8 @@ for (const scenario of [
 		const providers = Object.fromEntries(
 			[secondary.provider, "embedded-unrelated"].map(provider => {
 				const origin = `https://${provider}.example.test`;
-				store.saveOAuth(provider, {
+				store.upsertAuthCredentialForProvider(provider, {
+					type: "oauth",
 					origin,
 					access: `${provider}-expired`,
 					refresh: `${provider}-refresh`,
