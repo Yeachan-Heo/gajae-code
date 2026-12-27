@@ -2767,6 +2767,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			(startupPinSelectsOAuth ? startupPinTarget?.provider : undefined);
 		if (options.credentialSelector && pinProvider)
 			applyCredentialSelector(credentialSessionId, pinProvider, options.credentialSelector.selector);
+		let deferredModelProviders: Set<string> | undefined;
 		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
 			// A targetless cache reload must not renew every configured OAuth account.
 			const target = pinProvider ?? startupModelReference?.provider ?? preferredCredentialProvider;
@@ -2796,10 +2797,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					{
 						getAvailable: id => modelRegistry.getAvailable(id),
 						getRefreshableProviders: () => modelRegistry.getRefreshableProviders(),
-						refreshProvider: (provider, strategy, id) =>
-							provider.toLowerCase() !== startupProvider?.toLowerCase()
-								? modelRegistry.refreshProvider(provider, strategy, id, { refreshOAuth: false })
-								: modelRegistry.refreshProvider(provider, strategy, id),
+						refreshProvider: (provider, strategy, id) => {
+							if (provider.toLowerCase() === startupProvider?.toLowerCase()) {
+								return modelRegistry.refreshProvider(provider, strategy, id);
+							}
+							if (authStorage.hasOAuth(provider) || authStorage.hasSessionCredentialAuto(provider, id)) {
+								deferredModelProviders ??= new Set();
+								deferredModelProviders.add(provider.toLowerCase());
+							}
+							return modelRegistry.refreshProvider(provider, strategy, id, { refreshOAuth: false });
+						},
 					},
 					credentialSessionId,
 				);
@@ -7395,6 +7402,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			skillsSettings: settings.getGroup("skills"),
 			modelRegistry,
+			deferredModelProviders,
 			taskDepth,
 			taskPool,
 			workflowGatePublication: isCanonicalSubSession ? "local" : "endpoint",
