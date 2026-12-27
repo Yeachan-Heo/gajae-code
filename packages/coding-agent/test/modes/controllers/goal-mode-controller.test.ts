@@ -336,6 +336,7 @@ describe("GoalModeController", () => {
 
 	function restoreHarness(getSession: () => AgentSession, getActiveId: () => string) {
 		const gate = new ModeGate();
+		const warnings: string[] = [];
 		const manager = {
 			getSessionId: () => `session-${getActiveId()}`,
 			getCwd: () => `/repo/${getActiveId()}`,
@@ -353,14 +354,14 @@ describe("GoalModeController", () => {
 			editorText: "",
 			startPendingSubmission: input => ({ ...input, cancelled: false, started: false }),
 			showStatus: () => {},
-			showWarning: () => {},
+			showWarning: message => warnings.push(message),
 			showError: () => {},
 			showHookConfirm: async () => true,
 			showHookSelector: async () => undefined,
 			showHookEditor: async () => undefined,
 			updateGoalModeStatus: () => {},
 		});
-		return { controller, gate };
+		return { controller, gate, warnings };
 	}
 
 	test("a restore pending on the initial cancellation check cannot overwrite a successor goal", async () => {
@@ -573,5 +574,40 @@ describe("GoalModeController", () => {
 			clearSpy.mockRestore();
 			controller.cancelContinuation();
 		}
+	});
+
+	test("a stale restore leaves a same-session replacement goal enabled", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const session = restoreSessionMock({
+			goal: goalA,
+			onThreadResumed: async () => {
+				entered.resolve();
+				await release.promise;
+				return { goal: goalA, enabled: true };
+			},
+		});
+		const { controller, gate, warnings } = restoreHarness(
+			() => session,
+			() => "a",
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await entered.promise;
+		await session.setGoalModeState({ enabled: true, mode: "active", goal: goalB });
+		await controller.handleSessionEvent({
+			type: "goal_updated",
+			goal: goalB,
+			state: { enabled: true, mode: "active", goal: goalB },
+		} as unknown as Parameters<GoalModeController["handleSessionEvent"]>[0]);
+		release.resolve();
+
+		expect(await stale).toBe(false);
+		expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(controller.enabled).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+		expect(warnings).toEqual([]);
 	});
 });

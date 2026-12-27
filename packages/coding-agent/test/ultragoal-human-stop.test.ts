@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
-import { TempDir } from "@gajae-code/utils";
+import { getAgentDir, getConfigRootDir, setAgentDir, TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { signHostEvidence } from "../src/config/machine-identity";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -38,6 +38,7 @@ import {
 } from "../src/gjc-runtime/ultragoal-runtime";
 import { projectUltragoalRun } from "../src/gjc-runtime/workflow-recovery-projection";
 import { confirmInteractiveGoalStop } from "../src/goals/interactive-stop";
+import type { Goal } from "../src/goals/state";
 import { GoalTool } from "../src/goals/tools/goal-tool";
 import { GoalModeController } from "../src/modes/controllers/goal-mode-controller";
 import { InputController } from "../src/modes/controllers/input-controller";
@@ -2549,6 +2550,76 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
 	});
 
+	test("a failed follow-up turn cannot reuse an earlier force-drop as a cleanup retry", async () => {
+		const h = await harness("steer", true, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+		const originalStreamFn = h.session.agent.streamFn;
+		let failFollowUp: (() => void) | undefined;
+		h.session.agent.streamFn = async (model, context, options) => {
+			const stream = await originalStreamFn(model, context, options);
+			if (h.requests() === 1) {
+				failFollowUp = () => {
+					const failed = {
+						...createAssistantMessage("follow-up failed"),
+						stopReason: "error" as const,
+						errorMessage: "provider failed",
+					};
+					stream.push({ type: "error", reason: "error", error: failed });
+					stream.end();
+				};
+			}
+			return stream;
+		};
+
+		const followUp = h.session.prompt("Independent follow-up after the stop");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+
+		const approval = Promise.withResolvers<boolean>();
+		h.setConfirm(approval.promise);
+		const secondStop = h.stop();
+
+		failFollowUp?.();
+		await followUp.catch(() => {});
+		approval.resolve(true);
+		await secondStop;
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect(await h.session.retry()).toBe(false);
+	}, 15000);
+
+	test("human stop publishes recovery markers durably", async () => {
+		const h = await harness("steer", true, true, { goal: "user" });
+		const calls: Array<{ file: string; durable: boolean | undefined }> = [];
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			calls.push({ file: args[0], durable: args[2]?.durable });
+			return write(...args);
+		});
+		try {
+			await h.stop();
+		} finally {
+			spy.mockRestore();
+		}
+		const markers = calls.filter(call => {
+			const name = path.basename(call.file);
+			return (
+				name === "human-cancellation.json" ||
+				name === "stopped-history.json" ||
+				name === "publication-generation.json" ||
+				name.startsWith("inline-cancellation-")
+			);
+		});
+		expect(markers.length).toBeGreaterThanOrEqual(2);
+		expect(markers.every(marker => marker.durable === true)).toBe(true);
+	});
+
 	test("native Ultragoal admission remains held by the inline goal marker after session marker deletion", async () => {
 		const h = await harness();
 		const cwd = h.root.path();
@@ -2687,14 +2758,84 @@ describe("human-authoritative Ultragoal stop", () => {
 		const sessionId = persisted.manager.getSessionId();
 		const saved = persisted.session.getGoalModeState()!;
 		await withTempHome(async () => {
-			// Initialize the other config root's own installation secret so the
-			// reused marker is verified against an unknown key, not a missing one.
-			await signHostEvidence("test-config-root", "probe");
-			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
-			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(false);
-			expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, saved.goal.id)).toBe(false);
+			const originalAgentDir = getAgentDir();
+			const otherAgentDir = TempDir.createSync("@gjc-unknown-key-agent-");
+			setAgentDir(otherAgentDir.path());
+			try {
+				// Initialize the other config root's own installation secret so the
+				// reused marker is verified against an unknown key, not a missing one.
+				await signHostEvidence("test-config-root", "probe");
+				expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
+				expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(false);
+				expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, saved.goal.id)).toBe(false);
+			} finally {
+				setAgentDir(originalAgentDir);
+				otherAgentDir.removeSync();
+			}
 		});
 		persisted.session.setGoalModeState(undefined);
+	});
+
+	test("a committed stop fence survives a config-root change with the same agent directory", async () => {
+		const sharedAgentDir = TempDir.createSync("@gjc-shared-agent-");
+		const previousAgentDir = getAgentDir();
+		setAgentDir(sharedAgentDir.path());
+		let persisted: UltragoalHumanStopHarness | undefined;
+		let cwd = "";
+		let sessionId = "";
+		let savedGoal: Goal | undefined;
+		try {
+			await withTempHome(async () => {
+				const created = await harness("steer", true, true, { goal: "user" });
+				persisted = created;
+				cwd = created.manager.getCwd();
+				sessionId = created.manager.getSessionId();
+				savedGoal = created.session.getGoalModeState()!.goal;
+				const hold = humanCancellationPath(cwd, sessionId);
+				const write = stateWriter.writeJsonAtomic;
+				const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+					const result = await write(...args);
+					if (args[0] === hold) throw new Error("simulated process exit");
+					return result;
+				});
+				try {
+					await expect(created.stop()).rejects.toThrow("simulated process exit");
+				} finally {
+					spy.mockRestore();
+				}
+				expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: savedGoal.id });
+			});
+			const h = persisted!;
+			await withTempHome(async () => {
+				// A different config root has its own key; the shared agent directory
+				// keeps continuity for the key that committed the stop fence.
+				await signHostEvidence("test-config-root", "probe");
+				expect(getAgentDir()).toBe(sharedAgentDir.path());
+				expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+				expect(await humanCancellationHoldsGoal(cwd, sessionId, savedGoal!.id)).toBe(true);
+				await fs.rm(path.join(getConfigRootDir(), "machine-identity.secret"), { force: true });
+				expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+
+				const restarted = new AgentSession({
+					agent: new Agent({ initialState: { tools: [], messages: [] } }),
+					sessionManager: h.manager,
+					settings: h.settings,
+					modelRegistry: h.registry,
+				});
+				try {
+					await Bun.sleep(50);
+					expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: savedGoal });
+					expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+					await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+				} finally {
+					await restarted.dispose();
+				}
+			});
+			h.session.setGoalModeState(undefined);
+		} finally {
+			setAgentDir(previousAgentDir);
+			sharedAgentDir.removeSync();
+		}
 	});
 
 	test("an identity-less startup retry preserves the saved goal's hold identity", async () => {

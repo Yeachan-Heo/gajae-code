@@ -774,6 +774,7 @@ export async function reconcilePendingInlineGoalCancellations(cwd: string, sessi
 		if (marker.eventId !== committed) continue;
 		await writeJsonAtomic(marker.file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file), {
 			cwd,
+			durable: true,
 		});
 	}
 }

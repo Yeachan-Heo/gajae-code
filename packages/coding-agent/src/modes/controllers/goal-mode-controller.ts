@@ -391,8 +391,12 @@ export class GoalModeController {
 			// continuation checks or goal-update delivery. Do not adopt stale state.
 			if (!restored?.goal || !(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
 				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
-				this.#clearRestoredState();
 				const currentState = session.getGoalModeState();
+				// A same-session replacement owns the controller now; a stale restore for
+				// the older goal must not clear it or disable its continuation.
+				const restorationGoalId = restored?.goal?.id ?? savedGoal?.id;
+				if (currentState?.goal && restorationGoalId && currentState.goal.id !== restorationGoalId) return false;
+				this.#clearRestoredState();
 				const confirmedCancelled =
 					!currentState?.goal || (currentState.goal.status !== "active" && currentState.goal.status !== "paused")
 						? true

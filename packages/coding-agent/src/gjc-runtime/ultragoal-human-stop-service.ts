@@ -62,7 +62,7 @@ export async function clearStoppedHistoryFence(cwd: string, sessionId: string): 
 	await writeJsonAtomic(
 		stoppedHistoryFencePath(cwd, sessionId),
 		await createStoppedHistoryMarker(cwd, sessionId, "resumed"),
-		{ cwd },
+		{ cwd, durable: true },
 	);
 }
 
@@ -121,7 +121,7 @@ export async function cancelUltragoalRun(
 					await writeJsonAtomic(
 						inlineMarker,
 						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId),
-						{ cwd },
+						{ cwd, durable: true },
 					);
 				} catch (error) {
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
@@ -132,7 +132,7 @@ export async function cancelUltragoalRun(
 						await writeJsonAtomic(
 							stoppedHistoryFencePath(cwd, sessionId),
 							await createStoppedHistoryMarker(cwd, sessionId),
-							{ cwd },
+							{ cwd, durable: true },
 						);
 					}
 				} catch (error) {
@@ -173,13 +173,13 @@ export async function cancelUltragoalRun(
 						publicationPending: true,
 						eventId: confirmation.eventId,
 					}),
-					{ cwd },
+					{ cwd, durable: true },
 				);
 			}
 			await writeJsonAtomic(
 				publicationGenerationPath(cwd, sessionId),
 				await createPublicationGenerationMarker(cwd, sessionId, confirmation.eventId),
-				{ cwd },
+				{ cwd, durable: true },
 			);
 			// Dispatch owned abort at the publication commit, before the secondary marker
 			// write can fail. A failure below then reports a cleanup gap instead of
@@ -191,7 +191,7 @@ export async function cancelUltragoalRun(
 					await writeJsonAtomic(
 						stoppedHistoryFencePath(cwd, sessionId),
 						await createStoppedHistoryMarker(cwd, sessionId),
-						{ cwd },
+						{ cwd, durable: true },
 					);
 				} catch (error) {
 					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
@@ -203,7 +203,7 @@ export async function cancelUltragoalRun(
 					await writeJsonAtomic(
 						inlineMarker,
 						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId),
-						{ cwd },
+						{ cwd, durable: true },
 					);
 				} catch (error) {
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
@@ -227,7 +227,10 @@ export async function cancelUltragoalRun(
 		// Session recovery and native plan admission/mutation both consume it, so a
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
-			await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), { cwd });
+			await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), {
+				cwd,
+				durable: true,
+			});
 			// Dispatch owned abort at the shared-fence commit, before any secondary
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.
@@ -244,7 +247,7 @@ export async function cancelUltragoalRun(
 				await writeJsonAtomic(
 					stoppedHistoryFencePath(cwd, sessionId),
 					await createStoppedHistoryMarker(cwd, sessionId),
-					{ cwd },
+					{ cwd, durable: true },
 				);
 			}
 		} catch (error) {
@@ -258,7 +261,10 @@ export async function cancelUltragoalRun(
 		// a retryable cleanup failure; it must not skip accounting or conceal abort.
 		const writeSecondaryMarker = async (file: string) => {
 			try {
-				await writeJsonAtomic(file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, file), { cwd });
+				await writeJsonAtomic(file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, file), {
+					cwd,
+					durable: true,
+				});
 			} catch (error) {
 				logger.warn("Failed to persist goal-scoped cancellation marker", { error: String(error) });
 				cleanupFailures.push(error);

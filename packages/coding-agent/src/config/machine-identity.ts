@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getConfigRootDir } from "@gajae-code/utils";
+import { getAgentDir, getConfigRootDir } from "@gajae-code/utils";
 
 export interface MachineIdentityDeps {
 	platform?: NodeJS.Platform;
@@ -10,6 +10,7 @@ export interface MachineIdentityDeps {
 	runCommand?: (command: string, args: readonly string[]) => { exitCode: number; stdout: Uint8Array };
 	installationSecret?: string;
 	configRootDir?: string;
+	agentDir?: string;
 	link?: (existingPath: string, newPath: string) => Promise<void>;
 }
 
@@ -131,6 +132,98 @@ export async function asConfigDatabaseError(error: unknown, dbPath: string): Pro
 function installationSecretPath(deps: MachineIdentityDeps): { directory: string; file: string } {
 	const directory = deps.configRootDir ?? getConfigRootDir();
 	return { directory, file: path.join(directory, "machine-identity.secret") };
+}
+
+const HOST_EVIDENCE_CONTINUITY_DIRECTORY = "host-evidence-keys";
+
+/**
+ * Trusted host-profile continuity for installation keys that signed evidence
+ * before a supported config-root change. This lives under the agent directory,
+ * never in a workspace marker, so arbitrary project files cannot add trusted keys.
+ */
+function hostEvidenceContinuityDirectory(deps: MachineIdentityDeps): string {
+	return path.join(deps.agentDir ?? getAgentDir(), HOST_EVIDENCE_CONTINUITY_DIRECTORY);
+}
+
+function hostEvidenceContinuityPath(keyId: string, deps: MachineIdentityDeps): string {
+	return path.join(hostEvidenceContinuityDirectory(deps), `${keyId}.secret`);
+}
+
+async function readExistingHostEvidenceContinuitySecret(
+	keyId: string,
+	deps: MachineIdentityDeps,
+): Promise<string | undefined> {
+	if (!/^[0-9a-f]{32}$/.test(keyId)) return undefined;
+	const file = hostEvidenceContinuityPath(keyId, deps);
+	try {
+		const before = await fs.lstat(file);
+		if (!before.isFile() || before.isSymbolicLink()) return undefined;
+		const handle = await fs.open(file, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+		let secret: string;
+		try {
+			const stat = await handle.stat();
+			if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) return undefined;
+			secret = (await Bun.file(handle.fd).text()).trim();
+		} finally {
+			await handle.close();
+		}
+		if (!/^[0-9a-f]{64}$/.test(secret) || hostEvidenceKeyId(secret) !== keyId) return undefined;
+		return secret;
+	} catch {
+		return undefined;
+	}
+}
+
+async function readHostEvidenceContinuitySecrets(deps: MachineIdentityDeps): Promise<string[]> {
+	let names: string[];
+	try {
+		names = await fs.readdir(hostEvidenceContinuityDirectory(deps));
+	} catch {
+		return [];
+	}
+	const secrets = new Set<string>();
+	for (const name of names) {
+		const match = /^([0-9a-f]{32})\.secret$/.exec(name);
+		if (!match) continue;
+		const secret = await readExistingHostEvidenceContinuitySecret(match[1], deps);
+		if (secret) secrets.add(secret);
+	}
+	return [...secrets];
+}
+
+async function persistHostEvidenceContinuitySecret(
+	keyId: string,
+	secret: string,
+	deps: MachineIdentityDeps,
+): Promise<void> {
+	if ((await readExistingHostEvidenceContinuitySecret(keyId, deps)) === secret) return;
+	const directory = hostEvidenceContinuityDirectory(deps);
+	await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+	if ((deps.platform ?? process.platform) !== "win32") await fs.chmod(directory, 0o700);
+	const file = hostEvidenceContinuityPath(keyId, deps);
+	const temporary = path.join(directory, `.${keyId}.secret-${crypto.randomBytes(8).toString("hex")}`);
+	try {
+		const handle = await fs.open(temporary, "wx", 0o600);
+		try {
+			await handle.writeFile(`${secret}\n`, "utf8");
+			await handle.chmod(0o600);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.rename(temporary, file);
+		if ((deps.platform ?? process.platform) !== "win32") {
+			const directoryHandle = await fs.open(directory, "r");
+			try {
+				await directoryHandle.sync();
+			} finally {
+				await directoryHandle.close();
+			}
+		}
+	} catch (error) {
+		await fs.rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
+	}
 }
 
 function hostEvidenceHmac(installationSecret: string, domain: string, payload: string): string {
@@ -390,9 +483,11 @@ export async function signHostEvidenceEnvelope(
 ): Promise<HostEvidenceEnvelope> {
 	const installationSecret = deps.installationSecret ?? (await loadInstallationSecret(deps));
 	if (!/^[0-9a-f]{64}$/.test(installationSecret)) throw new Error("installation identity secret is malformed");
+	const hostAuthKeyId = hostEvidenceKeyId(installationSecret);
+	await persistHostEvidenceContinuitySecret(hostAuthKeyId, installationSecret, deps);
 	return {
 		hostAuth: hostEvidenceHmac(installationSecret, domain, payload),
-		hostAuthKeyId: hostEvidenceKeyId(installationSecret),
+		hostAuthKeyId,
 	};
 }
 
@@ -421,20 +516,25 @@ export async function verifyHostEvidenceStatus(
 	try {
 		installationSecret = await readExistingInstallationSecret(deps);
 	} catch {
-		return "unverifiable";
+		installationSecret = undefined;
 	}
-	if (installationSecret === undefined) return "unverifiable";
-	if (!/^[0-9a-f]{64}$/.test(installationSecret)) return "unverifiable";
+	if (installationSecret !== undefined && !/^[0-9a-f]{64}$/.test(installationSecret)) installationSecret = undefined;
+	const signatureBuffer = Buffer.from(signature, "hex");
+	const matches = (secret: string): boolean =>
+		crypto.timingSafeEqual(signatureBuffer, Buffer.from(hostEvidenceHmac(secret, domain, payload), "hex"));
 	if (keyId !== undefined) {
 		if (typeof keyId !== "string" || !/^[0-9a-f]{32}$/.test(keyId)) return "invalid";
-		if (keyId !== hostEvidenceKeyId(installationSecret)) return "invalid";
-		const expected = hostEvidenceHmac(installationSecret, domain, payload);
-		return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex")) ? "valid" : "invalid";
+		if (installationSecret !== undefined && keyId === hostEvidenceKeyId(installationSecret)) {
+			return matches(installationSecret) ? "valid" : "invalid";
+		}
+		const continuitySecret = await readExistingHostEvidenceContinuitySecret(keyId, deps);
+		if (continuitySecret !== undefined) return matches(continuitySecret) ? "valid" : "invalid";
+		return installationSecret === undefined ? "unverifiable" : "invalid";
 	}
-	// A marker without a key id cannot distinguish a different installation key
-	// from tampering; only an exact current-key match is trusted.
-	const expected = hostEvidenceHmac(installationSecret, domain, payload);
-	return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex")) ? "valid" : "invalid";
+	if (installationSecret !== undefined && matches(installationSecret)) return "valid";
+	const continuitySecrets = await readHostEvidenceContinuitySecrets(deps);
+	if (continuitySecrets.some(matches)) return "valid";
+	return installationSecret === undefined && continuitySecrets.length === 0 ? "unverifiable" : "invalid";
 }
 
 /** Verify host-owned evidence; unreadable or invalid evidence is never trusted. */

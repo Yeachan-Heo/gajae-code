@@ -3894,6 +3894,8 @@ interface HumanGoalStopRecord extends GoalStopIdentity {
 	cancelledAt: string;
 	audited: boolean;
 	turnHandle?: string;
+	/** Turn lineage captured for this stop; a successor turn is never a cleanup retry. */
+	turnLineageIdHash?: string;
 	/** Original committed scope; a cleanup retry must never promote inline to durable. */
 	scope?: "inline" | "durable";
 }
@@ -20413,7 +20415,8 @@ export class AgentSession {
 		// dispatch its own scoped abort with a new idempotency key.
 		const activeTurn = this.activePromptHandle;
 		const resumesSameTurn = (record: HumanGoalStopRecord) =>
-			activeTurn === undefined || record.turnHandle === activeTurn;
+			record.turnLineageIdHash === this.#turnLineageIdHash &&
+			(activeTurn === undefined || record.turnHandle === activeTurn);
 		const retry = this.#humanGoalStopRetries.get(sessionId);
 		if (retry && goalStopRecordMatches(retry, cwd, identity) && resumesSameTurn(retry)) return retry;
 		const hold = this.#humanStoppedGoalSessions.get(sessionId);
@@ -20450,6 +20453,7 @@ export class AgentSession {
 			cancelledAt: new Date().toISOString(),
 			audited: false,
 			turnHandle: this.activePromptHandle,
+			turnLineageIdHash: this.#turnLineageIdHash,
 		};
 		this.#humanGoalStopGeneration++;
 		this.#deferredAutoContinueDuringTransition = undefined;
@@ -20564,6 +20568,11 @@ export class AgentSession {
 		const onCommit = () => {
 			this.#humanStoppedGoalSessions.set(sessionId, confirmation);
 			this.#humanGoalStopRetries.set(sessionId, confirmation);
+			if (stopTurnLineageIdHash !== undefined) {
+				// A confirmed stop ends the independent post-stop grace for the turn it
+				// stops; retry() must not replay that turn against the new hold.
+				this.#independentPostStopTurnLineages.delete(`${sessionId}\0${stopTurnLineageIdHash}`);
+			}
 			dispatchAbort(abortOriginalTurn);
 			if (current()) {
 				void this.#emitSessionEvent({ type: "goal_updated", goal: null }).catch(error => {
