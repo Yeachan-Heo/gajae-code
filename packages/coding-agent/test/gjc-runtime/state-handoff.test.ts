@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -59,6 +59,13 @@ import { projectLatestRalplanRun, projectRalplanFinalRun } from "../../src/gjc-r
 import { WORKFLOW_STATE_VERSION } from "../../src/skill-state/workflow-state-contract";
 
 const TEST_SESSION_ID = "test-session";
+
+// These tests exercise native workflow state, real SessionManager transcripts,
+// and file-locked atomic writes in isolated temp trees. Bun's 5s default
+// per-test budget is too tight for CI disk stalls, and a timed-out test keeps
+// running after the runner advances, so give every test in this shard room to
+// finish instead of leaking in-flight work into the next test (#8762).
+setDefaultTimeout(30_000);
 
 function readyCrystal(): DeepInterviewCrystal {
 	const messages = [{ index: 0, role: "user" as const, content: "Build the approved feature." }];
@@ -191,17 +198,48 @@ function parseRequiredJson(text: string | undefined, source: string): Record<str
 	return parsed as Record<string, unknown>;
 }
 
+interface TestEnvironmentScope {
+	sessionId: string | undefined;
+	sessionFile: string | undefined;
+}
+
+let activeTestEnvironmentScope: TestEnvironmentScope | undefined;
+
+function restoreTestEnvironment(scope: TestEnvironmentScope): void {
+	restoreSessionId(scope.sessionId);
+	restoreEnvironmentValue("GJC_SESSION_FILE", scope.sessionFile);
+}
+
+function beginTestEnvironmentScope(): TestEnvironmentScope {
+	// A timed-out test keeps running in the background after Bun advances to the
+	// next test. Roll back any scope that never closed before capturing this
+	// test's baseline so the stale test's late cleanup cannot clobber it.
+	if (activeTestEnvironmentScope) restoreTestEnvironment(activeTestEnvironmentScope);
+	const scope: TestEnvironmentScope = {
+		sessionId: process.env.GJC_SESSION_ID,
+		sessionFile: process.env.GJC_SESSION_FILE,
+	};
+	activeTestEnvironmentScope = scope;
+	return scope;
+}
+
+function endTestEnvironmentScope(scope: TestEnvironmentScope): void {
+	if (activeTestEnvironmentScope !== scope) return;
+	restoreTestEnvironment(scope);
+	activeTestEnvironmentScope = undefined;
+}
+
 async function withTempCwd(fn: (cwd: string) => Promise<void>): Promise<void> {
 	const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-state-handoff-")));
 	// Most tests use an isolated session id so the runtime's env-default lookup
-	// cannot select a host-shell session. Tests targeting that lookup set and
-	// restore their own session id exactly.
-	const priorSessionId = process.env.GJC_SESSION_ID;
+	// cannot select a host-shell session. Tests targeting that lookup set their
+	// own session id inside the scope.
+	const scope = beginTestEnvironmentScope();
 	process.env.GJC_SESSION_ID = TEST_SESSION_ID;
 	try {
 		await fn(dir);
 	} finally {
-		restoreSessionId(priorSessionId);
+		endTestEnvironmentScope(scope);
 		await fs.rm(dir, { recursive: true, force: true });
 	}
 }
@@ -375,7 +413,6 @@ async function withPersistedApprovalSession(
 ): Promise<void> {
 	await withTempCwd(async cwd => {
 		await initTheme(false);
-		const previousFile = process.env.GJC_SESSION_FILE;
 		const manager = SessionManager.create(
 			cwd,
 			SessionManager.explicitDestination(path.join(cwd, ".gjc", "sessions")),
@@ -392,7 +429,6 @@ async function withPersistedApprovalSession(
 			await fn(cwd, manager, sessionId, transcriptPath);
 		} finally {
 			await manager.close();
-			restoreEnvironmentValue("GJC_SESSION_FILE", previousFile);
 		}
 	});
 }
@@ -722,13 +758,29 @@ describe("gjc state handoff", () => {
 			);
 			expect(planning.status, planning.stderr).toBe(0);
 			await fs.writeFile(path.join(cwd, ".gjc", "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: off\n");
-			const seed = await runNativeRalplanCommand(["--json", "refine the encrypted backup specification"], cwd);
+			const seed = await runNativeRalplanCommand(
+				["--json", "--session-id", sessionId, "refine the encrypted backup specification"],
+				cwd,
+			);
 			expect(seed.status, seed.stderr).toBe(0);
 			const runId = parseRequiredJson(seed.stdout, "ralplan seed stdout").run_id as string;
 			const artifactPath = path.join(cwd, "renewal-final.md");
 			await fs.writeFile(artifactPath, `# Final\n${"계획".repeat(60_000)}`);
 			const final = await runNativeRalplanCommand(
-				["--write", "--stage", "final", "--stage_n", "1", "--artifact", artifactPath, "--run-id", runId, "--json"],
+				[
+					"--write",
+					"--stage",
+					"final",
+					"--stage_n",
+					"1",
+					"--artifact",
+					artifactPath,
+					"--run-id",
+					runId,
+					"--session-id",
+					sessionId,
+					"--json",
+				],
 				cwd,
 			);
 			expect(final.status, final.stderr).toBe(0);
@@ -751,7 +803,16 @@ describe("gjc state handoff", () => {
 			expect(await readJson(`${recordPath}.1.${consumedV1.spec_sha256}.consumed`)).toEqual(consumedV1);
 			expect((await approvePersistedCrystal(cwd, sessionId)).status).toBe(0);
 			const ready = await runNativeStateCommand(
-				["write", "--mode", "ralplan", "--input", JSON.stringify({ current_phase: "handoff" }), "--json"],
+				[
+					"write",
+					"--mode",
+					"ralplan",
+					"--session-id",
+					sessionId,
+					"--input",
+					JSON.stringify({ current_phase: "handoff" }),
+					"--json",
+				],
 				cwd,
 			);
 			expect(ready.status, ready.stderr).toBe(0);
@@ -766,7 +827,7 @@ describe("gjc state handoff", () => {
 			expect((await readJson(modeStatePath(cwd, sessionId, "ultragoal")))?.handoff_from).toBe("ralplan");
 			expect((await readJson(recordPath))?.status).toBe("consumed");
 		});
-	}, 30_000);
+	});
 
 	it("renews consumed Crystal v1 consent for changed v3 after an unapproved v2 publication", async () => {
 		await withPersistedApprovalSession(async (cwd, manager, sessionId) => {
@@ -2532,6 +2593,19 @@ describe("gjc state handoff", () => {
 			expect(successorRalplan?.active).toBe(true);
 		});
 	});
+	it("seeds ralplan state from an explicit --session-id even when GJC_SESSION_ID is unset", async () => {
+		await withTempCwd(async cwd => {
+			const sessionId = "ralplan-explicit-seed";
+			delete process.env.GJC_SESSION_ID;
+			const seed = await runNativeRalplanCommand(
+				["--json", "--session-id", sessionId, "refine the backup plan"],
+				cwd,
+			);
+			expect(seed.status, seed.stderr).toBe(0);
+			expect(await readJson(modeStatePath(cwd, sessionId, "ralplan"))).not.toBeNull();
+		});
+	});
+
 	it("defaults session-id from GJC_SESSION_ID env var when no --session-id flag is passed", async () => {
 		await withTempCwd(async cwd => {
 			const sessionId = "session-env-default";
@@ -2543,25 +2617,20 @@ describe("gjc state handoff", () => {
 				session_id: sessionId,
 			});
 
-			const prior = process.env.GJC_SESSION_ID;
 			process.env.GJC_SESSION_ID = sessionId;
-			try {
-				// No --session-id flag; runtime must pick the env var.
-				const result = await runNativeStateCommand(
-					["handoff", "--mode", "deep-interview", "--to", "ralplan", "--json"],
-					cwd,
-				);
-				expect(result.status).toBe(0);
-				// Session-scoped mode-state demoted (proves env default was applied).
-				const caller = parseRequiredJson(
-					await fs.readFile(modeStatePath(cwd, sessionId, "deep-interview"), "utf-8"),
-					"env-default caller mode state",
-				);
-				expect(caller.active).toBe(false);
-				expect(caller.current_phase).toBe("handoff");
-			} finally {
-				restoreSessionId(prior);
-			}
+			// No --session-id flag; runtime must pick the env var.
+			const result = await runNativeStateCommand(
+				["handoff", "--mode", "deep-interview", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(result.status).toBe(0);
+			// Session-scoped mode-state demoted (proves env default was applied).
+			const caller = parseRequiredJson(
+				await fs.readFile(modeStatePath(cwd, sessionId, "deep-interview"), "utf-8"),
+				"env-default caller mode state",
+			);
+			expect(caller.active).toBe(false);
+			expect(caller.current_phase).toBe("handoff");
 		});
 	});
 
@@ -2577,43 +2646,38 @@ describe("gjc state handoff", () => {
 				session_id: sessionId,
 			});
 
-			const prior = process.env.GJC_SESSION_ID;
 			process.env.GJC_SESSION_ID = sessionId;
-			try {
-				// Step 1 (agent shell): documented prep write — no --session-id flag, env picks it up.
-				const writeResult = await runNativeStateCommand(
-					["write", "--mode", "deep-interview", "--input", JSON.stringify({ current_phase: "handoff" }), "--json"],
-					cwd,
-				);
-				expect(writeResult.status).toBe(0);
-				const di1 = parseRequiredJson(
-					await fs.readFile(modeStatePath(cwd, sessionId, "deep-interview"), "utf-8"),
-					"documented-flow preparation state",
-				);
-				expect(di1.current_phase).toBe("handoff");
-				expect(di1.active).toBe(true); // write does NOT demote; only handoff verb does
+			// Step 1 (agent shell): documented prep write — no --session-id flag, env picks it up.
+			const writeResult = await runNativeStateCommand(
+				["write", "--mode", "deep-interview", "--input", JSON.stringify({ current_phase: "handoff" }), "--json"],
+				cwd,
+			);
+			expect(writeResult.status).toBe(0);
+			const di1 = parseRequiredJson(
+				await fs.readFile(modeStatePath(cwd, sessionId, "deep-interview"), "utf-8"),
+				"documented-flow preparation state",
+			);
+			expect(di1.current_phase).toBe("handoff");
+			expect(di1.active).toBe(true); // write does NOT demote; only handoff verb does
 
-				// Step 2 (skill tool path): handoff verb without --session-id; env defaults it.
-				const handoffResult = await runNativeStateCommand(
-					["handoff", "--mode", "deep-interview", "--to", "ralplan", "--json"],
-					cwd,
-				);
-				expect(handoffResult.status).toBe(0);
-				const di2 = parseRequiredJson(
-					await fs.readFile(modeStatePath(cwd, sessionId, "deep-interview"), "utf-8"),
-					"documented-flow caller mode state",
-				);
-				expect(di2.active).toBe(false);
-				expect(di2.handoff_to).toBe("ralplan");
-				const rp = parseRequiredJson(
-					await fs.readFile(modeStatePath(cwd, sessionId, "ralplan"), "utf-8"),
-					"documented-flow callee mode state",
-				);
-				expect(rp.active).toBe(true);
-				expect(rp.handoff_from).toBe("deep-interview");
-			} finally {
-				restoreSessionId(prior);
-			}
+			// Step 2 (skill tool path): handoff verb without --session-id; env defaults it.
+			const handoffResult = await runNativeStateCommand(
+				["handoff", "--mode", "deep-interview", "--to", "ralplan", "--json"],
+				cwd,
+			);
+			expect(handoffResult.status).toBe(0);
+			const di2 = parseRequiredJson(
+				await fs.readFile(modeStatePath(cwd, sessionId, "deep-interview"), "utf-8"),
+				"documented-flow caller mode state",
+			);
+			expect(di2.active).toBe(false);
+			expect(di2.handoff_to).toBe("ralplan");
+			const rp = parseRequiredJson(
+				await fs.readFile(modeStatePath(cwd, sessionId, "ralplan"), "utf-8"),
+				"documented-flow callee mode state",
+			);
+			expect(rp.active).toBe(true);
+			expect(rp.handoff_from).toBe("deep-interview");
 		});
 	});
 

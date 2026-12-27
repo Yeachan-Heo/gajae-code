@@ -91,6 +91,7 @@ describe("SDK exact session view", () => {
 			rebuildSystemPrompt: names => rebuild(names),
 			onToolNamesChanged,
 		});
+		await created.workflowGateToolRestoration;
 		sessions.push(created);
 		// SDK session creation awaits open-time restoration before exposing the transcript.
 		await created.workflowGateToolRestoration;

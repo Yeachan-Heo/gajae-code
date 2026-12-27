@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi";
 import * as crypto from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";
@@ -25,6 +26,7 @@ import { logger } from "@gajae-code/utils";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { PS_COMMAND } from "../utils/ps-command";
 
 const LOCK_INFO_ENTRY = "info";
 const LOCK_FENCED_OWNER_NAME = "owner";
@@ -32,6 +34,8 @@ const LOCK_FENCED_OWNER_ENTRY = `${LOCK_INFO_ENTRY}/${LOCK_FENCED_OWNER_NAME}`;
 const LOCK_FENCED_OWNER_TEMP_PREFIX = ".owner.";
 
 export interface FileLockOptions {
+	/** Require this existing canonical parent; never create any missing ancestors. */
+	expectedParent?: Pick<BigIntStats, "dev" | "ino">;
 	staleMs?: number;
 	/** Age after which an ownerless removal transition may be adopted; defaults to `staleMs`. */
 	orphanTransitionAgeMs?: number;
@@ -177,6 +181,7 @@ export function isPersistentLockFailure(error: FileLockAcquireError): boolean {
 const DEFAULT_OPTIONS: Required<
 	Omit<
 		FileLockOptions,
+		| "expectedParent"
 		| "orphanTransitionAgeMs"
 		| "reclaimEmptyOwnerlessAfterMs"
 		| "ownerHostId"
@@ -329,6 +334,7 @@ type LockInfo = FileLockOwnerToken;
 
 export const FileLockTestHooks: {
 	afterParentMkdir?: (lockPath: string) => void | Promise<void>;
+	beforePinnedMkdir?: (pendingPath: string) => void;
 	afterStagingInfoWrite?: (stagingPath: string) => void | Promise<void>;
 	stagingInfoIdentity?: (
 		infoPath: string,
@@ -819,26 +825,39 @@ async function cleanupPendingStagingOrThrow(
  * stays fail-closed: an owner whose incarnation cannot be proved is never
  * treated as reused.
  */
+let ownProcessStartTimeCached: string | undefined;
+
 export function processStartTime(pid: number): string | null {
+	if (pid === process.pid && ownProcessStartTimeCached !== undefined) return ownProcessStartTimeCached;
+	let resolved: string | null = null;
 	if (process.platform === "win32") {
 		try {
-			return nativeProcessBindings().Process.fromPid(pid)?.incarnation ?? null;
+			resolved = nativeProcessBindings().Process.fromPid(pid)?.incarnation ?? null;
+		} catch {
+			return null;
+		}
+	} else if (process.platform === "darwin") {
+		try {
+			resolved = nativeProcessBindings().Process.startTimeUtcLstart(pid);
+		} catch {
+			return null;
+		}
+	} else {
+		try {
+			const result = Bun.spawnSync([PS_COMMAND, "-o", "lstart=", "-p", String(pid)], {
+				stdout: "pipe",
+				stderr: "ignore",
+				env: { ...projectSafeSpawnEnv(), LC_ALL: "C", LANG: "C", TZ: "UTC" },
+			});
+			if (result.exitCode !== 0) return null;
+			const startTime = new TextDecoder().decode(result.stdout).trim();
+			resolved = startTime || null;
 		} catch {
 			return null;
 		}
 	}
-	try {
-		const result = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], {
-			stdout: "pipe",
-			stderr: "ignore",
-			env: { ...projectSafeSpawnEnv(), LC_ALL: "C", LANG: "C", TZ: "UTC" },
-		});
-		if (result.exitCode !== 0) return null;
-		const startTime = new TextDecoder().decode(result.stdout).trim();
-		return startTime || null;
-	} catch {
-		return null;
-	}
+	if (pid === process.pid && resolved !== null) ownProcessStartTimeCached = resolved;
+	return resolved;
 }
 
 let ownProcessStartTime: string | undefined;
@@ -1296,11 +1315,6 @@ export async function readFileLockObservationForGc(lockDir: string): Promise<Fil
 	const identity = fileLockDirIdentityFromPathState(observation.state, observation.bytes);
 	fileLockDirIdentities.set(info, identity);
 	return { info, bytes: observation.bytes, identity };
-}
-
-/** @internal */
-export async function readFileLockInfoForGc(lockDir: string): Promise<FileLockOwnerToken | null> {
-	return (await readFileLockObservationForGc(lockDir))?.info ?? null;
 }
 
 /** Owner identity stamped into a `<file>.lock/info` record. */
@@ -3290,31 +3304,6 @@ async function removeStaleLockForAcquire(
 }
 
 /**
- * @internal
- * READ-ONLY verdict on an EXISTING generic `<file>.lock/` directory that another lock
- * protocol has collided with: is its owner gone, by this protocol's own rules?
- *
- * Exposed so a foreign holder of the same path never has to reimplement this protocol's
- * owner parsing or liveness rules. Reusing them is what makes the two implementations
- * agree: `processStartTime` here is the portable `ps` value that `info.start_time` was
- * written from, so a live owner is proved live rather than compared against a value from a
- * different clock source and then reaped. A live owner is never reported stale by elapsed
- * time alone.
- *
- * Deletion is deliberately NOT offered. This protocol can only re-read an owner token and
- * then unlink a pathname, which a successor can take over in between; a caller that must
- * remove the directory has to do it under an identity-bound primitive that refuses when
- * the object is no longer the one that was judged.
- */
-export async function genericFileLockDirIsStale(
-	lockDir: string,
-	staleMs: number,
-	ownerHostId?: string,
-): Promise<boolean> {
-	return (await genericFileLockDirStaleVerdict(lockDir, staleMs, ownerHostId)).stale;
-}
-
-/**
  * Render a generic stale verdict together with the root and owner-file identity that
  * verdict actually observed. A caller that removes the directory must require a later
  * native snapshot to carry this same identity; a snapshot taken only after a clone was
@@ -3333,6 +3322,46 @@ export async function genericFileLockDirStaleVerdict(
 	};
 }
 
+function assertLockParent(directory: string, expected: Pick<BigIntStats, "dev" | "ino">): void {
+	const parent = fsSync.lstatSync(directory, { bigint: true });
+	if (
+		!parent.isDirectory() ||
+		parent.dev !== expected.dev ||
+		parent.ino !== expected.ino ||
+		fsSync.realpathSync(directory) !== directory
+	)
+		throw new Error("File lock parent changed");
+}
+
+let mkdirAt: ((fd: number, name: string, mode: number) => number) | undefined;
+
+/** Establish the pending directory relative to the approved parent, not a later realpath answer. */
+function stageInExpectedParent(pending: string, expected: Pick<BigIntStats, "dev" | "ino">): void {
+	const directory = path.dirname(pending);
+	assertLockParent(directory, expected);
+	if (process.platform === "win32") {
+		// No mkdirat on Windows. Keep the canonical check and creation synchronous.
+		fsSync.mkdirSync(pending, { mode: 0o700 });
+		return;
+	}
+	const fd = fsSync.openSync(
+		directory,
+		fsSync.constants.O_RDONLY | fsSync.constants.O_DIRECTORY | fsSync.constants.O_NOFOLLOW,
+	);
+	try {
+		const parent = fsSync.fstatSync(fd, { bigint: true });
+		if (!parent.isDirectory() || parent.dev !== expected.dev || parent.ino !== expected.ino)
+			throw new Error("File lock parent changed");
+		mkdirAt ??= dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+			mkdirat: { args: [FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
+		}).symbols.mkdirat;
+		FileLockTestHooks.beforePinnedMkdir?.(pending);
+		if (mkdirAt(fd, path.basename(pending), 0o700) !== 0) throw new Error("Could not stage lock in approved parent");
+	} finally {
+		fsSync.closeSync(fd);
+	}
+}
+
 async function tryAcquireLock(
 	lockPath: string,
 	ownerHostId: string | undefined,
@@ -3342,11 +3371,13 @@ async function tryAcquireLock(
 	onAcquired: (() => void) | undefined,
 	retryBudget: FileLockAcquisitionRetryBudget,
 	fencedOwnerRecord: boolean,
+	expectedParent: FileLockOptions["expectedParent"],
 	onPublished?: (owner: LockInfo) => void,
 	onPublicationRolledBack?: (owner: LockInfo) => void,
 	onPublicationFailed?: (owner: LockInfo, identity: GenericFileLockDirIdentity, releasePath: string) => void,
 ): Promise<FileLockAcquisitionResult> {
-	await ensureLockParent(path.dirname(lockPath));
+	if (expectedParent) assertLockParent(path.dirname(lockPath), expectedParent);
+	else await ensureLockParent(path.dirname(lockPath));
 	const afterParentMkdir = FileLockTestHooks.afterParentMkdir;
 	if (afterParentMkdir) await afterParentMkdir(lockPath);
 	const stagingIdentity = currentFileLockStagingIdentity();
@@ -3362,7 +3393,10 @@ async function tryAcquireLock(
 	let pendingStagingIdentity: FileLockStagingRootIdentity | undefined;
 	let failedPublicationPath = lockPath;
 	try {
-		await fs.mkdir(pendingPath, { mode: 0o700 });
+		if (expectedParent) {
+			stageInExpectedParent(pendingPath, expectedParent);
+			assertLockParent(path.dirname(pendingPath), expectedParent);
+		} else await fs.mkdir(pendingPath, { mode: 0o700 });
 		removePending = true;
 		try {
 			pendingStagingIdentity = await captureFileLockStagingRootIdentity(pendingPath, retryBudget);
@@ -3388,6 +3422,7 @@ async function tryAcquireLock(
 			},
 		);
 		await FileLockTestHooks.afterStagingInfoWrite?.(pendingPath);
+		if (expectedParent) assertLockParent(path.dirname(lockPath), expectedParent);
 		// A plain POSIX rename replaces an existing empty directory. The legacy
 		// directory lock is a real holder, so publication must use the native
 		// no-replace primitive rather than treating an empty destination as free.
@@ -3398,6 +3433,13 @@ async function tryAcquireLock(
 		const destinationPath = path.join(canonicalParent, path.basename(lockPath));
 		failedPublicationPath = destinationPath;
 		const parent = await fs.lstat(canonicalParent, { bigint: true });
+		if (
+			expectedParent &&
+			(parent.dev !== expectedParent.dev ||
+				parent.ino !== expectedParent.ino ||
+				canonicalParent !== path.dirname(lockPath))
+		)
+			throw new Error("File lock parent changed");
 		const parentIdentity = {
 			dev: canonicalLockDeviceId(parent.dev),
 			ino: canonicalLockFileId(parent.ino),
@@ -4351,7 +4393,8 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		retryDelayMs: opts.retryDelayMs,
 		signal: opts.signal,
 	};
-	await ensureLockParent(path.dirname(lockPath));
+	if (opts.expectedParent) assertLockParent(path.dirname(lockPath), opts.expectedParent);
+	else await ensureLockParent(path.dirname(lockPath));
 	await retryPendingFencedOwnerRecoveries(lockPath, retryBudget);
 	await retryPendingStagingCleanups(lockPath, retryBudget);
 	try {
@@ -4427,6 +4470,7 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 			opts.onAcquired,
 			retryBudget,
 			fencedOwnerRecord,
+			opts.expectedParent,
 			owner => {
 				const state: LocalLockState = { owner, status: "held" };
 				publishedState = state;

@@ -31,13 +31,6 @@ export function canTransition(from: HarnessLifecycle, to: HarnessLifecycle): boo
 	return TRANSITIONS[from]?.includes(to) ?? false;
 }
 
-export function assertTransition(from: HarnessLifecycle, to: HarnessLifecycle): void {
-	if (from === to) return;
-	if (!canTransition(from, to)) {
-		throw new Error(`invalid_transition:${from}->${to}`);
-	}
-}
-
 export interface NextAllowedActionsOptions {
 	/** Additional live-owner/RPC readiness gate for submit, e.g. rpc-not-idle. */
 	submitUnavailableReason?: string | null;

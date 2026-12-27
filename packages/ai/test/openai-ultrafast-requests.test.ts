@@ -50,15 +50,13 @@ function completedResponseEvents(serviceTier?: string): unknown[] {
 	];
 }
 
-function completionsResponseEvents(serviceTier?: string, modelId = "gpt-6-astra"): unknown[] {
-	const reportedTier = serviceTier === undefined ? {} : { service_tier: serviceTier };
+function completionsResponseEvents(modelId: string): unknown[] {
 	return [
 		{
 			id: "chatcmpl_1",
 			object: "chat.completion.chunk",
 			created: 0,
 			model: modelId,
-			...reportedTier,
 			choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
 		},
 		{
@@ -66,7 +64,6 @@ function completionsResponseEvents(serviceTier?: string, modelId = "gpt-6-astra"
 			object: "chat.completion.chunk",
 			created: 0,
 			model: modelId,
-			...reportedTier,
 			choices: [],
 			usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
 		},
@@ -102,22 +99,14 @@ afterEach(() => {
 });
 
 describe("ultrafast request serialization for bundled models", () => {
-	it("sends ultrafast for an opted-in GitHub Copilot Completions model", async () => {
-		const model = getBundledModel("github-copilot", "gpt-6-astra") as Model<"openai-completions">;
+	it("sends ultrafast for an opted-in GitHub Copilot Responses model", async () => {
+		const model = getBundledModel<"openai-responses">("github-copilot", "gpt-6-astra");
+		expect(model.api).toBe("openai-responses");
 		expect(model.compat).toMatchObject({ supportsUltrafastTier: true });
 		expect(model.compat?.supportsServiceTier).toBeUndefined();
-		const bodies = captureRequests([
-			{
-				id: "chatcmpl_1",
-				object: "chat.completion.chunk",
-				created: 0,
-				model: model.id,
-				choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }],
-			},
-			"[DONE]",
-		]);
+		const bodies = captureRequests(completedResponseEvents());
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAIResponses(model, testContext, {
 			apiKey: "ghu_test_copilot_token",
 			serviceTier: "ultrafast",
 		}).result();
@@ -155,8 +144,9 @@ describe("ultrafast request serialization for bundled models", () => {
 					model.compat && "supportsServiceTier" in model.compat ? model.compat.supportsServiceTier : undefined,
 				).toBeUndefined();
 
-				const bodies = captureRequests(completionsResponseEvents(undefined, modelId));
-				const response = await streamOpenAICompletions(model as Model<"openai-completions">, testContext, {
+				expect(model.api).toBe("openai-responses");
+				const bodies = captureRequests(completedResponseEvents());
+				const response = await streamOpenAIResponses(model as Model<"openai-responses">, testContext, {
 					apiKey: "ghu_test_copilot_token",
 					serviceTier: "ultrafast",
 				}).result();
@@ -169,10 +159,10 @@ describe("ultrafast request serialization for bundled models", () => {
 	});
 
 	it("keeps GitHub Copilot fail-closed for existing service tiers", async () => {
-		const model = getBundledModel("github-copilot", "gpt-6-astra") as Model<"openai-completions">;
+		const model = getBundledModel<"openai-responses">("github-copilot", "gpt-6-astra");
 		for (const serviceTier of ["priority", "flex", "scale"] as const) {
-			const bodies = captureRequests(completionsResponseEvents());
-			const result = await streamOpenAICompletions(model, testContext, {
+			const bodies = captureRequests(completedResponseEvents());
+			const result = await streamOpenAIResponses(model, testContext, {
 				apiKey: "ghu_test_copilot_token",
 				serviceTier,
 			}).result();
@@ -225,7 +215,7 @@ describe("ultrafast request serialization for bundled models", () => {
 			maxTokens: 8_192,
 			compat: { supportsUltrafastTier: true },
 		};
-		const bodies = captureRequests(completionsResponseEvents());
+		const bodies = captureRequests(completionsResponseEvents(model.id));
 
 		const result = await streamOpenAICompletions(model, testContext, {
 			apiKey: "proxy-key",
@@ -269,8 +259,8 @@ describe("ultrafast request serialization for bundled models", () => {
 		}
 	});
 
-	it("prices Completions usage using its effective tier and falls back when the response omits it", async () => {
-		const model = getBundledModel("github-copilot", "gpt-6-astra") as Model<"openai-completions">;
+	it("prices Copilot Responses usage using its effective tier and falls back when the response omits it", async () => {
+		const model = getBundledModel<"openai-responses">("github-copilot", "gpt-6-astra");
 		const scenarios = [
 			{ requestedTier: "ultrafast", responseTier: "default", effectiveTier: "default", expectedCost: 0.0001 },
 			{ requestedTier: "priority", responseTier: "ultrafast", effectiveTier: "ultrafast", expectedCost: 0.0006 },
@@ -283,8 +273,8 @@ describe("ultrafast request serialization for bundled models", () => {
 		] as const;
 
 		for (const scenario of scenarios) {
-			const bodies = captureRequests(completionsResponseEvents(scenario.responseTier));
-			const result = await streamOpenAICompletions(model, testContext, {
+			const bodies = captureRequests(completedResponseEvents(scenario.responseTier));
+			const result = await streamOpenAIResponses(model, testContext, {
 				apiKey: "ghu_test_copilot_token",
 				serviceTier: scenario.requestedTier,
 			}).result();

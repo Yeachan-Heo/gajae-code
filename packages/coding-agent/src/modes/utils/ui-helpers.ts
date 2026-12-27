@@ -1,7 +1,8 @@
 import type { AgentMessage } from "@gajae-code/agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@gajae-code/ai/core";
+import type { AssistantMessage, AudioAttachment, ImageContent, Message } from "@gajae-code/ai/core";
 import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
-import { type Component, Loader, Spacer, Text, TruncatedText, type TUI, truncateToWidth } from "@gajae-code/tui";
+import { type Component, Loader, Spacer, Text, TruncatedText, type TUI } from "@gajae-code/tui";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import { settings } from "../../config/settings";
 import { resolveSubskillActivationForSkillInvocation } from "../../extensibility/gjc-plugins";
 import { buildSkillPromptMessage, parseSkillInvocations } from "../../extensibility/skills";
@@ -18,7 +19,11 @@ import {
 	readArgsTargetInternalUrl,
 } from "../../modes/components/read-tool-group";
 import { SkillMessageComponent } from "../../modes/components/skill-message";
-import { providerToolDisplayResult, ToolExecutionComponent } from "../../modes/components/tool-execution";
+import {
+	hubReceiptOptions,
+	providerToolDisplayResult,
+	ToolExecutionComponent,
+} from "../../modes/components/tool-execution";
 import { UserMessageComponent } from "../../modes/components/user-message";
 import { restorePreflightDraft } from "../../modes/controllers/input-controller";
 import { theme } from "../../modes/theme/theme";
@@ -47,6 +52,7 @@ import {
 	type SessionContext,
 } from "../../session/session-manager";
 import { formatBytes, formatDuration } from "../../tools/render-utils";
+import { audioMimeType } from "../../utils/audio";
 import { imageReferenceNumbers } from "../../utils/pasted-image-path";
 import { buildAbortDisplayMessage } from "./abort-message";
 import {
@@ -59,41 +65,16 @@ import {
 
 export type { TranscriptRebuildPolicy } from "../../modes/types";
 
-const IRC_INLINE_MAX_RENDER_ROWS = 2_048;
-const IRC_INLINE_MAX_SOURCE_UTF8_BYTES = 64 * 1_024;
-const IRC_INLINE_ELISION = "  … message elided …";
-
-class BoundedIrcTextComponent implements Component {
-	#text: Text;
-	#sourceTruncated: boolean;
-
-	constructor(text: string, sourceTruncated: boolean) {
-		this.#text = new Text(text, 0, 0);
-		this.#sourceTruncated = sourceTruncated;
-	}
-
-	render(width: number): string[] {
-		const rendered = this.#text.render(width);
-		if (!this.#sourceTruncated && rendered.length <= IRC_INLINE_MAX_RENDER_ROWS) return rendered;
-		const lines = rendered.slice(0, IRC_INLINE_MAX_RENDER_ROWS);
-		const marker = truncateToWidth(theme.fg("dim", IRC_INLINE_ELISION), width);
-		if (lines.length === 0) return [marker];
-		if (this.#sourceTruncated && rendered.length < IRC_INLINE_MAX_RENDER_ROWS) lines.push(marker);
-		else lines[lines.length - 1] = marker;
-		return lines;
-	}
-
-	invalidate(): void {
-		this.#text.invalidate();
-	}
-}
-
 export function prepareTranscriptRebuild(ui: TUI, policy: TranscriptRebuildPolicy): void {
 	if (policy === "replace-identity") ui.resetViewportAnchorIntent();
 	else ui.prepareViewportAnchorForTranscriptRebuild();
 }
 
 export const RESUME_PROGRESS_COMMIT_TIMEOUT_MS = 250;
+
+const IRC_INLINE_BODY_MAX_RENDER_ROWS = 2_048;
+const IRC_INLINE_BODY_MAX_RENDER_SOURCE_UTF8_BYTES = 64 * 1_024;
+const IRC_INLINE_BODY_ELISION = "  … message elided …";
 
 export interface ResumeProgressLease {
 	readonly committed: Promise<boolean>;
@@ -156,23 +137,110 @@ type ResumeProgressUiSurface = InteractiveModeContext["ui"] & {
 	requestRender: (force?: boolean, source?: string) => void;
 };
 
+const AUDIO_WAVEFORM_GLYPHS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
+const MAX_AUDIO_WAVEFORM_BARS = 16;
+const MAX_AUDIO_WAVEFORM_SOURCE_SAMPLES = 1024;
+const MAX_AUDIO_LABEL_CHARS = 60;
+
+function truncateAudioLabel(value: string): string {
+	const characters = Array.from(value);
+	return characters.length > MAX_AUDIO_LABEL_CHARS
+		? `${characters.slice(0, MAX_AUDIO_LABEL_CHARS - 1).join("")}…`
+		: value;
+}
+
+function sanitizeAudioLabel(value: string, fallback = "audio"): string {
+	const cleaned = sanitizeDisplayLine(value).replace(/\s+/gu, " ").trim();
+	return cleaned ? truncateAudioLabel(cleaned) : fallback;
+}
+
+function sanitizeAudioFileLabel(filePath: string): string {
+	const normalized = sanitizeDisplayLine(filePath).replaceAll("\\", "/");
+	const basename = normalized.split("/").filter(Boolean).pop() ?? "";
+	return sanitizeAudioLabel(basename);
+}
+
+function formatAudioFormatLabel(audio: AudioAttachment): string | undefined {
+	const mimeType = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)[;,]/.exec(audio.audio_url ?? "")?.[1];
+	const raw = mimeType ?? audio.format?.type ?? audio.codec;
+	if (!raw) return undefined;
+	const cleaned = sanitizeDisplayLine(raw).replace(/\s+/gu, " ").trim();
+	return cleaned ? truncateAudioLabel(cleaned) : undefined;
+}
+
+function formatAudioDurationLabel(seconds: number | undefined): string | undefined {
+	if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return undefined;
+	return `${Number(seconds.toFixed(2))}s`;
+}
+
+function formatAudioWaveform(waveform: readonly number[] | undefined): string | undefined {
+	if (!Array.isArray(waveform) || waveform.length === 0) return undefined;
+	const sourceCount = Math.min(waveform.length, MAX_AUDIO_WAVEFORM_SOURCE_SAMPLES);
+	const barCount = Math.min(MAX_AUDIO_WAVEFORM_BARS, sourceCount);
+	const bars: string[] = [];
+	for (let bar = 0; bar < barCount; bar++) {
+		const start = Math.floor((bar * sourceCount) / barCount);
+		const end = Math.max(start + 1, Math.floor(((bar + 1) * sourceCount) / barCount));
+		let sum = 0;
+		let count = 0;
+		for (let index = start; index < end; index++) {
+			const value = waveform[index];
+			if (typeof value !== "number" || !Number.isFinite(value)) continue;
+			sum += Math.min(1, Math.max(0, value));
+			count++;
+		}
+		if (count === 0) continue;
+		const average = sum / count;
+		bars.push(AUDIO_WAVEFORM_GLYPHS[Math.round(average * (AUDIO_WAVEFORM_GLYPHS.length - 1))] ?? "▁");
+	}
+	return bars.length > 0 ? bars.join("") : undefined;
+}
+
+function audioAttachmentMetadataParts(audio: AudioAttachment, includeFormat: boolean): string[] {
+	const parts: string[] = [];
+	if (includeFormat) {
+		const format = formatAudioFormatLabel(audio);
+		if (format) parts.push(format);
+	}
+	const duration = formatAudioDurationLabel(audio.durationSeconds);
+	if (duration) parts.push(duration);
+	const waveform = formatAudioWaveform(audio.waveform);
+	if (waveform) parts.push(waveform);
+	return parts;
+}
+
+function formatAudioAttachmentMarker(audio: AudioAttachment): string {
+	const label = formatAudioFormatLabel(audio) ?? "audio";
+	return `[audio: ${[label, ...audioAttachmentMetadataParts(audio, false)].join(", ")}]`;
+}
+
 /**
  * The transcript text of a user message: its text, plus a marker for each attached image the text does not
- * reference. Prompts written in this TUI name their images (`[image 1]`); prompts from another client (ACP, SDK,
- * a phone) carry image blocks only, which otherwise left no trace, and an image-only prompt left no message at all.
+ * reference and each attached audio clip. Prompts written in this TUI name their images (`[image 1]`); prompts
+ * from another client (ACP, SDK, a phone) carry media blocks only, which otherwise left no trace, and a media-only
+ * prompt left no message at all. Audio markers show only sanitized format/duration/bounded waveform, never raw
+ * paths or encoded bytes.
  */
 function withUnreferencedImageMarkers(message: Message, text: string): string {
-	if (message.role !== "user" || typeof message.content === "string") return text;
-	const images = message.content.filter(block => block.type === "image");
-	const references = [...new Set(imageReferenceNumbers(text))];
-	// Numbers within the attached images name them (`[image 2]` is the second image). A number past them is taken
-	// to come from the editor, which sends the images of the placeholders left in the text, in text order, without
-	// renumbering: there the k-th distinct reference is the k-th image.
-	const byNumber = references.every(number => number <= images.length);
-	const unreferenced = byNumber
-		? images.filter((_, index) => !references.includes(index + 1))
-		: images.slice(references.length);
-	const markers = unreferenced.map(image => `[image: ${image.mimeType}]`);
+	const markers: string[] = [];
+	if (message.role === "user") {
+		if (typeof message.content !== "string") {
+			const images = message.content.filter(block => block.type === "image");
+			const references = [...new Set(imageReferenceNumbers(text))];
+			// Numbers within the attached images name them (`[image 2]` is the second image). A number past them is taken
+			// to come from the editor, which sends the images of the placeholders left in the text, in text order, without
+			// renumbering: there the k-th distinct reference is the k-th image.
+			const byNumber = references.every(number => number <= images.length);
+			const unreferenced = byNumber
+				? images.filter((_, index) => !references.includes(index + 1))
+				: images.slice(references.length);
+			markers.push(...unreferenced.map(image => `[image: ${image.mimeType}]`));
+		}
+		for (const audio of message.audioAttachments ?? []) {
+			if (!audio || typeof audio !== "object") continue;
+			markers.push(formatAudioAttachmentMarker(audio));
+		}
+	}
 	if (markers.length === 0) return text;
 	return text ? `${text}\n\n${markers.join(" ")}` : markers.join(" ");
 }
@@ -396,7 +464,7 @@ export class UiHelpers {
 	#viewportAnchorOccurrences = new WeakMap<object, { base: string; epoch: number; id: string }>();
 	#nextViewportAnchorOccurrence = new Map<string, number>();
 	#viewportAnchorOccurrenceEpoch = 0;
-	#ircSidebarHintShown = false;
+	#ircHintShown = false;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -461,47 +529,43 @@ export class UiHelpers {
 		return components;
 	}
 
-	#addIrcObservationToChat(message: ParsedIrcMessage, sidebarHint?: string): Component[] {
-		const bodyProjection = projectIrcText(message.text, IRC_INLINE_MAX_SOURCE_UTF8_BYTES);
-		const block = formatIrcMessageBlock({ ...message, text: bodyProjection.text });
-		const components: Component[] = [];
-		const header = `${theme.fg("accent", `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`)}${sidebarHint ? theme.fg("dim", sidebarHint) : ""}`;
+	#addIrcObservationToChat(message: ParsedIrcMessage, hint?: string, includeBody = false): Component[] {
+		const projectedBody = includeBody
+			? projectIrcText(message.text, IRC_INLINE_BODY_MAX_RENDER_SOURCE_UTF8_BYTES)
+			: undefined;
+		const block = formatIrcMessageBlock(projectedBody ? { ...message, text: projectedBody.text } : message);
+		const header = `${theme.fg("accent", `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`)}${hint ? theme.fg("dim", hint) : ""}`;
 		const headerComponent = new Text(header, 1, 0);
 		addChatChild(this.ctx, headerComponent);
-		components.push(headerComponent);
-		if (block.bodyLines.length > 0 || bodyProjection.truncated) {
-			const bodyComponent = new BoundedIrcTextComponent(
-				theme.fg("muted", `  ${block.bodyLines.join("\n  ")}`),
-				bodyProjection.truncated,
-			);
-			addChatChild(this.ctx, bodyComponent);
-			components.push(bodyComponent);
+		const components: Component[] = [headerComponent];
+		if (projectedBody) {
+			const visibleLines = block.bodyLines.slice(0, IRC_INLINE_BODY_MAX_RENDER_ROWS - 1);
+			const elided = projectedBody.truncated || block.bodyLines.length > visibleLines.length;
+			const lines = elided ? [...visibleLines, IRC_INLINE_BODY_ELISION] : visibleLines;
+			for (const line of lines) {
+				const bodyComponent = new Text(theme.fg("muted", `  ${line}`), 0, 0);
+				addChatChild(this.ctx, bodyComponent);
+				components.push(bodyComponent);
+			}
 		}
 		return components;
 	}
 
 	addLiveIrcObservationToChat(message: ParsedIrcMessage, arrival: IrcArrivalSnapshot): Component[] {
-		// Requested-open panels that merely yielded at narrow widths must not
-		// advertise the toggle key: pressing it would close the pending request.
-		const showSidebarHint =
-			!arrival.panelVisible &&
-			!arrival.panelRequestedVisible &&
-			arrival.sidebarAvailable &&
-			Boolean(arrival.resolvedToggleKey) &&
-			!this.#ircSidebarHintShown;
-		if (showSidebarHint) this.#ircSidebarHintShown = true;
+		const showHint = Boolean(arrival.resolvedToggleKey) && !this.#ircHintShown;
+		if (showHint) this.#ircHintShown = true;
 		return this.#addIrcObservationToChat(
 			message,
-			showSidebarHint ? ` · ${arrival.resolvedToggleKey} opens sidebar` : undefined,
+			showHint ? ` · ${arrival.resolvedToggleKey} opens Agent Hub: IRC` : undefined,
 		);
 	}
 
-	addRebuiltIrcObservationToChat(message: ParsedIrcMessage): Component[] {
-		return this.#addIrcObservationToChat(message);
+	addRebuiltIrcObservationToChat(message: ParsedIrcMessage, options?: { includeBody?: boolean }): Component[] {
+		return this.#addIrcObservationToChat(message, undefined, options?.includeBody === true);
 	}
 
-	resetIrcSidebarHint(): void {
-		this.#ircSidebarHintShown = false;
+	resetIrcHint(): void {
+		this.#ircHintShown = false;
 	}
 
 	/** Extract text content from a user message */
@@ -636,7 +700,10 @@ export class UiHelpers {
 					}
 					if (message.role === "custom" && isIrcCustomType(message.customType)) {
 						const parsed = parseIrcMessage(message);
-						if (parsed) return this.addRebuiltIrcObservationToChat(parsed);
+						if (parsed)
+							return this.addRebuiltIrcObservationToChat(parsed, {
+								includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
+							});
 					}
 					if (message.customType === "subagent:steer" || message.customType === "subagent:steer:relay") {
 						const details = (
@@ -686,10 +753,14 @@ export class UiHelpers {
 			case "fileMention": {
 				// Render compact file mention display
 				for (const file of message.files) {
+					const isAudio = file.audio !== undefined || audioMimeType(file.path) !== undefined;
 					let suffix: string;
 					if (file.skippedReason === "tooLarge") {
 						const size = typeof file.byteSize === "number" ? formatBytes(file.byteSize) : "unknown size";
 						suffix = `(skipped: ${size})`;
+					} else if (isAudio) {
+						const details = file.audio ? audioAttachmentMetadataParts(file.audio, true) : [];
+						suffix = details.length > 0 ? `(${details.join(", ")})` : "(audio)";
 					} else {
 						suffix = file.image
 							? "(image)"
@@ -697,9 +768,10 @@ export class UiHelpers {
 								? "(unknown lines)"
 								: `(${file.lineCount} lines)`;
 					}
+					const displayPath = isAudio ? sanitizeAudioFileLabel(file.path) : file.path;
 					const text = `${theme.fg("dim", `${theme.tree.last} `)}${theme.fg("muted", "Read")} ${theme.fg(
 						"accent",
-						file.path,
+						displayPath,
 					)} ${theme.fg("dim", suffix)}`;
 					addChatChild(this.ctx, new Text(text, 0, 0));
 				}
@@ -755,7 +827,7 @@ export class UiHelpers {
 	renderSessionContext(
 		sessionContext: SessionContext,
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
-	): Set<string> {
+	): void {
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
@@ -769,8 +841,6 @@ export class UiHelpers {
 		const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 		const deferredMessages: AgentMessage[] = [];
 		const persistedIrcObservationIds = new Set<string>();
-		const transcriptOnlyIrcObservationIds = new Set<string>();
-		const now = Date.now();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
 		for (const message of sessionContext.messages) {
@@ -783,37 +853,14 @@ export class UiHelpers {
 				const parsed = parseIrcMessage(message);
 				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
 					persistedIrcObservationIds.add(parsed.observationId);
-					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
 					if (message.display && isTranscriptOnlyIrcMessage(message)) {
-						// Transcript-only rows outlive the bounded runtime ledger. Fall back to
-						// the released lifetime so an evicted ephemeral record is not mistaken
-						// for a cold-resumed row; only a never-observed ID is cold resume.
-						const lifetime = record ?? this.ctx.ircLedger.getReleasedLifetime(parsed.observationId);
-						if (lifetime) {
-							// Transcript-only rows still obey the runtime inline lifetime. The
-							// sidebar keeps expired observations, but rebuilds must not replay
-							// them into the transcript.
-							if (
-								(lifetime.mode === "persistent" || now < lifetime.expiresAt!) &&
-								!this.#renderedIrcInlineComponents.has(parsed.observationId)
-							) {
-								this.#renderedIrcInlineComponents.set(
-									parsed.observationId,
-									this.addRebuiltIrcObservationToChat(record ?? parsed),
-								);
-							}
-						} else {
-							// Cold-resumed transcript-only rows were never observed in this runtime.
-							this.addRebuiltIrcObservationToChat(parsed);
-						}
-						transcriptOnlyIrcObservationIds.add(parsed.observationId);
+						this.addRebuiltIrcObservationToChat(parsed, {
+							includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
+						});
 						continue;
 					}
-					if (
-						record &&
-						(record.mode === "persistent" || now < record.expiresAt!) &&
-						!this.#renderedIrcInlineComponents.has(record.observationId)
-					) {
+					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
+					if (record && !this.#renderedIrcInlineComponents.has(record.observationId)) {
 						this.#renderedIrcInlineComponents.set(
 							record.observationId,
 							this.addRebuiltIrcObservationToChat(record),
@@ -906,6 +953,7 @@ export class UiHelpers {
 						renderArgs,
 						{
 							showImages: settings.get("terminal.showImages"),
+							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
 						},
@@ -990,7 +1038,7 @@ export class UiHelpers {
 
 		const currentBranchEntryIds = new Set<string>(this.ctx.sessionManager.getBranch().map(entry => entry.id));
 
-		for (const record of this.ctx.ircLedger.getInlineProjection(now)) {
+		for (const record of this.ctx.ircLedger.getHistoryRecords()) {
 			if (
 				persistedIrcObservationIds.has(record.observationId) ||
 				this.#renderedIrcInlineComponents.has(record.observationId)
@@ -998,7 +1046,7 @@ export class UiHelpers {
 				continue;
 			}
 			// The ledger spans the whole runtime; an observation made on another branch
-			// stays in the IRC sidebar instead of flooding this branch's transcript.
+			// stays in the IRC tab instead of flooding this branch's transcript.
 			if (record.anchorEntryId !== undefined && !currentBranchEntryIds.has(record.anchorEntryId)) continue;
 
 			this.#renderedIrcInlineComponents.set(record.observationId, this.addRebuiltIrcObservationToChat(record));
@@ -1006,7 +1054,6 @@ export class UiHelpers {
 
 		this.ctx.pendingTools.clear();
 		this.ctx.ui.requestRender();
-		return transcriptOnlyIrcObservationIds;
 	}
 
 	renderInitialMessages(prebuiltContext?: SessionContext, options: RenderInitialMessagesOptions = {}): void {
@@ -1327,17 +1374,22 @@ export class UiHelpers {
 
 	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
-			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			if (message.inputRewritten)
+				await this.ctx.session.prompt(message.text, {
+					inputRewritten: true,
+					originalInputText: message.originalText,
+				});
 			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
 			message.mode === "followUp"
 				? this.ctx.session.followUp(message.text, undefined, {
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
-						...(message.inputRewritten ? { inputRewritten: true } : {}),
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						streamingBehavior: "steer",
 						onPendingSubmissionChange: () => {
 							this.ctx.updatePendingMessagesDisplay();
@@ -1522,7 +1574,9 @@ export class UiHelpers {
 				.collectQueuedMessages(ownedByFlush, () =>
 					this.ctx.session.prompt(firstPrompt.text, {
 						...firstPromptOptions,
-						...(firstPrompt.inputRewritten ? { inputRewritten: true } : {}),
+						...(firstPrompt.inputRewritten
+							? { inputRewritten: true, originalInputText: firstPrompt.originalText }
+							: {}),
 						onPreflightAccepted: () => {
 							accepted = true;
 							admission?.resolve();

@@ -260,6 +260,34 @@ test("a head source launcher verifies the saved snapshot against captured declar
 	});
 }, 60_000);
 
+// Launched from the home directory, `~/.env` is both the launcher's project file and a file the
+// broker reads for itself.
+async function homeEnvLaunchMarker(launchEnv: Record<string, string>): Promise<1 | undefined> {
+	const home = await tempRoot("gjc-broker-home-env-");
+	const agentDir = path.join(home, ".gjc", "agent");
+	await fs.mkdir(agentDir, { recursive: true });
+	await Bun.write(path.join(home, ".env"), "PROBE_HOME_VALUE=from-home-env\n");
+	const { discovery } = await startSourceBroker({
+		agentDir,
+		env: cleanCommandEnv(home, launchEnv),
+		provenance: {
+			kind: "filtered",
+			dirs: [home],
+			modes: {},
+			declarations: { values: { PROBE_HOME_VALUE: "from-home-env" }, dynamic: [] },
+		},
+	});
+	return discovery.filtersEmbeddedLaunchEnv;
+}
+
+test("a head source broker accepts a project value that it read from the user's own .env", async () => {
+	expect(await homeEnvLaunchMarker({})).toBe(1);
+}, 60_000);
+
+test("a head source broker refuses a value from the user's own .env that the launcher passed on", async () => {
+	expect(await homeEnvLaunchMarker({ PROBE_HOME_VALUE: "from-home-env" })).toBeUndefined();
+}, 60_000);
+
 test("a head source launcher filters the saved snapshot and its broker verifies the origin provenance", async () => {
 	if (process.platform === "win32") return;
 	const root = await tempRoot("gjc-broker-head-provenance-");

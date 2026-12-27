@@ -14,9 +14,11 @@ import {
 	registerAnimationCallback,
 	SIXEL_FALLBACK_PLACEHOLDER,
 	Spacer,
+	sliceByColumn,
 	TERMINAL,
 	Text,
 	type TUI,
+	visibleWidth,
 } from "@gajae-code/tui";
 import { getProjectDir, logger, sanitizeText } from "@gajae-code/utils";
 import { EDIT_MODE_STRATEGIES, type EditMode, type PerFileDiffPreview } from "../../edit";
@@ -39,8 +41,16 @@ import {
 	renderJsonTreeLines,
 } from "../../tools/json-tree";
 import { runWithWorkspaceConfine } from "../../tools/path-utils";
-import { formatExpandHint, replaceTabs, resolveImageOptions, truncateToWidth } from "../../tools/render-utils";
+import {
+	formatExpandHint,
+	replaceTabs,
+	resolveImageOptions,
+	shortenPath,
+	TRUNCATE_LENGTHS,
+	truncateToWidth,
+} from "../../tools/render-utils";
 import { toolRenderers } from "../../tools/renderers";
+import { safeSubsessionError } from "../../tools/subsession";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
 import { renderStatusLine, sanitizeStatusLineText } from "../../tui";
 import {
@@ -49,9 +59,27 @@ import {
 	isSixelPassthroughEnabled,
 	sanitizeWithOptionalSixelPassthrough,
 } from "../../utils/sixel";
+import { sanitizeStatusText } from "../shared";
+import type { InteractiveModeContext } from "../types";
 import { renderDiff } from "./diff";
 
 const SGR_FINAL = 0x6d;
+
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function receiptReference(value: unknown): string | undefined {
+	return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value) ? value : undefined;
+}
+
+function receiptText(value: unknown): string {
+	return typeof value === "string"
+		? truncateToWidth(replaceTabs(sanitizeStatusText(value)), TRUNCATE_LENGTHS.CONTENT)
+		: "";
+}
 
 function isPaintHex(code: number): boolean {
 	return (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66);
@@ -447,6 +475,95 @@ function getSixelLineBlocks(lines: string[]): Array<{ start: number; end: number
 	return blocks;
 }
 
+function boxedPreviewEllipsisRow(template: string, ellipsisLine: string, uiTheme: Theme): string {
+	const plain = Bun.stripANSI(template);
+	const left = plain.indexOf(uiTheme.boxSharp.vertical);
+	const right = plain.lastIndexOf(uiTheme.boxSharp.vertical);
+	if (left < 0 || right <= left) return ellipsisLine;
+	const innerWidth = right - left - 1;
+	const ellipsis = truncateToWidth(ellipsisLine, innerWidth);
+	const ellipsisWidth = visibleWidth(ellipsis);
+	if (ellipsisWidth > innerWidth) return ellipsisLine;
+	const padLeft = Math.max(0, Math.floor((innerWidth - ellipsisWidth) / 2));
+	const padRight = Math.max(0, innerWidth - ellipsisWidth - padLeft);
+	const totalWidth = visibleWidth(plain);
+	const prefix = sliceByColumn(template, 0, left + 1, false);
+	const suffix = sliceByColumn(template, right, totalWidth - right, false);
+	return `${prefix}${" ".repeat(padLeft)}${ellipsis}${" ".repeat(padRight)}${suffix}`;
+}
+
+function clipTranscriptPreviewLines(
+	lines: readonly string[],
+	budget: number,
+	ellipsisLine: string,
+	uiTheme: Theme,
+): string[] {
+	if (budget <= 0) return [];
+	if (lines.length <= budget) return lines.slice();
+	if (lines.some(line => TERMINAL.isImageLine(line) || containsSixelSequence(line))) {
+		return clipPartialToolLines([...lines], budget, ellipsisLine);
+	}
+
+	const out: string[] = [];
+	let index = 0;
+	if (lines[0] === "") {
+		out.push("");
+		index = 1;
+	}
+	const remaining = budget - out.length;
+	if (remaining <= 0) {
+		const firstNonEmpty = lines.find(line => Bun.stripANSI(line).trim().length > 0);
+		return [firstNonEmpty ?? out[0] ?? lines[0] ?? ""];
+	}
+	const body = lines.slice(index);
+	if (body.length <= remaining) return [...out, ...body];
+	const last = body[body.length - 1]!;
+	const boxed = Bun.stripANSI(last).trimStart().startsWith(uiTheme.boxSharp.bottomLeft);
+	if (remaining === 1) return [...out, boxed ? last : body[body.length - 1]!];
+	if (boxed && remaining >= 2) {
+		const top = body[0]!;
+		const slots = remaining - 2;
+		if (slots <= 0) return [...out, top, last];
+		const candidates = body.slice(1, -1).filter(line => {
+			const stripped = Bun.stripANSI(line);
+			const trimmed = stripped.trimStart();
+			if (trimmed.startsWith(uiTheme.boxSharp.teeRight)) return false;
+			let content = stripped.trim();
+			if (content.startsWith(uiTheme.boxSharp.vertical))
+				content = content.slice(uiTheme.boxSharp.vertical.length).trimStart();
+			if (content.endsWith(uiTheme.boxSharp.vertical))
+				content = content.slice(0, -uiTheme.boxSharp.vertical.length).trimEnd();
+			if (/^\[(?:Timeout:|Showing|Output|Truncated|Artifact)/i.test(content)) return false;
+			return !(
+				content.startsWith("…") &&
+				(content.includes("more line") ||
+					content.includes("earlier line") ||
+					content.includes("more item") ||
+					content.includes("ctrl+o to expand"))
+			);
+		});
+		if (slots <= 0) return [...out, top, last];
+		if (candidates.length <= slots) return [...out, top, ...candidates, last];
+		const middle: string[] = [];
+		if (slots === 1) {
+			middle.push(candidates[candidates.length - 1]!);
+		} else if (slots === 2) {
+			middle.push(candidates[0]!, candidates[candidates.length - 1]!);
+		} else {
+			const head = candidates.slice(0, slots - 2);
+			const ellipsisTemplate = head[0] ?? candidates[candidates.length - 1]!;
+			middle.push(
+				...head,
+				boxedPreviewEllipsisRow(ellipsisTemplate, ellipsisLine, uiTheme),
+				candidates[candidates.length - 1]!,
+			);
+		}
+		return [...out, top, ...middle, last];
+	}
+	if (remaining === 2) return [...out, body[0]!, body[body.length - 1]!];
+	return [...out, body[0]!, ellipsisLine, ...body.slice(-(remaining - 2))];
+}
+
 function clipPartialToolLines(lines: string[], budget: number, ellipsisLine: string): string[] {
 	if (budget <= 0) return [];
 	if (lines.length <= budget) return lines.slice(0, budget);
@@ -611,8 +728,19 @@ function resolveEditModeForTool(toolName: string, tool: AgentTool | undefined): 
 	return (tool as { mode?: EditMode } | undefined)?.mode;
 }
 
+export function hubReceiptOptions(name: string, ctx: InteractiveModeContext): ToolExecutionOptions | undefined {
+	if (name !== "task" && name !== "subagent" && name !== "subsession") return;
+	return {
+		observerShortcut: ctx.keybindings.getDisplayString("app.session.observe"),
+		parentAgentId: ctx.session.getAgentId(),
+	};
+}
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
+	/** Effective app.session.observe binding, supplied by the owning UI. */
+	observerShortcut?: string;
+	parentAgentId?: string;
 	editFuzzyThreshold?: number;
 	editAllowFuzzy?: boolean;
 	/** Internal observer for visible asynchronous renderer mutations. */
@@ -673,6 +801,8 @@ export class ToolExecutionComponent extends Container {
 	#expanded = false;
 	#manuallyExpanded: boolean | undefined;
 	#showImages: boolean;
+	#observerShortcut: string | undefined;
+	#parentAgentId: string | undefined;
 	#editFuzzyThreshold: number | undefined;
 	#editAllowFuzzy: boolean | undefined;
 	#isPartial = true;
@@ -710,6 +840,10 @@ export class ToolExecutionComponent extends Container {
 	#imageConversionGenerations = new Map<number, number>();
 	#imageConversionsInFlight = new Map<number, string>();
 
+	#previewFloorByWidth = new Map<string, number>();
+	#settledPreviewFloorByKey = new Map<string, number>();
+	#suppressPreviewFloorCapture = false;
+
 	// Spinner animation for partial task results
 	#spinnerFrame?: number;
 	#spinnerAnimation?: AnimationRegistration;
@@ -742,6 +876,8 @@ export class ToolExecutionComponent extends Container {
 		this.#toolName = toolName;
 		this.#toolLabel = tool?.label ?? toolName;
 		this.#showImages = options.showImages ?? true;
+		this.#observerShortcut = options.observerShortcut;
+		this.#parentAgentId = options.parentAgentId;
 		this.#editFuzzyThreshold = options.editFuzzyThreshold;
 		this.#editAllowFuzzy = options.editAllowFuzzy;
 		this.#onVisibleTranscriptMutation = options.onVisibleTranscriptMutation;
@@ -773,6 +909,9 @@ export class ToolExecutionComponent extends Container {
 		} else {
 			this.addChild(this.#contentText);
 		}
+		if (toolName === "task" || toolName === "subagent") {
+			this.addChild(new Text(theme.fg("dim", `[Task] · ${this.#hubHint()}`), 1, 0));
+		}
 
 		this.#editMode = resolveEditModeForTool(toolName, tool);
 
@@ -790,6 +929,10 @@ export class ToolExecutionComponent extends Container {
 			this.#lastArgsReference = args;
 			this.#argsIdentityVersion += 1;
 		}
+		if (argsChanged) {
+			this.#previewFloorByWidth.clear();
+			this.#settledPreviewFloorByKey.clear();
+		}
 		this.#args = argsChanged ? (this.#shareArgsWithRenderer ? args : cloneToolArgs(args)) : this.#args;
 		this.#updateSpinnerAnimation();
 		void this.#runPreviewDiff();
@@ -803,6 +946,7 @@ export class ToolExecutionComponent extends Container {
 	 */
 	setArgsComplete(_toolCallId?: string): void {
 		this.#argsComplete = true;
+		this.#settledPreviewFloorByKey.clear();
 		this.#updateSpinnerAnimation();
 		void this.#runPreviewDiff();
 		this.#updateDisplay();
@@ -860,6 +1004,7 @@ export class ToolExecutionComponent extends Container {
 				const nextPreview = isStreaming ? stabilizeStreamingPreviews(previews) : previews;
 				const changed = !previewsAreEqual(this.#editDiffPreview, nextPreview);
 				this.#editDiffPreview = nextPreview;
+				if (changed) this.#settledPreviewFloorByKey.clear();
 				this.#updateDisplay();
 				this.#ui.requestRender();
 				if (changed) this.#markVisibleMutationIfChanged(true);
@@ -982,7 +1127,13 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	#captureLogicalVisibleProjection(): string {
-		const rendered = this.render(10_000).join("\n");
+		this.#suppressPreviewFloorCapture = true;
+		let rendered: string;
+		try {
+			rendered = this.render(10_000).join("\n");
+		} finally {
+			this.#suppressPreviewFloorCapture = false;
+		}
 		// The sticky-viewport source tracks semantic transcript output, not just
 		// the literal pixels. A result-first collapsed edit card intentionally
 		// hides in-flight diff previews, so preview resolution changes the
@@ -1040,9 +1191,15 @@ export class ToolExecutionComponent extends Container {
 				this.#renderState.spinnerFrame = this.#spinnerFrame;
 				this.#ui.requestRender();
 			}, 80);
-		} else if (!needsSpinner && this.#spinnerAnimation) {
-			this.#spinnerAnimation.unregister();
-			this.#spinnerAnimation = undefined;
+		} else if (!needsSpinner) {
+			if (this.#spinnerAnimation) {
+				this.#spinnerAnimation.unregister();
+				this.#spinnerAnimation = undefined;
+			}
+			if (this.#spinnerFrame !== undefined) {
+				this.#spinnerFrame = undefined;
+				this.#renderState.spinnerFrame = undefined;
+			}
 		}
 	}
 
@@ -1109,8 +1266,15 @@ export class ToolExecutionComponent extends Container {
 		// to the available transcript rows so transient streaming output never pushes
 		// its own rows across the native scrollback frontier.
 		const budget = this.#liveTranscriptRowBudget();
-		if (budget === undefined || lines.length <= budget) return lines;
-		return clipPartialToolLines(lines, budget, theme.fg("dim", " … "));
+		const rendered =
+			budget === undefined || lines.length <= budget
+				? lines
+				: clipPartialToolLines(lines, budget, theme.fg("dim", " … "));
+		if (this.#result === undefined && !this.#deferredResult && !this.#suppressPreviewFloorCapture) {
+			const key = this.#previewKey(width);
+			this.#previewFloorByWidth.set(key, rendered.length);
+		}
+		return rendered;
 	}
 
 	#liveTranscriptRowBudget(): number | undefined {
@@ -1123,23 +1287,103 @@ export class ToolExecutionComponent extends Container {
 		return sanitizeStatusLineText(this.#toolLabel);
 	}
 
-	renderTranscriptStatus(width: number, rendered: readonly string[] = []): string {
-		// Summarize the existing visible card, not raw arguments or hidden output.
-		// Keep both the call and progress observable before the provider finishes.
-		const status = `${this.#transcriptLabel()} running…`;
-		const details: string[] = [];
-		for (const line of rendered) {
-			if (TERMINAL.isImageLine(line)) continue;
-			const text = Bun.stripANSI(line).trim();
-			if (!text.startsWith("│") || !text.endsWith("│")) continue;
-			const detail = sanitizeStatusLineText(text.slice(1, -1).trim());
-			if (detail) details.push(detail);
-			if (details.length === 2) break;
+	#isCustomToolRenderer(): boolean {
+		const tool = this.#tool;
+		if (!tool || (!tool.renderCall && !tool.renderResult)) return false;
+		return !(this.#toolName in toolRenderers);
+	}
+
+	#previewKey(width: number): string {
+		return `${width}:${this.#expanded ? 1 : 0}`;
+	}
+
+	#clampPreviewFloor(floor: number): number {
+		const budget = this.#liveTranscriptRowBudget();
+		return Math.max(1, budget === undefined ? floor : Math.min(floor, budget));
+	}
+
+	#settledPreviewFloor(width: number): number {
+		const key = this.#previewKey(width);
+		const cached = this.#settledPreviewFloorByKey.get(key);
+		if (cached !== undefined) return this.#clampPreviewFloor(cached);
+
+		const pendingHeight = this.#previewFloorByWidth.get(key);
+		// While a tool is running, the compact preview must never shrink below the
+		// pending card height: the TUI commits rows up to the preview frontier and a
+		// live contraction duplicates already-written history. Settlement handles
+		// any final contraction through its retained-frontier padding.
+		if (pendingHeight !== undefined) {
+			const floor = Math.max(1, pendingHeight);
+			this.#settledPreviewFloorByKey.set(key, floor);
+			return this.#clampPreviewFloor(floor);
 		}
-		const available = width - Bun.stringWidth(status) - 3 * details.length;
-		if (!details.length || available < details.length) return theme.fg("dim", truncateToWidth(status, width));
-		const budget = Math.floor(available / details.length);
-		return theme.fg("dim", [status, ...details.map(text => truncateToWidth(text, budget))].join(" · "));
+
+		let floor = 1;
+		if (!this.#isCustomToolRenderer()) {
+			const renderer =
+				this.#tool && (this.#tool.renderCall || this.#tool.renderResult)
+					? this.#tool
+					: toolRenderers[this.#toolName];
+			if (renderer?.renderResult) {
+				try {
+					const renderContext = this.#buildRenderContext();
+					delete renderContext.output;
+					const settledState = {
+						...this.#renderState,
+						expanded: this.#expanded,
+						isPartial: false,
+						spinnerFrame: undefined,
+						renderContext,
+					};
+					const pendingCallState = {
+						...this.#renderState,
+						expanded: this.#expanded,
+						isPartial: true,
+						spinnerFrame: undefined,
+						renderContext,
+					};
+					const contentWidth = Math.max(1, width - 2);
+					const emptyResult = renderer.renderResult(
+						{ content: [], details: undefined, isError: false },
+						settledState,
+						theme,
+						this.#getCallArgsForRender(),
+					);
+					const resultHeight = emptyResult ? (emptyResult as Component).render(contentWidth).length : 0;
+					const mergeCallAndResult = Boolean((renderer as { mergeCallAndResult?: boolean }).mergeCallAndResult);
+					let estimate = 1 + resultHeight;
+					if (renderer.renderCall) {
+						const callComponent = renderer.renderCall(this.#getCallArgsForRender(), pendingCallState, theme);
+						const callHeight = callComponent ? (callComponent as Component).render(contentWidth).length : 0;
+						estimate = mergeCallAndResult ? Math.max(estimate, 1 + callHeight) : estimate + callHeight;
+					}
+					floor = estimate;
+				} catch (err) {
+					logger.warn("Tool renderer failed", { tool: this.#toolName, error: String(err) });
+					floor = 1;
+				}
+			}
+		}
+		floor = Math.max(1, floor);
+		this.#settledPreviewFloorByKey.set(key, floor);
+		return this.#clampPreviewFloor(floor);
+	}
+
+	renderTranscriptStatus(width: number, rendered: readonly string[] = []): string[] {
+		const lines = rendered.length > 0 ? [...rendered] : this.render(width);
+		if (this.#isCustomToolRenderer()) {
+			const firstNonEmpty = lines.find(line => Bun.stripANSI(line).trim().length > 0);
+			return [firstNonEmpty ?? lines[0] ?? ""];
+		}
+		if (this.#result === undefined) {
+			this.#previewFloorByWidth.set(this.#previewKey(width), lines.length);
+			return lines;
+		}
+		const floor = this.#settledPreviewFloor(width);
+		const clipped = clipTranscriptPreviewLines(lines, floor, theme.fg("dim", " … "), theme);
+		if (clipped.length >= floor) return clipped;
+		const padding = Array.from({ length: floor - clipped.length }, () => "");
+		return [...padding, ...clipped];
 	}
 
 	deferTranscriptResult(append: (start: Component) => void): void {
@@ -1156,7 +1400,75 @@ export class ToolExecutionComponent extends Container {
 		return this.#deferredResult !== undefined || (!this.#isPartial && this.#result !== undefined);
 	}
 
+	#hubHint(handle?: string): string {
+		const shortcut = this.#observerShortcut ? receiptText(this.#observerShortcut) : "";
+		return `${shortcut ? `${shortcut}: ` : ""}Agent Hub · /hub sessions${handle ? ` ${handle}` : ""}`;
+	}
+
 	#updateDisplay(): void {
+		if (this.#toolName === "subsession" && this.#args?.action === "spawn") {
+			const details: unknown = this.#result?.details;
+			const receipt = recordValue(details);
+			const turn = recordValue(receipt?.initialTurn);
+			const handle = receiptReference(receipt?.handle);
+			const turnRef = receiptReference(turn?.clientRef);
+			const valid =
+				receipt?.action === "spawn" &&
+				handle &&
+				turnRef &&
+				receiptReference(turn?.commandId) &&
+				receiptReference(turn?.turnId) &&
+				typeof receipt.label === "string" &&
+				receiptText(receipt.label).length > 0 &&
+				typeof receipt.cwd === "string" &&
+				receiptText(receipt.cwd).length > 0 &&
+				typeof receipt.hostState === "string" &&
+				["open", "closing", "closed", "uncertain"].includes(receipt.hostState);
+			const started = valid && receipt.hostState === "open" && !this.#isPartial && !this.#result?.isError;
+			const failed = !this.#isPartial && this.#result?.isError;
+			const status = failed
+				? "admission failed"
+				: started
+					? "started"
+					: !this.#result || this.#isPartial
+						? "admission pending"
+						: "admission unconfirmed";
+			const lines = [
+				renderStatusLine(
+					{
+						icon: started ? "success" : this.#result?.isError ? "error" : "pending",
+						title: `Subsession ${status}`,
+					},
+					theme,
+				),
+			];
+			if (failed) {
+				const error = safeSubsessionError(recordValue(receipt?.error)?.code);
+				lines.push(`${error.code}: ${receiptText(error.message)}`);
+			} else if (valid) {
+				lines.push(`${receiptText(receipt.label)} [GJC] · ${handle}`);
+				lines.push(
+					`cwd: ${receiptText(shortenPath(receipt.cwd as string))} · parent: ${receiptText(this.#parentAgentId ?? "unavailable")} · turn: ${turnRef}`,
+				);
+				if (receipt.hostState === "closed" || receipt.hostState === "closing")
+					lines.push(`Host: ${receipt.hostState}`);
+			} else {
+				lines.push("[GJC] · awaiting a validated spawn receipt");
+			}
+			if (!failed) lines.push(this.#hubHint(valid ? handle : undefined));
+			const bg = (text: string) =>
+				theme.bg(started ? "toolSuccessBg" : this.#result?.isError ? "toolErrorBg" : "toolPendingBg", text);
+			if (this.#usesContentBox) {
+				this.#contentBox.setBgFn(bg);
+				this.#contentBox.clear();
+				this.#contentBox.addChild(new Text(lines.join("\n"), 0, 0));
+			} else {
+				this.#contentText.setCustomBgFn(bg);
+				this.#contentText.setText(lines.join("\n"));
+			}
+			this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
+			return;
+		}
 		// Set background based on state
 		const bgFn = this.#isPartial
 			? (text: string) => theme.bg("toolPendingBg", text)

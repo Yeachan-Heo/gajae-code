@@ -88,6 +88,20 @@ describe("contribution prep", () => {
 		expect(JSON.parse(outer.payload)).toEqual({ TINYFISH_API_KEY: "[REDACTED_SECRET]" });
 	});
 
+	it("redacts SearchApi JSON and YAML key-value fields", () => {
+		const key = "sapi_live_test_secret";
+		const json = JSON.stringify({ SEARCHAPI_API_KEY: key });
+		const yaml = `SEARCHAPI_API_KEY: ${key}`;
+		const nestedJson = JSON.stringify({ payload: json });
+
+		expect(JSON.parse(redactContributionPrepText(json, process.cwd()))).toEqual({
+			SEARCHAPI_API_KEY: "[REDACTED_SECRET]",
+		});
+		expect(redactContributionPrepText(yaml, process.cwd())).toBe("SEARCHAPI_API_KEY: [REDACTED_SECRET]");
+		const outer = JSON.parse(redactContributionPrepText(nestedJson, process.cwd())) as { payload: string };
+		expect(JSON.parse(outer.payload)).toEqual({ SEARCHAPI_API_KEY: "[REDACTED_SECRET]" });
+	});
+
 	it("redacts every supported GitHub token prefix without changing near-misses", () => {
 		const tokens = [
 			"ghp_abcdefghijklmnopqrstuvwxyz123456",

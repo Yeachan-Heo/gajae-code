@@ -128,16 +128,6 @@ export async function ensureAutoresearchBranch(
 	return { ok: true, branchName, created: true };
 }
 
-export function parseWorkDirDirtyPaths(statusOutput: string, workDirPrefix: string): string[] {
-	const relativePaths: string[] = [];
-	for (const dirtyPath of parseDirtyPaths(statusOutput)) {
-		const relativePath = relativizeGitPathToWorkDir(dirtyPath, workDirPrefix);
-		if (relativePath === null) continue;
-		relativePaths.push(relativePath);
-	}
-	return relativePaths;
-}
-
 export function relativizeGitPathToWorkDir(repoRelativePath: string, workDirPrefix: string): string | null {
 	const normalizedPath = normalizeStatusPath(repoRelativePath);
 	const normalizedPrefix = normalizePathSpec(workDirPrefix);

@@ -113,12 +113,6 @@ export function sessionPlansDir(cwd: string, gjcSessionId: string): string {
 export function sessionUltragoalDir(cwd: string, gjcSessionId: string): string {
 	return path.join(sessionRoot(cwd, gjcSessionId), "ultragoal");
 }
-export function sessionAuditDir(cwd: string, gjcSessionId: string): string {
-	return path.join(sessionRoot(cwd, gjcSessionId), "audit");
-}
-export function sessionReportsDir(cwd: string, gjcSessionId: string): string {
-	return path.join(sessionRoot(cwd, gjcSessionId), "reports");
-}
 export function sessionLogsDir(cwd: string, gjcSessionId: string): string {
 	return path.join(sessionRoot(cwd, gjcSessionId), "logs");
 }
@@ -176,9 +170,6 @@ export function auditPath(cwd: string, gjcSessionId: string): string {
 }
 export function transactionJournalPath(cwd: string, gjcSessionId: string, mutationId: string): string {
 	return path.join(sessionStateDir(cwd, gjcSessionId), "transactions", `${encodeSessionSegment(mutationId)}.json`);
-}
-export function workflowGatePath(cwd: string, gjcSessionId: string, gateId: string): string {
-	return path.join(sessionStateDir(cwd, gjcSessionId), "workflow-gates", `${encodeSessionSegment(gateId)}.json`);
 }
 export function harnessStateRoot(cwd: string, gjcSessionId: string): string {
 	return path.join(sessionStateDir(cwd, gjcSessionId), "harness");

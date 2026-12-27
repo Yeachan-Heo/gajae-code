@@ -10,21 +10,31 @@ const POWERSHELL_PROCESS_INCARNATION_COMMAND = "powershell.exe";
 const WIN32_PROCESS_INCARNATION_OUTPUT = /^(\d+)\t(0|[1-9]\d*)(?:\r?\n)?$/;
 const MAX_WINDOWS_FILETIME_TICKS = 18_446_744_073_709_551_615n;
 
-const darwinProcLibrary =
-	process.platform === "darwin"
-		? (() => {
-				try {
-					return dlopen("/usr/lib/libproc.dylib", {
-						proc_pidinfo: {
-							args: ["i32", "i32", "u64", "ptr", "i32"],
-							returns: "i32",
-						},
-					});
-				} catch {
-					return undefined;
-				}
-			})()
-		: undefined;
+type DarwinProcLibrary = {
+	symbols: {
+		proc_pidinfo: (pid: number, flavor: number, arg: number, buffer: unknown, bufferSize: number) => number;
+	};
+};
+
+let darwinProcLibraryLoaded = false;
+let darwinProcLibrary: DarwinProcLibrary | undefined;
+
+function getDarwinProcLibrary(): DarwinProcLibrary | undefined {
+	if (darwinProcLibraryLoaded) return darwinProcLibrary;
+	darwinProcLibraryLoaded = true;
+	if (process.platform !== "darwin") return undefined;
+	try {
+		darwinProcLibrary = dlopen("/usr/lib/libproc.dylib", {
+			proc_pidinfo: {
+				args: ["i32", "i32", "u64", "ptr", "i32"],
+				returns: "i32",
+			},
+		}) as unknown as DarwinProcLibrary;
+	} catch {
+		darwinProcLibrary = undefined;
+	}
+	return darwinProcLibrary;
+}
 
 type ProcessIncarnationCommandResult = { exitCode: number | null; stdout: string } | undefined;
 
@@ -267,7 +277,7 @@ export function processIncarnation(pid: number, options: ProcessIncarnationOptio
 	if (platform === "darwin") {
 		const info = new Uint8Array(DARWIN_PROC_BSDINFO_SIZE);
 		try {
-			const bytesRead = darwinProcLibrary?.symbols.proc_pidinfo(
+			const bytesRead = getDarwinProcLibrary()?.symbols.proc_pidinfo(
 				pid,
 				DARWIN_PROC_PIDTBSDINFO,
 				0,

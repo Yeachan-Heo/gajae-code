@@ -173,15 +173,25 @@ function createCredentialRedactionRules(keyLabels: string, camelSimpleSuffixes: 
 	};
 }
 
-const CURRENT_CREDENTIAL_REDACTION_RULES = createCredentialRedactionRules(
-	CREDENTIAL_KEY_LABELS,
-	CREDENTIAL_CAMEL_SIMPLE_SUFFIXES,
-);
+let currentCredentialRedactionRules: CredentialRedactionRules | undefined;
+let v1CredentialRedactionRules: CredentialRedactionRules | undefined;
+
+function getCurrentCredentialRedactionRules(): CredentialRedactionRules {
+	currentCredentialRedactionRules ??= createCredentialRedactionRules(
+		CREDENTIAL_KEY_LABELS,
+		CREDENTIAL_CAMEL_SIMPLE_SUFFIXES,
+	);
+	return currentCredentialRedactionRules;
+}
+
 // Historical v1 fingerprints were computed before these two short aliases were recognized.
-const V1_CREDENTIAL_REDACTION_RULES = createCredentialRedactionRules(
-	CREDENTIAL_KEY_LABELS_V1,
-	CREDENTIAL_CAMEL_SIMPLE_SUFFIXES_V1,
-);
+function getV1CredentialRedactionRules(): CredentialRedactionRules {
+	v1CredentialRedactionRules ??= createCredentialRedactionRules(
+		CREDENTIAL_KEY_LABELS_V1,
+		CREDENTIAL_CAMEL_SIMPLE_SUFFIXES_V1,
+	);
+	return v1CredentialRedactionRules;
+}
 const COOKIE_VALUE_PATTERN =
 	/(?:(?<![A-Za-z0-9_-])|(?<=\\n))((?:[A-Za-z0-9][A-Za-z0-9_-]*[_-])?cookies?\s*[:=]\s*)((?:(?!\\+n|\\+r\\+n)[^\r\n])*)/gi;
 // Cap key inspection; YAML permits the chomping and indentation indicators in either order.
@@ -196,7 +206,7 @@ function isCredentialKeyWithRules(key: string, rules: CredentialRedactionRules):
 
 function parseCredentialYamlBlockScalarHeader(
 	line: string,
-	rules: CredentialRedactionRules = CURRENT_CREDENTIAL_REDACTION_RULES,
+	rules: CredentialRedactionRules = getCurrentCredentialRedactionRules(),
 ): YamlBlockScalarHeader | undefined {
 	const match = YAML_BLOCK_SCALAR_HEADER_PATTERN.exec(line);
 	const key = (match?.[2] ?? match?.[3] ?? match?.[4] ?? "").trim();
@@ -325,7 +335,7 @@ function cookieDiagnosticSuffix(value: string): string {
 
 /** Whether a field name ends in a credential label recognized by the redactor. */
 export function isCredentialKey(key: string): boolean {
-	return isCredentialKeyWithRules(key, CURRENT_CREDENTIAL_REDACTION_RULES);
+	return isCredentialKeyWithRules(key, getCurrentCredentialRedactionRules());
 }
 
 /**
@@ -336,12 +346,12 @@ export function isCredentialKey(key: string): boolean {
  * diagnostic context survives.
  */
 export function redactCrashSecrets(text: string): string {
-	return redactCrashSecretsWithRules(text, CURRENT_CREDENTIAL_REDACTION_RULES);
+	return redactCrashSecretsWithRules(text, getCurrentCredentialRedactionRules());
 }
 
 /** Historical redaction rules used only to validate v1 crash fingerprints. */
 export function redactCrashSecretsV1(text: string): string {
-	return redactCrashSecretsWithRules(text, V1_CREDENTIAL_REDACTION_RULES);
+	return redactCrashSecretsWithRules(text, getV1CredentialRedactionRules());
 }
 
 function redactCrashSecretsWithRules(text: string, rules: CredentialRedactionRules): string {

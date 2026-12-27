@@ -300,10 +300,6 @@ function selectPythonEnv(cwd: string): { venvPath: string; conda: boolean } | un
 	return venvPath ? { venvPath, conda: false } : undefined;
 }
 
-export function resolveVenvPath(cwd: string): string | undefined {
-	return selectPythonEnv(cwd)?.venvPath;
-}
-
 function resolveSelectedRuntime(cwd: string, env: Record<string, string | undefined>): PythonRuntime | undefined {
 	const selected = selectPythonEnv(cwd);
 	if (!selected) return;

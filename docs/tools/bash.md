@@ -157,7 +157,7 @@ Direct SDK `AgentSession.executeBash()` also captures its minimized-original pub
 - Default timeout: `300s` (`TOOL_TIMEOUTS.bash.default` in `packages/coding-agent/src/tools/tool-timeouts.ts`).
 - Timeout clamp: `1..3600s` (`TOOL_TIMEOUTS.bash.min/max`).
 - Auto-background default threshold: `60_000ms` (`DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS` in `packages/coding-agent/src/tools/bash.ts`), further capped to `timeoutMs - 1000` by `#resolveAutoBackgroundWaitMs()`.
-- Hard kill grace beyond requested timeout in non-PTY executor: `5_000ms` (`HARD_TIMEOUT_GRACE_MS` in `packages/coding-agent/src/exec/bash-executor.ts`).
+- The local non-PTY execution timeout does not include scheduler queueing, shell startup, cleanup or final artifact publication. The `[Timeout: …]` footer displays the configured value, not an error.
 - In-memory output tail cap: `50 * 1024` bytes (`DEFAULT_MAX_BYTES` in `packages/coding-agent/src/session/streaming-output.ts`). Once exceeded, the sink keeps only the tail window in memory.
 - Streaming callback throttle in `executeBash()`: `50ms` between `onChunk` calls when streaming is enabled.
 - TUI collapsed preview: `10` visual lines (`BASH_DEFAULT_PREVIEW_LINES`) when rendered inline in the agent UI; this is a renderer cap, not a tool output cap.
@@ -181,7 +181,7 @@ Direct SDK `AgentSession.executeBash()` also captures its minimized-original pub
 - Missing artifact publication authority reports storage unavailable; publication refusal reports a bounded failure diagnostic. Execution output remains available, but neither outcome produces a successful artifact reference or falls back to a raw file write.
 
 ## Notes
-- `strict = true` and `concurrency = "exclusive"` are set on `BashTool`; the tool does not run concurrently with another bash tool call in the same session.
+- `strict = true` and `concurrency = "exclusive"` are set on `BashTool`; within a single batch it waits for earlier calls and blocks later calls until it returns. Independent subagents and jobs that have already returned a background start result can overlap.
 - The tmux self-pane injection guard runs as a `BashTool` preflight; direct `AgentSession.executeBash()` and SDK Bash execution bypass it. It is best-effort static analysis, not a security boundary: it recognizes supported direct calls, wrappers, and shell payloads, but cannot reliably detect arbitrary interpreter one-liners or shell variable indirection, and it does not mediate commands launched by the Python/eval tools.
 - `command` and `env` URL expansions shell-escape replacements; `cwd` expansion uses `noEscape: true` because it becomes a filesystem path argument, not shell text.
 - `checkBashInterception()` blocks only when the matching rule's `tool` name is present in `ctx.toolNames`; missing tools disable their corresponding rule.

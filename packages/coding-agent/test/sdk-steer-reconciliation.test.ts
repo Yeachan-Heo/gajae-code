@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { createKindAwareReconciliation } from "../src/sdk/bus/kind-aware-reconciliation";
 import { PROMPT_RECONCILIATION_TERMINAL_CAPACITY } from "../src/sdk/bus/prompt-reconciliation";
 import {
@@ -94,6 +95,77 @@ describe("SDK steer reconciliation", () => {
 			error: { code: "process_restart_uncertain" },
 		});
 		expect(reader.lookupSteer("missing")).toEqual({ clientRef: "missing", status: "unknown" });
+	});
+
+	test("migrates legacy ambiguous rejected steer rows to uncertain without redispatched replay", async () => {
+		const store = new MemoryStore();
+		const body = "legacy steer body";
+		const textDigest = createHash("sha256").update(body).digest("hex");
+		await store.transact(() => [
+			{
+				kind: "steer",
+				clientRef: "legacy-rejected-ref",
+				textDigest,
+				createdAt: 1,
+				acceptedAt: 1,
+				commandId: "legacy-command",
+				turnId: "legacy-turn",
+				status: "rejected",
+				settledAt: 2,
+				error: { code: "busy", message: "Prompt submission failed." },
+			},
+		]);
+		const reopened = createKindAwareReconciliation({ store, now: () => 50 });
+		await reopened.hydrateFromStore();
+		expect(reopened.lookupSteer("legacy-rejected-ref")).toMatchObject({
+			status: "uncertain",
+			terminalAt: 2,
+			error: { code: "process_restart_uncertain" },
+		});
+		expect(store.snapshot()).toEqual([
+			expect.objectContaining({
+				kind: "steer",
+				clientRef: "legacy-rejected-ref",
+				status: "uncertain",
+				settledAt: 2,
+				error: expect.objectContaining({ code: "process_restart_uncertain" }),
+			}),
+		]);
+		const replay = await reopened.reserveSteer("legacy-rejected-ref", body);
+		expect(replay).toMatchObject({
+			replay: true,
+			result: {
+				clientRef: "legacy-rejected-ref",
+				status: "uncertain",
+				error: { code: "process_restart_uncertain" },
+			},
+		});
+	});
+
+	test("preserves proven pre-send rejected steer rows across restart", async () => {
+		const store = new MemoryStore();
+		const body = "definitely unsent steer";
+		const writer = createKindAwareReconciliation({ store, now: () => 10 });
+		await writer.reserveSteer("pre-send-ref", body);
+		await writer.settleSteer(
+			"pre-send-ref",
+			"rejected",
+			Object.assign(new Error("busy"), { code: "busy", admitted: false }),
+		);
+		expect(writer.lookupSteer("pre-send-ref")).toMatchObject({
+			status: "rejected",
+			error: { code: "busy", admitted: false },
+		});
+		const reader = createKindAwareReconciliation({ store, now: () => 20 });
+		await reader.hydrateFromStore();
+		expect(reader.lookupSteer("pre-send-ref")).toMatchObject({
+			status: "rejected",
+			error: { code: "busy", admitted: false },
+		});
+		expect(await reader.reserveSteer("pre-send-ref", body)).toMatchObject({
+			replay: true,
+			result: { status: "rejected", error: { code: "busy", admitted: false } },
+		});
 	});
 
 	test("retains live and settled steers until oldest-terminal-first capacity eviction", async () => {

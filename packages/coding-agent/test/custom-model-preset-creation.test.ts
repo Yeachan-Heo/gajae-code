@@ -454,6 +454,85 @@ describe("custom model preset creation", () => {
 		]);
 	});
 
+	it("uses the saved session default chain and resolves aliases in the custom preset snapshot", async () => {
+		const selections: ModelSelectorSelection[] = [];
+		const selector = new ModelSelectorComponent(
+			{ requestRender: () => {} } as unknown as TUI,
+			currentModel("my-oai", "gpt-custom"),
+			Settings.isolated(),
+			createRegistry([[placeholderProfile.name, placeholderProfile]], {
+				resolveCanonicalModel: canonicalId =>
+					canonicalId === "best-coder" ? currentModel("my-oai", "gpt-custom") : undefined,
+			}),
+			[],
+			selection => {
+				selections.push(selection);
+			},
+			() => {},
+			{
+				currentThinkingLevel: ThinkingLevel.Low,
+				sessionDefaultChain: ["best-coder", "anthropic/claude:low"],
+			},
+		);
+		await Bun.sleep(0);
+
+		const text = normalizeRenderedText(selector.render(180).join("\n"));
+		expect(text).toContain("Create custom preset");
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\n");
+		expect(selections).toEqual([
+			{
+				kind: "createProfile",
+				profile: {
+					required_providers: ["anthropic", "my-oai"],
+					model_mapping: {
+						default: ["my-oai/gpt-custom", "anthropic/claude:low"],
+					},
+				},
+			},
+		]);
+	});
+
+	it("prefers live profile effort over the saved chain when an active profile has both chains", async () => {
+		const selections: ModelSelectorSelection[] = [];
+		const selector = new ModelSelectorComponent(
+			{ requestRender: () => {} } as unknown as TUI,
+			currentModel("my-oai", "gpt-custom"),
+			Settings.isolated(),
+			createRegistry([[placeholderProfile.name, placeholderProfile]]),
+			[],
+			selection => {
+				selections.push(selection);
+			},
+			() => {},
+			{
+				currentThinkingLevel: ThinkingLevel.Low,
+				activeModelProfile: "profile-a",
+				configuredDefaultChain: ["my-oai/gpt-custom:high", "anthropic/claude:low"],
+				sessionDefaultChain: ["my-oai/gpt-custom:high"],
+			},
+		);
+		await Bun.sleep(0);
+
+		const text = normalizeRenderedText(selector.render(180).join("\n"));
+		expect(text).toContain("Create custom preset");
+
+		selector.handleInput("\x1b[B");
+		selector.handleInput("\n");
+		expect(selections).toEqual([
+			{
+				kind: "createProfile",
+				profile: {
+					required_providers: ["anthropic", "my-oai"],
+					model_mapping: {
+						default: ["my-oai/gpt-custom:low", "anthropic/claude:low"],
+					},
+				},
+			},
+		]);
+	});
+
 	it("keeps create custom preset visible when raw required provider order differs", async () => {
 		const orderMismatchProfile: ModelProfileDefinition = {
 			name: "order-mismatch",

@@ -34,13 +34,22 @@ interface PromptPrefixObservation {
 	hash: string;
 }
 
+const DEFAULT_OPTIONS_HASH = Bun.hash.xxHash64("[null,null,null]");
+
 /** Tool schemas can carry bigint bounds (e.g. 64-bit integer limits), which plain JSON.stringify rejects. */
 function bigintSafe(_key: string, value: unknown): unknown {
 	return typeof value === "bigint" ? `${value}n` : value;
 }
 
 function hashJson(value: unknown): bigint {
-	return Bun.hash.xxHash64(JSON.stringify(value, bigintSafe) ?? "null");
+	let serialized: string | undefined;
+	try {
+		serialized = JSON.stringify(value);
+	} catch (error) {
+		if (!(error instanceof TypeError)) throw error;
+		serialized = JSON.stringify(value, bigintSafe);
+	}
+	return Bun.hash.xxHash64(serialized ?? "null");
 }
 
 /**
@@ -50,6 +59,8 @@ function hashJson(value: unknown): bigint {
  */
 export class PromptPrefixTracker {
 	#previous: PromptPrefixObservation | undefined;
+	#lastSystemPrompt: string | undefined;
+	#lastSystemPromptHash: bigint | undefined;
 
 	/**
 	 * Record the exact provider-visible request and classify it against the previous one.
@@ -75,12 +86,23 @@ export class PromptPrefixTracker {
 		options: PromptPrefixRequestOptions = {},
 	): PromptPrefixTelemetry {
 		const modelKey = `${model.provider}/${model.id}`;
-		const optionsHash = hashJson([
-			options.toolChoice ?? null,
-			options.reasoning ?? null,
-			options.serviceTier ?? null,
-		]);
-		const systemHash = hashJson(context.systemPrompt ?? []);
+		const optionsHash =
+			options.toolChoice === undefined && options.reasoning === undefined && options.serviceTier === undefined
+				? DEFAULT_OPTIONS_HASH
+				: hashJson([options.toolChoice ?? null, options.reasoning ?? null, options.serviceTier ?? null]);
+		const rawSystemPrompt = context.systemPrompt;
+		let systemHash: bigint;
+		if (typeof rawSystemPrompt === "string") {
+			if (this.#lastSystemPrompt === rawSystemPrompt && this.#lastSystemPromptHash !== undefined) {
+				systemHash = this.#lastSystemPromptHash;
+			} else {
+				systemHash = hashJson(rawSystemPrompt);
+				this.#lastSystemPrompt = rawSystemPrompt;
+				this.#lastSystemPromptHash = systemHash;
+			}
+		} else {
+			systemHash = hashJson(rawSystemPrompt ?? []);
+		}
 		const toolsHash = hashJson(context.tools ?? []);
 		const count = context.messages.length;
 		const previous = this.#previous;

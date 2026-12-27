@@ -96,10 +96,13 @@ function createRouterHarness(
 		send?: (frame: Record<string, unknown>) => unknown;
 		/** Overrides the register_provider result, e.g. to hold a later provider pending. */
 		registerProvider?: (frame: Record<string, unknown>) => Promise<{ leaseId: string } | undefined> | undefined;
+		/** Overrides a session control response, e.g. to exercise remote error projection. */
+		controlResponse?: (frame: Record<string, unknown>) => unknown;
 	} = {},
 ): RouterHarness {
 	let current = true;
 	const registerProvider = options.registerProvider;
+	const controlResponse = options.controlResponse;
 	let nextLease = 0;
 	const requests: Record<string, unknown>[] = [];
 	const requestOptions: ({ timeoutMs?: number } | undefined)[] = [];
@@ -138,6 +141,8 @@ function createRouterHarness(
 					},
 				};
 			}
+			const overriddenControl = controlResponse?.(frame);
+			if (overriddenControl !== undefined) return overriddenControl;
 			return { ok: true, result: { accepted: true } };
 		},
 	};
@@ -466,6 +471,38 @@ test("ACP lifecycle startup deadline is bounded by the broker startup budget", a
 	} finally {
 		await adapter.close();
 		clock.mockRestore();
+	}
+});
+
+test("ACP prompt preserves a remote pre-admission refusal marker", async () => {
+	const harness = createRouterHarness({
+		controlResponse: frame =>
+			frame.operation === "turn.prompt"
+				? {
+						ok: false,
+						error: {
+							code: "busy",
+							message: "Cannot start a turn while a handoff is in progress.",
+							admitted: false,
+						},
+					}
+				: undefined,
+	});
+	const adapter = new AcpSdkAdapter({
+		router: harness.router as never,
+		attachment: harness.attachment,
+		sessionId: harness.attachment.sessionId,
+	});
+	await adapter.start();
+	try {
+		const failure = (await adapter
+			.prompt({ prompt: "refused before admission" })
+			.catch(error => error)) as AcpSdkAdapterError;
+		expect(failure).toMatchObject({ code: "busy", admitted: false });
+		const wireFailure = acpRequestFailure(failure) as Error & { data?: Record<string, unknown> };
+		expect(wireFailure.data).toMatchObject({ code: "busy", admitted: false });
+	} finally {
+		await adapter.close();
 	}
 });
 
@@ -1301,6 +1338,10 @@ test("the ACP MCP launch wrapper reports broker refusal and re-attributes spawn 
 		new SdkClientError("connection_closed", "SDK request failed", undefined, undefined, { transport: true }),
 		new SdkClientError("unavailable", "SDK request failed", undefined, undefined, { transport: true }),
 		new SdkClientError("timeout", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("host_unreachable", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("dns_failure", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("network_timeout", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("connection_reset", "SDK request failed", undefined, undefined, { transport: true }),
 	];
 	for (const marked of markedTransportFailures) expect(acpMcpLaunchFailure(marked, mcpServers)).toBe(marked);
 	expect(acpMcpLaunchFailure(transportFailure, mcpServers)).not.toBe(transportFailure);

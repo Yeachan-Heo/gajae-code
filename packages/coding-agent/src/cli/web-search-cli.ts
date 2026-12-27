@@ -4,7 +4,6 @@
  * Handles `gjc q`/`gjc web-search` subcommands for testing web search providers.
  */
 
-import { APP_NAME } from "@gajae-code/utils";
 import chalk from "chalk";
 import { Settings } from "../config/settings";
 import { initTheme, theme } from "../modes/theme/theme";
@@ -220,38 +219,4 @@ export async function runSearchCommand(cmd: SearchCommandArgs): Promise<void> {
 	if (result.details?.error) {
 		process.exitCode = 1;
 	}
-}
-
-export function printSearchHelp(): void {
-	process.stdout.write(`${chalk.bold(`${APP_NAME} q`)} - Test web search providers
-
-${chalk.bold("Usage:")}
-  ${APP_NAME} q [options] <query>
-  ${APP_NAME} web-search [options] <query>
-
-${chalk.bold("Arguments:")}
-  query      Search query text
-
-${chalk.bold("Options:")}
-  --provider <name>   Provider: ${PROVIDERS.join(", ")}
-  --recency <value>   Recency filter: ${RECENCY_OPTIONS.join(", ")}
-  --xai-mode <mode>   xAI mode: web, x, web_and_x
-  --allowed-domain(s) d xAI web_search domain allow-list (comma-separated, repeatable)
-  --excluded-domain(s) d xAI web_search domain deny-list (comma-separated, repeatable)
-  --allowed-x-handle(s) h xAI x_search handle allow-list (comma-separated, repeatable)
-  --excluded-x-handle(s) h xAI x_search handle deny-list (comma-separated, repeatable)
-  --from-date <date>  xAI x_search start date (ISO8601)
-  --to-date <date>    xAI x_search end date (ISO8601)
-  --image-understanding Enable xAI image understanding
-  --image-search      Enable xAI web image search
-  --video-understanding Enable xAI X video understanding
-  --no-inline-citations Disable xAI inline citation markdown
-  -l, --limit <n>     Max results to return
-  --compact           Render condensed output
-  -h, --help          Show this help
-
-${chalk.bold("Examples:")}
-  ${APP_NAME} q --provider=exa "what's the color of the sky"
-  ${APP_NAME} q --provider=brave --recency=week "latest TypeScript 5.7 changes"
-`);
 }

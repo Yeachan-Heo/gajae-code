@@ -1,6 +1,6 @@
 import { $credentialEnv } from "@gajae-code/utils";
 import type { ModelManagerOptions } from "../model-manager";
-import { Effort, getAnthropicModelFamily } from "../model-thinking";
+import { Effort, getAnthropicModelFamily, THINKING_EFFORTS } from "../model-thinking";
 import { getBundledModels } from "../models";
 import type { Api, FetchImpl, Model, Provider, ThinkingConfig } from "../types";
 import { isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
@@ -2292,6 +2292,67 @@ export interface GithubCopilotModelManagerConfig {
 	baseUrl?: string;
 }
 
+/** Reviewed Copilot `/models` capabilities for the bundled rows with live evidence. */
+export const GITHUB_COPILOT_REVIEWED_REASONING_MODELS = {
+	"claude-fable-5.1": {
+		supported_endpoints: ["/v1/messages", "/chat/completions"],
+		capabilities: { supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"] } },
+	},
+	"gpt-6-astra": {
+		supported_endpoints: ["/responses", "ws:/responses"],
+		capabilities: { supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"] } },
+	},
+	"gpt-6-luna": {
+		supported_endpoints: ["/responses", "ws:/responses"],
+		capabilities: { supports: { reasoning_effort: ["none", "low", "medium", "high", "xhigh", "max"] } },
+	},
+	"gpt-6-sol": {
+		supported_endpoints: ["/responses", "ws:/responses"],
+		capabilities: { supports: { reasoning_effort: ["none", "low", "medium", "high", "xhigh", "max"] } },
+	},
+	"gpt-6.1-sol": {
+		supported_endpoints: ["/responses", "ws:/responses"],
+		capabilities: { supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"] } },
+	},
+	"gpt-6.1-terra": {
+		supported_endpoints: ["/responses", "ws:/responses"],
+		capabilities: { supports: { reasoning_effort: ["low", "medium", "high", "xhigh", "max"] } },
+	},
+	"grok-4.7": {
+		supported_endpoints: ["/responses"],
+		capabilities: { supports: { reasoning_effort: ["low", "medium", "high", "xhigh"] } },
+	},
+} as const;
+
+interface CopilotAdvertisedCapability {
+	api: Api;
+	advertisedEndpoints: boolean;
+	reasoningSupported: boolean;
+	efforts: Effort[];
+	supportsOff: boolean;
+}
+
+const COPILOT_EFFORT_VALUES: ReadonlyMap<string, Effort> = new Map([
+	["minimal", Effort.Minimal],
+	["low", Effort.Low],
+	["medium", Effort.Medium],
+	["high", Effort.High],
+	["xhigh", Effort.XHigh],
+	["max", Effort.Max],
+	["persistent", Effort.Persistent],
+]);
+
+const COPILOT_ANTHROPIC_COMPAT_KEYS = new Set([
+	"toolChoiceSupport",
+	"disableStrictTools",
+	"disableAdaptiveThinking",
+	"supportsEagerToolInputStreaming",
+	"supportsToolChoice",
+	"supportsForcedToolChoice",
+	"supportsLongCacheRetention",
+	"promptCacheMode",
+]);
+
 function inferCopilotApi(modelId: string): Api {
 	if (/^claude-(haiku|sonnet|opus)-(?:4|5)([.-]|$)/.test(modelId)) {
 		return "anthropic-messages";
@@ -2300,6 +2361,156 @@ function inferCopilotApi(modelId: string): Api {
 		return "openai-responses";
 	}
 	return "openai-completions";
+}
+
+function readCopilotSupportedEndpoints(entry: OpenAICompatibleModelRecord): string[] | undefined {
+	if (!Array.isArray(entry.supported_endpoints)) return undefined;
+	const endpoints = entry.supported_endpoints
+		.filter((value): value is string => typeof value === "string")
+		.map(value => value.trim().toLowerCase())
+		.filter(Boolean);
+	return endpoints.length > 0 ? endpoints : undefined;
+}
+
+function copilotApiFromEndpoints(endpoints: readonly string[]): Api | undefined {
+	if (endpoints.some(endpoint => endpoint === "/responses" || endpoint.endsWith("/responses"))) {
+		return "openai-responses";
+	}
+	if (endpoints.some(endpoint => endpoint === "/v1/messages" || endpoint.endsWith("/messages"))) {
+		return "anthropic-messages";
+	}
+	if (endpoints.some(endpoint => endpoint === "/chat/completions" || endpoint.endsWith("/chat/completions"))) {
+		return "openai-completions";
+	}
+	return undefined;
+}
+
+function readCopilotReasoningCapability(entry: OpenAICompatibleModelRecord):
+	| {
+			efforts: Effort[];
+			supportsOff: boolean;
+	  }
+	| undefined {
+	const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
+	const supports = capabilities && isRecord(capabilities.supports) ? capabilities.supports : undefined;
+	if (!supports) return undefined;
+	const hasSnake = Object.hasOwn(supports, "reasoning_effort");
+	const hasCamel = Object.hasOwn(supports, "reasoningEffort");
+	if (!hasSnake && !hasCamel) return undefined;
+	const raw = hasSnake ? supports.reasoning_effort : supports.reasoningEffort;
+	if (!Array.isArray(raw)) {
+		// Boolean or malformed capabilities advertise no usable level; fail closed.
+		return { efforts: [], supportsOff: false };
+	}
+	const advertised = new Set<Effort>();
+	let supportsOff = false;
+	for (const item of raw) {
+		if (typeof item !== "string") continue;
+		const value = item.trim().toLowerCase();
+		if (!value) continue;
+		if (value === "none" || value === "off") {
+			supportsOff = true;
+			continue;
+		}
+		const effort = COPILOT_EFFORT_VALUES.get(value);
+		if (effort) advertised.add(effort);
+	}
+	return {
+		efforts: THINKING_EFFORTS.filter(effort => advertised.has(effort)),
+		supportsOff,
+	};
+}
+
+function resolveCopilotEntryCapability(
+	modelId: string,
+	entry: OpenAICompatibleModelRecord,
+): CopilotAdvertisedCapability {
+	const endpoints = readCopilotSupportedEndpoints(entry);
+	const advertisedApi = endpoints ? copilotApiFromEndpoints(endpoints) : undefined;
+	const api = advertisedApi ?? inferCopilotApi(modelId);
+	const reasoning = readCopilotReasoningCapability(entry);
+	const efforts = reasoning?.efforts ?? [];
+	const reasoningSupported = efforts.some(effort => effort !== Effort.Persistent);
+	return {
+		api,
+		advertisedEndpoints: advertisedApi !== undefined,
+		reasoningSupported,
+		efforts,
+		supportsOff: reasoning !== undefined && reasoningSupported && reasoning.supportsOff,
+	};
+}
+
+function copilotThinkingMode(api: Api, modelId: string): ThinkingConfig["mode"] {
+	if (api !== "anthropic-messages") return "effort";
+	const family = getAnthropicModelFamily(modelId);
+	if (!family) return "budget";
+	const [major, minor] = family.version;
+	if (major > 4 || (major === 4 && minor >= 6)) return "anthropic-adaptive";
+	if (major === 4 && minor >= 5) return "anthropic-budget-effort";
+	return "budget";
+}
+
+function buildCopilotThinking(
+	api: Api,
+	modelId: string,
+	efforts: readonly Effort[],
+	supportsOff: boolean,
+): ThinkingConfig {
+	const depths = efforts.filter(effort => effort !== Effort.Persistent);
+	return {
+		mode: copilotThinkingMode(api, modelId),
+		minLevel: depths[0]!,
+		maxLevel: depths[depths.length - 1]!,
+		levels: [...efforts],
+		supportsOff,
+	};
+}
+
+function buildCopilotCompat(
+	api: Api,
+	existing: Model<Api>["compat"] | undefined,
+	capability: CopilotAdvertisedCapability,
+): Model<Api>["compat"] | undefined {
+	if (api === "anthropic-messages") {
+		if (!isRecord(existing)) return undefined;
+		const filtered: Record<string, unknown> = {};
+		for (const [key, value] of Object.entries(existing)) {
+			if (COPILOT_ANTHROPIC_COMPAT_KEYS.has(key)) filtered[key] = value;
+		}
+		return Object.keys(filtered).length > 0 ? (filtered as Model<Api>["compat"]) : undefined;
+	}
+	const base: Record<string, unknown> = isRecord(existing) ? { ...existing } : {};
+	if (api === "openai-completions") {
+		base.supportsStore = false;
+		base.supportsDeveloperRole = false;
+	}
+	base.supportsReasoningEffort = capability.reasoningSupported;
+	return base as Model<Api>["compat"];
+}
+
+function applyCopilotReasoning(model: Model<Api>, capability: CopilotAdvertisedCapability): void {
+	// A live row without an effort list must not inherit bundled reasoning controls.
+	model.reasoning = capability.reasoningSupported;
+	if (model.reasoning) {
+		model.thinking = buildCopilotThinking(model.api, model.id, capability.efforts, capability.supportsOff);
+	} else {
+		delete model.thinking;
+	}
+	const compat = buildCopilotCompat(model.api, model.compat, capability);
+	if (compat) (model as { compat?: unknown }).compat = compat;
+	else delete (model as { compat?: unknown }).compat;
+}
+
+/** Apply the reviewed Copilot capabilities to bundled catalog rows during generation. */
+export function applyReviewedGithubCopilotCapabilities(models: Model[]): void {
+	for (const model of models) {
+		if (model.provider !== "github-copilot") continue;
+		const spec = (GITHUB_COPILOT_REVIEWED_REASONING_MODELS as Record<string, unknown>)[model.id];
+		if (!spec) continue;
+		const capability = resolveCopilotEntryCapability(model.id, spec as OpenAICompatibleModelRecord);
+		model.api = capability.api;
+		applyCopilotReasoning(model, capability);
+	}
 }
 
 function extractCopilotLimits(entry: OpenAICompatibleModelRecord): {
@@ -2344,6 +2555,10 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 					baseUrl,
 					apiKey,
 					headers: OPENCODE_HEADERS,
+					filterModel: entry => {
+						const type = isRecord(entry.capabilities) ? entry.capabilities.type : undefined;
+						return type === undefined || type === "chat";
+					},
 					mapModel: (
 						entry: OpenAICompatibleModelRecord,
 						defaults: Model<Api>,
@@ -2381,47 +2596,33 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 							typeof entry.name === "string" && entry.name.trim().length > 0
 								? entry.name
 								: (reference?.name ?? defaults.name);
-						const api = inferCopilotApi(defaults.id);
-						if (reference) {
-							return {
-								...reference,
-								api,
-								provider: "github-copilot",
-								baseUrl,
-								name,
-								contextWindow,
-								maxTokens,
-								headers: { ...OPENCODE_HEADERS, ...(providerRefs.get(defaults.id)?.headers ?? {}) },
-								...(api === "openai-completions"
-									? {
-											compat: {
-												...(reference.compat ?? {}),
-												supportsStore: false,
-												supportsDeveloperRole: false,
-												supportsReasoningEffort: false,
-											},
-										}
-									: {}),
-							};
-						}
-						return {
-							...defaults,
-							api,
-							baseUrl,
-							name,
-							contextWindow,
-							maxTokens,
-							headers: { ...OPENCODE_HEADERS },
-							...(api === "openai-completions"
-								? {
-										compat: {
-											supportsStore: false,
-											supportsDeveloperRole: false,
-											supportsReasoningEffort: false,
-										},
-									}
-								: {}),
-						};
+						const capability = resolveCopilotEntryCapability(defaults.id, entry);
+						const api = capability.advertisedEndpoints
+							? capability.api
+							: (providerRefs.get(defaults.id)?.api ?? capability.api);
+						const model: Model<Api> = reference
+							? {
+									...reference,
+									api,
+									provider: "github-copilot",
+									baseUrl,
+									name,
+									contextWindow,
+									maxTokens,
+									headers: { ...OPENCODE_HEADERS, ...(providerRefs.get(defaults.id)?.headers ?? {}) },
+								}
+							: {
+									...defaults,
+									api,
+									baseUrl,
+									name,
+									contextWindow,
+									maxTokens,
+									headers: { ...OPENCODE_HEADERS },
+								};
+						applyCopilotReasoning(model, capability);
+						model.advertisedCapabilities = true;
+						return model;
 					},
 				}),
 		}),

@@ -12,6 +12,7 @@ import {
 	UNK_MAX_TOKENS,
 } from "@gajae-code/ai/core";
 import { formatModelProfileDisplayLabel, type ModelProfileDefinition } from "../config/model-profiles";
+import { modelSupportsThinkingOff } from "../thinking";
 import { SYNTHETIC_PROVIDER_ID } from "./model-profile-model";
 
 export type Q10ThinkingEffort = Effort;
@@ -241,7 +242,7 @@ function projectThinking(
 	}
 
 	return {
-		validLevels: [ThinkingLevel.Off, ...canonicalSupported],
+		validLevels: [...(modelSupportsThinkingOff(model) ? [ThinkingLevel.Off] : []), ...canonicalSupported],
 		minLevel: descriptor.minLevel,
 		maxLevel: descriptor.maxLevel,
 		mode: descriptor.mode,

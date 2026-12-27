@@ -25,7 +25,6 @@ import type {
 	Tool,
 	ToolCall,
 	ToolResultMessage,
-	Usage,
 } from "../types";
 import { neutralizeReservedControlTokens, normalizeSystemPrompts } from "../utils";
 import { kProviderResolvedToolCall } from "../utils/block-symbols";
@@ -4665,29 +4664,6 @@ export function finalizeCursorUsage(output: AssistantMessage, usageState: UsageS
 	output.usage.input = Math.max(0, used - outputIncludedInSnapshot);
 	output.usage.totalTokens =
 		output.usage.input + output.usage.output + output.usage.cacheRead + output.usage.cacheWrite;
-}
-
-export function finalizeCursorUsageForTest(
-	usedTokens: number,
-	outputTokens: number,
-	options: { checkpointOutputTokens?: number; hasConversationCheckpoint?: boolean } = {},
-): Usage {
-	const usage: Usage = {
-		input: 0,
-		output: outputTokens,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: outputTokens,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-	};
-	finalizeCursorUsage({ usage } as AssistantMessage, {
-		sawTokenDelta: true,
-		conversationUsedTokens: usedTokens,
-		checkpointOutputTokens:
-			options.checkpointOutputTokens ?? ((options.hasConversationCheckpoint ?? usedTokens > 0) ? outputTokens : 0),
-		hasConversationCheckpoint: options.hasConversationCheckpoint ?? usedTokens > 0,
-	});
-	return usage;
 }
 
 function createBlobId(data: Uint8Array): Uint8Array {

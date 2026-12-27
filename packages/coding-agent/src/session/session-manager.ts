@@ -25,6 +25,7 @@ import {
 	hasAdjacentPrivateThinkingBlocks,
 	markThinkingPrefixInvalidated,
 } from "@gajae-code/ai/core";
+import { MAX_VIDEO_MEDIA_BYTES } from "@gajae-code/ai/video-limits";
 import type * as native from "@gajae-code/natives";
 
 function nativeSessionManager(): typeof import("@gajae-code/natives") {
@@ -76,6 +77,7 @@ import {
 	InvalidModelProfileOwnershipError,
 	MODEL_PROFILE_OWNERSHIP_ENTRY,
 	type ModelProfileOwnershipMarker,
+	readConfiguredModelChainEntryId,
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
@@ -148,7 +150,11 @@ import {
 } from "../sdk/session-readonly/storage";
 import type { SessionRecapRecord } from "../sdk/session-recap";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { confinedRootRefusal, confinedStoragePlacementRefusal } from "../tools/workspace-confine";
+import {
+	confinedHostEnvironmentRefusal,
+	confinedRootRefusal,
+	confinedStoragePlacementRefusal,
+} from "../tools/workspace-confine";
 import * as git from "../utils/git";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
@@ -173,6 +179,14 @@ import {
 	resolveTextBlobSync,
 	sweepResidentCacheRoot,
 } from "./blob-store";
+import {
+	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
+	type BoundedLineScanFailure,
+	createBoundedLineChunkConsumer,
+	decodeBoundedJsonLine,
+	hasStrictSessionSchema,
+	normalizeConfiguredModelChainEntry,
+} from "./internal/bounded-transcript";
 import {
 	deleteManagedSessionCandidate,
 	isRecoverableOwnerOnlyModeDrift,
@@ -203,6 +217,7 @@ import {
 	managedDirectoryRoot,
 	mayCleanManagedTreeStaging,
 	publishManagedFileNoReplaceSync,
+	removePublishedFileExpected,
 	retainManagedDirectoryAuthority,
 } from "./internal/managed-session-storage";
 import { withManagedSessionTransaction } from "./internal/managed-session-transaction";
@@ -443,9 +458,10 @@ type ResidentBlobMissingPolicy = "throw" | "placeholder";
 
 const MAX_STAGED_ATTEMPT_ID_LENGTH = 128;
 
-function assertSafeStagedAttemptId(attemptId: string): void {
+function assertStagedSessionInputs(attemptId: string, storage: SessionStorage): void {
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) || attemptId.length > MAX_STAGED_ATTEMPT_ID_LENGTH)
 		throw new Error("Unsafe artifact attempt id");
+	if (!(storage instanceof FileSessionStorage)) throw new Error("Staged sessions require FileSessionStorage");
 }
 
 const ATTEMPT_REMAP_STRUCTURAL_KEYS = new Set(["id", "parentId", "timestamp"]);
@@ -815,6 +831,7 @@ export interface SessionManagerObservabilityStats {
 	materializedEntriesCachePopulateCount: number;
 	materializedCacheDemotedCount: number;
 	pathOnlyContextBuildCount: number;
+	modelProfileHistoryScanCount: number;
 }
 
 export type SessionMemoryMode = "off" | "shadow" | "enabled" | "auto";
@@ -1492,11 +1509,8 @@ function tailRecordKindForEntry(entry: SessionEntry): TailRecordKind {
 	}
 }
 
-/**
- * Bounded first-open transcript scan limits. The eager authoritative path handles
- * anything outside these bounds; the bounded path only ever fails closed to it.
- */
-export const BOUNDED_FIRST_OPEN_MAX_LINE_BYTES = 8 * 1024 * 1024;
+export { BOUNDED_FIRST_OPEN_MAX_LINE_BYTES };
+
 const FORK_PATCH_OVERLAY_BUDGET_BYTES = 8 * 1024 * 1024;
 const COLD_ID_HASH_CAPACITY = 1_250_003;
 const COLD_ID_HASH_BYTES = COLD_ID_HASH_CAPACITY * 3;
@@ -1749,25 +1763,6 @@ interface BoundedFirstOpenDiscovery {
 	indexDigest: string;
 }
 
-type BoundedLineScanFailure = "read_failed" | "oversized_line" | "unterminated" | "aborted";
-
-/**
- * Stream a JSONL transcript in bounded 64 KiB range reads without materializing
- * the whole file or building an entry graph. `visit(lineStart, lineBytes)` is
- * invoked for every newline-terminated line with its exact absolute byte offset
- * and exact bytes including the trailing "\n"; returning `false` aborts with
- * `"aborted"`. Returns a failure reason when the file is not exactly
- * newline-terminated, any line exceeds `BOUNDED_FIRST_OPEN_MAX_LINE_BYTES`, or a
- * range read fails — the caller then fails closed to the eager authoritative
- * path. Returns `undefined` only after every byte was consumed as a complete
- * newline-terminated line.
- */
-const boundedJsonLineDecoder = new TextDecoder("utf-8", { fatal: true });
-function decodeBoundedJsonLine(lineBytes: Uint8Array): string {
-	const length = lineBytes.at(-1) === 0x0a ? lineBytes.byteLength - 1 : lineBytes.byteLength;
-	return boundedJsonLineDecoder.decode(lineBytes.subarray(0, length));
-}
-
 function bytesStartWith(bytes: Uint8Array, prefix: Uint8Array): boolean {
 	if (bytes.byteLength < prefix.byteLength) return false;
 	for (let index = 0; index < prefix.byteLength; index++) if (bytes[index] !== prefix[index]) return false;
@@ -1801,57 +1796,6 @@ function updateBoundedTranscriptHash(
 	}
 	state.hashedOffset = lineStart + lineBytes.byteLength;
 	return true;
-}
-
-function createBoundedLineChunkConsumer(visit: (lineStart: number, lineBytes: Uint8Array) => boolean | undefined): {
-	consume(chunk: Buffer, chunkStart: number): BoundedLineScanFailure | undefined;
-	hasLargePendingLine(): boolean;
-	finish(includeUnterminated?: boolean): BoundedLineScanFailure | undefined;
-} {
-	let pendingChunks: Buffer[] = [];
-	let pendingBytes = 0;
-	let pendingStart = 0;
-	return {
-		consume(chunk, chunkStart) {
-			let consumed = 0;
-			for (;;) {
-				const newline = chunk.indexOf(0x0a, consumed);
-				if (newline < 0) break;
-				const segment = chunk.subarray(consumed, newline + 1);
-				const lineStart = pendingChunks.length === 0 ? chunkStart + consumed : pendingStart;
-				const lineBytes = pendingBytes + segment.byteLength;
-				if (lineBytes > BOUNDED_FIRST_OPEN_MAX_LINE_BYTES) return "oversized_line";
-				let line = segment;
-				if (pendingChunks.length > 0) {
-					pendingChunks.push(segment);
-					line = Buffer.concat(pendingChunks, lineBytes);
-				}
-				pendingChunks = [];
-				pendingBytes = 0;
-				if (visit(lineStart, line) === false) return "aborted";
-				consumed = newline + 1;
-			}
-			if (consumed < chunk.byteLength) {
-				if (pendingChunks.length === 0) pendingStart = chunkStart + consumed;
-				const remainder = chunk.subarray(consumed);
-				pendingBytes += remainder.byteLength;
-				if (pendingBytes > BOUNDED_FIRST_OPEN_MAX_LINE_BYTES) return "oversized_line";
-				pendingChunks.push(remainder);
-			}
-			return undefined;
-		},
-		hasLargePendingLine() {
-			return pendingBytes >= 256 * 1024;
-		},
-		finish(includeUnterminated = false) {
-			if (pendingBytes === 0) return undefined;
-			if (!includeUnterminated) return "unterminated";
-			const line = Buffer.concat(pendingChunks, pendingBytes);
-			pendingChunks = [];
-			pendingBytes = 0;
-			return visit(pendingStart, line) === false ? "aborted" : undefined;
-		},
-	};
 }
 
 function createReusableBoundedLineChunkConsumer(
@@ -2373,22 +2317,30 @@ const MEMORY_GUARD_CHECKPOINT_FILE_MAX_BYTES = 128 * 1024 * 1024;
 const MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES = 4096;
 const MEMORY_GUARD_CHECKPOINT_BLOB_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
 
-function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set(), key?: string): Set<string> {
-	const addRef = (candidate: unknown): void => {
-		if (typeof candidate === "string" && parseBlobRef(candidate)) refs.add(candidate);
+const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
+// The frame limit is decoded JPEG bytes; persistence stores the complete data URL.
+const FORK_VIDEO_FRAME_MAX_BYTES = "data:image/jpeg;base64,".length + 4 * Math.ceil(MAX_VIDEO_MEDIA_BYTES / 3);
+
+function collectCheckpointBlobRefs(
+	value: unknown,
+	refs = new Map<string, number>(),
+	key?: string,
+): Map<string, number> {
+	const addRef = (candidate: unknown, limit = FORK_BLOB_VERIFY_MAX_BYTES): void => {
+		if (typeof candidate !== "string" || !parseBlobRef(candidate)) return;
+		// A shared reference must satisfy every use, including non-audio fields.
+		refs.set(candidate, Math.min(refs.get(candidate) ?? limit, limit));
 	};
 	if (Array.isArray(value)) {
 		for (const item of value) collectCheckpointBlobRefs(item, refs, key);
 		return refs;
 	}
 	if (!value || typeof value !== "object") return refs;
-	if (isRecord(value) && value.kind === "cold_spill" && typeof value.ref === "string" && parseBlobRef(value.ref))
-		refs.add(value.ref);
+	if (isRecord(value) && value.kind === "cold_spill") addRef(value.ref);
 	if (isImageBlock(value) && key === TEXT_CONTENT_KEY) addRef(value.data);
-	if (hasImageUrl(value)) {
-		if (typeof value.image_url === "string") addRef(value.image_url);
-		else addRef(value.image_url.url);
-	}
+	const videoFrame = key === "frames" && isRecord(value) && Number.isFinite(value.timestamp_seconds);
+	addRef(mediaUrlFieldValue(value, "image_url"), videoFrame ? FORK_VIDEO_FRAME_MAX_BYTES : FORK_BLOB_VERIFY_MAX_BYTES);
+	addRef(mediaUrlFieldValue(value, "audio_url"), MAX_VIDEO_MEDIA_BYTES);
 	for (const [childKey, item] of Object.entries(value as Record<string, unknown>)) {
 		if (childKey === "data" && key !== TEXT_CONTENT_KEY) addRef(item);
 		collectCheckpointBlobRefs(item, refs, childKey);
@@ -2396,10 +2348,8 @@ function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set()
 	return refs;
 }
 
-const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
-
 function verifyForkBlobRefsBounded(value: unknown): boolean {
-	for (const ref of collectCheckpointBlobRefs(value)) {
+	for (const [ref, limit] of collectCheckpointBlobRefs(value)) {
 		const hash = parseBlobRef(ref);
 		if (!hash) return false;
 		const blobPath = path.join(getBlobsDir(), hash);
@@ -2407,7 +2357,7 @@ function verifyForkBlobRefsBounded(value: unknown): boolean {
 		try {
 			fd = fs.openSync(blobPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
 			const stat = fs.fstatSync(fd);
-			if (!stat.isFile() || stat.size > FORK_BLOB_VERIFY_MAX_BYTES) return false;
+			if (!stat.isFile() || stat.size > limit) return false;
 			const digest = crypto.createHash("sha256");
 			const chunk = Buffer.allocUnsafe(64 * 1024);
 			let offset = 0;
@@ -2714,7 +2664,10 @@ function isDiskFull(error: unknown): boolean {
 }
 
 /** Whether two transcript identities name the same file state. */
-function sameSessionStorageStat(left: SessionStorageStat, right: SessionStorageStat): boolean {
+function sameSessionStorageStat(
+	left: SessionStorageStat | ManagedFileIdentity,
+	right: SessionStorageStat | ManagedFileIdentity,
+): boolean {
 	return (
 		left.dev === right.dev &&
 		left.ino === right.ino &&
@@ -3479,31 +3432,6 @@ export function parseSessionEntries(content: string): FileEntry[] {
 	return parseStoredSessionEntries<FileEntry>(content);
 }
 
-function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredModelChain | undefined {
-	if (!entry || typeof entry !== "object") return undefined;
-	const candidate = entry as Partial<ConfiguredModelChainEntry>;
-	if (typeof candidate.role !== "string" || candidate.role.length === 0) return undefined;
-	if (candidate.cleared === true) {
-		return {
-			role: candidate.role,
-			entries: [],
-			origin: typeof candidate.origin === "string" ? candidate.origin : "session",
-			explicitHead: candidate.explicitHead === true,
-			cleared: true,
-		};
-	}
-	if (!Array.isArray(candidate.entries)) return undefined;
-	const entries = candidate.entries.filter((model): model is string => typeof model === "string" && model.length > 0);
-	if (entries.length === 0) return undefined;
-	return {
-		role: candidate.role,
-		entries,
-		origin: typeof candidate.origin === "string" ? candidate.origin : "session",
-		...(typeof candidate.identity === "string" ? { identity: candidate.identity } : {}),
-		explicitHead: candidate.explicitHead === true,
-	};
-}
-
 export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEntry | null {
 	for (let i = entries.length - 1; i >= 0; i--) {
 		if (entries[i].type === "compaction") {
@@ -3818,7 +3746,7 @@ function projectSessionContext(
 	};
 
 	if (compaction) {
-		const providerPayload: ProviderPayload | undefined = (() => {
+		let providerPayload: ProviderPayload | undefined = (() => {
 			const anthropic = getAnthropicNativeCompactionProviderPayload(compaction.preserveData);
 			if (anthropic) return anthropic;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
@@ -3834,6 +3762,206 @@ function projectSessionContext(
 		})();
 		const remoteReplacementHistory =
 			providerPayload?.type === "openaiResponsesHistory" ? providerPayload.items : undefined;
+		// Find compaction index in path
+		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
+
+		const remoteCoversKeptMessages =
+			Boolean(remoteReplacementHistory) && providerPayload?.provider !== "openai-codex";
+		// Every kept entry that reaches the provider as a user turn, regardless of attribution:
+		// legacy Codex retention could keep an agent-attributed custom message, and replaying it
+		// beside the projected local entry duplicates the same input.
+		const isWireUserEntry = (entry: SessionEntry): boolean => {
+			if (entry.type === "message") return entry.message.role === "user";
+			return entry.type === "custom_message";
+		};
+		const normalizeUserContentBlocks = (
+			content: unknown,
+		): Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> | undefined => {
+			if (typeof content === "string") return [{ type: "input_text", text: content }];
+			if (!Array.isArray(content)) return undefined;
+			const normalized: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> =
+				[];
+			for (const block of content) {
+				if (!block || typeof block !== "object") return undefined;
+				const record = block as Record<string, unknown>;
+				if ((record.type === "text" || record.type === "input_text") && typeof record.text === "string") {
+					normalized.push({ type: "input_text", text: record.text });
+				} else if (
+					record.type === "image" &&
+					typeof record.mimeType === "string" &&
+					typeof record.data === "string"
+				) {
+					normalized.push({ type: "input_image", image_url: `data:${record.mimeType};base64,${record.data}` });
+				} else if (record.type === "input_image" && typeof record.image_url === "string") {
+					normalized.push({ type: "input_image", image_url: record.image_url });
+				} else {
+					return undefined;
+				}
+			}
+			return normalized.length > 0 ? normalized : undefined;
+		};
+		const userContentSignature = (content: unknown): string | undefined => {
+			const blocks = normalizeUserContentBlocks(content);
+			return blocks ? JSON.stringify(blocks) : undefined;
+		};
+		const toolResultImageKey = (content: unknown): string | undefined => {
+			if (!Array.isArray(content)) return undefined;
+			const images: string[] = [];
+			for (const block of content) {
+				if (!block || typeof block !== "object") continue;
+				const record = block as Record<string, unknown>;
+				if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string") {
+					images.push(`data:${record.mimeType};base64,${record.data}`);
+				} else if (record.type === "input_image" && typeof record.image_url === "string") {
+					images.push(record.image_url);
+				}
+			}
+			return images.length > 0 ? JSON.stringify(images) : undefined;
+		};
+		const legacyToolResultImageKey = (content: unknown): string | undefined => {
+			if (!Array.isArray(content) || content.length < 2) return undefined;
+			const first = content[0];
+			if (!first || typeof first !== "object") return undefined;
+			const head = first as Record<string, unknown>;
+			if (head.type !== "input_text" || head.text !== "Attached image(s) from tool result:") return undefined;
+			const images: string[] = [];
+			for (let index = 1; index < content.length; index++) {
+				const block = content[index];
+				if (!block || typeof block !== "object") return undefined;
+				const record = block as Record<string, unknown>;
+				if (record.type !== "input_image" || typeof record.image_url !== "string") return undefined;
+				images.push(record.image_url);
+			}
+			return JSON.stringify(images);
+		};
+		const codexRetained = (() => {
+			if (providerPayload?.provider !== "openai-codex" || !remoteReplacementHistory) return undefined;
+			const candidate = compaction.preserveData?.openaiRemoteCompaction;
+			const raw =
+				candidate && typeof candidate === "object"
+					? (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds
+					: undefined;
+			const rawTruncated =
+				candidate && typeof candidate === "object"
+					? (candidate as { truncatedRetainedUserEntryIds?: unknown }).truncatedRetainedUserEntryIds
+					: undefined;
+			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
+			const truncatedEntryIds = new Set(
+				Array.isArray(rawTruncated) ? rawTruncated.filter((id): id is string => typeof id === "string") : [],
+			);
+			const entryIds = new Set<string>();
+			const truncatedReplacementIndicesByEntryId = new Map<string, number[]>();
+			const unmatchedContentCounts = new Map<string, number>();
+			const legacyToolImageIndicesByKey = new Map<string, number[]>();
+			for (let index = 0; index < remoteReplacementHistory.length; index++) {
+				const item = remoteReplacementHistory[index];
+				if (!item || typeof item !== "object") continue;
+				const record = item as Record<string, unknown>;
+				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
+				const entryId = rawEntryIds?.[index];
+				if (typeof entryId === "string") {
+					if (truncatedEntryIds.has(entryId)) {
+						const indices = truncatedReplacementIndicesByEntryId.get(entryId);
+						if (indices) indices.push(index);
+						else truncatedReplacementIndicesByEntryId.set(entryId, [index]);
+					} else {
+						entryIds.add(entryId);
+					}
+					continue;
+				}
+				// A provenance vector produced by current compaction marks unknown turn identity
+				// explicitly. Replay must not infer ownership or suppress a kept turn by content
+				// for those entries; legacy content matching is only for metadata-less records.
+				if (rawEntryIds !== undefined) continue;
+				// Legacy ID-less items have no turn identity; only an exact content correspondence
+				// establishes that a kept entry is already present in replacement history. A marker
+				// suffix alone is user-controlled and cannot establish truncation provenance.
+				const imageKey = legacyToolResultImageKey(record.content);
+				if (imageKey) {
+					const indices = legacyToolImageIndicesByKey.get(imageKey);
+					if (indices) indices.push(index);
+					else legacyToolImageIndicesByKey.set(imageKey, [index]);
+					continue;
+				}
+				const signature = userContentSignature(record.content);
+				if (signature) unmatchedContentCounts.set(signature, (unmatchedContentCounts.get(signature) ?? 0) + 1);
+			}
+			return {
+				entryIds,
+				truncatedReplacementIndicesByEntryId,
+				unmatchedContentCounts,
+				legacyToolImageIndicesByKey,
+			};
+		})();
+		const suppressedKeptEntryIds = new Set<string>();
+		const droppedRemoteReplacementIndices = new Set<number>();
+		if (codexRetained) {
+			const keptWireUserEntries: SessionEntry[] = [];
+			let collectingKept = false;
+			for (let i = 0; i < compactionIdx; i++) {
+				const entry = path[i];
+				if (entry.id === compaction.firstKeptEntryId) collectingKept = true;
+				if (collectingKept && isWireUserEntry(entry)) keptWireUserEntries.push(entry);
+			}
+			for (let index = keptWireUserEntries.length - 1; index >= 0; index--) {
+				const entry = keptWireUserEntries[index];
+				if (!entry) continue;
+				const content =
+					entry.type === "message"
+						? (entry.message as { content?: unknown }).content
+						: entry.type === "custom_message"
+							? entry.content
+							: undefined;
+				const truncatedIndices = codexRetained.truncatedReplacementIndicesByEntryId.get(entry.id);
+				if (truncatedIndices) {
+					// The kept entry replays the full turn, so drop the shortened replacement copy
+					// instead of suppressing the full kept message.
+					for (const truncatedIndex of truncatedIndices) {
+						droppedRemoteReplacementIndices.add(truncatedIndex);
+					}
+				}
+				if (codexRetained.entryIds.has(entry.id)) {
+					suppressedKeptEntryIds.add(entry.id);
+					continue;
+				}
+				const signature = codexRetained.unmatchedContentCounts.size > 0 ? userContentSignature(content) : undefined;
+				const remaining = signature ? (codexRetained.unmatchedContentCounts.get(signature) ?? 0) : 0;
+				if (signature && remaining > 0) {
+					codexRetained.unmatchedContentCounts.set(signature, remaining - 1);
+					suppressedKeptEntryIds.add(entry.id);
+				}
+			}
+		}
+
+		// A legacy Codex record can hold a synthetic user image item produced by a kept
+		// tool-result entry; drop that old copy from provider history so replaying the kept
+		// tool result does not serialize the same image twice.
+		if (codexRetained && codexRetained.legacyToolImageIndicesByKey.size > 0) {
+			let firstKeptIndex = -1;
+			for (let i = 0; i < compactionIdx; i++) {
+				if (path[i]?.id === compaction.firstKeptEntryId) {
+					firstKeptIndex = i;
+					break;
+				}
+			}
+			if (firstKeptIndex >= 0) {
+				for (let i = compactionIdx - 1; i >= firstKeptIndex; i--) {
+					const entry = path[i];
+					if (entry?.type !== "message" || entry.message.role !== "toolResult") continue;
+					const key = toolResultImageKey(entry.message.content);
+					if (!key) continue;
+					const indices = codexRetained.legacyToolImageIndicesByKey.get(key);
+					const matched = indices?.pop();
+					if (matched !== undefined) droppedRemoteReplacementIndices.add(matched);
+				}
+			}
+		}
+		if (droppedRemoteReplacementIndices.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
+			providerPayload = {
+				...providerPayload,
+				items: providerPayload.items.filter((_, index) => !droppedRemoteReplacementIndices.has(index)),
+			};
+		}
 
 		// Emit summary first
 		messages.push(
@@ -3847,7 +3975,6 @@ function projectSessionContext(
 		);
 
 		// Find compaction index in path
-		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 		const audit = compactedAudit(path, compactionIdx);
 		let retainedAudit = false;
 		if (!remoteReplacementHistory && audit) {
@@ -3874,7 +4001,7 @@ function projectSessionContext(
 		const isDurableThinkingPrefix = (entry: SessionEntry): boolean =>
 			entry.type === "message" && entry.thinkingPrefixProvenance === "durable-v1";
 
-		if (!remoteReplacementHistory) {
+		if (!remoteCoversKeptMessages) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
 			let foundFirstKept = false;
 			for (let i = 0; i < compactionIdx; i++) {
@@ -3883,6 +4010,8 @@ function projectSessionContext(
 					foundFirstKept = true;
 				}
 				if (foundFirstKept) {
+					if (codexRetained && isWireUserEntry(entry) && suppressedKeptEntryIds.has(entry.id)) continue;
+					if (entry.id === audit?.entryId && entry.type === "custom_message") retainedAudit = true;
 					appendMessage(entry, true, preserveKeptThinking && isDurableThinkingPrefix(entry));
 				}
 			}
@@ -4725,119 +4854,6 @@ function resumeReadFailure(error: unknown, storage: SessionStorage, path: string
 	return { kind: "error", reason: missing ? "missing" : "read-failed" };
 }
 
-function hasStrictSessionSchema(entries: readonly FileEntry[]): boolean {
-	for (const entry of entries) {
-		const value = entry as unknown as Record<string, unknown>;
-		if (typeof value.type !== "string") return false;
-		if (value.type === "session") {
-			if (typeof value.id !== "string" || typeof value.cwd !== "string" || typeof value.timestamp !== "string")
-				return false;
-			continue;
-		}
-		if (
-			typeof value.id !== "string" ||
-			(value.parentId !== null && typeof value.parentId !== "string") ||
-			typeof value.timestamp !== "string"
-		) {
-			return false;
-		}
-		switch (value.type) {
-			case "message": {
-				if (typeof value.message !== "object" || value.message === null) return false;
-				const message = value.message as Record<string, unknown>;
-				if (typeof message.role !== "string") return false;
-				break;
-			}
-			case "model_change":
-				if (
-					typeof value.model !== "string" &&
-					!(typeof value.provider === "string" && typeof value.modelId === "string")
-				)
-					return false;
-				break;
-			case "configured_model_chain":
-				if (!normalizeConfiguredModelChainEntry(value)) return false;
-				break;
-			case "compaction":
-				if (
-					typeof value.summary !== "string" ||
-					typeof value.firstKeptEntryId !== "string" ||
-					typeof value.tokensBefore !== "number"
-				)
-					return false;
-				break;
-			case "branch_summary":
-				if (typeof value.fromId !== "string" || typeof value.summary !== "string") return false;
-				break;
-			case "custom":
-				if (typeof value.customType !== "string") return false;
-				break;
-			case "custom_message":
-				if (
-					typeof value.customType !== "string" ||
-					(typeof value.content !== "string" && !Array.isArray(value.content)) ||
-					typeof value.display !== "boolean"
-				)
-					return false;
-				break;
-			case "label":
-				if (typeof value.targetId !== "string" || (value.label !== undefined && typeof value.label !== "string"))
-					return false;
-				break;
-			case "ttsr_injection":
-				if (!Array.isArray(value.injectedRules) || !value.injectedRules.every(rule => typeof rule === "string"))
-					return false;
-				break;
-			case "mcp_tool_selection":
-				if (
-					!Array.isArray(value.selectedToolNames) ||
-					!value.selectedToolNames.every(name => typeof name === "string") ||
-					(value.selectedDiscoveredBuiltinToolNames !== undefined &&
-						(!Array.isArray(value.selectedDiscoveredBuiltinToolNames) ||
-							!value.selectedDiscoveredBuiltinToolNames.every(name => typeof name === "string"))) ||
-					(value.mutationCorrelationId !== undefined && typeof value.mutationCorrelationId !== "string")
-				)
-					return false;
-				break;
-			case "discovered_builtin_tool_selection":
-				if (
-					!Array.isArray(value.selectedToolNames) ||
-					!value.selectedToolNames.every(name => typeof name === "string") ||
-					(value.mutationCorrelationId !== undefined && typeof value.mutationCorrelationId !== "string")
-				)
-					return false;
-				break;
-			case "session_init":
-				if (
-					typeof value.systemPrompt !== "string" ||
-					typeof value.task !== "string" ||
-					!Array.isArray(value.tools) ||
-					!value.tools.every(tool => typeof tool === "string")
-				)
-					return false;
-				break;
-			case "mode_change":
-				if (typeof value.mode !== "string") return false;
-				break;
-			case "thinking_level_change":
-				if (
-					value.thinkingLevel !== undefined &&
-					value.thinkingLevel !== null &&
-					typeof value.thinkingLevel !== "string"
-				)
-					return false;
-				if (value.operatorIntent !== undefined && typeof value.operatorIntent !== "boolean") return false;
-				break;
-			case "service_tier_change":
-				if (value.serviceTier !== null && typeof value.serviceTier !== "string") return false;
-				break;
-			default:
-				return false;
-		}
-	}
-	return true;
-}
-
 function inspectResumeSessionFile(
 	filePath: string,
 	storage: SessionStorage,
@@ -5425,15 +5441,35 @@ function revalidateResumeSessionIdentity(
 	return sameResumeIdentity(expected, observed) ? { kind: "valid" } : { kind: "error", reason: "identity-mismatch" };
 }
 
+const MEDIA_URL_FIELDS = ["image_url", "audio_url"] as const;
+type MediaUrlField = (typeof MEDIA_URL_FIELDS)[number];
+
+/** Identify provider transport audio data URLs so persistence can externalize and restore them losslessly. */
+function isAudioDataUrl(data: string): boolean {
+	return data.startsWith("data:audio/") && data.includes(";base64,");
+}
+
+function isExternalizableMediaDataUrl(key: string | undefined, value: string): boolean {
+	if (key === "image_url" || key === "image_url.url") return isImageDataUrl(value);
+	if (key === "audio_url" || key === "audio_url.url") return isAudioDataUrl(value);
+	return false;
+}
+
+function mediaUrlFieldValue(value: unknown, field: MediaUrlField): string | undefined {
+	if (typeof value !== "object" || value === null || !(field in value)) return undefined;
+	const raw = (value as Record<string, unknown>)[field];
+	if (typeof raw === "string") return raw;
+	if (typeof raw === "object" && raw !== null && typeof (raw as { url?: unknown }).url === "string") {
+		return (raw as { url: string }).url;
+	}
+	return undefined;
+}
+
 /**
  * Convert legacy persisted blob references in loaded entries into resident sentinels.
  * Images then materialize lazily at provider/display/export chokepoints instead of
  * pinning every historical base64 string for the lifetime of a resumed session.
  */
-function hasImageUrl(value: unknown): value is { image_url: string | { url?: string } } {
-	return typeof value === "object" && value !== null && "image_url" in value;
-}
-
 function residentizePersistedBlobRefs(value: unknown, key?: string): void {
 	if (Array.isArray(value)) {
 		for (const item of value) residentizePersistedBlobRefs(item, key);
@@ -5446,16 +5482,22 @@ function residentizePersistedBlobRefs(value: unknown, key?: string): void {
 		value.data = residentBlobSentinel("imageData", value.data) as unknown as string;
 	}
 
-	if (hasImageUrl(value)) {
-		if (typeof value.image_url === "string" && isBlobRef(value.image_url)) {
-			value.image_url = residentBlobSentinel("imageUrl", value.image_url) as unknown as string;
+	const record = value as Record<string, unknown>;
+	for (const field of MEDIA_URL_FIELDS) {
+		if (!(field in record)) continue;
+		const raw = record[field];
+		if (typeof raw === "string" && isBlobRef(raw)) {
+			record[field] = residentBlobSentinel("imageUrl", raw) as unknown as string;
 		} else if (
-			typeof value.image_url === "object" &&
-			value.image_url !== null &&
-			typeof value.image_url.url === "string" &&
-			isBlobRef(value.image_url.url)
+			typeof raw === "object" &&
+			raw !== null &&
+			typeof (raw as { url?: unknown }).url === "string" &&
+			isBlobRef((raw as { url: string }).url)
 		) {
-			value.image_url.url = residentBlobSentinel("imageUrl", value.image_url.url) as unknown as string;
+			(raw as { url: string }).url = residentBlobSentinel(
+				"imageUrl",
+				(raw as { url: string }).url,
+			) as unknown as string;
 		}
 	}
 
@@ -6321,10 +6363,10 @@ function residentBlobMissingPlaceholder(error: ResidentBlobMissingError): string
 
 function externalizeResidentValueSync(obj: unknown, stores: ResidentBlobStores, key?: string): unknown {
 	if (typeof obj !== "object" || obj === null) {
-		if (typeof obj === "string" && obj.length >= BLOB_EXTERNALIZE_THRESHOLD) {
-			if (key === "image_url" && isImageDataUrl(obj))
+		if (typeof obj === "string") {
+			if (isExternalizableMediaDataUrl(key, obj))
 				return residentBlobSentinel("imageUrl", externalizeImageDataUrlSync(stores.imageStore, obj));
-			if (shouldExternalizeResidentString(key))
+			if (obj.length >= BLOB_EXTERNALIZE_THRESHOLD && shouldExternalizeResidentString(key))
 				return residentBlobSentinel("text", stores.textStore.putOwnedSync(Buffer.from(obj, "utf8")).ref);
 		}
 		return obj;
@@ -7240,7 +7282,7 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 	if (obj === null || obj === undefined) return obj;
 
 	if (typeof obj === "string") {
-		if ((key === "image_url" || key === "image_url.url") && isImageDataUrl(obj)) {
+		if (isExternalizableMediaDataUrl(key, obj)) {
 			return externalizeImageDataUrl(blobStore, obj);
 		}
 
@@ -7294,27 +7336,27 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 				return [
 					(async () => {
 						if (
-							childKey === "image_url" &&
+							MEDIA_URL_FIELDS.includes(childKey as MediaUrlField) &&
 							typeof value === "object" &&
 							value !== null &&
 							typeof (value as { url?: unknown }).url === "string"
 						) {
-							let imageUrlChanged = false;
-							const imageUrlEntries = await Promise.all(
-								Object.entries(value).map(async ([imageUrlKey, imageUrlValue]) => {
-									const persistenceKey = imageUrlKey === "url" ? "image_url.url" : imageUrlKey;
-									const newImageUrlValue = await truncateForPersistence(
-										imageUrlValue,
+							let mediaUrlChanged = false;
+							const mediaUrlEntries = await Promise.all(
+								Object.entries(value).map(async ([mediaUrlKey, mediaUrlValue]) => {
+									const persistenceKey = mediaUrlKey === "url" ? `${childKey}.url` : mediaUrlKey;
+									const newMediaUrlValue = await truncateForPersistence(
+										mediaUrlValue,
 										blobStore,
 										persistenceKey,
 									);
-									if (newImageUrlValue !== imageUrlValue) imageUrlChanged = true;
-									return [imageUrlKey, newImageUrlValue] as const;
+									if (newMediaUrlValue !== mediaUrlValue) mediaUrlChanged = true;
+									return [mediaUrlKey, newMediaUrlValue] as const;
 								}),
 							);
-							if (imageUrlChanged) {
+							if (mediaUrlChanged) {
 								changed = true;
-								return [childKey, Object.fromEntries(imageUrlEntries)] as const;
+								return [childKey, Object.fromEntries(mediaUrlEntries)] as const;
 							}
 						}
 						const newValue = await truncateForPersistence(value, blobStore, childKey);
@@ -7369,7 +7411,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 	if (obj === null || obj === undefined) return obj;
 
 	if (typeof obj === "string") {
-		if ((key === "image_url" || key === "image_url.url") && isImageDataUrl(obj)) {
+		if (isExternalizableMediaDataUrl(key, obj)) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
@@ -7411,21 +7453,21 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 				continue;
 			}
 			if (
-				childKey === "image_url" &&
+				MEDIA_URL_FIELDS.includes(childKey as MediaUrlField) &&
 				typeof value === "object" &&
 				value !== null &&
 				typeof (value as { url?: unknown }).url === "string"
 			) {
-				let imageUrlChanged = false;
-				const imageUrlEntries = Object.entries(value).map(([imageUrlKey, imageUrlValue]) => {
-					const persistenceKey = imageUrlKey === "url" ? "image_url.url" : imageUrlKey;
-					const newImageUrlValue = truncateForPersistenceSync(imageUrlValue, blobStore, persistenceKey);
-					if (newImageUrlValue !== imageUrlValue) imageUrlChanged = true;
-					return [imageUrlKey, newImageUrlValue] as const;
+				let mediaUrlChanged = false;
+				const mediaUrlEntries = Object.entries(value).map(([mediaUrlKey, mediaUrlValue]) => {
+					const persistenceKey = mediaUrlKey === "url" ? `${childKey}.url` : mediaUrlKey;
+					const newMediaUrlValue = truncateForPersistenceSync(mediaUrlValue, blobStore, persistenceKey);
+					if (newMediaUrlValue !== mediaUrlValue) mediaUrlChanged = true;
+					return [mediaUrlKey, newMediaUrlValue] as const;
 				});
-				if (imageUrlChanged) {
+				if (mediaUrlChanged) {
 					changed = true;
-					entries.push([childKey, Object.fromEntries(imageUrlEntries)]);
+					entries.push([childKey, Object.fromEntries(mediaUrlEntries)]);
 					continue;
 				}
 			}
@@ -8900,6 +8942,11 @@ export class SessionManager {
 	#persistError: Error | undefined;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
+	/** Observer for persistence errors; returning false declines the error so the notice latch stays open. */
+	#persistErrorObserver: ((error: Error) => boolean | undefined) | undefined;
+	/** One-shot latch so the operator hears about the first lost-transcript cause per transcript. */
+	#persistenceLossNotified = false;
+	#persistenceLossNotifiedSessionFile: string | undefined;
 	/**
 	 * A prepared publication abandoned because the logical session changed under it. It is
 	 * deliberately not `#persistError`: the successor session stays writable, but close()
@@ -9008,8 +9055,9 @@ export class SessionManager {
 				preservedUnproven?: boolean;
 		  }
 		| undefined;
-	#stagedArtifactParent: ArtifactManager | null = null;
-	#stagedCommitArtifactParent: ArtifactManager | null = null;
+	#stagedArtifactOwner?: { parent: ArtifactManager; attempt: ArtifactManager };
+	#stagedCommitArtifacts: { parent: ArtifactManager; attempt: ArtifactManager } | undefined;
+	#stagedCommitInProgress = false;
 	#preparedNewSessionCleanupInProgress = false;
 	/** Active cold-sidecar runtime (retirement + lazy resolution). Undefined when disabled. */
 	#sidecarRuntime: SessionMemorySidecarRuntime | undefined = undefined;
@@ -9075,6 +9123,10 @@ export class SessionManager {
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
+	/** Ordered default-chain entry ids from the transcript; invalidated only when that history can change. */
+	#modelProfileDefaultChainEntryIds: string[] | undefined;
+	#modelProfileMaterializationHistoryRevision = 0;
+	#modelProfileHistoryScanCount = 0;
 	#contextClearRootCache: { branchGeneration: number; rootId: string | null } | undefined;
 	/** Export/header cache invalidation contract; consumers may arrive after the revision field. */
 	#headerExportRevision = 0;
@@ -9595,6 +9647,7 @@ export class SessionManager {
 		const predecessor = this.#residentTextBlobStore;
 		const successor = prepared.store;
 		this.#fileEntries = prepared.entries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = undefined;
 		this.#residentTextBlobStore = successor;
 		this.#byId = prepared.index.byId;
@@ -10005,6 +10058,7 @@ export class SessionManager {
 			this.#titleSource = issued.titleSource;
 			this.#sessionFile = issued.coldRestoreFile;
 			this.#fileEntries = candidate.#fileEntries;
+			this.#invalidateModelProfileMaterializationHistory();
 			this.#hasResidentSentinel = undefined;
 			this.#installRollbackCandidateResidentStore(candidate);
 			this.#byId = candidate.#byId;
@@ -11578,7 +11632,7 @@ export class SessionManager {
 	 * missing-file and empty-transcript outcomes of `#initSessionFile`. Callers refuse a
 	 * staged rollback candidate before calling.
 	 */
-	async #initializeFreshTranscriptAt(resolvedSessionFile: string): Promise<void> {
+	async #initializeFreshTranscriptAt(resolvedSessionFile: string, exclusiveStaging = false): Promise<void> {
 		const fresh = this.#freshSessionState(undefined, resolvedSessionFile);
 		const prepared = this.#prepareFreshSessionTransition(fresh, "memory-fallback");
 		this.#applyFreshSessionMetadata(fresh);
@@ -11587,7 +11641,33 @@ export class SessionManager {
 		// Before the breadcrumb, the first write: a factory's claim refuses here in enforce.
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(fresh.sessionId);
 		this.#writeTerminalBreadcrumb(resolvedSessionFile);
-		await this.#rewriteFile();
+		if (exclusiveStaging) {
+			const store = this.#stagedPublication?.managedStagingStore;
+			const name = path.basename(resolvedSessionFile);
+			const bytes = Buffer.from(
+				`${JSON.stringify(prepareEntryForPersistenceSync(fresh.header, this.#blobStore))}\n`,
+			);
+			this.#ownershipClaims.checkWrite("open create");
+			SessionManagerTestHooks.beforeStrictMissingCheck?.(resolvedSessionFile, this.#storage);
+			const created = store
+				? store.publishNewFileSync(name, bytes)
+				: publishManagedFileNoReplaceSync(resolvedSessionFile, bytes);
+			const published = store ? store.readExpected(name) : captureManagedFileNoFollow(resolvedSessionFile);
+			if (!published || !sameManagedTranscript(published.identity, created) || !published.bytes.equals(bytes))
+				throw new Error("staged_session_identity_changed");
+			if (store) this.#managedPersistExpectedIdentity = published.identity;
+			else
+				this.#rememberPlainTranscriptStat(
+					resolvedSessionFile,
+					plainTranscriptStatFromIdentity(published.identity),
+					published.identity.sha256,
+				);
+			if (store) this.#publishCommitMarkerFromCurrentTranscriptSync();
+			if (this.#effectiveSessionMemoryMode() !== "off") {
+				this.#buildDisposableSidecars(this.#fileEntries);
+				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
+			}
+		} else await this.#rewriteFile();
 		this.#flushed = true;
 		this.#ensuredOnDisk = true;
 	}
@@ -14359,6 +14439,52 @@ export class SessionManager {
 	getAppendIdentityMismatch(): ManagedAppendIdentityMismatchError | undefined {
 		return this.#persistError instanceof ManagedAppendIdentityMismatchError ? this.#persistError : undefined;
 	}
+
+	/**
+	 * Observe the first persistence error of this manager so the owning session can
+	 * warn the operator instead of silently running without a transcript. Return
+	 * false when the observer did not report the error, leaving the notice latch
+	 * open for a later report. Replacing the observer detaches the previous one.
+	 * The owner must call the returned disposer after its in-flight persistence and
+	 * close have settled.
+	 */
+	setPersistErrorObserver(observer: ((error: Error) => boolean | undefined) | undefined): () => void {
+		this.#persistErrorObserver = observer;
+		return () => {
+			if (this.#persistErrorObserver === observer) this.#persistErrorObserver = undefined;
+		};
+	}
+	/**
+	 * The transcript can no longer take writes. The first reported problem of each
+	 * manager transcript is reported exactly once, whether it arrived as a recorded
+	 * persistence error or as a pre-write ownership loss (which leaves the
+	 * transcript untouched and is therefore not stored as `#persistError`). An
+	 * absent observer, or one that declines the error by returning false, leaves
+	 * the latch open, so an ignored generic failure cannot suppress later
+	 * ownership-loss guidance.
+	 */
+	#notifyPersistErrorObserver(error: Error): void {
+		if (this.#persistenceLossNotified && this.#persistenceLossNotifiedSessionFile === this.#sessionFile) return;
+		// Reserve the latch before invoking the observer so synchronous re-entry from
+		// a subscriber cannot notify a second time before this call returns.
+		const previousNotified = this.#persistenceLossNotified;
+		const previousSessionFile = this.#persistenceLossNotifiedSessionFile;
+		this.#persistenceLossNotified = true;
+		this.#persistenceLossNotifiedSessionFile = this.#sessionFile;
+		let reported = false;
+		try {
+			const observer = this.#persistErrorObserver;
+			if (observer && observer(error) !== false) reported = true;
+		} catch (observerError) {
+			logger.warn("Session persistence error observer failed", {
+				error: observerError instanceof Error ? observerError.message : String(observerError),
+			});
+		}
+		if (!reported) {
+			this.#persistenceLossNotified = previousNotified;
+			this.#persistenceLossNotifiedSessionFile = previousSessionFile;
+		}
+	}
 	/** Validate a restored plain repair fence against the transcript it names. */
 	#assertPlainRepairSnapshotCurrent(
 		sessionFile: string | undefined,
@@ -14554,6 +14680,7 @@ export class SessionManager {
 				error: normalized.message,
 				stack: normalized.stack,
 			});
+			this.#notifyPersistErrorObserver(normalized);
 		}
 		return normalized;
 	}
@@ -17802,6 +17929,7 @@ export class SessionManager {
 		if (accountedDelta < 0) runtime.accountant.release(-accountedDelta);
 		const aggregateUsageStatistics = this.#usageStatistics;
 		this.#fileEntries = nextEntries;
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#byId = new Map(
 			nextEntries.filter((entry): entry is SessionEntry => entry.type !== "session").map(entry => [entry.id, entry]),
 		);
@@ -17970,6 +18098,11 @@ export class SessionManager {
 		} catch {
 			this.#hydrateAuthoritativeTranscriptSync(runtime);
 		}
+	}
+
+	#invalidateModelProfileMaterializationHistory(): void {
+		this.#modelProfileDefaultChainEntryIds = undefined;
+		this.#modelProfileMaterializationHistoryRevision++;
 	}
 
 	/** True when the cold sidecar region is active and usable. */
@@ -18966,6 +19099,7 @@ export class SessionManager {
 			this.#needsFullRewriteOnNextPersist = false;
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
+			this.#invalidateModelProfileMaterializationHistory();
 			if (this.#effectiveSessionMemoryMode() !== "off") {
 				this.#buildDisposableSidecars(this.#fileEntries);
 				if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19004,6 +19138,7 @@ export class SessionManager {
 			this.#flushed = true;
 			this.#ensuredOnDisk = true;
 		});
+		this.#invalidateModelProfileMaterializationHistory();
 		if (this.#effectiveSessionMemoryMode() !== "off") {
 			this.#buildDisposableSidecars(this.#fileEntries);
 			if (this.#effectiveSessionMemoryMode() === "enabled") this.#retireColdEntries();
@@ -19554,6 +19689,7 @@ export class SessionManager {
 			this.#sidecarRuntime = undefined;
 		}
 		this.#fileEntries = [];
+		this.#invalidateModelProfileMaterializationHistory();
 		this.#hasResidentSentinel = false;
 		this.#byId.clear();
 		this.#labelsById.clear();
@@ -20410,7 +20546,7 @@ export class SessionManager {
 		const transcriptRelativePath = memoryGuardParticipantRelativePath(sessionId, "transcript.jsonl");
 		const blobRootRelativePath = memoryGuardParticipantRelativePath(sessionId, "blobs");
 		const blobManifestRelativePath = memoryGuardParticipantRelativePath(sessionId, "blob-manifest.json");
-		const refs = [...collectCheckpointBlobRefs(entries)].sort();
+		const refs = [...collectCheckpointBlobRefs(entries).keys()].sort();
 		if (refs.length > MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES)
 			throw new Error("memory_guard_checkpoint_blob_count_exceeded");
 		const blobManifestEntries: MemoryGuardCheckpointBlobManifestEntryV1[] = [];
@@ -20629,7 +20765,7 @@ export class SessionManager {
 		this.#assertArtifactOpen();
 		if (this.#adoptedArtifactManager !== manager) this.#artifactLifecycle = Symbol("artifact-adoption");
 		this.#adoptedArtifactManager = manager;
-		if (parent) this.#stagedArtifactParent = parent;
+		if (parent) this.#stagedArtifactOwner ??= { parent, attempt: manager };
 	}
 
 	/** Release only the matching externally adopted manager. */
@@ -20713,6 +20849,12 @@ export class SessionManager {
 		return this.#currentArtifactManager();
 	}
 
+	/** Read-only authority for the source artifact root, never a substitute for a released live manager. */
+	getSnapshotArtifactsDir(): string | null {
+		if (!this.#readOnlySnapshot || this.#artifactClosing || this.#strictClosePending) return null;
+		return this.getArtifactsDir();
+	}
+
 	#currentArtifactManager(): ArtifactManager | null {
 		if (this.#artifactClosing || this.#strictClosePending) return null;
 		return this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
@@ -20764,7 +20906,7 @@ export class SessionManager {
 	/**
 	 * Allocate a new artifact path and ID for the current session.
 	 * Returns an empty object when the session is not persisted, or when its
-	 * artifacts live in a managed store, which never hands out a writable path.
+	 * artifacts live in a managed store or a staged attempt. Neither grants writable paths.
 	 * An ID is reserved only together with a path: callers write through the
 	 * path, so an ID alone would name an artifact that is never written.
 	 * Use `saveArtifact` or `captureArtifactPublication` to publish content.
@@ -20772,7 +20914,7 @@ export class SessionManager {
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const manager = this.#getOrCreateArtifactManager();
-		if (!manager || manager.getManagedStore()) return {};
+		if (!manager || manager.getManagedStore() || manager.getAttemptId() !== undefined) return {};
 		const token = this.#syncArtifactLifecycle();
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
@@ -20807,10 +20949,7 @@ export class SessionManager {
 		const published = truncated
 			? `${truncated.text}\n[artifact truncated after ${truncated.bytes} bytes; omitted at least ${contentBytes - truncated.bytes} bytes]\n`
 			: content;
-		const filename = `${id}.${toolType}.log`;
-		const store = manager.getManagedStore();
-		if (store) store.publishNoReplaceSync(filename, Buffer.from(published, "utf8"));
-		else publishManagedFileNoReplaceSync(path.join(manager.dir, filename), Buffer.from(published, "utf8"));
+		manager.publishAllocatedSync(id, toolType, Buffer.from(published, "utf8"));
 		return id;
 	}
 
@@ -20846,7 +20985,15 @@ export class SessionManager {
 		return { manager, handle: validation.handle };
 	}
 
-	async #verifyEvictedToolOutputDigest(manager: ArtifactManager, handle: EvictedToolOutputHandle): Promise<void> {
+	async #readVerifiedEvictedRange(
+		manager: ArtifactManager,
+		handle: EvictedToolOutputHandle,
+		start: number,
+		endExclusive: number,
+	): Promise<string> {
+		// Never allocate from an unverified handle size or reopen the path after hashing.
+		const decoder = new TextDecoder();
+		let text = "";
 		const stream = await manager.openReadStream(handle.artifactId);
 		const reader = stream.getReader();
 		const digest = crypto.createHash("sha256");
@@ -20860,8 +21007,12 @@ export class SessionManager {
 						"invalid_artifact_stream",
 						"eviction artifact stream is invalid",
 					);
-				bytes += next.value.byteLength;
-				digest.update(next.value);
+				const chunk = next.value;
+				digest.update(chunk);
+				const from = Math.max(0, start - bytes);
+				const to = Math.min(chunk.byteLength, endExclusive - bytes);
+				if (from < to) text += decoder.decode(chunk.subarray(from, to), { stream: true });
+				bytes += chunk.byteLength;
 			}
 		} finally {
 			reader.releaseLock();
@@ -20874,6 +21025,7 @@ export class SessionManager {
 		}
 		if (digest.digest("hex") !== handle.sha256)
 			throw new EvictedArtifactValidationError("sha256_mismatch", "evicted artifact sha256 mismatch");
+		return text + decoder.decode();
 	}
 
 	async #readValidatedEvictedToolOutput(
@@ -20899,23 +21051,19 @@ export class SessionManager {
 		handle: unknown,
 		range?: { start?: number; endExclusive?: number },
 	): Promise<{ outcome: "saved" | "unavailable" | "failed"; text?: string; diagnostic?: string }> {
-		if (
-			range &&
-			((range.start !== undefined && (!Number.isSafeInteger(range.start) || range.start < 0)) ||
-				(range.endExclusive !== undefined &&
-					(!Number.isSafeInteger(range.endExclusive) || range.endExclusive < 0)) ||
-				(range.start !== undefined && range.endExclusive !== undefined && range.start > range.endExclusive))
-		) {
+		const { start = 0, endExclusive = range ? Number.MAX_SAFE_INTEGER : 16 * 1024 * 1024 } = range ?? {};
+		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(endExclusive) || start > endExclusive) {
 			return { outcome: "unavailable", diagnostic: "invalid artifact byte range" };
 		}
 		try {
 			const validated = await this.#validatedEvictedToolOutputHandle(handle);
-			await this.#verifyEvictedToolOutputDigest(validated.manager, validated.handle);
-			const boundedRange = range ?? {
-				start: 0,
-				endExclusive: Math.min(validated.handle.bytes, 16 * 1024 * 1024),
-			};
-			const text = await validated.manager.readRange(validated.handle.artifactId, boundedRange);
+			const size = validated.handle.bytes;
+			const text = await this.#readVerifiedEvictedRange(
+				validated.manager,
+				validated.handle,
+				Math.min(size, start),
+				Math.min(size, endExclusive),
+			);
 			return { outcome: "saved", text };
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -22020,6 +22168,9 @@ export class SessionManager {
 		const previousHasResidentSentinel = this.#hasResidentSentinel;
 		this.#fileEntries.push(residentEntry);
 		this.#byId.set(residentEntry.id, residentEntry);
+		if (residentEntry.type === "configured_model_chain" && residentEntry.role === "default") {
+			this.#invalidateModelProfileMaterializationHistory();
+		}
 		if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry)) {
 			this.#hasResidentSentinel = true;
 		}
@@ -22087,7 +22238,10 @@ export class SessionManager {
 			if (sidecarTailCharge > 0) activeRuntime?.tailCache.release(sidecarTailCharge);
 			// The pre-write fence is an expected ownership loss, not an uncertain
 			// append. Preserve its type after rolling back the rejected entry.
-			if (error instanceof ManagedAppendIdentityMismatchError) throw error;
+			if (error instanceof ManagedAppendIdentityMismatchError) {
+				this.#notifyPersistErrorObserver(error);
+				throw error;
+			}
 			// So is enforce's write gate: another process holds the session, or its claim failed
 			// (nothing was written).
 			if (isOwnershipWriteRefusal(error)) throw error;
@@ -22850,6 +23004,82 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Cache the ordered default-chain entry ids from the transcript. Ordinary message
+	 * appends do not change that history; default-chain appends, rewrites, hydration,
+	 * and session replacement invalidate it.
+	 */
+	#getModelProfileDefaultChainEntryIds(scanColdTranscript: boolean): string[] {
+		if (this.#modelProfileDefaultChainEntryIds) return this.#modelProfileDefaultChainEntryIds;
+		const ids: string[] = [];
+		const observe = (entry: FileEntry | SessionPatchRecord) => {
+			if (entry.type === "configured_model_chain" && entry.role === "default") ids.push(entry.id);
+		};
+		if (scanColdTranscript && this.#sessionFile) {
+			// The hot tail alone cannot prove that a sibling has no later chain. Read
+			// metadata in append order without hydrating the full transcript or blobs.
+			const size = this.#snapshotScanIdentity
+				? this.#assertSnapshotSourceRetained(this.#snapshotScanIdentity)
+				: this.#statSync(this.#sessionFile).size;
+			this.#modelProfileHistoryScanCount++;
+			const failure = scanTranscriptLinesBounded(
+				this.#boundedReadStorage(),
+				this.#sessionFile,
+				size,
+				(_offset, bytes) => {
+					observe(JSON.parse(decodeBoundedJsonLine(bytes)) as FileEntry | SessionPatchRecord);
+				},
+			);
+			if (failure) throw new Error(`Cannot verify default model chain history: ${failure}`);
+		} else {
+			for (const entry of this.#fileEntries) observe(entry);
+		}
+		this.#modelProfileDefaultChainEntryIds = ids;
+		return ids;
+	}
+
+	/**
+	 * Changes whenever the persisted or resident default-chain history may have changed, so
+	 * callers can cache receipt validation across ordinary message appends and turn resets.
+	 */
+	getModelProfileMaterializationHistoryRevision(): number {
+		return this.#modelProfileMaterializationHistoryRevision;
+	}
+
+	/**
+	 * Durable identity of this manager's transcript file. Materialization receipts bind
+	 * to it so a copied transcript at another path cannot authorize recovery.
+	 */
+	getModelProfileMaterializationTranscriptIdentity(): string | undefined {
+		return this.#sessionFile ? canonicalizeTrustedPath(this.#sessionFile) : undefined;
+	}
+
+	/** A completed default-chain append must invalidate the receipt even after a branch rewind. */
+	getModelProfileMaterializationKey(
+		branch: readonly SessionEntry[] = this.getBranch(),
+		visitPriorKey?: (key: string | undefined) => void,
+	): string | undefined {
+		const active = readConfiguredModelChainEntryId(branch, "default");
+		let latest: string | undefined;
+		// Preserve the original key for linear history and scalar-only transcripts.
+		const key = () => (active === latest ? active : JSON.stringify([active, latest]));
+		const scanColdTranscript = this.#coldSidecarActive() && Boolean(this.#sessionFile);
+		if (scanColdTranscript || visitPriorKey) {
+			for (const id of this.#getModelProfileDefaultChainEntryIds(scanColdTranscript)) {
+				visitPriorKey?.(key());
+				latest = id;
+			}
+		} else {
+			for (let i = this.#fileEntries.length - 1; i >= 0; i--) {
+				const entry = this.#fileEntries[i];
+				if (entry?.type !== "configured_model_chain" || entry.role !== "default") continue;
+				latest = entry.id;
+				break;
+			}
+		}
+		return key();
+	}
+
 	getModelProfileOwnershipMarker(): ModelProfileOwnershipMarker | undefined {
 		let marker: ModelProfileOwnershipMarker | undefined;
 		const markers = this.#materializeBranch(
@@ -23542,6 +23772,7 @@ export class SessionManager {
 			materializedEntriesCachePopulateCount: this.#materializedEntriesCachePopulateCount,
 			materializedCacheDemotedCount: this.#materializedCacheDemotedCount,
 			pathOnlyContextBuildCount: this.#pathOnlyContextBuildCount,
+			modelProfileHistoryScanCount: this.#modelProfileHistoryScanCount,
 		};
 	}
 
@@ -24295,9 +24526,18 @@ export class SessionManager {
 			if (compactionIndex >= 0 && firstKeptIndex >= 0) break;
 		}
 		const remote = activeCompaction.preserveData?.openaiRemoteCompaction;
-		const hasRemoteReplacement = isRecord(remote) && Array.isArray(remote.replacementHistory);
+		const remoteProvider =
+			isRecord(remote) && typeof remote.provider === "string" && remote.provider.length > 0
+				? remote.provider
+				: undefined;
+		const hasRemoteReplacement =
+			remoteProvider !== undefined && isRecord(remote) && Array.isArray(remote.replacementHistory);
+		// Codex replacement history carries retained user turns but not the kept assistant/tool tail,
+		// so the kept range must still be materialized rather than treated as fully covered.
+		const remoteCoversKeptMessages = hasRemoteReplacement && remoteProvider !== "openai-codex";
 		for (let i = 0; i < pathEntries.length; i++) {
-			const covered = i < compactionIndex && (hasRemoteReplacement || (firstKeptIndex >= 0 && i < firstKeptIndex));
+			const covered =
+				i < compactionIndex && (remoteCoversKeptMessages || (firstKeptIndex >= 0 && i < firstKeptIndex));
 			pathEntries[i] = this.#entryForProviderContext(
 				pathEntries[i],
 				covered ? "covered" : undefined,
@@ -25570,12 +25810,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Open a specific session file.
-	 * @param path Path to session file
-	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
-	 */
-	/**
 	 * Open an unpublished candidate transcript below the reserved staging directory.
+	 * Requires FileSessionStorage so appends target the same file as the staged header.
 	 * `filesystemScope` is set before the staged header is written; confinement
 	 * cannot be added once the candidate transcript exists. `cwd` is the candidate's
 	 * session root, which a confined candidate is confined to.
@@ -25586,12 +25822,12 @@ export class SessionManager {
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
+		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
-		assertSafeStagedAttemptId(attemptId);
+		assertStagedSessionInputs(attemptId, storage);
 
 		if (isStagedSessionPath(finalSessionFile)) throw new Error("Final session path cannot be staged");
-		const finalPath =
-			storage instanceof FileSessionStorage ? canonicalizeTrustedPath(finalSessionFile) : finalSessionFile;
+		const finalPath = canonicalizeTrustedPath(finalSessionFile);
 		const finalDestination = explicitDestination(path.dirname(finalPath));
 		const stagingDir = path.join(path.dirname(finalPath), SESSION_STAGING_DIRNAME);
 		await fs.promises.mkdir(stagingDir, { recursive: true, mode: 0o700 });
@@ -25618,26 +25854,12 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		if (fs.existsSync(stagedSessionFile)) throw new Error("Staged session attempt already exists");
-		try {
-			await manager.#initSessionFile(stagedSessionFile, true);
-			const parentArtifacts = new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
-			return manager;
-		} catch (error) {
-			try {
-				await manager.discardStaged();
-			} catch (cleanupError) {
-				throw new AggregateError(
-					[toError(error), toError(cleanupError)],
-					"Staged session open and cleanup both failed.",
-				);
-			}
-			throw error;
-		}
+		const parentArtifacts =
+			artifactParent ?? new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
+		return manager.#initializeStagedSession(parentArtifacts);
 	}
 
-	/** Managed-authority variant of {@link openStaged}. */
+	/** Managed-authority variant of {@link openStaged}; also requires FileSessionStorage. */
 	static async stagedNestedManaged(
 		finalSessionFile: string,
 		destination: SessionDestination,
@@ -25646,11 +25868,14 @@ export class SessionManager {
 		attemptId: string = crypto.randomUUID(),
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
+		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
-		assertSafeStagedAttemptId(attemptId);
+		assertStagedSessionInputs(attemptId, storage);
 
 		if (destination.kind !== "managed" || !trustedSessionDestinations.has(destination))
 			throw new Error("Nested managed session authority is unavailable");
+		if (artifactParent && artifactParent.getManagedStore() !== store)
+			throw new Error("Artifact staging ownership mismatch");
 		if (isStagedSessionPath(finalSessionFile)) throw new Error("Final session path cannot be staged");
 		store.assertBound();
 		const finalPath = path.resolve(finalSessionFile);
@@ -25683,17 +25908,34 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		if (fs.existsSync(stagedSessionFile)) throw new Error("Staged session attempt already exists");
+		return manager.#initializeStagedSession(artifactParent ?? new ArtifactManager(store));
+	}
+
+	async #initializeStagedSession(parent: ArtifactManager): Promise<SessionManager> {
+		const staged = this.#stagedPublication!;
+		const assertTranscriptAbsent = (): void => {
+			staged.managedParentStore?.assertBound();
+			staged.managedStagingStore?.assertBound();
+			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
+				throw new Error("Staged session attempt already exists");
+		};
+		assertTranscriptAbsent();
+		const attempt = await parent.createAttemptStaging(staged.attemptId);
 		try {
-			await manager.#initSessionFile(stagedSessionFile, true);
-			const parentArtifacts = new ArtifactManager(store);
-			manager.adoptArtifactManager(parentArtifacts.createAttemptStaging(attemptId), parentArtifacts);
-			store.assertBound();
-			return manager;
+			// Issuance reserves only the artifact root. A transcript that appeared while
+			// waiting belongs to another writer and must never enter discardStaged.
+			assertTranscriptAbsent();
+			await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
+			this.adoptArtifactManager(attempt, parent);
+			staged.managedParentStore?.assertBound();
+			return this;
 		} catch (error) {
 			try {
-				await manager.discardStaged();
+				// No successful handoff: never infer authority to delete a transcript
+				// from the fact that initialization started, even on a late error.
+				await attempt.discardAttemptStaging();
 			} catch (cleanupError) {
+				if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
 				throw new AggregateError(
 					[toError(error), toError(cleanupError)],
 					"Staged session open and cleanup both failed.",
@@ -25702,7 +25944,7 @@ export class SessionManager {
 			throw error;
 		}
 	}
-	/** Publish the candidate-owned staged transcript and artifacts at the real accept fence. */
+	/** Open a managed candidate with {@link stagedNestedManaged}; requires FileSessionStorage. */
 	static async openStagedNestedManaged(
 		finalSessionFile: string,
 		destination: SessionDestination,
@@ -25723,43 +25965,44 @@ export class SessionManager {
 		);
 	}
 
+	/** Publish the candidate-owned staged transcript and artifacts at the real accept fence. */
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
+		if (this.#stagedCommitInProgress) throw new Error("staged_commit_in_progress");
+		this.#stagedCommitInProgress = true;
+		try {
+			await this.#commitStaged(options);
+		} finally {
+			this.#stagedCommitInProgress = false;
+		}
+	}
+
+	async #commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
 		const staged = this.#stagedPublication;
-		if (!staged || staged.discarded) throw new Error("Staged session is unavailable");
+		if (!staged || staged.discarded || staged.preservedUnproven) throw new Error("Staged session is unavailable");
 		if (staged.committed) return;
 		staged.deferArtifactFinalize = options?.deferArtifactFinalize === true;
 		await this.flush();
 		await this.#closePersistWriter();
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
+		const stagedManager = this.#adoptedArtifactManager;
+		const parentArtifacts = this.#stagedArtifactOwner?.parent;
 		// Lifecycle invariant: while a staged publication is uncommitted, the session must
 		// carry exactly the attempt-rooted staging manager it opened with. openStaged,
 		// stagedNestedManaged, and openStagedSession all pre-adopt an attempt-rooted
 		// manager, so an adopted manager that is absent or foreign means a second root
 		// replaced the first — orphaning the original from commit/discard cleanup.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId)
+		if (
+			!stagedManager ||
+			stagedManager !== this.#stagedArtifactOwner?.attempt ||
+			!parentArtifacts?.ownsAttemptStaging(stagedManager, staged.attemptId)
+		)
 			throw new Error("Staged session artifact root does not match the staged attempt.");
-		const parentArtifacts =
-			this.#stagedArtifactParent ??
-			new ArtifactManager(
-				staged.finalSessionFile.endsWith(".jsonl") ? staged.finalSessionFile.slice(0, -6) : staged.finalSessionFile,
-			);
-		this.#stagedCommitArtifactParent = parentArtifacts;
+		let artifactsPublished = false;
 		let published = false;
 		try {
-			if (stagedManager?.getAttemptId() === staged.attemptId) {
-				const stagedArtifactFiles = await stagedManager.listFiles();
-				if (stagedArtifactFiles.length > 0 || stagedManager.getAllocatedIds().length > 0) {
-					await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
-						beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
-					});
-				} else {
-					try {
-						await stagedManager.discardAttemptStaging();
-					} catch (error) {
-						if (!isAuthorizedPendingCleanup(toError(error))) throw error;
-					}
-				}
-			}
+			await parentArtifacts.commitAttemptStaging(stagedManager, staged.attemptId, {
+				beforePublish: idMap => this.remapStagedArtifactReferences(idMap),
+			});
+			artifactsPublished = true;
 			if (staged.managedParentStore && staged.managedStagingStore) {
 				const stagedName = path.basename(staged.stagedSessionFile);
 				const relative = path.posix.join(SESSION_STAGING_DIRNAME, stagedName);
@@ -25793,10 +26036,11 @@ export class SessionManager {
 			this.#artifactManager = parentArtifacts;
 			this.#artifactManagerSessionFile = staged.finalSessionFile;
 			this.#adoptedArtifactManager = parentArtifacts;
+			this.#stagedCommitArtifacts = { parent: parentArtifacts, attempt: stagedManager };
 			staged.committed = true;
 			if (!staged.deferArtifactFinalize) {
 				writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
-				parentArtifacts.finalizeLastAttemptCommit(staged.attemptId);
+				parentArtifacts.finalizeLastAttemptCommit(stagedManager);
 			}
 		} catch (error) {
 			const cleanupErrors: Error[] = [];
@@ -25837,7 +26081,7 @@ export class SessionManager {
 				}
 			}
 			try {
-				await parentArtifacts.rollbackLastAttemptCommit(staged.attemptId);
+				if (artifactsPublished) await parentArtifacts.rollbackLastAttemptCommit(stagedManager);
 			} catch (cleanupError) {
 				cleanupErrors.push(toError(cleanupError));
 			}
@@ -25856,7 +26100,8 @@ export class SessionManager {
 	finalizeStagedCommit(): void {
 		const staged = this.#stagedPublication;
 		if (!staged?.committed || !staged.deferArtifactFinalize) return;
-		this.#stagedCommitArtifactParent?.finalizeLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
 		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 		staged.deferArtifactFinalize = false;
 	}
@@ -25875,8 +26120,8 @@ export class SessionManager {
 				current.identity.dev === staged.publishedFinalSnapshot.identity.dev &&
 				current.identity.ino === staged.publishedFinalSnapshot.identity.ino
 			) {
-				if (this.#stagedCommitArtifactParent) {
-					const removed = await this.#stagedCommitArtifactParent.removeNamedBestEffort(
+				if (this.#stagedCommitArtifacts) {
+					const removed = await this.#stagedCommitArtifacts.parent.removeNamedBestEffort(
 						path.basename(staged.finalSessionFile),
 					);
 					if (!removed) throw new Error("staged_final_cleanup_failed");
@@ -25887,7 +26132,8 @@ export class SessionManager {
 			if (current?.equals(staged.publishedFinalBytes))
 				await fs.promises.rm(staged.finalSessionFile, { force: true });
 		}
-		await this.#stagedCommitArtifactParent?.rollbackLastAttemptCommit(staged.attemptId);
+		const artifacts = this.#stagedCommitArtifacts;
+		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
 		staged.discarded = true;
 		staged.deferArtifactFinalize = false;
@@ -25917,7 +26163,13 @@ export class SessionManager {
 		const cleanupErrors: Error[] = [];
 		// Same strict single-root invariant as commitStaged: an absent or foreign adopted
 		// manager means the publication's own attempt root was replaced or released.
-		if (this.#adoptedArtifactManager?.getAttemptId() !== staged.attemptId) {
+		const stagedManager = this.#adoptedArtifactManager;
+		const owner = this.#stagedArtifactOwner;
+		const owned =
+			stagedManager &&
+			owner?.attempt === stagedManager &&
+			owner.parent.ownsAttemptStaging(stagedManager, staged.attemptId);
+		if (!owned) {
 			cleanupErrors.push(new Error("Staged session artifact root does not match the staged attempt."));
 		}
 		const captureCleanupError = (error: unknown): void => {
@@ -25932,69 +26184,44 @@ export class SessionManager {
 		}
 		const currentTranscript = staged.managedStagingStore?.readExpected(stagedName);
 		if (currentTranscript) this.#assertDiscardTranscriptAllowed(currentTranscript.bytes);
-		let managedStagingBefore: ReturnType<ManagedSessionDescendantStore["captureTree"]> | undefined;
-		if (staged.managedParentStore) {
-			try {
-				managedStagingBefore = staged.managedParentStore.captureTree(SESSION_STAGING_DIRNAME);
-			} catch (error) {
-				captureCleanupError(error);
-			}
-		}
 
-		const stagedManager = this.#adoptedArtifactManager ?? this.#artifactManager;
-		if (stagedManager?.getAttemptId() === staged.attemptId) {
+		if (owned && stagedManager) {
 			try {
 				await stagedManager.discardAttemptStaging();
 			} catch (error) {
 				captureCleanupError(error);
 			}
 		}
-		if (staged.managedParentStore) {
-			const stagedName = path.basename(staged.stagedSessionFile);
-			try {
-				const stagingStore = staged.managedStagingStore;
-				if (stagingStore) {
-					const expected = stagingStore.readExpected(stagedName);
-					if (expected) stagingStore.removeExpected(stagedName, expected);
-				}
-			} catch (error) {
-				captureCleanupError(error);
-			}
-			if (managedStagingBefore) {
-				try {
-					const after = staged.managedParentStore.captureTree(SESSION_STAGING_DIRNAME);
-					const beforePaths = new Set(managedStagingBefore.entries.map(entry => entry.relativePath));
-					for (const entry of after.entries) {
-						if (
-							entry.relativePath.length === 0 ||
-							beforePaths.has(entry.relativePath) ||
-							(!/^\.gjc-/u.test(path.posix.basename(entry.relativePath)) &&
-								!/\.removing$/u.test(path.posix.basename(entry.relativePath)))
-						)
-							continue;
-						try {
-							await fs.promises.rm(
-								path.join(staged.managedParentStore.dir, SESSION_STAGING_DIRNAME, entry.relativePath),
-								{ recursive: entry.kind === "directory", force: true },
-							);
-						} catch (error) {
-							captureCleanupError(error);
-						}
-					}
-				} catch (error) {
-					captureCleanupError(error);
-				}
-			}
-		} else {
-			try {
-				await fs.promises.rm(staged.stagedSessionFile, { force: true });
-			} catch (error) {
-				captureCleanupError(error);
-			}
+		try {
+			this.#removeIssuedTranscript();
+		} catch (error) {
+			captureCleanupError(error);
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
 	}
+	#removeIssuedTranscript(): void {
+		const staged = this.#stagedPublication!;
+		const file = staged.stagedSessionFile;
+		const store = staged.managedStagingStore;
+		if (!store && !fs.lstatSync(file, { throwIfNoEntry: false })) return;
+		const current = store ? store.readExpected(path.basename(file)) : captureManagedFileNoFollow(file);
+		if (!current) return;
+		// Reuse the last successful write's baseline, never the current name alone.
+		const plain = this.#plainKnownTranscriptStat;
+		const expected = store
+			? this.#managedPersistExpectedIdentity
+			: plain?.sessionFile === path.resolve(file)
+				? plain.stat
+				: undefined;
+		if (!expected || !sameSessionStorageStat(current.identity, expected))
+			throw new Error("staged_session_identity_changed");
+		const digest = store ? this.#managedPersistExpectedIdentity?.sha256 : plain?.sha256;
+		if (digest && current.identity.sha256 !== digest) throw new Error("staged_session_identity_changed");
+		if (store) store.removeExpected(path.basename(file), current);
+		else removePublishedFileExpected(file, current.identity);
+	}
+
 	async commitStagedNestedManaged(): Promise<void> {
 		return this.commitStaged();
 	}
@@ -26024,6 +26251,10 @@ export class SessionManager {
 				growing: true,
 			});
 			if (header.ok && !header.inspection.confined) throw new Error(UNCONFINED_TRANSCRIPT_ERROR);
+			if (header.ok && header.inspection.cwd !== undefined) {
+				const environmentRefusal = confinedHostEnvironmentRefusal(header.inspection.cwd);
+				if (environmentRefusal) throw new Error(environmentRefusal);
+			}
 			if (header.ok && expectedConfinedRoot !== undefined) {
 				const refusal = confinedTranscriptRootRefusal(
 					{ confined: header.inspection.confined, cwd: header.inspection.cwd },
@@ -27626,7 +27857,7 @@ export class SessionManager {
 			if (memoryGuardSha256Hex(blobData) !== entry.sha256) return { kind: "blocked", reason: "blob-hash-mismatch" };
 			checkpointBlobs.set(entry.sha256, Buffer.from(blobData));
 		}
-		for (const ref of collectCheckpointBlobRefs(transcriptEntries)) {
+		for (const ref of collectCheckpointBlobRefs(transcriptEntries).keys()) {
 			const hash = parseBlobRef(ref);
 			if (!hash || !checkpointBlobs.has(hash)) return { kind: "blocked", reason: "blob-manifest-mismatch" };
 		}

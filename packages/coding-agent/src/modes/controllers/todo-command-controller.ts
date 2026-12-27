@@ -10,6 +10,7 @@ import {
 	type TodoPhase,
 	USER_TODO_EDIT_CUSTOM_TYPE,
 } from "../../tools/todo-write";
+import { readUserRequestedFile, writeUserRequestedFile } from "../../tools/workspace-confine";
 import { copyToClipboard } from "../../utils/clipboard";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import type { InteractiveModeContext } from "../types";
@@ -231,7 +232,7 @@ export class TodoCommandController {
 		}
 		const target = this.#resolveTodoPath(rest);
 		try {
-			await fs.writeFile(target, phasesToMarkdown(phases), "utf8");
+			await writeUserRequestedFile(target, file => fs.writeFile(file, phasesToMarkdown(phases), "utf8"));
 			this.ctx.showStatus(`Wrote todos to ${target}`);
 		} catch (error) {
 			this.ctx.showError(`Failed to write ${target}: ${error instanceof Error ? error.message : String(error)}`);
@@ -242,7 +243,7 @@ export class TodoCommandController {
 		const source = this.#resolveTodoPath(rest);
 		let content: string;
 		try {
-			content = await fs.readFile(source, "utf8");
+			content = (await readUserRequestedFile(source)).toString("utf8");
 		} catch (error) {
 			this.ctx.showError(`Failed to read ${source}: ${error instanceof Error ? error.message : String(error)}`);
 			return;

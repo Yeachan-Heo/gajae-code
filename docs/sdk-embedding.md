@@ -7,6 +7,15 @@ Use it when you want direct access to agent state, event streaming, tool wiring,
 
 For process-isolated control, use a managed SDK-core adapter backed by `SessionRouter`; raw endpoint discovery and direct WebSocket clients are not public integration surfaces.
 
+## Local host utilities
+
+Import these helpers from `@gajae-code/coding-agent/sdk`:
+
+- `getEmbeddedAvailableModels(session)` filters the current local catalog by the session's credential pins. It does not refresh providers or change the selection.
+- `validateEmbeddedConfigPatch(patch)` returns path-specific validation issues without writing settings. Validation does not authorize a write.
+- `operatorErrorMessage(error, fallback)` formats local operator guidance. It is not a credential redactor; mask sensitive values before displaying or logging the result.
+- `registerEmbeddedProcessCleanup(name, cleanup)` registers a synchronous or asynchronous callback with the process-wide shutdown handler. Ordinary process exit does not wait for returned promises. Use a unique name and call the returned function to unregister. This is not a replacement for session disposal.
+
 ## Installation
 
 ```bash
@@ -344,6 +353,9 @@ try {
 
 - `owner: { surface }` names this process to others while it holds the session `createAgentSession` creates (default `sdk`). For a supplied manager, pass the same `{ surface }` as the factory's last argument; `{ surface }` is the only supported form of that argument.
 - `probeSessionOwners` never takes a claim and never creates files. A held session it reports as `self: true` is one this process holds; opening it again shares that claim.
+- `sessionOwnerHolderPhrase(error.holder)` names the holder for display, for example `the Gajae Code app (pid 4242)`; a malformed or unknown holder reads as `another gjc process`.
+- **Continue here** takes a session from a broker-launched host between turns. `resolveSessionOwnership({ surface })` names the caller's surface (or `"exempt"` for a manager that never claims). `checkSessionHandover(error, agentDir, options?)` returns `{ error, target }`: `error` is `undefined` when a wait or recheck finds the session free or held by this process, and `target` is present when the holder is a live broker-launched host the caller can close. `handOverSession(error, agentDir, ownership)` closes a discovered host between turns and then attempts to claim the session for the caller, returning `{ kind: "closed", claim }` or `{ kind: "refused", message }`; a host running a turn refuses with `SESSION_HANDOVER_BUSY_MESSAGE`. `closed` does not prove a host exited: the session may already have been free. `claim` can be absent on fail-open, under `"exempt"` or `off`, or when `observe` or a relaxed live mode permits proceeding despite a conflict or failed check. These modes do not prevent closing a discovered host. If present, the caller keeps `claim` until an open or switch under the same ownership takes its own claim, and releases it with `claim?.release()` in a `finally` on success, failure or cancellation.
+- Under `enforce`, a claim that cannot lock (Windows, a filesystem without locks, a stalled lock) fails open and raises one notice per process (once per install on an unsupported platform such as Windows). Without a registered sink it goes to stderr, so an embedding whose stderr nobody reads registers `setSessionOwnershipNoticeSink(message => …)` before its first session opens and shows the message itself; `observe` and `off` stay quiet. The sink is best-effort and non-blocking: the notice is delivered once without waiting for the sink, and a synchronous exception or a returned promise rejection is neither propagated nor logged, so existing `void` callbacks (including `async` functions) remain compatible. A session's own notices (a turn that runs without a claim, an automatic compaction that did not run) arrive as `notice` events on `subscribe`.
 - Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
 
 For a failed transcript write, `isTranscriptBusy(error)` identifies contention before the write, and `findSessionOwnershipError(error)` returns the `SessionOwnershipError` when the owners directory failed a check. Show the ownership error's `operatorMessage` and let the user retry after resolving the cause. These helpers follow wrappers that only re-raise a refusal. Do not treat a failed rollback, an aggregate of failures, or an uncertain write as permission to repeat the write.
@@ -522,7 +534,7 @@ paths, endpoint replies and exception text are not included.
 | --- | --- | --- |
 | `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured, configuredBaseUrl }]` |
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
-| `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.custom.add` | `{ id, displayName?, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
 | `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
 
@@ -555,7 +567,11 @@ paths, endpoint replies and exception text are not included.
   also declares it): that is refused with `invalid_input`.
   `api` is `openai-responses` (default) or `openai-completions` for an OpenAI
   provider, `anthropic-messages` for an Anthropic one; listed and discovered
-  models use it. `discover: true` with no `models` listed probes `/v1/models`
+  models use it. `displayName` is optional (1–120 visible characters) and is
+  stored as `displayName` on the models.yml provider entry, so provider status
+  and the TUI picker show it after a reload. Replacing a provider without
+  `displayName` keeps the entry's existing display name. `discover: true` with
+  no `models` listed probes `/v1/models`
   before writing and fails with `discovery_failed` when that finds no models;
   with `models` listed nothing is probed before the write, the add is saved, and
   the catalog fetch after it (see `catalogStatus`) reports whether discovery
@@ -673,8 +689,11 @@ Residuals (known, not handled by these controls):
   rename refuses the move, and a key committed after it is indistinguishable
   from one deliberately saved for the new address, so it is used there.
 - On a broker another client's write is not ordered with the commit; there every
-  origin change needs confirmation instead. Closing that would need credentials
-  bound to an origin, which these controls do not have.
+  origin change needs confirmation first. Confirmed endpoint moves bind legacy
+  unbound credentials to the prior origin and hold a broker-side provider
+  credential-write guard through the `models.yml` commit, so concurrent
+  originless uploads cannot land between binding and publication. A broker that
+  lacks the origin-binding routes is refused with an upgrade-required error.
 - On `custom.add` and a keyed `preset.add` such a key is replaced by the new
   key; on a keyless `preset.add` it outranks the preset's environment reference.
 - An add writes `models.yml` before storing its key (#8202, above).
