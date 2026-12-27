@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type PlanRequest, planTmuxOwnerIsolationSync } from "../../src/gjc-runtime/tmux-owner-isolation";
 import { resolveOwner } from "../../src/harness-control-plane/owner";
-import { readSessionState } from "../../src/harness-control-plane/storage";
+import { readSessionState, writeSessionState } from "../../src/harness-control-plane/storage";
 import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../../src/sdk/prompt-status";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 import { createHarnessCliEnvWithFixtureBroker, type HarnessCliBrokerFixture } from "./cli-workspace-env";
@@ -34,8 +34,10 @@ let cliEnv: HarnessCliBrokerFixture;
 
 let sdkServer: ReturnType<typeof Bun.serve>;
 let disableSdkHost = false;
+let fixtureTurnResult: Record<string, unknown> | null = null;
 
 async function startSdkFixture(): Promise<void> {
+	fixtureTurnResult = null;
 	sdkServer = Bun.serve<{ token: string }>({
 		port: 0,
 		fetch(req, server) {
@@ -57,6 +59,17 @@ async function startSdkFixture(): Promise<void> {
 				const frame = JSON.parse(String(message)) as Record<string, unknown>;
 				const id = frame.id as string;
 				if (frame.type === "query_request") {
+					if (frame.query === "turn.result") {
+						ws.send(
+							JSON.stringify({
+								type: "query_response",
+								id,
+								ok: true,
+								result: fixtureTurnResult ?? { status: "unknown" },
+							}),
+						);
+						return;
+					}
 					const item =
 						frame.query === "session.metadata"
 							? { sessionId: SID, name: "Fixture", cwd: workspace, kind: "main" }
@@ -523,6 +536,47 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		// retire routes to the live owner, which stops cleanly without mutating the worktree.
 		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
 		expect(await readFile(dirtyFile, "utf8")).toBe("user-work");
+	}, 60_000);
+
+	it("recover preserves replacement-owner startup reconciliation for a pending dispatch", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const state = await readSessionState(root, SID);
+		if (!state) throw new Error("missing seeded session state");
+		const now = new Date().toISOString();
+		state.pendingDispatch = {
+			clientRef: "recover-pending-ref",
+			targetSessionId: SID,
+			promptDigest: "digest",
+			phase: "intent",
+			createdAt: now,
+			updatedAt: now,
+		};
+		state.updatedAt = now;
+		await writeSessionState(root, state);
+		fixtureTurnResult = {
+			status: "terminal_ok",
+			clientRef: "recover-pending-ref",
+			commandId: "fixture-command",
+			turnId: "fixture-turn",
+		};
+
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.code).toBe(0);
+		const evidence = recovered.json?.evidence as Record<string, unknown>;
+		expect(evidence.bootstrappedOwner).toBe(true);
+		expect((recovered.json?.state as Record<string, unknown>).lifecycle).toBe("finalizing");
+		const reconciled = await readSessionState(root, SID);
+		expect(reconciled?.pendingDispatch).toBeUndefined();
+		expect(reconciled?.lifecycle).toBe("finalizing");
+
+		const ret = await runHarness(["retire", "--session", SID]);
+		expect((ret.json?.evidence as Record<string, unknown>).retired).toBe(true);
 	}, 60_000);
 });
 

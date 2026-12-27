@@ -545,8 +545,9 @@ async function writeVanishReceiptForDecision(
 }
 
 function updateStateWithRestoredOwner(state: SessionState, leasePath: string, resolved: ResolvedOwner): void {
-	state.lifecycle = "observing";
 	state.blockers = state.blockers.filter(blocker => !isOwnerLivenessBlocker(blocker));
+	if (state.lifecycle === "started" || (state.lifecycle === "blocked" && state.blockers.length === 0))
+		state.lifecycle = "observing";
 	state.handle.processHandle = {
 		kind: "runtime-owner",
 		ownerId: resolved.lease?.ownerId ?? null,
@@ -1842,6 +1843,7 @@ export default class Harness extends Command {
 		if (restoredOwner?.live) {
 			const resolved = await resolveOwner(root, sessionId);
 			if (resolved.live && resolved.socketPath) {
+				state = await loadState(root, sessionId);
 				updateStateWithRestoredOwner(state, state.handle.ownerHandle.leasePath, resolved);
 				if (restoredOwner.tmuxSessionName)
 					state.handle.viewportHandle.tmuxSessionName = restoredOwner.tmuxSessionName;
