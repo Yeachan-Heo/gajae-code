@@ -4520,6 +4520,7 @@ thread_local! {
 	/// Runs once inside the next `replace_managed` on this thread, while it holds
 	/// the transcript lock, after its identity re-check and before its swap.
 	static BEFORE_MANAGED_REPLACE_EXCHANGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+	static BEFORE_CONTROL_CANDIDATE_DISCARD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Every time `lock_managed_transcript` found the lock held, the `(dev, ino)`
@@ -4670,6 +4671,33 @@ impl ReplacementMode {
 			&& ctime_ns.is_none_or(|ctime| identity.ctime_ns == ctime)
 			&& self.digest(file)? == sha256
 			&& (self == Self::Managed || regular_identity(file)? == identity))
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn discard_unsupported_control_candidate(
+	parent: &File,
+	name: &CString,
+	file: &File,
+	identity: &RecoveryFsIdentity,
+	digest: &str,
+) {
+	#[cfg(test)]
+	if let Some(hook) = BEFORE_CONTROL_CANDIDATE_DISCARD.with(|hook| hook.borrow_mut().take()) {
+		hook();
+	}
+	// AtomicControl's bounded digest also checks owner-only permissions and
+	// stable FD identity. Preserve the name on any uncertainty, even if its
+	// contents match. Linux has no compare-and-unlink: the final stat/unlink
+	// pair relies on cooperative writers respecting this private name.
+	if ReplacementMode::AtomicControl.digest(file).as_deref() == Ok(digest)
+		&& regular_identity(file).as_ref() == Ok(identity)
+		&& crate::path_identity::platform::verify_retained_owner_only_directory(parent).is_ok()
+		&& statat(parent, name).is_ok_and(|named| stat_matches_regular_identity(&named, identity))
+	{
+		discard_managed_candidate(parent, name);
+		// Cleanup is best effort; preserve the original exchange failure.
+		let _ = sync_parent(parent);
 	}
 }
 
@@ -4892,16 +4920,28 @@ fn replace_managed_inner(
 	// costs no provability, because the object is already reachable through the
 	// fallback's temporary name, and the checks below re-prove it from the
 	// candidate name against the identity verified before publication.
-	exchange_managed_replacement(
+	let mut authority = Some(authorized);
+	let exchange = exchange_managed_replacement(
 		&candidate_parent,
 		&candidate_name,
 		&destination_parent,
 		&destination_name,
 		mode,
-		move || {
-			drop(authorized);
-		},
-	)?;
+		|| drop(authority.take()),
+	);
+	// Only a definitive refusal of this exchange leaves a disposable candidate.
+	// An ambiguous failure or a later failure may leave rollback evidence there.
+	if atomic && exchange == Err("atomic_unavailable") {
+		discard_unsupported_control_candidate(
+			&candidate_parent,
+			&candidate_name,
+			&candidate_file,
+			&candidate_identity,
+			&candidate_digest,
+		);
+	}
+	drop(authority);
+	exchange?;
 	let verified =
 		(|| -> Result<(RecoveryFsIdentity, RecoveryFsIdentity, File, File), &'static str> {
 			let displaced = open_existing(
@@ -5933,15 +5973,59 @@ mod tests {
 
 	#[test]
 	fn atomic_control_rejects_unsupported_exchange_without_fallback() {
+		let (temporary, root, identity) = control_fixture();
+		let recovery = temporary.0.join(".gjc-recovery");
 		for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
-			let (temporary, root, identity) = control_fixture();
 			set_retained_publish_faults([RetainedPublishFault::Rename(code)]);
 			let result = swap_control(&root, &identity, "counter", b"0002");
 			assert_eq!(result.err(), Some("atomic_unavailable"));
+			assert_eq!(fs::read_dir(&recovery).expect("recovery").count(), 0);
 			let file = File::open(temporary.0.join("counter")).expect("live predecessor");
 			assert!(regular_identity(&file).expect("identity") == identity);
 			assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
 		}
+	}
+
+	#[test]
+	fn atomic_control_unsupported_exchange_preserves_replaced_candidate() {
+		let (temporary, root, identity) = control_fixture();
+		let recovery = temporary.0.join(".gjc-recovery");
+		let directory = temporary.0.clone();
+		write_reaper_file(&directory, "competitor", b"0002", 0o600);
+		let competitor = File::open(directory.join("competitor")).expect("competitor");
+		BEFORE_CONTROL_CANDIDATE_DISCARD.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				let candidate = fs::read_dir(directory.join(".gjc-recovery"))
+					.expect("recovery")
+					.next()
+					.expect("candidate")
+					.expect("entry")
+					.path();
+				fs::rename(directory.join("competitor"), candidate).expect("replace candidate");
+			}));
+		});
+		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EOPNOTSUPP)]);
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("atomic_unavailable"));
+		let mut entries = fs::read_dir(recovery).expect("recovery");
+		let candidate = entries.next().expect("candidate").expect("entry").path();
+		let survivor = File::open(candidate).expect("survivor");
+		let expected = regular_identity(&competitor).expect("competitor identity");
+		assert!(regular_identity(&survivor).expect("survivor identity") == expected);
+		assert!(entries.next().is_none());
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+	}
+
+	#[test]
+	fn atomic_control_ambiguous_exchange_preserves_candidate() {
+		let (temporary, root, identity) = control_fixture();
+		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EIO)]);
+		assert_eq!(swap_control(&root, &identity, "counter", b"0002").err(), Some("io_error"));
+		let mut entries = fs::read_dir(temporary.0.join(".gjc-recovery")).expect("recovery");
+		let candidate = entries.next().expect("candidate").expect("entry").path();
+		assert_eq!(fs::read(candidate).expect("preserved candidate"), b"0002");
+		assert!(entries.next().is_none());
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
 	}
 
 	#[test]
