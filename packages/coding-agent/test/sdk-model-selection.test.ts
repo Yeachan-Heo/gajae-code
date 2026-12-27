@@ -3515,7 +3515,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.afterHold).toEqual([]);
 		});
 
-			test("a shared registry waits for a post-commit provider listing before rejecting a saved model", async () => {
+		test("a shared registry waits for a post-commit provider listing before rejecting a saved model", async () => {
 			await seedProviders({ "fixture-commit": OLD });
 			const entered = Promise.withResolvers<void>();
 			const release = Promise.withResolvers<void>();
