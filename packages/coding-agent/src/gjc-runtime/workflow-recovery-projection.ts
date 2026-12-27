@@ -15,9 +15,18 @@
  * thin projection rather than failing.
  */
 import * as crypto from "node:crypto";
-import { constants as nodeFsConstants } from "node:fs";
+import { type BigIntStats, constants as nodeFsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { prompt } from "@gajae-code/utils";
+import indexedReviewRecoveryPrompt from "../prompts/system/ralplan-indexed-review-recovery.md" with { type: "text" };
+import legacyReviewRebindingPrompt from "../prompts/system/ralplan-legacy-review-rebinding.md" with { type: "text" };
+import orphanArchitectReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-architect-recovery.md" with {
+	type: "text",
+};
+import orphanReviewRecoveryPrompt from "../prompts/system/ralplan-orphan-review-recovery.md" with { type: "text" };
+import reviewJoinBlockerPrompt from "../prompts/system/ralplan-review-join-blocker.md" with { type: "text" };
+import reviewRecoveryBlockerPrompt from "../prompts/system/ralplan-review-recovery-blocker.md" with { type: "text" };
 import { modeStatePath, sessionPlansDir } from "./session-layout";
 import { getUltragoalPaths, readProjectedUltragoalPlan, readUltragoalLedger } from "./ultragoal-runtime";
 
@@ -126,26 +135,80 @@ function boundText(value: unknown, maxChars: number): string | undefined {
 	return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars - 1)}…` : trimmed;
 }
 
+/** Whether two stats name the same regular file object. */
+function sameFileObject(left: BigIntStats, right: BigIntStats): boolean {
+	return left.isFile() && right.isFile() && left.dev === right.dev && left.ino === right.ino;
+}
+
+/** Whether two stats bracket one unmodified regular-file incarnation. */
+function sameFileIncarnation(left: BigIntStats, right: BigIntStats): boolean {
+	return (
+		sameFileObject(left, right) &&
+		left.nlink === right.nlink &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs
+	);
+}
+
+function artifactDigest(buffer: Buffer): { text: string; sha256: string } {
+	return {
+		text: buffer.toString("utf8"),
+		sha256: `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`,
+	};
+}
+
+/**
+ * Windows has no `O_NOFOLLOW`, so prove the opened regular file's identity
+ * around the read instead: the pre-open `lstat`, opened descriptor stat, and
+ * post-open `lstat` must name the same file object, and the settled descriptor
+ * must still be that unmodified incarnation before any bytes are trusted.
+ */
+async function readArtifactWithDigestWindows(filePath: string): Promise<{ text: string; sha256: string } | undefined> {
+	let before: BigIntStats;
+	try {
+		before = await fs.lstat(filePath, { bigint: true });
+	} catch {
+		return undefined;
+	}
+	if (before.isSymbolicLink() || !before.isFile()) return undefined;
+	let handle: fs.FileHandle | undefined;
+	try {
+		handle = await fs.open(filePath, nodeFsConstants.O_RDONLY);
+		const opened = await handle.stat({ bigint: true });
+		if (!sameFileObject(before, opened)) return undefined;
+		const afterOpen = await fs.lstat(filePath, { bigint: true }).catch(() => undefined);
+		if (!afterOpen || afterOpen.isSymbolicLink() || !sameFileObject(before, afterOpen)) return undefined;
+		const buffer = await handle.readFile();
+		const settled = await handle.stat({ bigint: true });
+		if (!sameFileIncarnation(opened, settled) || settled.size !== BigInt(buffer.byteLength)) return undefined;
+		const afterRead = await fs.lstat(filePath, { bigint: true }).catch(() => undefined);
+		if (!afterRead || afterRead.isSymbolicLink() || !sameFileObject(opened, afterRead)) return undefined;
+		return artifactDigest(buffer);
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
+}
+
 /**
  * Read an artifact exactly once and derive both its text and its digest from
  * the same bytes. Reading for projection and reopening for hashing lets a
  * concurrent replacement produce a digest over benign bytes while different
  * bytes reach the continuation prompt, so the two must never be split.
- * The handle is opened with `O_NOFOLLOW` and its identity is verified to be a
- * regular file before any bytes are trusted.
+ * The handle is opened with `O_NOFOLLOW` on POSIX and identity-checked around
+ * the open on Windows; its identity is verified to be a regular file before
+ * any bytes are trusted.
  */
 async function readArtifactWithDigest(filePath: string): Promise<{ text: string; sha256: string } | undefined> {
-	if (process.platform === "win32") return undefined;
+	if (process.platform === "win32") return await readArtifactWithDigestWindows(filePath);
 	let handle: fs.FileHandle | undefined;
 	try {
 		handle = await fs.open(filePath, nodeFsConstants.O_RDONLY | nodeFsConstants.O_NOFOLLOW);
 		const stat = await handle.stat();
 		if (!stat.isFile()) return undefined;
 		const buffer = await handle.readFile();
-		return {
-			text: buffer.toString("utf8"),
-			sha256: `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`,
-		};
+		return artifactDigest(buffer);
 	} catch {
 		return undefined;
 	} finally {
@@ -218,6 +281,109 @@ async function isSymlinkFreeDescent(root: string, child: string): Promise<boolea
 	return true;
 }
 
+/** Verify an identifiable base-era indexed review row whose Planner binding predates `planner_receipt`. */
+async function legacyReviewRebindForRow(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	row: RalplanProjectionRow,
+	lane: ReviewLane,
+	planner: ReviewPlannerContext | undefined,
+): Promise<LegacyReviewRebind | undefined> {
+	if (row.planner_receipt !== undefined) return undefined;
+	if (row.stage !== lane || !validReviewStageN(row.stage_n) || !planner) return undefined;
+	if (typeof row.path !== "string" || row.path.trim().length === 0) return undefined;
+	if (typeof row.sha256 !== "string" || row.sha256.trim().length === 0) return undefined;
+	const stageN = row.stage_n;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, row.path, plansRoot);
+	if (!artifactPath) return undefined;
+	const canonicalPath = await resolveRalplanArtifactPath(
+		runDir,
+		`stage-${String(stageN).padStart(2, "0")}-${lane}.md`,
+		plansRoot,
+	);
+	if (!canonicalPath || canonicalPath !== artifactPath) return undefined;
+	const artifact = await readArtifactWithDigest(artifactPath);
+	if (!artifact) return undefined;
+	const recorded = row.sha256.startsWith("sha256:") ? row.sha256 : `sha256:${row.sha256}`;
+	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== artifact.sha256) return undefined;
+	const verdict = extractReviewLaneVerdict(artifact.text, lane);
+	if (!verdict) return undefined;
+	if (lane === "architect" && !extractArchitectRecommendation(artifact.text)) return undefined;
+	if (stateVerdictDisagrees(input, lane, stageN, verdict)) return undefined;
+	return {
+		lane,
+		stageN,
+		artifactPath,
+		sha256: artifact.sha256,
+		verdict,
+		heading: REVIEW_LANE_VERDICT_HEADING[lane],
+	};
+}
+
+async function resolveReviewReceipt(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	row: RalplanProjectionRow,
+	lane: ReviewLane,
+	planner: ReviewPlannerContext | undefined,
+): Promise<ReviewReceiptCheck> {
+	const verified = await verifiedReviewReceipt(runDir, plansRoot, row, lane, planner);
+	if (verified) return { status: "verified", receipt: verified };
+	const legacy = await legacyReviewRebindForRow(input, runDir, plansRoot, row, lane, planner);
+	if (legacy) return { status: "legacy", rebind: legacy };
+	return { status: "invalid" };
+}
+
+function legacyReviewRebindingAction(
+	input: RalplanProjectionInput,
+	rows: readonly RalplanProjectionRow[],
+	checks: readonly ReviewReceiptCheck[],
+): WorkflowRecoveryProjection["nextAction"] | undefined {
+	if (checks.some(check => check.status === "invalid")) return undefined;
+	const receipts = checks.flatMap(check => (check.status === "legacy" ? [check.rebind] : []));
+	if (receipts.length === 0) return undefined;
+	const hasReviewState =
+		input.lastReviewVerdict !== undefined ||
+		input.lastReviewVerdictLane !== undefined ||
+		input.lastReviewVerdictStageN !== undefined;
+	const latestReview = [...rows].reverse().find(row => row.stage === "architect" || row.stage === "critic");
+	if (
+		hasReviewState &&
+		latestReview &&
+		(input.lastReviewVerdictLane !== latestReview.stage || input.lastReviewVerdictStageN !== latestReview.stage_n)
+	) {
+		return undefined;
+	}
+	return {
+		actionClass: "run-plan-review",
+		detail: prompt
+			.render(legacyReviewRebindingPrompt, {
+				sessionId: input.sessionId,
+				runId: input.runId,
+				receipts,
+			})
+			.trim(),
+	};
+}
+
+function stateVerdictDisagreementBlocker(
+	input: RalplanProjectionInput,
+	receipts: readonly { row: RalplanProjectionRow; lane: ReviewLane; receipt: VerifiedReviewReceipt }[],
+): WorkflowRecoveryProjection["nextAction"] | undefined {
+	for (const { row, lane, receipt } of receipts) {
+		if (!validReviewStageN(row.stage_n)) continue;
+		if (stateVerdictDisagrees(input, lane, row.stage_n, receipt.verdict)) {
+			return {
+				actionClass: "awaiting-approval",
+				detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+			};
+		}
+	}
+	return undefined;
+}
+
 async function resolveRalplanArtifactPath(
 	runDir: string,
 	recordedPath: string,
@@ -266,6 +432,7 @@ export interface RalplanFinalProjectionInput {
 interface RalplanProjectionInput extends RalplanFinalProjectionInput {
 	lastReviewVerdict?: string;
 	lastReviewVerdictLane?: string;
+	lastReviewVerdictStageN?: number;
 }
 
 interface RalplanProjectionRow {
@@ -275,6 +442,332 @@ interface RalplanProjectionRow {
 	sha256?: unknown;
 	event?: unknown;
 	planning_stuck?: unknown;
+	planner_receipt?: unknown;
+}
+
+interface ReviewPlannerContext {
+	stage: "planner" | "revision";
+	stageN: number;
+	resolvedPath: string;
+	sha256: string;
+}
+
+const REVIEW_LANE_VERDICT_HEADING = {
+	critic: "Verdict",
+	architect: "Architectural Status",
+} as const;
+
+const REVIEW_LANE_VERDICTS = {
+	critic: ["OKAY", "ITERATE", "REJECT"],
+	architect: ["CLEAR", "WATCH", "BLOCK"],
+} as const;
+
+const ARCHITECT_RECOMMENDATIONS = ["APPROVE", "COMMENT", "REQUEST CHANGES"] as const;
+
+type ReviewLane = keyof typeof REVIEW_LANE_VERDICT_HEADING;
+
+function extractBoundedSectionToken(markdown: string, heading: string, allowed: readonly string[]): string | undefined {
+	const sections = [...markdown.matchAll(/^## ([^\r\n]+)\r?\n\s*([^\r\n]+)/gm)].filter(
+		match => match[1].trim() === heading,
+	);
+	const token = sections[0]?.[2].trim().match(/^(?:\*\*([A-Z][A-Z ]*?)\*\*|`([A-Z][A-Z ]*?)`|([A-Z][A-Z ]*?))\.?$/);
+	const value = (token?.[1] ?? token?.[2] ?? token?.[3])?.trim();
+	if (sections.length !== 1 || !value || !allowed.includes(value)) return undefined;
+	return value;
+}
+
+function extractReviewLaneVerdict(markdown: string, lane: ReviewLane): string | undefined {
+	return extractBoundedSectionToken(markdown, REVIEW_LANE_VERDICT_HEADING[lane], REVIEW_LANE_VERDICTS[lane]);
+}
+
+function extractArchitectRecommendation(markdown: string): string | undefined {
+	return extractBoundedSectionToken(markdown, "Code Review Recommendation", ARCHITECT_RECOMMENDATIONS);
+}
+
+function validReviewStageN(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 999;
+}
+
+function latestPassOpenerIndex(rows: readonly RalplanProjectionRow[]): number {
+	for (let index = rows.length - 1; index >= 0; index--) {
+		if (rows[index]?.stage === "planner" || rows[index]?.stage === "revision") return index;
+	}
+	return -1;
+}
+
+/**
+ * Find the latest review receipt appended in the current planner/revision pass.
+ * Index append order opens a pass; review stage_n may equal the Planner pass
+ * (supported same-pass convention) or be greater in older ledgers, but never
+ * an earlier pass.
+ */
+function findSamePassReviewRow(
+	rows: readonly RalplanProjectionRow[],
+	openerIndex: number,
+	plannerStageN: unknown,
+	lane: ReviewLane,
+): RalplanProjectionRow | undefined {
+	if (openerIndex < 0 || !validReviewStageN(plannerStageN)) return undefined;
+	for (let index = rows.length - 1; index > openerIndex; index--) {
+		const row = rows[index];
+		if (row?.stage !== lane) continue;
+		if (!validReviewStageN(row.stage_n) || row.stage_n < plannerStageN) continue;
+		return row;
+	}
+	return undefined;
+}
+
+interface VerifiedReviewReceipt {
+	verdict: string;
+	recommendation?: string;
+}
+
+interface LegacyReviewRebind {
+	lane: ReviewLane;
+	stageN: number;
+	artifactPath: string;
+	sha256: string;
+	verdict: string;
+	heading: string;
+}
+
+type ReviewReceiptCheck =
+	| { status: "verified"; receipt: VerifiedReviewReceipt }
+	| { status: "legacy"; rebind: LegacyReviewRebind }
+	| { status: "invalid" };
+
+function stateVerdictDisagrees(
+	input: RalplanProjectionInput,
+	lane: ReviewLane,
+	stageN: number,
+	verdict: string,
+): boolean {
+	if (input.lastReviewVerdictLane !== lane) return false;
+	if (input.lastReviewVerdictStageN !== stageN) return false;
+	return typeof input.lastReviewVerdict === "string" && input.lastReviewVerdict !== verdict;
+}
+
+/** Verify an indexed review receipt against its immutable artifact, verdict heading, and reviewed Planner pass. */
+async function verifiedReviewReceipt(
+	runDir: string,
+	plansRoot: string,
+	row: RalplanProjectionRow,
+	lane: ReviewLane,
+	planner: ReviewPlannerContext | undefined,
+): Promise<VerifiedReviewReceipt | undefined> {
+	if (typeof row.path !== "string" || row.path.trim().length === 0) return undefined;
+	if (typeof row.sha256 !== "string" || row.sha256.trim().length === 0) return undefined;
+	const binding = parseReviewPlannerReceipt(row.planner_receipt);
+	if (!binding || !planner) return undefined;
+	if (binding.stage !== planner.stage || binding.stageN !== planner.stageN || binding.sha256 !== planner.sha256) {
+		return undefined;
+	}
+	const bindingPath = await resolveRalplanArtifactPath(runDir, binding.path, plansRoot);
+	if (!bindingPath || bindingPath !== planner.resolvedPath) return undefined;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, row.path, plansRoot);
+	if (!artifactPath) return undefined;
+	const artifact = await readArtifactWithDigest(artifactPath);
+	if (!artifact) return undefined;
+	const recorded = row.sha256.startsWith("sha256:") ? row.sha256 : `sha256:${row.sha256}`;
+	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== artifact.sha256) return undefined;
+	const verdict = extractReviewLaneVerdict(artifact.text, lane);
+	if (!verdict) return undefined;
+	if (lane === "architect") {
+		const recommendation = extractArchitectRecommendation(artifact.text);
+		if (!recommendation) return undefined;
+		return { verdict, recommendation };
+	}
+	return { verdict };
+}
+
+function parseReviewPlannerReceipt(
+	value: unknown,
+): { stage: "planner" | "revision"; stageN: number; path: string; sha256: string } | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (record.stage !== "planner" && record.stage !== "revision") return undefined;
+	if (!validReviewStageN(record.stage_n)) return undefined;
+	if (typeof record.path !== "string" || record.path.trim().length === 0) return undefined;
+	if (typeof record.sha256 !== "string" || record.sha256.trim().length === 0) return undefined;
+	const rawSha = record.sha256.startsWith("sha256:") ? record.sha256.slice(7) : record.sha256;
+	if (!/^[0-9a-f]{64}$/i.test(rawSha)) return undefined;
+	return {
+		stage: record.stage,
+		stageN: record.stage_n,
+		path: record.path,
+		sha256: `sha256:${rawSha.toLowerCase()}`,
+	};
+}
+
+/** Discover the artifact-before-index crash gap before spending another lane pass. */
+async function orphanCriticRecovery(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	rows: RalplanProjectionRow[],
+	plannerReceipt: { stage: "planner" | "revision"; path: string; sha256: string; stageN: unknown },
+): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
+	const blocker: WorkflowRecoveryProjection["nextAction"] = {
+		actionClass: "awaiting-approval",
+		detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+	};
+	let names: string[];
+	try {
+		names = await fs.readdir(runDir);
+	} catch {
+		return blocker;
+	}
+	// An invalid Planner pass must not hide the orphan from the blocker below.
+	const validPlannerPass =
+		typeof plannerReceipt.stageN === "number" &&
+		Number.isInteger(plannerReceipt.stageN) &&
+		plannerReceipt.stageN >= 1 &&
+		plannerReceipt.stageN <= 999;
+	const plannerStages = rows
+		.filter(row => row.stage === "planner" || row.stage === "revision")
+		.map(row => row.stage_n)
+		.filter((stageN): stageN is number => typeof stageN === "number" && Number.isInteger(stageN));
+	const plannerPassStageN = validPlannerPass ? Math.max(plannerReceipt.stageN as number, ...plannerStages) : 0;
+	const candidates = names.filter(name => {
+		const match = /^stage-(\d{2,3})-critic\.md$/.exec(name);
+		if (!match) return false;
+		const stageN = Number(match[1]);
+		return (
+			stageN >= 1 &&
+			stageN <= 999 &&
+			name === `stage-${String(stageN).padStart(2, "0")}-critic.md` &&
+			!rows.some(row => row.stage === "critic" && row.stage_n === stageN) &&
+			(!validPlannerPass || stageN >= plannerPassStageN)
+		);
+	});
+	if (candidates.length === 0) return undefined;
+	if (candidates.length !== 1 || !validPlannerPass) return blocker;
+	const artifactPath = await resolveRalplanArtifactPath(runDir, candidates[0], plansRoot);
+	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
+	if (!artifact || !artifactPath) return blocker;
+	const verdict = extractReviewLaneVerdict(artifact.text, "critic");
+	if (!verdict) return blocker;
+	const stageN = Number(candidates[0].split("-")[1]);
+	const openerIndex = latestPassOpenerIndex(rows);
+	const plannerContext: ReviewPlannerContext | undefined = validPlannerPass
+		? {
+				stage: plannerReceipt.stage,
+				stageN: plannerReceipt.stageN as number,
+				resolvedPath: plannerReceipt.path,
+				sha256: plannerReceipt.sha256,
+			}
+		: undefined;
+	const verifiedSiblingReceipts = new Map<number, { verdict: string; recommendation?: string } | undefined>();
+	const verifiedSamePassArchitectSibling = async (rowIndex: number) => {
+		if (rowIndex <= openerIndex) return undefined;
+		const row = rows[rowIndex];
+		if (row?.stage !== "architect" || !validReviewStageN(row.stage_n)) return undefined;
+		if (verifiedSiblingReceipts.has(rowIndex)) return verifiedSiblingReceipts.get(rowIndex);
+		const receipt = await verifiedReviewReceipt(runDir, plansRoot, row, "architect", plannerContext);
+		verifiedSiblingReceipts.set(rowIndex, receipt);
+		return receipt;
+	};
+	// A lower-stage same-pass receipt is safe to replay only while every newer
+	// indexed stage is a verified Architect sibling from the same Planner pass.
+	// A newer same-lane row, newer pass, or unverifiable sibling must fail closed.
+	for (const [rowIndex, row] of rows.entries()) {
+		if (typeof row.stage_n !== "number" || row.stage_n <= stageN) continue;
+		if (!(await verifiedSamePassArchitectSibling(rowIndex))) return blocker;
+	}
+	// A newer persisted verdict may only come from that verified same-pass sibling;
+	// replay must not rewind a newer same-lane or newer-pass routing projection.
+	if (typeof input.lastReviewVerdictStageN === "number" && input.lastReviewVerdictStageN > stageN) {
+		if (input.lastReviewVerdictLane !== "architect") return blocker;
+		const persistedRowIndex = rows.findLastIndex(
+			row => row.stage === "architect" && row.stage_n === input.lastReviewVerdictStageN,
+		);
+		const receipt = persistedRowIndex < 0 ? undefined : await verifiedSamePassArchitectSibling(persistedRowIndex);
+		if (!receipt) return blocker;
+		if (typeof input.lastReviewVerdict === "string" && input.lastReviewVerdict !== receipt.verdict) return blocker;
+	}
+	return {
+		actionClass: "run-plan-review",
+		detail: prompt
+			.render(orphanReviewRecoveryPrompt, {
+				plannerPath: plannerReceipt.path,
+				plannerSha256: plannerReceipt.sha256,
+				plannerStageN: plannerReceipt.stageN,
+				distinctPlannerStageN: plannerReceipt.stageN !== stageN,
+				artifactPath,
+				sha256: artifact.sha256,
+				runId: input.runId,
+				sessionId: input.sessionId,
+				stageN,
+				verdict,
+			})
+			.trim(),
+	};
+}
+
+/**
+ * Discover a durable same-pass Architect artifact whose index append was
+ * interrupted before a Critic OKAY receipt was indexed. Valid artifacts project
+ * exact replay; absent or unverifiable ones stay with the join blocker.
+ */
+async function orphanArchitectRecovery(
+	input: RalplanProjectionInput,
+	runDir: string,
+	plansRoot: string,
+	rows: RalplanProjectionRow[],
+	plannerReceipt: { path: string; sha256: string; stageN: unknown },
+	criticStageN: unknown,
+): Promise<WorkflowRecoveryProjection["nextAction"] | undefined> {
+	const validStageN = (value: unknown): value is number =>
+		typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 999;
+	const plannerStageN = plannerReceipt.stageN;
+	const criticPassStageN = criticStageN;
+	if (!validStageN(plannerStageN) || !validStageN(criticPassStageN) || criticPassStageN < plannerStageN) {
+		return undefined;
+	}
+	let names: string[];
+	try {
+		names = await fs.readdir(runDir);
+	} catch {
+		return undefined;
+	}
+	const candidates = names.filter(name => {
+		const match = /^stage-(\d{2,3})-architect\.md$/.exec(name);
+		if (!match) return false;
+		const stageN = Number(match[1]);
+		return (
+			validStageN(stageN) &&
+			name === `stage-${String(stageN).padStart(2, "0")}-architect.md` &&
+			stageN >= plannerStageN &&
+			stageN <= criticPassStageN &&
+			!rows.some(row => row.stage === "architect" && row.stage_n === stageN)
+		);
+	});
+	if (candidates.length !== 1) return undefined;
+	const artifactName = candidates[0]!;
+	const stageN = Number(artifactName.split("-")[1]);
+	const artifactPath = await resolveRalplanArtifactPath(runDir, artifactName, plansRoot);
+	const artifact = artifactPath ? await readArtifactWithDigest(artifactPath) : undefined;
+	if (!artifact || !artifactPath) return undefined;
+	const verdict = extractReviewLaneVerdict(artifact.text, "architect");
+	const recommendation = extractArchitectRecommendation(artifact.text);
+	if (!verdict || !recommendation) return undefined;
+	return {
+		actionClass: "run-plan-review",
+		detail: prompt
+			.render(orphanArchitectReviewRecoveryPrompt, {
+				plannerPath: plannerReceipt.path,
+				plannerSha256: plannerReceipt.sha256,
+				plannerStageN,
+				distinctPlannerStageN: plannerStageN !== stageN,
+				artifactPath,
+				sha256: artifact.sha256,
+				runId: input.runId,
+				sessionId: input.sessionId,
+				stageN,
+				verdict,
+			})
+			.trim(),
+	};
 }
 
 /**
@@ -343,17 +836,196 @@ async function projectRalplanRunInternal(
 	if (!/^sha256:[0-9a-f]{64}$/.test(recorded) || recorded !== sha256) return undefined;
 	const stage = typeof artifactRow.stage === "string" ? artifactRow.stage : "unknown";
 	const latestStage = typeof rows.at(-1)?.stage === "string" ? rows.at(-1)?.stage : undefined;
+	const plannerStage =
+		artifactRow.stage === "planner" || artifactRow.stage === "revision" ? artifactRow.stage : undefined;
+	const plannerStageN = plannerStage ? artifactRow.stage_n : undefined;
+	const plannerContext: ReviewPlannerContext | undefined =
+		plannerStage && validReviewStageN(plannerStageN)
+			? { stage: plannerStage, stageN: plannerStageN, resolvedPath: artifactPath, sha256 }
+			: undefined;
+	const openerIndex = latestPassOpenerIndex(rows);
 	const planningStuck = rows.some(row => row.event === "planning_stuck" && row.planning_stuck === true);
+	const orphanRecovery =
+		!planningStuck && stage !== "final"
+			? await orphanCriticRecovery(input, runDir, plansRoot, rows, {
+					stage: plannerStage ?? "planner",
+					path: artifactPath,
+					sha256,
+					stageN: artifactRow.stage_n,
+				})
+			: undefined;
 	let nextAction: WorkflowRecoveryProjection["nextAction"];
 	if (planningStuck) {
 		nextAction = { actionClass: "awaiting-approval", detail: "planning-stuck" };
 	} else if (stage === "final") {
 		nextAction = { actionClass: "awaiting-approval" };
+	} else if (orphanRecovery) {
+		nextAction = orphanRecovery;
 	} else if (latestStage === "critic") {
-		nextAction =
-			input.lastReviewVerdictLane === "critic" && input.lastReviewVerdict === "OKAY"
-				? { actionClass: "reconcile-intent" }
-				: { actionClass: "revise-plan" };
+		const latestRow = rows.at(-1);
+		const criticStageN = latestRow?.stage_n;
+		const currentVerdict =
+			input.lastReviewVerdictLane === "critic" &&
+			Number.isInteger(input.lastReviewVerdictStageN) &&
+			input.lastReviewVerdictStageN === criticStageN;
+		const criticRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "critic");
+		const architectRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "architect");
+		const persistedArchitectStageN =
+			input.lastReviewVerdictLane === "architect" && validReviewStageN(input.lastReviewVerdictStageN)
+				? input.lastReviewVerdictStageN
+				: undefined;
+		// A replayed lower/equal-stage Critic row is appended after a newer same-pass
+		// Architect verdict, which the runtime intentionally preserves. Derive the
+		// join from both verified receipts instead of requiring Critic to overwrite it.
+		const replayedCriticUnderNewerSibling =
+			!currentVerdict &&
+			latestRow !== undefined &&
+			criticRow === latestRow &&
+			validReviewStageN(criticRow.stage_n) &&
+			architectRow !== undefined &&
+			validReviewStageN(architectRow.stage_n) &&
+			architectRow.stage_n >= criticRow.stage_n &&
+			persistedArchitectStageN === architectRow.stage_n;
+		if (replayedCriticUnderNewerSibling) {
+			const [criticCheck, architectCheck] = await Promise.all([
+				resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext),
+				resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext),
+			]);
+			if (criticCheck.status !== "verified" || architectCheck.status !== "verified") {
+				nextAction = legacyReviewRebindingAction(input, rows, [criticCheck, architectCheck]) ?? {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+				};
+			} else if (criticCheck.receipt.verdict !== "OKAY") {
+				nextAction = { actionClass: "revise-plan" };
+			} else {
+				const disagreement = stateVerdictDisagreementBlocker(input, [
+					{ row: criticRow, lane: "critic", receipt: criticCheck.receipt },
+					{ row: architectRow, lane: "architect", receipt: architectCheck.receipt },
+				]);
+				nextAction =
+					disagreement ??
+					(architectCheck.receipt.verdict === "CLEAR" && architectCheck.receipt.recommendation === "APPROVE"
+						? { actionClass: "reconcile-intent" }
+						: { actionClass: "revise-plan" });
+			}
+		} else if (!currentVerdict || !["OKAY", "ITERATE", "REJECT"].includes(input.lastReviewVerdict ?? "")) {
+			nextAction = {
+				actionClass: "run-plan-review",
+				detail: prompt.render(indexedReviewRecoveryPrompt).trim(),
+			};
+		} else if (input.lastReviewVerdict === "OKAY") {
+			if (architectRow) {
+				const [criticCheck, architectCheck] = await Promise.all([
+					criticRow
+						? resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext)
+						: Promise.resolve<ReviewReceiptCheck>({ status: "invalid" }),
+					resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext),
+				]);
+				if (criticCheck.status !== "verified" || architectCheck.status !== "verified") {
+					nextAction = legacyReviewRebindingAction(input, rows, [criticCheck, architectCheck]) ?? {
+						actionClass: "awaiting-approval",
+						detail: prompt.render(reviewJoinBlockerPrompt).trim(),
+					};
+				} else if (criticCheck.receipt.verdict !== "OKAY") {
+					nextAction = { actionClass: "revise-plan" };
+				} else {
+					const disagreement = criticRow
+						? stateVerdictDisagreementBlocker(input, [
+								{ row: criticRow, lane: "critic", receipt: criticCheck.receipt },
+								{ row: architectRow, lane: "architect", receipt: architectCheck.receipt },
+							])
+						: undefined;
+					nextAction =
+						disagreement ??
+						(architectCheck.receipt.verdict === "CLEAR" && architectCheck.receipt.recommendation === "APPROVE"
+							? { actionClass: "reconcile-intent" }
+							: { actionClass: "revise-plan" });
+				}
+			} else {
+				const architectRecovery = await orphanArchitectRecovery(
+					input,
+					runDir,
+					plansRoot,
+					rows,
+					{
+						path: artifactPath,
+						sha256,
+						stageN: plannerStageN,
+					},
+					criticStageN,
+				);
+				nextAction = architectRecovery ?? {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewJoinBlockerPrompt).trim(),
+				};
+			}
+		} else {
+			const criticCheck = criticRow
+				? await resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext)
+				: ({ status: "invalid" } as const);
+			if (criticCheck.status === "verified") {
+				const disagreement =
+					criticRow && validReviewStageN(criticRow.stage_n)
+						? stateVerdictDisagrees(input, "critic", criticRow.stage_n, criticCheck.receipt.verdict)
+						: false;
+				nextAction =
+					criticCheck.receipt.verdict === "OKAY" || disagreement
+						? {
+								actionClass: "awaiting-approval",
+								detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+							}
+						: { actionClass: "revise-plan" };
+			} else if (criticCheck.status === "legacy") {
+				const architectCheck = architectRow
+					? await resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext)
+					: undefined;
+				nextAction = legacyReviewRebindingAction(
+					input,
+					rows,
+					architectCheck ? [criticCheck, architectCheck] : [criticCheck],
+				) ?? {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+				};
+			} else {
+				nextAction = criticRow
+					? {
+							actionClass: "awaiting-approval",
+							detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+						}
+					: { actionClass: "revise-plan" };
+			}
+		}
+	} else if (latestStage === "architect") {
+		const criticRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "critic");
+		const architectRow = findSamePassReviewRow(rows, openerIndex, plannerStageN, "architect");
+		if (criticRow && architectRow) {
+			const [criticCheck, architectCheck] = await Promise.all([
+				resolveReviewReceipt(input, runDir, plansRoot, criticRow, "critic", plannerContext),
+				resolveReviewReceipt(input, runDir, plansRoot, architectRow, "architect", plannerContext),
+			]);
+			if (criticCheck.status !== "verified" || architectCheck.status !== "verified") {
+				nextAction = legacyReviewRebindingAction(input, rows, [criticCheck, architectCheck]) ?? {
+					actionClass: "awaiting-approval",
+					detail: prompt.render(reviewRecoveryBlockerPrompt).trim(),
+				};
+			} else if (criticCheck.receipt.verdict !== "OKAY") {
+				nextAction = { actionClass: "revise-plan" };
+			} else {
+				const disagreement = stateVerdictDisagreementBlocker(input, [
+					{ row: criticRow, lane: "critic", receipt: criticCheck.receipt },
+					{ row: architectRow, lane: "architect", receipt: architectCheck.receipt },
+				]);
+				nextAction =
+					disagreement ??
+					(architectCheck.receipt.verdict === "CLEAR" && architectCheck.receipt.recommendation === "APPROVE"
+						? { actionClass: "reconcile-intent" }
+						: { actionClass: "revise-plan" });
+			}
+		} else {
+			nextAction = { actionClass: "run-plan-review" };
+		}
 	} else if (latestStage === "planner" || latestStage === "revision") {
 		// The manifest requires planner -> intent before Architect/Critic consensus.
 		// Resuming straight to review here would spend the expensive consensus lanes
@@ -424,6 +1096,7 @@ export async function projectLatestRalplanRun(input: {
 			ralplan_generation?: unknown;
 			last_review_verdict?: unknown;
 			last_review_verdict_lane?: unknown;
+			last_review_verdict_stage_n?: unknown;
 		};
 		try {
 			state = JSON.parse(stateText) as typeof state;
@@ -439,6 +1112,8 @@ export async function projectLatestRalplanRun(input: {
 				lastReviewVerdict: typeof state.last_review_verdict === "string" ? state.last_review_verdict : undefined,
 				lastReviewVerdictLane:
 					typeof state.last_review_verdict_lane === "string" ? state.last_review_verdict_lane : undefined,
+				lastReviewVerdictStageN:
+					typeof state.last_review_verdict_stage_n === "number" ? state.last_review_verdict_stage_n : undefined,
 			});
 		}
 		if (state.ralplan_generation !== undefined) return undefined;

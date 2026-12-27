@@ -43,10 +43,10 @@ describe("provider auth catalog", () => {
 		expect(getProviderAuthDescriptor("openai-codex-device").desktopHidden).toBe(true);
 	});
 
-	it("keeps the Google AI Ultra sign-in out of the desktop app, which has no approved client for it", () => {
+	it("offers Google AI Ultra browser sign-in in the desktop app using the built-in approved client", () => {
 		const ultra = getProviderAuthDescriptor("google-ai-ultra");
 		expect(ultra.methods.signIn?.kind).toBe("browser");
-		expect(ultra.desktopHidden).toBe(true);
+		expect(ultra.desktopHidden).toBeUndefined();
 	});
 
 	it("marks a stored key as replacing sign-ins only where sign-in stores OAuth accounts", () => {

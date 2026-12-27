@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
@@ -24,7 +24,16 @@ type PinnedCommitRecovery = {
 	depth: number;
 };
 
-const temp = () => fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-sdk-rollback-"));
+const tempRoots: string[] = [];
+const temp = async () => {
+	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-sdk-rollback-"));
+	tempRoots.push(root);
+	return root;
+};
+
+afterEach(async () => {
+	for (const root of tempRoots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+});
 
 async function command(
 	argv: string[],

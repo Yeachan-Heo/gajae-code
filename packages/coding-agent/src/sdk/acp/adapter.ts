@@ -4,6 +4,7 @@ import { MAX_IMAGE_INPUT_BYTES, MAX_PROMPT_IMAGE_CHUNK_BYTES } from "../../utils
 import { lifecycleRequestTimeoutMs } from "../broker/startup-budget";
 import {
 	DEFAULT_SDK_REQUEST_TIMEOUT_MS,
+	isTypedConnectionFailureCode,
 	type SdkClient,
 	SdkClientError,
 	type SdkDispatchContext,
@@ -68,6 +69,7 @@ function preservePromptFailureMetadata(target: Error, source: JsonObject | undef
 	const providerCode = source.providerCode ?? object(source.transportFailure)?.providerCode;
 	if (providerCode !== undefined) Object.assign(target, { providerCode });
 	if (source.phase !== undefined) Object.assign(target, { phase: source.phase });
+	if (source.admitted === false) Object.assign(target, { admitted: false });
 }
 
 function providerErrorCode(error: unknown): string | undefined {
@@ -103,10 +105,12 @@ export interface AcpSdkAdapterOptions {
 
 export class AcpSdkAdapterError extends Error {
 	readonly code: string;
-	constructor(code: string, message = code) {
+	readonly admitted?: false;
+	constructor(code: string, message = code, admitted?: false) {
 		super(message);
 		this.name = "AcpSdkAdapterError";
 		this.code = code;
+		if (admitted === false) this.admitted = false;
 	}
 }
 
@@ -184,7 +188,7 @@ export function acpMcpLaunchFailure(error: unknown, mcpServers: SessionLifecycle
 		(error instanceof SdkClientError &&
 			error.transport === true &&
 			code !== undefined &&
-			ACP_MCP_PRESERVED_TRANSPORT_CODES.has(code))
+			(ACP_MCP_PRESERVED_TRANSPORT_CODES.has(code) || isTypedConnectionFailureCode(code)))
 	)
 		return error;
 	const names = mcpServers
@@ -633,6 +637,7 @@ export class AcpSdkAdapter {
 			const adapterError = new AcpSdkAdapterError(
 				typeof error?.code === "string" ? error.code : "request_failed",
 				typeof error?.message === "string" ? error.message : "SDK session request failed.",
+				error?.admitted === false ? false : undefined,
 			);
 			// Prompt failures may carry the bounded classifier computed by the host. Keep
 			// those fields on the adapter error so the ACP boundary can project them instead

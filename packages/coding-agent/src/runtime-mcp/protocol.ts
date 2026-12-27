@@ -28,12 +28,6 @@ import { isRecord } from "@gajae-code/utils";
 /** The modern (stateless) protocol revision implemented by this client. */
 export const MCP_PROTOCOL_VERSION_2026_07_28 = "2026-07-28";
 
-/** Legacy (initialize handshake) revision this client speaks for compatibility. */
-export const MCP_PROTOCOL_VERSION_LEGACY = "2025-03-26";
-
-/** Modern-era revisions this client can speak, most preferred first. */
-export const MCP_MODERN_PROTOCOL_VERSIONS: readonly string[] = [MCP_PROTOCOL_VERSION_2026_07_28];
-
 /** Protocol generation: modern = per-request metadata (2026-07-28+), legacy = initialize handshake. */
 export type MCPProtocolEra = "modern" | "legacy";
 
@@ -74,8 +68,6 @@ export const MCP_ERROR_MISSING_REQUIRED_CLIENT_CAPABILITY = -32021;
 export const MCP_ERROR_UNSUPPORTED_PROTOCOL_VERSION = -32022;
 /** Standard JSON-RPC method-not-found (modern servers pair it with HTTP 404). */
 export const JSONRPC_ERROR_METHOD_NOT_FOUND = -32601;
-/** Standard JSON-RPC invalid-params (modern servers reject missing `_meta` with it). */
-export const JSONRPC_ERROR_INVALID_PARAMS = -32602;
 
 // =============================================================================
 // Per-request `_meta` (modern era)
@@ -84,7 +76,6 @@ export const JSONRPC_ERROR_INVALID_PARAMS = -32602;
 export const MCP_META_PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion";
 export const MCP_META_CLIENT_INFO = "io.modelcontextprotocol/clientInfo";
 export const MCP_META_CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities";
-export const MCP_META_SERVER_INFO = "io.modelcontextprotocol/serverInfo";
 
 /** Client identity advertised in modern per-request `_meta`. */
 export interface MCPModernClientContext {

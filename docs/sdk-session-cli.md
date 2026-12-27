@@ -90,6 +90,17 @@ gjc sdk model resolve --profile codex-eco --agent-dir ~/.gjc/agent --json
 gjc sdk model resolve openai/gpt-4o --profile codex-eco --json
 ```
 
+The same sessionless operation is exported from `@gajae-code/coding-agent/sdk`
+(and the package root) as `resolveModelSelectorPreflight(input)` with
+`MODEL_SELECTOR_PREFLIGHT_API_VERSION`. Pass `selector`, `profile`, `agentDir`,
+`cwd`, and an optional `AbortSignal`. It returns the same credential-free
+`resolved`, `unverified`, and `rejected` decisions, evidence fields, static
+`availability`, and stable rejection codes (`unknown_selector`, `unknown_profile`,
+`invalid_request`). Cancellation returns `status: "unverified"` with
+`reason: "cancelled"`. It shares the CLI's bounded cache snapshot and read-only
+registry/settings reads and never creates a session, broker, credential store
+entry, or journal, opens credentials, refreshes tokens, or contacts providers.
+
 ## Prompt revision payloads
 
 Use `gjc sdk session raw global --op session.revise --idempotency-key <key> --json-input '<payload>'` through the existing Broker lifecycle route. Edit payloads contain `sessionId`, `entryId`, optional `action:"edit"`, and `body` and/or canonical `images`. Image-only edits normalize the body to an empty string and still require native image decoding/validation. To select a retained answered sibling without provider work, send exactly `{"sessionId":"...","entryId":"...","action":"select"}`; body, images and unknown fields are rejected. No direct per-session revision control is admitted.

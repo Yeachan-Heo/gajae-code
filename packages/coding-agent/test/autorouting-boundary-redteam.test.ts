@@ -213,6 +213,50 @@ async function tree(root: string): Promise<string[]> {
 	return output;
 }
 
+async function issuedTranscriptId(file: string): Promise<string> {
+	const stat = await fs.lstat(file, { bigint: true });
+	expect(stat.isFile()).toBe(true);
+	return `${stat.dev}:${stat.ino}`;
+}
+
+async function unretiredStaging(root: string, issued: ReadonlySet<string>): Promise<string[]> {
+	const staging = path.join(root, ".staging");
+	const remaining: string[] = [];
+	const quarantine = new RegExp(
+		`^\\.gjc-remove-${process.pid}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
+	);
+	for (const name of await tree(staging)) {
+		if (!quarantine.test(name)) {
+			remaining.push(name);
+			continue;
+		}
+		const file = await fs.lstat(path.join(staging, name), { bigint: true });
+		expect(file.isFile()).toBe(true);
+		expect(issued.has(`${file.dev}:${file.ino}`)).toBe(true);
+		expect(file).toMatchObject({ size: 0n, nlink: 1n });
+	}
+	return remaining;
+}
+
+it("does not exempt nested or malformed quarantine names even for the issued inode", async () => {
+	const root = await mkdtemp(path.join(tmpdir(), "autorouting-quarantine-"));
+	try {
+		const staging = path.join(root, ".staging");
+		const name = `.gjc-remove-${process.pid}-${crypto.randomUUID()}`;
+		await mkdir(path.join(staging, name), { recursive: true });
+		const nested = path.join(name, "nested.jsonl");
+		const file = path.join(staging, nested);
+		await writeFile(file, "");
+		const issued = new Set([await issuedTranscriptId(file)]);
+		expect(await unretiredStaging(root, issued)).toEqual([nested]);
+		const malformed = `.gjc-remove-${process.pid}-other`;
+		await fs.rename(file, path.join(staging, malformed));
+		expect(await unretiredStaging(root, issued)).toEqual([malformed]);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 async function fileBytes(filePath: string): Promise<string | null> {
 	try {
 		return (await readFile(filePath)).toString("base64");
@@ -945,6 +989,8 @@ describe("autorouting boundary red-team: routing evidence, retries, and residue"
 			adjacentNumber: "10",
 			decimal: "0.5",
 		});
+		await failed.flush();
+		const issued = new Set([await issuedTranscriptId(failed.getSessionFile()!)]);
 		const failedBeforeDiscard = {
 			final: await fileBytes(finalPath),
 			staging: await tree(path.join(root, ".staging")),
@@ -954,7 +1000,7 @@ describe("autorouting boundary red-team: routing evidence, retries, and residue"
 		await failed.discardStaged();
 		const failedAfterDiscard = {
 			final: await fileBytes(finalPath),
-			staging: await tree(path.join(root, ".staging")),
+			staging: await unretiredStaging(root, issued),
 			breadcrumb: await terminalBreadcrumbBytes(),
 		};
 		const accepted = await SessionManager.openStaged(finalPath, undefined, "attempt-accepted");
@@ -1698,7 +1744,9 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 			nested: { first: first, second: second, adjacent: `${first}${second}` },
 			decimal: "0.5",
 		});
-		await manager.commitStaged({ deferArtifactFinalize: true });
+		const committing = manager.commitStaged({ deferArtifactFinalize: true });
+		await expect(manager.commitStaged()).rejects.toThrow("staged_commit_in_progress");
+		await committing;
 		const publishedText = await Bun.file(finalPath).text();
 		const publishedTree = await tree(parentDir);
 		await manager.rollbackCommittedStaged();
@@ -1711,7 +1759,7 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 		const hookParent = new ArtifactManager(path.join(hookRoot, "parent"));
 		await hookParent.save("sibling", "tool");
 		const hookParentBefore = await tree(hookParent.dir);
-		const hookStaging = hookParent.createAttemptStaging("before-hook");
+		const hookStaging = await hookParent.createAttemptStaging("before-hook");
 		await hookStaging.save("candidate", "tool");
 		const hookBefore = await tree(hookParent.dir);
 		let hookError = "";
@@ -1766,10 +1814,11 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 			publishedText.includes('"decimal":"0.5"') &&
 			publishedText.includes(`"id":"${first}"`) &&
 			rolledBack.final === null &&
-			JSON.stringify(rolledBack.parentTree) === JSON.stringify([".artifact-id-0", "0.tool.log"]) &&
+			JSON.stringify(rolledBack.parentTree) ===
+				JSON.stringify([".artifact-id-0", ".artifact-id-1", ".artifact-id-2", "0.tool.log"]) &&
 			rolledBack.stagingTree.length === 0 &&
 			hookError === "before-publish-injected" &&
-			JSON.stringify(hookParentBefore) === JSON.stringify(hookAfter) &&
+			JSON.stringify([...hookParentBefore, ".artifact-id-1"].sort()) === JSON.stringify(hookAfter) &&
 			bytes(beforeFinalize.final) === bytes(afterFinalize.final) &&
 			JSON.stringify(beforeFinalize.tree) === JSON.stringify(afterFinalize.tree);
 		record(
@@ -2403,13 +2452,20 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 		vi.spyOn(modelRegistry, "getAll").mockReturnValue(models);
 		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(models);
 		vi.spyOn(modelRegistry, "getApiKey").mockImplementation(async () => "key");
+		const issued = new Set<string>();
 		const transientFailure = Object.assign(new Error("normal transient durable failure"), { transient: true });
 		const originalCreate = sdkModule.createAgentSession;
 		let createCalls = 0;
 		const createErrors: string[] = [];
 		const createSpy = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
 			createCalls++;
-			if (createCalls === 2) throw transientFailure;
+			if (createCalls === 2) {
+				const staging = path.join(root, ".staging");
+				const names = (await readdir(staging)).filter(name => name.endsWith(".jsonl"));
+				expect(names).toHaveLength(1);
+				issued.add(await issuedTranscriptId(path.join(staging, names[0]!)));
+				throw transientFailure;
+			}
 			try {
 				const result = await originalCreate(options);
 				vi.spyOn(result.session, "prompt").mockImplementation(async (_message, promptOptions) => {
@@ -2435,7 +2491,7 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 		let stagingTree: string[] = [];
 		let finalExists = false;
 		try {
-			result = await runSubprocess({
+			const options: Parameters<typeof runSubprocess>[0] = {
 				cwd: root,
 				agent: taskAgent,
 				task: "gen4 successful discard",
@@ -2456,8 +2512,29 @@ describe("autorouting boundary red-team generation 4 delta re-attacks", () => {
 					substitutions: [],
 				},
 				sessionFile: finalPath,
-			});
-			stagingTree = await tree(path.join(root, ".staging"));
+			};
+			// Fail artifact cleanup alone: the transcript is gone, but this attempt still owns its root.
+			let orphan = "";
+			const discard = vi
+				.spyOn(ArtifactManager.prototype, "discardAttemptStaging")
+				.mockImplementationOnce(async function (this: ArtifactManager) {
+					orphan = path.join(this.dir, "prior.log");
+					await writeFile(orphan, "prior attempt");
+					throw new Error("artifact cleanup failed");
+				});
+			try {
+				const failed = await runSubprocess(options);
+				expect(failed.routing?.terminal).toBe("preflight_exhausted");
+				expect(createCalls).toBe(2);
+				expect(await unretiredStaging(root, issued)).toEqual([]);
+				expect(await readFile(orphan, "utf8")).toBe("prior attempt");
+			} finally {
+				discard.mockRestore();
+			}
+			createCalls = 0;
+			result = await runSubprocess(options);
+			expect(await readFile(orphan, "utf8")).toBe("prior attempt");
+			stagingTree = await unretiredStaging(root, issued);
 			finalExists = await fileBytes(finalPath).then(value => value !== null);
 		} finally {
 			createSpy.mockRestore();
@@ -3144,7 +3221,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		const parentDir = path.join(root, "parent");
 		const parent = new ArtifactManager(new ManagedSessionDescendantStore(managedDirectoryRoot(root), parentDir));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("gen8-publication-retire");
+		const staged = await parent.createAttemptStaging("gen8-publication-retire");
 		await staged.save("first", "tool");
 		await staged.save("second", "tool");
 		const parentStore = parent.getManagedStore();
@@ -3154,6 +3231,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		let publishCalls = 0;
 		const realPublish = parentStore.publishNoReplace.bind(parentStore);
 		const publishSpy = vi.spyOn(parentStore, "publishNoReplace").mockImplementation(async (filename, bytes) => {
+			if (filename.startsWith(".artifact-id-")) return realPublish(filename, bytes);
 			publishCalls++;
 			if (publishCalls === 2) throw publicationError;
 			await realPublish(filename, bytes);
@@ -3237,12 +3315,12 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		await rm(root, { recursive: true, force: true });
 	});
 
-	it("CLEAN rollbackLastAttemptCommit retires failed removals while a successful rollback still rewinds the tail", async () => {
+	it("CLEAN rollbackLastAttemptCommit keeps IDs claimed after both failed and successful removals", async () => {
 		const root = await fs.realpath(await mkdtemp(path.join(tmpdir(), "autorouting-gen8-rollback-retire-")));
 		const parentDir = path.join(root, "parent");
 		const parent = new ArtifactManager(new ManagedSessionDescendantStore(managedDirectoryRoot(root), parentDir));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("gen8-rollback-retire");
+		const staged = await parent.createAttemptStaging("gen8-rollback-retire");
 		await staged.save("first", "tool");
 		await staged.save("second", "tool");
 		const nativeResults: native.RecoveryFsRetainedCleanupResult[] = [];
@@ -3273,7 +3351,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		});
 		let rollbackFailure: unknown;
 		try {
-			await parent.rollbackLastAttemptCommit("gen8-rollback-retire");
+			await parent.rollbackLastAttemptCommit(staged);
 		} catch (error) {
 			rollbackFailure = error;
 		} finally {
@@ -3287,7 +3365,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			new ManagedSessionDescendantStore(managedDirectoryRoot(successRoot), successDir),
 		);
 		await successParent.save("sibling", "tool");
-		const successStaged = successParent.createAttemptStaging("gen8-rollback-success");
+		const successStaged = await successParent.createAttemptStaging("gen8-rollback-success");
 		await successStaged.save("candidate", "tool");
 		const successNativeResults: native.RecoveryFsRetainedCleanupResult[] = [];
 		const successNativeRemoveSpy = vi
@@ -3307,8 +3385,8 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			expect(successNativeResults).toHaveLength(1);
 			expect(successNativeResults[0]).toMatchObject({ ok: false, code: "cleanup_pending" });
 		}
-		await successParent.rollbackLastAttemptCommit("gen8-rollback-success");
-		const rewoundId = successParent.allocateId();
+		await successParent.rollbackLastAttemptCommit(successStaged);
+		const afterRollbackId = successParent.allocateId();
 		const successPublishedId = successMapping.get("0") ?? "missing";
 		const observed = {
 			mapping: [...mapping.entries()],
@@ -3323,7 +3401,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			},
 			nextIds,
 			successMapping: [...successMapping.entries()],
-			rewoundId,
+			afterRollbackId,
 			successPublishedId,
 			successPublishedStillExists: await successParent.exists(successPublishedId),
 		};
@@ -3336,15 +3414,15 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			observed.leakedIds.two &&
 			JSON.stringify(nextIds) === JSON.stringify([3, 4]) &&
 			successMapping.get("0") === "1" &&
-			rewoundId === 1 &&
+			afterRollbackId === 2 &&
 			!observed.successPublishedStillExists;
 		record(
-			"gen8-rollback-last-attempt-retirement-and-tail-rewind",
+			"gen8-rollback-last-attempt-permanent-claims",
 			"AC13",
 			rootCommand,
 			observed,
 			pass,
-			"rollbackLastAttemptCommit failed to retire the reserved block, reused leaked IDs, or stopped rewinding a fully successful tail rollback.",
+			"rollbackLastAttemptCommit failed to report leaked files or reused IDs after rollback.",
 		);
 		expect(pass).toBe(true);
 		await rm(root, { recursive: true, force: true });

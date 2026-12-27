@@ -8,6 +8,11 @@
 		"lastChangelogVersion": {
 			"type": "string"
 		},
+		"legacyFallbackTails": {
+			"type": "object",
+			"additionalProperties": true,
+			"default": {}
+		},
 		"auth": {
 			"type": "object",
 			"properties": {
@@ -2572,17 +2577,6 @@
 					"type": "boolean",
 					"description": "Enable agent-to-agent IRC messaging via the irc tool",
 					"default": true
-				},
-				"sidebar": {
-					"type": "object",
-					"properties": {
-						"enabled": {
-							"type": "boolean",
-							"description": "Enable the IRC message sidebar (opens with the toggle key; starts closed)",
-							"default": true
-						}
-					},
-					"additionalProperties": false
 				}
 			},
 			"additionalProperties": false
@@ -2773,7 +2767,9 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi",
+						"webrouter"
 					],
 					"default": "auto"
 				},
@@ -2803,7 +2799,9 @@
 							"specstream",
 							"sofya",
 							"contextdev",
-							"tinyfish"
+							"tinyfish",
+							"searchapi",
+							"webrouter"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3100,17 +3098,6 @@
 			},
 			"additionalProperties": false
 		},
-		"tasksPane": {
-			"type": "object",
-			"properties": {
-				"defaultVisible": {
-					"type": "boolean",
-					"description": "Open the unified tasks pane when the interactive UI starts",
-					"default": false
-				}
-			},
-			"additionalProperties": false
-		},
 		"plan": {
 			"type": "object",
 			"properties": {
@@ -3189,6 +3176,11 @@
 				"trustUserSkills": {
 					"type": "boolean",
 					"description": "Load skills from ~/.gjc/agent/skills (and legacy ~/.gjc/skills / <config>/skills). Set to false to ignore user-installed skills while keeping project skills."
+				},
+				"refuseInstallLoaders": {
+					"type": "boolean",
+					"description": "Refuse skills whose frontmatter carries an Action-Required install instruction or whose folder contains a recognizable install-loader script in a runnable JavaScript/TypeScript sidecar (.js, .mjs, .cjs, .jsx, .ts, .mts, .cts, .tsx). Global setting only; set to false to opt out.",
+					"default": true
 				},
 				"enablePiUser": {
 					"type": "boolean"
@@ -3275,7 +3267,9 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi",
+						"webrouter"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

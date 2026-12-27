@@ -2,6 +2,34 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Added `confinedOpenRead`, `confinedWriteFileAtomic`, `confinedUnlink`, and `confinedMkdirAll`, which access a path beneath a root through an `openat(..., O_NOFOLLOW)` walk so a symlink below the root fails the operation instead of redirecting it. Each helper takes the root's pinned `"<dev>:<ino>"` identity and rejects an opened root that no longer matches it. Unix only; other platforms throw `confine:unsupported`.
+- Added a `rejectHardLinks` option to `grep`, `astGrep`, and `astEdit` that skips a regular file whose opened inode has more than one hard link, for walks confined beneath a root.
+- Added `confinedSandboxKill`, which kills every process of the current user running under a Seatbelt profile that grants one directory but not another, found with `sandbox_check`, so a confined shell's detached processes can be ended (macOS; elsewhere it returns zero).
+
+### Fixed
+
+- Native builds now produce the same spacing after `ComputerController` on macOS and other platforms, so rebuilding no longer leaves a stray blank-line change in `index.d.ts`.
+
+## [0.23.4] - 2026-12-20
+
+## [0.23.3] - 2026-12-19
+
+## [0.23.2] - 2026-12-19
+
+## [0.23.1] - 2026-12-19
+
+### Fixed
+
+- Bump tree-sitter-md to 0.5.4 to fix deep-nesting crash in Markdown files (port omp 9a272db26b)
+
+- The loader skips stale native addons that can remove a session owner sidecar without first marking it for removal.
+
 ## [0.23.0] - 2026-12-15
 
 ### Fixed

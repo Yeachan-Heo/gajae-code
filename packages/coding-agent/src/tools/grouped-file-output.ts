@@ -37,17 +37,25 @@ export interface GroupedFilesOutput {
  * Files in the project root (directory `.`) become single-`#` headers without a
  * `## file` line, matching the existing convention.
  */
+function appendLines(target: string[], lines: readonly string[]): void {
+	for (let i = 0; i < lines.length; i++) target.push(lines[i]!);
+}
+
 export function formatGroupedFiles(
 	files: string[],
 	renderFile: (filePath: string) => GroupedFileSection,
 ): GroupedFilesOutput {
 	const filesByDirectory = new Map<string, string[]>();
-	for (const filePath of files) {
-		const directory = path.dirname(filePath).replace(/\\/g, "/");
-		if (!filesByDirectory.has(directory)) {
-			filesByDirectory.set(directory, []);
+	for (let i = 0; i < files.length; i++) {
+		const filePath = files[i]!;
+		const rawDir = path.dirname(filePath);
+		const directory = rawDir.includes("\\") ? rawDir.replace(/\\/g, "/") : rawDir;
+		let bucket = filesByDirectory.get(directory);
+		if (bucket === undefined) {
+			bucket = [];
+			filesByDirectory.set(directory, bucket);
 		}
-		filesByDirectory.get(directory)!.push(filePath);
+		bucket.push(filePath);
 	}
 
 	const model: string[] = [];
@@ -62,19 +70,23 @@ export function formatGroupedFiles(
 
 	for (const [directory, dirFiles] of filesByDirectory) {
 		if (directory === ".") {
-			for (const filePath of dirFiles) {
+			for (let i = 0; i < dirFiles.length; i++) {
+				const filePath = dirFiles[i]!;
 				const section = renderFile(filePath);
 				if (section.skip) continue;
 				pushSeparatorIfNeeded();
 				const header = `# ${path.basename(filePath)}${section.headerSuffix ?? ""}`;
-				model.push(header, ...section.modelLines);
-				display.push(header, ...(section.displayLines ?? section.modelLines));
+				model.push(header);
+				appendLines(model, section.modelLines);
+				display.push(header);
+				appendLines(display, section.displayLines ?? section.modelLines);
 			}
 			continue;
 		}
 
 		const sections: Array<{ filePath: string; section: GroupedFileSection }> = [];
-		for (const filePath of dirFiles) {
+		for (let i = 0; i < dirFiles.length; i++) {
+			const filePath = dirFiles[i]!;
 			const section = renderFile(filePath);
 			if (section.skip) continue;
 			sections.push({ filePath, section });
@@ -85,10 +97,13 @@ export function formatGroupedFiles(
 		const dirHeader = `# ${directory}/`;
 		model.push(dirHeader);
 		display.push(dirHeader);
-		for (const { filePath, section } of sections) {
+		for (let i = 0; i < sections.length; i++) {
+			const { filePath, section } = sections[i]!;
 			const fileHeader = `## ${path.basename(filePath)}${section.headerSuffix ?? ""}`;
-			model.push(fileHeader, ...section.modelLines);
-			display.push(fileHeader, ...(section.displayLines ?? section.modelLines));
+			model.push(fileHeader);
+			appendLines(model, section.modelLines);
+			display.push(fileHeader);
+			appendLines(display, section.displayLines ?? section.modelLines);
 		}
 	}
 

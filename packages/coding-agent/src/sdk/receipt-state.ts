@@ -17,10 +17,6 @@ export interface TerminalReceiptState {
 	receipt: ReceiptState;
 }
 
-export function reportableReceipt({ text, artifactPath }: ReceiptSource): boolean {
-	return Boolean(text?.trim() || artifactPath?.trim());
-}
-
 /** Terminal receipt evidence is monotonic: present > missing > unknown. */
 export function reduceReceiptState(
 	existing: Exclude<ReceiptState, "absent"> | undefined,

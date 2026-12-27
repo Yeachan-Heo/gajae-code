@@ -10,6 +10,7 @@ import {
 	isSqliteError,
 	type Model,
 	resolveOAuthStorageProvider,
+	type ServiceTier,
 } from "@gajae-code/ai/core";
 import { checkOpenCodexStatus } from "@gajae-code/ai/providers/openai-opencodex-responses";
 import { getOAuthProviders } from "@gajae-code/ai/utils/oauth";
@@ -33,7 +34,7 @@ import {
 } from "../../config/model-profile-ownership";
 import { formatModelProfileDisplayLabel, recommendModelProfileForProvider } from "../../config/model-profiles";
 import { GJC_MODEL_ASSIGNMENT_TARGETS, type GjcModelAssignmentTargetId } from "../../config/model-registry";
-import { formatModelSelectorValue } from "../../config/model-resolver";
+import { formatModelSelectorValue, splitSelectorThinkingSuffix } from "../../config/model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } from "../../config/model-selector-value";
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { type Settings, settings } from "../../config/settings";
@@ -98,6 +99,7 @@ import {
 } from "../../session/session-ownership";
 import { FileSessionStorage } from "../../session/session-storage";
 import {
+	type AnthropicCredentialBaseUrlResolver,
 	CREDENTIAL_AUTO_IMPORT_DISCOVERY_WARNING,
 	CREDENTIAL_AUTO_IMPORT_PERSISTENCE_WARNING,
 	CREDENTIAL_AUTO_IMPORT_REFRESH_WARNING,
@@ -120,6 +122,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 	return `${action} failed: credential store operation failed${typeof code === "string" ? ` (${code})` : ""}.`;
 }
 
+import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
 import {
 	filterAutoImportOAuthCredentials,
 	formatDiscoverySummary,
@@ -179,7 +182,6 @@ import {
 import type { PetMode } from "../components/gajae-pet-widget";
 import { HistorySearchComponent } from "../components/history-search";
 import { HookSelectorComponent } from "../components/hook-selector";
-import { JobsOverlayComponent } from "../components/jobs-overlay";
 import { ModelSelectorComponent } from "../components/model-selector";
 import { OAuthSelectorComponent } from "../components/oauth-selector";
 import { isPetAvailable } from "../components/pet-capability";
@@ -201,11 +203,10 @@ import {
 	heldSessionWarningDialog,
 	SESSION_HOST_WAITING_MESSAGE,
 } from "../components/session-held-warning";
+import { type HubTab, SessionHub } from "../components/session-hub";
 import { SessionObserverOverlayComponent, steerFocusedSubagent } from "../components/session-observer-overlay";
 import { SessionSelectorComponent } from "../components/session-selector";
-import { dashboardSessions, SessionsDashboardComponent } from "../components/sessions-dashboard";
 import { SettingsSelectorComponent } from "../components/settings-selector";
-import { TasksPaneComponent } from "../components/tasks-pane";
 import { ThemeSelectorComponent } from "../components/theme-selector";
 import { ThinkingSelectorComponent } from "../components/thinking-selector";
 import { ToolExecutionComponent } from "../components/tool-execution";
@@ -216,7 +217,6 @@ import { UserMessageSelectorComponent } from "../components/user-message-selecto
 import type { JobsObserver } from "../jobs-observer";
 import type { SessionObserverRegistry } from "../session-observer-registry";
 import { buildOAuthLoginAnchor, createOAuthUrlCopyLease } from "../shared/oauth-url-copy";
-import type { TasksAggregator } from "../tasks-aggregator";
 import type { TranscriptItemRegistry } from "../transcript-item-registry";
 import { resolveExplicitUiLanguage, type UiLanguage } from "../ui-language";
 import { acquireResumeProgressLease, type ResumeProgressLease } from "../utils/ui-helpers";
@@ -291,10 +291,6 @@ export class SelectorController {
 	#statusLinePreviewActive = false;
 	#transcriptViewerOpen = false;
 	#transcriptViewer?: TranscriptViewerOverlay;
-	#sessionsDashboardOpen = false;
-	#sessionsDashboard?: SessionsDashboardComponent;
-	#tasksPane?: TasksPaneComponent;
-	#closeTasksPane?: () => void;
 
 	#credentialAutoImportStateStore?: CredentialAutoImportStateStore;
 
@@ -526,6 +522,7 @@ export class SelectorController {
 			currentThinkingLevel: this.ctx.session.thinkingLevel,
 			activeModelProfile,
 			configuredDefaultChain: activeModelProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
+			sessionDefaultChain: this.#sessionSavedDefaultChain(),
 		});
 		this.#modelSelector?.refreshPresetProfiles();
 		this.#settingsSelector?.refreshFromConfiguration([...this.ctx.session.modelRegistry.getModelProfiles().keys()]);
@@ -727,6 +724,12 @@ export class SelectorController {
 		open(initialProfile, "disclosure");
 	}
 
+	#anthropicCredentialDestinationResolver(): AnthropicCredentialBaseUrlResolver | undefined {
+		const registry = this.ctx.session.modelRegistry;
+		if (typeof registry.getCredentialBaseUrl !== "function") return undefined;
+		return () => registry.getCredentialBaseUrl("anthropic");
+	}
+
 	async #handleCredentialImport(): Promise<void> {
 		this.ctx.showStatus("Scanning for existing Claude Code / Codex CLI / Kiro CLI credentials…");
 		const preview = await runExternalCredentialAutoImport({
@@ -739,6 +742,7 @@ export class SelectorController {
 				}),
 			},
 			trigger: "bare-login",
+			resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 		});
 		const result = preview.discovery ?? { importable: [], skipped: [], environment: [] };
 		const candidates = filterAutoImportOAuthCredentials(result.importable);
@@ -775,6 +779,7 @@ export class SelectorController {
 		const summary = await runExternalCredentialAutoImport({
 			authStorage: this.ctx.session.modelRegistry.authStorage,
 			trigger: "bare-login",
+			resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 		});
 		await this.ctx.session.modelRegistry.refresh("online-if-uncached", this.ctx.session.credentialSessionId);
 
@@ -881,6 +886,7 @@ export class SelectorController {
 				currentThinkingLevel: this.ctx.session.thinkingLevel,
 				activeModelProfile: activeProfile,
 				configuredDefaultChain: activeProfile ? this.ctx.session.getConfiguredModelChain?.("default") : undefined,
+				sessionDefaultChain: this.#sessionSavedDefaultChain(),
 			});
 			modelSelector.refreshPresetProfiles(refreshedProfileName);
 		};
@@ -1436,6 +1442,25 @@ export class SelectorController {
 				});
 			}
 
+			case "serviceTier": {
+				const session = this.ctx.session;
+				const serviceTier = value === "none" ? undefined : (value as ServiceTier);
+				return session.setServiceTier(serviceTier).then(
+					() => {
+						if (this.ctx.session !== session || this.ctx.isStopped?.()) return;
+						this.ctx.statusLine.invalidate();
+						this.ctx.updateEditorBorderColor();
+						this.ctx.updateEditorTopBorder();
+						this.ctx.ui.requestRender();
+					},
+					error => {
+						this.ctx.showError(
+							`Failed to apply Service Tier: ${error instanceof Error ? error.message : String(error)}`,
+						);
+					},
+				);
+			}
+
 			case "modelProfile.default": {
 				// Applying the default profile live mirrors the /model preset flow so the
 				// running session switches immediately, not only on next startup.
@@ -1566,14 +1591,6 @@ export class SelectorController {
 				this.ctx.ui.requestRender();
 				break;
 			}
-			case "irc.enabled":
-			case "irc.sidebar.enabled":
-				this.ctx.applyIrcSidebarAvailability(
-					this.ctx.session.settings.get("irc.enabled") === true &&
-						this.ctx.session.settings.get("irc.sidebar.enabled") === true,
-				);
-				break;
-
 			// Provider settings - update runtime preferences
 			case "providers.webSearch":
 				if (typeof value === "string" && isSearchProviderPreference(value)) {
@@ -1694,20 +1711,96 @@ export class SelectorController {
 		await this.#runSmartRoutingIntent("Toggle", () => this.#smartRouting.setAutoroutingEnabled(enabled));
 	}
 
-	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
-		const activeProfile = this.ctx.session.getActiveModelProfile?.() ?? this.ctx.settings.get("modelProfile.default");
-		if (activeProfile !== undefined) return false;
+	/**
+	 * The default model saved in the session log, used as the /model default
+	 * display and edit baseline when the session has no active profile. Bare
+	 * legacy/startup-override heads are normalized with known thinking and
+	 * fallback-tail metadata so the displayed saved model matches the session.
+	 */
+	#exactDefaultSelectors(): ReadonlySet<string> {
+		const registry = this.ctx.session.modelRegistry;
+		if (!registry || typeof registry.getAll !== "function") return new Set();
+		const models = registry.getAll(this.ctx.session.credentialSessionId);
+		return new Set(models.map(model => `${model.provider}/${model.id}`));
+	}
+
+	#chainSelectorHasThinkingSuffix(selector: string, exactSelectors: ReadonlySet<string>): boolean {
+		if (exactSelectors.has(selector)) return false;
+		return splitSelectorThinkingSuffix(selector).thinkingLevel !== undefined;
+	}
+
+	#chainSelectorBase(selector: string, exactSelectors: ReadonlySet<string>): string {
+		if (exactSelectors.has(selector)) return selector;
+		const split = splitSelectorThinkingSuffix(selector);
+		return split.thinkingLevel !== undefined ? split.selector : selector;
+	}
+
+	#sessionSavedDefaultChain(): readonly string[] | undefined {
+		const configured = this.ctx.session.getConfiguredModelChain?.("default");
+		const savedSelector = this.ctx.session.getSessionDefaultModelSelector?.();
+		const baseChain =
+			configured && configured.length > 0 ? [...configured] : savedSelector ? [savedSelector] : undefined;
+		if (!baseChain) return undefined;
+		const exactSelectors = this.#exactDefaultSelectors();
 		const chainState = this.ctx.session.getConfiguredModelChainState?.("default");
+		const settingsDefault = normalizeModelSelectorValue(this.ctx.settings.getGlobal("modelRoles")?.default);
+		const baseHead = baseChain[0];
+		const settingsHead = settingsDefault[0];
+		const sameHeadBase =
+			baseHead !== undefined &&
+			settingsHead !== undefined &&
+			this.#chainSelectorBase(baseHead, exactSelectors) === this.#chainSelectorBase(settingsHead, exactSelectors);
+		// Session logs persist model_change heads without a thinking suffix. Recover
+		// the live thinking level first when the live model is still that head, so a
+		// temporary model's level cannot leak into the saved default display.
+		const recoverLiveThinking =
+			chainState === undefined || chainState.origin === "legacy_session" || chainState.origin === "startup-override";
+		const liveModel = this.ctx.session.model;
 		if (
-			chainState &&
-			(chainState.identity !== undefined ||
-				chainState.origin === "profile-activation" ||
-				chainState.origin === "startup-override" ||
-				chainState.origin === "runtime")
+			recoverLiveThinking &&
+			baseHead !== undefined &&
+			!this.#chainSelectorHasThinkingSuffix(baseHead, exactSelectors) &&
+			liveModel !== undefined &&
+			baseHead === `${liveModel.provider}/${liveModel.id}` &&
+			this.ctx.session.thinkingLevel !== undefined
 		) {
-			return false;
+			baseChain[0] = formatModelSelectorValue(baseHead, this.ctx.session.thinkingLevel);
 		}
-		const effectiveDefault = normalizeModelSelectorValue(this.ctx.settings.getModelRole("default"));
+		// Legacy session chains record only the resolved head. Preserve the durable
+		// global thinking suffix and fallback tail when the saved model still
+		// matches that global default. Project/runtime layers are intentionally
+		// excluded because the selector edits global role bindings.
+		if (sameHeadBase && (chainState?.origin === "legacy_session" || chainState === undefined)) {
+			if (!this.#chainSelectorHasThinkingSuffix(baseChain[0]!, exactSelectors) && settingsHead) {
+				baseChain[0] = settingsHead;
+			}
+			if (settingsDefault.length > baseChain.length) {
+				baseChain.push(...settingsDefault.slice(baseChain.length));
+			}
+		}
+		// Startup overrides also persist a bare head; fall back to the global
+		// suffix only when the live model no longer matches the saved head.
+		if (
+			chainState?.origin === "startup-override" &&
+			baseHead !== undefined &&
+			sameHeadBase &&
+			!this.#chainSelectorHasThinkingSuffix(baseChain[0]!, exactSelectors) &&
+			settingsHead !== undefined &&
+			this.#chainSelectorHasThinkingSuffix(settingsHead, exactSelectors)
+		) {
+			baseChain[0] = settingsHead;
+		}
+		return baseChain;
+	}
+
+	#shouldRefreshDefaultModelChain(chain: readonly string[]): boolean {
+		const activeProfile = this.ctx.session.getActiveModelProfile?.();
+		if (activeProfile !== undefined) return false;
+		const effectiveDefault = normalizeModelSelectorValue(
+			this.ctx.settings.hasProjectModelRole("default")
+				? this.ctx.settings.getModelRole("default")
+				: this.ctx.settings.getGlobal("modelRoles")?.default,
+		);
 		return util.isDeepStrictEqual(effectiveDefault, [...chain]);
 	}
 
@@ -1723,6 +1816,7 @@ export class SelectorController {
 					configuredDefaultChain: activeProfile
 						? this.ctx.session.getConfiguredModelChain?.("default")
 						: undefined,
+					sessionDefaultChain: this.#sessionSavedDefaultChain(),
 				});
 			};
 			modelSelector = new ModelSelectorComponent(
@@ -1933,6 +2027,7 @@ export class SelectorController {
 								configuredDefaultChain: activeProfile
 									? this.ctx.session.getConfiguredModelChain?.("default")
 									: undefined,
+								sessionDefaultChain: this.#sessionSavedDefaultChain(),
 							});
 							// A DEFAULT pick awaited setModel: a newer recorded choice keeps the MRU head.
 							if (defaultUsageSequence !== undefined)
@@ -2071,6 +2166,7 @@ export class SelectorController {
 					configuredDefaultChain: this.ctx.session.getActiveModelProfile?.()
 						? this.ctx.session.getConfiguredModelChain?.("default")
 						: undefined,
+					sessionDefaultChain: this.#sessionSavedDefaultChain(),
 					roleRate: model => {
 						const last = this.ctx.session.messages.findLast(
 							message =>
@@ -2101,6 +2197,12 @@ export class SelectorController {
 								});
 							}
 						}
+						const clearingDefault =
+							change.role === "default" &&
+							change.target === "modelRoles" &&
+							change.chain !== undefined &&
+							change.chain.length === 0;
+						let clearedConfiguredChain = false;
 						if (
 							!materialized &&
 							change.role === "default" &&
@@ -2109,6 +2211,10 @@ export class SelectorController {
 							this.#shouldRefreshDefaultModelChain(change.chain)
 						) {
 							this.ctx.session.setConfiguredModelChain?.("default", change.chain, "modelRoles");
+							clearedConfiguredChain = change.chain.length === 0;
+						}
+						if (clearingDefault && (materialized || clearedConfiguredChain)) {
+							this.ctx.session.recordResumeDefaultModel?.(undefined);
 						}
 						refreshRoleAssignments();
 						this.ctx.statusLine.invalidate();
@@ -2417,7 +2523,7 @@ export class SelectorController {
 						branchFailure ??= error;
 					}
 					try {
-						this.ctx.resetIrcSidebarSession();
+						this.ctx.resetIrcSession();
 						this.ctx.resetObserverRegistry();
 						this.#refreshSessionTerminalTitle();
 						this.ctx.statusLine.invalidate();
@@ -2721,7 +2827,7 @@ export class SelectorController {
 		if (!detached) {
 			return false;
 		}
-		this.ctx.resetIrcSidebarSession();
+		this.ctx.resetIrcSession();
 
 		this.#refreshSessionTerminalTitle();
 
@@ -2872,7 +2978,7 @@ export class SelectorController {
 			progressLease.clear();
 			this.#clearTransientSessionUi({ restoreBackground: false, clearSpecializedLoaders: true });
 			const switchingToDifferentSession = previousSessionId !== this.ctx.sessionManager.getSessionId();
-			if (switchingToDifferentSession) this.ctx.resetIrcSidebarSession();
+			if (switchingToDifferentSession) this.ctx.resetIrcSession();
 			this.#refreshSessionTerminalTitle();
 			this.ctx.updateEditorBorderColor();
 
@@ -3155,7 +3261,7 @@ export class SelectorController {
 				);
 				return;
 			}
-			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId);
+			const baseUrl = this.ctx.session.modelRegistry.getCredentialBaseUrl(providerId, { credentialType: "oauth" });
 			if (!baseUrl) throw new Error("Login requires a single known provider origin");
 			await this.ctx.session.modelRegistry.authStorage.login(
 				providerId as OAuthProvider,
@@ -3450,6 +3556,7 @@ export class SelectorController {
 					},
 					trigger: "bare-login",
 					discover: options.externalCredentialDiscover,
+					resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 				});
 				if (!preview.discovered) {
 					this.ctx.showWarning(CREDENTIAL_AUTO_IMPORT_DISCOVERY_WARNING);
@@ -3479,6 +3586,7 @@ export class SelectorController {
 								authStorage: this.ctx.session.modelRegistry.authStorage,
 								trigger: "bare-login",
 								discover: options.externalCredentialDiscover,
+								resolveAnthropicCredentialBaseUrl: this.#anthropicCredentialDestinationResolver(),
 							});
 							if (!summary.discovered) {
 								logCredentialAutoImportFailures("bare-login", summary.failures);
@@ -3596,7 +3704,13 @@ export class SelectorController {
 		});
 	}
 
-	showSessionObserver(registry: SessionObserverRegistry): void {
+	showSessionObserver(registry: SessionObserverRegistry, jobs?: JobsObserver, initial?: HubTab, id?: string): void {
+		const parent = this.ctx.session;
+		const service = sessionSubsessions(parent);
+		const hosted = () =>
+			this.ctx.session === parent && !parent.isDisposed && service === sessionSubsessions(parent)
+				? (service?.focusRoster() ?? [])
+				: [];
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		let cleanup: (() => void) | undefined;
 		let overlayHandle: OverlayHandle | undefined;
@@ -3608,60 +3722,49 @@ export class SelectorController {
 			this.ctx.ui.requestRender();
 		};
 
-		const selector = new SessionObserverOverlayComponent(registry, done, observeKeys, {
+		const selector = new SessionObserverOverlayComponent(registry, done, [], {
+			startOnRoster: true,
+			hosted,
+			service,
 			requestRender: () => this.ctx.ui.requestRender(),
-			intervene: (id, text) =>
-				steerFocusedSubagent(this.ctx.session.getAsyncJobManager(), this.ctx.session.getAgentId(), id, text),
+			intervene: async (id, text) => {
+				if (this.ctx.session !== parent || parent.isDisposed) throw new Error("Parent session unavailable.");
+				await steerFocusedSubagent(parent.getAsyncJobManager(), parent.getAgentId(), id, text);
+			},
 		});
 
-		cleanup = registry.onChange(() => {
+		const refresh = () => {
 			selector.refreshFromRegistry();
 			this.ctx.ui.requestRender();
-		});
+		};
+		const offTask = registry.onChange(refresh);
+		const offHosted = service?.onRosterChange(refresh);
+		cleanup = () => {
+			hub.dispose();
+			offTask();
+			offHosted?.();
+		};
 
-		overlayHandle = this.ctx.ui.showOverlay(selector, {
+		const hub = new SessionHub(
+			selector,
+			this.ctx.ircLedger,
+			jobs,
+			observeKeys,
+			{
+				close: done,
+				requestRender: () => this.ctx.ui.requestRender(),
+			},
+			initial,
+			id,
+		);
+		overlayHandle = this.ctx.ui.showOverlay(hub, {
 			anchor: "bottom-center",
 			width: "100%",
 			maxHeight: "100%",
 			margin: 0,
 		});
-		this.ctx.ui.setFocus(selector);
+		this.ctx.ui.setFocus(hub);
 		this.ctx.ui.requestRender();
-	}
-
-	async showSessionsDashboard(): Promise<void> {
-		if (this.#sessionsDashboardOpen) {
-			if (this.#sessionsDashboard) this.ctx.ui.setFocus(this.#sessionsDashboard);
-			return;
-		}
-		this.#sessionsDashboardOpen = true;
-		try {
-			const sessions = dashboardSessions(await SessionManager.listAll());
-			let overlayHandle: OverlayHandle | undefined;
-			const dashboard = new SessionsDashboardComponent(
-				sessions,
-				() => {
-					this.#sessionsDashboardOpen = false;
-					this.#sessionsDashboard = undefined;
-					overlayHandle?.hide();
-					this.ctx.ui.setFocus(this.ctx.editor);
-					this.ctx.ui.requestRender();
-				},
-				() => this.ctx.ui.requestRender(),
-			);
-			this.#sessionsDashboard = dashboard;
-			overlayHandle = this.ctx.ui.showOverlay(dashboard, {
-				anchor: "bottom-center",
-				width: "100%",
-				maxHeight: "100%",
-				margin: 0,
-			});
-			this.ctx.ui.setFocus(dashboard);
-			this.ctx.ui.requestRender();
-		} catch (error) {
-			this.#sessionsDashboardOpen = false;
-			throw error;
-		}
 	}
 
 	showTranscriptViewer(registry: TranscriptItemRegistry): void {
@@ -3715,70 +3818,5 @@ export class SelectorController {
 			this.ctx.ui.setFocus(overlay);
 			this.ctx.ui.requestRender();
 		});
-	}
-
-	/**
-	 * Jobs overlay: navigate ongoing monitor + cron jobs (Monitors then Crons,
-	 * newest-first), drill into per-type detail, and cancel/delete with a y/N
-	 * confirm. Built from nested SelectLists (list -> detail -> confirm) so focus
-	 * stays on the active SelectList.
-	 */
-	showJobsOverlay(observer: JobsObserver): void {
-		let overlay: JobsOverlayComponent | undefined;
-		const close = () => {
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-			this.ctx.ui.requestRender();
-		};
-		overlay = new JobsOverlayComponent(observer, {
-			close,
-			requestRender: () => {
-				if (overlay) this.ctx.ui.setFocus(overlay.getFocus());
-				this.ctx.ui.requestRender();
-			},
-		});
-		// The composer is reusable across overlays; detach it before clearing so
-		// clear() disposes only the transient overlay, not the editor's
-		// tab-width listener / paste state (disposal is terminal).
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(overlay);
-		this.ctx.ui.setFocus(overlay.getFocus());
-		this.ctx.ui.requestRender();
-	}
-
-	showTasksPane(aggregator: TasksAggregator): void {
-		if (this.#closeTasksPane) {
-			this.#closeTasksPane();
-			return;
-		}
-		let unsubscribe: (() => void) | undefined;
-		const close = () => {
-			unsubscribe?.();
-			this.#tasksPane = undefined;
-			this.#closeTasksPane = undefined;
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.editor);
-			this.ctx.ui.setFocus(this.ctx.editor);
-			this.ctx.ui.requestRender();
-		};
-		this.#closeTasksPane = close;
-		this.#tasksPane = new TasksPaneComponent(aggregator, {
-			close,
-			requestRender: () => {
-				if (this.#tasksPane) this.ctx.ui.setFocus(this.#tasksPane.getFocus());
-				this.ctx.ui.requestRender();
-			},
-		});
-		unsubscribe = aggregator.onChange(() => this.#tasksPane?.refresh());
-		// The composer is reusable across overlays; detach it before clearing so
-		// clear() disposes only the transient pane, not the editor's
-		// tab-width listener / paste state (disposal is terminal).
-		this.ctx.editorContainer.detachChild(this.ctx.editor);
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.#tasksPane);
-		this.ctx.ui.setFocus(this.#tasksPane.getFocus());
-		this.ctx.ui.requestRender();
 	}
 }

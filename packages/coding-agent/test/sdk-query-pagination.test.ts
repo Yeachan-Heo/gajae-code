@@ -1,6 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, stat } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrokerWorkflowGateEmitter, FileGateStore } from "../src/modes/shared/agent-wire/workflow-gate-broker";
@@ -14,6 +14,18 @@ import {
 } from "../src/sdk/host/query/index.js";
 import { Q10ThinkingMetadataError } from "../src/sdk/models.js";
 import type { ActiveProviderDescriptor } from "../src/sdk/providers.js";
+
+const stateRoots: string[] = [];
+/** A state root under the temp dir that is removed after the test. */
+async function makeStateRoot(prefix: string): Promise<string> {
+	const root = await mkdtemp(join(tmpdir(), prefix));
+	stateRoots.push(root);
+	return root;
+}
+
+afterEach(async () => {
+	for (const root of stateRoots.splice(0)) await rm(root, { recursive: true, force: true });
+});
 
 const huge = (value: string) => `${value}${"x".repeat(140_000)}`;
 function surface(transcript: unknown[] = []) {
@@ -368,7 +380,7 @@ describe("SDK query pagination", () => {
 	}, 30000);
 
 	it("writes owner-private chunked spills atomically with bounded buffering", async () => {
-		const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-query-test-"));
+		const stateRoot = await makeStateRoot("gjc-sdk-query-test-");
 		const snapshotDir = join(stateRoot, "sdk", "snapshots", "s1");
 		const store = new RevisionStore("s1", Date.now, { storageDir: stateRoot });
 		const value = { body: "x".repeat(40 * 1024 * 1024) };
@@ -399,7 +411,7 @@ describe("SDK query pagination", () => {
 	});
 
 	it("keeps spill files that a snapshot in progress shares with a revision swept meanwhile", async () => {
-		const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-query-test-"));
+		const stateRoot = await makeStateRoot("gjc-sdk-query-test-");
 		const snapshotDir = join(stateRoot, "sdk", "snapshots", "s1");
 		let now = 1_000_000;
 		const store = new RevisionStore("s1", () => now, { storageDir: stateRoot });
@@ -445,7 +457,7 @@ describe("SDK query pagination", () => {
 
 	it("settles in-progress spill writes before terminal cleanup", async () => {
 		for (let index = 0; index < 3; index++) {
-			const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-query-close-race-"));
+			const stateRoot = await makeStateRoot("gjc-sdk-query-close-race-");
 			const store = new RevisionStore(`close-race-${index}`, Date.now, { storageDir: stateRoot });
 			const write = store.createRevision("large", "id", { body: "x".repeat(8 * 1024 * 1024) });
 			const close = store.close();
@@ -455,7 +467,7 @@ describe("SDK query pagination", () => {
 	});
 
 	it("splits large CJK and emoji snapshots at UTF-8 boundaries", async () => {
-		const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-query-test-"));
+		const stateRoot = await makeStateRoot("gjc-sdk-query-test-");
 		const snapshotDir = join(stateRoot, "sdk", "snapshots", "s1");
 		const body = "漢🙂".repeat(3 * 1024 * 1024);
 		const store = new RevisionStore("s1", Date.now, { storageDir: stateRoot });
@@ -473,7 +485,7 @@ describe("SDK query pagination", () => {
 	});
 
 	it("reads a 40 MiB transcript body page from its indexed manifest range", async () => {
-		const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-query-test-"));
+		const stateRoot = await makeStateRoot("gjc-sdk-query-test-");
 		const body = "t".repeat(40 * 1024 * 1024);
 		const store = new RevisionStore("s1", Date.now, { storageDir: stateRoot });
 		const cursors = new CursorRegistry("token", store);
@@ -680,7 +692,7 @@ it("keeps random-sized paginated responses below the one MiB ceiling", async () 
 }, 30_000);
 
 it("describes an arbitrarily large indexed item from manifest metadata before reading its body", async () => {
-	const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-query-test-"));
+	const stateRoot = await makeStateRoot("gjc-sdk-query-test-");
 	const value = "x".repeat(40 * 1024 * 1024);
 	const store = new RevisionStore("s1", Date.now, { storageDir: stateRoot });
 	const cursors = new CursorRegistry("token", store);
@@ -732,7 +744,7 @@ it("streams an oversized root object as monotonic bounded canonical JSON ranges"
 });
 
 it("incrementally continues very large escaped emoji fields through bounded snapshot reads", async () => {
-	const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-query-test-"));
+	const stateRoot = await makeStateRoot("gjc-sdk-query-test-");
 	const reads: { start: number; end: number }[] = [];
 	const unit = `"\\${String.fromCharCode(0x08, 0x0c, 0x0a, 0x0d, 0x09, 0x00)}🙂`;
 	const body = unit.repeat(750_000);
@@ -777,7 +789,7 @@ it("incrementally continues very large escaped emoji fields through bounded snap
 }, 30_000);
 
 it("reconstructs Q12 workflow gate state after a client restart without reviving the orphaned gate", async () => {
-	const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-q12-restart-"));
+	const stateRoot = await makeStateRoot("gjc-sdk-q12-restart-");
 	const storePath = join(stateRoot, "workflow-gates.json");
 	const first = new BrokerWorkflowGateEmitter("q12-session", new FileGateStore(storePath));
 	void first.emitGate({ stage: "ralplan", kind: "approval", schema: { type: "string", enum: ["approve"] } });
@@ -811,7 +823,7 @@ it("reconstructs Q12 workflow gate state after a client restart without reviving
 });
 
 it("reports an accepted gate answer and its originating turn through Q12", async () => {
-	const stateRoot = await mkdtemp(join(tmpdir(), "gjc-sdk-q12-accepted-"));
+	const stateRoot = await makeStateRoot("gjc-sdk-q12-accepted-");
 	const storePath = join(stateRoot, "workflow-gates.json");
 	const emitter = new BrokerWorkflowGateEmitter("q12-accepted", new FileGateStore(storePath));
 	emitter.setRuntimeTurnProvider?.(() => "runtime-turn-5599");

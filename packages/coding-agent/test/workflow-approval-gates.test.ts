@@ -79,11 +79,30 @@ describe("approvalGate (ralplan #317)", () => {
 			expect(validateGateAnswer(compiled, "approval", answer)?.code).toBe("invalid_workflow_gate_answer");
 	});
 
-	it("rejects unknown/malformed decisions (never silently approves)", () => {
-		expect(() => decodeApproval({ decision: "maybe" })).toThrow(/unknown approval decision/);
-		expect(() => decodeApproval({})).toThrow(/decision must be a string/);
-		expect(() => decodeApproval("approve")).toThrow(/must be an object/);
-		expect(() => decodeApproval({ decision: "approve", comments: 1 })).toThrow(/comments must be a string/);
+	it("rejects unknown/malformed decisions and non-exact approve casing/whitespace (never silently approves)", () => {
+		for (const decision of ["maybe", "Approve", " approve ", "APPROVE"]) {
+			expect(() => decodeApproval({ decision })).toThrow(ApprovalGateError);
+			try {
+				decodeApproval({ decision });
+			} catch (error) {
+				expect((error as ApprovalGateError).code).toBe("unknown_decision");
+			}
+		}
+		for (const answer of [
+			{},
+			{ decision: 1 },
+			{ decision: null },
+			null,
+			"approve",
+			{ decision: "approve", comments: 1 },
+		]) {
+			expect(() => decodeApproval(answer)).toThrow(ApprovalGateError);
+			try {
+				decodeApproval(answer);
+			} catch (error) {
+				expect((error as ApprovalGateError).code).toBe("invalid_answer_shape");
+			}
+		}
 	});
 });
 
@@ -109,12 +128,18 @@ describe("executionGate (ultragoal #317)", () => {
 		}
 	});
 
-	it("advances only on explicit approve; decline honored", () => {
+	it("advances only on explicit approve; decline honored with or without reason", () => {
 		expect(decodeExecution({ decision: "approve" }).approved).toBe(true);
 		const d = decodeExecution({ decision: "decline", reason: "needs more review" });
 		expect(d.approved).toBe(false);
 		expect(d.reason).toBe("needs more review");
+		expect(decodeExecution({ decision: "decline" })).toEqual({
+			approved: false,
+			decision: "decline",
+			reason: undefined,
+		});
 		expect(() => decodeExecution({ decision: "go" })).toThrow(/unknown execution decision/);
+		expect(() => decodeExecution({ decision: "decline", reason: 7 })).toThrow(ApprovalGateError);
 	});
 });
 
@@ -159,7 +184,7 @@ describe("end-to-end via the broker", () => {
 		});
 	});
 
-	it("validates execution answers and honors decline", async () => {
+	it("validates execution answers, rejects non-string reasons, and honors decline", async () => {
 		const advanced: unknown[] = [];
 		const broker = new WorkflowGateBroker("run-exec", new MemoryGateStore(), {
 			advance: (_g, answer) => {
@@ -168,9 +193,46 @@ describe("end-to-end via the broker", () => {
 		});
 		const gate = broker.openGate(executionGate(), activeContinuation());
 		expect(broker.listPendingGates()).toEqual([gate]);
+		const badReason = await broker.resolve({ gate_id: gate.gate_id, answer: { decision: "decline", reason: 7 } });
+		expect(badReason.status).toBe("rejected");
+		expect(badReason.error?.errors).toEqual(
+			expect.arrayContaining([expect.objectContaining({ path: "#/reason", keyword: "type" })]),
+		);
+		expect(advanced).toEqual([]);
 		const ok = await broker.resolve({ gate_id: gate.gate_id, answer: { decision: "decline", reason: "later" } });
 		expect(ok.status).toBe("accepted");
 		expect(advanced).toEqual([{ decision: "decline", reason: "later" }]);
 		expect(decodeExecution({ decision: "decline", reason: "later" }).approved).toBe(false);
+	});
+
+	it("rejects unexpected answer properties and padded approve strings before accepting valid approve", async () => {
+		const advanced: unknown[] = [];
+		const broker = new WorkflowGateBroker("run-extra-property", new MemoryGateStore(), {
+			advance: (_gate, answer) => {
+				advanced.push(answer);
+			},
+		});
+		const gate = broker.openGate(approvalGate(), activeContinuation());
+
+		const extra = await broker.resolve({
+			gate_id: gate.gate_id,
+			answer: { decision: "approve", unexpected: "coerce" },
+		});
+		expect(extra.status).toBe("rejected");
+		expect(extra.error?.errors).toEqual(
+			expect.arrayContaining([expect.objectContaining({ path: "#/unexpected", keyword: "additionalProperties" })]),
+		);
+
+		const padded = await broker.resolve({ gate_id: gate.gate_id, answer: { decision: " approve " } });
+		expect(padded.status).toBe("rejected");
+		expect(padded.error?.errors).toEqual(
+			expect.arrayContaining([expect.objectContaining({ path: "#/decision", keyword: "enum" })]),
+		);
+		expect(advanced).toEqual([]);
+
+		const valid = await broker.resolve({ gate_id: gate.gate_id, answer: { decision: "approve" } });
+		expect(valid.status).toBe("accepted");
+		expect(advanced).toEqual([{ decision: "approve" }]);
+		expect(decodeApproval(advanced[0]).approved).toBe(true);
 	});
 });

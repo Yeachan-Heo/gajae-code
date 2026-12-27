@@ -137,6 +137,12 @@ export class CustomizationDashboard extends Container {
 		return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 	}
 
+	#refuseInstallLoaders(): boolean | undefined {
+		return typeof this.#settings?.getGlobal === "function"
+			? (this.#settings.getGlobal("skills.refuseInstallLoaders") as boolean | undefined)
+			: undefined;
+	}
+
 	#skillPolicy(): SkillManagementPolicy {
 		return {
 			enabled: this.#settings?.get("skills.enabled") as boolean | undefined,
@@ -145,6 +151,7 @@ export class CustomizationDashboard extends Container {
 			ignoredSkills: this.#getStringArray("skills.ignoredSkills"),
 			includeSkills: this.#getStringArray("skills.includeSkills"),
 			disabledExtensions: this.#getStringArray("disabledExtensions"),
+			refuseInstallLoaders: this.#refuseInstallLoaders(),
 		};
 	}
 
@@ -352,7 +359,7 @@ export class CustomizationDashboard extends Container {
 	}
 
 	#openImportWizard(): void {
-		const wizard = new ImportWizard(this.#cwd, this.#scope, this.#homeDir);
+		const wizard = new ImportWizard(this.#cwd, this.#scope, this.#homeDir, this.#refuseInstallLoaders());
 		this.#wizard = wizard;
 		wizard.onRequestRender = () => this.onRequestRender?.();
 		wizard.onClose = applied => {

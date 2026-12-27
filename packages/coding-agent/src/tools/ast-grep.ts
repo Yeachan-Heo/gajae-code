@@ -135,6 +135,18 @@ export interface AstGrepToolDetails {
 	searchPath?: string;
 }
 
+const AST_PARSE_ERROR_SUFFIX = ": parse error (syntax tree contains error nodes)";
+const AST_PARSE_ERROR_RE = /^.+: (.+: parse error \(syntax tree contains error nodes\))$/;
+
+function decimalDigitCount(value: number): number {
+	if (value < 10) return 1;
+	if (value < 100) return 2;
+	if (value < 1_000) return 3;
+	if (value < 10_000) return 4;
+	if (value < 100_000) return 5;
+	return String(value).length;
+}
+
 export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolDetails> {
 	readonly name = "ast_grep";
 	readonly label = "AST Grep";
@@ -168,6 +180,7 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 			const scope = await resolveToolSearchScope({
 				rawPaths: params.paths,
 				cwd: this.session.cwd,
+				settings: this.session.settings,
 				getArtifactsDir: this.session.getArtifactsDir,
 				mcpManager: this.session.getMcpManager?.(),
 				getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
@@ -194,24 +207,46 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 						signal,
 					});
 
-			const normalizedParseErrors = (result.parseErrors ?? []).map(error => {
-				const parseError = error.match(/^.+: (.+: parse error \(syntax tree contains error nodes\))$/);
-				return parseError?.[1] ?? error;
-			});
+			const rawParseErrors = result.parseErrors;
+			const normalizedParseErrors =
+				rawParseErrors && rawParseErrors.length > 0
+					? rawParseErrors.map(error => {
+							if (!error.endsWith(AST_PARSE_ERROR_SUFFIX)) return error;
+							const parseError = AST_PARSE_ERROR_RE.exec(error);
+							return parseError?.[1] ?? error;
+						})
+					: [];
 			const { errors: cappedParseErrors, total: parseErrorsTotal } = capParseErrors(normalizedParseErrors);
-			const formatPath = (filePath: string): string =>
-				formatResultPath(filePath, isDirectory, resolvedSearchPath, this.session.cwd);
+			const formattedPaths = new Map<string, string>();
+			const formatPath = (filePath: string): string => {
+				let formatted = formattedPaths.get(filePath);
+				if (formatted === undefined) {
+					formatted = formatResultPath(filePath, isDirectory, resolvedSearchPath, this.session.cwd);
+					formattedPaths.set(filePath, formatted);
+				}
+				return formatted;
+			};
 
 			const { record: recordFile, list: fileList } = createFileRecorder();
 			const fileMatchCounts = new Map<string, number>();
 			const matchesByFile = new Map<string, AstFindMatch[]>();
+			let lastRawPath: string | undefined;
+			let lastBucket: AstFindMatch[] | undefined;
 			for (const match of result.matches) {
-				const relativePath = formatPath(match.path);
-				recordFile(relativePath);
-				if (!matchesByFile.has(relativePath)) {
-					matchesByFile.set(relativePath, []);
+				if (match.path === lastRawPath && lastBucket !== undefined) {
+					lastBucket.push(match);
+					continue;
 				}
-				matchesByFile.get(relativePath)!.push(match);
+				const relativePath = formatPath(match.path);
+				let bucket = matchesByFile.get(relativePath);
+				if (bucket === undefined) {
+					recordFile(relativePath);
+					bucket = [];
+					matchesByFile.set(relativePath, bucket);
+				}
+				bucket.push(match);
+				lastRawPath = match.path;
+				lastBucket = bucket;
 			}
 
 			const baseDetails: AstGrepToolDetails = {
@@ -238,39 +273,56 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					.done();
 			}
 
-			const outputLines: string[] = [];
-			const displayLines: string[] = [];
+			let outputLines: string[];
+			let displayLines: string[];
 			const renderMatchesForFile = (relativePath: string): { model: string[]; display: string[] } => {
 				const modelOut: string[] = [];
 				const displayOut: string[] = [];
 				const fileMatches = matchesByFile.get(relativePath) ?? [];
-				const preparedMatches = fileMatches.map(match => {
-					const lines = match.text.split("\n");
-					const endLine = match.startLine + lines.length - 1;
-					return { match, lines, endLine };
-				});
-				const lineNumberWidth = preparedMatches.reduce(
-					(width, entry) => Math.max(width, String(entry.match.startLine).length, String(entry.endLine).length),
-					0,
-				);
-				for (const { match, lines: matchLines } of preparedMatches) {
-					for (let index = 0; index < matchLines.length; index++) {
-						const lineNumber = match.startLine + index;
-						const isMatch = index === 0;
-						const line = matchLines[index] ?? "";
-						modelOut.push(formatMatchLine(lineNumber, line, isMatch));
-						displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
+				const count = fileMatches.length;
+				const splitLines: Array<string[] | undefined> = new Array(count);
+				let maxLineNumber = 0;
+				for (let i = 0; i < count; i++) {
+					const match = fileMatches[i]!;
+					const startLine = match.startLine;
+					if (match.text.includes("\n")) {
+						const lines = match.text.split("\n");
+						splitLines[i] = lines;
+						const endLine = startLine + lines.length - 1;
+						if (endLine > maxLineNumber) maxLineNumber = endLine;
+					} else if (startLine > maxLineNumber) {
+						maxLineNumber = startLine;
 					}
-					if (match.metaVariables && Object.keys(match.metaVariables).length > 0) {
-						const serializedMeta = Object.entries(match.metaVariables)
-							.sort(([left], [right]) => left.localeCompare(right))
-							.map(([key, value]) => `${key}=${value}`)
-							.join(", ");
-						modelOut.push(`  meta: ${serializedMeta}`);
-						displayOut.push(`  meta: ${serializedMeta}`);
-					}
-					fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 				}
+				const lineNumberWidth = maxLineNumber > 0 ? decimalDigitCount(maxLineNumber) : 0;
+				for (let i = 0; i < count; i++) {
+					const match = fileMatches[i]!;
+					const matchLines = splitLines[i];
+					if (matchLines === undefined) {
+						modelOut.push(formatMatchLine(match.startLine, match.text, true));
+						displayOut.push(formatCodeFrameLine("*", match.startLine, match.text, lineNumberWidth));
+					} else {
+						for (let index = 0; index < matchLines.length; index++) {
+							const lineNumber = match.startLine + index;
+							const isMatch = index === 0;
+							const line = matchLines[index] ?? "";
+							modelOut.push(formatMatchLine(lineNumber, line, isMatch));
+							displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
+						}
+					}
+					if (match.metaVariables) {
+						const metaEntries = Object.entries(match.metaVariables);
+						if (metaEntries.length > 0) {
+							const serializedMeta = metaEntries
+								.sort(([left], [right]) => left.localeCompare(right))
+								.map(([key, value]) => `${key}=${value}`)
+								.join(", ");
+							modelOut.push(`  meta: ${serializedMeta}`);
+							displayOut.push(`  meta: ${serializedMeta}`);
+						}
+					}
+				}
+				fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + count);
 				return { model: modelOut, display: displayOut };
 			};
 
@@ -279,13 +331,15 @@ export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolD
 					const rendered = renderMatchesForFile(relativePath);
 					return { modelLines: rendered.model, displayLines: rendered.display };
 				});
-				outputLines.push(...grouped.model);
-				displayLines.push(...grouped.display);
+				outputLines = grouped.model;
+				displayLines = grouped.display;
 			} else {
+				outputLines = [];
+				displayLines = [];
 				for (const relativePath of fileList) {
 					const rendered = renderMatchesForFile(relativePath);
-					outputLines.push(...rendered.model);
-					displayLines.push(...rendered.display);
+					for (let i = 0; i < rendered.model.length; i++) outputLines.push(rendered.model[i]!);
+					for (let i = 0; i < rendered.display.length; i++) displayLines.push(rendered.display[i]!);
 				}
 			}
 

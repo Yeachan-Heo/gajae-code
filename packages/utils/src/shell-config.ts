@@ -121,6 +121,14 @@ const PROJECT_DENIED_SPAWN_ENV =
 const PROJECT_DENIED_NPM_SPAWN_ENV = /^npm_config_(?:node[_-]options|script[_-]shell)$/i;
 const PROJECT_HOME_SPAWN_ENV = new Set(["HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH"]);
 
+/** Whether a program started with the variable `name` may run code or read settings that its value names. */
+export function selectsSpawnedCode(name: string): boolean {
+	return (
+		(PROJECT_DENIED_SPAWN_ENV.test(name) || PROJECT_DENIED_NPM_SPAWN_ENV.test(name)) &&
+		!PROJECT_HOME_SPAWN_ENV.has(name)
+	);
+}
+
 /**
  * Names of hook-capable variables whose live value came from the project `.env`.
  *

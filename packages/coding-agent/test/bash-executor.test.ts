@@ -402,8 +402,13 @@ describe("executeBash", () => {
 	it("cancels promptly while isolated shell readiness is stalled", async () => {
 		if (process.platform === "win32") return;
 		const closeSpy = vi.fn(async () => undefined);
+		const readyEntered = Promise.withResolvers<void>();
+		const ready = Promise.withResolvers<void>();
 		setShellFactoryForTests(() => ({
-			ready: async () => await new Promise(() => {}),
+			ready: () => {
+				readyEntered.resolve();
+				return ready.promise;
+			},
 			run: async () => ({ exitCode: 0, cancelled: false, timedOut: false }),
 			abort: async () => undefined,
 			close: closeSpy,
@@ -417,7 +422,7 @@ describe("executeBash", () => {
 			sessionKey: "stalled-shell-readiness",
 			oneShot: true,
 		});
-		await Bun.sleep(50);
+		await readyEntered.promise;
 		controller.abort();
 		const result = await promise;
 		expect(result.cancelled).toBe(true);

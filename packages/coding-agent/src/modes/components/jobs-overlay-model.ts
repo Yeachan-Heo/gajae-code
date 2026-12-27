@@ -10,7 +10,7 @@ import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "../
 import type { JobsSnapshot } from "../jobs-observer";
 import { sanitizeStatusText } from "../shared";
 
-export type JobRefKind = "monitor" | "cron" | "folded";
+export type JobRefKind = "monitor" | "cron" | "folded" | "job";
 
 export interface JobRef {
 	kind: JobRefKind;
@@ -63,7 +63,7 @@ export function parseJobRef(value: string): JobRef | null {
 	if ((kind === "monitor" || kind === "cron") && id.length > 0) {
 		return { kind, id };
 	}
-	if (kind === "folded") {
+	if (kind === "folded" || kind === "job") {
 		const generationSep = id.indexOf(":");
 		if (generationSep > 0 && generationSep < id.length - 1) {
 			const decodedId = decodeJobRefPart(id.slice(0, generationSep));
@@ -76,8 +76,8 @@ export function parseJobRef(value: string): JobRef | null {
 
 /**
  * Build the grouped jobs list: monitors first (newest-first), then crons
- * (newest-first), then read-only folded jobs. The snapshot arrays are already
- * sorted newest-first where a source has a timestamp.
+ * (newest-first), then read-only folded and ordinary retained jobs. Each async
+ * generation appears once, even when it is represented by multiple projections.
  */
 export function buildJobsListItems(snapshot: JobsSnapshot): SelectItem[] {
 	const items: SelectItem[] = [];
@@ -128,6 +128,19 @@ export function buildJobsListItems(snapshot: JobsSnapshot): SelectItem[] {
 			hint: job.status === "failed" || job.deliveryState === "failed-visible" ? "failed" : "read-only",
 		});
 	}
+	const representedKeys = new Set([
+		...foldedKeys,
+		...snapshot.monitors.map(job => snapshotJobKey(job.id, job.generation)),
+	]);
+	for (const job of snapshot.jobs ?? []) {
+		if (representedKeys.has(snapshotJobKey(job.id, job.generation))) continue;
+		items.push({
+			value: `job:${encodeJobRefPart(job.id)}:${encodeJobRefPart(job.generation)}`,
+			label: `${preview(job.kind, TRUNCATE_LENGTHS.SHORT)} · ${preview(job.label, TRUNCATE_LENGTHS.SHORT)}`,
+			description: displayText(`${job.status} · ${job.deliveryState}`, TRUNCATE_LENGTHS.CONTENT),
+			hint: job.status === "failed" || job.deliveryState === "failed-visible" ? "failed" : "read-only",
+		});
+	}
 	return items;
 }
 
@@ -138,7 +151,9 @@ export function buildJobsListItems(snapshot: JobsSnapshot): SelectItem[] {
  */
 export function buildJobDetailItems(snapshot: JobsSnapshot, ref: JobRef, output = ""): SelectItem[] {
 	if (ref.kind === "monitor") {
-		const monitor = snapshot.monitors.find(m => m.id === ref.id);
+		const monitor = snapshot.monitors.find(
+			m => m.id === ref.id && (ref.generation === undefined || m.generation === ref.generation),
+		);
 		if (!monitor) return [{ value: "back", label: "Back (job no longer present)" }];
 		const lastOutput = output.trim().split("\n").filter(Boolean).slice(-1)[0] ?? "(no output captured)";
 		return [
@@ -146,21 +161,24 @@ export function buildJobDetailItems(snapshot: JobsSnapshot, ref: JobRef, output 
 			{ value: "noop", label: "Label", description: preview(monitor.label) },
 			{ value: "noop", label: "Started", description: formatRelative(monitor.startTime) },
 			{ value: "noop", label: "Output", description: preview(lastOutput, TRUNCATE_LENGTHS.CONTENT) },
-			{ value: "action:cancel", label: "Cancel this monitor", hint: "stops the running job" },
+			...(monitor.status === "running" && !monitor.backgrounded
+				? [{ value: "action:cancel", label: "Cancel this monitor", hint: "stops the running job" }]
+				: []),
 			{ value: "back", label: "Back" },
 		];
 	}
-	if (ref.kind === "folded") {
-		const job = snapshot.foldedJobs?.find(
-			entry => entry.id === ref.id && (ref.generation === undefined || entry.generation === ref.generation),
-		);
+	if (ref.kind === "folded" || ref.kind === "job") {
+		const matches = (entry: { id: string; generation: string }) =>
+			entry.id === ref.id && (ref.generation === undefined || entry.generation === ref.generation);
+		const job = snapshot.foldedJobs?.find(matches) ?? snapshot.jobs?.find(matches);
 		if (!job) return [{ value: "back", label: "Back (job no longer present)" }];
 		return [
 			{ value: "noop", label: "Status", description: displayText(job.status, TRUNCATE_LENGTHS.SHORT) },
+			{ value: "noop", label: "Delivery", description: displayText(job.deliveryState, TRUNCATE_LENGTHS.SHORT) },
 			{ value: "noop", label: "Kind", description: preview(job.kind, TRUNCATE_LENGTHS.SHORT) },
 			{ value: "noop", label: "Label", description: preview(job.label) },
 			{ value: "noop", label: "Generation", description: preview(job.generation, TRUNCATE_LENGTHS.CONTENT) },
-			...(job.errorText
+			...("errorText" in job && typeof job.errorText === "string" && job.errorText
 				? [{ value: "noop", label: "Error", description: preview(job.errorText, TRUNCATE_LENGTHS.CONTENT) }]
 				: []),
 			{ value: "back", label: "Back" },

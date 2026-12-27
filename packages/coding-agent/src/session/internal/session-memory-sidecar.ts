@@ -40,24 +40,6 @@ export const LABELS_PINS_BUDGET_BYTES = 64 * 1024;
 export const REDUCER_BUDGET_BYTES = 4 * 1024 * 1024;
 /** Guardrail: values over this are demoted to disk-ref descriptors. */
 export const MAX_REDUCER_INLINE_BYTES = 4 * 1024;
-/** Guardrail: max resident string length. */
-export const MAX_REDUCER_STRING_BYTES = 4 * 1024;
-/** Guardrail: max distinct roles. */
-export const MAX_ROLES = 64;
-/** Guardrail: max chain entries per role. */
-export const MAX_CHAIN_ENTRIES = 32;
-/** Guardrail: max TTSR rules. */
-export const MAX_TTSR_RULES = 256;
-/** Guardrail: max MCP names. */
-export const MAX_MCP_NAMES = 4096;
-/** Guardrail: max chars per MCP name. */
-export const MAX_MCP_NAME_CHARS = 256;
-/** Guardrail: modeData ≤ 64 KiB. */
-export const MODE_DATA_MAX_BYTES = 64 * 1024;
-/** Guardrail: compaction summary ≤ 64 KiB. */
-export const COMPACTION_SUMMARY_MAX_BYTES = 64 * 1024;
-/** preserveData.openaiRemoteCompaction ≤ 8 MiB (always a disk ref). */
-export const OPENAI_REMOTE_COMPACTION_MAX_BYTES = 8 * 1024 * 1024;
 
 /** Fixed-size index block cache (steady-state). */
 export const BLOCK_CACHE_BUDGET_BYTES = 8 * 1024 * 1024;
@@ -65,8 +47,6 @@ export const BLOCK_CACHE_BUDGET_BYTES = 8 * 1024 * 1024;
 export const ENTRY_CACHE_BUDGET_BYTES = 28 * 1024 * 1024;
 /** Tail journal buffer/index (steady-state). */
 export const TAIL_BUFFER_BUDGET_BYTES = 4 * 1024 * 1024;
-/** Bounded forward-scan window for transcript-ahead recovery (R2.4). */
-export const INDEX_TAIL_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 /** Maximum ordinal-index records retained transiently for one cold branch activation. */
 export const COLD_BRANCH_PREFETCH_MAX_INDEX_ENTRIES = 16 * 1024;
 
@@ -714,11 +694,6 @@ export function hashChain(parts: ReadonlyArray<bigint | number | string | Uint8A
 		hash.update(length).update(bytes);
 	}
 	return hash.digest("hex");
-}
-
-/** First tail checksum: `C0 = H(baseDigest ‖ baseEndOffset ‖ seq0 ‖ lineDigest0)`. */
-export function computeC0(base: BaseAnchor, seq0: number, lineDigest0: string): string {
-	return hashChain([base.baseDigest, base.baseEndOffset, seq0, lineDigest0]);
 }
 
 /** Checksum one complete tail record, including every field used for ordering or lookup. */

@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "../src/extensibility/extensions";
+import { createParentCapabilityGrant, type ParentCapabilityGrant } from "../src/sdk/broker/parent-capability";
 import { createSdkSessionRuntimeExtension, type SessionSdkTransport } from "../src/sdk/host/session-runtime";
 import { testBrokerDiscovery } from "./sdk-test-broker-discovery";
 
@@ -22,7 +23,12 @@ interface Harness {
 	persistedAtDispatch?: string;
 }
 
-function createHarness(cwd: string, sessionId: string, sessionFile: string | undefined): Harness {
+function createHarness(
+	cwd: string,
+	sessionId: string,
+	sessionFile: string | undefined,
+	grant?: ParentCapabilityGrant,
+): Harness {
 	const handlers = new Map<string, (event: unknown, context: ExtensionContext) => unknown>();
 	let receive: ((connectionId: string, frame: never) => void) | undefined;
 	let dispatches = 0;
@@ -95,6 +101,7 @@ function createHarness(cwd: string, sessionId: string, sessionFile: string | und
 		agentDir: cwd,
 		ensureBrokerImpl: async () => testBrokerDiscovery,
 		createTransport: () => transport,
+		parentCapabilityVerify: grant ? frame => grant.verify(frame) : undefined,
 	});
 	const base = {
 		cwd,
@@ -183,6 +190,42 @@ async function query(harness: Harness, id: string, input: Record<string, unknown
 	await harness.deliverResponse(id);
 	return await response;
 }
+
+test("SDK-only runtime forwards private parent enrollment without admitting a turn", async () => {
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-parent-sdk-only-"));
+	const grant = await createParentCapabilityGrant("parent", cwd);
+	const harness = createHarness(cwd, "parent", undefined, grant);
+	try {
+		await harness.start();
+		const frame = {
+			type: "parent_capability_verify",
+			id: "private",
+			nonce: "n".repeat(43),
+			ownerSessionId: "parent",
+			epoch: grant.epoch,
+			capability: grant.capability,
+			cwd,
+		};
+		const pending = harness.emit(frame);
+		await harness.deliverResponse(frame.id);
+		expect(await pending).toEqual({
+			type: "parent_capability_verify_result",
+			id: frame.id,
+			ok: true,
+			nonce: frame.nonce,
+			epoch: grant.epoch,
+		});
+		grant.revoke();
+		const revoked = harness.emit({ ...frame, id: "revoked" });
+		await harness.deliverResponse("revoked");
+		expect(await revoked).toMatchObject({ ok: false, nonce: "", epoch: "" });
+		expect(harness.dispatches).toBe(0);
+	} finally {
+		grant.revoke();
+		await harness.stop();
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});
 
 test("harness handshake resolves after explicit host progression", async () => {
 	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-host-steer-handshake-"));

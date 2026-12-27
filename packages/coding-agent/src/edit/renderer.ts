@@ -289,6 +289,7 @@ function getCallPreview(
 	rawPath: string,
 	uiTheme: Theme,
 	renderContext: EditRenderContext | undefined,
+	isPartial: boolean,
 ): string {
 	const multi = renderContext?.perFileDiffPreview;
 	if (multi && multi.length > 1 && multi.some(p => p.diff || p.error)) {
@@ -298,7 +299,7 @@ function getCallPreview(
 		return formatStreamingDiff(args.previewDiff, rawPath, uiTheme, "preview");
 	}
 	if (args.diff && args.op) {
-		return formatStreamingDiff(args.diff, rawPath, uiTheme);
+		return formatStreamingDiff(args.diff, rawPath, uiTheme, isPartial ? "streaming" : "preview");
 	}
 	if (args.diff) {
 		return renderPlainTextPreview(args.diff, uiTheme, rawPath);
@@ -403,7 +404,7 @@ export const editToolRenderer = {
 		}
 		if (!options.expanded) return new Text(text, 0, 0);
 
-		text += getCallPreview(editArgs, rawPath, uiTheme, renderContext);
+		text += getCallPreview(editArgs, rawPath, uiTheme, renderContext, options.isPartial);
 		if (inventory.parseError) {
 			text += `\n\n${uiTheme.fg("error", truncateToWidth(replaceTabs(sanitizeText(inventory.parseError), rawPath), CALL_TEXT_PREVIEW_WIDTH))}`;
 		}

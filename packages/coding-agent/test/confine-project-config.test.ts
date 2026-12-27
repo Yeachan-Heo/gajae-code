@@ -8,9 +8,11 @@ import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { parseArgs } from "../src/cli/args";
 import { resetSettingsForTest, Settings, type SettingsOptions } from "../src/config/settings";
 import {
+	CONFINE_DOTENV_AUTOLOAD_ERROR,
 	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
 	ConfinedResumeRootError,
 	confinedRootMismatch,
+	confineProjectEnvRefusal,
 	createSessionManager,
 	dropProjectSuppliedDotenvEnv,
 	runRootCommand,
@@ -136,7 +138,11 @@ async function runUntilSettingsInit(argv: string[]): Promise<SettingsOptions | u
 }
 
 describe("confined launch drops project dotenv values", () => {
-	beforeEach(useDarwinSandbox);
+	beforeEach(() => {
+		useDarwinSandbox();
+		// As started through a shipped entrypoint, whose shebang passes `--no-env-file`.
+		spyOn(utilsEnv, "bunDotenvAutoloadRan").mockReturnValue(false);
+	});
 
 	it("removes static and dynamic project declarations but keeps a differing operator export", () => {
 		installLaunchEnv();
@@ -202,6 +208,57 @@ describe("confined launch drops project dotenv values", () => {
 		expect(process.env[STATE_FILE_KEY]).toBe("/Users/victim/.zshenv");
 		expect(authDiscoveries).toBe(0);
 		expect(settingsInitializations).toBe(0);
+	});
+});
+
+describe("confined launch after Bun loaded the root's dotenv", () => {
+	beforeEach(useDarwinSandbox);
+
+	it("refuses when Bun's autoload ran and the root declares values, and only then", () => {
+		installLaunchEnv();
+		expect(confineProjectEnvRefusal(process.env, projectSnapshot(), true)).toBe(CONFINE_DOTENV_AUTOLOAD_ERROR);
+		// Refusing leaves the values: the launch stops before anything reads them.
+		expect(process.env[STATE_FILE_KEY]).toBe("/Users/victim/.zshenv");
+		expect(
+			confineProjectEnvRefusal(process.env, { values: {}, dynamic: new Set([DYNAMIC_KEY]) }, true),
+			"a dynamic declaration is loaded too",
+		).toBe(CONFINE_DOTENV_AUTOLOAD_ERROR);
+		expect(confineProjectEnvRefusal(process.env, { values: {}, dynamic: new Set(), incomplete: true }, true)).toBe(
+			CONFINE_DOTENV_AUTOLOAD_ERROR,
+		);
+		expect(confineProjectEnvRefusal(process.env, { values: {}, dynamic: new Set() }, true)).toBeUndefined();
+		expect(confineProjectEnvRefusal(process.env, projectSnapshot(), false)).toBeUndefined();
+		expect(process.env[STATE_FILE_KEY]).toBeUndefined();
+	});
+
+	it("stops runRootCommand before auth or settings when Bun autoloaded the root's dotenv", async () => {
+		spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(projectSnapshot);
+		spyOn(utilsEnv, "bunDotenvAutoloadRan").mockReturnValue(true);
+		installLaunchEnv();
+		let reachedAuthOrSettings = false;
+		const previousExitCode = process.exitCode;
+		let exitCode: typeof process.exitCode;
+		let stderr: string;
+		try {
+			stderr = await captureStderr(() =>
+				runRootCommand(parseArgs(["--confine"]), ["--confine"], {
+					discoverAuthStorage: async () => {
+						reachedAuthOrSettings = true;
+						throw new Error("auth discovery must not run");
+					},
+					initializeSettings: async () => {
+						reachedAuthOrSettings = true;
+						throw new Error("settings initialization must not run");
+					},
+				}),
+			);
+			exitCode = process.exitCode;
+		} finally {
+			process.exitCode = previousExitCode ?? 0;
+		}
+		expect(stderr).toBe(`${CONFINE_DOTENV_AUTOLOAD_ERROR}\n`);
+		expect(exitCode).toBe(1);
+		expect(reachedAuthOrSettings).toBe(false);
 	});
 });
 

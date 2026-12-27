@@ -21,6 +21,14 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		);
 	});
 
+	it("redacts multiline quoted credentials with whitespace suffixes", () => {
+		const input = 'Error: auth failed\npassword="first\ncorrect-horse-battery-staple "suffix';
+		const redacted = redactCrashSecrets(input);
+		expect(redacted).not.toContain("correct-horse-battery-staple");
+		expect(redacted).toContain('password="«redacted»\n«redacted»"suffix');
+		expect(redactCrashSecretsPreservingLines(input)).not.toContain("correct-horse-battery-staple");
+	});
+
 	it("redacts unterminated multiline quoted credential values", () => {
 		const input = 'Error: failure\npassword="first-secret\nsecret-continuation\nfinal-secret';
 		expect(redactCrashSecrets(input)).toBe('Error: failure\npassword="«redacted»\n«redacted»\n«redacted»');

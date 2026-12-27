@@ -1,5 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { Dirent } from "node:fs";
+import * as fs from "node:fs";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,7 +12,7 @@ import { AsyncJobManager } from "../src/async";
 import { Settings } from "../src/config/settings";
 import * as sdkModule from "../src/sdk";
 import { ArtifactManager } from "../src/session/artifacts";
-import { ManagedTreeMoveOutcomeError } from "../src/session/internal/managed-session-storage";
+import { ManagedTreeMoveOutcomeError, ManagedTreeRemovalError } from "../src/session/internal/managed-session-storage";
 import { resolveResumableSession, SessionManager } from "../src/session/session-manager";
 import {
 	type AutoroutingPreflightFailure,
@@ -107,6 +108,7 @@ type HarnessContext = {
 	stagingRoot: string;
 	parentArtifacts: ArtifactManager;
 	parentManager?: SessionManager;
+	discardedTranscripts?: Set<string>;
 	managed: boolean;
 };
 
@@ -133,7 +135,11 @@ function retryCode(failure: AutoroutingPreflightFailure): AutoroutingAttemptCode
 	return "unclassified_terminal";
 }
 
-async function snapshotTree(root: string, skipStaging = false): Promise<string> {
+async function snapshotTree(
+	root: string,
+	skipStaging = false,
+	staging?: Pick<HarnessContext, "stagingRoot" | "discardedTranscripts">,
+): Promise<string> {
 	const entries: string[] = [];
 	const walk = async (directory: string, relative: string): Promise<void> => {
 		let children: Dirent[];
@@ -147,6 +153,23 @@ async function snapshotTree(root: string, skipStaging = false): Promise<string> 
 			if (skipStaging && child.isDirectory() && child.name === ".staging") continue;
 			const childPath = path.join(directory, child.name);
 			const childRelative = path.join(relative, child.name);
+			// Native exact unlink can leave the scrubbed transcript at its quarantine name.
+			// Exclude only that same inode, never a peer's similarly named file.
+			if (
+				directory === staging?.stagingRoot &&
+				staging.discardedTranscripts &&
+				child.isFile() &&
+				new RegExp(
+					`^\\.gjc-remove-${process.pid}-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`,
+				).test(child.name)
+			) {
+				const file = await stat(childPath, { bigint: true });
+				if (staging.discardedTranscripts.has(`${file.dev}:${file.ino}`)) {
+					expect(file.size).toBe(0n);
+					expect(file.nlink).toBe(1n);
+					continue;
+				}
+			}
 			if (child.isDirectory()) {
 				await walk(childPath, childRelative);
 				continue;
@@ -241,7 +264,7 @@ async function residueSnapshot(ctx: HarnessContext): Promise<ResidueSnapshot> {
 		finalBytes: await bytesOrNull(ctx.finalPath),
 		breadcrumbBytes: await breadcrumbBytes(),
 		listing: await listContext(ctx),
-		artifactTree: await snapshotTree(ctx.artifactRoot),
+		artifactTree: await snapshotTree(ctx.artifactRoot, false, ctx),
 		allocatedIds: ctx.parentArtifacts.getAllocatedIds(),
 		agentUris: await enumerateAgentUris(ctx.artifactRoot),
 		resumeVisible: resume !== undefined,
@@ -315,8 +338,19 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			if (stagedId !== undefined)
 				manager.appendMessage({ role: "user", content: `artifact://${stagedId}`, timestamp: Date.now() });
 		}
-		if (ctx.managed && durable.kind === "rename_failure") {
+		if (
+			durable.kind === "failure" ||
+			durable.kind === "reservation_failure" ||
+			(ctx.managed && durable.kind === "rename_failure")
+		) {
 			await manager.flush();
+			const transcript = manager.getSessionFile();
+			if (!transcript) throw new Error("missing staged transcript");
+			const file = await stat(transcript, { bigint: true });
+			ctx.discardedTranscripts ??= new Set();
+			ctx.discardedTranscripts.add(`${file.dev}:${file.ino}`);
+		}
+		if (ctx.managed && durable.kind === "rename_failure") {
 			await manager.discardStaged();
 			await manager.discardStaged();
 			attempts.push({ selector: script.selector, phase: "durable", code: "post_acceptance_failure" });
@@ -365,7 +399,6 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			break;
 		}
 		if (durable.kind === "failure") {
-			await manager.flush();
 			await manager.discardStaged();
 			await manager.discardStaged();
 			const code = retryCode(durable.failure);
@@ -379,7 +412,21 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 			continue;
 		}
 		if (durable.kind === "rename_failure") {
-			await expect(manager.commitStaged()).rejects.toThrow();
+			// Remapping can replace the transcript, so identify it at the move boundary.
+			const publish = native.renameNoReplacePath;
+			const hook = spyOn(native, "renameNoReplacePath").mockImplementation((...args) => {
+				if (args[1] === ctx.finalPath) {
+					const file = fs.lstatSync(args[0], { bigint: true });
+					ctx.discardedTranscripts = new Set([`${file.dev}:${file.ino}`]);
+				}
+				return publish(...args);
+			});
+			try {
+				await expect(manager.commitStaged()).rejects.toThrow();
+				expect(ctx.discardedTranscripts?.size).toBe(1);
+			} finally {
+				hook.mockRestore();
+			}
 			await manager.discardStaged();
 			attempts.push({ selector: script.selector, phase: "durable", code: "post_acceptance_failure" });
 			const after = await residueSnapshot(ctx);
@@ -439,8 +486,8 @@ async function runScriptedLedger(scripts: CandidateScript[], managed = false): P
 		stagingRoot: ctx.stagingRoot,
 		finalExists: finalText !== null,
 		finalText: decodedFinalText,
-		artifactTree: await snapshotTree(ctx.artifactRoot),
-		stagingTree: await snapshotTree(ctx.stagingRoot),
+		artifactTree: await snapshotTree(ctx.artifactRoot, false, ctx),
+		stagingTree: await snapshotTree(ctx.stagingRoot, false, ctx),
 		listing: parentListing,
 		parentListing,
 		allocatedIds: ctx.parentArtifacts.getAllocatedIds(),
@@ -515,6 +562,102 @@ describe("autorouting preflight contract", () => {
 		await expect(stat(finalPath)).rejects.toThrow();
 	});
 
+	for (const memory of [true, false]) {
+		it(`retires a late issuance after cancellation without blocking the caller (memory=${memory})`, async () => {
+			const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-cancel-open-"));
+			const parent = new ArtifactManager(path.join(root, "artifacts"));
+			const controller = new AbortController();
+			const release = Promise.withResolvers<void>();
+			const jobs = new AsyncJobManager({ maxRunningJobs: 1, onJobComplete: async () => {} });
+			const stagingRoot = path.join(root, ".staging");
+			const discardedTranscripts = new Set<string>();
+			const retiring = Promise.withResolvers<void>();
+			const finish = Promise.withResolvers<void>();
+			const rename = native.renameNoReplacePathAsync;
+			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (from, to) => {
+				if (path.basename(to) === "cancel-issue") {
+					controller.abort();
+					await release.promise;
+				}
+				return rename(from, to);
+			});
+			const discard = ArtifactManager.prototype.discardAttemptStaging;
+			const cleanup = spyOn(ArtifactManager.prototype, "discardAttemptStaging").mockImplementation(async function (
+				this: ArtifactManager,
+			) {
+				if (memory) {
+					retiring.resolve();
+					await finish.promise;
+				} else {
+					const file = await stat(path.join(stagingRoot, "cancel-issue.jsonl"), { bigint: true });
+					discardedTranscripts.add(`${file.dev}:${file.ino}`);
+				}
+				await discard.call(this);
+			});
+			const close = SessionManager.prototype.close;
+			const closing = spyOn(SessionManager.prototype, "close").mockImplementation(async function (
+				this: SessionManager,
+				...args
+			) {
+				if (!memory) {
+					retiring.resolve();
+					await finish.promise;
+				}
+				return close.apply(this, args);
+			});
+			try {
+				const model = {
+					provider: "test",
+					id: "model",
+					name: "model",
+					api: "openai-completions",
+					contextWindow: 128_000,
+					maxTokens: 4096,
+					input: [],
+				};
+				const result = await runSubprocessOnce({
+					cwd: root,
+					agent,
+					task: "cancel",
+					assignment: "cancel",
+					index: 0,
+					id: "cancel",
+					modelOverride: ["test/model"],
+					settings: Settings.isolated(),
+					modelRegistry: { authStorage: {}, getAvailable: () => [model], getApiKey: async () => "key" } as never,
+					preflightDurable: true,
+					autoroutingAttemptId: "cancel-issue",
+					asyncJobManager: jobs,
+					signal: controller.signal,
+					parentArtifactManager: parent,
+					sessionFile: memory ? undefined : path.join(root, "candidate.jsonl"),
+				});
+				expect(result.aborted, result.error).toBe(true);
+				expect(cleanup).not.toHaveBeenCalled();
+				expect(jobs.beginIdleRelease()).toBeUndefined();
+				expect(await jobs.dispose({ timeoutMs: 10 })).toBe(false);
+				const completion = jobs.awaitRetainedDisposalCompletion();
+				release.resolve();
+				await retiring.promise;
+				expect(await Promise.race([completion, Bun.sleep(0).then(() => "pending")])).toBe("pending");
+				finish.resolve();
+				await completion;
+				expect(cleanup).toHaveBeenCalledTimes(1);
+				expect(await readdir(path.join(parent.dir, ".staging"))).toEqual([]);
+				if (!memory) {
+					expect(discardedTranscripts.size).toBe(1);
+					expect(await snapshotTree(stagingRoot, false, { stagingRoot, discardedTranscripts })).toBe("[]");
+				}
+			} finally {
+				release.resolve();
+				finish.resolve();
+				closing.mockRestore();
+				cleanup.mockRestore();
+				hook.mockRestore();
+			}
+		});
+	}
+
 	it("fails closed to terminal when the pre-fence discard cleanup itself fails", async () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-real-preflight-discard-"));
 		const finalPath = path.join(root, "candidate.jsonl");
@@ -558,12 +701,18 @@ describe("autorouting preflight contract", () => {
 					getApiKey: async () => "key",
 				} as never,
 				preflightDurable: true,
-				autoroutingAttemptId: "discard-cleanup",
+				autoroutingAttemptId: "explicit-attempt",
 				sessionFile: finalPath,
 			});
 			expect(result.preflightFenceCrossed).toBe(false);
 			expect(result.preflightFailure).toEqual({ kind: "local", op: "preflight_validation", transient: false });
 			expect(result.error ?? "").toContain("Cleanup failure");
+			// The explicit attempt name is independent of the public job ID and stays exclusively owned.
+			const parent = new ArtifactManager(path.join(root, "candidate"));
+			const prior = path.join(parent.dir, ".staging", "explicit-attempt", "prior.log");
+			await writeFile(prior, "prior attempt");
+			await expect(parent.createAttemptStaging("explicit-attempt")).rejects.toThrow("unmapped_staged_artifact");
+			expect(await readFile(prior, "utf8")).toBe("prior attempt");
 		} finally {
 			discardSpy.mockRestore();
 			bootstrapSpy.mockRestore();
@@ -823,7 +972,7 @@ describe("autorouting preflight contract", () => {
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-artifact-ledger-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("attempt");
+		const staged = await parent.createAttemptStaging("attempt");
 		const oldId = await staged.save("candidate", "tool");
 		const map = await parent.commitAttemptStaging(staged, "attempt");
 		expect(map.get(String(oldId))).toBe("1");
@@ -931,11 +1080,14 @@ describe("autorouting preflight contract", () => {
 		expect(rename.stagingTree).toBe("[]");
 		expect(rename.agentUris).toEqual(["agent://0"]);
 
-		expect(rename.failedSnapshots[0]?.after).toEqual(rename.failedSnapshots[0]?.before);
+		const { before: prior, after } = rename.failedSnapshots[0];
+		// A failed transcript rename withdraws the payload but never reissues its reserved ID.
+		const entries: string[] = JSON.parse(prior.artifactTree);
+		expect(after).toEqual({ ...prior, artifactTree: JSON.stringify([...entries, ".artifact-id-1\0"].sort()) });
 		const root = await trackedTemp.mkdtemp(path.join(tmpdir(), "gjc-reservation-failure-"));
 		const parent = new ArtifactManager(path.join(root, "parent"));
 		await parent.save("sibling", "tool");
-		const staged = parent.createAttemptStaging("reservation");
+		const staged = await parent.createAttemptStaging("reservation");
 		await staged.save("candidate", "tool");
 		const before = { tree: await snapshotTree(parent.dir, true), ids: parent.getAllocatedIds() };
 		(staged as unknown as { listFiles: () => Promise<string[]> }).listFiles = async () => {
@@ -978,7 +1130,7 @@ describe("autorouting preflight contract", () => {
 			const parentStore = parent.getManagedStore();
 			if (!parentStore) throw new Error("managed parent artifact store unavailable");
 			await parent.save("sibling", "tool");
-			const staged = parent.createAttemptStaging("managed-reservation");
+			const staged = await parent.createAttemptStaging("managed-reservation");
 			const candidateId = await staged.save("candidate", "tool");
 			const before = { ids: parent.getAllocatedIds() };
 			(staged as unknown as { listFiles: () => Promise<string[]> }).listFiles = async () => {
@@ -1002,7 +1154,33 @@ describe("autorouting preflight contract", () => {
 			try {
 				if (process.platform === "linux")
 					await expect(staged.discardAttemptStaging()).rejects.toThrow("cleanup_pending");
-				else await staged.discardAttemptStaging();
+				else {
+					const target = path.join(parent.dir, ".staging", "managed-reservation");
+					const before = await stat(target, { bigint: true });
+					const leaf = `${candidateId}.tool.log`;
+					const payload = await stat(path.join(target, leaf), { bigint: true });
+					try {
+						await staged.discardAttemptStaging();
+					} catch (error) {
+						if (!(error instanceof ManagedTreeRemovalError) || error.outcome?.route !== "exact") throw error;
+						expect(error.outcome.result).toMatchObject({
+							ok: false,
+							code: "cleanup_pending",
+							payloadDurable: true,
+							detachedPath: `${target}.removing`,
+						});
+						const detached = await stat(`${target}.removing`, { bigint: true });
+						expect([detached.dev, detached.ino]).toEqual([before.dev, before.ino]);
+						const scrubbed = await stat(path.join(`${target}.removing`, leaf), { bigint: true });
+						expect([scrubbed.dev, scrubbed.ino, scrubbed.size, scrubbed.nlink]).toEqual([
+							payload.dev,
+							payload.ino,
+							0n,
+							1n,
+						]);
+					}
+					await expect(stat(target)).rejects.toMatchObject({ code: "ENOENT" });
+				}
 			} finally {
 				removeSpy.mockRestore();
 			}
@@ -1232,13 +1410,40 @@ describe("managed staged publication certainty", () => {
 		expect(artifactTree).toContain(Buffer.from("candidate-owned-artifact").toString("base64"));
 	});
 
+	it("does not sweep concurrent recovery files in the shared staging directory", async () => {
+		const ctx = await createHarnessContext(true);
+		const manager = await openStagedCandidate(ctx, "discard-owned");
+		const staging = manager.getArtifactManager();
+		if (!staging) throw new Error("missing staging manager");
+		const peer = path.join(ctx.stagingRoot, "peer.removing");
+		const evidence = path.join(ctx.stagingRoot, ".gjc-remove-peer");
+		const discard = staging.discardAttemptStaging.bind(staging);
+		const spy = spyOn(staging, "discardAttemptStaging").mockImplementation(async () => {
+			await mkdir(peer, { mode: 0o700 });
+			await writeFile(path.join(peer, "log"), "foreign payload", { mode: 0o600 });
+			await writeFile(evidence, "foreign receipt", { mode: 0o600 });
+			return discard();
+		});
+		try {
+			await manager.discardStaged();
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(await readFile(evidence, "utf8")).toBe("foreign receipt");
+			expect(await readFile(path.join(peer, "log"), "utf8")).toBe("foreign payload");
+			expect(await readdir(ctx.stagingRoot)).not.toContain("discard-owned.jsonl");
+		} finally {
+			spy.mockRestore();
+			await manager.close();
+			await ctx.parentManager?.close();
+		}
+	});
+
 	it("fails closed when a second attempt root is adopted over the staged publication", async () => {
 		const ctx = await createHarnessContext(true);
 		const manager = await openStagedCandidate(ctx, "attempt-double-root");
 		manager.appendSessionInit({ systemPrompt: "test", task: "double-root", tools: [] });
 		// Simulate the double-adoption the executor guard now prevents: a staging root
 		// for a different attempt replaces the publication's own root.
-		const foreignStaging = ctx.parentArtifacts.createAttemptStaging("attempt-foreign");
+		const foreignStaging = await ctx.parentArtifacts.createAttemptStaging("attempt-foreign");
 		manager.adoptArtifactManager(foreignStaging, ctx.parentArtifacts);
 		await expect(manager.commitStagedNestedManaged()).rejects.toThrow(/does not match the staged attempt/);
 		// The pre-fence discard path must fail closed the same way (surfaced through its

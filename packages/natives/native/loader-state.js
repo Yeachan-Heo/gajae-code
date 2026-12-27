@@ -581,11 +581,11 @@ function detectAvx2Support() {
 	}
 
 	if (process.platform === "darwin") {
-		const leaf7 = runCommand("sysctl", ["-n", "machdep.cpu.leaf7_features"]);
+		const leaf7 = runCommand("/usr/sbin/sysctl", ["-n", "machdep.cpu.leaf7_features"]);
 		if (leaf7 && /\bAVX2\b/i.test(leaf7)) {
 			return true;
 		}
-		const features = runCommand("sysctl", ["-n", "machdep.cpu.features"]);
+		const features = runCommand("/usr/sbin/sysctl", ["-n", "machdep.cpu.features"]);
 		return Boolean(features && /\bAVX2\b/i.test(features));
 	}
 
@@ -852,6 +852,9 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	// contract sentinel, independent of the wrapper's generated status enum.
 	if (typeof bindings.pruneFileLock !== "function" || typeof bindings.__piNativesTwoPassPruneV1 !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required two-pass sidecar pruning capability.`);
+	}
+	if (typeof bindings.__piNativesConfinedFsV1 !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required confined filesystem capability.`);
 	}
 }
 

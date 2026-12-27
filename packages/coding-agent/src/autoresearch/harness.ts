@@ -21,8 +21,6 @@ export const DEFAULT_HARNESS_COMMAND = `bash ${HARNESS_FILENAME}`;
 
 export const METRIC_LINE_PREFIX = "METRIC";
 export const ASI_LINE_PREFIX = "ASI";
-export const EXPERIMENT_MAX_LINES = 10;
-export const EXPERIMENT_MAX_BYTES = 4 * 1024;
 
 const DENIED_KEY_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -111,14 +109,6 @@ export function parseHarnessOutput(output: string, primaryMetricName?: string): 
 	return { metrics, primary, asi: parseAsiLines(output) };
 }
 
-export function mergeAsi(base: ASIData | null, override: ASIData | undefined): ASIData | undefined {
-	if (!base && !override) return undefined;
-	return {
-		...(base ?? {}),
-		...(override ?? {}),
-	};
-}
-
 export function commas(value: number): string {
 	const sign = value < 0 ? "-" : "";
 	const digits = String(Math.trunc(Math.abs(value)));
@@ -174,13 +164,6 @@ export function normalizePathSpec(value: string): string {
 	return collapsed.length === 0 ? "." : collapsed;
 }
 
-export function pathMatchesSpec(pathValue: string, specValue: string): boolean {
-	const normalizedPath = normalizePathSpec(pathValue);
-	const normalizedSpec = normalizePathSpec(specValue);
-	if (normalizedSpec === ".") return true;
-	return normalizedPath === normalizedSpec || normalizedPath.startsWith(`${normalizedSpec}/`);
-}
-
 export function dedupeStrings(values: readonly string[]): string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
@@ -191,53 +174,4 @@ export function dedupeStrings(values: readonly string[]): string[] {
 		out.push(trimmed);
 	}
 	return out;
-}
-
-export function ensureNumericMetricMap(value: NumericMetricMap | undefined): NumericMetricMap {
-	if (!value) return {};
-	const out: NumericMetricMap = {};
-	for (const [key, entryValue] of Object.entries(value)) {
-		if (DENIED_KEY_NAMES.has(key)) continue;
-		if (typeof entryValue === "number" && Number.isFinite(entryValue)) {
-			out[key] = entryValue;
-		}
-	}
-	return out;
-}
-
-export function sanitizeAsi(value: { [key: string]: unknown } | undefined): ASIData | undefined {
-	if (!value) return undefined;
-	const result: ASIData = {};
-	for (const [key, entryValue] of Object.entries(value)) {
-		if (DENIED_KEY_NAMES.has(key)) continue;
-		const sanitized = sanitizeAsiValue(entryValue);
-		if (sanitized !== undefined) {
-			result[key] = sanitized;
-		}
-	}
-	return Object.keys(result).length > 0 ? result : undefined;
-}
-
-function sanitizeAsiValue(value: unknown): ASIValue | undefined {
-	if (value === null) return null;
-	if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
-	if (Array.isArray(value)) {
-		const items = value
-			.map(item => sanitizeAsiValue(item))
-			.filter((item): item is NonNullable<typeof item> => item !== undefined);
-		return items;
-	}
-	if (typeof value === "object") {
-		const objectValue = value as { [key: string]: unknown };
-		const result: ASIData = {};
-		for (const [key, entryValue] of Object.entries(objectValue)) {
-			if (DENIED_KEY_NAMES.has(key)) continue;
-			const sanitized = sanitizeAsiValue(entryValue);
-			if (sanitized !== undefined) {
-				result[key] = sanitized;
-			}
-		}
-		return result;
-	}
-	return undefined;
 }

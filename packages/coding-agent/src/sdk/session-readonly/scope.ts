@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type * as natives from "@gajae-code/natives";
 import type { NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
 import { hasFsCode } from "@gajae-code/utils";
+import { type FilesystemScope, parseFilesystemScope } from "../../session/session-confinement";
 import { isSessionTranscriptFileName } from "./format";
 import type { ManagedFileSnapshot } from "./inspection";
 import {
@@ -96,6 +97,8 @@ export interface ListedManagedCandidate {
 	sessionId: string;
 	path: string;
 	cwd: string;
+	/** Filesystem scope recorded in the transcript header; absent for an ordinary session. */
+	filesystemScope?: FilesystemScope;
 	provenance: "v2" | "legacy";
 	identity: Omit<ResumeSessionIdentity, "sha256">;
 	migrationState: "native_v2" | "legacy_unmigrated" | "migrated_v2";
@@ -514,6 +517,7 @@ type CandidatePreflight =
 			kind: "capture";
 			sessionId: string;
 			cwd: string;
+			filesystemScope?: FilesystemScope;
 			diagnosticSessionId?: string;
 			identity: Pick<ManagedFileSnapshot["identity"], "dev" | "ino" | "nlink" | "size" | "mtimeNs" | "ctimeNs">;
 	  }
@@ -551,6 +555,7 @@ function preflightCandidate(filePath: string, scope: ManagedScope): CandidatePre
 		if (header.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string")
 			return invalidCandidatePreflight(filePath, "invalid_header");
 		const diagnosticSessionId = safeManagedCandidateSessionId(header.id);
+		const filesystemScope = parseFilesystemScope(header.filesystemScope);
 		const candidateIdentity = identityFor(header.cwd);
 		if (
 			candidateIdentity.ok &&
@@ -561,6 +566,7 @@ function preflightCandidate(filePath: string, scope: ManagedScope): CandidatePre
 			kind: "capture",
 			sessionId: header.id,
 			cwd: header.cwd,
+			...(filesystemScope === undefined ? {} : { filesystemScope }),
 			...(diagnosticSessionId === undefined ? {} : { diagnosticSessionId }),
 			identity: snapshot.identity,
 		};
@@ -608,6 +614,7 @@ function listedCandidate(
 			sessionId: preflight.sessionId,
 			path: filePath,
 			cwd: preflight.cwd,
+			...(preflight.filesystemScope === undefined ? {} : { filesystemScope: preflight.filesystemScope }),
 			provenance,
 			migrationState: provenance === "v2" ? "native_v2" : "legacy_unmigrated",
 			identity: {
@@ -690,6 +697,7 @@ export function inspectCandidate(
 		const header = value as Record<string, unknown>;
 		if (header.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string")
 			return { code: "invalid_header" };
+		const filesystemScope = parseFilesystemScope(header.filesystemScope);
 		const cwdIdentity = identityFor(header.cwd);
 		if (!cwdIdentity.ok) return { code: nativeIdentityDiagnosticCode(cwdIdentity.code) };
 		const named = fs.lstatSync(filePath, { bigint: true });
@@ -706,6 +714,7 @@ export function inspectCandidate(
 			sessionId: header.id,
 			path: filePath,
 			cwd: header.cwd,
+			...(filesystemScope === undefined ? {} : { filesystemScope }),
 			provenance,
 			migrationState: provenance === "v2" ? "native_v2" : "legacy_unmigrated",
 			identity: {
