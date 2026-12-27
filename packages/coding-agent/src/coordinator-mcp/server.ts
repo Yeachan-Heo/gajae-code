@@ -31,7 +31,7 @@ import { type EnsureBrokerSettings, ensureBroker } from "../sdk/broker/ensure";
 import { DEAD_HOST_HEARTBEAT_SILENCE_MS } from "../sdk/broker/session-index";
 import { lifecycleRequestTimeoutMs } from "../sdk/broker/startup-budget";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
-import { SdkClient, SdkClientError } from "../sdk/client/client";
+import { isTypedConnectionFailureCode, SdkClient, SdkClientError } from "../sdk/client/client";
 import { readSdkBrokerDiscovery } from "../sdk/client/discovery";
 import { reduceTerminalReceiptState } from "../sdk/receipt-state";
 import { type SessionAttachment, SessionRouter, type SessionRouterDeps, SessionRouterError } from "../sdk/router";
@@ -1277,6 +1277,10 @@ const PUBLIC_ERROR_MESSAGES: Record<string, string> = {
 	unavailable: "Coordinator service is unavailable.",
 	timeout: "Coordinator request timed out.",
 	connection_closed: "Coordinator connection closed before completion.",
+	host_unreachable: "Coordinator host is unreachable.",
+	dns_failure: "Coordinator host name could not be resolved.",
+	network_timeout: "Coordinator network request timed out.",
+	connection_reset: "Coordinator connection was reset before completion.",
 	uncertain_after_send: "Coordinator request outcome is uncertain.",
 	endpoint_credential_forbidden: "Coordinator endpoint credentials are not public.",
 	codex_token_file_reregistration_required:
@@ -10730,7 +10734,10 @@ export function createCoordinatorMcpServer(options: CoordinatorMcpServerOptions 
 							// coordinator receipt so a later retry, even after the turn ends,
 							// replays that uncertainty instead of a misleading terminal refusal.
 							const errorCode = String(asRecord(response.error)?.code);
-							if (["ambiguous", "uncertain_after_send", "connection_closed", "timeout"].includes(errorCode))
+							if (
+								["ambiguous", "uncertain_after_send", "connection_closed", "timeout"].includes(errorCode) ||
+								isTypedConnectionFailureCode(errorCode)
+							)
 								return true;
 							const result = asRecord(response.result);
 							return result?.status === "uncertain" && typeof result.terminalAt !== "number";
