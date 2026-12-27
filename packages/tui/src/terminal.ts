@@ -4,6 +4,7 @@ import type { reassertRawTty as reassertRawTtyFn } from "@gajae-code/natives";
 import { $env, $flag, $pickenv } from "@gajae-code/utils";
 import { setKittyProtocolActive } from "./keys";
 import { StdinBuffer } from "./stdin-buffer";
+import { detectTerminalId, isPaseoEmbedder } from "./terminal-capabilities";
 import { flushTerminalOutput, terminalWriterIsDead, writeTerminalOutput } from "./terminal-writer";
 
 type NativeReassertRawTty = typeof reassertRawTtyFn;
@@ -166,8 +167,9 @@ export interface Terminal {
 	// True for the real process stdin/stdout terminal (not virtual test terminals).
 	readonly isProcessTerminal?: boolean;
 
-	// A width reduction physically rewraps printed cells into native history.
-	readonly reflowsOnResize?: boolean;
+	// Whether narrowing rewraps all logical lines, excludes the cursor line
+	// (xterm.js), or leaves viewport reflow to the application.
+	readonly resizeReflow?: "all" | "except-cursor" | "none";
 
 	// Get terminal dimensions
 	get columns(): number;
@@ -316,12 +318,23 @@ function unsubscribeFromStdinErrors(subscriber: (err: Error) => void): void {
 type Osc11QuerySource = "startup" | "poll" | "mode2031";
 type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 
+function detectResizeReflow(): Terminal["resizeReflow"] {
+	// A multiplexer, not the enclosing terminal, owns the pane's history.
+	if ($env.TMUX || $env.STY) return "none";
+	if ($env.TERM_PROGRAM === "herdr") return "all";
+	const id = detectTerminalId();
+	if (isPaseoEmbedder() || id === "vscode") return "except-cursor";
+	// Do not skip rows based on color support or TERM=xterm alone: neither
+	// guarantees that the host actually moved any cells into scrollback.
+	if (id === "base" || id === "trueColor") return "none";
+	return "all";
+}
+
 /**
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
-	// Do not infer the outer terminal's reflow behavior through a multiplexer.
-	readonly reflowsOnResize = $env.TERM_PROGRAM === "herdr" && !$env.TMUX && !$env.STY;
+	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;

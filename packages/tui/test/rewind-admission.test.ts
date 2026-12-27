@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { Container, TUI } from "@gajae-code/tui";
-import { VirtualTerminal } from "./virtual-terminal";
+import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
 
@@ -154,6 +154,75 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
+	for (const [wide, narrow] of [
+		[80, 79],
+		[80, 40],
+		[120, 60],
+		[40, 17],
+	]) {
+		for (const manual of [false, true]) {
+			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (manual: ${manual})`, async () => {
+				const term = new VirtualTerminal(wide, 24, { isProcessTerminal: true });
+				const tui = new TUI(term, undefined, { widthSettleMs: 10 });
+				const body = new Container();
+				const text = rows("row", 72).map(line => `${line}:`.padEnd(wide, "x"));
+				body.addChild({
+					render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+					invalidate() {},
+				});
+				const footer = ["status", "editor"];
+				const pinned = { render: () => footer, invalidate() {} };
+				tui.addChild(body);
+				tui.addChild(pinned);
+				tui.setViewportAnchorComponent(body);
+				tui.setBottomPinnedComponent(pinned);
+				tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+				const checkHistory = () => {
+					const buffer = term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.join("");
+					expect(buffer).toBe(["prior-shell", ...text, ...footer].join(""));
+				};
+				try {
+					term.write("prior-shell\r\n");
+					await term.flush();
+					tui.start();
+					await term.waitForRender();
+					if (manual) {
+						expect(tui.scrollViewportPages(-1)).toBe(true);
+						await term.flush();
+						expect(visible(term)).toEqual([...text.slice(29, 51), ...footer]);
+					}
+					for (const width of [narrow, wide]) {
+						term.resize(width, 24);
+						await term.waitForRender();
+						await Bun.sleep(40);
+						await term.flush();
+						if (manual) {
+							expect(visible(term).slice(-2)).toEqual(footer);
+							expect(term.getScrollBuffer().slice(0, -24).join("")).toBe(
+								`prior-shell${text.slice(0, 50).join("")}`,
+							);
+						} else checkHistory();
+					}
+					if (manual) {
+						expect(tui.followLiveViewport()).toBe(true);
+						await term.flush();
+						checkHistory();
+					}
+					text.push("last reply");
+					tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+					await term.waitForRender();
+					checkHistory();
+					expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+				} finally {
+					tui.stop();
+				}
+			});
+		}
+	}
+
 	for (const { position, live, wide } of [
 		{ position: 0, live: false, wide: false },
 		{ position: 1, live: false, wide: false },
@@ -161,10 +230,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 		{ position: 0, live: false, wide: true },
 	]) {
 		it(`keeps a displaced row once at line ${position} (live: ${live}, wide glyph: ${wide})`, async () => {
-			class ReflowTerminal extends VirtualTerminal {
-				readonly reflowsOnResize = true;
-			}
-			const term = new ReflowTerminal(158, 12, { isProcessTerminal: true });
+			const term = new VirtualTerminal(158, 12, { isProcessTerminal: true });
 			const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 			const body = new Container();
 			const text = rows("line", live ? 9 : 10);

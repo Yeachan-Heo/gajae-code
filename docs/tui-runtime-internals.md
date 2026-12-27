@@ -159,7 +159,8 @@ Resize events are event-driven from `ProcessTerminal` to `TUI.requestResizeRende
 
 Effects:
 
-- The default anchored CLI repaints the viewport at settled width rather than clearing native history and replaying all turns. The renderer remaps the committed prefix across wrapped rows. Herdr reports a reflow-capable host through `TERM_PROGRAM`; the renderer accounts for cells displaced by a narrower pane before admitting newly hidden content. Native history cannot be read back by the CLI, and resize behavior varies between terminal hosts.
+- The default anchored CLI repaints the viewport at settled width rather than clearing native history and replaying all turns. The renderer remaps the committed prefix across wrapped rows. On a reflowing host the renderer accounts for cells displaced by a narrower pane before admitting newly hidden content. For xterm.js hosts that exempt the cursor line from reflow, an inline manual page of text uses one soft-wrapped logical line. Normal output keeps independent rows. No alternate buffer is used.
+- Native history cannot be read back or selectively removed by the CLI. When a host such as Herdr reflows even the cursor line, narrowing a pane while reading an older page can archive some of that page again before the app receives the resize event. Unknown hosts and multiplexers do not assume physical displacement based on `TERM` or color support alone.
 - Terminal multiplexer markers (`TMUX`/`STY`) also select viewport repaint for virtual terminals that inherit them; `PI_TUI_LEGACY_MULTIPLEXER_FULL_RENDER` explicitly restores legacy clear/replay.
 - Virtual/headless terminals without a multiplexer marker retain full redraw for ordinary changes; forced renders use a viewport repaint because they invalidate the prior width.
 - Viewport/top tracking avoids invalid relative cursor math when content or terminal size changes.

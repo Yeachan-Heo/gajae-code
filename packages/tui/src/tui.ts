@@ -5269,6 +5269,7 @@ export class TUI extends Container {
 		for (let row = top; row < Math.min(lines.length, top + oldHeight); row++) {
 			physical.push({ row, column: 0 });
 			if (row < this.#liveOverlapEnd || TERMINAL.isImageLine(lines[row])) continue;
+			if (this.terminal.resizeReflow === "except-cursor" && row === this.#hardwareCursorRow) continue;
 			// A previous split may have already admitted the start of this row.
 			// Only the suffix actually painted can wrap on the next split.
 			const line = lines[row];
@@ -5508,9 +5509,23 @@ export class TUI extends Container {
 		if (!preserveRasterLeases) buffer += "\x1b[H";
 		const committedTranscriptRows: Array<number | null> = [];
 		const selectableStart = Math.max(this.#leadingToolRows, clipBefore);
+		// xterm.js skips the logical line containing the cursor on resize. Keep
+		// the temporary page on that line: otherwise its already archived rows
+		// can scroll into history a second time before the resize callback runs.
+		// Live/committed output always uses independent physical rows.
+		const cursorPage =
+			paintManual &&
+			this.terminal.resizeReflow === "except-cursor" &&
+			this.#viewportAnchorComponent &&
+			this.#viewportOutputSource &&
+			this.#bottomPinnedComponent &&
+			!preserveRasterLeases &&
+			visibleLines.every(
+				line => !TERMINAL.isImageLine(line) && this.#visibleWidthForDifferentialGuard(line) <= width,
+			);
 		for (let screenRow = 0; screenRow < height; screenRow++) {
 			if (preserveRasterLeases) buffer += `\x1b[${screenRow + 1};1H`;
-			else if (screenRow > 0) buffer += avoidScrollback ? "\r\x1b[1B" : "\r\n";
+			else if (screenRow > 0 && !cursorPage) buffer += avoidScrollback ? "\r\x1b[1B" : "\r\n";
 			const lineIndex = nextViewportTop + screenRow;
 			const line = visibleLines[screenRow]!;
 			committedTranscriptRows.push(
@@ -5518,6 +5533,10 @@ export class TUI extends Container {
 					? lineIndex
 					: null,
 			);
+			if (cursorPage) {
+				buffer += line + " ".repeat(width - this.#visibleWidthForDifferentialGuard(line));
+				continue;
+			}
 			const isImage = TERMINAL.isImageLine(line);
 			if (!preserveRasterLeases && avoidScrollback && isImage) buffer += "\x1b7\x1b[2K";
 			if (!isImage && this.#visibleWidthForDifferentialGuard(line) > width) {
@@ -6134,7 +6153,8 @@ export class TUI extends Container {
 			// running-card lane or the settled body maps its admitted prefix.
 			if (
 				anchoredBody &&
-				this.terminal.reflowsOnResize &&
+				this.terminal.resizeReflow &&
+				this.terminal.resizeReflow !== "none" &&
 				width < frontierPreviousWidth &&
 				!reviewingHistory &&
 				!transcriptRebuildPending

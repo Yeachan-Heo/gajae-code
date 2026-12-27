@@ -9,6 +9,8 @@ const XtermTerminal = xterm.Terminal;
  * Virtual terminal for testing using xterm.js for accurate terminal emulation
  */
 export class VirtualTerminal implements Terminal {
+	// @xterm/headless defaults to reflowCursorLine: false.
+	readonly resizeReflow: Terminal["resizeReflow"] = "except-cursor";
 	private xterm: XtermTerminalType;
 	private inputHandler?: (data: string) => void;
 	private resizeHandler?: () => void;
