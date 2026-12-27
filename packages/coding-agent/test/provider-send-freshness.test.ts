@@ -61,12 +61,13 @@ describe("provider send freshness fence", () => {
 		return { registry, modelsPath, authStorage };
 	}
 
-	test("accepts a republished model with an omitted undefined OAuth flag but rejects an actual change", async () => {
+	test("accepts omitted optional fields across catalog reloads but rejects an actual auth change", async () => {
 		const { registry } = await setup();
 		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
 		const freshness = createProviderSendFreshness(registry, model, undefined)!;
-		const current = { ...model, isOAuth: undefined as boolean | undefined };
-		if (Object.hasOwn(model, "isOAuth")) Reflect.deleteProperty(current, "isOAuth");
+		const current: typeof model = { ...model, isOAuth: undefined, longContextPricing: undefined };
+		if (Object.hasOwn(model, "isOAuth")) delete current.isOAuth;
+		if (Object.hasOwn(model, "longContextPricing")) delete current.longContextPricing;
 		const lookup = vi.spyOn(registry, "getCurrentModelRow").mockReturnValue(current);
 		try {
 			const finalize = await freshness(dispatch);

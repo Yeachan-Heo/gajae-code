@@ -102,13 +102,14 @@ export function createProviderSendFreshness(
 					});
 		if (!row) return false;
 		if (row === model) return true;
-		// A cached custom row may omit isOAuth while its rebuilt transport
-		// has an own undefined property. Compare values, not key presence;
-		// an explicit true or false must still invalidate a stale capture.
-		return isDeepStrictEqual(
-			{ ...model, isOAuth: model.isOAuth, headers: registry.getRequestHeaders(model, undefined) },
-			{ ...row, isOAuth: row.isOAuth, headers: registry.getRequestHeaders(row, undefined) },
-		);
+		// Cached rows can omit optional fields that a rebuilt catalog writes
+		// as undefined (e.g. isOAuth, longContextPricing). Compare the union
+		// of top-level fields by value, keeping nested definitions strict.
+		const definition = (entry: Model<Api>) => {
+			const fields = { ...entry, headers: registry.getRequestHeaders(entry, undefined) };
+			return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));
+		};
+		return isDeepStrictEqual(definition(model), definition(row));
 	};
 
 	const decide = (): Promise<void> | undefined => {
