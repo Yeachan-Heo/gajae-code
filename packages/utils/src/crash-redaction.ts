@@ -640,7 +640,7 @@ function findYamlBlockScalarSpansWithRules(
 		}
 		if (structure !== "blind") {
 			// A "header" inside a quoted container value is data, not a block scalar.
-			quotedContainers ??= findQuotedContainerDataSpansIn(text);
+			quotedContainers ??= findQuotedContainerDataSpansIn(text, !rules.isV1);
 			if (
 				positionInsideSpans(quotedContainers, lineStart) ||
 				positionInsideSpans(quotedContainers, lineStart + header.indentation)
@@ -711,6 +711,21 @@ function opensQuotedValue(text: string, index: number, start: number): boolean {
 }
 
 /**
+ * A word-internal apostrophe (`O'Brien`, `users'`) is normally data, but it may also
+ * open a string that ends at the closing quote right before a bracket, such as the
+ * `'}` in `Note: FAKECANARY'}`. Treat it as an opening quote only when the next
+ * matching apostrophe is followed by the container's current closing bracket, so
+ * an apostrophe in a following diagnostic (`can't load x`) cannot extend the value.
+ */
+function ambiguousApostropheOpensQuote(text: string, index: number, closing: string, limit: number): boolean {
+	const nextQuote = text.indexOf("'", index + 1);
+	if (nextQuote < 0 || nextQuote >= limit) return false;
+	let after = nextQuote + 1;
+	while (after < limit && (text[after] === " " || text[after] === "\t")) after++;
+	return text[after] === closing;
+}
+
+/**
  * Whether `position` sits in a YAML comment. A comment starts at `#` in the first column or after
  * whitespace, and only outside a quoted scalar. An inline comment ends the structural line just
  * as a leading one does, so a container assignment written after it is prose, not structure.
@@ -746,7 +761,7 @@ function positionOnCommentLine(text: string, position: number): boolean {
  * inside one of these is ordinary string data, not document structure, so the block scan must not
  * start there and eat the rest of the enclosing document.
  */
-function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
+function findQuotedContainerDataSpansIn(text: string, allowAmbiguousApostrophe = true): PrivateKeySpan[] {
 	const spans: PrivateKeySpan[] = [];
 	const lineScan = createLineEndScan();
 	ANY_CONTAINER_ASSIGNMENT.lastIndex = 0;
@@ -764,6 +779,7 @@ function findQuotedContainerDataSpansIn(text: string): PrivateKeySpan[] {
 			containerStart,
 			text.length - containerStart,
 			lineScan,
+			allowAmbiguousApostrophe,
 		).value;
 		let quote: string | undefined;
 		let quoteStart = -1;
@@ -2380,14 +2396,14 @@ function redactCredentialContainers(text: string, rules: CredentialRedactionRule
 	if (!rules.containerCandidatePattern.test(text) && !rules.camelContainerCandidatePattern.test(text)) return text;
 	const { assignment, camel } = containerAssignmentPatterns(rules);
 	const state: ContainerScanState = { exhausted: false };
-	const generic = redactCredentialContainersWithPattern(text, assignment, bounded, state);
+	const generic = redactCredentialContainersWithPattern(text, assignment, bounded, state, !rules.isV1);
 	if (state.exhausted) {
 		// The cutoff cannot prove that what it kept is safe for the rules that read this text next:
 		// it removes the footer a block pairs with and the `@` that ends a URL's userinfo. One
 		// marker for the whole text is the only cut that holds for every later rule.
 		return "«redacted»";
 	}
-	const camelMasked = redactCredentialContainersWithPattern(generic, camel, bounded, state);
+	const camelMasked = redactCredentialContainersWithPattern(generic, camel, bounded, state, !rules.isV1);
 	return state.exhausted ? "«redacted»" : camelMasked;
 }
 
@@ -2432,12 +2448,12 @@ function findCredentialContainerSpansIn(text: string, rules: CredentialRedaction
 	const { assignment, camel } = containerAssignmentPatterns(rules);
 	const spans: PrivateKeySpan[] = [];
 	const state: ContainerScanState = { exhausted: false };
-	collectCredentialContainerSpans(text, assignment, true, state, spans);
+	collectCredentialContainerSpans(text, assignment, true, state, spans, !rules.isV1);
 	// The camel pass scans the same original text instead of the generic pass's output. Its key
 	// pattern is expensive on a long run of one letter, so it only runs when a camel-shaped key is
 	// actually followed by an assignment; without one the container pattern cannot match.
 	if (!state.exhausted && rules.camelContainerCandidatePattern.test(text)) {
-		collectCredentialContainerSpans(text, camel, true, state, spans);
+		collectCredentialContainerSpans(text, camel, true, state, spans, !rules.isV1);
 	}
 	if (state.exhausted) return [{ start: 0, end: text.length }];
 	spans.sort((left, right) => left.start - right.start || right.end - left.end);
@@ -2465,9 +2481,10 @@ function redactCredentialContainersWithPattern(
 	assignment: RegExp,
 	bounded: boolean,
 	state: ContainerScanState,
+	allowAmbiguousApostrophe = true,
 ): string {
 	const spans: PrivateKeySpan[] = [];
-	collectCredentialContainerSpans(text, assignment, bounded, state, spans);
+	collectCredentialContainerSpans(text, assignment, bounded, state, spans, allowAmbiguousApostrophe);
 	return applyContainerSpans(text, spans);
 }
 
@@ -2482,6 +2499,7 @@ function collectCredentialContainerSpans(
 	bounded: boolean,
 	state: ContainerScanState,
 	spans: PrivateKeySpan[],
+	allowAmbiguousApostrophe = true,
 ): void {
 	const budget = createContainerScanBudget(text.length, bounded);
 	const lineScan = createLineEndScan();
@@ -2496,7 +2514,7 @@ function collectCredentialContainerSpans(
 			state.exhausted = true;
 			return;
 		}
-		const scan = findCredentialContainerEnd(text, containerStart, suffixLength, lineScan);
+		const scan = findCredentialContainerEnd(text, containerStart, suffixLength, lineScan, allowAmbiguousApostrophe);
 		budget.remaining -= scan.scanned;
 		const containerEnd = scan.value;
 		// `[REDACTED_TOKEN]` from an earlier pass is bracketed but is a placeholder, not a
@@ -2613,6 +2631,7 @@ function findCredentialContainerEnd(
 	start: number,
 	lookahead: number,
 	lineScan: LineEndScan,
+	allowAmbiguousApostrophe = true,
 ): BoundedScan<number> {
 	const limit = Math.min(text.length, start + lookahead);
 	// An unterminated container always consumes at least its opening character so the
@@ -2647,7 +2666,13 @@ function findCredentialContainerEnd(
 			if (character === quote) quote = undefined;
 			continue;
 		}
-		if ((character === '"' || character === "'" || character === "`") && opensQuotedValue(text, index, start)) {
+		if (
+			(character === '"' || character === "'" || character === "`") &&
+			(opensQuotedValue(text, index, start) ||
+				(allowAmbiguousApostrophe &&
+					character === "'" &&
+					ambiguousApostropheOpensQuote(text, index, closing[closing.length - 1] ?? "", limit)))
+		) {
 			quote = character;
 			continue;
 		}
@@ -2842,10 +2867,11 @@ function redactEscapedAuthorizationContinuations(text: string): string {
  */
 function redactCrashSecretsWithRulesPreservingLines(text: string, rules: CredentialRedactionRules): string {
 	let redacted: string = redactEscapedAuthorizationContinuations(text);
-	// Redact folded headers first (already works line-by-line)
-	redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
-	// Then container redaction with line-preserving hook
+	// Container redaction must see the original brackets before folded-header line rules
+	// rewrite their structure into placeholders.
 	redacted = redactCredentialContainersPreservingLines(redacted, rules);
+	// Redact folded headers next (already works line-by-line)
+	redacted = redactFoldedHeaders(redactMultilineQuotedCredentials(redacted, rules), rules);
 	// Block scalar bodies (already works line-by-line, preserving structure)
 	redacted = redactYamlBlockScalars(redacted, rules);
 

@@ -2290,3 +2290,33 @@ describe("fatal handler process fixtures", () => {
 		expect(contents).toContain("spawned rejection boom");
 	});
 });
+
+describe("crash redaction apostrophe credential containers", () => {
+	const values = ["O'Brien", "users'", "'tis", "D'Angelo"];
+	const diagnostics = [
+		"Error: can't load usefulDiagnostic\n    at main (app.ts:2:3)",
+		"Error: usefulDiagnostic [x]\n    at main (app.ts:2:3)",
+	];
+
+	it("keeps the following diagnostic after a bracketed value with an apostrophe", () => {
+		for (const value of values) {
+			for (const diagnostic of diagnostics) {
+				const input = `password:\n  [\n    ${value}\n  ]\n${diagnostic}`;
+				for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+					const output = redact(input);
+					expect(output).not.toContain(value);
+					expect(output).toContain(diagnostic);
+				}
+			}
+		}
+	});
+
+	it("keeps hiding text that could still be part of a quoted credential value", () => {
+		const input = `api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}`;
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const output = redact(input);
+			expect(output).not.toContain("FAKECANARY");
+			expect(output).toContain("«redacted»");
+		}
+	});
+});

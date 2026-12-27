@@ -249,6 +249,24 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).not.toContain("correct-horse-battery-staple");
 		expect(output).toContain("at main");
 	});
+
+	it("preserves diagnostics after apostrophe credential values and hides ambiguous quoted tails", () => {
+		const values = ["O'Brien", "users'", "'tis", "D'Angelo"];
+		const diagnostics = [
+			"Error: can't load usefulDiagnostic\n    at main (app.ts:2:3)",
+			"Error: usefulDiagnostic [x]\n    at main (app.ts:2:3)",
+		];
+		for (const value of values) {
+			for (const diagnostic of diagnostics) {
+				const output = sanitized(`password:\n  [\n    ${value}\n  ]\n${diagnostic}`);
+				expect(output).not.toContain(value);
+				expect(output).toContain(diagnostic);
+			}
+		}
+		const fake = sanitized("api_key:\n{\nO'Brien\n}\nNote: FAKECANARY'}");
+		expect(fake).not.toContain("FAKECANARY");
+		expect(fake).toContain("«redacted»");
+	});
 });
 
 describe("fenceCrashText", () => {
