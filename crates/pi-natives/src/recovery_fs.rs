@@ -564,10 +564,14 @@ fn exchange_managed_replacement(
 	candidate_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	mode: ReplacementMode,
 	release_destination_authority: impl FnOnce(),
 ) -> Result<(), &'static str> {
 	#[cfg(test)]
 	if let Some(Some(code)) = take_retained_publish_fault(true) {
+		if mode == ReplacementMode::AtomicControl {
+			return Err(atomic_rename_error(Some(code)));
+		}
 		return if rename_flags_unsupported(Some(code)) {
 			exchange_through_link(
 				candidate_parent,
@@ -594,7 +598,11 @@ fn exchange_managed_replacement(
 	{
 		return Ok(());
 	}
-	if !rename_flags_unsupported(std::io::Error::last_os_error().raw_os_error()) {
+	let errno = std::io::Error::last_os_error().raw_os_error();
+	if mode == ReplacementMode::AtomicControl {
+		return Err(atomic_rename_error(errno));
+	}
+	if !rename_flags_unsupported(errno) {
 		return Err("io_error");
 	}
 	exchange_through_link(
@@ -649,6 +657,7 @@ fn rename_replacement_candidate_no_replace(
 	source_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	mode: ReplacementMode,
 	release_source_authority: impl FnOnce(),
 ) -> Result<(), &'static str> {
 	#[cfg(test)]
@@ -671,9 +680,16 @@ fn rename_replacement_candidate_no_replace(
 		if renamed == 0 {
 			return Ok(());
 		}
-		if !rename_flags_unsupported(std::io::Error::last_os_error().raw_os_error()) {
+		let errno = std::io::Error::last_os_error().raw_os_error();
+		if mode == ReplacementMode::AtomicControl {
+			return Err(atomic_rename_error(errno));
+		}
+		if !rename_flags_unsupported(errno) {
 			return Err("io_error");
 		}
+	}
+	if mode == ReplacementMode::AtomicControl {
+		return Err("atomic_unavailable");
 	}
 	let source_before = statat(source_parent, source_name)?;
 	if !reaper_owner_file_stat(&source_before) {
@@ -1737,6 +1753,53 @@ impl RecoveryFsRoot {
 		}
 	}
 
+	/// Exchange a fixed-width owner-only control leaf without a link fallback.
+	#[napi]
+	pub fn replace_managed_atomic_owner_only(
+		&self,
+		relative_path: String,
+		data: Uint8Array,
+		expected_dev: String,
+		expected_ino: String,
+		expected_size: String,
+		expected_mtime_ns: String,
+		expected_ctime_ns: String,
+		expected_sha256: String,
+	) -> RecoveryFsResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root_and_recovery(&self.root, &self.recovery, &self.reaper, |root, recovery| {
+				replace_managed_inner(
+					ReplacementMode::AtomicControl,
+					root,
+					recovery,
+					&relative_path,
+					data.as_ref(),
+					&expected_dev,
+					&expected_ino,
+					&expected_size,
+					&expected_mtime_ns,
+					&expected_ctime_ns,
+					&expected_sha256,
+				)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (
+				relative_path,
+				data,
+				expected_dev,
+				expected_ino,
+				expected_size,
+				expected_mtime_ns,
+				expected_ctime_ns,
+				expected_sha256,
+			);
+			RecoveryFsResult::failure("atomic_unavailable")
+		}
+	}
+
 	/// Synchronously append one record to an exact retained managed file without
 	/// replacing its inode or creating recovery copies.
 	#[napi]
@@ -2792,7 +2855,17 @@ fn create(
 	data: &[u8],
 	max_content_bytes: u64,
 ) -> Result<RecoveryFsResult, &'static str> {
-	use std::os::fd::{AsRawFd, FromRawFd};
+	create_inner(root, relative_path, data, max_content_bytes, false)
+}
+
+#[cfg(target_os = "linux")]
+fn create_inner(
+	root: &File,
+	relative_path: &str,
+	data: &[u8],
+	max_content_bytes: u64,
+	preserve_on_failure: bool,
+) -> Result<RecoveryFsResult, &'static str> {
 	if data.len() as u64 > max_content_bytes {
 		return Err("content_too_large");
 	}
@@ -2827,6 +2900,10 @@ fn create(
 				.map_err(|error| io_error_code(&error, "fsync_failed"))
 		});
 	if let Err(code) = written {
+		if preserve_on_failure {
+			// An atomic control candidate name may no longer denote our descriptor.
+			return Err(code);
+		}
 		// The file this call created holds a partial copy at best. Remove it, so a
 		// caller retrying a full device does not leave one per attempt; a removal
 		// that cannot be confirmed is reported instead of the retryable code.
@@ -2865,13 +2942,7 @@ fn same_expected(
 	ctime_ns: &str,
 	sha256: &str,
 ) -> Result<bool, &'static str> {
-	let identity = regular_identity(file)?;
-	Ok(identity.dev == dev
-		&& identity.ino == ino
-		&& identity.size == size
-		&& identity.mtime_ns == mtime_ns
-		&& identity.ctime_ns == ctime_ns
-		&& digest_hex(file)? == sha256)
+	ReplacementMode::Managed.matches(file, dev, ino, size, mtime_ns, Some(ctime_ns), sha256)
 }
 
 #[cfg(target_os = "linux")]
@@ -2907,12 +2978,7 @@ fn same_expected_after_rename(
 	mtime_ns: &str,
 	sha256: &str,
 ) -> Result<bool, &'static str> {
-	let identity = regular_identity(file)?;
-	Ok(identity.dev == dev
-		&& identity.ino == ino
-		&& identity.size == size
-		&& identity.mtime_ns == mtime_ns
-		&& digest_hex(file)? == sha256)
+	ReplacementMode::Managed.matches(file, dev, ino, size, mtime_ns, None, sha256)
 }
 
 #[cfg(target_os = "linux")]
@@ -4534,6 +4600,75 @@ fn discard_managed_candidate(parent: &File, name: &CString) {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_CONTROL_BYTES: usize = 44;
+
+#[cfg(target_os = "linux")]
+fn atomic_rename_error(errno: Option<i32>) -> &'static str {
+	if rename_flags_unsupported(errno) || errno == Some(libc::EOPNOTSUPP) {
+		"atomic_unavailable"
+	} else {
+		"io_error"
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplacementMode {
+	Managed,
+	AtomicControl,
+}
+
+#[cfg(target_os = "linux")]
+impl ReplacementMode {
+	fn digest(self, file: &File) -> Result<String, &'static str> {
+		if self == Self::Managed {
+			return digest_hex(file);
+		}
+		let before = regular_identity(file)?;
+		crate::path_identity::platform::verify_created_owner_only_file(file)?;
+		// Bound even a concurrent append, independent of the observed st_size.
+		let mut reader = file;
+		reader.seek(SeekFrom::Start(0)).map_err(|_| "io_error")?;
+		let mut bytes = Vec::with_capacity(MAX_CONTROL_BYTES + 1);
+		reader
+			.take((MAX_CONTROL_BYTES + 1) as u64)
+			.read_to_end(&mut bytes)
+			.map_err(|_| "io_error")?;
+		#[cfg(test)]
+		if let Some(hook) = AFTER_DIGEST_READ.with(|slot| slot.take()) {
+			hook();
+		}
+		if bytes.len() > MAX_CONTROL_BYTES
+			|| before.size != bytes.len().to_string()
+			|| regular_identity(file)? != before
+		{
+			return Err("identity_mismatch");
+		}
+		Ok(hex_digest(Sha256::digest(bytes).into()))
+	}
+
+	fn matches(
+		self,
+		file: &File,
+		dev: &str,
+		ino: &str,
+		size: &str,
+		mtime_ns: &str,
+		ctime_ns: Option<&str>,
+		sha256: &str,
+	) -> Result<bool, &'static str> {
+		let identity = regular_identity(file)?;
+		Ok(identity.dev == dev
+			&& identity.ino == ino
+			&& identity.size == size
+			&& identity.mtime_ns == mtime_ns
+			&& ctime_ns.is_none_or(|ctime| identity.ctime_ns == ctime)
+			&& self.digest(file)? == sha256
+			&& (self == Self::Managed || regular_identity(file)? == identity))
+	}
+}
+
+#[cfg(target_os = "linux")]
 fn replace_managed(
 	root: &File,
 	recovery: Option<&File>,
@@ -4546,30 +4681,79 @@ fn replace_managed(
 	expected_ctime_ns: &str,
 	expected_sha256: &str,
 ) -> Result<RecoveryFsResult, &'static str> {
-	let recovery_parent = recovery_directory(root, recovery)?;
-	let authorized = open_existing(root, relative_path, false)?;
-	// Unlocked: a stale writer is refused before it builds a candidate. The check
-	// that decides is repeated under the lock below.
-	if !same_expected(
-		&authorized,
+	replace_managed_inner(
+		ReplacementMode::Managed,
+		root,
+		recovery,
+		relative_path,
+		data,
 		expected_dev,
 		expected_ino,
 		expected_size,
 		expected_mtime_ns,
 		expected_ctime_ns,
 		expected_sha256,
-	)? {
+	)
+}
+
+#[cfg(target_os = "linux")]
+fn replace_managed_inner(
+	mode: ReplacementMode,
+	root: &File,
+	recovery: Option<&File>,
+	relative_path: &str,
+	data: &[u8],
+	expected_dev: &str,
+	expected_ino: &str,
+	expected_size: &str,
+	expected_mtime_ns: &str,
+	expected_ctime_ns: &str,
+	expected_sha256: &str,
+) -> Result<RecoveryFsResult, &'static str> {
+	use crate::path_identity::platform::verify_retained_owner_only_directory;
+	let atomic = mode == ReplacementMode::AtomicControl;
+	if atomic {
+		if relative_path.contains('/') || segments(relative_path)?.len() != 1 {
+			return Err("invalid_path");
+		}
+		if data.len() > MAX_CONTROL_BYTES {
+			return Err("content_too_large");
+		}
+		if expected_size != data.len().to_string() {
+			return Err("identity_mismatch");
+		}
+		verify_retained_owner_only_directory(root)?;
+	}
+	let recovery_parent = recovery_directory(root, recovery)?;
+	if atomic {
+		verify_retained_owner_only_directory(&recovery_parent)?;
+	}
+	let authorized = open_existing(root, relative_path, false)?;
+	// Unlocked: a stale writer is refused before it builds a candidate. The check
+	// that decides is repeated under the lock below.
+	let predecessor_matches = || {
+		mode.matches(
+			&authorized,
+			expected_dev,
+			expected_ino,
+			expected_size,
+			expected_mtime_ns,
+			Some(expected_ctime_ns),
+			expected_sha256,
+		)
+	};
+	if !predecessor_matches()? {
 		return Err("identity_mismatch");
 	}
-	let candidate = (0..16)
+	let (candidate, created_identity) = (0..16)
 		.find_map(|_| {
 			let name = managed_recovery_name(
 				".gjc-managed-replace",
 				MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed),
 			)
 			.ok()?;
-			match create(&recovery_parent, &name, data, MAX_MANAGED_CONTENT_BYTES) {
-				Ok(_) => Some(Ok(name)),
+			match create_inner(&recovery_parent, &name, data, MAX_MANAGED_CONTENT_BYTES, atomic) {
+				Ok(created) => Some(Ok((name, created.identity))),
 				Err("already_exists") => None,
 				Err(error) => Some(Err(error)),
 			}
@@ -4580,7 +4764,9 @@ fn replace_managed(
 	let staging_identity = regular_identity(&staging_file)?;
 	crate::path_identity::platform::verify_created_owner_only_file(&staging_file)?;
 	let candidate_digest = hex_digest(Sha256::digest(data).into());
-	if digest_hex(&staging_file)? != candidate_digest {
+	if (atomic && created_identity.as_ref() != Some(&staging_identity))
+		|| mode.digest(&staging_file)? != candidate_digest
+	{
 		return Err("identity_mismatch");
 	}
 	let staging_candidate = candidate;
@@ -4593,21 +4779,30 @@ fn replace_managed(
 	)?;
 	let staging_name = CString::new(staging_candidate).map_err(|_| "io_error")?;
 	let candidate_name = CString::new(candidate.clone()).map_err(|_| "io_error")?;
+	if atomic
+		&& !stat_matches_regular_identity(
+			&statat(&recovery_parent, &staging_name)?,
+			&staging_identity,
+		) {
+		return Err("identity_mismatch");
+	}
 	rename_replacement_candidate_no_replace(
 		&recovery_parent,
 		&staging_name,
 		&recovery_parent,
 		&candidate_name,
+		mode,
 		move || drop(staging_file),
 	)?;
 	let candidate_file = open_existing(&recovery_parent, &candidate, false)?;
 	let candidate_identity = regular_identity(&candidate_file)?;
-	if !same_expected_after_rename(
+	if !mode.matches(
 		&candidate_file,
 		&staging_identity.dev,
 		&staging_identity.ino,
 		&staging_identity.size,
 		&staging_identity.mtime_ns,
+		None,
 		&candidate_digest,
 	)? {
 		return Err("identity_mismatch");
@@ -4623,16 +4818,11 @@ fn replace_managed(
 	// before its rename (see `exchange_managed_replacement`), so on a mount without
 	// rename flags the swap step itself stays unserialized.
 	let fenced = (|| {
-		lock_managed_transcript(&authorized)?;
-		if !same_expected(
-			&authorized,
-			expected_dev,
-			expected_ino,
-			expected_size,
-			expected_mtime_ns,
-			expected_ctime_ns,
-			expected_sha256,
-		)? {
+		let locked = lock_managed_transcript(&authorized)?;
+		if atomic && (!locked || is_nfs(&authorized)?) {
+			return Err("atomic_unavailable");
+		}
+		if !predecessor_matches()? {
 			return Err("identity_mismatch");
 		}
 		// Another writer may have swapped the name since `authorized` was opened.
@@ -4644,12 +4834,31 @@ fn replace_managed(
 		Ok(())
 	})();
 	if let Err(code) = fenced {
-		discard_managed_candidate(&candidate_parent, &candidate_name);
+		if !atomic {
+			discard_managed_candidate(&candidate_parent, &candidate_name);
+		}
 		return Err(code);
 	}
 	#[cfg(test)]
 	if let Some(hook) = BEFORE_MANAGED_REPLACE_EXCHANGE.with(|hook| hook.borrow_mut().take()) {
 		hook();
+	}
+	if atomic {
+		verify_retained_owner_only_directory(root)?;
+		verify_retained_owner_only_directory(&destination_parent)?;
+		verify_retained_owner_only_directory(&candidate_parent)?;
+		let predecessor = regular_identity(&authorized)?;
+		if mode.digest(&candidate_file)? != candidate_digest
+			|| !predecessor_matches()?
+			|| !stat_matches_regular_identity(
+				&statat(&candidate_parent, &candidate_name)?,
+				&candidate_identity,
+			) || !stat_matches_regular_identity(
+			&statat(&destination_parent, &destination_name)?,
+			&predecessor,
+		) {
+			return Err("identity_mismatch");
+		}
 	}
 	// The descriptor proving the destination's identity is held across the
 	// exchange, matching the authority `renameat2` would have carried. On the
@@ -4665,6 +4874,7 @@ fn replace_managed(
 		&candidate_name,
 		&destination_parent,
 		&destination_name,
+		mode,
 		move || {
 			drop(authorized);
 		},
@@ -4682,15 +4892,16 @@ fn replace_managed(
 			let named_candidate = regular_identity(&candidate_file)?;
 			if named_candidate.dev != candidate_identity.dev
 				|| named_candidate.ino != candidate_identity.ino
-				|| digest_hex(&candidate_file)? != candidate_digest
+				|| mode.digest(&candidate_file)? != candidate_digest
 				|| replacement_identity.dev != candidate_identity.dev
 				|| replacement_identity.ino != candidate_identity.ino
-				|| !same_expected_after_rename(
+				|| !mode.matches(
 					&displaced,
 					expected_dev,
 					expected_ino,
 					expected_size,
 					expected_mtime_ns,
+					None,
 					expected_sha256,
 				)? {
 				return Err("identity_mismatch");
@@ -4719,10 +4930,19 @@ fn replace_managed(
 	let terminal_replacement =
 		statat(&destination_parent, &destination_name).map_err(|_| "io_error")?;
 	let terminal_displaced = statat(&candidate_parent, &candidate_name).map_err(|_| "io_error")?;
+	let terminal_digest = |file: &File| {
+		mode.digest(file).map_err(|code| {
+			if atomic {
+				"identity_changed_after_write"
+			} else {
+				code
+			}
+		})
+	};
 	if terminal_replacement_identity != replacement_identity
 		|| terminal_displaced_identity != displaced_identity
-		|| digest_hex(&replacement)? != candidate_digest
-		|| digest_hex(&displaced)? != expected_sha256
+		|| terminal_digest(&replacement)? != candidate_digest
+		|| terminal_digest(&displaced)? != expected_sha256
 		|| !stat_matches_regular_identity(&terminal_replacement, &terminal_replacement_identity)
 		|| !stat_matches_regular_identity(&terminal_displaced, &terminal_displaced_identity)
 	{
@@ -4736,7 +4956,28 @@ fn replace_managed(
 		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed),
 	)?;
 	let completed_candidate_name = CString::new(completed_candidate).map_err(|_| "io_error")?;
-	if rename_file_no_replace(
+	if atomic {
+		verify_retained_owner_only_directory(&destination_parent)
+			.map_err(|_| "rollback_unavailable")?;
+		verify_retained_owner_only_directory(&candidate_parent)
+			.map_err(|_| "rollback_unavailable")?;
+		let live = statat(&destination_parent, &destination_name)
+			.map_err(|_| "identity_changed_after_write")?;
+		if !stat_matches_regular_identity(&live, &replacement_identity) {
+			return Err("identity_changed_after_write");
+		}
+		let named = statat(&candidate_parent, &candidate_name).map_err(|_| "rollback_unavailable")?;
+		if !stat_matches_regular_identity(&named, &displaced_identity) {
+			return Err("rollback_unavailable");
+		}
+		renameat2_no_replace(
+			&candidate_parent,
+			&candidate_name,
+			&candidate_parent,
+			&completed_candidate_name,
+		)
+		.map_err(|_| "rollback_unavailable")?;
+	} else if rename_file_no_replace(
 		&candidate_parent,
 		&candidate_name,
 		&candidate_parent,
@@ -5634,6 +5875,134 @@ mod tests {
 
 	fn file_digest(contents: &[u8]) -> String {
 		hex_digest(Sha256::digest(contents).into())
+	}
+
+	fn control_fixture() -> (TempDir, File, RecoveryFsIdentity) {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		root
+			.set_permissions(fs::Permissions::from_mode(0o700))
+			.expect("owner-only root");
+		let identity = managed_file(&root, "counter", b"0001");
+		(temporary, root, identity)
+	}
+
+	fn swap_control(
+		root: &File,
+		identity: &RecoveryFsIdentity,
+		path: &str,
+		data: &[u8],
+	) -> Result<RecoveryFsResult, &'static str> {
+		replace_managed_inner(
+			ReplacementMode::AtomicControl,
+			root,
+			None,
+			path,
+			data,
+			&identity.dev,
+			&identity.ino,
+			&identity.size,
+			&identity.mtime_ns,
+			&identity.ctime_ns,
+			&file_digest(b"0001"),
+		)
+	}
+
+	#[test]
+	fn atomic_control_rejects_unsupported_exchange_without_fallback() {
+		for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+			let (temporary, root, identity) = control_fixture();
+			set_retained_publish_faults([RetainedPublishFault::Rename(code)]);
+			let result = swap_control(&root, &identity, "counter", b"0002");
+			assert_eq!(result.err(), Some("atomic_unavailable"));
+			let file = File::open(temporary.0.join("counter")).expect("live predecessor");
+			assert!(regular_identity(&file).expect("identity") == identity);
+			assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+		}
+	}
+
+	#[test]
+	fn atomic_control_stale_name_preserves_competing_file() {
+		let (temporary, root, identity) = control_fixture();
+		let directory = temporary.0.clone();
+		BEFORE_MANAGED_REPLACE_EXCHANGE.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				fs::rename(directory.join("counter"), directory.join("old")).expect("move counter");
+				write_reaper_file(&directory, "counter", b"0003", 0o600);
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("identity_mismatch"));
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("competitor"), b"0003");
+		assert_eq!(fs::read(temporary.0.join("old")).expect("predecessor"), b"0001");
+	}
+
+	#[test]
+	fn atomic_control_rejects_non_owner_only_files_and_directories() {
+		for path in ["", "counter", ".gjc-recovery"] {
+			let (temporary, root, _) = control_fixture();
+			ensure_managed_directory(&root, ".gjc-recovery").expect("recovery");
+			let mode = if path == "counter" { 0o640 } else { 0o750 };
+			fs::set_permissions(temporary.0.join(path), fs::Permissions::from_mode(mode))
+				.expect("grant group access");
+			let counter = File::open(temporary.0.join("counter")).expect("counter");
+			let identity = regular_identity(&counter).expect("current identity");
+			let result = swap_control(&root, &identity, "counter", b"0002");
+			assert_eq!(result.err(), Some("mode_mismatch"));
+			assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+		}
+	}
+
+	#[test]
+	fn atomic_control_checks_leaf_width_and_ctime_before_staging() {
+		let (temporary, root, mut identity) = control_fixture();
+		for (path, data, code) in [
+			("./counter", &b"0002"[..], "invalid_path"),
+			("counter", &b"002"[..], "identity_mismatch"),
+			("counter", &[0; 45][..], "content_too_large"),
+		] {
+			assert_eq!(swap_control(&root, &identity, path, data).err(), Some(code));
+		}
+		identity.ctime_ns = "0".to_owned();
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("identity_mismatch"));
+		assert_eq!(
+			fs::read_dir(temporary.0.join(".gjc-recovery"))
+				.expect("recovery")
+				.count(),
+			0
+		);
+	}
+
+	#[test]
+	fn atomic_control_exchanges_under_lock_and_retains_predecessor() {
+		let (temporary, root, identity) = control_fixture();
+		let peer = File::open(temporary.0.join("counter")).expect("peer descriptor");
+		BEFORE_MANAGED_REPLACE_EXCHANGE.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				// SAFETY: peer owns a separate open file description for the predecessor.
+				let rc = unsafe { libc::flock(peer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+				assert_eq!(rc, -1);
+				assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK));
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002").expect("exchange");
+		let counter = File::open(temporary.0.join("counter")).expect("new counter");
+		assert!(result.identity == Some(regular_identity(&counter).expect("identity")));
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0002");
+		let mut recovery = fs::read_dir(temporary.0.join(".gjc-recovery")).expect("recovery");
+		let evidence = recovery
+			.next()
+			.expect("retained predecessor")
+			.expect("entry");
+		assert!(
+			evidence
+				.file_name()
+				.to_string_lossy()
+				.starts_with(".gjc-managed-replace-complete-")
+		);
+		assert_eq!(fs::read(evidence.path()).expect("predecessor"), b"0001");
+		assert!(recovery.next().is_none());
 	}
 
 	fn recovery_name(family: &str, pid: u32, counter: u64, created_at_secs: u64) -> String {
@@ -7531,6 +7900,7 @@ mod tests {
 			&source_name,
 			&parent,
 			&destination_name,
+			ReplacementMode::Managed,
 			|| (),
 		);
 
