@@ -294,6 +294,8 @@ await resolveAwsCredentials({ profile: "probe" });
 			await fs.writeFile(path.join(outside, "secret.md"), "SECRET");
 			await fs.symlink(outside, path.join(root, "reports"));
 			await fs.symlink(path.join(outside, "secret.md"), path.join(root, "TODO.md"));
+			await fs.symlink(path.join(outside, "secret.md"), path.join(root, "link.mp4"));
+			await Bun.write(path.join(root, "clip.mp4"), "video content");
 			await fs.symlink(path.join(root, "reports"), path.join(parent, "into-root"));
 			await fs.writeFile(path.join(root, "notes.md"), "notes");
 			WorkspaceConfinement.forRoot(root);
@@ -318,7 +320,7 @@ await resolveAwsCredentials({ profile: "probe" });
 				});
 				const stderr = spyOn(console, "error").mockImplementation(() => {});
 				try {
-					for (const file of ["TODO.md", "reports/secret.md"]) {
+					for (const file of ["TODO.md", "reports/secret.md", "link.mp4"]) {
 						await expect(processFileArguments([path.join(root, file)])).rejects.toThrow("exit");
 						expect(String(stderr.mock.lastCall?.[0])).toContain("confined session root");
 					}
@@ -341,6 +343,10 @@ await resolveAwsCredentials({ profile: "probe" });
 				expect(await fs.exists(path.join(outside, "session.html"))).toBe(true);
 				expect(await resolvePromptInput(path.join(root, "notes.md"), "system prompt")).toBe("notes");
 				expect((await processFileArguments([path.join(root, "notes.md")])).text).toContain("notes");
+				const clip = await processFileArguments([path.join(root, "clip.mp4")]);
+				expect(clip.videos).toEqual([]);
+				expect(clip.text).toContain("video not attached: video/mp4");
+				expect(clip.text).not.toContain("video content");
 				expect(await resolvePromptInput("Be brief.", "system prompt")).toBe("Be brief.");
 				const cwd = process.cwd();
 				process.chdir(root); // prompt text is a relative path to the check

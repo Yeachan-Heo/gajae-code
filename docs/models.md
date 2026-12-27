@@ -407,7 +407,7 @@ The `eco`, `medium`, and `pro` Codex profile mappings are current product judgme
 
 GPT-6.3 Astra and GPT-6.2 Sol support `low`, `medium`, `high`, `xhigh`, and `max`; the ASTRA profiles use only those catalog-backed levels, with Astra as `openai-codex/gpt-6.3-astra` and Sol as `openai-codex/gpt-6.2-sol`. In default/executor/architect/planner/critic order, `astra-lite` assigns Astra medium/Luna xhigh/Sol xhigh/Astra xhigh/Sol high; `astra-default` assigns Astra medium/Luna max/Sol xhigh/Astra xhigh/Sol xhigh; and `astra-heavy` assigns Astra medium/Sol max/Astra max/Sol max/Astra max. `astra-fable` keeps the ASTRA-Default default, executor, and planner bindings while routing architect and critic to `anthropic/claude-fable-5-2:xhigh`; `astra-fable-opus` additionally routes planner to `anthropic/claude-opus-5-6:medium`.
 
-[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), released [December 11, 2026](https://developers.openai.com/api/docs/changelog), shares the existing Astra/Sol prompt overlay and is bundled with text/image input. OpenAI also documents native audio and the Responses API's `video_read` tool, but GJC's model input schema does not yet represent audio or video. The API context window remains 1,050,000 tokens with 128,000 maximum output, unchanged from GPT-6.2 Astra. Codex retains the existing generator convention of inheriting API limits from models.dev; its [upstream catalog](https://github.com/openai/codex/blob/068d87debb8c0a3af38a3d88c0baa9ecd7c20409/codex-rs/models-manager/models.json) separately advertises a 272,000 default and 872,000 maximum context window, so account/backend limits may be lower. GPT-6.3 Astra does not support Pro or Ultrafast mode. Existing GPT-6.2 catalog entries remain available; GPT-6.2 Sol and the hard-coded GPT-5.5 Codex provider default are unchanged.
+[GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra), released [December 11, 2026](https://developers.openai.com/api/docs/changelog), shares the existing Astra/Sol prompt overlay and is bundled with text/image input. GJC handles [video attachments](#local-video-with-gpt-63-astra) separately through the native Responses `video_read` tool. Standalone audio is not a model input type. The API context window remains 1,050,000 tokens with 128,000 maximum output, unchanged from GPT-6.2 Astra. Codex retains the existing generator convention of inheriting API limits from models.dev; its [upstream catalog](https://github.com/openai/codex/blob/068d87debb8c0a3af38a3d88c0baa9ecd7c20409/codex-rs/models-manager/models.json) separately advertises a 272,000 default and 872,000 maximum context window, so account/backend limits may be lower. GPT-6.3 Astra does not support Pro or Ultrafast mode. Existing GPT-6.2 catalog entries remain available; GPT-6.2 Sol and the hard-coded GPT-5.5 Codex provider default are unchanged.
 
 Use `gjc --mpreset <name>` to activate a profile for the current session only. Activation hard-blocks when any provider listed in `required_providers` lacks credentials. Add `--default` to persist the selected profile as `modelProfile.default` in `config.yml`, so it applies at startup:
 
@@ -1268,6 +1268,25 @@ providers:
 ```
 
 Other Anthropic-side compatibility knobs such as `disableAdaptiveThinking` and `supportsEagerToolInputStreaming` remain built-in catalog metadata rather than `models.yml` fields. `disableStrictTools` stays a provider-level setting (below).
+
+### Local video with GPT-6.3 Astra
+
+With `ffprobe` and `ffmpeg` on `PATH`, mention `@recording.mp4` in a prompt inside the workspace, or pass an explicit file argument:
+
+```sh
+gjc --model openai-codex/gpt-6.3-astra -p @recording.mp4 "What changes between 4 and 6 seconds?"
+gjc --model openai/gpt-6.3-astra -p @recording.mp4 "When does the demo start?"
+```
+
+On Windows, both binaries must support the `fd` input protocol (check `ffprobe -protocols` and `ffmpeg -protocols`). GJC passes a verified, seekable file handle to each decoder instead of letting it reopen the attachment path.
+
+**Codex login (`openai-codex/gpt-6.3-astra`).** The official ChatGPT Codex backend does not accept the native video tool. GJC automatically sends up to eight timestamped JPEG samples as images, not the MP4. For events between samples, Astra can request another interval from the original file through a local `video_read` function (up to 12 frames per read). This mode is visual only: it does not send audio. Short events can be missed; specify the time range of interest. Only the official ChatGPT Codex endpoint for Astra gets these samples.
+
+**OpenAI API (`openai/gpt-6.3-astra`).** GJC sends an opaque video ID. Astra requests metadata, frames and audio intervals using [native client-side `video_read`](https://developers.openai.com/api/docs/guides/tools-video-understanding). This requires `compat.supportsVideoRead: true`, `openai-responses` and the default or official `https://api.openai.com` endpoint. Setting the flag cannot enable the native tool on Codex login, Azure, a proxy, or another model.
+
+**Privacy and replay.** Samples and requested extracts **are sent to OpenAI** and can be replayed in later requests. GJC does not upload the original file. Keep it unchanged for follow-up reads; if you edit or replace it, attach it again. Attachments stay scoped to the active branch and transport. Remote compaction can restore a missing reference or preview on the next question. Session history stores local paths, file identities and media blob references; HTML exports omit those private fields and hidden extracts. Disabling `video_read`, blocking images or running in confinement prevents automatic frame sharing. Decoder errors, missing binaries and oversized reads return short diagnostics.
+
+Each native read is limited to 16,384 frames. Images are limited to 50 MiB before encoding, audio URLs to 50 MiB including encoding, and decoded audio to 64 MiB per request. All inline media URLs together, including replay, must stay below 512 MiB. When Astra requests several video reads in one turn, GJC runs them one at a time so each decoder accounts for media already returned.
 
 ### Persistent reasoning (`gpt-6.3-astra`)
 
