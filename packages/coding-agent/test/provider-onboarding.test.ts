@@ -16,6 +16,7 @@ import {
 	writeModelCache,
 } from "@gajae-code/ai";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
+import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
@@ -1621,7 +1622,12 @@ describe("provider onboarding setup core", () => {
 			apiKeyEnv: "GMI_API_KEY",
 			discovery: {
 				type: "openai-models-list",
-				apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
+				apiByModelPrefix: {
+					claude: "openai-completions",
+					"anthropic/claude": "openai-completions",
+					"openai/gpt-6.2": "openai-responses",
+					"openai/gpt-6.3": "openai-responses",
+				},
 			},
 			compat: { supportsStore: false, maxTokensField: "max_tokens" },
 			modelOverrides: {
@@ -1721,7 +1727,8 @@ describe("provider onboarding setup core", () => {
 					{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.txt" } },
 				]);
 				const body = requests.at(-1)!.body!;
-				const usesMaxCompletionTokens = id === "openai/gpt-5.5" || id === "Qwen/Qwen4-Max";
+				const usesMaxCompletionTokens =
+					id === "anthropic/claude-sonnet-4.6" || id === "openai/gpt-5.5" || id === "Qwen/Qwen4-Max";
 				expect(body).toMatchObject(
 					usesMaxCompletionTokens
 						? { model: id, stream: true, max_completion_tokens: 512 }
@@ -1755,6 +1762,126 @@ describe("provider onboarding setup core", () => {
 			expect(failed.stopReason).toBe("error");
 			expect(failed.errorMessage).toContain("Invalid API key");
 			expect(requests.map(request => request.authorization)).toEqual(requests.map(() => "Bearer test-key"));
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("routes GMI Cloud GPT-6.2 and GPT-6.3 tool calls through the Responses API", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const ids = ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.3-astra"];
+		const requests: { url: string; body: Record<string, unknown> }[] = [];
+		const events = [
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read", arguments: "" },
+			},
+			{
+				type: "response.function_call_arguments.delta",
+				output_index: 0,
+				item_id: "fc_1",
+				delta: '{"path":"a.txt"}',
+			},
+			{
+				type: "response.output_item.done",
+				output_index: 0,
+				item: {
+					type: "function_call",
+					id: "fc_1",
+					call_id: "call_1",
+					name: "read",
+					arguments: '{"path":"a.txt"}',
+				},
+			},
+			{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
+		];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.gmi-serving.com/v1/models") {
+				return Response.json({ object: "list", data: ids.map(id => ({ id, object: "model" })) });
+			}
+			requests.push({ url: request.url, body: (await request.json()) as Record<string, unknown> });
+			return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			for (const id of ids) {
+				const model = registry.find("gmicloud", id) as Model<"openai-responses">;
+				expect(model.api).toBe("openai-responses");
+				const response = await streamOpenAIResponses(
+					model,
+					{
+						messages: [{ role: "user", content: "Read a.txt", timestamp: Date.now() }],
+						tools: [
+							{
+								name: "read",
+								description: "Read a file",
+								parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+							},
+						],
+					},
+					{ apiKey: "test-key", reasoning: Effort.High, maxTokens: 512 },
+				).result();
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([{ type: "toolCall", name: "read", arguments: { path: "a.txt" } }]);
+				expect(requests.at(-1)!.url).toBe("https://api.gmi-serving.com/v1/responses");
+				expect(requests.at(-1)!.body).toMatchObject({
+					model: id,
+					max_output_tokens: 512,
+					reasoning: { effort: "high" },
+					tools: [{ type: "function", name: "read" }],
+				});
+			}
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("applies documented GMI Cloud model limits and effort levels", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "gmicloud", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey("gmicloud", "test-key");
+		const claudeIds = [
+			"anthropic/claude-haiku-4.5",
+			"anthropic/claude-opus-4.1",
+			"anthropic/claude-opus-4.5",
+			"anthropic/claude-opus-4.6",
+			"anthropic/claude-opus-4.7",
+			"anthropic/claude-sonnet-4",
+			"anthropic/claude-sonnet-4.5",
+			"anthropic/claude-sonnet-4.6",
+		];
+		using _hook = hookFetch(async () =>
+			Response.json({
+				object: "list",
+				data: [...claudeIds, "MiniMaxAI/MiniMax-M4"].map(id => ({ id, object: "model" })),
+			}),
+		);
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider("gmicloud", "online");
+			for (const id of claudeIds) {
+				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
+				expect(model.api).toBe("openai-completions");
+				expect(model.compat?.maxTokensField).toBe("max_completion_tokens");
+			}
+			expect(getSupportedEfforts(registry.find("gmicloud", "MiniMaxAI/MiniMax-M4")!)).toEqual([
+				Effort.Low,
+				Effort.Medium,
+				Effort.High,
+				Effort.XHigh,
+				Effort.Max,
+			]);
 		} finally {
 			await registry.dispose();
 			auth.close();
