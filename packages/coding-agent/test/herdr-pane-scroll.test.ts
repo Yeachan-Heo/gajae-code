@@ -67,7 +67,7 @@ describe.skipIf(process.platform === "win32")("Herdr native history", () => {
 		]);
 	});
 
-	it("returns false on EOF, mismatched replies, malformed data and excessive frames", async () => {
+	it("reports an uncertain result on EOF, mismatched replies, malformed data and excessive frames", async () => {
 		const scroll = createHerdrHistoryScroller({ env });
 		expect(await scroll?.(0)).toBeUndefined();
 		reply = socket => socket.end(response("wrong-id"));
@@ -89,10 +89,18 @@ describe.skipIf(process.platform === "win32")("Herdr native history", () => {
 
 	it("does not connect for invalid offsets or after the socket directory becomes unsafe", async () => {
 		const scroll = createHerdrHistoryScroller({ env });
-		for (const offset of [-1, 1.5, Number.NaN, Infinity]) expect(await scroll?.(offset)).toBeUndefined();
+		for (const offset of [-1, 1.5, Number.NaN, Infinity]) expect(await scroll?.(offset)).toBe("unsent");
 		await fs.chmod(directory, 0o770);
 		expect(createHerdrHistoryScroller({ env })).toBeUndefined();
-		expect(await scroll?.(0)).toBeUndefined();
+		expect(await scroll?.(9)).toBe("unsent");
+		expect(await scroll?.(0)).toBe("unsent");
+		expect(requests).toHaveLength(0);
+	});
+
+	it("reports an unsent page when the socket disappears after initialization", async () => {
+		const scroll = createHerdrHistoryScroller({ env });
+		await fs.unlink(socketPath);
+		expect(await scroll?.(9)).toBe("unsent");
 		expect(requests).toHaveLength(0);
 	});
 

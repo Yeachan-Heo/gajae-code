@@ -585,19 +585,23 @@ function readScrollOffset(line: string, id: string, paneId: string): number | un
 /** One absolute scroll request per call. The TUI owns ordering and coalescing. */
 export function createHerdrHistoryScroller(
 	options: HerdrReporterOptions = {},
-): ((offsetFromBottom: number) => Promise<number | undefined>) | undefined {
+): ((offsetFromBottom: number) => Promise<number | "unsent" | undefined>) | undefined {
 	const pane = resolveHerdrPaneEnvironment(options);
 	if (!pane?.socketPath || !isLocalPaneSocket(pane.socketPath)) return undefined;
 	const { paneId, socketPath } = pane;
 	return async offsetFromBottom => {
 		// A server handoff may have replaced the path since the last input.
 		if (!Number.isSafeInteger(offsetFromBottom) || offsetFromBottom < 0 || !isLocalPaneSocket(socketPath))
-			return undefined;
+			return "unsent";
 		const id = crypto.randomUUID();
 		const request = { id, method: "pane.scroll", params: { pane_id: paneId, offset_from_bottom: offsetFromBottom } };
-		const { promise, resolve } = Promise.withResolvers<number | undefined>();
+		const { promise, resolve } = Promise.withResolvers<number | "unsent" | undefined>();
 		const socket = new net.Socket();
-		const fail = () => resolve(undefined);
+		let attemptedWrite = false;
+		const fail = () => {
+			socket.destroy();
+			resolve(attemptedWrite ? undefined : "unsent");
+		};
 		const timer = setTimeout(fail, SCROLL_TIMEOUT_MS);
 		try {
 			const chunks: Buffer[] = [];
@@ -613,11 +617,18 @@ export function createHerdrHistoryScroller(
 				chunks.push(part);
 				if (newline >= 0) resolve(readScrollOffset(Buffer.concat(chunks).toString("utf8"), id, paneId));
 			});
-			socket.connect(socketPath);
-			socket.write(`${JSON.stringify(request)}\n`);
+			socket.connect(socketPath, () => {
+				if (socket.destroyed) return;
+				try {
+					attemptedWrite = true;
+					socket.write(`${JSON.stringify(request)}\n`);
+				} catch {
+					fail();
+				}
+			});
 			return await promise;
 		} catch {
-			return undefined;
+			return attemptedWrite ? undefined : "unsent";
 		} finally {
 			clearTimeout(timer);
 			socket.destroy();

@@ -1681,8 +1681,8 @@ export class TUI extends Container {
 		showHardwareCursor?: boolean,
 		private readonly options: {
 			enableMouse?: boolean;
-			/** Move the host's primary viewport without replaying archived text. */
-			scrollHistory?: (offsetFromBottom: number) => Promise<number | undefined>;
+			/** Return the acknowledged offset, "unsent" before dispatch, or undefined for an uncertain result. */
+			scrollHistory?: (offsetFromBottom: number) => Promise<number | "unsent" | undefined>;
 			copySelection?: (text: string) => void | Promise<void>;
 			/**
 			 * Trailing debounce for the settled width repair, in ms. `0` disables the
@@ -2158,14 +2158,18 @@ export class TUI extends Container {
 				const offset = this.#pendingHostOffset;
 				this.#pendingHostOffset = undefined;
 				this.#inFlightHostOffset = offset;
-				const actual = await this.#sendHostOffset(offset);
-				if (actual === 0 && offset > 0) {
+				const result = await this.#sendHostOffset(offset);
+				// The requested top is optimistic. Track possible host movement even
+				// across coalesced requests; an unsent request cannot undo it.
+				if (result !== "unsent") this.#hostScrollNeedsReset = result !== 0;
+				const actual = result === "unsent" ? undefined : result;
+				if ((result === "unsent" && !this.#hostScrollNeedsReset) || (actual === 0 && offset > 0)) {
+					if (result === "unsent") this.#hostScrollUnavailable = true;
 					// A live pane with no history cannot page. Keep the full
 					// movement unless the user explicitly returned to live.
 					const distance = this.#pendingHostOffset ?? offset;
 					this.#pendingHostOffset = undefined;
 					this.#hostHistoryTop = undefined;
-					this.#hostScrollNeedsReset = false;
 					if (!this.#stopped && distance) this.#scrollLocalViewportBy(-distance);
 					continue;
 				}
@@ -2181,7 +2185,6 @@ export class TUI extends Container {
 					// Rebase at acknowledgment. A preview can move the live screen
 					// without adding any rows to the host's scrollback.
 					this.#hostHistoryTop = actual ? this.#nativeScrollbackViewportTop - actual : undefined;
-					this.#hostScrollNeedsReset = false;
 					continue;
 				}
 				// A lost reply does not mean the host did not move. Restore its
@@ -2208,7 +2211,7 @@ export class TUI extends Container {
 		}
 	}
 
-	async #sendHostOffset(offset: number): Promise<number | undefined> {
+	async #sendHostOffset(offset: number): Promise<number | "unsent" | undefined> {
 		try {
 			return await this.options.scrollHistory?.(offset);
 		} catch {
@@ -2410,7 +2413,7 @@ export class TUI extends Container {
 	}
 
 	followLiveViewport(): boolean {
-		if (this.#followHostHistory()) return true;
+		if (this.#followHostHistory() && this.#manualViewportTop === undefined) return true;
 		try {
 			return this.#followLiveViewport();
 		} finally {
