@@ -165,7 +165,9 @@ describe("ModelRegistry runtime provider registration", () => {
 		const baseUrl = "https://api.example.test/v1";
 		const otherUrl = "https://other.example.test/v1";
 		const token = { type: "oauth" as const, access: "fixture", refresh: "refresh", expires: Date.now() + 600_000 };
+		const keyUrl = "https://key.example.test/v1";
 		const rows = await authStorage.setWithReceipt(provider, [
+			bindCredentialToOrigin({ type: "api_key", key: "fixture-key" }, keyUrl),
 			bindCredentialToOrigin({ ...token, email: "first@example.test" }, baseUrl),
 			bindCredentialToOrigin(
 				{ ...token, access: "other", refresh: "other-refresh", email: "other@example.test" },
@@ -207,6 +209,29 @@ describe("ModelRegistry runtime provider registration", () => {
 			expect(registry.getTransferableCredentialRowId(alternate, session)).toBeUndefined();
 			expect(authStorage.getSessionCredentialRowId(provider, session)).toBe(first.id);
 			expect(registry.getTransferableCredentialRowId(model, session)).toBe(first.id);
+
+			const dispatched = await registry.getApiKeyWithCredentialRowId(model, "after-request");
+			expect(dispatched.credentialRowId).toBe(first.id);
+			expect(registry.getTransferableCredentialRowId(model, "after-request")).toBe(first.id);
+			expect(
+				registry.getTransferableCredentialRowId({ ...model, baseUrl: keyUrl }, "after-request"),
+			).toBeUndefined();
+
+			const mixed = await authStorage.setWithReceipt(provider, [
+				bindCredentialToOrigin({ type: "api_key", key: "fixture-key" }, keyUrl),
+				first.credential,
+				bindCredentialToOrigin(
+					{ ...token, access: "peer", refresh: "peer-refresh", email: "peer@example.test" },
+					baseUrl,
+				),
+			]);
+			const selected = mixed.find(
+				row => row.credential.type === "oauth" && row.credential.email === "first@example.test",
+			);
+			if (!selected) throw new Error("Missing selected account");
+			authStorage.switchSessionCredential(provider, session, { kind: "id", value: String(selected.id) });
+			expect(registry.getTransferableCredentialRowId(model, session)).toBe(selected.id);
+			expect(registry.getTransferableCredentialRowId({ ...model, baseUrl: keyUrl }, session)).toBeUndefined();
 		} finally {
 			registry.dispose();
 		}

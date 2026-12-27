@@ -5276,11 +5276,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						!session.credentialStoreIdentity
 					)
 						throw new Error("Hosted children require persisted authentication and transferable tools.");
-					authStorage.assertPersistedCredentialContext(
-						session.model.provider,
-						session.credentialSessionId,
-						modelRegistry.getAuthStorageOwner(),
-					);
 					const credentialRowId = modelRegistry.getTransferableCredentialRowId(
 						session.model,
 						session.credentialSessionId,
@@ -5349,11 +5344,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
-				authStorage.assertPersistedCredentialContext(
-					model.provider,
-					credentialSessionId,
-					modelRegistry.getAuthStorageOwner(),
-				);
 				if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
 					throw new Error("Hosted children require a bound persisted credential row.");
 			} catch {
