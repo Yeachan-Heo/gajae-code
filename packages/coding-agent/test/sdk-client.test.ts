@@ -252,6 +252,32 @@ test("SdkClient defers hello and response settlement out of the WebSocket messag
 	});
 });
 
+test("SdkClient notifies reconnect observers before deferred replacement hello settlement", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 1, reconnectBackoffMs: 10 });
+		const first = await connect(client, "first");
+		let reconnects = 0;
+		client.onReconnect(() => {
+			reconnects += 1;
+		});
+		first.readyState = FakeWebSocket.CLOSED;
+		first.emit("close");
+		const next = client.control("turn.prompt", { text: "after-close" });
+		for (let index = 0; index < 4; index++) await flush();
+		const second = FakeWebSocket.instances[1]!;
+		second.open();
+		second.message({ type: "hello", connectionId: "second" });
+		expect(reconnects).toBe(1);
+		for (let index = 0; index < 4; index++) await flush();
+		const frame = sent(second);
+		if (typeof frame.id !== "string") throw new Error("replacement request id missing");
+		second.message({ type: "control_response", id: frame.id, ok: true });
+		await expect(next).resolves.toMatchObject({ ok: true });
+		expect(reconnects).toBe(1);
+		await client.close();
+	});
+});
+
 test("SdkClient sends configured capabilities in the client hello", async () => {
 	await withFakeTransport(async () => {
 		const client = new SdkClient("ws://sdk.test", "token", {

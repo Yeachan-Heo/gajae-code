@@ -1327,10 +1327,12 @@ export class SdkClient {
 		incarnation.rejectHello = undefined;
 		const settleHello = (): void => {
 			resolveHello?.();
-			if (reconnecting) this.#notifyReconnectHandlers();
 		};
 		if (deferSettlement) this.#deferMessageSettlement(settleHello);
 		else settleHello();
+		// Reconnect observers must arm their replay barriers before the next live
+		// frame arrives; only promise settlement needs to yield past the receiver.
+		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 
 	#settlePending(
