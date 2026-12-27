@@ -42,7 +42,13 @@ function rateLimited(model: Model) {
 	return stream;
 }
 
-for (const scenario of ["targetless startup", "smol role cycle", "fallback after 429"] as const) {
+for (const scenario of [
+	"targetless startup",
+	"smol role cycle",
+	"smol chain after an unavailable head",
+	"cycle outside role order",
+	"fallback after 429",
+] as const) {
 	test(`embedded ${scenario} leaves unused OAuth providers untouched`, async () => {
 		using root = TempDir.createSync("@gjc-embedded-role-discovery-");
 		const cwd = path.join(root.path(), "project");
@@ -53,12 +59,17 @@ for (const scenario of ["targetless startup", "smol role cycle", "fallback after
 		const primarySelector = `${primary.provider}/${primary.id}`;
 		const secondary = { provider: "embedded-secondary", id: "cold-model" };
 		const selector = `${secondary.provider}/${secondary.id}`;
-		const modelRoles =
-			scenario === "targetless startup"
-				? {}
-				: scenario === "smol role cycle"
-					? { default: primarySelector, smol: selector, slow: "embedded-unrelated/other" }
-					: { default: [primarySelector, selector] };
+		const modelRoles = {
+			"targetless startup": {},
+			"cycle outside role order": { slow: "openai/gpt-4o", smol: selector },
+			"smol role cycle": { default: primarySelector, smol: selector, slow: "embedded-unrelated/other" },
+			"smol chain after an unavailable head": {
+				default: primarySelector,
+				smol: ["unknown-provider/unavailable", selector],
+				slow: "embedded-unrelated/other",
+			},
+			"fallback after 429": { default: [primarySelector, selector] },
+		}[scenario];
 		await Bun.write(
 			path.join(agentDir, "config.yml"),
 			YAML.stringify({
@@ -132,8 +143,9 @@ for (const scenario of ["targetless startup", "smol role cycle", "fallback after
 					return;
 				}
 				expect(session.model).toMatchObject({ provider: primary.provider, id: primary.id });
-				if (scenario === "smol role cycle") {
-					const result = await session.cycleRoleModels(["default", "smol", "slow"], { temporary: true });
+				if (scenario !== "fallback after 429") {
+					const order = scenario === "cycle outside role order" ? ["slow", "smol"] : ["default", "smol", "slow"];
+					const result = await session.cycleRoleModels(order, { temporary: true });
 					expect(result).toMatchObject({ role: "smol", model: secondary });
 					expect(session.model).toMatchObject(secondary);
 				} else {

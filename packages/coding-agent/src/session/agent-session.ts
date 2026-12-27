@@ -30520,23 +30520,40 @@ export class AgentSession {
 			const current =
 				resolved.find(entry => entry.role === last) ?? resolved.find(entry => modelsAreEqual(entry.model, model));
 			const start = current ? roleOrder.indexOf(current.role) : -1;
+			// Without a match the cycle treats the first distinct candidate as its starting point.
+			let baseline = current?.model;
 			// Stop at the next usable role; don't renew credentials for later roles or fallback tails.
 			for (let offset = 1; offset <= roleOrder.length; offset++) {
 				const role = roleOrder[(start + offset) % roleOrder.length]!;
 				if (role === current?.role) break;
-				const primary = normalizeModelSelectorValue(this.settings.getModelRole(role))[0];
-				const discovery = primary && this.#deferredDiscovery(primary);
-				if (discovery) {
-					await discovery;
-					if (
-						this.#isDisposed ||
-						this.#sessionTransitionGeneration !== generation ||
-						this.getUserModelSelectionRevision() !== selection
-					)
-						return undefined;
+				for (const selector of normalizeModelSelectorValue(this.settings.getModelRole(role))) {
+					const discovery = this.#deferredDiscovery(selector);
+					if (discovery) {
+						await discovery;
+						if (
+							this.#isDisposed ||
+							this.#sessionTransitionKind ||
+							this.#sessionTransitionGeneration !== generation ||
+							this.getUserModelSelectionRevision() !== selection
+						)
+							return undefined;
+					}
+					const match = resolveModelRoleValue(
+						selector,
+						this.#modelRegistry.getAvailable(this.credentialSessionId),
+						{
+							settings: this.settings,
+							modelRegistry: this.#modelRegistry,
+							credentialSessionId: this.credentialSessionId,
+							...this.#persistedModelProfileAliasIntent(role),
+						},
+					);
+					if (match.model) break;
 				}
 				const candidate = this.#getRoleModelCycleCandidates([role], undefined)[0];
-				if (candidate && !modelsAreEqual(candidate.model, model)) break;
+				if (!candidate) continue;
+				if (baseline && !modelsAreEqual(candidate.model, baseline)) break;
+				baseline = candidate.model;
 			}
 		}
 		const roleModels = this.#getRoleModelCycleCandidates(roleOrder, this.sessionId);
