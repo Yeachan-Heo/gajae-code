@@ -27238,6 +27238,12 @@ export class AgentSession {
 			)
 				continue;
 			if (!this.#activeProfileInstalledAgentOverrides.has(role)) {
+				// Retain the cancelled publication's provenance alongside its baseline.
+				// Never adopt the sibling's current token just because the values match.
+				this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
+					role,
+					publication.publishedAgentModelOverrideEntryRevisions?.get(role),
+				);
 				this.#activeProfileInstalledAgentOverrides.set(
 					role,
 					Object.hasOwn(publication.temporaryBaseAgentModelOverrides, role)

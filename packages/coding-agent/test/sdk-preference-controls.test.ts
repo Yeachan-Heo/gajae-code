@@ -5515,6 +5515,7 @@ describe("SDK preference controls", () => {
 			{ siblingCase: "same-selector", resumeMode: "installed" },
 			{ siblingCase: "added-role", resumeMode: "direct-sdk-resume" },
 			{ siblingCase: "same-selector", resumeMode: "direct-sdk-resume" },
+			{ siblingCase: "same-selector", resumeMode: "shared-uninstalled" },
 		] as const) {
 			const f = await fixture(true);
 			const third: Model = { ...first, id: "nested/third", name: "Third" };
@@ -5567,6 +5568,12 @@ describe("SDK preference controls", () => {
 				expect(installedState.modelRolesOverrideRevision).toBeUndefined();
 				expect(installedState.agentModelOverridesOverrideRevision).toBeUndefined();
 				expect(settings.getOverride("task.agentModelOverrides")).toBeUndefined();
+			} else if (resumeMode === "shared-uninstalled") {
+				session = createSession(settings, f.registry, SessionManager.inMemory(f.cwd));
+				f.sessions.push(session);
+				await preserveSecond(session);
+				expect(session.getProfileInstalledOverrideState().agentModelOverrides.size).toBe(0);
+				expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe("xai/grok-4.3:high");
 			}
 			try {
 				const entered = Promise.withResolvers<void>();
@@ -5583,9 +5590,10 @@ describe("SDK preference controls", () => {
 				});
 				const transition = session.newSession();
 				let siblingRevision: symbol;
+				let siblingExecutor: symbol | undefined;
 				let siblingOverride: Record<string, ModelSelectorValue>;
 				try {
-					await entered.promise;
+					await expect(Promise.race([entered.promise, transition])).resolves.toBeUndefined();
 					const temporaryOverride: Record<string, ModelSelectorValue> =
 						structuredClone(settings.getOverride("task.agentModelOverrides")) ?? {};
 					expect(temporaryOverride.executor).toBe("litellm/xai/grok-4.3:high");
@@ -5594,7 +5602,9 @@ describe("SDK preference controls", () => {
 						siblingCase === "added-role"
 							? { ...temporaryOverride, planner: "fixture/nested/second:high" }
 							: temporaryOverride;
-					settings.override("task.agentModelOverrides", siblingOverride, siblingRevision);
+					siblingExecutor = settings
+						.override("task.agentModelOverrides", siblingOverride, siblingRevision)
+						.entryRevisions.get("executor");
 					settings.set("modelProfile.proxyProvider", "missing-proxy");
 					await settings.flush();
 				} finally {
@@ -5603,6 +5613,12 @@ describe("SDK preference controls", () => {
 				await expect(transition).resolves.toBe(true);
 				expect(structuredClone(settings.getOverride("task.agentModelOverrides"))).toEqual(siblingOverride);
 				expect(settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingRevision);
+				expect(settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBe(siblingExecutor);
+				if (resumeMode === "shared-uninstalled") {
+					expect(modelSelectorList(await dispatchSdkExecutorModel({ ...f, session }))).toEqual([
+						"fixture/nested/third",
+					]);
+				}
 				const sibling = createSession(settings, f.registry, SessionManager.inMemory(f.cwd));
 				f.sessions.push(sibling);
 				expect(sibling.resolveRoleModelWithThinking("executor")).toMatchObject({
