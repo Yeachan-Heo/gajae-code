@@ -25,6 +25,7 @@ const mcpBundle = path.join(fixturesRoot, "valid-mcp-bundle");
 const sixSurfaceBundle = path.join(fixturesRoot, "valid-six-surface-bundle");
 const tempDirs: string[] = [];
 const originalAgentDir = getAgentDir();
+const originalDisableProjectPlugins = process.env.GJC_DISABLE_PROJECT_PLUGINS;
 let agentDir: string;
 
 function expectNonLinuxProjectStdioIsolation(result: unknown): void {
@@ -46,10 +47,14 @@ function expectNonLinuxProjectStdioIsolation(result: unknown): void {
 beforeEach(() => {
 	agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-mcp-session-agent-"));
 	setAgentDir(agentDir);
+	// These tests install project plugins; an inherited opt-out would hide them.
+	delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
 });
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	if (originalDisableProjectPlugins === undefined) delete process.env.GJC_DISABLE_PROJECT_PLUGINS;
+	else process.env.GJC_DISABLE_PROJECT_PLUGINS = originalDisableProjectPlugins;
 	setAgentDir(originalAgentDir);
 	for (const d of tempDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 	fs.rmSync(agentDir, { recursive: true, force: true });
