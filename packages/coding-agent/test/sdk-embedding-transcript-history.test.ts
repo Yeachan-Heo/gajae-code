@@ -198,11 +198,14 @@ test("has nothing to show for a message that is not a valid built-in AgentMessag
 			timestamp: 1,
 		},
 		{ role: "user", content: "missing timestamp" },
+		{ role: "user", content: "infinite timestamp", timestamp: "INFINITE" },
 	];
 	for (const [index, message] of messages.entries()) {
 		const file = path.join(directory, `malformed-message-${index}.jsonl`);
 		const entry = { type: "message", id: "broken", parentId: null, timestamp: "0", message };
-		await Bun.write(file, `${[header, entry].map(record => JSON.stringify(record)).join("\n")}\n`);
+		// JSON.stringify cannot write a number that parses to Infinity.
+		const content = [header, entry].map(record => JSON.stringify(record).replace('"INFINITE"', "1e999")).join("\n");
+		await Bun.write(file, `${content}\n`);
 		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
 	}
 });

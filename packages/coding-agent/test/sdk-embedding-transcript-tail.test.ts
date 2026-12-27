@@ -15,6 +15,7 @@ import {
 	SessionManagerTestHooks,
 	SessionTranscriptRepairUnavailableError,
 } from "../src/session/session-manager";
+import { SessionStorageExactReplacementCommittedError } from "../src/session/session-storage";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -85,6 +86,49 @@ test("distinguishes a committed write with failed confirmation from a refused ap
 		expect(isEmbeddedWriteUncertain(session)).toBe(true);
 		expect(isEmbeddedAppendRefused(session)).toBe(false);
 		expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain("committed once");
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(failure);
+	}
+});
+
+test.each([
+	[
+		"a committed replacement whose confirmation failed",
+		() =>
+			new SessionStorageExactReplacementCommittedError(
+				"EIO",
+				"transcript.jsonl",
+				{ dev: 0n, ino: 0n, size: 0, mtimeNs: 0n, ctimeNs: 0n, mtimeMs: 0, mtime: new Date(0), isFile: true },
+				"",
+				{},
+			),
+	],
+	["a generic write error", () => new Error("EIO: i/o error, fsync")],
+] as const)("treats %s as an uncertain write", async (_name, createFailure) => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	const failure = createFailure();
+	const storePrototype = ManagedSessionDescendantStore.prototype;
+	const append = storePrototype.appendExpectedIdentitySync;
+	const spy = vi.spyOn(storePrototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw failure;
+	});
+	try {
+		expect(() => sessionManager.appendMessage(user("written once"))).toThrow();
+		expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain("written once");
 	} finally {
 		spy.mockRestore();
 		await expect(sessionManager.close()).rejects.toBe(failure);

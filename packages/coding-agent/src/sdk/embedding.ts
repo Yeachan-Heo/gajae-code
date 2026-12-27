@@ -3,7 +3,6 @@ import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
 import { hasStrictSessionSchema } from "../session/internal/bounded-transcript";
-import { ManagedCommittedMutationError } from "../session/internal/managed-session-storage";
 import {
 	buildSessionContext,
 	type FileEntry,
@@ -11,7 +10,6 @@ import {
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type SessionEntry,
 	type SessionManager,
-	SessionTranscriptRepairUnavailableError,
 } from "../session/session-manager";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
@@ -291,7 +289,7 @@ function hasUsageBuckets(value: unknown): value is Record<string, unknown> {
 
 function isValidTranscriptMessage(value: unknown): boolean {
 	if (!isRecord(value)) return false;
-	if (typeof value.role !== "string" || typeof value.timestamp !== "number") return false;
+	if (typeof value.role !== "string" || !Number.isFinite(value.timestamp)) return false;
 	switch (value.role) {
 		case "user":
 		case "developer":
@@ -423,12 +421,14 @@ export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["
 	return session.sessionManager.getAppendIdentityMismatch() !== undefined;
 }
 
-/** A latched write failure may have taken effect. Reopen and reconcile before retrying. */
+/**
+ * True once a write failed in a way that may still have taken effect. Reopen the transcript and
+ * reconcile before retrying. Writes refused before touching the file are not latched, except for
+ * the change by another process that `isEmbeddedAppendRefused` reports, so every other latched
+ * failure is uncertain.
+ */
 export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
-	const failure = session.sessionManager.getLatchedPersistenceFailure();
-	return (
-		failure instanceof ManagedCommittedMutationError || failure instanceof SessionTranscriptRepairUnavailableError
-	);
+	return session.sessionManager.getLatchedPersistenceFailure() !== undefined && !isEmbeddedAppendRefused(session);
 }
