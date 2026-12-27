@@ -1,11 +1,8 @@
 import { formatProviderCredentialHint } from "@gajae-code/ai/stream";
-import {
-	isLocalModelRefusal,
-	MODEL_UNAVAILABLE_CODE,
-	markLocalModelRefusal,
-} from "@gajae-code/utils/local-model-refusal";
+import { markLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
+import { MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
 
-export { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal };
+export { isLocalModelRefusal, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
 
 export const MODEL_ONBOARDING_API_PROVIDER_COMMAND =
 	"/provider add --compat <openai|anthropic> --provider <id> --base-url <url> --api-key-env <ENV> (--model <model> | --discover)";
@@ -73,6 +70,7 @@ export const MODEL_UNAVAILABLE_RECOVERY_MESSAGE =
  */
 export class ModelUnavailableError extends Error {
 	readonly code = MODEL_UNAVAILABLE_CODE;
+	readonly errorKind = "local_dispatch_refusal" as const;
 
 	constructor(model: { provider: string; id: string }) {
 		const { provider, id } = model;
@@ -83,6 +81,7 @@ export class ModelUnavailableError extends Error {
 				: `Provider configuration changed. Model ${provider}/${id} is no longer available with the current configuration. Choose the model again.`,
 		);
 		this.name = "ModelUnavailableError";
+		markLocalDispatchRefusalError(this);
 		markLocalModelRefusal(this);
 	}
 }

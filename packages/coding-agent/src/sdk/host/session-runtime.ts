@@ -10,7 +10,7 @@ import {
 } from "@gajae-code/agent-core";
 import type { AttemptScope } from "@gajae-code/agent-core/attempt-scope";
 import type { Api, ImageContent, Model, ProviderDiagnostic } from "@gajae-code/ai/core";
-import { logger } from "@gajae-code/utils";
+import { isLocalModelRefusal, logger, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../async";
 import {
 	getProxyRoutableProviders,
@@ -49,12 +49,7 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
-import {
-	isLocalModelRefusal,
-	MODEL_UNAVAILABLE_CODE,
-	MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
-	markLocalModelRefusal,
-} from "../../setup/model-onboarding-guidance";
+import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
 import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
@@ -1084,6 +1079,7 @@ function canonicalFailedOutcome(
 		category?: unknown;
 		providerCode?: unknown;
 		providerDiagnostic?: unknown;
+		localRefusal?: unknown;
 	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
 	evidence: PromptFailureEvidence = {},
@@ -1133,6 +1129,7 @@ function canonicalTerminalOutcome(
 					code: candidate.code,
 					message: (outcome as { message?: unknown }).message,
 					category: (outcome as { category?: unknown }).category,
+					localRefusal: (outcome as { localRefusal?: unknown }).localRefusal,
 				},
 				candidate.provenance === "deadline" ? "deadline" : "agent_failed",
 				evidence,
@@ -3060,9 +3057,15 @@ function rejectionRecoveryIntent(error: unknown): {
  * after retry/fallback policy has settled, so this is the safe boundary at which
  * to publish the additive failure diagnostic before terminal reconciliation.
  */
-export function providerFailureFromAgentEnd(
-	event: unknown,
-): { code: string; message: string; providerCode?: string; providerDiagnostic?: ProviderDiagnostic } | undefined {
+export function providerFailureFromAgentEnd(event: unknown):
+	| {
+			code: string;
+			message: string;
+			providerCode?: string;
+			providerDiagnostic?: ProviderDiagnostic;
+			localRefusal?: true;
+	  }
+	| undefined {
 	try {
 		if (!event || typeof event !== "object") return undefined;
 		const messages = (event as { messages?: unknown }).messages;
@@ -3088,10 +3091,13 @@ export function providerFailureFromAgentEnd(
 			return undefined;
 		}
 		if (stopReason !== "error") return undefined;
-		// Only the terminal the session synthesized for a continuation refused at admission is the
-		// local refusal; the same `errorCode` from a provider or custom stream stays a provider failure.
+		// Admission and dispatch both mark local refusals; a provider's errorCode alone is not evidence.
 		if (isLocalModelRefusal(lastAssistant)) {
-			const refusal = { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE };
+			const refusal = {
+				code: MODEL_UNAVAILABLE_CODE,
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+				localRefusal: true as const,
+			};
 			markLocalModelRefusal(refusal);
 			return refusal;
 		}

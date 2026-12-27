@@ -96,16 +96,16 @@ export function isSdkPromptFailurePhase(value: unknown): value is SdkPromptFailu
 }
 
 /**
- * Whether a failure record proves the session's own admission refusal rather than a bare
- * `model_unavailable` token: an identity-marked local projection, an outcome the current writer
- * already classified as `agent_runtime`, or a durable local error row carrying the fixed recovery
+ * Whether a failure record proves a local admission or dispatch refusal rather than a bare
+ * `model_unavailable` token: an identity-marked projection, a recorded `localRefusal` flag,
+ * an `agent_runtime` classification, or a durable local error row carrying the fixed recovery
  * wording only the new local projection writes. A legacy bare primary `model_unavailable` code
  * (the deferred-deadline recovery promotion) or a provider primary code is no evidence.
  */
 export function hasLocalRefusalEvidence(
-	record: { code?: unknown; message?: unknown; category?: unknown } | undefined,
+	record: { code?: unknown; message?: unknown; category?: unknown; localRefusal?: unknown } | undefined,
 ): boolean {
-	if (isLocalModelRefusal(record) || record?.category === "agent_runtime") return true;
+	if (hasLocalRefusalProvenance(record) || record?.localRefusal === true) return true;
 	return record?.code === MODEL_UNAVAILABLE_CODE && record?.message === MODEL_UNAVAILABLE_RECOVERY_MESSAGE;
 }
 
@@ -130,7 +130,7 @@ export function promptFailureCategory(
 ): SdkPromptFailureCategory {
 	if (provenance === "deadline" || code === "prompt_deadline_exceeded") return "deadline";
 	if (code === undefined) return "unknown";
-	// Refused at admission: the provider was never asked, and the same prompt stays refused.
+	// The refused request never reached the provider.
 	if (code === MODEL_UNAVAILABLE_CODE) return localRefusal ? "agent_runtime" : "unknown";
 	if (PROVIDER_TRANSPORT_CODES.has(code) || /^provider_http_5\d\d$/.test(code)) return "provider_transport";
 	if (PROVIDER_REJECTED_CODES.has(code) || /^provider_http_4\d\d$/.test(code)) return "provider_rejected";
@@ -270,6 +270,7 @@ export function failedPromptOutcome(input: {
 		phase,
 		category,
 		...(input.providerCode !== undefined ? { providerCode: input.providerCode } : {}),
+		...(classifier === MODEL_UNAVAILABLE_CODE && category === "agent_runtime" ? { localRefusal: true as const } : {}),
 		...providerDiagnosticField(input.providerDiagnostic),
 	};
 }

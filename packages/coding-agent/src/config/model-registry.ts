@@ -4044,10 +4044,12 @@ export class ModelRegistry {
 			else target.set(provider, value);
 		};
 		const providerActivity = new Map(this.#providerActivity);
-		this.#models = this.#models.filter(model => !restoredProviders.has(model.provider));
+		this.#models = [
+			...this.#models.filter(model => !restoredProviders.has(model.provider)),
+			...[...restoredProviders].flatMap(provider => snapshots.get(provider)!.models),
+		];
 		for (const provider of restoredProviders) {
 			const snapshot = snapshots.get(provider)!;
-			this.#models.push(...snapshot.models);
 			this.#discoveryManager.restoreState(provider, snapshot.discoveryState);
 			setEntry(this.#configuredDiscoveryEvidence, provider, snapshot.configuredEvidence);
 			setEntry(this.#descriptorDiscoveryEvidence, provider, snapshot.descriptorEvidence);
@@ -4237,8 +4239,11 @@ export class ModelRegistry {
 	/**
 	 * @internal Settles with the pending commit reload, or once the registry is disposed; `undefined`
 	 * when none is pending or the registry is disposed (its commit may then never settle).
+	 * At transport handoff a caller can itself hold a dispatch lease blocking that commit.
+	 * Do not wait in that case: the still-pending flag makes the send fail closed.
 	 */
-	pendingSavedModelCommit(): Promise<void> | undefined {
+	pendingSavedModelCommit(atTransportHandoff = false): Promise<void> | undefined {
+		if (atTransportHandoff && this.#modelDispatchLeases.size > 0) return undefined;
 		const commit = this.#savedModelCommit;
 		return commit?.pending && !this.#disposed ? this.#untilDisposed(commit.settled) : undefined;
 	}
@@ -10041,6 +10046,13 @@ export class ModelRegistry {
 		);
 		this.#applyEffectiveAuthHeader(model, apiKey);
 		return apiKey;
+	}
+
+	/** Synchronize an environment-backed provider credential before capturing a send baseline. */
+	synchronizeProviderCredential(provider: string): void {
+		if (this.#runtimeProviderApiKeyEnvNames.has(provider)) this.#refreshRotatingConfigApiKey(provider);
+		if (this.#customProviderApiKeyEnvNames.has(provider) && !this.#runtimeProviderCredentialInstalled.has(provider))
+			this.#refreshRotatingConfigApiKey(provider, true);
 	}
 
 	/** Get a model API key together with the stored row that resolved it, when any. */
