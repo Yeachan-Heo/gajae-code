@@ -257,6 +257,55 @@ function hostedChildRelation(repo: string, sessionId: string): SpawnRelationV1 {
 	};
 }
 
+function dynamicRouterIndex(
+	repo: string,
+	sessionId: string,
+	state: { generation: number; endpointMtimeMs: number },
+): SessionIndex {
+	const stateRoot = path.join(repo, ".gjc", "state");
+	return {
+		open: async () => {},
+		refresh: async () => {},
+		refreshIfChanged: async () => true,
+		get indexSeq() {
+			return state.generation;
+		},
+		listSessions: () => ({
+			indexSeq: state.generation,
+			sessions: [
+				{
+					sessionId,
+					locator: { cwd: repo, worktreeRoot: null, stateRoot },
+					endpointGeneration: state.generation,
+					pid: process.pid,
+					endpointMtimeMs: state.endpointMtimeMs,
+					live: true,
+					indexSeq: state.generation,
+					terminalUncertain: undefined,
+					ambiguous: false,
+					terminal: false,
+				},
+			],
+			warnings: [],
+		}),
+	} as unknown as SessionIndex;
+}
+
+function attachRouterClientForGeneration(
+	sessionId: string,
+	repo: string,
+	generation: () => number,
+): SessionRouterClient {
+	const base = attachRouterClient(sessionId, repo);
+	return {
+		...base,
+		request: async (frame, options) => {
+			if (frame.type === "event_replay") return { ok: true, generation: generation(), lastSeq: 0, events: [] };
+			return await base.request(frame, options);
+		},
+	};
+}
+
 function hostedChildLifecycle(
 	repo: string,
 	sessionId: string,
@@ -1135,6 +1184,241 @@ describe("attached session model", () => {
 		}
 	});
 
+	test("rebinds an open attach after the same child host is replaced with a new endpoint incarnation", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-rebind-child-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "rebind-child-session";
+		const endpointMtimeMsA = await writeAttachEndpoint(repo, sessionId);
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs: endpointMtimeMsA, pid: process.pid },
+			sessionId,
+		)!;
+		const indexState = { generation: 1, endpointMtimeMs: endpointMtimeMsA };
+		let generation = 1;
+		let incarnation = incarnationA;
+		const relation = hostedChildRelation(repo, sessionId);
+		const lifecycle = {
+			list: async () => ({
+				ok: true,
+				operation: "session.list",
+				result: {
+					indexSeq: generation,
+					warnings: [],
+					sessions: [
+						{
+							sessionId,
+							live: true,
+							endpointGeneration: generation,
+							endpointIncarnation: incarnation,
+							spawnRelation: relation,
+						},
+					],
+				},
+			}),
+		} as unknown as SessionLifecycleService;
+		let intervalTick: (() => void) | undefined;
+		let clientsConnected = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle,
+			routerDeps: {
+				createIndex: () => dynamicRouterIndex(repo, sessionId, indexState),
+				createClient: async () => {
+					clientsConnected += 1;
+					return attachRouterClientForGeneration(sessionId, repo, () => generation);
+				},
+				startupAttachBudgetMs: 250,
+				setInterval: ((callback: () => void) => {
+					intervalTick = callback;
+					return 0;
+				}) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			expect(attached.attachmentGeneration).toBe(1);
+			await Bun.sleep(5);
+			const endpointMtimeMsB = await writeAttachEndpoint(repo, sessionId);
+			const incarnationB = endpointIncarnation(
+				{ endpointGeneration: 2, endpointMtimeMs: endpointMtimeMsB, pid: process.pid },
+				sessionId,
+			)!;
+			indexState.generation = 2;
+			indexState.endpointMtimeMs = endpointMtimeMsB;
+			generation = 2;
+			incarnation = incarnationB;
+			intervalTick?.();
+			await waitFor(
+				() =>
+					attached.connectionState === "attached" && attached.attachmentGeneration === 2 && clientsConnected === 2,
+				"open attach did not rebind to the replacement host generation",
+			);
+			expect(attached.generation).toBe(1);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("moves an open attach to reopen_required when a replacement host changes the captured hosted relation", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-reopen-child-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "reopen-child-session";
+		const endpointMtimeMsA = await writeAttachEndpoint(repo, sessionId);
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs: endpointMtimeMsA, pid: process.pid },
+			sessionId,
+		)!;
+		const indexState = { generation: 1, endpointMtimeMs: endpointMtimeMsA };
+		let generation = 1;
+		let incarnation = incarnationA;
+		let relation = hostedChildRelation(repo, sessionId);
+		const lifecycle = {
+			list: async () => ({
+				ok: true,
+				operation: "session.list",
+				result: {
+					indexSeq: generation,
+					warnings: [],
+					sessions: [
+						{
+							sessionId,
+							live: true,
+							endpointGeneration: generation,
+							endpointIncarnation: incarnation,
+							spawnRelation: relation,
+						},
+					],
+				},
+			}),
+		} as unknown as SessionLifecycleService;
+		let intervalTick: (() => void) | undefined;
+		let clientsConnected = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle,
+			routerDeps: {
+				createIndex: () => dynamicRouterIndex(repo, sessionId, indexState),
+				createClient: async () => {
+					clientsConnected += 1;
+					return attachRouterClientForGeneration(sessionId, repo, () => generation);
+				},
+				startupAttachBudgetMs: 250,
+				setInterval: ((callback: () => void) => {
+					intervalTick = callback;
+					return 0;
+				}) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			await Bun.sleep(5);
+			const endpointMtimeMsB = await writeAttachEndpoint(repo, sessionId);
+			indexState.generation = 2;
+			indexState.endpointMtimeMs = endpointMtimeMsB;
+			generation = 2;
+			incarnation = endpointIncarnation(
+				{ endpointGeneration: 2, endpointMtimeMs: endpointMtimeMsB, pid: process.pid },
+				sessionId,
+			)!;
+			relation = { ...relation, relationId: "relation-changed" };
+			intervalTick?.();
+			await waitFor(
+				() => attached.connectionState === "reopen_required",
+				"open attach did not enter reopen_required after relation change",
+			);
+			expect(clientsConnected).toBe(1);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps the Router retrying after a lost initial transcript response and reacquires the snapshot on reconnect", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-lost-snapshot-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "lost-snapshot-session";
+		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
+		let reconnect: (() => void) | undefined;
+		let transcriptAttempts = 0;
+		let clientConnects = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle: hostedChildLifecycle(repo, sessionId, endpointMtimeMs),
+			routerDeps: {
+				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
+				createClient: async () => {
+					clientConnects += 1;
+					const base = attachRouterClient(sessionId, repo);
+					return {
+						...base,
+						onReconnect: (handler: () => void) => {
+							reconnect = handler;
+							return () => {
+								reconnect = undefined;
+							};
+						},
+						request: async (requestFrame, options) => {
+							if (requestFrame.type === "query_request" && requestFrame.query === "transcript.list") {
+								transcriptAttempts += 1;
+								if (transcriptAttempts === 1)
+									throw new SessionRouterError("ambiguous", "lost initial transcript response");
+								return {
+									ok: true,
+									page: {
+										items: [
+											{
+												id: "after-reconnect",
+												type: "message",
+												role: "assistant",
+												body: "recovered after reconnect",
+												ts: "t1",
+											},
+										],
+										complete: true,
+										revision: "rev-1",
+									},
+								};
+							}
+							return await base.request(requestFrame, options);
+						},
+					};
+				},
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ phase: "ambiguous" });
+			expect(attached.connectionState).toBe("reconnecting");
+			expect(clientConnects).toBe(1);
+			await waitFor(() => reconnect !== undefined, "client did not register a reconnect handler");
+			reconnect?.();
+			await waitFor(() => attached.connectionState === "attached", "attach did not recover after reconnect");
+			await waitFor(() => transcriptAttempts >= 2, "snapshot was not reacquired after reconnect");
+			const deadline = Date.now() + 2_000;
+			let entryIds: string[] = [];
+			while (Date.now() < deadline) {
+				entryIds = (await attached.read(attached.handle)).entries.map(entry => entry.id);
+				if (entryIds.includes("after-reconnect")) break;
+				await Bun.sleep(5);
+			}
+			expect(entryIds).toContain("after-reconnect");
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
 	test("refreshes cached close authority after definitive endpoint_stale and observed generation replacement", async () => {
 		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-close-stale-"));
 		const agentDir = path.join(repo, ".gjc", "agent");
@@ -1463,6 +1747,48 @@ describe("attached session model", () => {
 			await attached.stop().catch(() => {});
 			await fs.rm(repo, { recursive: true, force: true });
 		}
+	});
+
+	test("discards a delayed session.info response that sampled an older active turn", async () => {
+		const transport = new FakeTransport();
+		const delayedInfo = Promise.withResolvers<Record<string, unknown>>();
+		let infoCalls = 0;
+		transport.queryHandler = query => {
+			if (query !== "session.info") return undefined;
+			infoCalls += 1;
+			return infoCalls === 1 ? undefined : delayedInfo.promise;
+		};
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		await attached.start();
+		attached.ingestFrame(
+			frame("message_end", 7, 1, {
+				event: { type: "message_end", message: { role: "assistant", content: [] } },
+			}),
+			7,
+			true,
+		);
+		await waitFor(() => infoCalls === 2, "delayed info refresh did not start");
+		const accepted = await attached.prompt(attached.handle, "newer prompt", "newer-key");
+		delayedInfo.resolve({
+			ok: true,
+			result: {
+				...transport.info,
+				streaming: true,
+				run: { state: "running", activeSdkRunToken: "cmd-old:turn-old" },
+			},
+		});
+		await flush();
+		await attached.cancelActiveTurn("turn");
+		expect(transport.operatorAbortOptions.at(-1)?.options?.expectedSdkRunToken).toBe(
+			`${accepted.commandId}:${accepted.turnId}`,
+		);
+		await attached.stop();
 	});
 
 	test("late attach restores an authoritative run identity from session.info for token-bound cancellation", async () => {

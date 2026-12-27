@@ -5,8 +5,9 @@ export type AttachCommandShell = "posix" | "powershell" | "cmd";
 function windowsCmdQuote(value: string): string {
 	// cmd.exe expands %NAME% even inside double quotes. Replace every percent
 	// with the empty cd substring expansion so the literal percent survives.
-	// Exclamation marks are left literal; formatAttachCommand disables delayed
-	// expansion before parsing a command whose arguments contain them.
+	// Exclamation marks cannot be protected at an interactive prompt with
+	// setlocal, so formatAttachCommand routes them through an encoded PowerShell
+	// command instead of relying on delayed expansion state.
 	const escaped = value.replaceAll("%", "%%cd:~,%");
 	if (/^[A-Za-z0-9._/:\\@+=,-]+$/u.test(value) && !value.startsWith("-")) return escaped;
 	// Windows command-line quoting: escape embedded quotes and trailing backslashes.
@@ -55,12 +56,14 @@ export function formatAttachCommand(
 	shell?: AttachCommandShell,
 ): string {
 	const effectiveShell = shell ?? (platform === "win32" ? "cmd" : "posix");
-	const command = `gjc attach ${shellQuoteArgument(sessionId, platform, effectiveShell)} --agent-dir ${shellQuoteArgument(agentDir, platform, effectiveShell)}`;
 	if (platform === "win32" && effectiveShell === "cmd" && (sessionId.includes("!") || agentDir.includes("!"))) {
-		// An interactive cmd.exe with delayed expansion enabled would expand !NAME!
-		// (and drop unpaired !) before the launcher starts. Disable delayed
-		// expansion for this command token only, then restore the caller's state.
-		return `setlocal DisableDelayedExpansion & ${command} & endlocal`;
+		// Interactive cmd.exe parses the whole pasted line before running it, and
+		// setlocal has no effect outside a script, so delayed expansion can rewrite
+		// or drop ! before the launcher starts. Passing the PowerShell command as
+		// UTF-16LE base64 avoids any literal ! on the cmd.exe command line.
+		const powershell = formatAttachCommand(sessionId, agentDir, platform, "powershell");
+		const encoded = Buffer.from(powershell, "utf16le").toString("base64");
+		return `powershell -NoLogo -NoProfile -EncodedCommand ${encoded}`;
 	}
-	return command;
+	return `gjc attach ${shellQuoteArgument(sessionId, platform, effectiveShell)} --agent-dir ${shellQuoteArgument(agentDir, platform, effectiveShell)}`;
 }

@@ -647,11 +647,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
-					this.#assertRecipient(recipient);
 					this.#notice =
 						status === "queued"
 							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
 							: `Steer acknowledged for ${target.sessionId}.`;
+					refreshAfter = true;
 				} else {
 					this.#assertPromptable(recipient);
 					const turn = await recipient.prompt(text, null);
@@ -999,6 +999,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.refresh();
 			this.#detail = new HostedFocus(this.#service, child, output => {
 				if (output && !this.followingTail) this.#newOutput = true;
+				if (this.#sending && this.#recipient && !this.#recipient.running)
+					this.#notice = "Child finished; steer unavailable pending acknowledgement.";
 				this.refresh();
 				if (
 					view &&

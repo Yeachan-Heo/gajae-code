@@ -58,6 +58,8 @@ export async function startProductionSdkHost(
 		sessionWiredNotificationsHost?: boolean;
 		/** Records terminal notices through a UI bound to the extension runner, as the TUI binds its own. */
 		onNotify?: ExtensionUIContext["notify"];
+		/** Pre-created session manager, for fixtures that enroll a hosted child before host startup. */
+		sessionManager?: SessionManager;
 	} = {},
 ): Promise<ProductionSdkHost> {
 	const observed: Array<{ kind: "control" | "query"; operation: string }> = [];
@@ -87,7 +89,7 @@ export async function startProductionSdkHost(
 				({ session } = await createAgentSession({
 					cwd,
 					agentDir,
-					sessionManager: SessionManager.inMemory(cwd),
+					sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
 					settings,
 					model: getBundledModel("openai", "gpt-4o-mini"),
 					disableExtensionDiscovery: true,

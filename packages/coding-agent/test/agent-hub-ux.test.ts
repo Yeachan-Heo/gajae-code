@@ -589,12 +589,17 @@ test("windows attach commands default to cmd.exe quoting and offer PowerShell qu
 	expect(formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32")).toBe(
 		'gjc attach alpha --agent-dir "C:\\Users\\%%cd:~,%USERNAME%%cd:~,%\\gjc%%cd:~,%PATH%%cd:~,%"',
 	);
-	expect(formatAttachCommand("alpha", "C:\\Users\\a!USERNAME!\\gjc agent", "win32")).toBe(
-		'setlocal DisableDelayedExpansion & gjc attach alpha --agent-dir "C:\\Users\\a!USERNAME!\\gjc agent" & endlocal',
-	);
-	expect(formatAttachCommand("alpha", "C:\\Users\\a!\\gjc", "win32")).toBe(
-		'setlocal DisableDelayedExpansion & gjc attach alpha --agent-dir "C:\\Users\\a!\\gjc" & endlocal',
-	);
+	for (const agentDir of ["C:\\Users\\a!USERNAME!\\gjc agent", "C:\\Users\\a!\\gjc"]) {
+		const cmd = formatAttachCommand("alpha", agentDir, "win32");
+		expect(cmd).not.toContain("!");
+		const prefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+		expect(cmd.startsWith(prefix)).toBe(true);
+		const encoded = cmd.slice(prefix.length);
+		expect(/^[A-Za-z0-9+/]+=*$/u.test(encoded)).toBe(true);
+		expect(Buffer.from(encoded, "base64").toString("utf16le")).toBe(
+			`gjc attach 'alpha' --agent-dir '${agentDir.replaceAll("'", "''")}'`,
+		);
+	}
 	expect(formatAttachCommand("alpha", "C:\\Users\\a!USERNAME!\\gjc agent", "win32", "powershell")).toBe(
 		"gjc attach 'alpha' --agent-dir 'C:\\Users\\a!USERNAME!\\gjc agent'",
 	);
