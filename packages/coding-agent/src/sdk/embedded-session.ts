@@ -89,10 +89,6 @@ export async function createEmbeddedAgentSession(
 		// failure still closes the transferred writer.
 		const suppliedManager = "manager" in storage ? storage.manager : undefined;
 		if (suppliedManager) preflightManager = suppliedManager;
-		// AuthStorage trims lease keys, but credential lookups use the original ID.
-		const scope = sessionOptions.credentialSessionId ?? sessionOptions.providerSessionId;
-		if (scope !== undefined && (!scope || scope.trim() !== scope))
-			throw new Error("Embedded credential scope must be non-empty and have no surrounding whitespace");
 		// A confined root or transcript is model-writable, so its settings layer must not configure
 		// the host (task-isolation guidance, plugins, MCP); match createAgentSession's
 		// supplied-manager safeguard. File-backed confinement is persisted in the transcript header,

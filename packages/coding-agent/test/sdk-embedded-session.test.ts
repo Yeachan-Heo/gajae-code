@@ -1185,6 +1185,45 @@ test("embedded discovery uses only the explicit account and releases its scope e
 	assertReleased();
 });
 
+test("rejects a padded credential scope inherited from a reopened transcript before leasing it", async () => {
+	const { cwd, agentDir, authStorage, pinned, rows } = await embeddedAccountWorkspace();
+	const { directory, file, id } = await seedTranscript(cwd);
+	const transcript = await Bun.file(file).text();
+	await Bun.write(file, transcript.replace(id, ` ${id} `));
+	const manager = await SessionManager.open(file, directory, undefined, undefined, undefined, "exempt");
+	const close = vi.spyOn(manager, "close");
+	const lease = vi.spyOn(authStorage, "acquireCredentialScope");
+	try {
+		expect(manager.getSessionId()).toBe(` ${id} `);
+		await expect(
+			createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { manager },
+				authStorage,
+				credentialSelector: {
+					provider: "google",
+					selector: { kind: "id", value: String(pinned.id) },
+					raw: `google/id:${pinned.id}`,
+				},
+				systemPrompt: ["Trusted prompt"],
+				trustedPromptOnly: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				enableLsp: false,
+				slashCommands: [],
+			}),
+		).rejects.toThrow(/credential scope/i);
+		expect(close).toHaveBeenCalled();
+		expect(lease).not.toHaveBeenCalled();
+		expect(rows).toEqual([]);
+	} finally {
+		lease.mockRestore();
+		close.mockRestore();
+		await manager.close();
+	}
+});
+
 for (const inferProvider of [false, true]) {
 	const scenario = inferProvider
 		? "an explicit account inferred from the model overrides the saved pin before discovery"

@@ -2478,6 +2478,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionFile,
 		);
 		const credentialSessionId = options.credentialSessionId ?? providerSessionId;
+		// AuthStorage trims lease keys but looks up credentials by the original ID.
+		// Check the final scope, which can also come from a reopened transcript.
+		if (!credentialSessionId || credentialSessionId.trim() !== credentialSessionId)
+			throw new Error("Credential scope must be non-empty and have no surrounding whitespace");
 		credentialScopeId = credentialSessionId;
 
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
