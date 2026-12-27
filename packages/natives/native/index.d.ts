@@ -585,6 +585,11 @@ export declare class RecoveryFsRoot {
    * rename, and the move is rolled back on a mismatch.
    */
   renameManagedFileNoReplace(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsPublishResult
+  /**
+   * Retain the descriptor before queueing so a later close cannot revoke
+   * this move or block on its hashing, rename, and durability checks.
+   */
+  renameManagedFileNoReplaceAsync(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): Promise<RecoveryFsPublishResult>
   /** Snapshot a managed directory tree entirely through the retained root. */
   snapshotManagedTree(relativePath: string): NativeDirectoryTreeResult
   /**

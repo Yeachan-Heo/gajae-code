@@ -2190,6 +2190,57 @@ impl RecoveryFsRoot {
 		}
 	}
 
+	/// Retain the descriptor before queueing so a later close cannot revoke
+	/// this move or block on its hashing, rename, and durability checks.
+	#[napi]
+	pub fn rename_managed_file_no_replace_async(
+		&self,
+		source_relative_path: String,
+		destination_relative_path: String,
+		expected_dev: String,
+		expected_ino: String,
+		expected_size: String,
+		expected_mtime_ns: String,
+		expected_ctime_ns: String,
+		expected_sha256: String,
+	) -> crate::task::Promise<RecoveryFsPublishResult> {
+		#[cfg(target_os = "linux")]
+		let root = self
+			.root
+			.lock()
+			.as_ref()
+			.ok_or("closed")
+			.and_then(|file| file.try_clone().map_err(|_| "io_error"));
+		#[cfg(not(target_os = "linux"))]
+		let result = self.rename_managed_file_no_replace(
+			source_relative_path,
+			destination_relative_path,
+			expected_dev,
+			expected_ino,
+			expected_size,
+			expected_mtime_ns,
+			expected_ctime_ns,
+			expected_sha256,
+		);
+		crate::task::blocking("rename_managed_file_no_replace", (), move |_| {
+			#[cfg(target_os = "linux")]
+			let result = root.map_or_else(publish_preflight_failure, |root| {
+				rename_managed_file_no_replace(
+					&root,
+					&source_relative_path,
+					&destination_relative_path,
+					&expected_dev,
+					&expected_ino,
+					&expected_size,
+					&expected_mtime_ns,
+					&expected_ctime_ns,
+					&expected_sha256,
+				)
+			});
+			Ok(result)
+		})
+	}
+
 	/// Snapshot a managed directory tree entirely through the retained root.
 	#[napi]
 	pub fn snapshot_managed_tree(

@@ -862,6 +862,12 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	if (typeof bindings.publishLinkedFileNoReplaceAsync !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required link receipt capability \`publishLinkedFileNoReplaceAsync\`.`);
 	}
+	const root = bindings.RecoveryFsRoot;
+	if (typeof root !== "function" || typeof root.prototype?.renameManagedFileNoReplaceAsync !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required retained rename capability \`RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync\`.`,
+		);
+	}
 }
 
 function buildHelpMessage(ctx) {

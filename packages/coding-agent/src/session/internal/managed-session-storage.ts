@@ -4218,7 +4218,7 @@ export class ManagedSessionDescendantStore {
 		expected: ManagedFileSnapshot,
 	): Promise<ManagedFileSnapshot> {
 		const moved = this.#authority
-			? this.#authority.renameManagedFileNoReplace(
+			? await this.#authority.renameManagedFileNoReplaceAsync(
 					this.#relative(sourceResolved),
 					this.#relative(destinationResolved),
 					expected.identity.dev.toString(),
@@ -4761,6 +4761,11 @@ export async function publishManagedFileNoReplace(
 		await handle.sync();
 		secureFileDescriptor(staging, handle.fd, "verify");
 		stagingIdentity = await handle.stat({ bigint: true });
+		if (onPublished) {
+			// Strict rename opens the exact source with FILE_SHARE_READ on Windows, excluding writers.
+			await handle.close();
+			handle = undefined;
+		}
 		assertOwned?.();
 		if (root) assertManagedDirectoryRoot(root);
 		assertManagedDirectoryRoot(receiptParent);
@@ -4780,8 +4785,10 @@ export async function publishManagedFileNoReplace(
 			if (outcome.code !== outcome.reason) throw publishFailure(outcome);
 			// NFS can retain a silly-rename alias if any staging fd is still open.
 			// Only native code sees the terminal ctime after removing that alias.
-			await handle.close();
-			handle = undefined;
+			if (handle) {
+				await handle.close();
+				handle = undefined;
+			}
 			assertOwned?.();
 			if (root) assertManagedDirectoryRoot(root);
 			assertManagedDirectoryRoot(receiptParent);
@@ -4822,6 +4829,8 @@ export async function publishManagedFileNoReplace(
 			secureFileDescriptor(destination, handle.fd, "verify");
 			await handle.close();
 			handle = undefined;
+		} else if (onPublished) {
+			verifyExistingManagedPathSecurity(destination, "file", stagingIdentity);
 		}
 		assertManagedDirectoryRoot(receiptParent);
 		await fsyncDirectoryAsync(parent);
