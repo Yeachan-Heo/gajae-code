@@ -18,7 +18,11 @@ export class VirtualTerminal implements Terminal {
 
 	#isProcessTerminal = false;
 
-	constructor(columns = 80, rows = 24, options: { isProcessTerminal?: boolean } = {}) {
+	constructor(
+		columns = 80,
+		rows = 24,
+		options: { isProcessTerminal?: boolean; reflowCursorLine?: boolean; windowsMode?: boolean } = {},
+	) {
 		this.#isProcessTerminal = options.isProcessTerminal === true;
 		this._columns = columns;
 		this._rows = rows;
@@ -30,6 +34,8 @@ export class VirtualTerminal implements Terminal {
 			// Disable all interactive features for testing
 			disableStdin: true,
 			allowProposedApi: true,
+			...(options.reflowCursorLine !== undefined ? { reflowCursorLine: options.reflowCursorLine } : {}),
+			...(options.windowsMode !== undefined ? { windowsMode: options.windowsMode } : {}),
 		});
 	}
 

@@ -1029,6 +1029,11 @@ function reflowBoundaryText(line: string): string {
 }
 
 type LaneHistory = { rows: string[]; top: number; width: number; offset: number };
+type AnchoredHandoffState = {
+	frameLines: string[];
+	frontier: number;
+	manualViewportTop: number | undefined;
+};
 
 // Ignore box edges that repeat on every wrapped row and the variable-length
 // horizontal fill of a card header. Keep text inside a card in reading order.
@@ -1372,6 +1377,9 @@ export class TUI extends Container {
 	#forcedRenderQueued = false;
 	#restartViewportRepaintPending = false;
 	#handoffHeight = 0;
+	/** Anchored pinned conversation state captured across a temporary stop. */
+	#anchoredHandoff: AnchoredHandoffState | undefined;
+	#manualAnchoredResume: AnchoredHandoffState | undefined;
 	#lastObservedWidth = 0;
 	// Preserve the last committed grid before requestRender(true) invalidates diff dimensions.
 	#forcedRenderPreviousWidth = 0;
@@ -2241,6 +2249,7 @@ export class TUI extends Container {
 			};
 		}
 		const liveViewportTop = Math.max(0, liveLines.length - height);
+		this.#appendManualAnchoredResumeTail(liveLines, height);
 		return this.#repaintViewportFromLines(
 			liveLines,
 			width,
@@ -3273,7 +3282,34 @@ export class TUI extends Container {
 			this.#manualResumeViewportTop = undefined;
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
-		if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive)) {
+		const anchoredHandoffLines = this.#previousLines.length ? this.#previousLines : this.#latestRenderedLines;
+		const anchoredHandoff =
+			temporary &&
+			this.#viewportAnchorComponent !== null &&
+			this.#bottomPinnedComponent !== null &&
+			this.#viewportOutputSource !== null &&
+			this.overlayStack.length === 0 &&
+			!this.#liveTailActive &&
+			anchoredHandoffLines.length > 0 &&
+			anchoredHandoffLines.length >= Math.max(1, this.terminal.rows);
+		const anchoredHandoffState = anchoredHandoff
+			? {
+					frameLines: anchoredHandoffLines.slice(),
+					frontier: Math.max(
+						0,
+						Math.max(this.#maxLinesRendered, anchoredHandoffLines.length) - Math.max(1, this.terminal.rows),
+					),
+					manualViewportTop: this.#manualViewportTop,
+				}
+			: undefined;
+		if (anchoredHandoff) {
+			// Keep the committed scrollback untouched. The owned viewport rows are
+			// retained in memory and re-emitted after whatever the foreground command
+			// leaves at the bottom, so host reflow/clipping cannot shift a repaint onto
+			// history or duplicate the previous frame.
+			this.#writeTerminal("\x1b[H\x1b[0J");
+			this.#hardwareCursorRow = 0;
+		} else if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive)) {
 			// The manual viewport's logical row is not a physical screen coordinate, and
 			// a live tail's unsettled rows must never scroll into native scrollback.
 			// Insert a blank bottom handoff row and discard the pinned row rather than
@@ -3380,6 +3416,8 @@ export class TUI extends Container {
 		this.#renderMutationQueued = false;
 		this.#widthSettleRenderQueued = false;
 		this.#forcedRenderQueued = false;
+		this.#anchoredHandoff = anchoredHandoffState;
+		if (!temporary) this.#manualAnchoredResume = undefined;
 	}
 
 	/** Host gate for viewport-repaint decisions, resolved against this terminal. */
@@ -5245,6 +5283,146 @@ export class TUI extends Container {
 		return this.#resolveManualAnchor(frame);
 	}
 
+	#appendManualAnchoredResumeTail(liveLines: string[], height: number): void {
+		const pending = this.#manualAnchoredResume;
+		if (!pending) return;
+		const prefixLines = pending.frameLines.slice(0, pending.frontier);
+		const mapping = this.#findAnchoredHandoffResumeStart(prefixLines, liveLines);
+		this.#manualAnchoredResume = undefined;
+		if (mapping === null) return;
+		const tail =
+			mapping.suffix !== undefined
+				? [mapping.suffix, ...liveLines.slice(mapping.start + 1)]
+				: liveLines.slice(mapping.start);
+		let buffer = `\x1b[H\x1b[0J\x1b[${height};1H\r\n`;
+		for (let index = 0; index < tail.length; index++) {
+			if (index > 0) buffer += "\r\n";
+			buffer += tail[index] ?? "";
+		}
+		buffer += "\x1b[?25l";
+		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#writeRenderBufferAndReanchorImeCursor(buffer, null, liveLines.length)) {
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+		}
+	}
+
+	#findAnchoredHandoffResumeStart(
+		prefixLines: string[],
+		newLines: string[],
+	): { start: number; suffix?: string } | null {
+		const target = prefixLines.map(line => reflowBoundaryText(line)).join("");
+		if (target.length === 0) return { start: 0 };
+		let consumed = 0;
+		for (let index = 0; index < newLines.length; index++) {
+			const line = newLines[index] ?? "";
+			const text = reflowBoundaryText(line);
+			if (text.length === 0) continue;
+			const remaining = target.length - consumed;
+			if (text.length <= remaining) {
+				if (target.slice(consumed, consumed + text.length) !== text) return null;
+				consumed += text.length;
+				if (consumed === target.length) return { start: index + 1 };
+				continue;
+			}
+			const prefixPart = target.slice(consumed);
+			if (!text.startsWith(prefixPart)) return null;
+			const plain = Bun.stripANSI(line).replace(/[ \t]+$/g, "");
+			let skipped = 0;
+			let end = 0;
+			while (end < plain.length && skipped < prefixPart.length) {
+				const codePoint = plain.codePointAt(end);
+				const char = codePoint === undefined ? "" : String.fromCodePoint(codePoint);
+				const step = char.length || 1;
+				if (!/\s/u.test(char)) skipped += 1;
+				end += step;
+			}
+			if (skipped !== prefixPart.length) return null;
+			return { start: index, suffix: plain.slice(end).trimEnd() };
+		}
+		return null;
+	}
+
+	#tryCompleteAnchoredHandoffResume(
+		newLines: string[],
+		rawLines: string[],
+		width: number,
+		height: number,
+		cursorPos: { row: number; col: number } | null,
+		nextTranscriptLineCount: number,
+		nextSuffixLineCount: number,
+		frontierSpacerLineCount: number,
+	): "done" | "continue" | "fallback" {
+		const handoff = this.#anchoredHandoff;
+		if (!handoff) return "fallback";
+		const prefixLines = handoff.frameLines.slice(0, handoff.frontier);
+		if (handoff.manualViewportTop !== undefined) {
+			const mapped = this.#findAnchoredHandoffResumeStart(
+				handoff.frameLines.slice(0, handoff.manualViewportTop),
+				newLines,
+			);
+			this.#manualViewportTop = mapped === null ? handoff.manualViewportTop : mapped.start;
+			this.#manualAnchoredResume = handoff;
+			this.#anchoredHandoff = undefined;
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+			return "continue";
+		}
+		const mapping = this.#findAnchoredHandoffResumeStart(prefixLines, newLines);
+		if (mapping === null) {
+			this.#anchoredHandoff = undefined;
+			return "fallback";
+		}
+		const tail =
+			mapping.suffix !== undefined
+				? [mapping.suffix, ...newLines.slice(mapping.start + 1)]
+				: newLines.slice(mapping.start);
+		let buffer = `\x1b[${height};1H\r\n`;
+		for (let index = 0; index < tail.length; index++) {
+			if (index > 0) buffer += "\r\n";
+			buffer += tail[index] ?? "";
+		}
+		const lastRow = Math.max(0, newLines.length - 1);
+		const cursor = this.#cursorControlSequence(cursorPos, newLines.length, lastRow);
+		buffer += cursor.seq;
+		buffer = this.#frameSynchronizedOutput(buffer);
+		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
+			this.#previousLines = newLines;
+			this.#previousWidth = width;
+			this.#previousHeight = height;
+			this.#manualTranscriptLineCount = nextTranscriptLineCount;
+			this.#manualSuffixLineCount = nextSuffixLineCount;
+			this.#manualFrontierSpacerLineCount = frontierSpacerLineCount;
+			this.#cursorRow = lastRow;
+			this.#hardwareCursorRow = cursor.toRow;
+			this.#viewportTopRow = Math.max(0, newLines.length - height);
+			this.#maxLinesRendered = newLines.length;
+			this.#ownedTerminalRows = newLines.length;
+			this.#nativeScrollbackViewportTop = Math.max(0, newLines.length - height);
+			this.#durableLineCount = newLines.length;
+			this.#durableRenderedLines = newLines.slice();
+			this.#durableRawLines = rawLines.slice();
+			if (this.#virtualViewport) this.#latestRaw = rawLines.slice();
+			this.#latestRenderedLines = newLines.slice();
+			this.#kittyPlacementSpans = [];
+			this.#restartViewportRepaintPending = false;
+			this.#restartNeedsClear = false;
+			this.#handoffHeight = 0;
+			this.#restartDurableLineCount = 0;
+			this.#restartDurableRenderedLines = [];
+			this.#restartDurableRawLines = [];
+			this.#restartDurableWidth = 0;
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+			this.#nativeScrollbackAdmissionPending = false;
+			this.#compactReplayFrontier = false;
+			this.#transcriptIdentityReplaced = false;
+			this.#refreshPaintedLiveViewportObservation(height);
+		});
+		if (writeSucceeded) this.#anchoredHandoff = undefined;
+		return "done";
+	}
+
 	#repaintViewportFromLines(
 		lines: string[],
 		width: number,
@@ -6239,6 +6417,19 @@ export class TUI extends Container {
 		this.#latestRenderedSuffixLineCount = nextSuffixLineCount;
 		this.#latestRenderedFrontierSpacerLineCount = frontierSpacerLineCount;
 		this.#latestRenderedPlacementOwners = placementOwners;
+		if (initialRender && this.#anchoredHandoff) {
+			const outcome = this.#tryCompleteAnchoredHandoffResume(
+				newLines,
+				rawLines,
+				width,
+				height,
+				cursorPos,
+				nextTranscriptLineCount,
+				nextSuffixLineCount,
+				frontierSpacerLineCount,
+			);
+			if (outcome === "done") return;
+		}
 		const naturalViewportTop = Math.max(0, newLines.length - height);
 		const priorLogicalLineCount = Math.max(this.#previousLines.length, this.#maxLinesRendered);
 		if (this.#transcriptIdentityResetPending) {
