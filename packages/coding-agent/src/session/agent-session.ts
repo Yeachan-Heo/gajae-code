@@ -34531,6 +34531,16 @@ export class AgentSession {
 		return /auth_unavailable|no auth available/i.test(error.message);
 	}
 
+	#emptyCompactionCatalogError(model: Model, refusal?: ModelUnavailableError): Error {
+		if (!refusal) return this.#buildCompactionAuthError(model);
+		// An empty authenticated inventory alone does not mean the selection was removed.
+		// This second lookup chooses an error only; it never authorizes a provider call.
+		const registry = this.#modelRegistry;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return refusal;
+		const row = registry.getCredentialDiagnosticRow(model, this.credentialSessionId);
+		return row && this.#sameModelConfiguration(model, row) ? this.#buildCompactionAuthError(model) : refusal;
+	}
+
 	#buildCompactionAuthError(candidate?: Model): Error {
 		if (this.#requiredMaintenanceModel) {
 			return new Error(`Compaction requires active model ${this.#requiredMaintenanceModel} and usable credentials.`);
@@ -35271,9 +35281,13 @@ export class AgentSession {
 			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
 			// A session_before_compact hook can supply the compaction without a model
 			// call, so missing model credentials are only fatal without one.
-			if (availableModels.length === 0 && !hookServesMaintenance) {
+			const summaryRefusal =
+				availableModels.length === 0
+					? this.#emptyCompactionCatalogError(this.model, admissionRefusal)
+					: admissionRefusal;
+			if (summaryRefusal && availableModels.length === 0 && !hookServesMaintenance) {
 				await compactionStateSnapshotPromise;
-				throw admissionRefusal ?? this.#buildCompactionAuthError(this.model);
+				throw summaryRefusal;
 			}
 
 			if (autoCompactionSignal.aborted) return await emitAborted();
@@ -35436,13 +35450,10 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
-				if (admissionRefusal) {
+				if (summaryRefusal) {
 					if (autoCompactionSignal.aborted) return await emitAborted();
-					throw admissionRefusal;
+					throw summaryRefusal;
 				}
-				// The hook was registered but did not supply a compaction, so the model
-				// path is now required and cannot proceed without usable credentials.
-				if (availableModels.length === 0) throw this.#buildCompactionAuthError(this.model);
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight

@@ -8849,10 +8849,27 @@ export class ModelRegistry {
 	#rowsWithoutCredential(provider: string, credentialSessionId: string | undefined): Model<Api>[] {
 		if (this.#keylessProviders.has(provider)) return [];
 		if (this.authStorage.hasAuth(provider, credentialSessionId, { owner: this.#authStorageConfigOwner })) return [];
+		return this.#subscribedProviderRows(provider, credentialSessionId);
+	}
+
+	#subscribedProviderRows(provider: string, credentialSessionId: string | undefined): Model<Api>[] {
 		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
 		return this.#getCredentialScopedCatalog(credentialSessionId, copilotIds).filter(
 			row => row.provider === provider && this.#matchesSubscription(row, copilotIds),
 		);
+	}
+
+	/** Diagnostics only: distinguish a missing authenticated inventory from a removed or excluded row. */
+	getCredentialDiagnosticRow(model: Model<Api>, credentialSessionId: string | undefined): Model<Api> | undefined {
+		if (
+			this.#keylessProviders.has(model.provider) ||
+			this.#catalogRowStatus(model.provider, credentialSessionId) !== "enabled"
+		)
+			return undefined;
+		const rows = this.#subscribedProviderRows(model.provider, credentialSessionId);
+		return this.isResolverAliasModel(model)
+			? resolveProviderModelReference(model.provider, model.id, rows)
+			: rows.find(row => row.id === model.id);
 	}
 
 	/**
