@@ -2166,7 +2166,7 @@ export class ManagedSessionDescendantStore {
 		if (admitted.ino !== binding.receipt.ino && !placeholderRemoved) return false;
 		if (
 			named &&
-			(!named.isFile() || named.nlink !== 1n || named.size !== 0n || canonicalFileId(named.dev) !== admitted.dev)
+			(!named.isFile() || named.nlink !== 1n || named.size !== 0n || canonicalDeviceId(named.dev) !== admitted.dev)
 		)
 			return false;
 
@@ -2192,7 +2192,7 @@ export class ManagedSessionDescendantStore {
 				!!scrubbed?.isFile() &&
 				scrubbed.nlink === 1n &&
 				scrubbed.size === 0n &&
-				canonicalFileId(scrubbed.dev) === binding.receipt.dev &&
+				canonicalDeviceId(scrubbed.dev) === binding.receipt.dev &&
 				canonicalFileId(scrubbed.ino) === binding.receipt.ino
 			);
 		}

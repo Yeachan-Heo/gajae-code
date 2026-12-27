@@ -8,6 +8,7 @@ import * as native from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
 import {
+	canonicalDeviceId,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
@@ -3038,6 +3039,110 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 				expect(fs.existsSync(receipt)).toBe(!removed);
 			} finally {
 				store.close();
+			}
+		});
+	}
+
+	for (const scrubSlot of [false, true] as const) {
+		it(`accepts a signed Windows device id during canonical receipt retirement: ${scrubSlot ? "scrubbed" : "retained"} slot`, () => {
+			const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), root);
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			const rawLstat = fs.lstatSync.bind(fs);
+			const rawFstat = fs.fstatSync.bind(fs);
+			const rawOpen = fs.openSync.bind(fs);
+			const rawRead = fs.readSync.bind(fs);
+			const descriptors = new Map<number, string>();
+			let receipt = "";
+			let slot = "";
+			let receiptFstatCount = 0;
+			let raced = false;
+			const signedDev = -1n;
+			const signedPath = (target: unknown): boolean => {
+				const base = path.basename(String(target));
+				return (
+					base.startsWith(".gjc-replace-cleanup-") || base.startsWith(".gjc-receipt-remove-")
+				);
+			};
+			const signed = (stat: fs.BigIntStats): fs.BigIntStats =>
+				Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: signedDev }) as fs.BigIntStats;
+			vi.spyOn(fs, "openSync").mockImplementation(((
+				target: fs.PathLike,
+				flags: fs.OpenMode,
+				mode?: fs.Mode,
+			) => {
+				const descriptor = rawOpen(target, flags, mode);
+				descriptors.set(descriptor, path.resolve(String(target)));
+				return descriptor;
+			}) as typeof fs.openSync);
+			vi.spyOn(fs, "lstatSync").mockImplementation(((
+				target: fs.PathLike,
+				options?: fs.StatSyncOptions,
+			) => {
+				const stat = rawLstat(target, options) as fs.BigIntStats;
+				return typeof stat.dev === "bigint" && signedPath(target) ? signed(stat) : stat;
+			}) as typeof fs.lstatSync);
+			vi.spyOn(fs, "fstatSync").mockImplementation(((
+				descriptor: number,
+				options?: fs.StatSyncOptions,
+			) => {
+				if (!raced && receipt && descriptors.get(descriptor) === path.resolve(receipt)) {
+					receiptFstatCount += 1;
+					if (receiptFstatCount === 2) {
+						raced = true;
+						fs.renameSync(receipt, slot);
+						fs.writeFileSync(receipt, "", { mode: 0o600 });
+					}
+				}
+				const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+				return typeof stat.dev === "bigint" && signedPath(descriptors.get(descriptor) ?? "")
+					? signed(stat)
+					: stat;
+			}) as typeof fs.fstatSync);
+			try {
+				const file = path.join(root, "session.jsonl");
+				fs.writeFileSync(file, "before\n", { mode: 0o600 });
+				const expected = store.captureBoundedAppendExpectation("session.jsonl")!;
+				const predecessorPath = path.join(root, "predecessor");
+				fs.writeFileSync(predecessorPath, "predecessor\n", { mode: 0o600 });
+				const predecessor = rawLstat(predecessorPath, { bigint: true });
+				const receiptDevHex = canonicalDeviceId(signedDev, "win32").toString(16);
+				const predecessorDevHex = BigInt.asUintN(64, predecessor.dev).toString(16);
+				const predecessorInoHex = BigInt.asUintN(64, predecessor.ino).toString(16);
+				const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+				fs.writeFileSync(pending, "peer receipt\n", { mode: 0o600 });
+				const receiptIno = rawLstat(pending, { bigint: true }).ino;
+				const receiptInoHex = BigInt.asUintN(64, receiptIno).toString(16);
+				receipt = path.join(
+					root,
+					`.gjc-replace-cleanup-${predecessorDevHex}-${predecessorInoHex}-receipt-${receiptDevHex}-${receiptInoHex}.json`,
+				);
+				fs.renameSync(pending, receipt);
+				slot = path.join(
+					root,
+					`.gjc-receipt-remove-${receiptDevHex}-${receiptInoHex}-${predecessorDevHex}-${predecessorInoHex}`,
+				);
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+				let scrubbed = false;
+				vi.spyOn(fs, "readSync").mockImplementation(((
+					descriptor: number,
+					buffer: Buffer,
+					offset: number,
+					length: number,
+					position: number | null,
+				) => {
+					if (scrubSlot && !scrubbed && descriptors.get(descriptor) === slot) {
+						scrubbed = true;
+						fs.truncateSync(slot, 0);
+					}
+					return rawRead(descriptor, buffer, offset, length, position);
+				}) as typeof fs.readSync);
+				store.appendExpectedSync("session.jsonl", Buffer.from("after\n"), expected);
+				expect(fs.readFileSync(file, "utf8")).toBe("before\nafter\n");
+				expect(fs.existsSync(receipt)).toBe(true);
+				expect(fs.lstatSync(slot, { bigint: true }).size).toBe(scrubSlot ? 0n : BigInt("peer receipt\n".length));
+			} finally {
+				store.close();
+				if (platform) Object.defineProperty(process, "platform", platform);
 			}
 		});
 	}
