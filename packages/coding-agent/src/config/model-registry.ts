@@ -2065,7 +2065,7 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 	if (override.name !== undefined) result.name = override.name;
 	if (override.reasoning !== undefined) result.reasoning = override.reasoning;
 	if (override.thinking !== undefined) result.thinking = override.thinking as ThinkingConfig;
-	if (override.input !== undefined) result.input = override.input as ("text" | "image")[];
+	if (override.input !== undefined) result.input = override.input;
 	if (override.output !== undefined) result.output = override.output as ("text" | "image")[];
 	if (override.cacheRetention !== undefined) result.cacheRetention = override.cacheRetention;
 	if (override.streamIdleTimeoutMs !== undefined) {
@@ -2159,7 +2159,7 @@ interface CustomModelDefinitionLike {
 	baseUrl?: string;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: Model<Api>["input"];
 	output?: ("text" | "image")[];
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow?: number;
@@ -2186,7 +2186,7 @@ type CustomModelOverlay = {
 	name?: string;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: Model<Api>["input"];
 	output?: ("text" | "image")[];
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow?: number;
@@ -2332,7 +2332,7 @@ function buildCustomModelOverlay(
 		name: modelDef.name,
 		reasoning: modelDef.reasoning,
 		thinking: modelDef.thinking as ThinkingConfig | undefined,
-		input: modelDef.input as ("text" | "image")[] | undefined,
+		input: modelDef.input,
 		output: modelDef.output as ("text" | "image")[] | undefined,
 		cost: modelDef.cost,
 		contextWindow: modelDef.contextWindow,
@@ -2480,7 +2480,7 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 			resolvedModel.reasoning ??
 			(modelReasoningEffortMap ? true : (reference?.reasoning ?? (options.useDefaults ? false : undefined))),
 		thinking: resolvedModel.thinking ?? (modelReasoningEffortMap ? undefined : reference?.thinking),
-		input: input as ("text" | "image")[],
+		input: input as Model<Api>["input"],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
 		contextWindow:
@@ -4977,6 +4977,14 @@ export class ModelRegistry {
 			merged[existingIndex] = {
 				...existingWithoutStreamIdleTimeout,
 				...registryMetadataWithoutStreamIdleTimeout,
+				// Older signed presets predate audio. Preserve a bundled capability on the
+				// same transport; explicit user overrides are still applied afterwards.
+				input:
+					registryApiMatchesEffectiveTransport &&
+					existing.input.includes("audio") &&
+					!registryModel.input.includes("audio")
+						? [...registryModel.input, "audio"]
+						: registryModel.input,
 				...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
 				api: explicitTransport?.api ?? existing.api,
 				baseUrl: existing.baseUrl,
@@ -9729,6 +9737,26 @@ export class ModelRegistry {
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
+	/** Preview the parent's stored account at the active model's dispatch destination. */
+	getTransferableCredentialRowId(model: Model<Api>, sessionId: string): number | undefined {
+		const provider = model.provider;
+		const owner = this.getAuthStorageOwner();
+		this.authStorage.assertPersistedCredentialContext(provider, sessionId, owner);
+		const baseUrl = this.#credentialBaseUrlForProvider(provider, modelCredentialBaseUrl(model), sessionId);
+		const row = this.authStorage.getEffectivePersistedCredentialRowId(provider, sessionId, { owner, baseUrl });
+		// A sticky parent already chose an account. Check that exact row at the
+		// model destination instead of ranking alternatives or switching accounts.
+		if (row === undefined) return undefined;
+		return this.authStorage.hasUsableAuth(provider, {
+			owner,
+			baseUrl,
+			sessionId,
+			credentialSelector: { kind: "id", value: String(row) },
+		})
+			? row
+			: undefined;
+	}
+
 	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
 	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
 		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
@@ -10828,7 +10856,7 @@ export interface ProviderConfigInput {
 		baseUrl?: string;
 		reasoning: boolean;
 		thinking?: ThinkingConfig;
-		input: ("text" | "image")[];
+		input: Model<Api>["input"];
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 		contextWindow: number;
 		maxTokens: number;

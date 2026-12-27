@@ -799,6 +799,17 @@ export interface ImageContent {
 	mimeType: string; // e.g., "image/jpeg", "image/png"
 }
 
+/** Private audio. The URL is externalized to a session blob; never render or serialize the metadata wholesale. */
+export interface AudioAttachment {
+	audio_url: string;
+	durationSeconds?: number;
+	format?: { type: "audio/pcm"; sample_rate: number };
+	codec?: string;
+	sampleRate?: number;
+	channels?: number;
+	waveform?: number[];
+}
+
 /** Local attachment. Only videoId is part of the Responses request. */
 export interface VideoReferenceContent {
 	type: "video";
@@ -860,6 +871,7 @@ export interface VideoReadMediaWireOutput {
 }
 
 export type ToolResultProviderMetadata = (
+	| { type: "audio_read"; execution: "client"; output: AudioAttachment }
 	| { type: "video_metadata"; execution: "client"; output: VideoMetadataWireOutput | string }
 	| { type: "video_read"; execution: "client"; output: VideoReadMediaWireOutput | string }
 ) & {
@@ -1029,6 +1041,7 @@ export type ProviderPayload = OpenAIResponsesHistoryPayload | AnthropicCompactio
 export interface UserMessage {
 	role: "user";
 	videoReferences?: VideoReferenceContent[];
+	audioAttachments?: AudioAttachment[];
 	content: string | (TextContent | ImageContent)[];
 	/** True if the message was injected by the system (e.g., auto-continue). */
 	synthetic?: boolean;
@@ -1618,7 +1631,7 @@ export interface Model<TApi extends Api = any> {
 	provider: Provider;
 	baseUrl: string;
 	reasoning: boolean;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/**
 	 * Output modalities the model can produce. Defaults to text-only when
 	 * unset. A model that lists `"image"` advertises image-generation support

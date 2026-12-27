@@ -113,6 +113,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	AttemptScopeRef,
+	AudioAttachment,
 	Context,
 	DeveloperMessage,
 	Effort,
@@ -150,6 +151,7 @@ import {
 	isSqliteError,
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
+	modelSupportsAudioInput,
 	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
@@ -186,6 +188,7 @@ import {
 } from "@gajae-code/ai/utils/provider-dispatch";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
+import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
@@ -633,6 +636,7 @@ import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { WorkspaceConfinement } from "../tools/workspace-confine";
+import { type AudioFileReference, audioMimeType, prepareAudio } from "../utils/audio";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
@@ -1541,6 +1545,10 @@ type PreSubmitBuilder = {
 export interface PromptOptions {
 	/** Explicit local video attachments, separate from provider-independent content. */
 	videoReferences?: VideoReferenceContent[];
+	/** Explicit local references; the session verifies and decodes them before admission. */
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
 	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
 	inputRewritten?: true;
 	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
@@ -2904,8 +2912,16 @@ interface BackgroundIrcExchange {
 	readonly snapshotClearRootId?: string | null;
 }
 type QueuedFollowUpOwner = { cancel(): boolean };
+type PreparedAudioInput = { attachments: AudioAttachment[]; diagnostics: string[] };
+const AUDIO_UNAVAILABLE_DIAGNOSTIC = "(audio not attached: native audio input is unavailable for this request)";
+const AUDIO_PREPARATION_FAILED_DIAGNOSTIC = "(audio not attached: audio preparation failed)";
+const AUDIO_INLINE_LIMIT_DIAGNOSTIC = "(audio not attached: audio exceeds the inline media limit)";
 type QueueFollowUpOptions = {
 	videoReferences?: VideoReferenceContent[];
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
+	audioPrepared?: boolean;
 	forceOneAtATime?: boolean;
 	claimsGenuineUserIntent?: boolean;
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
@@ -17450,6 +17466,162 @@ export class AgentSession {
 		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
 	}
 
+	canReadAudio(): boolean {
+		const model = this.model;
+		return (
+			!this.#trustedPromptOnly &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined() &&
+			modelSupportsAudioInput(model, model && this.#modelRegistry.getProviderBaseUrl?.(model.provider))
+		);
+	}
+
+	#isAudioMentionPath(mention: string): boolean {
+		return audioMimeType(mention) !== undefined || /\.webm$/i.test(mention);
+	}
+
+	#queuedAudioMentionPaths(text: string, originalInputText = text): string[] {
+		const mentions = extractFileMentions(text).filter(mention => this.#isAudioMentionPath(mention));
+		if (!mentions.length || text === originalInputText) return mentions;
+		const approved = new Set(extractFileMentions(originalInputText));
+		return mentions.filter(mention => approved.has(mention));
+	}
+
+	#safeAudioDiagnostic(diagnostic: string, sources: readonly AudioFileReference[]): string {
+		const trimmed = diagnostic.trim();
+		if (
+			!trimmed ||
+			trimmed.length > 300 ||
+			/[\r\n]/.test(trimmed) ||
+			trimmed.includes("/") ||
+			trimmed.includes("\\") ||
+			/data:|base64|sourcePath|sourceIdentity/i.test(trimmed) ||
+			sources.some(source => trimmed.includes(source.sourcePath))
+		)
+			return AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+		return trimmed;
+	}
+
+	async #prepareAudioInputs(
+		sources: readonly AudioFileReference[] | undefined,
+		mentionPaths: readonly string[],
+		signal?: AbortSignal,
+		admissionBudget?: VideoMediaBudget,
+	): Promise<PreparedAudioInput> {
+		const explicitSources = sources ?? [];
+		if (explicitSources.length === 0 && mentionPaths.length === 0) {
+			return { attachments: [], diagnostics: [] };
+		}
+		if (this.#trustedPromptOnly) return { attachments: [], diagnostics: [] };
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		this.#assertPromptAdmissionFence(fence);
+		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
+		// attachments on the wire, so reserve their bytes first and restore prompt order below.
+		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
+		const mentioned: AudioAttachment[] = [];
+		const diagnostics: string[] = [];
+		if (mentionPaths.length > 0) {
+			let mentionMessages: AgentMessage[] = [];
+			try {
+				mentionMessages = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					generateFileMentionMessages(
+						[...mentionPaths],
+						this.sessionManager.getCwd(),
+						{
+							autoResizeImages: this.settings.get("images.autoResize"),
+							supportsAudioInput: true,
+							audioBudget: budget,
+							signal: fence.signal,
+						},
+						false,
+					),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+			}
+			this.#assertPromptAdmissionFence(fence);
+			for (const mention of mentionMessages) {
+				if (mention.role !== "fileMention") continue;
+				for (const file of mention.files) {
+					if (file.audio) {
+						mentioned.push(file.audio);
+						continue;
+					}
+					if (file.content.startsWith("(audio not attached:")) {
+						const reason = file.content.slice("(audio not attached:".length).split(";", 1)[0]?.trim();
+						if (reason)
+							diagnostics.push(`(audio not attached: ${this.#safeAudioDiagnostic(reason, explicitSources)})`);
+					}
+				}
+			}
+		}
+		const attachments: AudioAttachment[] = [];
+		for (let index = explicitSources.length - 1; index >= 0; index--) {
+			const source = explicitSources[index];
+			this.#assertPromptAdmissionFence(fence);
+			if (!source?.sourcePath || !source.sourceIdentity) {
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+				continue;
+			}
+			let prepared: AudioAttachment | string;
+			try {
+				prepared = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					prepareAudio(source, {
+						signal: fence.signal,
+						remainingAudioBytes: budget.remainingAudioBytes,
+						remainingInlineBytes: budget.remainingInlineBytes,
+					}),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				prepared = AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+			}
+			this.#assertPromptAdmissionFence(fence);
+			if (typeof prepared === "string") {
+				diagnostics.push(this.#safeAudioDiagnostic(prepared, [source]));
+				continue;
+			}
+			if (!budget.consume(prepared.audio_url, true)) {
+				diagnostics.push(AUDIO_INLINE_LIMIT_DIAGNOSTIC);
+				continue;
+			}
+			attachments.push(prepared);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		return { attachments: attachments.reverse().concat(mentioned), diagnostics };
+	}
+
+	#applyPreparedAudioToUserMessage(message: UserMessage, prepared: PreparedAudioInput): void {
+		if (prepared.attachments.length > 0) {
+			message.audioAttachments = [...(message.audioAttachments ?? []), ...prepared.attachments];
+		}
+		if (prepared.diagnostics.length > 0) {
+			const content: (TextContent | ImageContent)[] =
+				typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+			for (const diagnostic of prepared.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+			message.content = content;
+		}
+	}
+
 	// Select the transport only after the model-selection fence and admission. In
 	// particular a slow first decode must not let a later follow-up start the run.
 	async #prepareVideoAttachments(
@@ -21395,7 +21567,12 @@ export class AgentSession {
 			!options?.synthetic && options?.attribution !== "agent" && options?.videoReferences?.length
 				? options.videoReferences
 				: undefined;
+		const audioAttachments =
+			!options?.synthetic && options?.attribution !== "agent" && options?.audioAttachments?.length
+				? options.audioAttachments
+				: undefined;
 		if (videoReferences && !text.trim()) text = "[Video]";
+		else if (audioAttachments && !text.trim()) text = "[Audio]";
 		const hasUsableImage =
 			options?.images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
 		if (typeof text !== "string" || (text.trim().length === 0 && !hasUsableImage))
@@ -21408,13 +21585,14 @@ export class AgentSession {
 		if (owner && !owner.released) throw this.#sessionAdmissionBusyError();
 		const expandPromptTemplates = !this.#trustedPromptOnly && (options?.expandPromptTemplates ?? true);
 		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
+		const originalInputText = options?.inputRewritten ? (options.originalInputText ?? "") : text;
 
 		// Every prompt path can mutate Agent state, regardless of expansion or attribution.
 		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
 			const invocation =
-				claimsGenuineUserIntent && !videoReferences
+				claimsGenuineUserIntent && !videoReferences && !audioAttachments
 					? this.resolvePromptSkillInvocation(text, options?.images)
 					: undefined;
 			if (invocation) {
@@ -21562,6 +21740,8 @@ export class AgentSession {
 				try {
 					queued = await this.#queueSteer(expandedText, options?.images, {
 						videoReferences,
+						audioAttachments,
+						originalInputText,
 						claimsGenuineUserIntent,
 						forceOneAtATime: true,
 						expectedPromptHandle: pending.forcedRun,
@@ -21600,6 +21780,8 @@ export class AgentSession {
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			const queued = await this.#queueSteer(expandedText, options?.images, {
 				videoReferences,
+				audioAttachments,
+				originalInputText,
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
 				reservationSignal: pending ? admissionSignal : options.preflightSignal,
@@ -21631,6 +21813,8 @@ export class AgentSession {
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
 							videoReferences,
+							audioAttachments,
+							originalInputText,
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
 							reservationSignal,
@@ -21638,6 +21822,8 @@ export class AgentSession {
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
 							videoReferences,
+							audioAttachments,
+							originalInputText,
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
 							reservationSignal,
@@ -21672,6 +21858,8 @@ export class AgentSession {
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
 									videoReferences,
+									audioAttachments,
+									originalInputText,
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
 									reservationSignal,
@@ -21679,6 +21867,8 @@ export class AgentSession {
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
 									videoReferences,
+									audioAttachments,
+									originalInputText,
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
 									reservationSignal,
@@ -21730,6 +21920,8 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						audioAttachments,
+						originalInputText,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
 						admissionLease: admission,
 						admissionSignal,
@@ -22075,6 +22267,8 @@ export class AgentSession {
 		options?: Pick<
 			PromptOptions,
 			| "holdAwaitedJobs"
+			| "audioAttachments"
+			| "originalInputText"
 			| "toolChoice"
 			| "images"
 			| "skipCompactionCheck"
@@ -22358,9 +22552,31 @@ export class AgentSession {
 					}
 					// Mentions are read by pathname on the host after a realpath check; in a confined
 					// session the model reads mentioned files with its tools instead.
-					const fileMentions = this.sessionManager.isFilesystemConfined()
-						? []
-						: extractFileMentions(effectivePrompt);
+					const allFileMentions = extractFileMentions(effectivePrompt);
+					const fileMentions = this.sessionManager.isFilesystemConfined() ? [] : allFileMentions;
+					const genuineUserPrompt = promptMessage.role === "user" && promptMessage.attribution !== "agent";
+					// Mentions follow the prompt on the wire. Let the approved mentions claim space
+					// first, then prepare explicit inputs once under the same admission fence.
+					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
+					const audioBudget =
+						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
+							? getVideoMediaBudget(this.messages, "audio-admission")
+							: undefined;
+					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
+						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
+						if (confinedAudioMentions.length > 0) {
+							fileMentionMessages = [
+								{
+									role: "fileMention",
+									files: confinedAudioMentions.map(mention => ({
+										path: mention,
+										content: AUDIO_UNAVAILABLE_DIAGNOSTIC,
+									})),
+									timestamp: Date.now(),
+								},
+							];
+						}
+					}
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
 						// Collect resolved paths already shown (read or mentioned) in the
@@ -22381,15 +22597,26 @@ export class AgentSession {
 									recentlyShownPaths.add(resolveReadPath(resolved, cwd));
 							}
 						}
-						fileMentionMessages = await generateFileMentionMessages(
-							fileMentions,
-							cwd,
-							{
-								autoResizeImages: this.settings.get("images.autoResize"),
-								maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
-								recentlyShownPaths,
-							},
-							promptMessage.role === "user" && promptMessage.attribution !== "agent" && this.#canAttachVideo(),
+						fileMentionMessages = await this.#awaitPromptPreflight(
+							generation,
+							preflightSignal,
+							generateFileMentionMessages(
+								fileMentions,
+								cwd,
+								{
+									autoResizeImages: this.settings.get("images.autoResize"),
+									maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
+									recentlyShownPaths,
+									approvedMediaMentions:
+										options?.originalInputText === effectivePrompt
+											? undefined
+											: new Set(extractFileMentions(options?.originalInputText ?? "")),
+									supportsAudioInput: genuineUserPrompt && this.canReadAudio(),
+									audioBudget,
+									signal: preflightSignal,
+								},
+								genuineUserPrompt && this.#canAttachVideo(),
+							),
 						);
 						if (modelSupportsCodexVideoFrames(this.model)) {
 							for (const mention of fileMentionMessages) {
@@ -22404,6 +22631,10 @@ export class AgentSession {
 								}
 							}
 						}
+					}
+					if (explicitAudio?.length && promptMessage.role === "user") {
+						const prepared = await this.#prepareAudioInputs(explicitAudio, [], preflightSignal, audioBudget);
+						this.#applyPreparedAudioToUserMessage(promptMessage, prepared);
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and
@@ -22905,6 +23136,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueSteer(expandedText, images, {
+			originalInputText: text,
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
 		});
@@ -22916,7 +23148,7 @@ export class AgentSession {
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: Pick<PromptOptions, "followUpQueuePolicy">,
+		options?: Pick<PromptOptions, "followUpQueuePolicy" | "inputRewritten" | "originalInputText">,
 	): Promise<void> {
 		const hasUsableImage =
 			images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
@@ -22935,6 +23167,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueFollowUpTextAfterReservation(expandedText, images, {
+			originalInputText: options?.inputRewritten ? (options.originalInputText ?? "") : text,
 			forceOneAtATime: options?.followUpQueuePolicy === "sequential",
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
@@ -22988,6 +23221,9 @@ export class AgentSession {
 		images?: ImageContent[],
 		options?: {
 			videoReferences?: VideoReferenceContent[];
+			audioAttachments?: AudioFileReference[];
+			/** @internal Original user input before any rewrite, used to authorize media mentions. */
+			originalInputText?: string;
 			claimsGenuineUserIntent?: boolean;
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -23015,11 +23251,16 @@ export class AgentSession {
 		});
 		assertImagePlaceholdersHavePayload(text, images);
 		const displayText = text || (images && images.length > 0 ? "[Image]" : "");
-		// Keep steer order while an earlier video is decoding. Steers must still be
+		// Keep steer order while an earlier video or audio attachment is decoding. Steers must still be
 		// able to interrupt the current run independently of the follow-up queue.
 		let videoReferences: VideoReferenceContent[] | undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		const needsAudioPreparation = Boolean(audioSources?.length || audioMentionPaths.length);
 		const prior = this.#videoSteerTail;
-		if (prior || options?.videoReferences) {
+		if (prior || options?.videoReferences || needsAudioPreparation) {
 			const ready = Promise.withResolvers<void>();
 			this.#videoSteerTail = ready.promise;
 			const sessionId = this.sessionId;
@@ -23037,6 +23278,12 @@ export class AgentSession {
 						options.videoReferences,
 						options.reservationSignal,
 					);
+				if (needsAudioPreparation)
+					preparedAudio = await this.#prepareAudioInputs(
+						audioSources,
+						audioMentionPaths,
+						options?.reservationSignal,
+					);
 				this.#assertExternalSessionIngress({
 					allowTrackedSuccessor: options?.allowDuringSessionTransition,
 					allowCancelAndSubmit: options?.allowCancelAndSubmit,
@@ -23048,10 +23295,16 @@ export class AgentSession {
 		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
 		const message = {
 			role: "user" as const,
 			content,
 			...(videoReferences ? { videoReferences } : {}),
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
@@ -23070,6 +23323,7 @@ export class AgentSession {
 			(expectedPromptHandle !== undefined && this.activePromptHandle !== expectedPromptHandle)
 		)
 			throw Object.assign(new Error("The expected run is not active."), { code: "turn_not_active" });
+		if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
 		const admission = this.agent.steer(message, options?.forceOneAtATime ? { forceOneAtATime: true } : undefined);
 		if (!admission.admitted) {
 			if (options?.expectedSdkRunToken !== undefined || expectedPromptHandle !== undefined)
@@ -23077,6 +23331,7 @@ export class AgentSession {
 			const queuedFollowUp = await this.#queueFollowUpAfterReservation(message, displayText, {
 				forceOneAtATime: options?.forceOneAtATime,
 				claimsGenuineUserIntent: options?.claimsGenuineUserIntent,
+				audioPrepared: true,
 				onPromoted: options?.onPromoted,
 				onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 				sdkRunToken: options?.sdkRunToken,
@@ -23204,15 +23459,36 @@ export class AgentSession {
 			allowCancelAndSubmit: options?.allowCancelAndSubmit,
 		});
 		assertImagePlaceholdersHavePayload(text, images);
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		if (audioSources?.length || audioMentionPaths.length) {
+			preparedAudio = await this.#prepareAudioInputs(audioSources, audioMentionPaths, options?.reservationSignal);
+			if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
+			this.#assertExternalSessionIngress({
+				allowTrackedSuccessor: options?.allowDuringSessionTransition,
+				allowCancelAndSubmit: options?.allowCancelAndSubmit,
+			});
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
 		const message = {
 			role: "user" as const,
 			content,
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
-		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), options);
+		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
+			...options,
+			audioPrepared: true,
+		});
 	}
 
 	async #queueFollowUpTextAfterReservation(
@@ -23376,6 +23652,20 @@ export class AgentSession {
 				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
 				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
 				if (refs) message.videoReferences = refs;
+			}
+			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
+				// Audio preparation runs inside the follow-up FIFO reservation as well.
+				const messageText = this.#getUserMessageText(message);
+				const mentionPaths = this.#queuedAudioMentionPaths(messageText, options.originalInputText);
+				if (options.audioAttachments?.length || mentionPaths.length) {
+					const preparedAudio = await this.#prepareAudioInputs(
+						options.audioAttachments,
+						mentionPaths,
+						reservationSignal,
+					);
+					if (reservationSignal?.aborted) throw promptPreflightCancelledError();
+					this.#applyPreparedAudioToUserMessage(message, preparedAudio);
+				}
 			}
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
@@ -24509,6 +24799,7 @@ export class AgentSession {
 				}
 				const queuedFollowUp = await this.#queueFollowUp(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					forceOneAtATime: Boolean(options?.queuedAtDispatch || options?.queuePolicy === "sequential"),
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
@@ -24545,6 +24836,7 @@ export class AgentSession {
 				}
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
@@ -24592,6 +24884,7 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
@@ -33512,6 +33805,9 @@ export class AgentSession {
 				return {
 					role: message.role,
 					content: this.#normalizeProviderReplayValue(message.content),
+					...(message.role === "user" && message.audioAttachments
+						? { audioAttachments: this.#normalizeProviderReplayValue(message.audioAttachments) }
+						: {}),
 					providerPayload: message.providerPayload,
 				};
 			case "assistant": {
@@ -33622,6 +33918,7 @@ export class AgentSession {
 						path: file.path,
 						content: file.content,
 						image: file.image,
+						...(file.audio ? { audio: this.#normalizeProviderReplayValue(file.audio) } : {}),
 					})),
 				};
 			default:

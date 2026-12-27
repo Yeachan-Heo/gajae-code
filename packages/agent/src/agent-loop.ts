@@ -1205,12 +1205,18 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<any>; malform
 	};
 }
 
-/** Keep provider replay metadata only when it is a client video result shape. */
+/** Keep only recognized client media results for provider replay. */
 function coerceToolResultProviderMetadata(raw: unknown): AgentToolResult["providerMetadata"] | undefined {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 	const meta = raw as { type?: unknown; execution?: unknown; output?: unknown };
-	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
 	if (meta.execution !== "client") return undefined;
+	if (meta.type === "audio_read") {
+		const output = meta.output;
+		if (!output || typeof output !== "object" || !("audio_url" in output) || typeof output.audio_url !== "string")
+			return undefined;
+		return raw as AgentToolResult["providerMetadata"];
+	}
+	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
 	if (typeof meta.output !== "string" && (!meta.output || typeof meta.output !== "object")) return undefined;
 	return raw as AgentToolResult["providerMetadata"];
 }

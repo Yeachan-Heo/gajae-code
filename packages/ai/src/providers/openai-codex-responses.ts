@@ -28,7 +28,7 @@ import {
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
 import { codexToolCanonicalName, codexToolWireName } from "../codex-tools";
-import { modelSupportsCodexVideoFrames } from "../model-thinking";
+import { modelSupportsAudioInput, modelSupportsCodexVideoFrames } from "../model-thinking";
 import { calculateCost, IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -75,6 +75,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import { audioInputPart, hasResponsesAudio } from "../utils/openai-responses-audio";
 import { finalizeVideoInput } from "../utils/openai-responses-video";
 import {
 	finalizeProviderDispatch,
@@ -601,7 +602,7 @@ interface CodexRequestContext {
 	websocketState?: CodexWebSocketSessionState;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
-	omitVideoInput?: boolean;
+	omitMediaInput?: boolean;
 }
 
 async function retryCodexInitialTransportWithoutToolChoice(
@@ -639,7 +640,7 @@ async function retryCodexInitialTransportWithoutToolChoice(
 		options,
 		requestContext.websocketState,
 	);
-	if (!requestContext.omitVideoInput)
+	if (!requestContext.omitMediaInput)
 		requestContext.rawRequestDump = { ...requestContext.rawRequestDump, body: next.requestBodyForState };
 	return { ...next, toolChoiceFallbackApplied: true };
 }
@@ -1101,12 +1102,20 @@ async function buildCodexRequestContext(
 	) {
 		throw new Error("A request hook changed the model or disabled the local video tool. Video frames were not sent.");
 	}
-	if (withVideo && Array.isArray(transformedBody.input)) {
-		transformedBody = { ...transformedBody, input: finalizeVideoInput(transformedBody.input, false, true) };
+	const withAudio = Array.isArray(transformedBody.input) && hasResponsesAudio(transformedBody.input);
+	if ((withVideo || withAudio) && Array.isArray(transformedBody.input)) {
+		transformedBody = {
+			...transformedBody,
+			input: finalizeVideoInput(transformedBody.input, false, {
+				sampledFrames: withVideo,
+				messages: context.messages,
+				audio: transformedBody.model === "gpt-6.3-astra" && modelSupportsAudioInput(model, url),
+			}),
+		};
 	}
-	// Never hand an observer a mutable reference to the validated video request.
+	// Never hand an observer a mutable reference to the validated media request.
 	options?.onPayloadObserved?.(
-		withVideo ? structuredCloneJSON(transformedBody) : transformedBody,
+		withVideo || withAudio ? structuredCloneJSON(transformedBody) : transformedBody,
 		model,
 		options?.attemptScope,
 		options?.signal,
@@ -1119,7 +1128,10 @@ async function buildCodexRequestContext(
 		model: model.id,
 		method: "POST",
 		url,
-		body: withVideo ? { ...transformedBody, input: "[Video input omitted]" } : transformedBody,
+		body:
+			withVideo || withAudio
+				? { ...transformedBody, input: withVideo ? "[Video input omitted]" : "[Audio input omitted]" }
+				: transformedBody,
 	};
 
 	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
@@ -1156,7 +1168,7 @@ async function buildCodexRequestContext(
 		providerSessionState,
 		websocketState,
 		transformedBody,
-		omitVideoInput: withVideo,
+		omitMediaInput: withVideo || withAudio,
 		rawRequestDump,
 	};
 }
@@ -2888,7 +2900,7 @@ async function tryRetryWithoutForcedToolChoice(
 	if (websocketState) {
 		websocketState.lastTransport = next.transport;
 	}
-	if (!context.requestContext.omitVideoInput)
+	if (!context.requestContext.omitMediaInput)
 		context.requestContext.rawRequestDump = {
 			...context.requestContext.rawRequestDump,
 			body: next.requestBodyForState,
@@ -4325,8 +4337,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
+			const normalizedContent = normalizeInputMessageContent(model, msg.content);
+			if (msg.role === "user" && msg.audioAttachments)
+				normalizedContent.push(...msg.audioAttachments.map(audioInputPart));
 			if (historyItems) {
-				const normalizedContent = normalizeInputMessageContent(model, msg.content);
 				if (normalizedContent.length > 0) {
 					messages.push({ role: msg.role, content: normalizedContent });
 				}
@@ -4342,7 +4356,6 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				continue;
 			}
 
-			const normalizedContent = normalizeInputMessageContent(model, msg.content);
 			if (normalizedContent.length === 0) continue;
 			messages.push({ role: msg.role, content: normalizedContent });
 			msgIndex += 1;
@@ -4398,7 +4411,9 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	}
 	flushPendingToolResults();
 
-	return repairOrphanResponsesToolOutputs(finalizeVideoInput(messages, false));
+	return repairOrphanResponsesToolOutputs(
+		finalizeVideoInput(messages, false, { audio: modelSupportsAudioInput(model), messages: context.messages }),
+	);
 }
 
 function normalizeInputMessageContent(

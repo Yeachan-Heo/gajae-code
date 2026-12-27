@@ -14,7 +14,7 @@ import type {
 } from "openai/resources/responses/responses";
 import packageJson from "../../package.json" with { type: "json" };
 import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
-import { modelSupportsVideoRead } from "../model-thinking";
+import { modelSupportsAudioInput, modelSupportsVideoRead } from "../model-thinking";
 import { IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -65,6 +65,7 @@ import {
 } from "../utils/idle-iterator";
 import { resolveProviderFetch } from "../utils/loopback-transport";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
+import { audioInputPart, hasResponsesAudio } from "../utils/openai-responses-audio";
 import {
 	finalizeVideoInput,
 	hasResponsesVideoItems,
@@ -401,19 +402,29 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			rejectVideoReadToolChoice(params.tool_choice);
 			let videoReadOffered = false;
 			const nativeTool = params.tools?.find(tool => (tool.type as string) === "video_read");
-			if (nativeTool || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))) {
+			const withAudio = Array.isArray(params.input) && hasResponsesAudio(params.input);
+			if (withAudio || nativeTool || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))) {
 				videoReadOffered =
 					!!nativeTool &&
 					"execution" in nativeTool &&
 					nativeTool.execution === "client" &&
 					params.model === model.id &&
 					canSendVideo(model, context, baseUrl);
-				if (Array.isArray(params.input)) params.input = finalizeVideoInput(params.input, videoReadOffered);
+				if (Array.isArray(params.input))
+					params.input = finalizeVideoInput(params.input, videoReadOffered, {
+						messages: context.messages,
+						audio: params.model === "gpt-6.3-astra" && modelSupportsAudioInput(model, baseUrl),
+					});
 				videoReadOffered = videoReadOffered && Array.isArray(params.input) && hasResponsesVideoItems(params.input);
 				if (!videoReadOffered && nativeTool)
 					params.tools = params.tools?.filter(tool => (tool.type as string) !== "video_read");
 			}
-			options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
+			options?.onPayloadObserved?.(
+				withAudio || videoReadOffered ? structuredCloneJSON(params) : params,
+				undefined,
+				options?.attemptScope,
+				options?.signal,
+			);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
@@ -421,8 +432,8 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 				method: "POST",
 				url: buildRequestUrl(requestBaseUrl, "responses", requestQuery),
 				body:
-					Array.isArray(params.input) && hasResponsesVideoItems(params.input)
-						? { ...params, input: "[Video input omitted]" }
+					withAudio || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))
+						? { ...params, input: withAudio ? "[Audio input omitted]" : "[Video input omitted]" }
 						: params,
 			};
 			const openaiStream = await callWithCopilotModelRetry(
@@ -766,6 +777,7 @@ export function buildParams(
 		finalizeVideoInput(
 			convertConversationMessages(model, context, strictResponsesPairing, providerSessionState),
 			videoEnabled,
+			{ audio: modelSupportsAudioInput(model, resolvedBaseUrl), messages: context.messages },
 		),
 	);
 	const messages: ResponseInput = neutralizeResponsesInputControlTokens(conversationMessages);
@@ -971,6 +983,7 @@ function convertConversationMessages(
 				continue;
 			}
 			const content = convertResponsesInputContent(msg.content, model.input.includes("image")) ?? [];
+			if (msg.role === "user" && msg.audioAttachments) content.push(...msg.audioAttachments.map(audioInputPart));
 			if (msg.role === "user" && msg.videoReferences) {
 				content.push(...(videoInputParts(msg.videoReferences) as unknown as typeof content));
 			}

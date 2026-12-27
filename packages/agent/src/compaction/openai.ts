@@ -58,6 +58,7 @@ import {
 	getStreamFirstEventTimeoutMs,
 	iterateWithIdleTimeout,
 } from "@gajae-code/ai/utils/idle-iterator";
+import { filterResponsesAudio } from "@gajae-code/ai/utils/openai-responses-audio";
 import {
 	finalizeVideoInput,
 	isVideoCall,
@@ -377,6 +378,17 @@ function addOpenAiCallIds(
 // Native history construction (responses-API shape)
 // ============================================================================
 
+/** Shallowly remove private audio fields from one LLM message. Never walks tool arguments or schemas. */
+function stripCompactionMessageAudio(message: Message): Message {
+	if (message.role === "user" && message.audioAttachments) return { ...message, audioAttachments: undefined };
+	if (
+		message.role === "toolResult" &&
+		(message.providerMetadata?.type === "audio_read" || message.providerMetadata?.codex)
+	)
+		return { ...message, providerMetadata: undefined };
+	return message;
+}
+
 /**
  * Build the OpenAI Responses-API native history array from LLM messages.
  *
@@ -552,8 +564,9 @@ export function buildOpenAiNativeHistory(
 			}
 
 			const hasImages = message.content.some(block => block.type === "image");
-			if (message.providerMetadata) {
-				input.push(videoResultItem(message.providerMetadata, normalized.callId));
+			const providerMetadata = message.providerMetadata;
+			if (providerMetadata && providerMetadata.type !== "audio_read") {
+				input.push(videoResultItem(providerMetadata, normalized.callId));
 			} else {
 				const textOutput = message.content
 					.filter(block => block.type === "text")
@@ -1132,11 +1145,12 @@ async function serializeCodexRetainedUserMessages(
 	const serializerOptions = sessionId ? { sessionId } : undefined;
 	const candidates: CodexRetainedCandidate[] = [];
 	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
-		const message = messages[messageIndex];
+		const message = stripCompactionMessageAudio(messages[messageIndex]);
 		const entryId = entryIds?.[messageIndex];
 		const body = await buildTransformedCodexRequestBody(model, { messages: [message] }, serializerOptions);
 		if (Array.isArray(body.input)) {
-			for (const item of body.input as unknown as Array<Record<string, unknown>>) {
+			const sanitizedInput = filterResponsesAudio(body.input as unknown as Array<Record<string, unknown>>, false);
+			for (const item of sanitizedInput) {
 				const normalized =
 					item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
 				candidates.push(entryId ? { item: normalized, entryId } : { item: normalized });
@@ -1151,7 +1165,9 @@ async function resolveCodexRetainedCandidates(
 	fallbackInput: Array<Record<string, unknown>>,
 	options: OpenAiRemoteCompactionOptions | undefined,
 ): Promise<CodexRetainedCandidate[]> {
-	if (!options?.retainedUserMessages) return fallbackInput.map(item => ({ item }));
+	if (!options?.retainedUserMessages) {
+		return fallbackInput.map(item => ({ item }));
+	}
 	const serialized = await serializeCodexRetainedUserMessages(
 		model as Model<"openai-codex-responses">,
 		options.retainedUserMessages,
@@ -1161,7 +1177,8 @@ async function resolveCodexRetainedCandidates(
 	const previous = options.previousReplacementHistory ?? [];
 	const previousEntryIds = options.previousReplacementHistoryEntryIds ?? [];
 	const previousTruncatedEntryIds = new Set(options.previousReplacementHistoryTruncatedEntryIds ?? []);
-	const previousCandidates = previous.map((item, index): CodexRetainedCandidate => {
+	const sanitizedPrevious = filterResponsesAudio(previous, false);
+	const previousCandidates = sanitizedPrevious.map((item, index): CodexRetainedCandidate => {
 		const entryId = previousEntryIds[index];
 		if (typeof entryId !== "string") return { item, fromPrevious: true };
 		return {
@@ -1217,18 +1234,20 @@ async function requestCodexInlineCompactionWithContext(
 		...(options.sessionId ? { sessionId: options.sessionId } : {}),
 		...(reasoning !== undefined ? { reasoning } : {}),
 	};
-	// Keep sampled frames out of portable checkpoint history and HTML exports.
+	// Keep sampled frames and private audio out of portable checkpoint history and HTML exports.
+	const sanitizedProviderContext: Context = {
+		...providerContext,
+		messages: providerContext.messages.map(stripCompactionMessageAudio),
+		tools: providerContext.tools?.filter(tool => tool.name !== "video_read"),
+	};
 	const transformedBody = await buildTransformedCodexRequestBody(
 		codexModel,
-		{
-			...providerContext,
-			tools: providerContext.tools?.filter(tool => tool.name !== "video_read"),
-		},
+		sanitizedProviderContext,
 		serializerOptions,
 	);
 	const toolChars = transformedBody.tools ? JSON.stringify(transformedBody.tools).length : 0;
 	const input = trimOpenAiCompactInput(
-		transformedBody.input as unknown as Array<Record<string, unknown>>,
+		filterResponsesAudio(transformedBody.input as unknown as Array<Record<string, unknown>>, false),
 		resolveOpenAiCompactInputBudget(model.contextWindow, model.maxTokens),
 		"",
 		toolChars,
@@ -1515,7 +1534,11 @@ async function streamCodexInlineCompaction(
 		(body.input as Array<Record<string, unknown>>).filter(item => item.type !== "compaction_trigger"),
 	);
 	const replacedBody = onPayload ? await onPayload(body, model, undefined, signal) : undefined;
-	const outboundBody = validateCodexCompactionRequestBody(replacedBody ?? body);
+	const validatedBody = validateCodexCompactionRequestBody(replacedBody ?? body);
+	const outboundBody: Record<string, unknown> = {
+		...validatedBody,
+		input: finalizeVideoInput(validatedBody.input as Array<Record<string, unknown>>, false),
+	};
 	const finalInput = (outboundBody.input as Array<Record<string, unknown>>).filter(
 		item => item.type !== "compaction_trigger",
 	);
