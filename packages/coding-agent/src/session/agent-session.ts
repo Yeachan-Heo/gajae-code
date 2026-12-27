@@ -22533,7 +22533,7 @@ export class AgentSession {
 					// first, then prepare explicit inputs once under the same admission fence.
 					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
 					const audioBudget =
-						explicitAudio?.length && this.canReadAudio()
+						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
 							? getVideoMediaBudget(this.messages, "audio-admission")
 							: undefined;
 					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
