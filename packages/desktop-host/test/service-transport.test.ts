@@ -37,6 +37,7 @@ import type { DesktopSessionInfo, DesktopSessionInfoUsage } from "../src/session
 import { serveProtocol } from "../src/transport";
 
 const provider = "desktopservicefixture";
+const providerOrigin = "https://example.invalid";
 const secret = "owned-service-transport-private-credential";
 const configSecret = "owned-loopback-config-private-token";
 const originalRefresh = ModelRegistry.prototype.refresh;
@@ -297,7 +298,7 @@ async function fixture(
 			providers: {
 				[provider]: {
 					api: "openai-completions",
-					baseUrl: `https://example.invalid/${configSecret}`,
+					baseUrl: `${providerOrigin}/${configSecret}`,
 					apiKeyEnv: "GJC_DESKTOP_SERVICE_UNUSED_API_KEY",
 					models: [
 						{
@@ -315,7 +316,7 @@ async function fixture(
 	);
 	const auth = await AuthStorage.create(path.join(agentDir, "agent.db"));
 	try {
-		await auth.set(provider, { type: "api_key", key: credential });
+		await auth.set(provider, { type: "api_key", key: credential, origin: providerOrigin });
 	} finally {
 		auth.close();
 	}
