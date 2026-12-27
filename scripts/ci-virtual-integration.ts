@@ -6,7 +6,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { selectCanaryTests } from "./ci-risk-canary-manifest";
 
-const repoRoot = path.join(import.meta.dir, "..");
+// A dispatch runs the workflow revision's validator outside the candidate checkout.
+const repoRoot = Bun.env.GITHUB_EVENT_NAME === "workflow_dispatch" ? process.cwd() : path.join(import.meta.dir, "..");
 const SOURCE_SHA = /^[a-f0-9]{40}$/;
 
 export interface VirtualIntegrationInputs {

@@ -285,7 +285,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			const expectedGroup = scenario.event === "workflow_dispatch"
 				? "dev-ci-dispatch-34300623114"
 				: scenario.event === "push"
-					? runAttempt > 1 ? "dev-ci-push-rerun-34300623114" : "Dev CI-refs/pull/5367/merge"
+					? runAttempt > 1 ? "dev-ci-push-rerun-34300623114" : "dev-ci-push-cumulative"
 					: runAttempt > 1
 						? `dev-ci-pr-5367-rerun-34300623114-${runAttempt}`
 						: scenario.skip
@@ -560,7 +560,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(source).toContain("format('dev-ci-dispatch-{0}', github.run_id)");
 		expect(d.concurrency).not.toHaveProperty("queue");
 		expect(source).toContain("Select authoritative terminal-green dev base");
-		expect(source).toContain("bun scripts/ci-virtual-integration.ts --select-base");
+		expect(namedStep(virtual, "Select authoritative terminal-green dev base").run).toContain('bun "$CI_VI_VALIDATOR" --select-base');
 		expect(source).toContain("CI_VI_BASE_SHA: ${{ steps.green-dev.outputs.base_sha }}");
 		expect(source).toContain("No authoritative terminal-green dev base selected");
 		expect(source).toContain("Provision pinned Rust toolchain for canary native build");
@@ -682,6 +682,40 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(matrixVerify.run).toContain("pi_natives.linux-x64-baseline.node");
 		expect(matrixVerify.run).toContain("pi_natives.linux-x64-modern.node");
 	});
+	test("dispatch validates a head without a validator using the pinned workflow revision", async () => {
+		const virtual = requiredJob(await workflow(), "virtual-integration");
+		const policy = namedStep(virtual, "Pin dispatch validator to workflow revision");
+		expect(policy.if).toBe("${{ github.event_name == 'workflow_dispatch' }}");
+		expect(policy.env?.POLICY_SHA).toBe("${{ github.workflow_sha }}");
+		const { root, served, shas } = await stackedRepository();
+		const work = path.join(root, "work");
+		for (const name of ["ci-virtual-integration.ts", "ci-risk-canary-manifest.ts"]) {
+			await Bun.write(path.join(work, "scripts", name), Bun.file(path.join(import.meta.dir, name)));
+		}
+		await $`git add scripts`.cwd(work).quiet();
+		await $`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false commit -qm policy`.cwd(work).quiet();
+		const policySha = (await $`git rev-parse HEAD`.cwd(work).quiet()).text().trim();
+		await $`git push -q ${served} HEAD:refs/heads/policy`.cwd(work).quiet();
+		await $`git remote add origin ${served}`.cwd(work).quiet();
+		await $`git checkout -q --detach ${shas.devTip}`.cwd(work).quiet();
+		await $`git update-ref refs/remotes/origin/ci-virtual-base ${shas.base}`.cwd(work).quiet();
+		const env = {
+			...process.env, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_ENV: path.join(root, "env"),
+			GITHUB_OUTPUT: path.join(root, "output"), RUNNER_TEMP: root, POLICY_SHA: policySha,
+			CI_VI_HEAD_SHA: shas.devTip, CI_VI_BASE_SHA: shas.base, CI_VI_MERGE_BASE_SHA: shas.base,
+			CI_VI_BASE_RUN_ID: "42", CI_VI_BASE_CONCLUSION: "success", CI_VI_BASE_SHA_OVERRIDE: shas.base,
+		};
+		if (!policy.run) throw new Error("Missing dispatch policy step");
+		await $`bash -c ${policy.run}`.cwd(work).env(env).quiet();
+		const validator = (await Bun.file(env.GITHUB_ENV).text()).trim().replace(/^CI_VI_VALIDATOR=/, "");
+		const validate = namedStep(virtual, "Validate virtual integration evidence").run;
+		if (!validate) throw new Error("Missing validation step");
+		await $`bash -c ${validate}`.cwd(work).env({ ...env, CI_VI_VALIDATOR: validator }).quiet();
+		const tree = (await $`git rev-parse 'HEAD^{tree}'`.cwd(work).quiet()).text().trim();
+		expect(await Bun.file(env.GITHUB_OUTPUT).text()).toBe(`has_canaries=false\nmerge_tree_sha=${tree}\nreuse_native=true\n`);
+		expect(await Bun.file(path.join(work, ".ci-virtual-integration.json")).json()).toMatchObject({ headSha: shas.devTip, baseSha: shas.base });
+	});
+
 	test("snapshot selection rejects missing outputs and reuses only compatible Linux builds", async () => {
 		const job = requiredJob(await workflow(), "virtual-integration");
 		const run = namedStep(job, "Check merge evidence and select native inputs").run;
@@ -1068,6 +1102,78 @@ async function resolve(
 		.nothrow();
 	return { exitCode: result.exitCode, output: await Bun.file(outputFile).text(), log: `${result.stdout}${result.stderr}` };
 }
+
+describe("dev-ci Telegram generation on coalesced pushes", () => {
+	test("a bump since green cannot cover a second protected change since the previous dev tip", async () => {
+		const job = requiredJob(await workflow(), "telegram-daemon-generation");
+		const step = namedStep(job, "Verify generation against previous dev tip");
+		expect(step.if).toBe("${{ github.event_name == 'push' && github.event.before != needs.resolve-effective-base.outputs.effective_base_sha }}");
+		expect(step.env?.PREVIOUS_TIP).toBe("${{ github.event.before }}");
+		expect(step["continue-on-error"]).toBeUndefined();
+		if (!step.run) throw new Error("Missing previous dev tip generation check");
+
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-generation-"));
+		tempDirs.push(root);
+		const git = (...args: string[]) =>
+			$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(root).quiet();
+		await git("init", "-q", "-b", "dev");
+		const protectedFile = "packages/coding-agent/src/sdk/bus/telegram-daemon.ts";
+		const commit = async (revision: string, generation: number) => {
+			await Bun.write(path.join(root, protectedFile), `export const behavior = "${revision}";\n`);
+			await Bun.write(path.join(root, "generation"), `${generation}\n`);
+			await git("add", "-A");
+			await git("commit", "-q", "-m", revision);
+			return (await git("rev-parse", "HEAD")).text().trim();
+		};
+		const green = await commit("G", 10);
+		const previous = await commit("P", 11);
+		const head = await commit("H", 11);
+
+		const bun = path.join(root, "bun");
+		await Bun.write(
+			bun,
+			`#!/bin/bash
+set -eu
+[[ "$GITHUB_BASE_SHA" == "$EXPECTED_BASE" && "$GUARD_BASE_OBJECT_SHA" == "$EXPECTED_BASE" ]]
+[[ "$GITHUB_HEAD_SHA" == "$(git rev-parse HEAD)" ]]
+echo "$*" >> calls
+if [[ "\${2:-}" == --check-authority ]]; then exit "$AUTHORITY_STATUS"; fi
+[[ "$(git diff --name-only "$GITHUB_BASE_SHA" "$GITHUB_HEAD_SHA" -- ${protectedFile})" == "${protectedFile}" ]]
+base=$(git show "$GITHUB_BASE_SHA:generation")
+head=$(git show "$GITHUB_HEAD_SHA:generation")
+[[ "$head" -gt "$base" ]] || exit 42
+`,
+		);
+		await fs.chmod(bun, 0o755);
+		const check = async (script: string, expectedBase: string, authorityStatus = 0) => {
+			const calls = path.join(root, "calls");
+			await Bun.write(calls, "");
+			const result = await $`bash -e -c ${script}`
+				.cwd(root)
+				.env({
+					...process.env,
+					PATH: `${root}:${process.env.PATH}`,
+					GITHUB_HEAD_SHA: head,
+					GITHUB_BASE_SHA: green,
+					GUARD_BASE_OBJECT_SHA: green,
+					PREVIOUS_TIP: previous,
+					EXPECTED_BASE: expectedBase,
+					AUTHORITY_STATUS: String(authorityStatus),
+				})
+				.quiet()
+				.nothrow();
+			return { status: result.exitCode, calls: (await Bun.file(calls).text()).trim().split("\n") };
+		};
+		const guard = "scripts/telegram-daemon-generation-guard.ts";
+		const authority = `${guard} --check-authority`;
+		const baseline = job.steps
+			.filter(candidate => candidate.run?.startsWith(`bun ${guard}`))
+			.map(candidate => candidate.run);
+		expect(await check(baseline.join("\n"), green)).toEqual({ status: 0, calls: [authority, guard] });
+		expect(await check(step.run, previous)).toEqual({ status: 42, calls: [authority, guard] });
+		expect(await check(step.run, previous, 43)).toEqual({ status: 43, calls: [authority] });
+	});
+});
 
 describe("dev-ci resolve-effective-base", () => {
 	test("pins a cleanly advanced dev stack to its common ancestor with full parent and child paths", async () => {

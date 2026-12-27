@@ -69,7 +69,7 @@ concurrency:
     || (github.event_name == 'pull_request' && github.run_attempt > 1 && format('dev-ci-pr-{0}-rerun-{1}-{2}', github.event.pull_request.number, github.run_id, github.run_attempt))
     || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null && format('dev-ci-pr-{0}-metadata-edit', github.event.pull_request.number))
     || (github.event_name == 'pull_request' && format('dev-ci-pr-{0}', github.event.pull_request.number))
-    || format('{0}-{1}', github.workflow, github.ref) }}
+    || 'dev-ci-push-cumulative' }}
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request'
     && github.run_attempt == 1
@@ -693,6 +693,19 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun scripts/telegram-daemon-generation-guard.ts --check-authority
       - run: bun scripts/telegram-daemon-generation-guard.ts
+      # A bump in a coalesced push must not pay for another declaration change.
+      - name: Verify generation against previous dev tip
+        if: ${{ github.event_name == 'push' && github.event.before != needs.resolve-effective-base.outputs.effective_base_sha }}
+        shell: bash
+        env:
+          PREVIOUS_TIP: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$PREVIOUS_TIP" =~ ^[0-9a-f]{40}$ ]]
+          GUARD_BASE_OBJECT_SHA=$(git rev-parse --verify "$PREVIOUS_TIP^{commit}")
+          export GUARD_BASE_OBJECT_SHA GITHUB_BASE_SHA="$PREVIOUS_TIP"
+          bun scripts/telegram-daemon-generation-guard.ts --check-authority
+          bun scripts/telegram-daemon-generation-guard.ts
 
   windows-dev-doctor:
     name: Windows dev:doctor + session-path regression
@@ -1730,6 +1743,7 @@ jobs:
       actions: read
     env:
       CI_VI_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.head_sha }}
+      CI_VI_VALIDATOR: scripts/ci-virtual-integration.ts
       CI_VI_PLAN_BASE_SHA: ${{ needs.resolve-effective-base.outputs.effective_base_sha }}
       CI_VI_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
@@ -1751,6 +1765,22 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bun scripts/ci-pr-supersession-guard.ts
+      # Dispatch may target a historical head. The validator must speak this
+      # workflow's evidence protocol, not the target's. Leave the checkout intact.
+      - name: Pin dispatch validator to workflow revision
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          POLICY_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags origin "$POLICY_SHA"
+          policy=$(mktemp -d "$RUNNER_TEMP/vi-policy.XXXXXXXX")
+          for file in ci-virtual-integration.ts ci-risk-canary-manifest.ts; do
+            git show "$POLICY_SHA:scripts/$file" > "$policy/$file"
+          done
+          echo "CI_VI_VALIDATOR=$policy/ci-virtual-integration.ts" >> "$GITHUB_ENV"
       - name: Select authoritative terminal-green dev base
         id: green-dev
         env:
@@ -1759,7 +1789,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun scripts/ci-virtual-integration.ts --select-base |
+          bun "$CI_VI_VALIDATOR" --select-base |
             {
               base_sha=""
               base_run_id=""
@@ -1809,7 +1839,7 @@ jobs:
         id: validate
         env:
           CI_VI_BASE_SHA_OVERRIDE: ${{ inputs.base_sha_override }}
-        run: bun scripts/ci-virtual-integration.ts --validate
+        run: bun "$CI_VI_VALIDATOR" --validate
       - name: Check merge evidence and select native inputs
         shell: bash
         env:
@@ -1850,7 +1880,7 @@ jobs:
           shared-key: dev-virtual-integration-linux-x64
       - name: Run risk-selected canaries in the materialized merge
         if: ${{ steps.validate.outputs.has_canaries == 'true' }}
-        run: bun scripts/ci-virtual-integration.ts --run-canaries
+        run: bun "$CI_VI_VALIDATOR" --run-canaries
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: dev-virtual-integration-${{ github.run_id }}
@@ -1896,4 +1926,5 @@ jobs:
               echo 'Advisory stack snapshot only: not a current-dev guarantee or merge-readiness signal.'
             fi
             echo 'The affected suite checked the PR head. Merge conflicts and selected canaries were checked against this dev snapshot. Later dev advances do not refresh this result.'
+            echo 'Before merging, verify that dev still matches the snapshot or validate the new combination.'
           } >> "$GITHUB_STEP_SUMMARY"
