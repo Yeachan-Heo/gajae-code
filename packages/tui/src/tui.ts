@@ -1515,6 +1515,11 @@ export class TUI extends Container {
 	#multiClickIntervalMs = DEFAULT_MULTI_CLICK_INTERVAL_MS;
 	#viewportOutputSource: ViewportOutputSource | null = null;
 	#manualOutputNotice = false;
+	#hostHistoryTop: number | undefined;
+	#pendingHostOffset: number | undefined;
+	#movingHostHistory = false;
+	#hostScrollUnavailable = false;
+	#hostScrollNeedsReset = false;
 	#manualTranscriptLineCount = 0;
 	#manualSuffixLineCount = 0;
 	#manualFrontierSpacerLineCount = 0;
@@ -1674,6 +1679,8 @@ export class TUI extends Container {
 		showHardwareCursor?: boolean,
 		private readonly options: {
 			enableMouse?: boolean;
+			/** Move the host's primary viewport without replaying archived text. */
+			scrollHistory?: (offsetFromBottom: number) => Promise<number | undefined>;
 			copySelection?: (text: string) => void | Promise<void>;
 			/**
 			 * Trailing debounce for the settled width repair, in ms. `0` disables the
@@ -1815,6 +1822,8 @@ export class TUI extends Container {
 	}
 
 	setFocus(component: Component | null): void {
+		// A new prompt or overlay must not take input behind native history.
+		if (component && component !== this.#focusedComponent) this.#followHostHistory();
 		// Clear focused flag on old component
 		if (isFocusable(this.#focusedComponent)) {
 			this.#focusedComponent.focused = false;
@@ -1938,7 +1947,10 @@ export class TUI extends Container {
 		}
 		if (identityReset || this.#manualViewportTop === undefined) this.#manualOutputNotice = false;
 		this.#viewportOutputSource = source;
-		if (identityReset) this.#viewportAnchorRenderCache = undefined;
+		if (identityReset) {
+			this.#followHostHistory();
+			this.#viewportAnchorRenderCache = undefined;
+		}
 		this.requestRender();
 	}
 
@@ -1965,6 +1977,7 @@ export class TUI extends Container {
 
 	/** Clear manual viewport ownership and durable history before replacing the transcript identity. */
 	resetViewportAnchorIntent(): void {
+		this.#followHostHistory();
 		this.#manualViewportTop = undefined;
 		this.#manualViewportAnchor = null;
 		this.#manualViewportFallbackAnchors = [];
@@ -2102,6 +2115,59 @@ export class TUI extends Container {
 		return true;
 	}
 
+	// A native pager owns only the scroll position. Keep rendering the live
+	// transcript behind it so a resize can never archive an old page again.
+	#moveHostHistory(top: number | undefined): void {
+		this.#hostHistoryTop = top;
+		this.#pendingHostOffset = top === undefined ? 0 : Math.max(0, this.#viewportTopRow - top);
+		if (!this.#movingHostHistory) void this.#drainHostScroll();
+	}
+
+	async #drainHostScroll(): Promise<void> {
+		this.#movingHostHistory = true;
+		try {
+			// Coalesce rapid wheel events. A return to the bottom must be sent
+			// after any outstanding PageUp, never raced against it.
+			while (this.#pendingHostOffset !== undefined) {
+				const offset = this.#pendingHostOffset;
+				this.#pendingHostOffset = undefined;
+				const liveTop = this.#viewportTopRow;
+				const actual = await this.#sendHostOffset(offset);
+				if (this.#pendingHostOffset !== undefined) continue;
+				if (actual !== undefined && (offset !== 0 || actual === 0)) {
+					// The panel may retain less history than the application.
+					this.#hostHistoryTop = actual ? Math.max(0, liveTop - actual) : undefined;
+					this.#hostScrollNeedsReset = false;
+					continue;
+				}
+				// A lost reply does not mean the host did not move. Restore its
+				// live viewport before handing the page back to the local pager.
+				this.#hostScrollNeedsReset = (await this.#sendHostOffset(0)) !== 0;
+				if (this.#pendingHostOffset !== undefined) continue;
+				const top = this.#hostHistoryTop;
+				this.#hostHistoryTop = undefined;
+				this.#hostScrollUnavailable = true;
+				if (!this.#stopped && top !== undefined) this.scrollViewportBy(top - this.#viewportTopRow);
+			}
+		} finally {
+			this.#movingHostHistory = false;
+		}
+	}
+
+	async #sendHostOffset(offset: number): Promise<number | undefined> {
+		try {
+			return await this.options.scrollHistory?.(offset);
+		} catch {
+			return undefined;
+		}
+	}
+
+	#followHostHistory(): boolean {
+		const active = this.#hostHistoryTop !== undefined;
+		if (active || this.#hostScrollNeedsReset) this.#moveHostHistory(undefined);
+		return active;
+	}
+
 	scrollViewportBy(
 		deltaRows: number,
 		options?: {
@@ -2115,6 +2181,21 @@ export class TUI extends Container {
 		if (!Number.isFinite(deltaRows)) return false;
 		const delta = Math.trunc(deltaRows);
 		if (delta === 0) return false;
+		if (
+			this.options.scrollHistory &&
+			!this.#hostScrollUnavailable &&
+			this.#manualViewportTop === undefined &&
+			!this.#mouseButtonDown &&
+			this.overlayStack.length === 0 &&
+			this.#viewportAnchorComponent &&
+			this.#viewportOutputSource &&
+			(this.#hostHistoryTop !== undefined ||
+				(delta < 0 && this.#nativeScrollbackViewportTop > 0 && this.#viewportTopRow > 0))
+		) {
+			const top = Math.max(0, (this.#hostHistoryTop ?? this.#viewportTopRow) + delta);
+			this.#moveHostHistory(top >= this.#viewportTopRow ? undefined : top);
+			return true;
+		}
 		const previousManualViewportTop = this.#manualViewportTop;
 		const previousManualViewportAnchor = this.#manualViewportAnchor;
 		const previousManualViewportFallbackAnchors = this.#manualViewportFallbackAnchors;
@@ -2259,6 +2340,7 @@ export class TUI extends Container {
 	}
 
 	followLiveViewport(): boolean {
+		if (this.#followHostHistory()) return true;
 		try {
 			return this.#followLiveViewport();
 		} finally {
@@ -3042,7 +3124,11 @@ export class TUI extends Container {
 		return this.#terminalGeneration;
 	}
 	get manualViewportActive(): boolean {
-		return this.#manualViewportTop !== undefined || this.#manualViewportLeaseSuspendPending;
+		return (
+			this.#hostHistoryTop !== undefined ||
+			this.#manualViewportTop !== undefined ||
+			this.#manualViewportLeaseSuspendPending
+		);
 	}
 	#revokeRasterLeases(cause: RasterLeaseInvalidatedNotification["cause"]): void {
 		const queueId = ++this.#rasterQueueId;
@@ -3318,6 +3404,7 @@ export class TUI extends Container {
 	}
 
 	#stop(temporary: boolean): void {
+		this.#followHostHistory();
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after
@@ -3919,6 +4006,8 @@ export class TUI extends Container {
 					this.#resetClickCount();
 					this.scrollViewportBy(mouse.direction! * DEFAULT_WHEEL_LINES, { pin: "stable" });
 				} else if (mouse.kind === "click") {
+					// A native scrollback click cannot be mapped to the live transcript.
+					if (this.#hostHistoryTop !== undefined) return;
 					const focusedOverlay = this.overlayStack.find(o => o.component === this.#focusedComponent);
 					if (focusedOverlay) {
 						if (!this.#isOverlayVisible(focusedOverlay)) {
@@ -5272,10 +5361,12 @@ export class TUI extends Container {
 		const lines = this.#latestRenderedLines;
 		const top = this.#viewportTopRow;
 		const physical: { row: number; column: number }[] = [];
-		for (let row = top; row < Math.min(lines.length, top + oldHeight); row++) {
+		// The whole old viewport can wrap, including the border below an IME cursor.
+		const end = Math.min(lines.length, top + oldHeight);
+		for (let row = top; row < end; row++) {
 			physical.push({ row, column: 0 });
 			if (row < this.#liveOverlapEnd || TERMINAL.isImageLine(lines[row])) continue;
-			if (this.terminal.resizeReflow === "except-cursor" && row === this.#hardwareCursorRow) continue;
+			if (this.terminal.resizeReflow !== "all" && row === this.#hardwareCursorRow) continue;
 			// A previous split may have already admitted the start of this row.
 			// Only the suffix actually painted can wrap on the next split.
 			const line = lines[row];
@@ -5515,13 +5606,11 @@ export class TUI extends Container {
 		if (!preserveRasterLeases) buffer += "\x1b[H";
 		const committedTranscriptRows: Array<number | null> = [];
 		const selectableStart = Math.max(this.#leadingToolRows, clipBefore);
-		// xterm.js skips the logical line containing the cursor on resize. Keep
-		// the temporary page on that line: otherwise its already archived rows
-		// can scroll into history a second time before the resize callback runs.
-		// Live/committed output always uses independent physical rows.
+		// A temporary page is one soft-wrapped cursor line, not new history.
+		// This protects the page on xterm.js even when the emulator was not
+		// identified. Never join live/committed rows or raster placements.
 		const cursorPage =
 			paintManual &&
-			this.terminal.resizeReflow === "except-cursor" &&
 			this.#viewportAnchorComponent &&
 			this.#viewportOutputSource &&
 			this.#bottomPinnedComponent &&
@@ -5540,7 +5629,9 @@ export class TUI extends Container {
 					: null,
 			);
 			if (cursorPage) {
-				buffer += line + " ".repeat(width - this.#visibleWidthForDifferentialGuard(line));
+				buffer += line;
+				if (screenRow + 1 < height) buffer += " ".repeat(width - this.#visibleWidthForDifferentialGuard(line));
+				else if (this.#visibleWidthForDifferentialGuard(line) < width) buffer += "\x1b[K";
 				continue;
 			}
 			const isImage = TERMINAL.isImageLine(line);
@@ -5575,6 +5666,21 @@ export class TUI extends Container {
 			const cursor = this.#cursorControlSequence(cursorPos, lines.length, finalPhysicalRow);
 			cursorSeq = cursor.seq;
 			cursorToRow = cursor.toRow;
+		}
+		// A bottom-row cursor causes height changes to push/pull history.
+		// Park an invisible cursor away from that edge; leave IME anchors alone.
+		if (cursorPage) {
+			cursorSeq = "\x1b[?25l\x1b[H";
+			cursorToRow = nextViewportTop;
+		} else if (
+			!cursorPos &&
+			this.#viewportAnchorComponent &&
+			this.#viewportOutputSource &&
+			this.#bottomPinnedComponent &&
+			height > 1
+		) {
+			cursorSeq = "\x1b[?25l\x1b[A";
+			cursorToRow = finalPhysicalRow - 1;
 		}
 		buffer += cursorSeq;
 		buffer = this.#frameSynchronizedOutput(buffer);
@@ -6137,6 +6243,21 @@ export class TUI extends Container {
 			// history. Count those in the old coordinates before mapping a fold
 			// or rebuild; never count leading padding or a transient preview.
 			const reviewingHistory = this.#manualViewportTop !== undefined || this.overlayStack.length > 0;
+			// A terminal growing with its cursor at the bottom restores physical
+			// history rows first. Reconcile in old coordinates before width mapping.
+			if (
+				anchoredBody &&
+				!reviewingHistory &&
+				!initialRender &&
+				frontierPreviousHeight > 0 &&
+				height > frontierPreviousHeight &&
+				hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1
+			) {
+				this.#nativeScrollbackViewportTop = Math.max(
+					0,
+					this.#nativeScrollbackViewportTop - (height - frontierPreviousHeight),
+				);
+			}
 			if (
 				!reviewingHistory &&
 				(wasLiveTailActive || transcriptRebuildPending || anchoredBody) &&
@@ -6160,8 +6281,7 @@ export class TUI extends Container {
 			// running-card lane or the settled body maps its admitted prefix.
 			if (
 				anchoredBody &&
-				this.terminal.resizeReflow &&
-				this.terminal.resizeReflow !== "none" &&
+				this.terminal.resizeReflow !== "clip" &&
 				width < frontierPreviousWidth &&
 				!reviewingHistory &&
 				!transcriptRebuildPending
@@ -7111,6 +7231,7 @@ export class TUI extends Container {
 				(anchoredBody &&
 					!liveTailPresent &&
 					(reflow ||
+						frontierPreviousHeight !== height ||
 						mappedBody ||
 						this.#partialLaneRow ||
 						// A resume marker alone isn't a rebuild. Let the contraction repaint

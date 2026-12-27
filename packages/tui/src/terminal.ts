@@ -167,9 +167,9 @@ export interface Terminal {
 	// True for the real process stdin/stdout terminal (not virtual test terminals).
 	readonly isProcessTerminal?: boolean;
 
-	// Whether narrowing rewraps all logical lines, excludes the cursor line
-	// (xterm.js), or leaves viewport reflow to the application.
-	readonly resizeReflow?: "all" | "except-cursor" | "none";
+	// A missing profile does not mean cells were clipped. Only adapters
+	// that know their backend discards the right edge should specify clip.
+	readonly resizeReflow?: "all" | "except-cursor" | "clip";
 
 	// Get terminal dimensions
 	get columns(): number;
@@ -319,14 +319,13 @@ type Osc11QuerySource = "startup" | "poll" | "mode2031";
 type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 
 function detectResizeReflow(): Terminal["resizeReflow"] {
-	// A multiplexer, not the enclosing terminal, owns the pane's history.
-	if (isUnderTerminalMultiplexer()) return "none";
+	// A multiplexer owns the pane's history and can reflow independently
+	// of the outer host. Never inherit its cursor-line exception.
+	if (isUnderTerminalMultiplexer()) return undefined;
 	if (isAppleTerminal() || $env.TERM_PROGRAM === "herdr") return "all";
 	const id = detectTerminalId();
 	if (isPaseoEmbedder() || id === "vscode") return "except-cursor";
-	// Do not skip rows based on color support or TERM=xterm alone: neither
-	// guarantees that the host actually moved any cells into scrollback.
-	if (id === "base" || id === "trueColor") return "none";
+	if (id === "base" || id === "trueColor") return undefined;
 	return "all";
 }
 

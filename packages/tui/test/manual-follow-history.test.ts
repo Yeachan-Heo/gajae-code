@@ -13,6 +13,84 @@ class OutputCard extends Text {
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
 
 describe("native history after following a manual viewport", () => {
+	it.each([
+		"typing",
+		"reset",
+		"stop",
+		"overlay",
+		"disconnect",
+		"clamp",
+		"lost return",
+	])("orders host scrolling and recovery on %s", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const pending = Promise.withResolvers<number | undefined>();
+		const offsets: number[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (action === "lost return" && offsets.length === 2) return undefined;
+				return offsets.length === 1 ? pending.promise : offset;
+			},
+		});
+		const body = new Container();
+		const text = rows("row", 60);
+		body.addChild(new Text(text.join("\n"), 0, 0));
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			const writes = term.getWriteLog().length;
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			expect(tui.manualViewportActive).toBe(true);
+			expect(term.getWriteLog()).toHaveLength(writes);
+			if (action === "clamp" || action === "lost return") {
+				pending.resolve(4);
+				await Bun.sleep(0);
+				expect(tui.scrollViewportBy(3)).toBe(true);
+				await Bun.sleep(0);
+				expect(offsets).toEqual(action === "clamp" ? [9, 1] : [9, 1, 0]);
+				expect(tui.followLiveViewport()).toBe(true);
+				await Bun.sleep(0);
+				expect(offsets.at(-1)).toBe(0);
+				return;
+			}
+			if (action === "disconnect") {
+				pending.resolve(undefined);
+				await Bun.sleep(0);
+				await term.flush();
+				expect(visible(term)).toEqual([...text.slice(41, 51), "status", "editor"]);
+				expect(tui.followLiveViewport()).toBe(true);
+				await term.flush();
+				expect(visible(term)).toEqual([...text.slice(-10), "status", "editor"]);
+				expect(offsets).toEqual([9, 0]);
+				return;
+			}
+			tui.scrollViewportPages(-1);
+			const more = rows("result", 25);
+			body.addChild(new Text(more.join("\n"), 0, 0));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await term.waitForRender();
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual([...text, ...more, "status", "editor"]);
+			if (action === "stop") tui.stop();
+			else if (action === "reset") tui.resetViewportAnchorIntent();
+			else if (action === "overlay") tui.showOverlay(new Text("choose", 0, 0));
+			else expect(tui.followLiveViewport()).toBe(true);
+			expect(tui.manualViewportActive).toBe(false);
+			expect(offsets).toEqual([9]);
+			pending.resolve(9);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+		} finally {
+			pending.resolve(undefined);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
 	it("maps a pending tool's settled prefix while reading history across a width change", async () => {
 		const term = new VirtualTerminal(36, 12, { isProcessTerminal: true });
 		const tui = new TUI(term, undefined, { widthSettleMs: 10 });
