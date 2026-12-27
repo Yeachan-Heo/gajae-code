@@ -666,6 +666,12 @@ fn rename_replacement_candidate_no_replace(
 	release_source_authority: impl FnOnce(),
 ) -> Result<(), &'static str> {
 	#[cfg(test)]
+	if mode == ReplacementMode::AtomicControl {
+		if let Some(errno) = CONTROL_REFRESH_ERRNO.with(|fault| fault.take()) {
+			return Err(atomic_rename_error(Some(errno)));
+		}
+	}
+	#[cfg(test)]
 	let injected_unlink_error = take_replacement_candidate_unlink_fault();
 	#[cfg(not(test))]
 	let injected_unlink_error = None;
@@ -4520,6 +4526,7 @@ thread_local! {
 	/// Runs once inside the next `replace_managed` on this thread, while it holds
 	/// the transcript lock, after its identity re-check and before its swap.
 	static BEFORE_MANAGED_REPLACE_EXCHANGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+	static CONTROL_REFRESH_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 	static BEFORE_CONTROL_CANDIDATE_DISCARD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
@@ -4696,7 +4703,7 @@ fn discard_unsupported_control_candidate(
 		&& statat(parent, name).is_ok_and(|named| stat_matches_regular_identity(&named, identity))
 	{
 		discard_managed_candidate(parent, name);
-		// Cleanup is best effort; preserve the original exchange failure.
+		// Cleanup is best effort; preserve the original rename failure.
 		let _ = sync_parent(parent);
 	}
 }
@@ -4838,14 +4845,30 @@ fn replace_managed_inner(
 		) {
 		return Err("identity_mismatch");
 	}
-	rename_replacement_candidate_no_replace(
+	// Only the managed link fallback releases the FD during refresh. Keep the
+	// control FD as cleanup authority until the syscall outcome is known.
+	let mut staging_authority = Some(staging_file);
+	let refresh = rename_replacement_candidate_no_replace(
 		&recovery_parent,
 		&staging_name,
 		&recovery_parent,
 		&candidate_name,
 		mode,
-		move || drop(staging_file),
-	)?;
+		|| drop(staging_authority.take()),
+	);
+	if let (true, Err("atomic_unavailable"), Some(file)) =
+		(atomic, refresh, staging_authority.as_ref())
+	{
+		discard_unsupported_control_candidate(
+			&recovery_parent,
+			&staging_name,
+			file,
+			&staging_identity,
+			&candidate_digest,
+		);
+	}
+	drop(staging_authority);
+	refresh?;
 	let candidate_file = open_existing(&recovery_parent, &candidate, false)?;
 	let candidate_identity = regular_identity(&candidate_file)?;
 	if !mode.matches(
@@ -5972,6 +5995,27 @@ mod tests {
 	}
 
 	#[test]
+	fn atomic_control_discards_only_definitively_unsupported_refreshes() {
+		let (temporary, root, identity) = control_fixture();
+		let recovery = temporary.0.join(".gjc-recovery");
+		for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+			CONTROL_REFRESH_ERRNO.with(|fault| fault.set(Some(code)));
+			let result = swap_control(&root, &identity, "counter", b"0002");
+			assert_eq!(result.err(), Some("atomic_unavailable"));
+			assert_eq!(fs::read_dir(&recovery).expect("recovery").count(), 0);
+		}
+		CONTROL_REFRESH_ERRNO.with(|fault| fault.set(Some(libc::EIO)));
+		assert_eq!(swap_control(&root, &identity, "counter", b"0002").err(), Some("io_error"));
+		let mut entries = fs::read_dir(recovery).expect("recovery");
+		let candidate = entries.next().expect("candidate").expect("entry").path();
+		assert_eq!(fs::read(candidate).expect("preserved candidate"), b"0002");
+		assert!(entries.next().is_none());
+		let file = File::open(temporary.0.join("counter")).expect("live predecessor");
+		assert!(regular_identity(&file).expect("identity") == identity);
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+	}
+
+	#[test]
 	fn atomic_control_rejects_unsupported_exchange_without_fallback() {
 		let (temporary, root, identity) = control_fixture();
 		let recovery = temporary.0.join(".gjc-recovery");
@@ -5988,6 +6032,17 @@ mod tests {
 
 	#[test]
 	fn atomic_control_unsupported_exchange_preserves_replaced_candidate() {
+		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EOPNOTSUPP)]);
+		assert_replaced_control_candidate_preserved();
+	}
+
+	#[test]
+	fn atomic_control_unsupported_refresh_preserves_replaced_candidate() {
+		CONTROL_REFRESH_ERRNO.with(|fault| fault.set(Some(libc::EOPNOTSUPP)));
+		assert_replaced_control_candidate_preserved();
+	}
+
+	fn assert_replaced_control_candidate_preserved() {
 		let (temporary, root, identity) = control_fixture();
 		let recovery = temporary.0.join(".gjc-recovery");
 		let directory = temporary.0.clone();
@@ -6004,7 +6059,6 @@ mod tests {
 				fs::rename(directory.join("competitor"), candidate).expect("replace candidate");
 			}));
 		});
-		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EOPNOTSUPP)]);
 		let result = swap_control(&root, &identity, "counter", b"0002");
 		assert_eq!(result.err(), Some("atomic_unavailable"));
 		let mut entries = fs::read_dir(recovery).expect("recovery");
