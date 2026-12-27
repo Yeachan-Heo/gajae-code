@@ -54,7 +54,13 @@ import {
 	OWNER_STARTUP_BLOCKER,
 	reconcileOwnerLifecycle,
 } from "../harness-control-plane/lifecycle-reconciliation";
-import { type ResolvedOwner, RuntimeOwner, resolveOwner, resolveOwnerLive } from "../harness-control-plane/owner";
+import {
+	isUnlaunchedSession,
+	type ResolvedOwner,
+	RuntimeOwner,
+	resolveOwner,
+	resolveOwnerLive,
+} from "../harness-control-plane/owner";
 import {
 	type OwnerWatchdogExitReason,
 	persistOwnerWatchdogExit,
@@ -1863,10 +1869,8 @@ export default class Harness extends Command {
 		// an owner. Bootstrap a fresh owner instead of deadlocking on the missing
 		// prior endpoint (which `start` without `--detach` never records).
 		const ownerNeverStarted =
-			state.lifecycle === "started" &&
-			!beforeExit.endpointPresent &&
-			!beforeExit.promptAcceptedSeen &&
-			!beforeExit.completedSeen &&
+			isUnlaunchedSession(state) &&
+			beforeExit.leaseStatus === "missing" &&
 			beforeExit.lastEventKind === null &&
 			observation.risk !== "deleted-worktree";
 		// Bootstrapping a never-started owner is not a vanish, so it needs no vanish receipt.

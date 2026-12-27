@@ -157,6 +157,27 @@ const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const FAILED_PROMPT = "prompt-terminal-failed";
 
+/** The untouched state written by start without --detach. Also require no prior lease or events. */
+export function isUnlaunchedSession(state: SessionState): boolean {
+	const { processHandle, ownerHandle, viewportHandle } = state.handle;
+	return (
+		state.lifecycle === "started" &&
+		state.createdAt === state.updatedAt &&
+		state.blockers.length === 0 &&
+		Object.keys(state.retries).length === 0 &&
+		state.promptCommandId == null &&
+		state.promptDispatchPending === undefined &&
+		state.promptStartPending === undefined &&
+		state.promptDigest === undefined &&
+		state.completionEventId === undefined &&
+		processHandle?.ownerId === null &&
+		processHandle?.pid === null &&
+		ownerHandle?.endpoint === null &&
+		ownerHandle?.heartbeatAt === null &&
+		viewportHandle?.tmuxSessionName === null
+	);
+}
+
 function missingPromptIdentity(state: SessionState, events: EventEnvelope[]): boolean {
 	if (state.promptDispatchPending) return true;
 	if (state.promptCommandId || isTerminal(state.lifecycle)) return false;
@@ -334,9 +355,17 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
+		// Inspect the log only after acquiring the lease: the previous writer may
+		// have appended its terminal between the state rename and our takeover.
+		const existing = await readEvents(root, sessionId, 0);
 		// Only the lease holder publishes handles, before exposing the endpoint.
 		if (launch) {
 			const state = await this.#loadState();
+			// Recheck bootstrap evidence before replacing the original handles. A
+			// takeover or prior launch could have dispatched without recording an ACK.
+			if (launch.restore && lease.leaseEpoch === 1 && existing.length === 0 && isUnlaunchedSession(state)) {
+				state.promptCommandId = null;
+			}
 			state.handle.processHandle = { kind: "runtime-owner", ownerId: this.ownerId, pid: lease.pid };
 			state.handle.ownerHandle.endpoint = this.#socketPath;
 			state.handle.ownerHandle.heartbeatAt = lease.heartbeatAt;
@@ -351,9 +380,6 @@ export class RuntimeOwner {
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await this.#framePersistence.writeSessionState(root, state);
 		}
-		// Inspect the log only after acquiring the lease: the previous writer may
-		// have appended its terminal between the state rename and our takeover.
-		const existing = await readEvents(root, sessionId, 0);
 		this.#cursor = existing.reduce((max, e) => Math.max(max, e.cursor), 0);
 		const previous = await readSessionState(root, sessionId);
 		if (

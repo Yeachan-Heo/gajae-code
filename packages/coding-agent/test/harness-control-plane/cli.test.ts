@@ -4,6 +4,8 @@ import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { harnessStateRoot } from "../../src/gjc-runtime/session-layout";
+import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
+import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { acquireLease } from "../../src/harness-control-plane/session-lease";
 import {
 	appendEvent,
@@ -387,6 +389,40 @@ describe("gjc harness CLI (foundation)", () => {
 		expect(observed.json.evidence.completedOwnerExited).toBeUndefined();
 		expect(observed.json.evidence.observation.observedSignals).not.toContain("completed");
 		expect((await readSessionState(root, sessionId))?.lifecycle).toBe("submitted");
+	});
+
+	it("restores a legacy no-detach start as idle and accepts its first submit", async () => {
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		expect(started.json.evidence.ownerRuntime).toBe("manual");
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		const state = await readSessionState(root, sessionId);
+		if (!state) throw new Error("missing seeded state");
+		// Preserve the actual no-detach handles and remove only the newer idle marker.
+		delete state.promptCommandId;
+		await writeSessionState(root, state);
+		const owner = new RuntimeOwner({
+			root,
+			sessionId,
+			transport: {
+				getState: async () => ({ isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 }),
+				eventCursor: () => 0,
+				sendPrompt: async () => ({ commandId: "first", ack: true }),
+				waitForAgentStart: async () => ({ cursor: 1 }),
+				close: async () => {},
+			},
+		});
+		try {
+			const { socketPath } = await owner.start({ restore: true, tmuxSessionName: null });
+			expect(await readSessionState(root, sessionId)).toMatchObject({
+				lifecycle: "observing",
+				promptCommandId: null,
+			});
+			expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "first" } })).toMatchObject({
+				evidence: { accepted: true, commandId: "first" },
+			});
+		} finally {
+			await owner.stop();
+		}
 	});
 
 	for (const laterAcceptance of [true, false]) {

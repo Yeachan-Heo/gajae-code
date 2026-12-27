@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { ControlServer, callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import type { FinalizeChecks } from "../../src/harness-control-plane/finalize";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
-import { releaseLease } from "../../src/harness-control-plane/session-lease";
+import { acquireLease, releaseLease } from "../../src/harness-control-plane/session-lease";
 import {
 	type HarnessSessionTransport,
 	PromptNotAdmittedError,
@@ -792,6 +792,44 @@ describe("owner frame -> observability", () => {
 		expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});
+
+	for (const history of ["dead lease", "published handles", "pending dispatch", "prompt digest"]) {
+		it(`never infers legacy idle on repeated restore with ${history} and no events`, async () => {
+			const state = seed(root);
+			state.lifecycle = "started";
+			delete state.promptCommandId;
+			const { lease, events } = storage.sessionPaths(root, SID);
+			state.handle.processHandle = { kind: "runtime-owner", ownerId: null, pid: null };
+			state.handle.ownerHandle = { leasePath: lease, endpoint: null, heartbeatAt: null };
+			state.handle.viewportHandle = { kind: "event-monitor", tmuxSessionName: null, viewOnly: true };
+			if (history === "dead lease") {
+				await acquireLease(root, SID, {
+					ownerId: "dead",
+					pid: 2_147_483_646,
+					endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+					eventsPath: events,
+					ttlMs: 30_000,
+				});
+			}
+			if (history === "published handles") state.handle.processHandle.ownerId = "dead";
+			if (history === "pending dispatch") state.promptDispatchPending = true;
+			if (history === "prompt digest") state.promptDigest = "prior";
+			await writeSessionState(root, state);
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const transport = new FrameTransport();
+				const send = spyOn(transport, "sendPrompt");
+				owner = finishingOwner(transport);
+				const { socketPath } = await owner.start({ restore: true, tmuxSessionName: null });
+				expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "again" } })).toMatchObject({
+					ok: false,
+					evidence: { reason: "prompt-identity-unknown" },
+				});
+				expect(send).not.toHaveBeenCalled();
+				expect((await readSessionState(root, SID))?.promptCommandId).toBeUndefined();
+				await owner.stop();
+			}
+		});
+	}
 
 	for (const initialVerb of ["submit", "operate"]) {
 		it(`fences both owners when ${initialVerb} loses the SDK response after dispatch`, async () => {
