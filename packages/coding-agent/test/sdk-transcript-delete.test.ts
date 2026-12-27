@@ -360,20 +360,31 @@ function retiredTombstoneRecord(scope: ManagedScope, targets: readonly Record<st
 	};
 }
 
-/**
- * Mirror the base release's retired-tombstone schema gate. Base accepted only
- * schemaVersion 2 and dropped artifact authorization fields from RetiredTarget,
- * so a record that passes this gate could mint cleanup authority from current
- * filesystem state on restart.
- */
-function baseVersionRetiredTargets(record: {
-	schemaVersion?: unknown;
-	state?: unknown;
-	targets?: unknown;
-}): readonly unknown[] | undefined {
-	return record.schemaVersion === 2 && record.state === "retired" && Array.isArray(record.targets)
-		? record.targets
-		: undefined;
+// Pin the v2 listing/open reader independently of the current recovery parser.
+// retiredTargetKeys and isRetiredIn match the full stat tuple plus the digest.
+function expectHiddenFromV2Reader(record: unknown, scope: ManagedScope, file: string, id: string, cwd: string): void {
+	const listing = listManagedCandidates(scope);
+	expect(listing.kind).toBe("complete");
+	if (listing.kind === "complete")
+		expect(listing.owned.some(item => path.resolve(item.path) === path.resolve(file))).toBe(false);
+	const { identity } = retiredTargetEntry(file, id, cwd, identityOf(file));
+	const { canonicalPath, dev, ino, size, mtimeNs, sha256 } = identity;
+	expect(record).toMatchObject({
+		schemaVersion: 2,
+		state: "retired",
+		scope: scopeDigest(scope.platform, scope.canonicalCwd),
+		// The old cleanup parser accepts only omitted, v2 or legacy provenance. It
+		// must skip this target rather than deriving authority from the current tree.
+		targets: [
+			{
+				path: file,
+				sessionId: id,
+				cwd,
+				provenance: "verified-v2",
+				identity: { canonicalPath, dev, ino, size, mtimeNs, sha256 },
+			},
+		],
+	});
 }
 
 function operationForManagedFile(scope: ManagedScope, file: string): string {
@@ -1170,7 +1181,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(file).exists()).toBe(true);
 	});
 
-	it("persists artifact absence in the retirement tombstone before the first cleanup receipt", async () => {
+	it("hides the transcript from v2 readers and records artifact absence before the first receipt", async () => {
 		const { file, id, cwd } = await createManagedSession();
 		const identity = identityOf(file);
 		const transcriptBytes = await Bun.file(file).text();
@@ -1202,17 +1213,11 @@ describe("deleteSessionTranscript managed contract", () => {
 		);
 		expect(tombstoneNames.length).toBe(1);
 		const tombstoneRecord = JSON.parse(await fs.readFile(path.join(tombstones, tombstoneNames[0]!), "utf8")) as {
-			schemaVersion?: unknown;
 			targets: Array<Record<string, unknown>>;
 		};
-		expect(tombstoneRecord.schemaVersion).toBe(3);
-		expect(baseVersionRetiredTargets(tombstoneRecord)).toBeUndefined();
+		expectHiddenFromV2Reader(tombstoneRecord, scope, file, id, cwd);
 		expect(tombstoneRecord.targets[0]?.artifactsAbsentAtAuthorization).toBe(true);
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-pending-"))).toBe(false);
-		const interruptedListing = listManagedCandidates(scope);
-		expect(interruptedListing.kind).toBe("complete");
-		if (interruptedListing.kind === "complete")
-			expect(interruptedListing.owned.some(item => path.resolve(item.path) === path.resolve(file))).toBe(false);
 
 		await fs.mkdir(path.join(artifactsDir, "late"), { recursive: true });
 		await Bun.write(latePayload, "late artifact after tombstone");
@@ -1404,7 +1409,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
 	});
 
-	it("keeps an interrupted verified artifact tombstone outside base-version recovery authority", async () => {
+	it("hides an interrupted deletion from v2 readers while preserving verified artifact authority", async () => {
 		const { file, id, cwd } = await createManagedSession();
 		const artifactsDir = file.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
@@ -1437,11 +1442,9 @@ describe("deleteSessionTranscript managed contract", () => {
 		);
 		expect(tombstoneNames).toHaveLength(1);
 		const tombstoneRecord = JSON.parse(await fs.readFile(path.join(tombstones, tombstoneNames[0]!), "utf8")) as {
-			schemaVersion?: unknown;
 			targets: Array<Record<string, unknown>>;
 		};
-		expect(tombstoneRecord.schemaVersion).toBe(3);
-		expect(baseVersionRetiredTargets(tombstoneRecord)).toBeUndefined();
+		expectHiddenFromV2Reader(tombstoneRecord, scope, file, id, cwd);
 		const target = tombstoneRecord.targets[0]!;
 		expect(target.artifactsAbsentAtAuthorization).toBeUndefined();
 		expect(target.expectedArtifactsIdentity).toBeDefined();

@@ -4161,8 +4161,10 @@ function retiredTargets(scope: ManagedScope, pathname: string): readonly Retired
 }
 
 const OWNER_CONSUMER_UNAVAILABLE = "task_artifact_owner_legacy_scope_unsupported";
-const RETIRED_TOMBSTONE_SCHEMA_VERSION = 3;
-const LEGACY_RETIRED_TOMBSTONE_SCHEMA_VERSION = 2;
+// The stable listing reader requires v2. Its cleanup reader additionally checks
+// provenance, so a verified target can be hidden without granting it new cleanup rights.
+const RETIRED_TOMBSTONE_SCHEMA_VERSION = 2;
+const VERIFIED_TOMBSTONE_SCHEMA_VERSION = 3;
 const CLEANUP_RECEIPT_SCHEMA_VERSION = 3;
 const LEGACY_CLEANUP_RECEIPT_SCHEMA_VERSION = 2;
 
@@ -4213,13 +4215,12 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 	if (
 		record.state === "retired" &&
 		typeof record.schemaVersion === "number" &&
-		record.schemaVersion > RETIRED_TOMBSTONE_SCHEMA_VERSION
+		record.schemaVersion > VERIFIED_TOMBSTONE_SCHEMA_VERSION
 	)
 		throw new Error("durability_failed");
 	const schemaVersion = record.schemaVersion;
 	if (
-		(schemaVersion !== LEGACY_RETIRED_TOMBSTONE_SCHEMA_VERSION &&
-			schemaVersion !== RETIRED_TOMBSTONE_SCHEMA_VERSION) ||
+		(schemaVersion !== RETIRED_TOMBSTONE_SCHEMA_VERSION && schemaVersion !== VERIFIED_TOMBSTONE_SCHEMA_VERSION) ||
 		record.state !== "retired" ||
 		record.scope !== scopeDigest(scope.platform, scope.canonicalCwd) ||
 		!Array.isArray(record.targets)
@@ -4235,8 +4236,12 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			)
 		)
 			throw new Error(OWNER_CONSUMER_UNAVAILABLE);
+		const verified = item.provenance === "verified-v2" || item.provenance === "verified-legacy";
+		if (verified && (schemaVersion !== RETIRED_TOMBSTONE_SCHEMA_VERSION || record.targets.length !== 1))
+			throw new Error("durability_failed");
 		if (
-			schemaVersion === LEGACY_RETIRED_TOMBSTONE_SCHEMA_VERSION &&
+			schemaVersion === RETIRED_TOMBSTONE_SCHEMA_VERSION &&
+			!verified &&
 			(Object.hasOwn(item, "artifactsAbsentAtAuthorization") ||
 				item.expectedArtifactsIdentity !== undefined ||
 				item.expectedArtifactsTree !== undefined)
@@ -4250,7 +4255,7 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			typeof item.sessionId !== "string" ||
 			typeof item.cwd !== "string" ||
 			!pathIsWithin(scope.sessionsRoot, item.path) ||
-			(item.provenance !== undefined && item.provenance !== "v2" && item.provenance !== "legacy") ||
+			(!verified && item.provenance !== undefined && item.provenance !== "v2" && item.provenance !== "legacy") ||
 			typeof fields.canonicalPath !== "string" ||
 			typeof fields.dev !== "string" ||
 			typeof fields.ino !== "string" ||
@@ -4260,9 +4265,11 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			typeof fields.sha256 !== "string"
 		)
 			return undefined;
+		const source =
+			item.provenance === "verified-v2" ? "v2" : item.provenance === "verified-legacy" ? "legacy" : item.provenance;
 		const provenance =
-			item.provenance === "v2" || item.provenance === "legacy"
-				? item.provenance
+			source === "v2" || source === "legacy"
+				? source
 				: path.dirname(item.path) === scope.directoryPath
 					? "v2"
 					: "legacy";
@@ -4309,6 +4316,8 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 		if (item.expectedArtifactsTree !== undefined && !expectedArtifactsTree) return undefined;
 		if ((expectedArtifactsIdentity !== undefined) !== (expectedArtifactsTree !== undefined)) return undefined;
 		if (artifactsAbsentAtAuthorization && (expectedArtifactsIdentity || expectedArtifactsTree)) return undefined;
+		if (verified && !artifactsAbsentAtAuthorization && !expectedArtifactsIdentity)
+			throw new Error("durability_failed");
 		targets.push({
 			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
 			...(artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
@@ -7283,7 +7292,7 @@ async function deleteManagedSessionCandidateInternal(
 							path: target.path,
 							sessionId: target.sessionId,
 							cwd: target.cwd,
-							provenance: target.provenance,
+							provenance: expected ? `verified-${target.provenance}` : target.provenance,
 							identity: target.identity,
 							...(target.artifactsAbsentAtAuthorization
 								? { artifactsAbsentAtAuthorization: true as const }
