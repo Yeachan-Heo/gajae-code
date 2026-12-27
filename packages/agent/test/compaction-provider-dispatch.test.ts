@@ -9,8 +9,8 @@ import {
 } from "@gajae-code/ai/utils/provider-dispatch";
 import { hookFetch } from "@gajae-code/utils";
 import { generateBranchSummary } from "../src/compaction/branch-summarization";
-import { requestOpenAiRemoteCompaction, requestRemoteCompaction } from "../src/compaction/openai";
 import { generateHandoff, generateSummary } from "../src/compaction/compaction";
+import { requestOpenAiRemoteCompaction, requestRemoteCompaction } from "../src/compaction/openai";
 import type { AgentMessage } from "../src/types";
 
 const MODEL: Model = {
