@@ -334,8 +334,8 @@ export class SdkClient {
 	#reconnectFailedHandlers = new Set<SdkReconnectFailedHandler>();
 	#disconnectHandlers = new Set<() => void>();
 	#closePromise: Promise<void> | undefined;
-	#deferredSettlements: Array<() => void> = [];
-	#settlementFlushScheduled = false;
+	#deferredEffects: Array<() => void> = [];
+	#deferredEffectScheduled = false;
 
 	#closed = false;
 	connectionId?: string;
@@ -1147,26 +1147,51 @@ export class SdkClient {
 					false,
 					true,
 					true,
+					sensitive ? undefined : () => this.#notifyFrameHandlers(frame),
 				);
+				return;
 			}
 		}
 		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
-		this.#notifyFrameHandlers(frame);
+		this.#dispatchFrame(frame);
 	}
 
 	/**
 	 * Bun's WebSocket receiver only resets its frame buffer after message listeners
 	 * and their microtasks unwind. Settling request promises inside a listener lets
 	 * continuations run re-entrantly against the half-reset receiver, corrupting
-	 * framing for the next frame (protocol close 1002). Yield to a macrotask first.
+	 * framing for the next frame (protocol close 1002). Yield to a macrotask first,
+	 * and keep later frame notifications behind pending settlements so message
+	 * order is preserved for consumers awaiting the response.
 	 */
 	#deferMessageSettlement(settle: () => void): void {
-		this.#deferredSettlements.push(settle);
-		if (this.#settlementFlushScheduled) return;
-		this.#settlementFlushScheduled = true;
+		this.#queueDeferredEffect(settle);
+	}
+
+	#dispatchFrame(frame: Frame): void {
+		if (this.#deferredEffectScheduled || this.#deferredEffects.length > 0) {
+			this.#queueDeferredEffect(() => this.#notifyFrameHandlers(frame));
+			return;
+		}
+		this.#notifyFrameHandlers(frame);
+	}
+
+	#queueDeferredEffect(effect: () => void): void {
+		this.#deferredEffects.push(effect);
+		if (this.#deferredEffectScheduled) return;
+		this.#deferredEffectScheduled = true;
+		this.#flushDeferredEffect();
+	}
+
+	#flushDeferredEffect(): void {
 		void Bun.sleep(0).then(() => {
-			this.#settlementFlushScheduled = false;
-			for (const run of this.#deferredSettlements.splice(0)) run();
+			const effect = this.#deferredEffects.shift();
+			effect?.();
+			if (this.#deferredEffects.length > 0) {
+				this.#flushDeferredEffect();
+				return;
+			}
+			this.#deferredEffectScheduled = false;
 		});
 	}
 
@@ -1250,6 +1275,7 @@ export class SdkClient {
 		transportFailure = false,
 		responseReceived = false,
 		deferSettlement = false,
+		afterDeferredSettlement?: () => void,
 	): void {
 		if (this.#pending.get(id) !== pending) return;
 		this.#pending.delete(id);
@@ -1257,8 +1283,12 @@ export class SdkClient {
 		clearTimeout(pending.timer);
 		if (responseReceived) pending.onResponse?.();
 		const settle = (run: () => void): void => {
-			if (deferSettlement) this.#deferMessageSettlement(run);
-			else run();
+			if (deferSettlement) {
+				this.#deferMessageSettlement(() => {
+					run();
+					afterDeferredSettlement?.();
+				});
+			} else run();
 		};
 		if (result instanceof Error) {
 			const errorResult =
