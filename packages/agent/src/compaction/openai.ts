@@ -36,7 +36,16 @@ import {
 import type * as OpenAICodexResponsesProvider from "@gajae-code/ai/providers/openai-codex-responses";
 import { parseTextSignature } from "@gajae-code/ai/providers/openai-responses-shared";
 import { transformMessages } from "@gajae-code/ai/providers/transform-messages";
-import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@gajae-code/ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	ProviderDispatch,
+	SimpleStreamOptions,
+	StreamOptions,
+} from "@gajae-code/ai/types";
 import {
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
@@ -57,6 +66,12 @@ import {
 	videoInputParts,
 	videoResultItem,
 } from "@gajae-code/ai/utils/openai-responses-video";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	isLocalDispatchRefusalError,
+	type ProviderDispatchFinalizer,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "@gajae-code/ai/utils/retry-after";
 import {
 	assertEndpointConfiguration,
@@ -593,6 +608,28 @@ export function buildOpenAiNativeHistory(
 // Endpoint requests
 // ============================================================================
 
+type RemoteDispatchOptions = {
+	api: Api;
+	onProviderDispatch?: StreamOptions["onProviderDispatch"];
+};
+
+async function dispatchRemoteRequest(
+	options: RemoteDispatchOptions | undefined,
+	url: string,
+	headers: Headers,
+	body: string,
+): Promise<ProviderDispatchFinalizer | undefined> {
+	if (!options?.onProviderDispatch) return undefined;
+	const dispatch: ProviderDispatch = {
+		api: options.api,
+		url,
+		method: "POST",
+		headers,
+		body,
+	};
+	return invokeProviderDispatch(options.onProviderDispatch, dispatch);
+}
+
 export interface OpenAiRemoteCompactionOptions {
 	authCredentialType?: "api_key" | "oauth";
 	endpointConfiguration?: EndpointConfiguration;
@@ -611,6 +648,8 @@ export interface OpenAiRemoteCompactionOptions {
 	previousReplacementHistoryTruncatedEntryIds?: string[];
 	/** Session outbound payload policy applied to the serialized compaction request. */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Neutral per-send dispatch hook applied immediately before the request is sent. */
+	onProviderDispatch?: StreamOptions["onProviderDispatch"];
 	/** Reasoning level of the session's ordinary turns; undefined inside the wrapper means thinking is off. */
 	turnReasoning?: { level: Effort | undefined };
 }
@@ -673,11 +712,20 @@ export async function requestOpenAiRemoteCompaction(
 		return requestCodexInlineCompaction(model, endpoint, headers, request, signal, options);
 	}
 
+	const requestBody = JSON.stringify(request);
+	const finalizeDispatch = await dispatchRemoteRequest(
+		{ api: model.api, onProviderDispatch: options?.onProviderDispatch },
+		endpoint,
+		new Headers(headers),
+		requestBody,
+	);
+	finalizeProviderDispatch(finalizeDispatch);
 	const response = await fetch(endpoint, {
 		method: "POST",
 		headers,
-		body: JSON.stringify(request),
+		body: requestBody,
 		signal,
+		...(options?.onProviderDispatch ? { redirect: "error" as const } : {}),
 	});
 
 	if (!response.ok) {
@@ -1211,7 +1259,10 @@ async function requestCodexInlineCompactionWithContext(
 		stream: true,
 		store: false,
 	};
-	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options.onPayload);
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options.onPayload, {
+		api: model.api,
+		onProviderDispatch: options.onProviderDispatch,
+	});
 }
 
 /**
@@ -1243,7 +1294,10 @@ async function requestCodexInlineCompaction(
 	};
 	if (reasoningProbe.reasoning !== undefined) body.reasoning = reasoningProbe.reasoning;
 	if (reasoningProbe.tools !== undefined) body.tools = reasoningProbe.tools;
-	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options?.onPayload);
+	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options?.onPayload, {
+		api: model.api,
+		onProviderDispatch: options?.onProviderDispatch,
+	});
 }
 
 /**
@@ -1325,6 +1379,7 @@ function isCodexCompactionCallerCancellation(error: unknown, signal: AbortSignal
 
 function isRetryableCodexCompactionFailure(error: unknown, signal: AbortSignal | undefined): boolean {
 	if (isCodexCompactionCallerCancellation(error, signal)) return false;
+	if (isLocalDispatchRefusalError(error)) return false;
 	const failure = error as CodexCompactionAttemptFailure;
 	if (failure?.codexCompactionRetryable !== undefined) return failure.codexCompactionRetryable;
 	return isRetryableError(error);
@@ -1350,6 +1405,7 @@ async function runCodexInlineCompactionAttempt(
 	outboundBody: Record<string, unknown>,
 	signal: AbortSignal | undefined,
 	finalRetainedCandidates: CodexRetainedCandidate[],
+	dispatchOptions?: RemoteDispatchOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
 	const requestAbortController = new AbortController();
 	const requestSignal = signal
@@ -1357,11 +1413,20 @@ async function runCodexInlineCompactionAttempt(
 		: requestAbortController.signal;
 	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
 	try {
+		const requestBody = JSON.stringify(outboundBody);
+		const finalizeDispatch = await dispatchRemoteRequest(
+			dispatchOptions,
+			endpoint,
+			new Headers(headers),
+			requestBody,
+		);
+		finalizeProviderDispatch(finalizeDispatch);
 		const response = await fetch(endpoint, {
 			method: "POST",
 			headers,
-			body: JSON.stringify(outboundBody),
+			body: requestBody,
 			signal: requestSignal,
+			...(dispatchOptions?.onProviderDispatch ? { redirect: "error" as const } : {}),
 		});
 		if (!response.ok) {
 			const retryAfterMs = getRetryAfterMsFromHeaders(response.headers);
@@ -1458,6 +1523,7 @@ async function streamCodexInlineCompaction(
 	signal: AbortSignal | undefined,
 	retainedCandidates: CodexRetainedCandidate[],
 	onPayload?: SimpleStreamOptions["onPayload"],
+	dispatchOptions?: RemoteDispatchOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
 	// stalled body fails into the local-summary fallback instead of holding compaction open.
@@ -1489,6 +1555,7 @@ async function streamCodexInlineCompaction(
 				outboundBody,
 				signal,
 				finalRetainedCandidates,
+				dispatchOptions,
 			);
 		} catch (error) {
 			if (attempt >= CODEX_COMPACTION_MAX_RETRIES || !isRetryableCodexCompactionFailure(error, signal)) {
@@ -1509,6 +1576,7 @@ export async function requestRemoteCompaction(
 	endpoint: string,
 	request: RemoteCompactionRequest,
 	signal?: AbortSignal,
+	dispatchOptions?: RemoteDispatchOptions,
 ): Promise<RemoteCompactionResponse> {
 	// The prompt embeds the serialized transcript, which can carry leaked Harmony
 	// control-token markers (e.g. `<|channel|>analysis`) from model output; a
@@ -1518,11 +1586,21 @@ export async function requestRemoteCompaction(
 		prompt: neutralizeReservedControlTokens(request.prompt),
 		...(request.maxTokens !== undefined ? { maxTokens: request.maxTokens } : {}),
 	};
+	const genericHeaders = { "content-type": "application/json" };
+	const genericBody = JSON.stringify(sanitizedRequest);
+	const finalizeDispatch = await dispatchRemoteRequest(
+		dispatchOptions,
+		endpoint,
+		new Headers(genericHeaders),
+		genericBody,
+	);
+	finalizeProviderDispatch(finalizeDispatch);
 	const response = await fetch(endpoint, {
 		method: "POST",
-		headers: { "content-type": "application/json" },
-		body: JSON.stringify(sanitizedRequest),
+		headers: genericHeaders,
+		body: genericBody,
 		signal,
+		...(dispatchOptions?.onProviderDispatch ? { redirect: "error" as const } : {}),
 	});
 
 	if (!response.ok) {
