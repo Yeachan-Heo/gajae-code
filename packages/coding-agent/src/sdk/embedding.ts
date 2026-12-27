@@ -370,11 +370,19 @@ function projectHistory(
 	const parents = new Map(sessionEntries.map(entry => [entry.id, entry.parentId]));
 	const restore =
 		leaf !== undefined &&
-		(target === null || sessionEntries.some(entry => entry.id === target)) &&
+		(target === null || (target !== undefined && parents.has(target))) &&
 		(leaf.whenTail === undefined
 			? !isEmbeddedAncestor(entryId => parents.get(entryId), target ?? null, tail)
 			: leaf.whenTail === tail);
 	const leafId = restore ? (target ?? null) : tail;
+	// The shared projector tolerates truncated branches. A preview must reach a real
+	// root; with unique IDs, more hops than entries proves a cycle.
+	let current = leafId;
+	for (let remaining = parents.size; current !== null; remaining--) {
+		const parent = parents.get(current);
+		if (remaining === 0 || parent === undefined) return undefined;
+		current = parent;
+	}
 	return {
 		sessionId: header.id,
 		tail,

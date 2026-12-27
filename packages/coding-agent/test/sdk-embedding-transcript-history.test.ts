@@ -65,6 +65,40 @@ test("shows a saved position only while the tail it was saved with is still the 
 	expect((await readEmbeddedTranscriptHistory(file, { entryId: "missing", whenTail: second }))?.leafId).toBe(second);
 });
 
+test("keeps a deliberate empty selection saved against the current tail", async () => {
+	const { file, second } = await transcript();
+	const history = await readEmbeddedTranscriptHistory(file, { entryId: null, whenTail: second });
+	expect(history).toMatchObject({ tail: second, leafId: null, messages: [] });
+});
+
+for (const [problem, parentId] of [
+	["a missing ancestor", "missing"],
+	["an empty parentId", ""],
+	["a whitespace-only parentId", "   "],
+	["a self-loop", "middle"],
+	["a two-node cycle", "leaf"],
+] as const) {
+	async function brokenBranch() {
+		const { file, first } = await transcript();
+		const middle = { type: "message", id: "middle", parentId, timestamp: "0", message: user("middle") };
+		const leaf = { type: "message", id: "leaf", parentId: middle.id, timestamp: "0", message: user("leaf") };
+		await fs.appendFile(file, `${JSON.stringify(middle)}\n${JSON.stringify(leaf)}\n`);
+		return { file, first, leaf };
+	}
+
+	test(`has nothing to show when the newest branch has ${problem}`, async () => {
+		const { file } = await brokenBranch();
+		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+	});
+
+	test(`has nothing to show when the restored branch has ${problem} despite a healthy tail`, async () => {
+		const { file, first, leaf } = await brokenBranch();
+		const tail = { type: "message", id: "healthy", parentId: first, timestamp: "0", message: user("healthy") };
+		await fs.appendFile(file, `${JSON.stringify(tail)}\n`);
+		expect(await readEmbeddedTranscriptHistory(file, { entryId: leaf.id, whenTail: tail.id })).toBeUndefined();
+	});
+}
+
 test("has nothing to show for a missing or unreadable transcript", async () => {
 	const { directory } = await transcript();
 	expect(await readEmbeddedTranscriptHistory(path.join(directory, "absent.jsonl"))).toBeUndefined();
