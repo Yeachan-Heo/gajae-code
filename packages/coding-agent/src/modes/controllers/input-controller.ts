@@ -2672,8 +2672,8 @@ export class InputController {
 		try {
 			this.ctx.showStatus(
 				count === 1
-					? `Attached ${kind}: ${sanitizeText(path.basename(audioPaths[0] ?? ""))}`
-					: `Attached ${count} ${kind} files`,
+					? `Added ${kind} path: ${sanitizeText(path.basename(audioPaths[0] ?? ""))}`
+					: `Added ${count} ${kind} paths`,
 				{ dim: true },
 			);
 		} catch (error) {
@@ -2818,7 +2818,7 @@ export class InputController {
 							? `Attached image: ${path.basename(loaded.sourcePaths[0] ?? "")}`
 							: `Attached ${loaded.images.length} images`;
 					const omitted = finderAudio.length - attachedAudio;
-					const audioStatus = attachedAudio ? ` · Attached ${mediaLabel.toLowerCase()}: ${attachedAudio}` : "";
+					const audioStatus = attachedAudio ? ` · Added ${mediaLabel.toLowerCase()} paths: ${attachedAudio}` : "";
 					const warning = omitted ? ` · ${mediaLabel} not attached: ${omitted}` : "";
 					this.ctx.showStatus(imageStatus + audioStatus + warning, { dim: !omitted });
 					this.ctx.ui.requestRender();

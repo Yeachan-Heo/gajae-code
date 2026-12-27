@@ -33,6 +33,36 @@ describe("parsePastedAudioPaths", () => {
 		]);
 	});
 
+	it("leaves drive-letter and UNC Windows audio paths literal on POSIX", () => {
+		for (const text of [
+			String.raw`C:\Users\sam\voice.wav`,
+			String.raw`"C:\Users\Sam\My Music\voice.wav"`,
+			String.raw`'C:\Users\sam\voice.wav'`,
+			String.raw`C:\Users\sam/voice.wav`,
+			"C:/Users/sam/voice.wav",
+			"C:voice.wav",
+			'"C:/Users/Sam/My Music/voice.wav"',
+			String.raw`\\server\share\voice.wav`,
+			String.raw`"\\server\share\voice.wav"`,
+			"//server/share/voice.wav",
+			String.raw`/workspace/voice.wav C:\Users\sam\clip.mp3`,
+		]) {
+			expect(parsePastedAudioPaths(text, { cwd: CWD, platform: "linux" })).toBeUndefined();
+		}
+	});
+
+	it("keeps quoted /mnt paths and native Windows paths parseable", () => {
+		expect(parsePastedAudioPaths('"/mnt/My Music/voice.wav"', { cwd: CWD, platform: "linux" })?.paths).toEqual([
+			"/mnt/My Music/voice.wav",
+		]);
+		expect(parsePastedAudioPaths("'/mnt/recordings/first take.wav'", { cwd: CWD, platform: "linux" })?.paths).toEqual(
+			["/mnt/recordings/first take.wav"],
+		);
+		expect(
+			parsePastedAudioPaths(String.raw`C:\Work\clips\take.mp3`, { cwd: "C:\\Work", platform: "win32" })?.paths,
+		).toEqual([String.raw`C:\Work\clips\take.mp3`]);
+	});
+
 	it("leaves non-audio and mixed pastes to literal text", () => {
 		expect(parsePastedAudioPaths("/workspace/photo.png", { cwd: CWD })).toBeUndefined();
 		expect(parsePastedAudioPaths("/workspace/notes.txt", { cwd: CWD })).toBeUndefined();
@@ -77,6 +107,14 @@ describe("formatPastedAudioMention", () => {
 
 	it("rejects non-audio paths", () => {
 		expect(formatPastedAudioMention("/workspace/photo.png", { cwd: CWD })).toBeUndefined();
+	});
+
+	it("rejects Windows drive and UNC paths on POSIX", () => {
+		expect(formatPastedAudioMention("C:/Users/sam/voice.wav", { cwd: CWD, platform: "linux" })).toBeUndefined();
+		expect(formatPastedAudioMention("C:voice.wav", { cwd: CWD, platform: "linux" })).toBeUndefined();
+		expect(
+			formatPastedAudioMention(String.raw`\\server\share\voice.wav`, { cwd: CWD, platform: "linux" }),
+		).toBeUndefined();
 	});
 
 	it("normalizes Windows separators and rejects other drives", () => {

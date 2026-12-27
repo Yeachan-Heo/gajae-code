@@ -1281,6 +1281,8 @@ On official Codex login and OpenAI Responses, attach a recording with a workspac
 gjc --model openai-codex/gpt-6.3-astra -p @voice.wav 'Transcribe the speaker and describe the background sounds.'
 ```
 
+In WSL, use a workspace path such as `/mnt/c/project/voice.wav`. Pasted Windows drive and UNC paths stay literal.
+
 For a pasted `.webm` path, choose **Attach media** or paste the path literally. A Finder file selection counts as confirmation. GJC checks the tracks on submission: audio-only WebM is a recording, while WebM with a video track follows the video path and may send frames.
 
 Unlike video previews, **standalone audio sends the recording to OpenAI** as `input_audio`. The `video_read` tool is not required. Explicit CLI file arguments can be outside the workspace. In prompts use exact paths inside the workspace. For a long recording, ask the `read` tool for a specific interval such as `meeting.flac:90-120` instead of attaching the whole file. Use local paths, not remote URLs. ACP supports text mentions, not native audio blocks.

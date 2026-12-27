@@ -72,6 +72,19 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(blocked.showHookSelector).not.toHaveBeenCalled();
 		expect(blocked.inserted).toEqual([audio]);
 	});
+	it.skipIf(process.platform === "win32")(
+		"keeps Windows audio paths literal on POSIX instead of workspace mentions",
+		async () => {
+			for (const text of [String.raw`C:\Users\sam\voice.wav`, "C:/Users/sam/voice.wav"]) {
+				const paste = createController({ text });
+				Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
+				expect(await paste.controller.handleImagePaste()).toBe(true);
+				expect(paste.showHookSelector).not.toHaveBeenCalled();
+				expect(paste.inserted).toEqual([text]);
+			}
+		},
+	);
+
 	it("asks for media consent before turning pasted WebM into a mention", async () => {
 		const text = '"/workspace/voice note.WEBM"';
 		const paste = createController({ text });
@@ -84,6 +97,7 @@ describe("InputController Ctrl+V smart paste", () => {
 			expect.anything(),
 		);
 		expect(paste.inserted).toEqual(['@"voice note.WEBM" ']);
+		expect(paste.showStatus).toHaveBeenCalledWith("Added media path: voice note.WEBM", expect.anything());
 		const declined = createController({ text });
 		Object.assign(declined.ctx, { session: { canReadAudio: () => true } });
 		declined.showHookSelector.mockResolvedValueOnce("Paste paths literally");
@@ -109,7 +123,7 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(finder.showHookSelector).not.toHaveBeenCalled();
 		expect(finder.readImage).not.toHaveBeenCalled();
 		expect(finder.readText).not.toHaveBeenCalled();
-		expect(finder.showStatus).toHaveBeenCalledWith("Attached media: take.webm", expect.anything());
+		expect(finder.showStatus).toHaveBeenCalledWith("Added media path: take.webm", expect.anything());
 	});
 
 	it("inserts clipboard text when the clipboard holds no image", async () => {

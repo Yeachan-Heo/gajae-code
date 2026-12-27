@@ -20,8 +20,10 @@ function pathApi(platform: NodeJS.Platform): typeof path.posix | typeof path.win
 	return platform === "win32" ? path.win32 : path.posix;
 }
 
-function isRemoteWindowsPath(candidate: string): boolean {
-	return candidate.startsWith("\\\\") || candidate.startsWith("//");
+function isUnsupportedWindowsPath(candidate: string, platform: NodeJS.Platform): boolean {
+	if (platform === "win32") return candidate.startsWith("\\\\") || candidate.startsWith("//");
+	// WSL's clipboard can supply Windows paths. POSIX unescaping leaves the drive prefix or one UNC backslash.
+	return /^(?:[A-Za-z]:|\\|\/\/)/u.test(candidate);
 }
 
 function hasUnsupportedUrlScheme(candidate: string): boolean {
@@ -70,7 +72,7 @@ export function parsePastedAudioPaths(
 	for (const candidate of candidates) {
 		if (!isAudioPath(candidate)) return undefined;
 		if (hasUnsupportedUrlScheme(candidate)) return undefined;
-		if (platform === "win32" && isRemoteWindowsPath(candidate)) return undefined;
+		if (isUnsupportedWindowsPath(candidate, platform)) return undefined;
 		paths.push(api.resolve(cwd, candidate));
 	}
 	return { kind: "paths", paths, requiresConfirmation: true };
@@ -100,7 +102,7 @@ export function formatPastedAudioMention(
 	const api = pathApi(platform);
 	if (!filePath || !isAudioPath(filePath)) return undefined;
 	if (hasUnsupportedUrlScheme(filePath)) return undefined;
-	if (platform === "win32" && isRemoteWindowsPath(filePath)) return undefined;
+	if (isUnsupportedWindowsPath(filePath, platform)) return undefined;
 
 	const cwd = api.resolve(options.cwd ?? process.cwd());
 	const resolved = api.resolve(cwd, filePath);
