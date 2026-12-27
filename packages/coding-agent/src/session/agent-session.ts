@@ -17497,10 +17497,52 @@ export class AgentSession {
 				: this.#promptPreflightAbortController.signal,
 		};
 		this.#assertPromptAdmissionFence(fence);
-		const budget = getVideoMediaBudget(this.messages);
-		const attachments: AudioAttachment[] = [];
+		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
+		// attachments on the wire, so reserve their bytes first and restore prompt order below.
+		const budget = getVideoMediaBudget(this.messages, "audio-admission");
+		const mentioned: AudioAttachment[] = [];
 		const diagnostics: string[] = [];
-		for (const source of explicitSources) {
+		if (mentionPaths.length > 0) {
+			let mentionMessages: AgentMessage[] = [];
+			try {
+				mentionMessages = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					generateFileMentionMessages(
+						[...mentionPaths],
+						this.sessionManager.getCwd(),
+						{
+							autoResizeImages: this.settings.get("images.autoResize"),
+							supportsAudioInput: true,
+							audioBudget: budget,
+							signal: fence.signal,
+						},
+						false,
+					),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+			}
+			this.#assertPromptAdmissionFence(fence);
+			for (const mention of mentionMessages) {
+				if (mention.role !== "fileMention") continue;
+				for (const file of mention.files) {
+					if (file.audio) {
+						mentioned.push(file.audio);
+						continue;
+					}
+					if (file.content.startsWith("(audio not attached:")) {
+						const reason = file.content.slice("(audio not attached:".length).split(";", 1)[0]?.trim();
+						if (reason)
+							diagnostics.push(`(audio not attached: ${this.#safeAudioDiagnostic(reason, explicitSources)})`);
+					}
+				}
+			}
+		}
+		const attachments: AudioAttachment[] = [];
+		for (let index = explicitSources.length - 1; index >= 0; index--) {
+			const source = explicitSources[index];
 			this.#assertPromptAdmissionFence(fence);
 			if (!source?.sourcePath || !source.sourceIdentity) {
 				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
@@ -17532,49 +17574,11 @@ export class AgentSession {
 			}
 			attachments.push(prepared);
 		}
-		if (mentionPaths.length > 0) {
-			let mentionMessages: AgentMessage[] = [];
-			try {
-				mentionMessages = await this.#awaitPromptPreflight(
-					fence.generation,
-					fence.signal,
-					generateFileMentionMessages(
-						[...mentionPaths],
-						this.sessionManager.getCwd(),
-						{
-							autoResizeImages: this.settings.get("images.autoResize"),
-							supportsAudioInput: true,
-							signal: fence.signal,
-						},
-						false,
-					),
-				);
-			} catch {
-				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
-				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
-			}
-			this.#assertPromptAdmissionFence(fence);
-			for (const mention of mentionMessages) {
-				if (mention.role !== "fileMention") continue;
-				for (const file of mention.files) {
-					if (file.audio) {
-						if (budget.consume(file.audio.audio_url, true)) attachments.push(file.audio);
-						else diagnostics.push(AUDIO_INLINE_LIMIT_DIAGNOSTIC);
-						continue;
-					}
-					if (file.content.startsWith("(audio not attached:")) {
-						const reason = file.content.slice("(audio not attached:".length).split(";", 1)[0]?.trim();
-						if (reason)
-							diagnostics.push(`(audio not attached: ${this.#safeAudioDiagnostic(reason, explicitSources)})`);
-					}
-				}
-			}
-		}
 		this.#assertPromptAdmissionFence(fence);
 		if (!this.canReadAudio()) {
 			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
 		}
-		return { attachments, diagnostics };
+		return { attachments: attachments.reverse().concat(mentioned), diagnostics };
 	}
 
 	#applyPreparedAudioToUserMessage(message: UserMessage, prepared: PreparedAudioInput): void {

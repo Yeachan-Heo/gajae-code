@@ -342,3 +342,56 @@ test("queued audio attachments and @audio mentions preserve FIFO and cancellatio
 		authStorage.close();
 	}
 });
+
+test("new explicit audio evicts the oldest near-cap standalone recording on the wire without mutating history", async () => {
+	using tmp = TempDir.createSync("gjc-audio-evict-");
+	const cwd = tmp.path();
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	const audioPath = path.join(cwd, "clip.wav");
+	await Bun.write(audioPath, new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]));
+	const reference = await audioUtils.createAudioReference(audioPath);
+	expect(reference).toBeDefined();
+	if (!reference) throw new Error("expected an audio reference");
+	const { authStorage, session } = await createSessionFixture(cwd, model);
+	const requests: string[] = [];
+	installStream(session, requests, () => undefined);
+	const audioDataUrl = (decodedBytes: number, fill: number) =>
+		`data:audio/wav;base64,${Buffer.alloc(decodedBytes, fill).toBase64()}`;
+	// Four reused 16,752,044-byte references leave only 100,688 decoded bytes under the 64 MiB cap.
+	const priorAudioUrl = audioDataUrl(16_752_044, 0);
+	const priorAudio: AudioAttachment = { audio_url: priorAudioUrl, durationSeconds: 349 };
+	const priorMessages = Array.from({ length: 4 }, (_, index) => ({
+		role: "user" as const,
+		content: `Prior audio ${index}`,
+		audioAttachments: [priorAudio],
+		timestamp: Date.now() + index,
+	}));
+	session.agent.replaceMessages(priorMessages);
+	const newAudio: AudioAttachment = { audio_url: audioDataUrl(100_689, 1), durationSeconds: 2 };
+	const prepareSpy = spyOn(audioUtils, "prepareAudio").mockResolvedValue(newAudio);
+	try {
+		await session.prompt("New recording", { audioAttachments: [reference] });
+		expect(prepareSpy.mock.calls[0]?.[1]?.remainingAudioBytes ?? 0).toBeGreaterThanOrEqual(100_689);
+		const body = requests.at(-1) ?? "";
+		expect(body.includes(newAudio.audio_url)).toBe(true);
+		expect(body.includes(priorAudioUrl)).toBe(true);
+		expect(body.match(/"type":"input_audio"/g)).toHaveLength(4);
+		const oldest = body.slice(body.indexOf("Prior audio 0"), body.indexOf("Prior audio 1"));
+		expect(oldest.includes("[Audio omitted:")).toBe(true);
+		expect(oldest.includes("input_audio")).toBe(false);
+		const history = session.agent.state.messages;
+		expect(
+			history.filter(m => m.role === "user" && m.audioAttachments?.[0]?.audio_url === priorAudioUrl).length,
+		).toBe(4);
+		const newUserMessage = history.findLast(message => message.role === "user");
+		expect(
+			newUserMessage?.role === "user" &&
+				newUserMessage.audioAttachments?.length === 1 &&
+				newUserMessage.audioAttachments[0]?.audio_url === newAudio.audio_url,
+		).toBe(true);
+	} finally {
+		prepareSpy.mockRestore();
+		await session.dispose();
+		authStorage.close();
+	}
+});

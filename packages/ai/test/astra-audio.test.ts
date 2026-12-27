@@ -53,6 +53,38 @@ describe("Astra inline audio", () => {
 		}
 		expect(getVideoMediaBudget([user, read("a")]).remainingAudioBytes).toBe(MAX_AUDIO_BYTES - 8);
 	});
+	test("audio admission reserves native reads and images but not replaceable input_audio", () => {
+		const image_url = "data:image/jpeg;base64,YWJj";
+		const output = { frames: [{ timestamp_seconds: 0, image_url }], audio: { start_seconds: 0, audio_url: wav } };
+		const history = [
+			user,
+			read("sound"),
+			{ role: "fileMention", files: [{ audio: pcm }] },
+			{
+				role: "user",
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					items: [{ role: "user", content: [{ type: "input_audio", audio_url: wav }] }],
+				},
+			},
+		];
+		const nativeRead: ToolResultMessage = {
+			...read("video"),
+			toolName: "video_read",
+			providerMetadata: { type: "video_read", execution: "client", output },
+		};
+		const codexRead: ToolResultMessage = {
+			...nativeRead,
+			providerMetadata: { type: "video_read", execution: "client", codex: true, output },
+		};
+		const reserved = getVideoMediaBudget([...history, nativeRead], "audio-admission");
+		const sampled = getVideoMediaBudget([...history, codexRead], "audio-admission");
+		expect(reserved.remainingAudioBytes).toBe(MAX_AUDIO_BYTES - 3);
+		expect(sampled.remainingAudioBytes).toBe(MAX_AUDIO_BYTES);
+		expect(sampled.remainingInlineBytes).toBe(getVideoMediaBudget([]).remainingInlineBytes - image_url.length);
+		expect(reserved.remainingInlineBytes).toBe(sampled.remainingInlineBytes - wav.length);
+		expect(getVideoMediaBudget([...history, codexRead]).remainingAudioBytes).toBe(MAX_AUDIO_BYTES - 16);
+	});
 	test("does not pass audio or its metadata to other models or endpoints", async () => {
 		for (const override of [
 			{ id: "gpt-6.2-astra" },

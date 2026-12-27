@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import type { AudioAttachment, UserMessage } from "@gajae-code/ai/core";
+import { VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { pruneStaleFileMentions } from "@gajae-code/coding-agent/session/file-mention-pruning";
 import { convertToLlm, type FileMentionMessage } from "@gajae-code/coding-agent/session/messages";
 import type { SessionEntry } from "@gajae-code/coding-agent/session/session-manager";
@@ -165,6 +166,23 @@ describe("audio file mentions", () => {
 		expect(files[0]?.content).not.toContain("base64");
 		expect(files[0]?.content).not.toContain(cwd);
 		expect(files[0]?.content).not.toContain(await fs.realpath(filePath));
+	});
+
+	test.skipIf(!hasFfmpeg)("reserves space for the last audio mention without reordering the files", async () => {
+		const cwd = await createTempDir();
+		const paths = ["earlier.wav", "latest.wav"];
+		for (const name of paths) writeWav(path.join(cwd, name));
+		const budget = new VideoMediaBudget();
+		const audio = `data:audio/mpeg;base64,${"A".repeat(4 * Math.floor((budget.remainingAudioBytes - 8400) / 6))}`;
+		expect(budget.consume(audio, true)).toBe(true);
+		expect(budget.consume(audio, true)).toBe(true);
+		const files = mentionFiles(
+			await generateFileMentionMessages(paths, cwd, { supportsAudioInput: true, audioBudget: budget }),
+		);
+		expect(files.map(file => file.path)).toEqual(paths);
+		expect(files[0]?.audio).toBeUndefined();
+		expect(files[0]?.content).toContain("audio not attached");
+		expect(files[1]?.audio?.audio_url.startsWith("data:audio/wav;")).toBe(true);
 	});
 
 	test.skipIf(!hasFfmpeg || !canEncodeWebm)("attaches an audio-only WebM mention", async () => {

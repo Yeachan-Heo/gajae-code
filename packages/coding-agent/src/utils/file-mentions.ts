@@ -374,6 +374,8 @@ export async function generateFileMentionMessages(
 		approvedMediaMentions?: ReadonlySet<string>;
 		/** Attach exact audio mentions as inline audio input for the active model. */
 		supportsAudioInput?: boolean;
+		/** Queued mentions and explicit recordings share one admission budget. */
+		audioBudget?: VideoMediaBudget;
 		/** Gate signal propagated to audio probing and preparation. */
 		signal?: AbortSignal;
 	},
@@ -383,7 +385,8 @@ export async function generateFileMentionMessages(
 
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	const supportsAudioInput = options?.supportsAudioInput === true;
-	const mediaBudget = new VideoMediaBudget();
+	const pendingAudio: { file: FileMentionMessage["files"][number]; reference: AudioFileReference; label: string }[] =
+		[];
 	const signal = options?.signal;
 	const canonicalWindowsCwd = process.platform === "win32" ? await fs.realpath(cwd).catch(() => undefined) : undefined;
 	if (process.platform === "win32" && canonicalWindowsCwd === undefined) return [];
@@ -479,34 +482,9 @@ export async function generateFileMentionMessages(
 						reference = undefined;
 					}
 					if (reference && reference.sourcePath === canonicalPath) {
-						let prepared: AudioAttachment | string;
-						try {
-							prepared = await prepareAudio(reference, {
-								signal,
-								remainingAudioBytes: mediaBudget.remainingAudioBytes,
-								remainingInlineBytes: mediaBudget.remainingInlineBytes,
-							});
-							if (typeof prepared !== "string" && !mediaBudget.consume(prepared.audio_url, true))
-								prepared = "audio budget exceeded";
-						} catch {
-							prepared = "audio preparation failed";
-						}
-						if (typeof prepared !== "string") {
-							const duration = formatAudioDuration(prepared.durationSeconds);
-							const details = [audioMimeLabel, sizeNote, duration].filter(Boolean).join(", ");
-							files.push({
-								path: resolvedPath,
-								content: `Audio attached: ${resolvedPath} (${details})`,
-								byteSize: stat.size,
-								audio: prepared,
-							});
-							continue;
-						}
-						files.push({
-							path: resolvedPath,
-							content: `(audio not attached: ${prepared}; ${resolvedPath}, ${audioMimeLabel}, ${sizeNote})`,
-							byteSize: stat.size,
-						});
+						const file = { path: resolvedPath, content: "", byteSize: stat.size };
+						files.push(file);
+						pendingAudio.push({ file, reference, label: `${audioMimeLabel}, ${sizeNote}` });
 						continue;
 					}
 					files.push({
@@ -607,6 +585,31 @@ export async function generateFileMentionMessages(
 	}
 
 	if (files.length === 0) return [];
+
+	// Resolve duplicates and paths in prompt order, but reserve audio bytes newest first like Responses replay.
+	const mediaBudget = options?.audioBudget ?? new VideoMediaBudget();
+	for (const { file, reference, label } of pendingAudio.reverse()) {
+		if (signal?.aborted) return [];
+		let prepared: AudioAttachment | string;
+		try {
+			prepared = await prepareAudio(reference, {
+				signal,
+				remainingAudioBytes: mediaBudget.remainingAudioBytes,
+				remainingInlineBytes: mediaBudget.remainingInlineBytes,
+			});
+			if (typeof prepared !== "string" && !mediaBudget.consume(prepared.audio_url, true))
+				prepared = "audio budget exceeded";
+		} catch {
+			prepared = "audio preparation failed";
+		}
+		if (typeof prepared === "string") {
+			file.content = `(audio not attached: ${prepared}; ${file.path}, ${label})`;
+		} else {
+			const details = [label, formatAudioDuration(prepared.durationSeconds)].filter(Boolean).join(", ");
+			file.content = `Audio attached: ${file.path} (${details})`;
+			file.audio = prepared;
+		}
+	}
 
 	const message: FileMentionMessage = {
 		role: "fileMention",
