@@ -1,7 +1,8 @@
 import type { AgentMessage } from "@gajae-code/agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@gajae-code/ai/core";
+import type { AssistantMessage, AudioAttachment, ImageContent, Message } from "@gajae-code/ai/core";
 import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { type Component, Loader, Spacer, Text, TruncatedText, type TUI } from "@gajae-code/tui";
+import { sanitizeDisplayLine } from "@gajae-code/utils";
 import { settings } from "../../config/settings";
 import { resolveSubskillActivationForSkillInvocation } from "../../extensibility/gjc-plugins";
 import { buildSkillPromptMessage, parseSkillInvocations } from "../../extensibility/skills";
@@ -51,6 +52,7 @@ import {
 	type SessionContext,
 } from "../../session/session-manager";
 import { formatBytes, formatDuration } from "../../tools/render-utils";
+import { audioMimeType } from "../../utils/audio";
 import { imageReferenceNumbers } from "../../utils/pasted-image-path";
 import { buildAbortDisplayMessage } from "./abort-message";
 import {
@@ -135,23 +137,110 @@ type ResumeProgressUiSurface = InteractiveModeContext["ui"] & {
 	requestRender: (force?: boolean, source?: string) => void;
 };
 
+const AUDIO_WAVEFORM_GLYPHS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
+const MAX_AUDIO_WAVEFORM_BARS = 16;
+const MAX_AUDIO_WAVEFORM_SOURCE_SAMPLES = 1024;
+const MAX_AUDIO_LABEL_CHARS = 60;
+
+function truncateAudioLabel(value: string): string {
+	const characters = Array.from(value);
+	return characters.length > MAX_AUDIO_LABEL_CHARS
+		? `${characters.slice(0, MAX_AUDIO_LABEL_CHARS - 1).join("")}…`
+		: value;
+}
+
+function sanitizeAudioLabel(value: string, fallback = "audio"): string {
+	const cleaned = sanitizeDisplayLine(value).replace(/\s+/gu, " ").trim();
+	return cleaned ? truncateAudioLabel(cleaned) : fallback;
+}
+
+function sanitizeAudioFileLabel(filePath: string): string {
+	const normalized = sanitizeDisplayLine(filePath).replaceAll("\\", "/");
+	const basename = normalized.split("/").filter(Boolean).pop() ?? "";
+	return sanitizeAudioLabel(basename);
+}
+
+function formatAudioFormatLabel(audio: AudioAttachment): string | undefined {
+	const mimeType = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)[;,]/.exec(audio.audio_url ?? "")?.[1];
+	const raw = mimeType ?? audio.format?.type ?? audio.codec;
+	if (!raw) return undefined;
+	const cleaned = sanitizeDisplayLine(raw).replace(/\s+/gu, " ").trim();
+	return cleaned ? truncateAudioLabel(cleaned) : undefined;
+}
+
+function formatAudioDurationLabel(seconds: number | undefined): string | undefined {
+	if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return undefined;
+	return `${Number(seconds.toFixed(2))}s`;
+}
+
+function formatAudioWaveform(waveform: readonly number[] | undefined): string | undefined {
+	if (!Array.isArray(waveform) || waveform.length === 0) return undefined;
+	const sourceCount = Math.min(waveform.length, MAX_AUDIO_WAVEFORM_SOURCE_SAMPLES);
+	const barCount = Math.min(MAX_AUDIO_WAVEFORM_BARS, sourceCount);
+	const bars: string[] = [];
+	for (let bar = 0; bar < barCount; bar++) {
+		const start = Math.floor((bar * sourceCount) / barCount);
+		const end = Math.max(start + 1, Math.floor(((bar + 1) * sourceCount) / barCount));
+		let sum = 0;
+		let count = 0;
+		for (let index = start; index < end; index++) {
+			const value = waveform[index];
+			if (typeof value !== "number" || !Number.isFinite(value)) continue;
+			sum += Math.min(1, Math.max(0, value));
+			count++;
+		}
+		if (count === 0) continue;
+		const average = sum / count;
+		bars.push(AUDIO_WAVEFORM_GLYPHS[Math.round(average * (AUDIO_WAVEFORM_GLYPHS.length - 1))] ?? "▁");
+	}
+	return bars.length > 0 ? bars.join("") : undefined;
+}
+
+function audioAttachmentMetadataParts(audio: AudioAttachment, includeFormat: boolean): string[] {
+	const parts: string[] = [];
+	if (includeFormat) {
+		const format = formatAudioFormatLabel(audio);
+		if (format) parts.push(format);
+	}
+	const duration = formatAudioDurationLabel(audio.durationSeconds);
+	if (duration) parts.push(duration);
+	const waveform = formatAudioWaveform(audio.waveform);
+	if (waveform) parts.push(waveform);
+	return parts;
+}
+
+function formatAudioAttachmentMarker(audio: AudioAttachment): string {
+	const label = formatAudioFormatLabel(audio) ?? "audio";
+	return `[audio: ${[label, ...audioAttachmentMetadataParts(audio, false)].join(", ")}]`;
+}
+
 /**
  * The transcript text of a user message: its text, plus a marker for each attached image the text does not
- * reference. Prompts written in this TUI name their images (`[image 1]`); prompts from another client (ACP, SDK,
- * a phone) carry image blocks only, which otherwise left no trace, and an image-only prompt left no message at all.
+ * reference and each attached audio clip. Prompts written in this TUI name their images (`[image 1]`); prompts
+ * from another client (ACP, SDK, a phone) carry media blocks only, which otherwise left no trace, and a media-only
+ * prompt left no message at all. Audio markers show only sanitized format/duration/bounded waveform, never raw
+ * paths or encoded bytes.
  */
 function withUnreferencedImageMarkers(message: Message, text: string): string {
-	if (message.role !== "user" || typeof message.content === "string") return text;
-	const images = message.content.filter(block => block.type === "image");
-	const references = [...new Set(imageReferenceNumbers(text))];
-	// Numbers within the attached images name them (`[image 2]` is the second image). A number past them is taken
-	// to come from the editor, which sends the images of the placeholders left in the text, in text order, without
-	// renumbering: there the k-th distinct reference is the k-th image.
-	const byNumber = references.every(number => number <= images.length);
-	const unreferenced = byNumber
-		? images.filter((_, index) => !references.includes(index + 1))
-		: images.slice(references.length);
-	const markers = unreferenced.map(image => `[image: ${image.mimeType}]`);
+	const markers: string[] = [];
+	if (message.role === "user") {
+		if (typeof message.content !== "string") {
+			const images = message.content.filter(block => block.type === "image");
+			const references = [...new Set(imageReferenceNumbers(text))];
+			// Numbers within the attached images name them (`[image 2]` is the second image). A number past them is taken
+			// to come from the editor, which sends the images of the placeholders left in the text, in text order, without
+			// renumbering: there the k-th distinct reference is the k-th image.
+			const byNumber = references.every(number => number <= images.length);
+			const unreferenced = byNumber
+				? images.filter((_, index) => !references.includes(index + 1))
+				: images.slice(references.length);
+			markers.push(...unreferenced.map(image => `[image: ${image.mimeType}]`));
+		}
+		for (const audio of message.audioAttachments ?? []) {
+			if (!audio || typeof audio !== "object") continue;
+			markers.push(formatAudioAttachmentMarker(audio));
+		}
+	}
 	if (markers.length === 0) return text;
 	return text ? `${text}\n\n${markers.join(" ")}` : markers.join(" ");
 }
@@ -664,10 +753,14 @@ export class UiHelpers {
 			case "fileMention": {
 				// Render compact file mention display
 				for (const file of message.files) {
+					const isAudio = file.audio !== undefined || audioMimeType(file.path) !== undefined;
 					let suffix: string;
 					if (file.skippedReason === "tooLarge") {
 						const size = typeof file.byteSize === "number" ? formatBytes(file.byteSize) : "unknown size";
 						suffix = `(skipped: ${size})`;
+					} else if (isAudio) {
+						const details = file.audio ? audioAttachmentMetadataParts(file.audio, true) : [];
+						suffix = details.length > 0 ? `(${details.join(", ")})` : "(audio)";
 					} else {
 						suffix = file.image
 							? "(image)"
@@ -675,9 +768,10 @@ export class UiHelpers {
 								? "(unknown lines)"
 								: `(${file.lineCount} lines)`;
 					}
+					const displayPath = isAudio ? sanitizeAudioFileLabel(file.path) : file.path;
 					const text = `${theme.fg("dim", `${theme.tree.last} `)}${theme.fg("muted", "Read")} ${theme.fg(
 						"accent",
-						file.path,
+						displayPath,
 					)} ${theme.fg("dim", suffix)}`;
 					addChatChild(this.ctx, new Text(text, 0, 0));
 				}
@@ -1280,17 +1374,22 @@ export class UiHelpers {
 
 	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
-			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			if (message.inputRewritten)
+				await this.ctx.session.prompt(message.text, {
+					inputRewritten: true,
+					originalInputText: message.originalText,
+				});
 			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
 			message.mode === "followUp"
 				? this.ctx.session.followUp(message.text, undefined, {
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
-						...(message.inputRewritten ? { inputRewritten: true } : {}),
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						streamingBehavior: "steer",
 						onPendingSubmissionChange: () => {
 							this.ctx.updatePendingMessagesDisplay();
@@ -1475,7 +1574,9 @@ export class UiHelpers {
 				.collectQueuedMessages(ownedByFlush, () =>
 					this.ctx.session.prompt(firstPrompt.text, {
 						...firstPromptOptions,
-						...(firstPrompt.inputRewritten ? { inputRewritten: true } : {}),
+						...(firstPrompt.inputRewritten
+							? { inputRewritten: true, originalInputText: firstPrompt.originalText }
+							: {}),
 						onPreflightAccepted: () => {
 							accepted = true;
 							admission?.resolve();

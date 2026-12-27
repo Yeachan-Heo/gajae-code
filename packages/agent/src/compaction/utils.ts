@@ -8,6 +8,12 @@ import type { AgentMessage } from "../types";
 import fileOperationsTemplate from "./prompts/file-operations.md" with { type: "text" };
 import summarizationSystemPrompt from "./prompts/summarization-system.md" with { type: "text" };
 
+/**
+ * Image content has no tokenizer representation; charge a fixed estimate
+ * matching what providers typically bill for inline images.
+ */
+export const IMAGE_TOKEN_ESTIMATE = 1200;
+
 // ============================================================================
 // File Operation Tracking
 // ============================================================================

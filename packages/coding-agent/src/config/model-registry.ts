@@ -2060,7 +2060,7 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 	if (override.name !== undefined) result.name = override.name;
 	if (override.reasoning !== undefined) result.reasoning = override.reasoning;
 	if (override.thinking !== undefined) result.thinking = override.thinking as ThinkingConfig;
-	if (override.input !== undefined) result.input = override.input as ("text" | "image")[];
+	if (override.input !== undefined) result.input = override.input;
 	if (override.output !== undefined) result.output = override.output as ("text" | "image")[];
 	if (override.cacheRetention !== undefined) result.cacheRetention = override.cacheRetention;
 	if (override.streamIdleTimeoutMs !== undefined) {
@@ -2154,7 +2154,7 @@ interface CustomModelDefinitionLike {
 	baseUrl?: string;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: Model<Api>["input"];
 	output?: ("text" | "image")[];
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow?: number;
@@ -2181,7 +2181,7 @@ type CustomModelOverlay = {
 	name?: string;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: Model<Api>["input"];
 	output?: ("text" | "image")[];
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow?: number;
@@ -2327,7 +2327,7 @@ function buildCustomModelOverlay(
 		name: modelDef.name,
 		reasoning: modelDef.reasoning,
 		thinking: modelDef.thinking as ThinkingConfig | undefined,
-		input: modelDef.input as ("text" | "image")[] | undefined,
+		input: modelDef.input,
 		output: modelDef.output as ("text" | "image")[] | undefined,
 		cost: modelDef.cost,
 		contextWindow: modelDef.contextWindow,
@@ -2475,7 +2475,7 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 			resolvedModel.reasoning ??
 			(modelReasoningEffortMap ? true : (reference?.reasoning ?? (options.useDefaults ? false : undefined))),
 		thinking: resolvedModel.thinking ?? (modelReasoningEffortMap ? undefined : reference?.thinking),
-		input: input as ("text" | "image")[],
+		input: input as Model<Api>["input"],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
 		contextWindow:
@@ -4843,6 +4843,7 @@ export class ModelRegistry {
 	}
 
 	#mergeResolvedModels(baseModels: Model<Api>[], replacementModels: Model<Api>[]): Model<Api>[] {
+		if (replacementModels.length === 0) return baseModels;
 		const merged = [...baseModels];
 		const indexByKey = new Map<string, number>();
 		for (let i = 0; i < merged.length; i += 1) {
@@ -4876,6 +4877,7 @@ export class ModelRegistry {
 		registryModels: Model<Api>[],
 		providerOverrides: ReadonlyMap<string, ProviderOverride>,
 	): Model<Api>[] {
+		if (registryModels.length === 0) return baseModels;
 		const merged = [...baseModels];
 		const indexByKey = new Map(merged.map((model, index) => [`${model.provider}\u0000${model.id}`, index]));
 		for (const registryModel of registryModels) {
@@ -4940,6 +4942,14 @@ export class ModelRegistry {
 			merged[existingIndex] = {
 				...existingWithoutStreamIdleTimeout,
 				...registryMetadataWithoutStreamIdleTimeout,
+				// Older signed presets predate audio. Preserve a bundled capability on the
+				// same transport; explicit user overrides are still applied afterwards.
+				input:
+					registryApiMatchesEffectiveTransport &&
+					existing.input.includes("audio") &&
+					!registryModel.input.includes("audio")
+						? [...registryModel.input, "audio"]
+						: registryModel.input,
 				...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
 				api: explicitTransport?.api ?? existing.api,
 				baseUrl: existing.baseUrl,
@@ -8373,9 +8383,11 @@ export class ModelRegistry {
 	#finalizeModels(models: Model<Api>[]): Model<Api>[] {
 		const declaredThinking = this.#buildDeclaredThinkingIndex();
 		const finalized = models.map(model => {
-			const restored = { ...this.#restoreDeclaredThinking(model, declaredThinking) };
+			let restored = this.#restoreDeclaredThinking(model, declaredThinking);
 			const sanitizedThinking = sanitizeThinkingConfigForModel(restored, restored.thinking);
-			if (sanitizedThinking !== restored.thinking) restored.thinking = sanitizedThinking;
+			if (sanitizedThinking !== restored.thinking) {
+				restored = { ...restored, thinking: sanitizedThinking };
+			}
 			// Preserve models with endpoint-provided reasoning effort maps to avoid overriding
 			// with inferred defaults. enrichModelThinking would infer wider ranges based on
 			// provider/API defaults rather than the endpoint's advertised values.
@@ -8454,12 +8466,16 @@ export class ModelRegistry {
 						GENERATED_AUTH_HEADER
 					];
 			}
-			const generated = this.#generatedAuthHeaders.get(models[index]!);
-			if (generated) this.#generatedAuthHeaders.set(result[index]!, generated);
-			// Register finalized clone as trusted if the original is trusted
-			// registerFinalizedModelClone builds a fresh trusted object from the original's snapshot
-			if (result[index]) {
-				const registeredClone = registerFinalizedModelClone(models[index]!, result[index]);
+			const original = models[index]!;
+			const finalizedModel = result[index];
+			const generated = this.#generatedAuthHeaders.get(original);
+			if (generated && finalizedModel && finalizedModel !== original) {
+				this.#generatedAuthHeaders.set(finalizedModel, generated);
+			}
+			// Register finalized clone as trusted if the original is trusted and was cloned.
+			// When finalizedModel === original, identity is unchanged and already registered if trusted.
+			if (finalizedModel && finalizedModel !== original) {
+				const registeredClone = registerFinalizedModelClone(original, finalizedModel);
 				if (registeredClone) {
 					result[index] = registeredClone;
 				}
@@ -8559,6 +8575,7 @@ export class ModelRegistry {
 		});
 	}
 	#applyHardcodedModelPolicies(models: Model<Api>[]): Model<Api>[] {
+		if (models.length === 0) return models;
 		return models.map(model => {
 			// `github-copilot` and `jetbrains-junie` both serve GPT-5.4 through their own
 			// gateway, which enforces a smaller prompt budget than the first-party 1M
@@ -9603,6 +9620,26 @@ export class ModelRegistry {
 	hasContextWindowOverride(model: Pick<Model<Api>, "provider" | "id">): boolean {
 		const override = this.#modelOverrides.get(model.provider.toLowerCase())?.get(model.id.toLowerCase());
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
+	}
+
+	/** Preview the parent's stored account at the active model's dispatch destination. */
+	getTransferableCredentialRowId(model: Model<Api>, sessionId: string): number | undefined {
+		const provider = model.provider;
+		const owner = this.getAuthStorageOwner();
+		this.authStorage.assertPersistedCredentialContext(provider, sessionId, owner);
+		const baseUrl = this.#credentialBaseUrlForProvider(provider, modelCredentialBaseUrl(model), sessionId);
+		const row = this.authStorage.getEffectivePersistedCredentialRowId(provider, sessionId, { owner, baseUrl });
+		// A sticky parent already chose an account. Check that exact row at the
+		// model destination instead of ranking alternatives or switching accounts.
+		if (row === undefined) return undefined;
+		return this.authStorage.hasUsableAuth(provider, {
+			owner,
+			baseUrl,
+			sessionId,
+			credentialSelector: { kind: "id", value: String(row) },
+		})
+			? row
+			: undefined;
 	}
 
 	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
@@ -10697,7 +10734,7 @@ export interface ProviderConfigInput {
 		baseUrl?: string;
 		reasoning: boolean;
 		thinking?: ThinkingConfig;
-		input: ("text" | "image")[];
+		input: Model<Api>["input"];
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 		contextWindow: number;
 		maxTokens: number;

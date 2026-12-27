@@ -8,7 +8,6 @@ import { safeStderrWrite } from "@gajae-code/utils/safe-stderr";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { Args } from "../cli/args";
 import { macOSMallocEnvUnsetArgs } from "../cli/malloc-env-guard";
-import { dropProjectSuppliedHerdrBinPath } from "../main";
 import { dropProjectSuppliedSessionOwnershipOverride } from "../session/session-ownership-mode";
 import { readLinuxProcStartTimeSync } from "./linux-proc";
 import {
@@ -30,6 +29,7 @@ import {
 } from "./managed-owner-supervisor";
 import { ensureOwnerLifecycleDirectorySync } from "./owner-lifecycle-path";
 import { prepareOwnerLifecycleRootSync } from "./owner-lifecycle-root";
+import { dropProjectSuppliedHerdrBinPath } from "./project-env-scrub";
 import { tmuxRuntimeSessionPath } from "./session-layout";
 import {
 	coordinatorSidecarSigningBootstrapEnv,
