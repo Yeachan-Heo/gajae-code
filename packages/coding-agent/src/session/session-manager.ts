@@ -182,6 +182,7 @@ import {
 	resolveTextBlobSync,
 	sweepResidentCacheRoot,
 } from "./blob-store";
+import { hostSessionStorageModuleIdentityFor } from "./host-session-storage";
 import {
 	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
 	type BoundedLineScanFailure,
@@ -3264,6 +3265,16 @@ function cloneAndFreezeSnapshot<T>(value: T): T {
 	return cloned;
 }
 
+const sessionHostStorageModules = new WeakMap<object, string>();
+
+/**
+ * Module identity of the host-supplied store owning a manager's transcripts, if any.
+ * Works for both the concrete manager and its immutable read-only facade.
+ */
+export function hostStorageModuleForSessionManager(value: unknown): string | undefined {
+	return value !== null && typeof value === "object" ? sessionHostStorageModules.get(value) : undefined;
+}
+
 /** Creates an immutable facade that never exposes SessionManager mutation authority. */
 export function createReadonlySessionManager(manager: SessionManager): ReadonlySessionManager {
 	const facade = Object.freeze({
@@ -3295,6 +3306,8 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 		isFilesystemConfined: () => manager.isFilesystemConfined(),
 	});
 	readonlySessionArtifactCapabilities.set(facade, sessionArtifactCapability(manager)!);
+	const hostStorageModule = sessionHostStorageModules.get(manager);
+	if (hostStorageModule !== undefined) sessionHostStorageModules.set(facade, hostStorageModule);
 	return facade;
 }
 
@@ -5733,7 +5746,7 @@ async function getSortedSessions(
 ): Promise<RecentSessionInfo[]> {
 	await recoverOrphanedBackups(sessionDir, storage);
 	try {
-		let candidates: Array<{ path: string; mtime: number }> | undefined;
+		let candidates: Array<{ path: string; mtime: number; size?: number }> | undefined;
 		if (storage.listFilesByMtime) {
 			try {
 				candidates = (await storage.listFilesByMtime(sessionDir, "*.jsonl")).map(candidate => ({
@@ -5751,7 +5764,8 @@ async function getSortedSessions(
 		}
 		candidates ??= storage.listFilesSync(sessionDir, "*.jsonl").flatMap(path => {
 			try {
-				return [{ path, mtime: storage.statSync(path).mtimeMs }];
+				const stat = storage.statSync(path);
+				return [{ path, mtime: stat.mtimeMs, size: stat.size }];
 			} catch {
 				return [];
 			}
@@ -5774,7 +5788,8 @@ async function getSortedSessions(
 				batch.map(async candidate => {
 					try {
 						const buffer = Buffer.allocUnsafe(SESSION_LIST_PREFIX_BYTES);
-						const content = await readSessionListPrefix(candidate.path, storage, buffer);
+						const prefix = await readSessionListPrefix(candidate.path, storage, buffer);
+						const content = prefix.content;
 						const entries = parseJsonlLenient<Record<string, unknown>>(content);
 						let header = entries[0];
 						if (!header && !content.includes("\n")) {
@@ -5790,8 +5805,12 @@ async function getSortedSessions(
 						if (!header) return undefined;
 						if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
 							return undefined;
+						const fileSize =
+							prefix.bytesRead === undefined && candidate.size === undefined
+								? storage.statSync(candidate.path).size
+								: candidate.size;
 						if (
-							!sessionListPrefixCoversFile(content, buffer.byteLength) &&
+							!sessionListPrefixCoversFile(prefix, fileSize) &&
 							typeof header.version === "number" &&
 							header.version >= 4
 						) {
@@ -9220,6 +9239,8 @@ export class SessionManager {
 	) {
 		if (filesystemScope) assertConfinementSupported();
 		this.#expectedConfinedRoot = expectedConfinedRoot;
+		const hostStorageModule = hostSessionStorageModuleIdentityFor(storage);
+		if (hostStorageModule !== undefined) sessionHostStorageModules.set(this, hostStorageModule);
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
 		);

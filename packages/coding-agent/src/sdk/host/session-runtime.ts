@@ -43,6 +43,7 @@ import { clearContextForCommand } from "../../session/context-clear";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
+import { hostStorageModuleForSessionManager } from "../../session/session-manager";
 import {
 	boundTerminalRetentionState,
 	findOwnedRegistrationsForTurn,
@@ -5525,6 +5526,7 @@ export async function reattestMasterSessionIdentity(input: {
 	sessionId: string;
 	pid: number;
 	processIncarnation: string | undefined;
+	hostStorageModule?: string;
 }): Promise<MasterRoleAttestationV2 | undefined> {
 	const masterRole = masterDirectAttestation(input);
 	if (!masterRole) return undefined;
@@ -5548,6 +5550,7 @@ export async function reattestMasterSessionIdentity(input: {
 			endpointGeneration: 0,
 			pid: input.pid,
 			processIncarnation: input.processIncarnation,
+			...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
 			...(input.ephemeral ? { ephemeral: true } : {}),
 			masterRole,
 		});
@@ -8859,6 +8862,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 						sessionId,
 						pid: process.pid,
 						processIncarnation: effectiveIncarnation,
+						hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager),
 					});
 					if (brokerRecoveryStopped) return;
 					let brokerRegistrationEvent: SessionIndexEvent | undefined;
@@ -8896,6 +8900,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModuleForSessionManager(ctx.sessionManager) === undefined
+									? {}
+									: { hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager) }),
 								...(ctx.sessionManager.isFilesystemConfined?.() === true
 									? { filesystemScope: "cwd" as const }
 									: {}),
@@ -8935,6 +8942,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
 								...(expected.filesystemScope === undefined
 									? {}
 									: { filesystemScope: expected.filesystemScope }),

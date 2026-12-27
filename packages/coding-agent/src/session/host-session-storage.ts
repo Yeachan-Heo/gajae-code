@@ -20,7 +20,12 @@ import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, startupProjectEnvSnapshot } f
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
-import type { SessionStorage } from "./session-storage";
+import type {
+	SessionArtifactsDeletionAuthority,
+	SessionStorage,
+	VerifiedSessionDeleteResult,
+	VerifiedSessionDeleteTarget,
+} from "./session-storage";
 
 export const HOST_SESSION_STORAGE_MODULE_ENV = "GJC_SESSION_STORAGE_MODULE";
 
@@ -28,10 +33,14 @@ export const HOST_SESSION_STORAGE_MODULE_ENV = "GJC_SESSION_STORAGE_MODULE";
  * Host-supplied session store contract. `SessionStorageReader.readSnapshotSync` is optional for
  * general readers, but host stores are used for broker admission, resume inspection, offline
  * session metadata and verified deletion, all of which bind to exact descriptor snapshots. The
- * host-storage module factory must therefore return a store that implements it.
+ * host-storage module factory must therefore return a store that implements it plus the verified
+ * deletion capabilities the broker requires; accepting a store without them would leave a
+ * requested session deletion incomplete inside the configured store.
  */
 export interface HostSessionStorage extends SessionStorage {
 	readSnapshotSync(path: string): SessionStorageSnapshot;
+	deleteSessionVerified(target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult>;
+	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority;
 }
 
 /** Factory exported by a host session storage module as `createSessionStorage` or its default. */
@@ -47,7 +56,9 @@ const REQUIRED_METHODS = [
 	"readTextPrefix",
 	// Required HostSessionStorage snapshot method.
 	"readSnapshotSync",
-	// SessionStorage methods.
+	// SessionStorage methods required for broker verified deletion.
+	"deleteSessionVerified",
+	"captureVerifiedDeleteArtifactsSync",
 	"ensureDirSync",
 	"writeTextSync",
 	"listFilesSync",
@@ -61,10 +72,19 @@ const REQUIRED_METHODS = [
 ] as const satisfies readonly (keyof HostSessionStorage)[];
 
 const cache = new Map<string, Promise<HostSessionStorage>>();
+const storageModuleIdentities = new WeakMap<object, string>();
 
 /** Test-only: drop built store instances so each test process can isolate its fixture. */
 export function resetHostSessionStorageForTests(): void {
 	cache.clear();
+}
+
+/**
+ * Effective host-store module identity for a storage instance built by the loader, or
+ * `undefined` when the instance is not a host-supplied store (the default file store).
+ */
+export function hostSessionStorageModuleIdentityFor(storage: SessionStorage): string | undefined {
+	return storageModuleIdentities.get(storage);
 }
 
 /**
@@ -209,6 +229,20 @@ export function hostSessionStorageModuleSpecifiersMatch(left: string, right: str
 	return leftIdentity !== undefined && rightIdentity !== undefined && leftIdentity === rightIdentity;
 }
 
+/**
+ * Whether a host's persisted store binding matches the currently configured provider.
+ * An unset provider only matches the default file-store binding (absent identity); a
+ * configured custom provider requires a proven module identity match.
+ */
+export function hostSessionStorageProviderBindingMatches(
+	bound: string | undefined,
+	configured: string | undefined,
+): boolean {
+	if (configured === undefined) return bound === undefined;
+	if (bound === undefined) return false;
+	return hostSessionStorageModuleSpecifiersMatch(bound, configured);
+}
+
 export function isValidHostSessionStorageModuleSpecifier(specifier: unknown): specifier is string {
 	if (typeof specifier !== "string" || specifier.length === 0) return false;
 	try {
@@ -269,7 +303,9 @@ function loadHostSessionStorageSpecifier(specifier: string): Promise<HostSession
 			const factory = loaded.createSessionStorage ?? loaded.default;
 			if (typeof factory !== "function")
 				throw new Error(`Host session storage module ${specifier} must export createSessionStorage().`);
-			return assertHostSessionStorage(await (factory as HostSessionStorageFactory)(), specifier);
+			const storage = assertHostSessionStorage(await (factory as HostSessionStorageFactory)(), specifier);
+			storageModuleIdentities.set(storage, identity);
+			return storage;
 		})();
 		cache.set(identity, pending);
 		pending.catch(() => cache.delete(identity));

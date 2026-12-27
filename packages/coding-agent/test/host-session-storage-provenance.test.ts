@@ -11,6 +11,7 @@ import { directoryCaseSensitive } from "@gajae-code/natives";
 import { brokerSpawnEnvironmentForTest } from "../src/sdk/broker/ensure";
 import {
 	hostSessionStorageModuleSpecifiersMatch,
+	hostSessionStorageProviderBindingMatches,
 	isValidHostSessionStorageModuleSpecifier,
 	normalizeHostSessionStorageModuleSpecifier,
 } from "../src/session/host-session-storage";
@@ -209,6 +210,23 @@ describe("host session storage module specifier matching", () => {
 		).toBe(false);
 		// POSIX keeps its existing exact-normalized comparison.
 		expect(hostSessionStorageModuleSpecifiersMatch(alias, file)).toBe(false);
+	});
+
+	it("binds live hosts and cleanup receipts by proven provider identity", async () => {
+		const root = await tempDir();
+		const file = path.join(root, "Store.ts");
+		const alias = path.join(root, "alias.ts");
+		const other = path.join(root, "Other.ts");
+		await fs.writeFile(file, "export default 1;\n");
+		await fs.link(file, alias);
+		await fs.writeFile(other, "export default 2;\n");
+		expect(hostSessionStorageProviderBindingMatches(undefined, undefined)).toBe(true);
+		expect(hostSessionStorageProviderBindingMatches(file, undefined)).toBe(false);
+		expect(hostSessionStorageProviderBindingMatches(undefined, file)).toBe(false);
+		expect(hostSessionStorageProviderBindingMatches(file, file)).toBe(true);
+		expect(hostSessionStorageProviderBindingMatches(alias, file)).toBe(false);
+		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(alias, file))).toBe(true);
+		expect(withPlatform("win32", () => hostSessionStorageProviderBindingMatches(other, file))).toBe(false);
 	});
 
 	it.skipIf(process.platform !== "win32")(

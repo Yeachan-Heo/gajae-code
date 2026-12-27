@@ -27,6 +27,16 @@ const missingSnapshotModuleFile = path.join(
 	"host-session-storage-missing-snapshot-module.ts",
 );
 const missingPrefixModuleFile = path.join(import.meta.dir, "fixtures", "host-session-storage-missing-prefix-module.ts");
+const missingVerifiedDeleteModuleFile = path.join(
+	import.meta.dir,
+	"fixtures",
+	"host-session-storage-missing-verified-delete-module.ts",
+);
+const missingCaptureModuleFile = path.join(
+	import.meta.dir,
+	"fixtures",
+	"host-session-storage-missing-capture-module.ts",
+);
 
 describe("lifecycle host with a host-supplied session store", () => {
 	let root: string;
@@ -437,5 +447,20 @@ describe("lifecycle host with a host-supplied session store", () => {
 		await expect(
 			openLifecycleSessionManager(request("session.create"), root, path.join(root, "agent")),
 		).rejects.toThrow("without readTextPrefix()");
+	});
+
+	it("rejects host stores without verified-deletion capabilities at admission", async () => {
+		for (const [moduleFile, method] of [
+			[missingVerifiedDeleteModuleFile, "deleteSessionVerified"],
+			[missingCaptureModuleFile, "captureVerifiedDeleteArtifactsSync"],
+		] as const) {
+			process.env[HOST_SESSION_STORAGE_MODULE_ENV] = moduleFile;
+			resetHostSessionStorageForTests();
+			await expect(
+				openLifecycleSessionManager(request("session.create"), root, path.join(root, "agent")),
+			).rejects.toThrow(`without ${method}()`);
+		}
+		const onDisk = (await fs.readdir(root, { recursive: true })).filter(file => file.endsWith(".jsonl"));
+		expect(onDisk).toEqual([]);
 	});
 });

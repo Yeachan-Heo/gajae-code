@@ -131,6 +131,7 @@ import {
 } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
+	hostStorageModuleForSessionManager,
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
 	SessionArtifactCapacityError,
@@ -2428,6 +2429,9 @@ export async function registerDirectSession(
 				endpointGeneration: 0,
 				pid: process.pid,
 				...(activeManager.isFilesystemConfined?.() === true ? { filesystemScope: "cwd" as const } : {}),
+				...(hostStorageModuleForSessionManager(activeManager) === undefined
+					? {}
+					: { hostStorageModule: hostStorageModuleForSessionManager(activeManager) }),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {

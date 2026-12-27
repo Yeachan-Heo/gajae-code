@@ -46,14 +46,30 @@ function extractTextFromContent(content: Message["content"]): string {
 
 export const SESSION_LIST_PREFIX_BYTES = 4096;
 
+export interface SessionListPrefix {
+	content: string;
+	/** Bytes read by the direct filesystem path, when known. */
+	bytesRead?: number;
+}
+
 /**
  * True when a `readSessionListPrefix` result already reached EOF: fewer bytes came back
  * than the reader budget allowed, so no transcript bytes (and no trailing header patch)
- * can exist beyond it. UTF-8 decoding only widens a byte sequence, never narrows it, so a
- * short result cannot be a truncated multibyte prefix.
+ * can exist beyond it. A storage reader only returns decoded text, so its decoded length
+ * cannot prove EOF by itself (a stripped BOM or a short reader result narrows it); its
+ * result is complete only when the file size confirms it fits within the prefix budget
+ * and the decoded text accounts for that byte length.
  */
-export function sessionListPrefixCoversFile(prefix: string, maxBytes = SESSION_LIST_PREFIX_BYTES): boolean {
-	return Buffer.byteLength(prefix) < maxBytes;
+export function sessionListPrefixCoversFile(
+	prefix: SessionListPrefix,
+	fileSize: number | undefined,
+	maxBytes = SESSION_LIST_PREFIX_BYTES,
+): boolean {
+	if (prefix.bytesRead !== undefined) return prefix.bytesRead < maxBytes;
+	if (fileSize === undefined || fileSize > maxBytes) return false;
+	// A UTF-8 decoder may strip a leading BOM (at most 3 bytes); otherwise valid UTF-8
+	// re-encodes to the same byte length. Replacement characters only expand it.
+	return Buffer.byteLength(prefix.content) >= Math.max(0, fileSize - 3);
 }
 
 /**
@@ -89,15 +105,18 @@ export async function readSessionListPrefix(
 	file: string,
 	storage: SessionStorageReader,
 	buffer: Buffer,
-): Promise<string> {
+): Promise<SessionListPrefix> {
 	if (!usesFilesystemDirectReads(storage)) {
-		return storage.readTextPrefix(file, buffer.byteLength);
+		return { content: await storage.readTextPrefix(file, buffer.byteLength) };
 	}
 
 	const handle = await fs.open(file, "r");
 	try {
 		const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, 0);
-		return sessionListPrefixDecoder.decode(buffer.subarray(0, bytesRead));
+		return {
+			content: sessionListPrefixDecoder.decode(buffer.subarray(0, bytesRead)),
+			bytesRead,
+		};
 	} finally {
 		await handle.close();
 	}
@@ -503,7 +522,8 @@ async function collectSessionFromFile(
 	throwOnReadError = false,
 ): Promise<SessionMetadata | undefined> {
 	try {
-		const content = await readSessionListPrefix(file, storage, buffer);
+		const prefix = await readSessionListPrefix(file, storage, buffer);
+		const content = prefix.content;
 		const entries = parseStoredSessionEntries(content).map(entry => entry as unknown as Record<string, unknown>);
 		// A header line longer than the prefix is read in full, so its cwd and scope are the
 		// recorded ones rather than what the prefix cut off.
@@ -513,9 +533,10 @@ async function collectSessionFromFile(
 			? parseSessionListHeader(completeHeader.line, [completeHeader.header], content)
 			: parseSessionListHeader(content, entries);
 		if (!header) return undefined;
+		const stats = storage.statSync(file);
 		if (header.starredPatchVersion !== 1) header.starred = undefined;
 		if (
-			!sessionListPrefixCoversFile(content, buffer.byteLength) &&
+			!sessionListPrefixCoversFile(prefix, stats.size) &&
 			typeof header.version === "number" &&
 			header.version >= 4 &&
 			header.version <= CONFINED_SESSION_VERSION
@@ -543,7 +564,6 @@ async function collectSessionFromFile(
 		}
 		firstMessage ||= extractFirstUserMessageFromPrefix(content) ?? "";
 		const messageCount = Math.max(parsedMessageCount, countMessageMarkers(content));
-		const stats = storage.statSync(file);
 		const session: SessionMetadata = {
 			path: file,
 			id: header.id,

@@ -6792,6 +6792,7 @@ export class Broker {
 				lifecycleRequestId: _lifecycleRequestId,
 				abortCapability: _abortCapability,
 				closeCapability: _closeCapability,
+				hostStorageModule: _hostStorageModule,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);

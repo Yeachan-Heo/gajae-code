@@ -103,6 +103,48 @@ async function saveThroughStore(root: string, agentDir: string, text: string) {
 	return saveWithStorage(root, agentDir, text, createSessionStorage());
 }
 
+async function registerLiveHostRow(
+	broker: Broker,
+	input: {
+		root: string;
+		sessionId: string;
+		hostStorageModule?: string;
+		heartbeatTs?: number;
+	},
+): Promise<void> {
+	const stateRoot = path.join(input.root, ".gjc", "state");
+	const endpointPath = path.join(stateRoot, "sdk", `${input.sessionId}.json`);
+	await fs.mkdir(path.dirname(endpointPath), { recursive: true });
+	await fs.writeFile(
+		endpointPath,
+		JSON.stringify({
+			sessionId: input.sessionId,
+			pid: process.pid,
+			url: "ws://127.0.0.1:1",
+			token: "legacy-host-token",
+		}),
+	);
+	const locator = { cwd: input.root, worktreeRoot: null, stateRoot };
+	await broker.index.append({
+		type: "host_registered",
+		sessionId: input.sessionId,
+		locator,
+		endpointGeneration: 1,
+		pid: process.pid,
+		endpointMtimeMs: (await fs.stat(endpointPath)).mtimeMs,
+		...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+	});
+	await broker.index.append({
+		type: "host_heartbeat",
+		sessionId: input.sessionId,
+		locator,
+		endpointGeneration: 1,
+		pid: process.pid,
+		...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+		...(input.heartbeatTs === undefined ? {} : { ts: input.heartbeatTs }),
+	});
+}
+
 describe("broker session.resume with a host-supplied session store", () => {
 	it("admits and resumes a transcript that exists only in the store", async () => {
 		const { root, agentDir, vault, broker } = await fixture(vaultModule);
@@ -584,6 +626,80 @@ describe("broker session.resume with a host-supplied session store", () => {
 		expect((await broker.handleRequest("session.close", { sessionId }, "alias-close")).ok).toBe(true);
 	}, 90_000);
 
+	it("refuses to reuse a legacy live host after a startup heartbeat checkpoint when a host store is configured", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "legacy live host");
+		await registerLiveHostRow(broker, { root, sessionId, heartbeatTs: 1 });
+		expect(await broker.heartbeatSessions()).toBeGreaterThan(0);
+		expect(broker.index.listSessions().sessions.find(row => row.sessionId === sessionId)).toMatchObject({
+			live: true,
+		});
+		expect(
+			broker.index.listSessions().sessions.find(row => row.sessionId === sessionId)?.hostStorageModule,
+		).toBeUndefined();
+		const launch = vi.fn(() => {
+			throw new Error("live-host reuse refusal must not launch a replacement host");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		const response = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"legacy-live-provider-resume",
+		);
+		expect(response).toMatchObject({
+			ok: false,
+			error: {
+				code: "live_session",
+				message:
+					"Live session host is bound to a different host session storage provider; close or relaunch it before resuming.",
+			},
+		});
+		expect(JSON.stringify(response)).not.toContain("legacy-host-token");
+		expect(launch).not.toHaveBeenCalled();
+	}, 60_000);
+
+	it("refuses to reuse a live host bound to a different configured store", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "other provider host");
+		await registerLiveHostRow(broker, {
+			root,
+			sessionId,
+			hostStorageModule: path.join(import.meta.dir, "fixtures", "host-session-storage-module.ts"),
+		});
+		const launch = vi.fn(() => {
+			throw new Error("live-host reuse refusal must not launch a replacement host");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		const response = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"other-live-provider-resume",
+		);
+		expect(response).toMatchObject({ ok: false, error: { code: "live_session" } });
+		expect(JSON.stringify(response)).not.toContain("legacy-host-token");
+		expect(launch).not.toHaveBeenCalled();
+	}, 60_000);
+
+	it("reuses a live host whose registered store matches the configured provider", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "matching provider host");
+		await registerLiveHostRow(broker, { root, sessionId, hostStorageModule: vaultModule });
+		const launch = vi.fn(() => {
+			throw new Error("matching live host must be reused without launch");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		const response = await broker.handleRequest(
+			"session.resume",
+			{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+			"matching-live-provider-resume",
+		);
+		expect(response).toMatchObject({
+			ok: true,
+			result: { sessionId, reused: true, endpoint: { token: "legacy-host-token" } },
+		});
+		expect(launch).not.toHaveBeenCalled();
+	}, 60_000);
+
 	it("persists a broker-created host session through the store and resumes it by id", async () => {
 		const { root, agentDir, vault, broker } = await fixture(vaultModule);
 		const answer = "vault provider answer";
@@ -623,6 +739,10 @@ describe("broker session.resume with a host-supplied session store", () => {
 		);
 		if (!created.ok) throw new Error(created.error.message);
 		const { sessionId, endpoint } = created.result as { sessionId: string; endpoint: { url: string; token: string } };
+		expect(broker.index.listSessions().sessions.find(row => row.sessionId === sessionId)).toMatchObject({
+			live: true,
+			hostStorageModule: vaultModule,
+		});
 		const first = await SdkClient.connect(endpoint.url, endpoint.token, { timeoutMs: 30_000, reconnectAttempts: 0 });
 		try {
 			await first.control("turn.prompt", { text: "vault write probe", clientRef: "vault-probe" });

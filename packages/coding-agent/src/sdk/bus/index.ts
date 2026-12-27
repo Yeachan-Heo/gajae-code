@@ -77,6 +77,7 @@ import type { BtwTextExchange } from "../../session/btw-contract";
 import type { ClientBridge } from "../../session/client-bridge";
 import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
+import { hostStorageModuleForSessionManager } from "../../session/session-manager";
 import {
 	createSessionWorkLease,
 	type SessionWorkLease,
@@ -10352,6 +10353,7 @@ export function createNotificationsExtension(
 						sessionId: id,
 						pid: process.pid,
 						processIncarnation: hostProcessIncarnation,
+						hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager),
 					});
 					throwIfLifecycleStopped();
 					await host.registerWithBroker({
@@ -10379,6 +10381,9 @@ export function createNotificationsExtension(
 								...(hostProcessIncarnation ? { processIncarnation: hostProcessIncarnation } : {}),
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModuleForSessionManager(ctx.sessionManager) === undefined
+									? {}
+									: { hostStorageModule: hostStorageModuleForSessionManager(ctx.sessionManager) }),
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
@@ -10406,6 +10411,9 @@ export function createNotificationsExtension(
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});

@@ -46,6 +46,7 @@ import {
 	GJC_COORDINATOR_SIDECAR_SIGNING_KEY_ENV,
 } from "../../gjc-runtime/session-state-sidecar";
 import {
+	hostSessionStorageProviderBindingMatches,
 	isValidHostSessionStorageModuleSpecifier,
 	loadHostSessionStorage,
 	resolveConfiguredHostSessionStorageModule,
@@ -1438,6 +1439,7 @@ type LiveResumeRecord = {
 	endpointMtimeMs?: number;
 	processIncarnation?: string;
 	hostIncarnation?: string;
+	hostStorageModule?: string;
 	live: boolean;
 	ambiguous: boolean;
 };
@@ -1494,6 +1496,7 @@ function sameLiveResumeRecord(expected: LiveResumeRecord, current: LiveResumeRec
 		current.endpointMtimeMs === expected.endpointMtimeMs &&
 		(current.hostIncarnation ?? current.processIncarnation) ===
 			(expected.hostIncarnation ?? expected.processIncarnation) &&
+		current.hostStorageModule === expected.hostStorageModule &&
 		sameResumeLocator(current, expected.locator.cwd, expected.locator.stateRoot)
 	);
 }
@@ -7499,7 +7502,7 @@ async function validateHostStoreDelete(
 		return fail("invalid_input", "The configured host session store does not support verified deletion.");
 	if (cleanup) {
 		const provider = hostStoreProviderIdentity();
-		if (provider === undefined || cleanup.hostStorageModule !== provider)
+		if (provider === undefined || !hostSessionStorageProviderBindingMatches(cleanup.hostStorageModule, provider))
 			return fail(
 				"cleanup_pending",
 				"Host-store cleanup receipt belongs to a different host session store provider; restore that provider to finish the deletion.",
@@ -8377,6 +8380,17 @@ async function executeLifecycleResponse(
 				return fail("endpoint_stale", "Session authority is ambiguous and cannot be resumed safely.");
 			const existing = authority.kind === "live" ? authority.record : undefined;
 			if (existing?.live) {
+				let configuredHostStorageModule: string | undefined;
+				try {
+					configuredHostStorageModule = brokerHostSessionStorageModule();
+				} catch (error) {
+					return fail("invalid_input", error instanceof Error ? error.message : String(error));
+				}
+				if (!hostSessionStorageProviderBindingMatches(existing.hostStorageModule, configuredHostStorageModule))
+					return fail(
+						"live_session",
+						"Live session host is bound to a different host session storage provider; close or relaunch it before resuming.",
+					);
 				const initialScope = await validateLiveResumeScope(broker, input, requestedSessionId!, existing);
 				if ("ok" in initialScope) return initialScope;
 				const initialIncarnation = endpointIncarnation(existing, requestedSessionId!);
