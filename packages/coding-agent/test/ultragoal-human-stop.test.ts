@@ -1550,6 +1550,52 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("an ordinary turn waits for stopped-history publication after a human stop", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const write = stateWriter.writeJsonAtomic;
+		vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] !== historyFence) return write(...args);
+			entered.resolve();
+			await release.promise;
+			return write(...args);
+		});
+		const prompt = h.session.prompt("Execute the durable plan");
+		await h.started.promise;
+		const stopping = h.stop();
+		let fresh: Promise<void> | undefined;
+		try {
+			await entered.promise;
+			await prompt;
+			expect(h.requests()).toBe(1);
+			fresh = h.session.prompt("Start genuinely new work");
+			const freshStarted = () =>
+				h.session.isStreaming ||
+				h.session.messages.some(
+					message => message.role === "user" && message.content === "Start genuinely new work",
+				);
+			for (let attempt = 0; attempt < 40 && !freshStarted(); attempt++) await Bun.sleep(5);
+			expect(freshStarted()).toBe(false);
+
+			release.resolve();
+			await stopping;
+			await h.nextStarted.promise;
+			for (let attempt = 0; attempt < 200 && (await stoppedHistoryFenceExists(cwd, sessionId)); attempt++) {
+				await Bun.sleep(5);
+			}
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		} finally {
+			release.resolve();
+			await h.session.abort();
+			if (fresh) await fresh;
+			await stopping.catch(() => {});
+		}
+	}, 15000);
+
 	test("hosted force-drop keeps the latch when earlier-attempt goal-owned work cannot be proven settled", async () => {
 		const h = await harness();
 		const sessionId = h.manager.getSessionId();

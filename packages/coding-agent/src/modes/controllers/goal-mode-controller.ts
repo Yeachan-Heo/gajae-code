@@ -432,6 +432,7 @@ export class GoalModeController {
 							persistMCPSelection: false,
 							retryOnMcpCatalogChange: true,
 						});
+						if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 					}
 					this.#clearRestoredState();
 					this.ctx.modeGate.exit("goal");

@@ -525,4 +525,53 @@ describe("GoalModeController", () => {
 			controller.cancelContinuation();
 		}
 	});
+
+	test("a stale restore cannot clear a successor session during rollback tool selection", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const rollbackEntered = Promise.withResolvers<void>();
+		const rollbackRelease = Promise.withResolvers<void>();
+		let cancelChecks = 0;
+		let toolUpdates = 0;
+		const sessionA = restoreSessionMock({
+			goal: goalA,
+			isGoalRunCancelled: async () => ++cancelChecks === 3,
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+			explicitEmptyTools: false,
+			setActiveToolsByName: async () => {
+				toolUpdates++;
+				if (toolUpdates !== 2) return;
+				rollbackEntered.resolve();
+				await rollbackRelease.promise;
+			},
+		});
+		const sessionB = restoreSessionMock({
+			goal: goalB,
+			onThreadResumed: async () => ({ goal: goalB, enabled: true }),
+			explicitEmptyTools: true,
+		});
+		let active = "a";
+		const { controller, gate } = restoreHarness(
+			() => (active === "a" ? sessionA : sessionB),
+			() => active,
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await rollbackEntered.promise;
+		active = "b";
+		expect(await controller.restoreFromSession(restoreContext(goalB))).toBe(true);
+		expect(controller.enabled).toBe(true);
+		await controller.scheduleContinuation();
+		const clearSpy = spyOn(globalThis, "clearTimeout");
+		try {
+			rollbackRelease.resolve();
+			expect(await stale).toBe(false);
+			expect(controller.enabled).toBe(true);
+			expect(gate.activeMode).toBe("goal");
+			expect(clearSpy).not.toHaveBeenCalled();
+		} finally {
+			clearSpy.mockRestore();
+			controller.cancelContinuation();
+		}
+	});
 });

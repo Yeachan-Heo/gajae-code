@@ -5007,6 +5007,8 @@ export class AgentSession {
 	/** Sessions whose human force-drop left owned work unsettled; a same-session turn must not overlap it. */
 	#unsettledHumanStopOwnedWork = new Map<string, UnsettledHumanStopScope>();
 	#committingGoalStops = new Set<string>();
+	/** Stop marker writes (including stopped-history) still publishing for a session. */
+	#goalStopPublications = new Map<string, Promise<void>>();
 	#lastInjectedGoalContextSig: string | undefined = undefined;
 	#lastInjectedPlanContextSig: string | undefined = undefined;
 	#goalTurnCounter = 0;
@@ -10421,6 +10423,15 @@ export class AgentSession {
 	 */
 	async #assertOwnedWorkSettledForNewTurn(): Promise<void> {
 		const sessionId = this.sessionManager.getSessionId();
+		// A human stop dispatches abort when its shared fence commits, then keeps
+		// publishing its stopped-history and goal markers. Do not admit a new turn
+		// until that publication finishes, or fresh-message persistence could clear
+		// the stopped-history fence before the stop writes it.
+		while (true) {
+			const publication = this.#goalStopPublications.get(sessionId);
+			if (!publication) break;
+			await publication;
+		}
 		const pending = this.#unsettledHumanStopOwnedWork.get(sessionId);
 		if (!pending) return;
 		const exactTurnJobs = pending.turnScope
@@ -20250,6 +20261,13 @@ export class AgentSession {
 		const retry = existingStop !== undefined;
 		if (this.#committingGoalStops.has(sessionId)) throw new Error("A goal stop is already in progress.");
 		this.#committingGoalStops.add(sessionId);
+		const publication = Promise.withResolvers<void>();
+		this.#goalStopPublications.set(sessionId, publication.promise);
+		const finishPublication = () => {
+			if (this.#goalStopPublications.get(sessionId) === publication.promise)
+				this.#goalStopPublications.delete(sessionId);
+			publication.resolve();
+		};
 		const confirmation: HumanGoalStopRecord = existingStop ?? {
 			cwd,
 			goalId: identity.goalId,
@@ -20420,6 +20438,8 @@ export class AgentSession {
 			// an inline stop into a session-wide durable run hold.
 			durable = confirmation.scope === undefined ? true : confirmation.scope === "durable";
 			failures.push(error);
+		} finally {
+			finishPublication();
 		}
 		try {
 			if (durable) await clearCancelledGoalModeRequest(cwd, sessionId);
