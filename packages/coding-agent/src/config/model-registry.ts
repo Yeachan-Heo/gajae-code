@@ -9860,6 +9860,11 @@ export class ModelRegistry {
 		return this.#providerWebSearchModes.get(provider);
 	}
 
+	/** @internal Monotonic catalog publication counter for binding dispatch credentials to one config generation. */
+	getCatalogGeneration(): number {
+		return this.#catalogRefreshGeneration;
+	}
+
 	getActiveSearchModelContext(model: Model<Api>): ActiveSearchModelContext {
 		const provider = model.provider.toLowerCase();
 		const ownerAuthOverride =

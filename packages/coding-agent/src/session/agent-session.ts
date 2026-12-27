@@ -9887,30 +9887,46 @@ export class AgentSession {
 		for (const message of messages) {
 			if (ownedCompletionResumeAction(message) === "drop") continue;
 			this.agent.appendMessage(message);
-			if (message.role !== "custom") continue;
-			const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
-			if (Array.isArray(jobs)) {
-				for (const job of jobs as unknown[]) {
-					if (ids.length >= 100) break;
-					const id =
-						typeof job === "string"
-							? job
-							: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
-								? job.jobId
-								: undefined;
-					if (id) ids.push(truncateHeadBytes(id, 128).text);
+			if (message.role === "custom") {
+				const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
+				if (Array.isArray(jobs)) {
+					for (const job of jobs as unknown[]) {
+						if (ids.length >= 100) break;
+						const id =
+							typeof job === "string"
+								? job
+								: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
+									? job.jobId
+									: undefined;
+						if (id) ids.push(truncateHeadBytes(id, 128).text);
+					}
 				}
+				try {
+					await this.#appendCustomMessageEntry(
+						message.customType,
+						message.content,
+						message.display,
+						message.details,
+						message.attribution ?? "agent",
+						getSessionMessageObservationId(message),
+						this.#explicitUserSkillMessages.has(message),
+					);
+				} catch (writeError) {
+					persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
+				}
+				continue;
 			}
+			if (
+				message.role !== "user" &&
+				message.role !== "developer" &&
+				message.role !== "assistant" &&
+				message.role !== "toolResult" &&
+				message.role !== "fileMention"
+			)
+				continue;
 			try {
-				await this.#appendCustomMessageEntry(
-					message.customType,
-					message.content,
-					message.display,
-					message.details,
-					message.attribution ?? "agent",
-					getSessionMessageObservationId(message),
-					this.#explicitUserSkillMessages.has(message),
-				);
+				const appendedEntryId = this.sessionManager.appendMessage(message);
+				if (message.role === "user") this.#noteSessionRecapUserMessage(message, appendedEntryId);
 			} catch (writeError) {
 				persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
 			}
@@ -39468,18 +39484,55 @@ export class AgentSession {
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
 				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
 			}
-			const context: Context = {
-				systemPrompt: this.systemPrompt,
-				messages: normalizeMessagesForProvider(llmMessages, model),
-				tools: [],
-			};
-			// Message preparation yields to extension and context transforms. Re-resolve the
-			// credential for this unchanged selection right before dispatch so a credential
-			// saved during preparation is used by the request instead of the preflight key.
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
-			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
+				releaseProviderDispatch = this.#modelRegistry.reserveModelDispatch();
+				if (!releaseProviderDispatch) {
+					throw new Error(
+						"Provider configuration changed or is being saved; retry this background request after the active request finishes.",
+					);
+				}
+			}
+			const resolveCurrentModel = (selected: Model): Model => {
+				if (typeof this.#modelRegistry.find !== "function") return selected;
+				const current = this.#modelRegistry.find(selected.provider, selected.id, this.credentialSessionId);
+				if (!current) {
+					throw new Error(
+						`Model ${selected.provider}/${selected.id} is no longer available after provider configuration changed; retry this background request.`,
+					);
+				}
+				return current;
+			};
+			// Message preparation yields to extension and context transforms. Acquire the dispatch
+			// lease first, then bind the selected model and its credential to one catalog
+			// generation before dispatch so a reloaded endpoint never receives the new provider key.
+			let effectiveModel = resolveCurrentModel(model);
+			const generationBeforeCredential = this.#modelRegistry.getCatalogGeneration?.();
+			const apiKey = await this.#modelRegistry.getApiKey(effectiveModel, this.credentialSessionId);
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
+			const generationAfterCredential = this.#modelRegistry.getCatalogGeneration?.();
+			const currentModel = resolveCurrentModel(effectiveModel);
+			if (
+				(generationBeforeCredential !== undefined && generationAfterCredential !== generationBeforeCredential) ||
+				(currentModel !== effectiveModel &&
+					(currentModel.provider !== effectiveModel.provider ||
+						currentModel.api !== effectiveModel.api ||
+						currentModel.baseUrl !== effectiveModel.baseUrl ||
+						currentModel.headers !== effectiveModel.headers))
+			) {
+				throw new Error(
+					"Provider configuration changed while preparing this background request; retry the request.",
+				);
+			}
+			effectiveModel = currentModel;
+			const context: Context = {
+				systemPrompt: this.systemPrompt,
+				messages: normalizeMessagesForProvider(llmMessages, effectiveModel),
+				tools: [],
+			};
 			const ephemeralSessionId = crypto.randomUUID();
 			const options = this.prepareSimpleStreamOptions(
 				{
@@ -39487,10 +39540,10 @@ export class AgentSession {
 					sessionId: ephemeralSessionId,
 					metadata: buildSessionMetadata(
 						ephemeralSessionId,
-						model.provider,
+						effectiveModel.provider,
 						this.#modelRegistry.authStorage,
 						this.credentialSessionId,
-						model,
+						effectiveModel,
 						// Optional for the same reason as the main metadata resolver above.
 						this.#modelRegistry.getAuthStorageOwner?.(),
 					),
@@ -39501,25 +39554,17 @@ export class AgentSession {
 					toolChoice: "none",
 					maintenanceCall: args.maintenanceCall,
 				},
-				model.provider,
+				effectiveModel.provider,
 				sideScope,
 			);
 			args.signal?.throwIfAborted();
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
-			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
-				releaseProviderDispatch = this.#modelRegistry.reserveModelDispatch();
-				if (!releaseProviderDispatch) {
-					throw new Error(
-						"Provider configuration changed or is being saved; retry this background request after the active request finishes.",
-					);
-				}
-			}
 			let assistantMessage: AssistantMessage | undefined;
 			for await (const event of streamSimple(
-				model,
+				effectiveModel,
 				context,
-				withAcpWorkspace(model, options, this.sessionManager),
+				withAcpWorkspace(effectiveModel, options, this.sessionManager),
 			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
