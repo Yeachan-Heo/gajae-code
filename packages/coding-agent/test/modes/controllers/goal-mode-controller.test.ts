@@ -437,6 +437,52 @@ describe("GoalModeController", () => {
 		expect(sessionB.getGoalModeState()?.goal.id).toBe("goal-b");
 	});
 
+	test("a stale restore cannot overwrite a successor session during the cancellation recheck", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = { ...restoreGoal("goal-b", "Second"), status: "paused" as const };
+		const recheckEntered = Promise.withResolvers<void>();
+		const recheckRelease = Promise.withResolvers<boolean>();
+		let checks = 0;
+		const sessionA = restoreSessionMock({
+			goal: goalA,
+			isGoalRunCancelled: async () => {
+				checks++;
+				if (checks === 1) return false;
+				recheckEntered.resolve();
+				return recheckRelease.promise;
+			},
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+		});
+		const sessionB = restoreSessionMock({
+			goal: goalB,
+			onThreadResumed: async () => ({ goal: goalB, enabled: false }),
+		});
+		let active = "a";
+		const { controller, gate } = restoreHarness(
+			() => (active === "a" ? sessionA : sessionB),
+			() => active,
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await recheckEntered.promise;
+		active = "b";
+		expect(
+			await controller.restoreFromSession({
+				mode: "goal_paused",
+				modeData: { goal: goalB },
+			} as unknown as Parameters<GoalModeController["restoreFromSession"]>[0]),
+		).toBe(true);
+		expect(controller.enabled).toBe(false);
+		expect(controller.paused).toBe(true);
+
+		recheckRelease.resolve(false);
+		expect(await stale).toBe(false);
+		expect(controller.enabled).toBe(false);
+		expect(controller.paused).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+		expect(sessionB.getGoalModeState()?.goal.id).toBe("goal-b");
+	});
+
 	test("a stale restore cannot clear state after the awaited tool-selection update", async () => {
 		const goalA = restoreGoal("goal-a", "First");
 		const goalB = restoreGoal("goal-b", "Second");

@@ -464,9 +464,19 @@ export class GoalModeController {
 
 	async #restoreStillValid(session: AgentSession, sessionId: string, cwd: string, goalId: string): Promise<boolean> {
 		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
-		const current = session.getGoalModeState()?.goal;
+		const currentState = session.getGoalModeState();
+		const current = currentState?.goal;
 		if (!current || current.id !== goalId) return false;
-		return !(await session.isGoalRunCancelled({ goal: current }));
+		if (await session.isGoalRunCancelled({ goal: current })) return false;
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		const latestState = session.getGoalModeState();
+		const latest = latestState?.goal;
+		return (
+			latest?.id === goalId &&
+			latest.status === current.status &&
+			latestState?.enabled === currentState.enabled &&
+			latestState?.mode === currentState.mode
+		);
 	}
 
 	#clearRestoredState(): void {
