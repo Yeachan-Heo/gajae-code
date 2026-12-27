@@ -2956,6 +2956,44 @@ function rollbackProfilePublication(
 	}
 }
 
+// The installed-role baseline belongs to one session, unlike the shared Settings maps.
+// Only a matching installed snapshot can link two publications of that session.
+const cancelledProfileInstallations = new WeakMap<
+	symbol,
+	{
+		published: AgentSessionProfileInstalledOverrideState;
+		previous: AgentSessionProfileInstalledOverrideState;
+	}
+>();
+
+function rollbackProfileInstallation(
+	prepared: PreparedModelProfileActivation,
+	markerMatches: boolean,
+): AgentSessionProfileInstalledOverrideState | undefined {
+	let previous = prepared.previousProfileInstalledOverrideState;
+	if (!previous) return undefined;
+	const publication = prepared.publishedState;
+	if (!publication) return markerMatches ? previous : undefined;
+	const published = publication.profileInstalledOverrideState;
+	const revision = publication.modelRolesPublication?.revision;
+	const tracked = revision !== undefined && published?.modelRolesOverrideRevision === revision;
+	const current = prepared.session.getProfileInstalledOverrideState?.();
+	if (!util.isDeepStrictEqual(current, published)) {
+		if (tracked && current?.modelRolesOverrideRevision !== revision) {
+			cancelledProfileInstallations.set(revision, { published, previous });
+		}
+		return undefined;
+	}
+	if (!tracked && !markerMatches) return undefined;
+	while (previous.modelRolesOverrideRevision) {
+		const predecessor = cancelledProfileInstallations.get(previous.modelRolesOverrideRevision);
+		if (!predecessor || !util.isDeepStrictEqual(previous, predecessor.published)) break;
+		cancelledProfileInstallations.delete(previous.modelRolesOverrideRevision);
+		previous = predecessor.previous;
+	}
+	return previous;
+}
+
 function capturePublishedModelProfileActivationState(
 	prepared: PreparedModelProfileActivation,
 	publishedOverrides: {
@@ -3945,13 +3983,9 @@ export async function rollbackPreparedModelProfileActivation(
 			prepared.session.setThinkingLevel?.(prepared.previousThinkingLevel),
 		);
 	}
-	const shouldRestoreInstalledOverrides =
-		prepared.previousProfileInstalledOverrideState !== undefined &&
-		canRollbackPublishedProfile() &&
-		canRestorePublishedState(
-			prepared.session.getProfileInstalledOverrideState?.(),
-			publishedState?.profileInstalledOverrideState,
-		);
+	const restoredInstallation = sessionIsBound()
+		? rollbackProfileInstallation(prepared, canRollbackPublishedProfile())
+		: undefined;
 	// Check installed ownership before changing markers, but restore it afterwards:
 	// changing profile identity clears manual tracking in the marker setter.
 	if (
@@ -3967,9 +4001,9 @@ export async function rollbackPreparedModelProfileActivation(
 			),
 		);
 	}
-	if (shouldRestoreInstalledOverrides) {
+	if (restoredInstallation) {
 		restore("restore installed role tracking", () =>
-			prepared.session.restoreProfileInstalledOverrideState?.(prepared.previousProfileInstalledOverrideState!),
+			prepared.session.restoreProfileInstalledOverrideState?.(restoredInstallation),
 		);
 	}
 	restore("restore canonical model variant", () =>

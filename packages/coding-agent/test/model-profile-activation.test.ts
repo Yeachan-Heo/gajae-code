@@ -2790,6 +2790,50 @@ describe("model profile activation", () => {
 		});
 	}
 
+	test.each([
+		"A then B",
+		"B then A",
+	])("cancelled profile tracking allows the next executor assignment: %s", async order => {
+		const { session, settings, registry, dispose } = controlProfileFixture();
+		const start = async (profileName: string) => {
+			const prepared = await prepareModelProfileActivation({
+				session,
+				settings,
+				modelRegistry: registry as never,
+				profileName,
+				preserveManualOverrides: true,
+			});
+			await applyPreparedModelProfileActivation(prepared, { preserveDefaultModelSelection: true });
+			return () =>
+				rollbackPreparedModelProfileActivation(prepared, {
+					preserveDefaultModelSelection: true,
+					isCurrent: () => false,
+				});
+		};
+		try {
+			const initial = session.getProfileInstalledOverrideState();
+			const cancelA = await start("profile-a");
+			const cancelB = await start("profile-b");
+			expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe("provider-c/executor");
+			if (order === "A then B") {
+				const successor = session.getProfileInstalledOverrideState();
+				await cancelA();
+				expect(session.getProfileInstalledOverrideState()).toEqual(successor);
+				await cancelB();
+			} else {
+				await cancelB();
+				await cancelA();
+			}
+			expect(settings.getOverride("task.agentModelOverrides")?.executor).toBeUndefined();
+			const restored = session.getProfileInstalledOverrideState();
+			await start("roles-only");
+			expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe("provider-b/executor");
+			expect(restored).toEqual(initial);
+		} finally {
+			await dispose();
+		}
+	});
+
 	test("restores recovered runtime bindings when selection changes during delegation sync", async () => {
 		const session = fakeSession();
 		session.setActiveModelProfile("previous-profile");
