@@ -857,7 +857,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await Bun.file(destinationFile).text()).toBe(bytes);
 	});
 
-	it("refuses a verified delete when a copied migration's prepared record cannot be read", async () => {
+	it.each(["unreadable receipt", "renamed copy"])("protects the prepared-only migration: %s", async change => {
 		const { legacyFile, legacy, id, scope } = await createMigrationSource();
 		let copy: string | undefined;
 		ManagedSessionScopeTestHooks.afterMigrationDestinationPublished = async event => {
@@ -868,11 +868,17 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(opened).toMatchObject({ kind: "error", message: "interrupted_before_publication" });
 		if (!copy) throw new Error("Missing migration copy");
 		const source = identityOf(legacyFile);
+		if (change === "renamed copy") {
+			const alias = caseVariantTranscriptPath(copy) ?? path.join(path.dirname(copy), "renamed.jsonl");
+			await fs.rename(copy, `${copy}.tmp`);
+			await fs.rename(`${copy}.tmp`, alias);
+			copy = alias;
+		}
 		const approval = captureTranscriptDeleteIdentity(copy);
 		const read = inspection.captureManagedFileNoFollow;
 		let refused = false;
 		const spy = vi.spyOn(inspection, "captureManagedFileNoFollow").mockImplementation((file, ...args) => {
-			if (file.endsWith(".prepared.json")) {
+			if (change === "unreadable receipt" && file.endsWith(".prepared.json")) {
 				refused = true;
 				throw Object.assign(new Error("receipt unavailable"), { code: "EIO" });
 			}
@@ -885,7 +891,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		} finally {
 			spy.mockRestore();
 		}
-		expect(refused).toBe(true);
+		expect(refused).toBe(change === "unreadable receipt");
 		expectNoTombstones(scope);
 		expect(identityOf(legacyFile)).toEqual(source);
 		expect(identityOf(copy)).toEqual(transcriptOnly(approval));

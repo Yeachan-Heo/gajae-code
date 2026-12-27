@@ -6249,6 +6249,7 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 	};
 	type Endpoint = {
 		path?: unknown;
+		sha256?: unknown;
 		sessionId?: unknown;
 		header?: { id?: unknown; cwd?: unknown };
 		identity?: { dev?: unknown; ino?: unknown };
@@ -6290,7 +6291,15 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 		)
 			continue;
 		const source = samePath(record.source.path, candidate.path) || sameFile(record.source);
-		const destination = samePath(record.destination.path, candidate.path) || sameFile(record.destination);
+		// Before publication the destination has no recorded inode. A v2 copy
+		// with the same scope, session and source bytes may already exist.
+		const possibleCopy =
+			verified &&
+			!record.destination.identity &&
+			candidate.provenance === "v2" &&
+			record.source.sha256 === candidate.identity.sha256;
+		const destination =
+			samePath(record.destination.path, candidate.path) || sameFile(record.destination) || possibleCopy;
 		if (source ? !verified : !destination) continue;
 		if (
 			record.source.sessionId !== candidate.sessionId ||
