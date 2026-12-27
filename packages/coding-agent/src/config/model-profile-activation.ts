@@ -175,10 +175,6 @@ type PublishedModelProfileActivationState = {
 	model: Model<Api> | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	thinkingIntentRevision: number | undefined;
-	modelRolesOverride: Readonly<Record<string, ModelSelectorValue>> | undefined;
-	agentModelOverridesOverride: Readonly<Record<string, ModelSelectorValue>> | undefined;
-	modelRoleEntryRevisions: ReadonlyMap<string, symbol>;
-	agentModelOverrideEntryRevisions: ReadonlyMap<string, symbol>;
 	defaultChainState: ConfiguredModelChainState | undefined;
 	defaultFallbackRuntimeState: DefaultFallbackRuntimeState | undefined;
 	activeModelProfile: string | undefined;
@@ -2909,6 +2905,53 @@ export function restoreConcurrentProfileOverrides(
 	return { override, entryRevisions: override === undefined ? undefined : entryRevisions };
 }
 
+type ProfileOverrideRollback = {
+	publication: PublishedOverrideSnapshot;
+	previous: Readonly<Record<string, ModelSelectorValue>> | undefined;
+	previousEntryRevisions: ReadonlyMap<string, symbol>;
+};
+
+// A newer publication may still roll back to a cancelled predecessor. Keep its undo data
+// only while that predecessor's unique replacement token is reachable, never the session.
+const cancelledProfileOverrides = new WeakMap<symbol, ProfileOverrideRollback>();
+
+function rollbackProfilePublication(
+	settings: Pick<Settings, "rollbackOverrideReplacement">,
+	path: "modelRoles" | "task.agentModelOverrides",
+	publication: PublishedOverrideSnapshot | undefined,
+	previous: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	previousEntryRevisions: ReadonlyMap<string, symbol>,
+	current: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	currentEntryRevisions: ReadonlyMap<string, symbol>,
+) {
+	if (!publication) return { override: current, entryRevisions: currentEntryRevisions };
+	let undo: ProfileOverrideRollback = { publication, previous, previousEntryRevisions };
+	for (;;) {
+		const { revision, previousReplacement, override, entryRevisions } = undo.publication;
+		const ownership = settings.rollbackOverrideReplacement(path, undo.publication);
+		const restored = restoreConcurrentProfileOverrides(
+			undo.previous,
+			override,
+			current,
+			undo.previousEntryRevisions,
+			currentEntryRevisions,
+			entryRevisions,
+			ownership,
+		);
+		if (!ownership.ownsOmissions) {
+			cancelledProfileOverrides.set(revision, undo);
+			return restored;
+		}
+		// Fold cancelled predecessors into the same write so listeners never observe a cancelled profile.
+		const predecessor = previousReplacement && cancelledProfileOverrides.get(previousReplacement);
+		if (!predecessor) return restored;
+		cancelledProfileOverrides.delete(predecessor.publication.revision);
+		undo = predecessor;
+		current = restored.override;
+		currentEntryRevisions = restored.entryRevisions ?? new Map();
+	}
+}
+
 function capturePublishedModelProfileActivationState(
 	prepared: PreparedModelProfileActivation,
 	publishedOverrides: {
@@ -2916,24 +2959,12 @@ function capturePublishedModelProfileActivationState(
 		agentModelOverrides?: PublishedOverrideSnapshot;
 	} = {},
 ): PublishedModelProfileActivationState {
-	const modelRoles = publishedOverrides.modelRoles;
-	const agentModelOverrides = publishedOverrides.agentModelOverrides;
 	return {
-		modelRolesPublication: modelRoles,
-		agentModelOverridesPublication: agentModelOverrides,
+		modelRolesPublication: publishedOverrides.modelRoles,
+		agentModelOverridesPublication: publishedOverrides.agentModelOverrides,
 		model: prepared.session.model,
 		thinkingLevel: prepared.session.thinkingLevel,
 		thinkingIntentRevision: prepared.session.getThinkingLevelMutationRevision?.(),
-		modelRolesOverride: modelRoles ? modelRoles.override : prepared.settings.getOverride("modelRoles"),
-		agentModelOverridesOverride: agentModelOverrides
-			? agentModelOverrides.override
-			: prepared.settings.getOverride("task.agentModelOverrides"),
-		modelRoleEntryRevisions: modelRoles
-			? modelRoles.entryRevisions
-			: prepared.settings.getOverrideEntryRevisions("modelRoles"),
-		agentModelOverrideEntryRevisions: agentModelOverrides
-			? agentModelOverrides.entryRevisions
-			: prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides"),
 		defaultChainState: prepared.session.getConfiguredModelChainState?.("default"),
 		defaultFallbackRuntimeState: prepared.session.getDefaultFallbackRuntimeState?.(),
 		activeModelProfile: prepared.session.getActiveModelProfile?.(),
@@ -3475,14 +3506,14 @@ export async function applyPreparedModelProfileActivation(
 		if (modelRolesChanged && identityIsCurrent()) {
 			const currentModelRoles = prepared.settings.getOverride("modelRoles");
 			const currentModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
-			const restoredModelRoles = restoreConcurrentProfileOverrides(
+			const restoredModelRoles = rollbackProfilePublication(
+				prepared.settings,
+				"modelRoles",
+				activatedModelRolesPublication,
 				prepared.previousModelRolesOverride,
-				activatedModelRolesPublication?.override,
-				currentModelRoles,
 				prepared.previousModelRoleEntryRevisions,
+				currentModelRoles,
 				currentModelRoleEntryRevisions,
-				activatedModelRolesPublication?.entryRevisions,
-				prepared.settings.rollbackOverrideReplacement("modelRoles", activatedModelRolesPublication),
 			);
 			if (
 				!overrideOwnershipMatches(
@@ -3515,17 +3546,14 @@ export async function applyPreparedModelProfileActivation(
 			const currentAgentModelOverrides = prepared.settings.getOverride("task.agentModelOverrides");
 			const currentAgentModelOverrideEntryRevisions =
 				prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
-			const restoredAgentModelOverrides = restoreConcurrentProfileOverrides(
+			const restoredAgentModelOverrides = rollbackProfilePublication(
+				prepared.settings,
+				"task.agentModelOverrides",
+				activatedAgentModelOverridesPublication,
 				prepared.previousAgentModelOverridesOverride,
-				activatedAgentModelOverridesPublication?.override,
-				currentAgentModelOverrides,
 				prepared.previousAgentModelOverrideEntryRevisions,
+				currentAgentModelOverrides,
 				currentAgentModelOverrideEntryRevisions,
-				activatedAgentModelOverridesPublication?.entryRevisions,
-				prepared.settings.rollbackOverrideReplacement(
-					"task.agentModelOverrides",
-					activatedAgentModelOverridesPublication,
-				),
 			);
 			if (
 				!overrideOwnershipMatches(
@@ -3721,14 +3749,14 @@ export async function rollbackPreparedModelProfileActivation(
 	const currentModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
 	const restoredModelRoles =
 		publishedState && canRollbackPublishedProfile()
-			? restoreConcurrentProfileOverrides(
+			? rollbackProfilePublication(
+					prepared.settings,
+					"modelRoles",
+					publishedState.modelRolesPublication,
 					prepared.previousModelRolesOverride,
-					publishedState.modelRolesOverride,
-					currentModelRolesOverride,
 					prepared.previousModelRoleEntryRevisions,
+					currentModelRolesOverride,
 					currentModelRoleEntryRevisions,
-					publishedState.modelRoleEntryRevisions,
-					prepared.settings.rollbackOverrideReplacement("modelRoles", publishedState.modelRolesPublication),
 				)
 			: publishedState === undefined && selectionIsCurrent()
 				? {
@@ -3769,17 +3797,14 @@ export async function rollbackPreparedModelProfileActivation(
 		prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
 	const restoredAgentModelOverrides =
 		publishedState && canRollbackPublishedProfile()
-			? restoreConcurrentProfileOverrides(
+			? rollbackProfilePublication(
+					prepared.settings,
+					"task.agentModelOverrides",
+					publishedState.agentModelOverridesPublication,
 					prepared.previousAgentModelOverridesOverride,
-					publishedState.agentModelOverridesOverride,
-					currentAgentModelOverridesOverride,
 					prepared.previousAgentModelOverrideEntryRevisions,
+					currentAgentModelOverridesOverride,
 					currentAgentModelOverrideEntryRevisions,
-					publishedState.agentModelOverrideEntryRevisions,
-					prepared.settings.rollbackOverrideReplacement(
-						"task.agentModelOverrides",
-						publishedState.agentModelOverridesPublication,
-					),
 				)
 			: publishedState === undefined && selectionIsCurrent()
 				? {
@@ -4049,14 +4074,14 @@ export async function applyModelProfileRuntimeBindings(
 		if (isCurrent && !isCurrent()) {
 			const currentModelRoles = prepared.settings.getOverride("modelRoles");
 			const currentModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
-			const restoredModelRoles = restoreConcurrentProfileOverrides(
+			const restoredModelRoles = rollbackProfilePublication(
+				prepared.settings,
+				"modelRoles",
+				activatedModelRolesPublication,
 				previousModelRolesOverride,
-				activatedModelRolesPublication?.override,
-				currentModelRoles,
 				previousModelRoleEntryRevisions,
+				currentModelRoles,
 				currentModelRoleEntryRevisions,
-				activatedModelRolesPublication?.entryRevisions,
-				prepared.settings.rollbackOverrideReplacement("modelRoles", activatedModelRolesPublication),
 			);
 			if (
 				!overrideOwnershipMatches(
@@ -4084,17 +4109,14 @@ export async function applyModelProfileRuntimeBindings(
 			const currentAgentModelOverrides = prepared.settings.getOverride("task.agentModelOverrides");
 			const currentAgentModelOverrideEntryRevisions =
 				prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
-			const restoredAgentModelOverrides = restoreConcurrentProfileOverrides(
+			const restoredAgentModelOverrides = rollbackProfilePublication(
+				prepared.settings,
+				"task.agentModelOverrides",
+				activatedAgentModelOverridesPublication,
 				previousAgentModelOverridesOverride,
-				activatedAgentModelOverridesPublication?.override,
-				currentAgentModelOverrides,
 				previousAgentModelOverrideEntryRevisions,
+				currentAgentModelOverrides,
 				currentAgentModelOverrideEntryRevisions,
-				activatedAgentModelOverridesPublication?.entryRevisions,
-				prepared.settings.rollbackOverrideReplacement(
-					"task.agentModelOverrides",
-					activatedAgentModelOverridesPublication,
-				),
 			);
 			if (
 				!overrideOwnershipMatches(

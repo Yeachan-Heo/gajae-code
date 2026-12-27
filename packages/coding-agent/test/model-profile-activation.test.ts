@@ -2687,8 +2687,8 @@ describe("model profile activation", () => {
 		});
 	}
 
-	for (const edit of ["none", "before B", "during B"] as const) {
-		test(`nested profile rollback restores omissions after B then A cancellation: critic edit ${edit}`, async () => {
+	for (const edit of ["none", "before B", "during B", "clear planner during B"] as const) {
+		test.each(["A then B", "B then A"] as const)(`nested profile rollback: %s, edit ${edit}`, async order => {
 			const settings = Settings.isolated();
 			const roles = settings.override("modelRoles", { plan: "provider-a/plan" });
 			const agents = settings.override("task.agentModelOverrides", { planner: "provider-a/planner" });
@@ -2745,15 +2745,36 @@ describe("model profile activation", () => {
 					await b.entered;
 					expect(settings.getOverrideReplacementRevision("modelRoles")).not.toBe(owner);
 					if (edit === "during B") editCritic();
+					if (edit === "clear planner during B") {
+						const overrides = settings.getOverride("task.agentModelOverrides");
+						expect(overrides).not.toHaveProperty("planner");
+						settings.override("task.agentModelOverrides", { ...overrides }, Symbol(), {
+							claimedKeys: ["planner"],
+						});
+					}
+					if (order === "A then B") {
+						const bOwner = settings.getOverrideReplacementRevision("modelRoles");
+						const bAgentOwner = settings.getOverrideReplacementRevision("task.agentModelOverrides");
+						await a.cancel();
+						expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(bOwner);
+						expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(bAgentOwner);
+						expect(settings.getOverride("modelRoles")).not.toHaveProperty("plan");
+						expect(settings.getOverride("task.agentModelOverrides")).not.toHaveProperty("planner");
+					}
 				} finally {
 					await b.cancel();
 				}
-				expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(owner);
-				expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(agentOwner);
-				await a.cancel();
-				const edits: Record<string, string> = edit === "none" ? {} : { critic: "provider-c/critic" };
+				if (order === "B then A") {
+					expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(owner);
+					expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(agentOwner);
+					await a.cancel();
+				}
+				const edits: Record<string, string> =
+					edit === "before B" || edit === "during B" ? { critic: "provider-c/critic" } : {};
 				expect(settings.getOverride("modelRoles")).toEqual({ ...roles.value, ...edits });
-				expect(settings.getOverride("task.agentModelOverrides")).toEqual({ ...agents.value, ...edits });
+				expect(settings.getOverride("task.agentModelOverrides")).toEqual(
+					edit === "clear planner during B" ? {} : { ...agents.value, ...edits },
+				);
 				expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(roles.revision);
 				expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(agents.revision);
 			} finally {
