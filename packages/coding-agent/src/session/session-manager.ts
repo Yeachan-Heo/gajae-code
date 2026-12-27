@@ -3808,12 +3808,13 @@ function projectSessionContext(
 			if (entry.type === "message") return entry.message.role === "user";
 			return entry.type === "custom_message";
 		};
-		const userContentSignature = (content: unknown): string | undefined => {
-			if (typeof content === "string") {
-				return JSON.stringify([{ type: "input_text", text: content }]);
-			}
+		const normalizeUserContentBlocks = (
+			content: unknown,
+		): Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> | undefined => {
+			if (typeof content === "string") return [{ type: "input_text", text: content }];
 			if (!Array.isArray(content)) return undefined;
-			const normalized: Array<Record<string, unknown>> = [];
+			const normalized: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> =
+				[];
 			for (const block of content) {
 				if (!block || typeof block !== "object") return undefined;
 				const record = block as Record<string, unknown>;
@@ -3831,7 +3832,11 @@ function projectSessionContext(
 					return undefined;
 				}
 			}
-			return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
+			return normalized.length > 0 ? normalized : undefined;
+		};
+		const userContentSignature = (content: unknown): string | undefined => {
+			const blocks = normalizeUserContentBlocks(content);
+			return blocks ? JSON.stringify(blocks) : undefined;
 		};
 		const toolResultImageKey = (content: unknown): string | undefined => {
 			if (!Array.isArray(content)) return undefined;
@@ -3870,8 +3875,16 @@ function projectSessionContext(
 				candidate && typeof candidate === "object"
 					? (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds
 					: undefined;
+			const rawTruncated =
+				candidate && typeof candidate === "object"
+					? (candidate as { truncatedRetainedUserEntryIds?: unknown }).truncatedRetainedUserEntryIds
+					: undefined;
 			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
+			const truncatedEntryIds = new Set(
+				Array.isArray(rawTruncated) ? rawTruncated.filter((id): id is string => typeof id === "string") : [],
+			);
 			const entryIds = new Set<string>();
+			const truncatedReplacementIndicesByEntryId = new Map<string, number[]>();
 			const unmatchedContentCounts = new Map<string, number>();
 			const legacyToolImageIndicesByKey = new Map<string, number[]>();
 			for (let index = 0; index < remoteReplacementHistory.length; index++) {
@@ -3881,11 +3894,22 @@ function projectSessionContext(
 				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
 				const entryId = rawEntryIds?.[index];
 				if (typeof entryId === "string") {
-					entryIds.add(entryId);
+					if (truncatedEntryIds.has(entryId)) {
+						const indices = truncatedReplacementIndicesByEntryId.get(entryId);
+						if (indices) indices.push(index);
+						else truncatedReplacementIndicesByEntryId.set(entryId, [index]);
+					} else {
+						entryIds.add(entryId);
+					}
 					continue;
 				}
+				// A provenance vector produced by current compaction marks unknown turn identity
+				// explicitly. Replay must not infer ownership or suppress a kept turn by content
+				// for those entries; legacy content matching is only for metadata-less records.
+				if (rawEntryIds !== undefined) continue;
 				// Legacy ID-less items have no turn identity; only an exact content correspondence
-				// establishes that a kept entry is already present in replacement history.
+				// establishes that a kept entry is already present in replacement history. A marker
+				// suffix alone is user-controlled and cannot establish truncation provenance.
 				const imageKey = legacyToolResultImageKey(record.content);
 				if (imageKey) {
 					const indices = legacyToolImageIndicesByKey.get(imageKey);
@@ -3896,9 +3920,15 @@ function projectSessionContext(
 				const signature = userContentSignature(record.content);
 				if (signature) unmatchedContentCounts.set(signature, (unmatchedContentCounts.get(signature) ?? 0) + 1);
 			}
-			return { entryIds, unmatchedContentCounts, legacyToolImageIndicesByKey };
+			return {
+				entryIds,
+				truncatedReplacementIndicesByEntryId,
+				unmatchedContentCounts,
+				legacyToolImageIndicesByKey,
+			};
 		})();
 		const suppressedKeptEntryIds = new Set<string>();
+		const droppedRemoteReplacementIndices = new Set<number>();
 		if (codexRetained) {
 			const keptWireUserEntries: SessionEntry[] = [];
 			let collectingKept = false;
@@ -3910,16 +3940,24 @@ function projectSessionContext(
 			for (let index = keptWireUserEntries.length - 1; index >= 0; index--) {
 				const entry = keptWireUserEntries[index];
 				if (!entry) continue;
-				if (codexRetained.entryIds.has(entry.id)) {
-					suppressedKeptEntryIds.add(entry.id);
-					continue;
-				}
 				const content =
 					entry.type === "message"
 						? (entry.message as { content?: unknown }).content
 						: entry.type === "custom_message"
 							? entry.content
 							: undefined;
+				const truncatedIndices = codexRetained.truncatedReplacementIndicesByEntryId.get(entry.id);
+				if (truncatedIndices) {
+					// The kept entry replays the full turn, so drop the shortened replacement copy
+					// instead of suppressing the full kept message.
+					for (const truncatedIndex of truncatedIndices) {
+						droppedRemoteReplacementIndices.add(truncatedIndex);
+					}
+				}
+				if (codexRetained.entryIds.has(entry.id)) {
+					suppressedKeptEntryIds.add(entry.id);
+					continue;
+				}
 				const signature = codexRetained.unmatchedContentCounts.size > 0 ? userContentSignature(content) : undefined;
 				const remaining = signature ? (codexRetained.unmatchedContentCounts.get(signature) ?? 0) : 0;
 				if (signature && remaining > 0) {
@@ -3933,7 +3971,6 @@ function projectSessionContext(
 		// tool-result entry; drop that old copy from provider history so replaying the kept
 		// tool result does not serialize the same image twice.
 		if (codexRetained && codexRetained.legacyToolImageIndicesByKey.size > 0) {
-			const legacyImageIndicesToDrop = new Set<number>();
 			let firstKeptIndex = -1;
 			for (let i = 0; i < compactionIdx; i++) {
 				if (path[i]?.id === compaction.firstKeptEntryId) {
@@ -3949,15 +3986,15 @@ function projectSessionContext(
 					if (!key) continue;
 					const indices = codexRetained.legacyToolImageIndicesByKey.get(key);
 					const matched = indices?.pop();
-					if (matched !== undefined) legacyImageIndicesToDrop.add(matched);
+					if (matched !== undefined) droppedRemoteReplacementIndices.add(matched);
 				}
 			}
-			if (legacyImageIndicesToDrop.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
-				providerPayload = {
-					...providerPayload,
-					items: providerPayload.items.filter((_, index) => !legacyImageIndicesToDrop.has(index)),
-				};
-			}
+		}
+		if (droppedRemoteReplacementIndices.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
+			providerPayload = {
+				...providerPayload,
+				items: providerPayload.items.filter((_, index) => !droppedRemoteReplacementIndices.has(index)),
+			};
 		}
 
 		// Emit summary first
