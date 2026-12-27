@@ -1625,7 +1625,9 @@ describe("provider onboarding setup core", () => {
 			},
 			compat: { supportsStore: false, maxTokensField: "max_tokens" },
 			modelOverrides: {
-				"openai/gpt-5.5": { compat: { supportsDeveloperRole: true } },
+				"openai/gpt-5.5": {
+					compat: { supportsDeveloperRole: true, maxTokensField: "max_completion_tokens" },
+				},
 				"stepfun-ai/Step-5": {
 					reasoning: true,
 					compat: {
@@ -1636,6 +1638,12 @@ describe("provider onboarding setup core", () => {
 			},
 		});
 		expect(provider.compat).toEqual({ supportsStore: false, maxTokensField: "max_tokens" });
+		expect(provider.modelOverrides?.["Qwen/Qwen4-Max"]).toEqual({
+			compat: { maxTokensField: "max_completion_tokens" },
+		});
+		expect(provider.modelOverrides?.["deepseek-ai/DeepSeek-V4.1-Flash"]).not.toMatchObject({
+			compat: { maxTokensField: "max_completion_tokens" },
+		});
 		expect(findProviderPreset("gmi")?.id).toBe("gmicloud");
 		expect(findProviderPreset("gmi-cloud")?.id).toBe("gmicloud");
 	});
@@ -1660,6 +1668,7 @@ describe("provider onboarding setup core", () => {
 						{ id: "anthropic/claude-sonnet-4.6", object: "model" },
 						{ id: "openai/gpt-5.5", object: "model" },
 						{ id: "stepfun-ai/Step-5", object: "model" },
+						{ id: "Qwen/Qwen4-Max", object: "model" },
 					],
 				});
 			}
@@ -1702,6 +1711,7 @@ describe("provider onboarding setup core", () => {
 				"anthropic/claude-sonnet-4.6",
 				"openai/gpt-5.5",
 				"stepfun-ai/Step-5",
+				"Qwen/Qwen4-Max",
 			]) {
 				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
 				expect(model.api).toBe("openai-completions");
@@ -1711,10 +1721,15 @@ describe("provider onboarding setup core", () => {
 					{ type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.txt" } },
 				]);
 				const body = requests.at(-1)!.body!;
-				expect(body).toMatchObject({ model: id, stream: true, max_tokens: 512 });
+				const usesMaxCompletionTokens = id === "openai/gpt-5.5" || id === "Qwen/Qwen4-Max";
+				expect(body).toMatchObject(
+					usesMaxCompletionTokens
+						? { model: id, stream: true, max_completion_tokens: 512 }
+						: { model: id, stream: true, max_tokens: 512 },
+				);
+				expect(body).not.toHaveProperty(usesMaxCompletionTokens ? "max_tokens" : "max_completion_tokens");
 				expect(body.tools).toMatchObject([{ type: "function", function: { name: "read" } }]);
 				const messages = body.messages as { role: string; content: unknown }[];
-				expect(body).not.toHaveProperty("max_completion_tokens");
 				expect(body).not.toHaveProperty("store");
 				if (id === "openai/gpt-5.5") {
 					expect(messages[0]?.role).toBe("developer");
