@@ -100,6 +100,37 @@ it("never adopts a foreign append after the locked writer took its terminal stat
 });
 
 for (const change of ["replacement", "ctime"] as const) {
+	it(`leaves the header source in place after ${change} before the move worker`, async () => {
+		const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-header-worker-"));
+		const move = native.renameNoReplacePathAsync;
+		let source = "";
+		let header = "";
+		let bytes: Buffer | undefined;
+		let survivor: fs.BigIntStats | undefined;
+		using _hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+			if (args[1].endsWith(".jsonl")) {
+				[source, header] = args;
+				bytes = await readFile(source);
+				const before = await stat(source, { bigint: true });
+				if (change === "replacement") await replaceWithCopy(source);
+				else {
+					await Bun.sleep(10);
+					await chmod(source, 0o400);
+					await chmod(source, 0o600);
+				}
+				survivor = await stat(source, { bigint: true });
+				if (change === "replacement") expect(survivor.ino).not.toBe(before.ino);
+				else expect(survivor.ctimeNs).not.toBe(before.ctimeNs);
+			}
+			return move(...args);
+		});
+		await expect(SessionManager.openStaged(path.join(root, "final.jsonl"))).rejects.toThrow();
+		if (!survivor || !bytes) throw new Error("Header source mutation did not run");
+		await expect(stat(header)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await readFile(source)).toEqual(bytes);
+		expect(await stat(source, { bigint: true })).toMatchObject({ ino: survivor.ino, ctimeNs: survivor.ctimeNs });
+	});
+
 	it(`checks the original staging generation inside the move worker after ${change}`, async () => {
 		const { manager, final } = await candidate(false);
 		const staged = manager.getSessionFile();

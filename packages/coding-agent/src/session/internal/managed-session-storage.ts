@@ -4767,7 +4767,12 @@ export async function publishManagedFileNoReplace(
 
 		renameAttempted = true;
 		outcome = classifyNativePublishOutcome(
-			await nativeSessionStorage().renameNoReplacePathAsync(staging, destination, !!onPublished),
+			await nativeSessionStorage().renameNoReplacePathAsync(
+				staging,
+				destination,
+				!!onPublished,
+				expectedDigest ? { ...identity(stagingIdentity, expectedDigest), size: stagingIdentity.size } : undefined,
+			),
 		);
 		if (renameFlagsUnsupported(outcome)) {
 			expectedDigest ??= createHash("sha256").update(bytes).digest("hex");
