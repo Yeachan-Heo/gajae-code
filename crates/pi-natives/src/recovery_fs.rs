@@ -139,6 +139,7 @@ static MANAGED_REPLACEMENT_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(test, target_os = "linux"))]
 #[derive(Clone, Copy)]
 enum RetainedPublishFault {
+	PassRename,
 	Rename(i32),
 	Unlink(i32),
 	ReplacementCandidateUnlink(i32),
@@ -162,6 +163,10 @@ fn take_retained_publish_fault(rename: bool) -> Option<Option<i32>> {
 	RETAINED_PUBLISH_FAULTS.with(|configured| {
 		let mut configured = configured.borrow_mut();
 		match configured.front().copied() {
+			Some(RetainedPublishFault::PassRename) if rename => {
+				configured.pop_front();
+				Some(None)
+			},
 			Some(RetainedPublishFault::Rename(code)) if rename => {
 				configured.pop_front();
 				Some(Some(code))
@@ -4729,8 +4734,11 @@ fn replace_managed_inner(
 		verify_retained_owner_only_directory(&recovery_parent)?;
 	}
 	let authorized = open_existing(root, relative_path, false)?;
-	// Unlocked: a stale writer is refused before it builds a candidate. The check
-	// that decides is repeated under the lock below.
+	// A control record fits in 44 bytes. Lock before staging so unsupported locks
+	// and stale waiters leave no in-flight candidate for a live publisher.
+	if atomic && (is_nfs(&authorized)? || !lock_managed_transcript(&authorized)?) {
+		return Err("atomic_unavailable");
+	}
 	let predecessor_matches = || {
 		mode.matches(
 			&authorized,
@@ -4810,17 +4818,16 @@ fn replace_managed_inner(
 	crate::path_identity::platform::verify_created_owner_only_file(&candidate_file)?;
 	let candidate_parent = recovery_parent;
 	let (destination_parent, destination_name) = open_parent(root, relative_path)?;
-	// The candidate is built and synced; only the re-check and the swap run under
-	// the lock, held on `authorized` until the exchange drops it after `renameat2`.
+	// Ordinary replacements acquire the lock after staging; control records
+	// already hold it. Keep `authorized` locked through `renameat2`.
 	// A managed append to this inode can neither land between the re-check and the
 	// swap, where the swap would displace it out of the live transcript, nor write
 	// the displaced inode afterwards. The link fallback releases `authorized`
 	// before its rename (see `exchange_managed_replacement`), so on a mount without
 	// rename flags the swap step itself stays unserialized.
 	let fenced = (|| {
-		let locked = lock_managed_transcript(&authorized)?;
-		if atomic && (!locked || is_nfs(&authorized)?) {
-			return Err("atomic_unavailable");
+		if !atomic {
+			lock_managed_transcript(&authorized)?;
 		}
 		if !predecessor_matches()? {
 			return Err("identity_mismatch");
@@ -5919,6 +5926,54 @@ mod tests {
 			assert!(regular_identity(&file).expect("identity") == identity);
 			assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
 		}
+	}
+
+	#[test]
+	fn atomic_control_checks_a_waited_predecessor_before_creating_a_candidate() {
+		let (temporary, root, identity) = control_fixture();
+		let path = temporary.0.join("counter");
+		let holder = File::open(&path).expect("lock predecessor");
+		assert!(lock_managed_transcript(&holder).expect("lock"));
+		let before = managed_transcript_lock_contention(&path);
+		let waiter = std::thread::spawn(move || swap_control(&root, &identity, "counter", b"0002"));
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while managed_transcript_lock_contention(&path) == before
+			&& !waiter.is_finished()
+			&& Instant::now() < deadline
+		{
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert!(managed_transcript_lock_contention(&path) > before);
+		let winner = temporary.0.join("winner");
+		write_reaper_file(&temporary.0, "winner", b"0003", 0o600);
+		fs::rename(winner, &path).expect("commit competing generation");
+		drop(holder);
+		assert_eq!(waiter.join().expect("waiter").err(), Some("hard_link"));
+		assert_eq!(fs::read(&path).expect("winner"), b"0003");
+		assert_eq!(
+			fs::read_dir(temporary.0.join(".gjc-recovery"))
+				.expect("recovery")
+				.count(),
+			0
+		);
+	}
+
+	#[test]
+	fn atomic_control_failed_completion_never_restores_the_old_counter() {
+		let (temporary, root, identity) = control_fixture();
+		set_retained_publish_faults([
+			RetainedPublishFault::PassRename,
+			RetainedPublishFault::Rename(libc::EIO),
+		]);
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("rollback_unavailable"));
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("advanced"), b"0002");
+		let reopened = temporary.root();
+		assert_eq!(
+			swap_control(&reopened, &identity, "counter", b"0003").err(),
+			Some("identity_mismatch")
+		);
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("unchanged"), b"0002");
 	}
 
 	#[test]
