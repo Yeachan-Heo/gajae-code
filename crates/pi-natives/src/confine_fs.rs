@@ -7,8 +7,9 @@
 //! descriptor is the directory identity (`"<dev>:<ino>"`) the caller pinned
 //! when the session started, then walk every
 //! component with `openat(..., O_NOFOLLOW)`. The final read or write uses
-//! descriptors from that walk, so a symlink anywhere below the root fails the
-//! operation instead of redirecting it.
+//! descriptors from that walk, so a symlinked parent component below the root
+//! fails the operation instead of redirecting it; an unlink removes a final
+//! symlink itself without following it.
 //!
 //! Errors carry a stable `confine:<reason>` prefix that the TypeScript caller
 //! maps to filesystem error codes.
@@ -42,11 +43,15 @@ pub fn confined_open_read(root: String, root_id: String, relative: String) -> Re
 
 /// Atomically replace or create `relative` beneath `root` with `data`.
 ///
-/// The bytes are staged in an exclusively created sibling temp file opened
-/// through the pinned parent descriptor, synced, and published with
-/// `renameat` against that same descriptor. An existing target keeps its
-/// mode. A symlinked, hard-linked, or non-regular target is rejected. Missing
-/// parent directories are created only when `create_parents` is set.
+/// The bytes are staged through the pinned parent descriptor, synced, and
+/// renamed into place through that same descriptor. A new file is staged
+/// beside its final name; a replacement is staged in an owner-only directory
+/// there, and keeps the target's mode, ownership, and ACL. A symlinked,
+/// hard-linked, or non-regular target is rejected. Missing parent directories
+/// are created only when `create_parents` is set. A destination that another
+/// process created or replaced while the bytes were staged is kept, and the
+/// call fails. That is checked immediately before the rename; a save that lands
+/// in between is overwritten, as with ordinary user-file writes.
 #[napi]
 pub fn confined_write_file_atomic(
 	root: String,
@@ -68,6 +73,10 @@ pub fn confined_write_file_atomic(
 
 /// Remove the file `relative` beneath `root` through the pinned parent
 /// descriptor.
+///
+/// A symlink at a parent component fails the operation. A symlink at the final
+/// component is removed itself and never followed, so its target, inside the
+/// root or not, is left untouched.
 #[napi]
 pub fn confined_unlink(root: String, root_id: String, relative: String) -> Result<()> {
 	#[cfg(unix)]
@@ -97,6 +106,11 @@ pub fn confined_mkdir_all(root: String, root_id: String, relative: String) -> Re
 }
 
 #[cfg(unix)]
+pub(crate) use unix::ReplacementTarget;
+#[cfg(all(test, unix))]
+pub(crate) use unix::set_before_write_hook;
+
+#[cfg(unix)]
 mod unix {
 	use std::{
 		ffi::CString,
@@ -109,6 +123,8 @@ mod unix {
 
 	use napi::Error;
 
+	use crate::file_acl::FileAcl;
+
 	const TEMP_CREATE_ATTEMPTS: u32 = 8;
 	const DEFAULT_FILE_MODE: libc::mode_t = 0o666;
 	const DIRECTORY_MODE: libc::mode_t = 0o777;
@@ -117,6 +133,92 @@ mod unix {
 	const TEMP_NAME_MAX: usize = 255;
 	static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+	#[cfg(test)]
+	std::thread_local! {
+		static BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
+		static BEFORE_DISCARD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
+		static BEFORE_MODE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
+			const { std::cell::RefCell::new(None) };
+		static AFTER_STAGE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int, libc::c_int)>>> =
+			const { std::cell::RefCell::new(None) };
+		static BEFORE_WRITE: std::cell::RefCell<Option<Box<dyn FnOnce(libc::c_int)>>> =
+			const { std::cell::RefCell::new(None) };
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_publish_hook(hook: Box<dyn FnOnce()>) {
+		BEFORE_PUBLISH.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_mode_hook(hook: Box<dyn FnOnce(libc::c_int)>) {
+		BEFORE_MODE.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	pub fn set_before_write_hook(hook: Box<dyn FnOnce(libc::c_int)>) {
+		BEFORE_WRITE.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	/// Called with the private directory and the staged file it now holds.
+	#[cfg(test)]
+	pub(super) fn set_after_stage_hook(hook: Box<dyn FnOnce(libc::c_int, libc::c_int)>) {
+		AFTER_STAGE.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	fn after_stage(dir: libc::c_int, fd: libc::c_int) {
+		AFTER_STAGE.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook(dir, fd);
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn before_publish() {
+		BEFORE_PUBLISH.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_discard_hook(hook: Box<dyn FnOnce()>) {
+		BEFORE_DISCARD.with(|slot| *slot.borrow_mut() = Some(hook));
+	}
+
+	#[cfg(test)]
+	fn before_discard() {
+		BEFORE_DISCARD.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn before_mode(fd: libc::c_int) {
+		BEFORE_MODE.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook(fd);
+			}
+		});
+	}
+
+	#[cfg(test)]
+	fn before_write(fd: libc::c_int) {
+		BEFORE_WRITE.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook(fd);
+			}
+		});
+	}
+
+	#[derive(Debug)]
 	pub enum ConfineError {
 		/// A component below the root is a symlink or the path is not normalized.
 		Escape,
@@ -127,6 +229,12 @@ mod unix {
 		HardLinked,
 		/// A read target has more than one hard link.
 		MultiplyLinked,
+		/// Another process put its file on the staging name of a failed creation,
+		/// and it could not be moved back; it is kept at this path.
+		Indeterminate(String),
+		/// A creation failed and its emptied staging file, named here, could not
+		/// be removed.
+		Leftover(Box<Self>, String),
 		Io(io::Error),
 	}
 
@@ -145,11 +253,20 @@ mod unix {
 			ConfineError::MultiplyLinked => "confine:multiply_linked: the file has another hard \
 			                                 link, which may lie outside the confined session root"
 				.to_owned(),
+			ConfineError::Leftover(error, name) => {
+				format!("{}; an empty staging file is left at {name} beside it", to_napi(*error).reason)
+			},
+			ConfineError::Indeterminate(kept) => format!(
+				"confine:indeterminate: the write failed, and a file another process put in its place \
+				 is kept at {kept} beside the destination"
+			),
 			ConfineError::Io(err) => {
 				let code = err.raw_os_error().unwrap_or(0);
 				let reason = match code {
 					libc::EACCES | libc::EPERM => "permission_denied",
 					libc::EROFS => "read_only",
+					// The volume cannot store the target's ACL or label.
+					libc::ENOTSUP => "unsupported",
 					_ => "io",
 				};
 				format!("confine:{reason}: {err}")
@@ -176,7 +293,7 @@ mod unix {
 	}
 
 	/// Owned descriptor closed on drop.
-	struct Fd(libc::c_int);
+	pub(super) struct Fd(pub(super) libc::c_int);
 
 	impl Fd {
 		const fn into_raw(self) -> libc::c_int {
@@ -449,13 +566,124 @@ mod unix {
 		Ok(())
 	}
 
-	fn unlink_at(dir: &Fd, name: &CString) {
-		// SAFETY: dir is live and name is NUL-terminated; cleanup is best effort.
-		unsafe { libc::unlinkat(dir.0, name.as_ptr(), 0) };
+	/// Whether `name` in `dir` is the regular file with identity `id`.
+	fn names_file(dir: &Fd, name: &CString, id: (u64, u64)) -> bool {
+		matches!(
+			lstat_at(dir, name),
+			Ok(st) if file_type(&st) == libc::S_IFREG && stat_identity(&st) == id
+		)
+	}
+
+	/// Whether `name` in `dir` is the open file `fd`.
+	fn names_open_file(dir: &Fd, name: &CString, fd: &Fd) -> bool {
+		// Read each time: writing to or emptying a file on FAT changes its number.
+		fstat(fd).is_ok_and(|stat| names_file(dir, name, stat_identity(&stat)))
+	}
+
+	/// Remove `name` from the private directory if it is the open file `staged`,
+	/// and report whether it was that file.
+	///
+	/// No system call unlinks by identity, so a name other writers use must
+	/// never be removed this way: the entry could be replaced after the check.
+	fn unlink_private(private: &PrivateDir<'_>, name: &CString, staged: &Fd) -> bool {
+		if !names_open_file(&private.dir, name, staged) {
+			return false;
+		}
+		// The target's ACL may deny deletion.
+		#[cfg(target_os = "macos")]
+		let _ = FileAcl::clear(staged.0);
+		// SAFETY: the descriptor is live and name is NUL-terminated.
+		unsafe { libc::unlinkat(private.dir.0, name.as_ptr(), 0) };
+		true
+	}
+
+	/// Rename an entry, replacing whatever the destination names.
+	fn rename_into(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
+		if unsafe { libc::renameat(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr()) } != 0 {
+			return Err(last_os_error());
+		}
+		Ok(())
+	}
+
+	/// An owner-only directory created beside a file being written.
+	///
+	/// Nobody else can look a name up in it, so a file staged there cannot be
+	/// opened before it carries its final access policy, and no other writer's
+	/// save lands on a name that is checked and then removed there. On a volume
+	/// without permissions, such as exFAT, it is only a separate name.
+	struct PrivateDir<'a> {
+		parent: &'a Fd,
+		name:   CString,
+		dir:    Fd,
+	}
+
+	impl<'a> PrivateDir<'a> {
+		fn create(parent: &'a Fd, leaf: &CString) -> Result<Self, ConfineError> {
+			for _ in 0..TEMP_CREATE_ATTEMPTS {
+				let name = temp_name(leaf)?;
+				// SAFETY: parent is live and name is NUL-terminated.
+				if unsafe { libc::mkdirat(parent.0, name.as_ptr(), 0o700) } != 0 {
+					let err = io::Error::last_os_error();
+					if err.raw_os_error() == Some(libc::EEXIST) {
+						continue;
+					}
+					return Err(classify(err));
+				}
+				let dir = match open_dir_at(parent, &name) {
+					Ok(dir) => dir,
+					Err(error) => {
+						// SAFETY: parent is live and name is NUL-terminated.
+						unsafe { libc::unlinkat(parent.0, name.as_ptr(), libc::AT_REMOVEDIR) };
+						return Err(error);
+					},
+				};
+				let private = Self { parent, dir, name };
+				// SAFETY: geteuid cannot fail.
+				if fstat(&private.dir)?.st_uid != unsafe { libc::geteuid() } {
+					return Err(ConfineError::Io(io::Error::other(
+						"the staging directory does not belong to the current user",
+					)));
+				}
+				// A macOS ACL entry inherited from the parent grants access whatever the
+				// mode says, and files created here would inherit it in turn. A descriptor
+				// opened before this does not help: each lookup checks the directory again.
+				#[cfg(target_os = "macos")]
+				FileAcl::clear(private.dir.0).map_err(ConfineError::Io)?;
+				return Ok(private);
+			}
+			Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
+		}
+
+		/// How to find the entry `name` from the parent directory.
+		fn describe(&self, name: &CString) -> String {
+			format!("{}/{}", self.name.to_string_lossy(), name.to_string_lossy())
+		}
+	}
+
+	impl Drop for PrivateDir<'_> {
+		fn drop(&mut self) {
+			// A directory that still holds a file is left in place.
+			// SAFETY: parent is live and name is NUL-terminated.
+			unsafe { libc::unlinkat(self.parent.0, self.name.as_ptr(), libc::AT_REMOVEDIR) };
+		}
+	}
+
+	struct ExistingTarget {
+		/// Held through publication: while it is open the inode cannot be freed,
+		/// so no other file can take over its number and pass for the original.
+		file: Fd,
+		stat: libc::stat,
+		acl:  FileAcl,
 	}
 
 	/// Existing target metadata, or `None` when the target does not exist.
-	fn existing_target(dir: &Fd, leaf: &CString) -> Result<Option<libc::stat>, ConfineError> {
+	fn existing_target(dir: &Fd, leaf: &CString) -> Result<Option<ExistingTarget>, ConfineError> {
 		let st = match lstat_at(dir, leaf) {
 			Ok(st) => st,
 			Err(ConfineError::NotFound) => return Ok(None),
@@ -483,23 +711,302 @@ mod unix {
 		if probe < 0 {
 			return Err(last_os_error());
 		}
-		drop(Fd(probe));
-		Ok(Some(st))
+		let probe = Fd(probe);
+		let current = fstat(&probe)?;
+		if file_type(&current) != libc::S_IFREG
+			|| current.st_dev != st.st_dev
+			|| current.st_ino != st.st_ino
+		{
+			return Err(ConfineError::Escape);
+		}
+		if current.st_nlink > 1 {
+			return Err(ConfineError::HardLinked);
+		}
+		let acl = FileAcl::capture(probe.0).map_err(ConfineError::Io)?;
+		Ok(Some(ExistingTarget { file: probe, stat: current, acl }))
 	}
 
-	fn same_target(
+	/// A Linux volume without `renameat2` flags answers `EINVAL`, an old kernel
+	/// `ENOSYS`; both mean what macOS reports as `ENOTSUP`.
+	#[cfg(target_os = "linux")]
+	fn rename_flags_error() -> ConfineError {
+		let err = io::Error::last_os_error();
+		match err.raw_os_error() {
+			Some(libc::EINVAL | libc::ENOSYS) => {
+				ConfineError::Io(io::Error::from_raw_os_error(libc::ENOTSUP))
+			},
+			_ => classify(err),
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	fn rename_noreplace(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
+		if unsafe {
+			libc::renameat2(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_NOREPLACE)
+		} != 0
+		{
+			return Err(rename_flags_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "macos")]
+	fn rename_noreplace(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		// SAFETY: both directories are live and both names are NUL-terminated.
+		if unsafe {
+			libc::renameatx_np(from_dir.0, from.as_ptr(), to_dir.0, to.as_ptr(), libc::RENAME_EXCL)
+		} != 0
+		{
+			return Err(last_os_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	fn rename_noreplace(
+		_from_dir: &Fd,
+		_from: &CString,
+		_to_dir: &Fd,
+		_to: &CString,
+	) -> Result<(), ConfineError> {
+		Err(ConfineError::Io(io::Error::new(
+			io::ErrorKind::Unsupported,
+			"conditional exclusive rename is unsupported on this platform",
+		)))
+	}
+
+	/// An existing file opened for replacement by [`Self::replace`].
+	pub struct ReplacementTarget {
+		dir:    Fd,
+		leaf:   CString,
+		target: ExistingTarget,
+	}
+
+	impl ReplacementTarget {
+		/// Open the canonical path `target`.
+		pub fn open(target: &Path) -> io::Result<Self> {
+			use std::os::fd::IntoRawFd;
+			let parent = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+			let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+			let dir = Fd(std::fs::File::open(parent)?.into_raw_fd());
+			let leaf = CString::new(name.as_bytes())?;
+			let target = existing_target(&dir, &leaf)
+				.and_then(|target| target.ok_or(ConfineError::NotFound))
+				.map_err(to_io)?;
+			Ok(Self { dir, leaf, target })
+		}
+
+		/// Replace the file's contents with `data`, as [`write_atomic`] does.
+		pub fn replace(&self, data: &[u8]) -> io::Result<()> {
+			replace_file(&self.dir, &self.leaf, &self.target, data).map_err(to_io)
+		}
+	}
+
+	fn to_io(error: ConfineError) -> io::Error {
+		match error {
+			ConfineError::Io(err) => err,
+			other => io::Error::other(to_napi(other).reason),
+		}
+	}
+
+	/// Create the file `name` in `dir`, or `None` when that name is taken.
+	fn create_file(
+		dir: &Fd,
+		name: &CString,
+		mode: libc::mode_t,
+	) -> Result<Option<Fd>, ConfineError> {
+		// SAFETY: dir is live and name is NUL-terminated. O_EXCL|O_NOFOLLOW never
+		// reuses or follows a pre-existing entry.
+		let fd = unsafe {
+			libc::openat(
+				dir.0,
+				name.as_ptr(),
+				libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+				libc::c_uint::from(mode),
+			)
+		};
+		if fd >= 0 {
+			return Ok(Some(Fd(fd)));
+		}
+		let err = io::Error::last_os_error();
+		if err.raw_os_error() == Some(libc::EEXIST) {
+			return Ok(None);
+		}
+		Err(classify(err))
+	}
+
+	fn set_mode(fd: &Fd, mode: libc::mode_t) -> Result<(), ConfineError> {
+		// SAFETY: fd is live.
+		if unsafe { libc::fchmod(fd.0, mode) } != 0 {
+			return Err(last_os_error());
+		}
+		Ok(())
+	}
+
+	/// Sync the staged file and check that its name still refers to it:
+	/// publication moves whatever that name holds.
+	fn finish_staging(dir: &Fd, name: &CString, staged: &Fd) -> Result<(), ConfineError> {
+		// SAFETY: staged is live.
+		if unsafe { libc::fsync(staged.0) } != 0 {
+			return Err(last_os_error());
+		}
+		#[cfg(test)]
+		before_publish();
+		if !names_open_file(dir, name, staged) {
+			return Err(ConfineError::Io(io::Error::other(
+				"staging entry was replaced before publication; refusing to publish a different file",
+			)));
+		}
+		Ok(())
+	}
+
+	/// Replace `target`, the entry `leaf` of `dir`, with a file holding `data`
+	/// and the target's ownership, mode, and ACL.
+	fn replace_file(
 		dir: &Fd,
 		leaf: &CString,
-		expected: Option<&libc::stat>,
-	) -> Result<bool, ConfineError> {
-		match (lstat_at(dir, leaf), expected) {
-			(Err(ConfineError::NotFound), None) => Ok(true),
-			(Ok(_), None) | (Err(ConfineError::NotFound), Some(_)) => Ok(false),
-			(Ok(current), Some(expected)) => Ok(file_type(&current) == libc::S_IFREG
-				&& current.st_dev == expected.st_dev
-				&& current.st_ino == expected.st_ino),
-			(Err(error), _) => Err(error),
+		target: &ExistingTarget,
+		data: &[u8],
+	) -> Result<(), ConfineError> {
+		let private = PrivateDir::create(dir, leaf)?;
+		let staged = create_file(&private.dir, leaf, 0o600)?
+			.ok_or_else(|| ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))?;
+		#[cfg(test)]
+		after_stage(private.dir.0, staged.0);
+		let mode = target.stat.st_mode & 0o7777;
+		let result = (|| {
+			let created = fstat(&staged)?;
+			if created.st_uid != target.stat.st_uid || created.st_gid != target.stat.st_gid {
+				// SAFETY: staged is live; ownership comes from the target being
+				// replaced. Failure fails before publication.
+				if unsafe { libc::fchown(staged.0, target.stat.st_uid, target.stat.st_gid) } != 0 {
+					return Err(last_os_error());
+				}
+			}
+			// Install the target ACL before the mode and before any payload bytes. A
+			// mode change widens the mask of an ACL inherited on Linux.
+			target.acl.apply(staged.0).map_err(ConfineError::Io)?;
+			#[cfg(test)]
+			before_mode(staged.0);
+			set_mode(&staged, mode)?;
+			let applied = fstat(&staged)?;
+			if applied.st_uid != target.stat.st_uid || applied.st_gid != target.stat.st_gid {
+				return Err(ConfineError::Io(io::Error::other(
+					"cannot preserve existing file ownership",
+				)));
+			}
+			#[cfg(test)]
+			before_write(staged.0);
+			write_all(&staged, data)?;
+			// Writing clears setuid/setgid bits on POSIX; restore the documented full
+			// mode, and the ACL whose mask a mode change can alter.
+			set_mode(&staged, mode)?;
+			target.acl.apply(staged.0).map_err(ConfineError::Io)?;
+			finish_staging(&private.dir, leaf, &staged)?;
+			if !names_open_file(dir, leaf, &target.file) {
+				return Err(ConfineError::Io(io::Error::other(
+					"destination was replaced while staging; refusing to overwrite a different file",
+				)));
+			}
+			rename_into(&private.dir, leaf, dir, leaf)
+		})();
+		if result.is_err() {
+			unlink_private(&private, leaf, &staged);
 		}
+		result
+	}
+
+	/// Remove the staged file `tmp` after a failed creation.
+	///
+	/// Another writer may have renamed its own file onto the name, so whatever
+	/// the name holds is first moved where it can be checked and removed safely,
+	/// and moved back when it is not the staged file. When it cannot be moved,
+	/// as on a full APFS volume, it is left rather than removed by name.
+	fn discard_staged(dir: &Fd, tmp: &CString, staged: &Fd) -> Result<(), ConfineError> {
+		if !names_open_file(dir, tmp, staged) {
+			return Ok(());
+		}
+		// A full volume may have no room for the directory while the bytes remain.
+		// SAFETY: staged is live and was never published.
+		unsafe { libc::ftruncate(staged.0, 0) };
+		// An inherited ACL may deny moving the file.
+		#[cfg(target_os = "macos")]
+		let _ = FileAcl::clear(staged.0);
+		let private = PrivateDir::create(dir, tmp)?;
+		#[cfg(test)]
+		before_discard();
+		rename_into(dir, tmp, &private.dir, tmp)?;
+		if unlink_private(&private, tmp, staged) {
+			return Ok(());
+		}
+		rename_if_absent(&private.dir, tmp, dir, tmp)
+			.map_err(|_| ConfineError::Indeterminate(private.describe(tmp)))
+	}
+
+	/// Rename an entry to a name that must not exist.
+	fn rename_if_absent(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		match rename_noreplace(from_dir, from, to_dir, to) {
+			Err(ConfineError::Io(err)) if err.raw_os_error() == Some(libc::ENOTSUP) => {
+				checked_rename(from_dir, from, to_dir, to)
+			},
+			result => result,
+		}
+	}
+
+	/// [`rename_if_absent`] for a volume without an exclusive rename, such as
+	/// exFAT: a file created between the check and the rename is overwritten.
+	pub(super) fn checked_rename(
+		from_dir: &Fd,
+		from: &CString,
+		to_dir: &Fd,
+		to: &CString,
+	) -> Result<(), ConfineError> {
+		match lstat_at(to_dir, to) {
+			Err(ConfineError::NotFound) => rename_into(from_dir, from, to_dir, to),
+			Err(error) => Err(error),
+			Ok(_) => Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST))),
+		}
+	}
+
+	/// Create `leaf` in `dir`, where it does not exist, with `data`.
+	///
+	/// The file is staged beside its final name, with the mode and the inherited
+	/// ACL it keeps.
+	fn create_new(dir: &Fd, leaf: &CString, data: &[u8]) -> Result<(), ConfineError> {
+		for _ in 0..TEMP_CREATE_ATTEMPTS {
+			let tmp = temp_name(leaf)?;
+			let Some(staged) = create_file(dir, &tmp, DEFAULT_FILE_MODE)? else {
+				continue;
+			};
+			let result = write_all(&staged, data)
+				.and_then(|()| finish_staging(dir, &tmp, &staged))
+				.and_then(|()| rename_if_absent(dir, &tmp, dir, leaf));
+			let Err(error) = result else {
+				return Ok(());
+			};
+			return Err(match discard_staged(dir, &tmp, &staged) {
+				Err(kept @ ConfineError::Indeterminate(_)) => kept,
+				Err(_) => ConfineError::Leftover(Box::new(error), tmp.to_string_lossy().into_owned()),
+				Ok(()) => error,
+			});
+		}
+		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
 	}
 
 	pub fn write_atomic(
@@ -511,59 +1018,706 @@ mod unix {
 	) -> Result<(), ConfineError> {
 		let (parents, leaf) = split_leaf(relative)?;
 		let dir = walk_parents(open_root(root, root_id)?, &parents, create_parents)?;
-		let existing = existing_target(&dir, &leaf)?;
-		let mode = existing
-			.as_ref()
-			.map_or(DEFAULT_FILE_MODE, |st| st.st_mode & 0o7777);
-		for _ in 0..TEMP_CREATE_ATTEMPTS {
-			let tmp = temp_name(&leaf)?;
-			// SAFETY: dir is live and tmp is NUL-terminated. O_EXCL|O_NOFOLLOW never
-			// reuses or follows a pre-existing entry.
-			let fd = unsafe {
-				libc::openat(
-					dir.0,
-					tmp.as_ptr(),
-					libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-					libc::c_uint::from(mode),
-				)
-			};
-			if fd < 0 {
-				let err = io::Error::last_os_error();
-				if err.raw_os_error() == Some(libc::EEXIST) {
-					continue;
-				}
-				return Err(classify(err));
-			}
-			let staged = Fd(fd);
-			let result = (|| {
-				write_all(&staged, data)?;
-				if existing.is_some() {
-					// SAFETY: staged is live; restores the target mode the umask masked.
-					if unsafe { libc::fchmod(staged.0, mode) } != 0 {
-						return Err(last_os_error());
-					}
-				}
-				// SAFETY: staged is live.
-				if unsafe { libc::fsync(staged.0) } != 0 {
-					return Err(last_os_error());
-				}
-				if !same_target(&dir, &leaf, existing.as_ref())? {
-					return Err(ConfineError::Io(io::Error::other(
-						"destination was replaced while staging; refusing to overwrite a different file",
-					)));
-				}
-				// SAFETY: dir is live and both names are NUL-terminated entries of it.
-				if unsafe { libc::renameat(dir.0, tmp.as_ptr(), dir.0, leaf.as_ptr()) } != 0 {
-					return Err(last_os_error());
-				}
-				Ok(())
-			})();
-			drop(staged);
-			if result.is_err() {
-				unlink_at(&dir, &tmp);
-			}
-			return result;
+		match existing_target(&dir, &leaf)? {
+			Some(target) => replace_file(&dir, &leaf, &target, data),
+			None => create_new(&dir, &leaf, data),
 		}
-		Err(ConfineError::Io(io::Error::from_raw_os_error(libc::EEXIST)))
+	}
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+	use std::{
+		fs,
+		io::Read,
+		os::unix::fs::{PermissionsExt, symlink},
+		path::{Path, PathBuf},
+	};
+
+	use super::unix::{self, to_napi};
+
+	struct Root(PathBuf);
+
+	impl Root {
+		fn new() -> Self {
+			static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+			let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let path =
+				std::env::temp_dir().join(format!("gjc-confine-fs-test-{}-{seq}", std::process::id()));
+			fs::create_dir_all(&path).expect("create test root");
+			Self(path)
+		}
+
+		fn path(&self) -> &Path {
+			&self.0
+		}
+
+		fn id(&self) -> String {
+			use std::os::unix::fs::MetadataExt;
+			let meta = fs::metadata(&self.0).expect("root metadata");
+			format!("{}:{}", meta.dev(), meta.ino())
+		}
+
+		fn str(&self) -> &str {
+			self.0.to_str().expect("utf8 test root")
+		}
+	}
+
+	impl Drop for Root {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	fn reason(err: unix::ConfineError) -> String {
+		to_napi(err).reason
+	}
+
+	#[test]
+	fn open_read_opens_regular_files_and_rejects_links_and_root_mismatch() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "confined").expect("write target");
+		let fd = unix::open_read(root.str(), &root_id, "target.txt").expect("open regular file");
+		// SAFETY: fd is an owned descriptor returned by open_read.
+		let mut file = unsafe { <fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+		let mut contents = String::new();
+		file
+			.read_to_string(&mut contents)
+			.expect("read opened file");
+		assert_eq!(contents, "confined");
+
+		let outside = std::env::temp_dir().join(format!(
+			"gjc-confine-outside-{}-{}",
+			root.path().file_name().unwrap().to_string_lossy(),
+			target.file_name().unwrap().to_string_lossy()
+		));
+		fs::write(&outside, "secret").expect("write outside file");
+		symlink(&outside, root.path().join("link.txt")).expect("create symlink");
+		let err = unix::open_read(root.str(), &root_id, "link.txt").expect_err("symlink rejection");
+		assert!(reason(err).contains("confine:escape"));
+
+		fs::hard_link(&target, root.path().join("alias.txt")).expect("create hard link");
+		let err =
+			unix::open_read(root.str(), &root_id, "alias.txt").expect_err("hard-link rejection");
+		assert!(reason(err).contains("confine:multiply_linked"));
+
+		let err = unix::open_read(root.str(), "0:0", "target.txt").expect_err("root mismatch");
+		assert!(reason(err).contains("confine:escape"));
+		let _ = fs::remove_file(&outside);
+	}
+
+	#[test]
+	fn write_atomic_preserves_mode_and_rejects_symlink_targets() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod target");
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(
+			fs::metadata(&target)
+				.expect("target metadata")
+				.permissions()
+				.mode() & 0o777,
+			0o600
+		);
+
+		let outside = root.path().join("outside.txt");
+		fs::write(&outside, "outside").expect("write outside");
+		symlink(&outside, root.path().join("link.txt")).expect("create symlink");
+		let err = unix::write_atomic(root.str(), &root_id, "link.txt", b"overwrite", false)
+			.expect_err("symlink target rejection");
+		assert!(reason(err).contains("confine:escape"));
+		assert_eq!(fs::read_to_string(&outside).expect("outside unchanged"), "outside");
+	}
+
+	#[test]
+	fn unlink_removes_a_final_symlink_itself_and_mkdir_all_rejects_symlink_ancestors() {
+		let root = Root::new();
+		let root_id = root.id();
+		let regular = root.path().join("regular.txt");
+		fs::write(&regular, "remove me").expect("write regular");
+		unix::unlink(root.str(), &root_id, "regular.txt").expect("unlink regular file");
+		assert!(!regular.exists());
+
+		let outside = std::env::temp_dir().join(format!(
+			"gjc-confine-unlink-target-{}",
+			root.path().file_name().unwrap().to_string_lossy()
+		));
+		fs::write(&outside, "outside").expect("write outside");
+		symlink(&outside, root.path().join("link.txt")).expect("create final symlink");
+		unix::unlink(root.str(), &root_id, "link.txt").expect("remove the final symlink");
+		assert!(root.path().join("link.txt").symlink_metadata().is_err());
+		assert_eq!(fs::read_to_string(&outside).expect("the link target is not followed"), "outside");
+		fs::remove_file(&outside).expect("remove outside target");
+
+		let inner = root.path().join("inner");
+		fs::create_dir(&inner).expect("create inner dir");
+		fs::write(inner.join("kept.txt"), "kept").expect("write kept");
+		symlink(&inner, root.path().join("inner-link")).expect("create dir symlink ancestor");
+		let err = unix::unlink(root.str(), &root_id, "inner-link/kept.txt")
+			.expect_err("symlink ancestor rejection");
+		assert!(reason(err).contains("confine:escape"));
+		assert!(inner.join("kept.txt").exists());
+
+		unix::mkdir_all(root.str(), &root_id, "a/b/c").expect("mkdir_all");
+		assert!(root.path().join("a/b/c").is_dir());
+		let outside_dir = root.path().join("outside-dir");
+		fs::create_dir(&outside_dir).expect("create outside dir");
+		symlink(&outside_dir, root.path().join("dir-link")).expect("create dir symlink");
+		let err = unix::mkdir_all(root.str(), &root_id, "dir-link/child")
+			.expect_err("symlink ancestor rejection");
+		assert!(reason(err).contains("confine:escape"));
+		assert!(!outside_dir.join("child").exists());
+	}
+
+	#[test]
+	fn write_atomic_refuses_replaced_staging_entry() {
+		let root = Root::new();
+		let root_id = root.id();
+		let substitute = root.path().join("substitute.txt");
+		fs::write(&substitute, "substitute").expect("write substitute");
+		let hook_root = root.path().to_path_buf();
+		let hook_substitute = substitute.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			let staging = staging_entries(&hook_root).pop().expect("staging entry");
+			fs::rename(&hook_substitute, staging).expect("replace staging entry");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("replaced staging entry must not be published");
+		assert!(reason(err).contains("staging entry was replaced"));
+		assert!(!root.path().join("target.txt").exists(), "the substitute must not be published");
+		assert_eq!(
+			staging_contents(root.path()),
+			vec!["substitute".to_owned()],
+			"the substitute is another writer's file and must not be removed"
+		);
+		for path in staging_entries(root.path()) {
+			fs::remove_file(path).expect("clear substitute");
+		}
+
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		let replacement = root.path().join("replacement.txt");
+		fs::write(&replacement, "replacement").expect("write replacement");
+		let hook_root = root.path().to_path_buf();
+		let hook_replacement = replacement.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			let staging = staging_entries(&hook_root).pop().expect("staging entry");
+			fs::rename(&hook_replacement, staging).expect("replace staging entry");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("replaced staging entry must not replace target");
+		assert!(reason(err).contains("staging entry was replaced"));
+		assert_eq!(fs::read_to_string(&target).expect("read untouched target"), "old");
+		assert_eq!(staging_contents(root.path()), vec!["replacement".to_owned()]);
+	}
+
+	/// Removes `target` and creates another file there, as a concurrent save
+	/// may. Filesystems such as ext4 give the new file the old inode number at
+	/// once unless the original is still open, so this also checks that it is.
+	fn recreate_and_assert_pinned(target: PathBuf) -> Box<dyn FnOnce()> {
+		use std::os::unix::fs::MetadataExt;
+		Box::new(move || {
+			let original = fs::metadata(&target).expect("stat target");
+			fs::remove_file(&target).expect("remove target");
+			fs::write(&target, "concurrent").expect("recreate target");
+			let pinned = (0..1024).any(|fd| {
+				// SAFETY: zero is a valid initialized representation of stat.
+				let mut st: libc::stat = unsafe { std::mem::zeroed() };
+				// SAFETY: st is writable; a closed descriptor only fails with EBADF.
+				let open = unsafe { libc::fstat(fd, &raw mut st) } == 0;
+				#[allow(clippy::unnecessary_cast, reason = "st_dev is i32 on macOS and u64 on Linux")]
+				let same = st.st_dev as u64 == original.dev() && st.st_ino as u64 == original.ino();
+				open && same
+			});
+			assert!(pinned, "the original must stay open until publication ends");
+		})
+	}
+
+	/// Staged files: beside the target, or in a private directory
+	/// there.
+	pub fn staging_entries(root: &Path) -> Vec<PathBuf> {
+		let list = |dir: &Path| -> Vec<PathBuf> {
+			fs::read_dir(dir)
+				.expect("list directory")
+				.map(|entry| entry.expect("entry").path())
+				.collect()
+		};
+		let mut entries: Vec<PathBuf> = list(root)
+			.into_iter()
+			.filter(|path| path.to_string_lossy().ends_with(".gjc-confine.tmp"))
+			.flat_map(|path| {
+				if path.is_dir() {
+					list(&path)
+				} else {
+					vec![path]
+				}
+			})
+			.collect();
+		entries.sort();
+		entries
+	}
+
+	fn staging_contents(root: &Path) -> Vec<String> {
+		staging_entries(root)
+			.iter()
+			.map(|path| fs::read_to_string(path).expect("read staging entry"))
+			.collect()
+	}
+
+	#[test]
+	fn write_atomic_refuses_concurrent_destination_replacement() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let replacement = root.path().join("replacement.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::write(&replacement, "concurrent").expect("write replacement");
+		let hook_target = target.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::rename(&replacement, &hook_target).expect("replace target concurrently");
+		}));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("concurrent replacement must fail publication");
+		assert!(reason(err).contains("replaced while staging"));
+		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+		assert!(staging_entries(root.path()).is_empty(), "the staged file is removed");
+	}
+
+	#[test]
+	fn write_atomic_keeps_a_file_recreated_at_the_target_while_staging() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		unix::set_before_publish_hook(recreate_and_assert_pinned(target.clone()));
+		let err = unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("a recreated target must fail publication");
+		assert!(reason(err).contains("replaced while staging"));
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "concurrent");
+		assert!(staging_entries(root.path()).is_empty());
+	}
+
+	#[test]
+	fn write_atomic_refuses_concurrent_creation() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let hook_target = target.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::write(&hook_target, "concurrent").expect("write concurrent creation");
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("concurrent creation must fail publication");
+		assert_eq!(fs::read_to_string(&target).expect("read concurrent target"), "concurrent");
+		assert!(staging_entries(root.path()).is_empty(), "the staged file is removed");
+	}
+
+	#[test]
+	fn write_atomic_names_a_staged_file_it_could_not_remove() {
+		// SAFETY: geteuid cannot fail. root bypasses the directory mode below.
+		if unsafe { libc::geteuid() } == 0 {
+			return;
+		}
+		let root = Root::new();
+		let root_id = root.id();
+		let hook_root = root.path().to_path_buf();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::write(hook_root.join("target.txt"), "concurrent").expect("create the target first");
+			fs::set_permissions(&hook_root, fs::Permissions::from_mode(0o500)).expect("chmod root");
+		}));
+		let message = reason(
+			unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+				.expect_err("a creation in a read-only directory fails"),
+		);
+		fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).expect("restore root");
+		let left = staging_entries(root.path()).pop().expect("staged file");
+		assert!(message.contains(&*left.file_name().unwrap().to_string_lossy()), "{message}");
+		assert_eq!(fs::read_to_string(&left).expect("read staged file"), "");
+	}
+
+	#[test]
+	fn checked_rename_moves_only_to_a_free_name() {
+		use std::os::fd::IntoRawFd;
+		let root = Root::new();
+		let dir = unix::Fd(
+			fs::File::open(root.path())
+				.expect("open root")
+				.into_raw_fd(),
+		);
+		fs::write(root.path().join("staged"), "new").expect("write staged");
+		fs::write(root.path().join("taken"), "old").expect("write taken");
+		let rename =
+			|to: &std::ffi::CStr| unix::checked_rename(&dir, &c"staged".into(), &dir, &to.into());
+		rename(c"taken").expect_err("an existing file is kept");
+		assert_eq!(fs::read_to_string(root.path().join("taken")).expect("read taken"), "old");
+		rename(c"free").expect("rename to a free name");
+		assert_eq!(fs::read_to_string(root.path().join("free")).expect("read free"), "new");
+		assert!(!root.path().join("staged").exists());
+	}
+
+	#[test]
+	fn write_atomic_preserves_special_mode_bits() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		fs::set_permissions(&target, fs::Permissions::from_mode(0o6755)).expect("chmod target");
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(
+			fs::metadata(&target)
+				.expect("target metadata")
+				.permissions()
+				.mode() & 0o7777,
+			0o6755
+		);
+	}
+
+	#[cfg(target_os = "linux")]
+	fn posix_acl_v2(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+		let mut acl = 2_u32.to_le_bytes().to_vec();
+		for &(tag, perm, id) in entries {
+			acl.extend(tag.to_le_bytes());
+			acl.extend(perm.to_le_bytes());
+			acl.extend(id.to_le_bytes());
+		}
+		acl
+	}
+
+	#[cfg(target_os = "linux")]
+	fn linux_xattr(path: &Path, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt};
+		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: path and name are NUL-terminated; null/0 is a size query.
+		let size = unsafe { libc::getxattr(path.as_ptr(), cname.as_ptr(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let err = std::io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENODATA) => Ok(None),
+				_ => Err(err),
+			};
+		}
+		let mut value = vec![0u8; usize::try_from(size).map_err(std::io::Error::other)?];
+		// SAFETY: path/name are NUL-terminated and value is writable for its size.
+		let read = unsafe {
+			libc::getxattr(path.as_ptr(), cname.as_ptr(), value.as_mut_ptr().cast(), value.len())
+		};
+		if read < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		value.truncate(read as usize);
+		Ok(Some(value))
+	}
+
+	#[cfg(target_os = "linux")]
+	fn fd_xattr(fd: libc::c_int, name: &[u8]) -> std::io::Result<Option<Vec<u8>>> {
+		use std::ffi::CString;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: fd is live, name is NUL-terminated, and null/0 is a size query.
+		let size = unsafe { libc::fgetxattr(fd, cname.as_ptr(), std::ptr::null_mut(), 0) };
+		if size < 0 {
+			let err = std::io::Error::last_os_error();
+			return match err.raw_os_error() {
+				Some(libc::ENODATA) => Ok(None),
+				_ => Err(err),
+			};
+		}
+		let mut value = vec![0u8; usize::try_from(size).map_err(std::io::Error::other)?];
+		// SAFETY: fd is live, name is NUL-terminated, and value is writable for its
+		// size.
+		let read =
+			unsafe { libc::fgetxattr(fd, cname.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+		if read < 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		value.truncate(read as usize);
+		Ok(Some(value))
+	}
+
+	#[cfg(target_os = "linux")]
+	fn set_linux_xattr(path: &Path, name: &[u8], value: &[u8]) -> std::io::Result<()> {
+		use std::{ffi::CString, os::unix::ffi::OsStrExt};
+		let path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+		let cname = CString::new(name).map_err(std::io::Error::other)?;
+		// SAFETY: path/name are NUL-terminated and value is readable for its size.
+		if unsafe {
+			libc::setxattr(path.as_ptr(), cname.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+		} != 0
+		{
+			return Err(std::io::Error::last_os_error());
+		}
+		Ok(())
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn write_atomic_preserves_named_acl_and_denied_owning_group() {
+		const ACCESS: &[u8] = b"system.posix_acl_access\0";
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		let acl = posix_acl_v2(&[
+			(0x01, 6, u32::MAX),
+			(0x02, 6, 65534),
+			(0x04, 0, u32::MAX),
+			(0x10, 6, u32::MAX),
+			(0x20, 0, u32::MAX),
+		]);
+		if set_linux_xattr(&target, ACCESS, &acl).is_err() {
+			return;
+		}
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace with ACL");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		let preserved = linux_xattr(&target, ACCESS)
+			.expect("read ACL")
+			.expect("ACL preserved");
+		assert_eq!(preserved, acl, "named ACL and denied owning-group entry must be preserved");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn write_atomic_installs_target_acl_before_staging_bytes() {
+		const ACCESS: &[u8] = b"system.posix_acl_access";
+		const DEFAULT: &[u8] = b"system.posix_acl_default";
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+
+		// The parent grants a named principal read by default; the target denies
+		// it while leaving read in the ACL mask. Without an early target ACL the
+		// staged file inherits the broader ACL through its staging directory.
+		// Entries follow the kernel's required ACL order: user_obj, named user,
+		// group_obj, mask, other.
+		let default_acl = posix_acl_v2(&[
+			(0x01, 7, u32::MAX),
+			(0x02, 4, 65534),
+			(0x04, 5, u32::MAX),
+			(0x10, 5, u32::MAX),
+			(0x20, 5, u32::MAX),
+		]);
+		let target_acl = posix_acl_v2(&[
+			(0x01, 6, u32::MAX),
+			(0x02, 0, 65534),
+			(0x04, 4, u32::MAX),
+			(0x10, 4, u32::MAX),
+			(0x20, 4, u32::MAX),
+		]);
+		if set_linux_xattr(root.path(), DEFAULT, &default_acl).is_err()
+			|| set_linux_xattr(&target, ACCESS, &target_acl).is_err()
+		{
+			return;
+		}
+
+		let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+		let (before_mode, before_write) = (calls.clone(), calls.clone());
+		let expected = target_acl.clone();
+		unix::set_before_mode_hook(Box::new(move |fd| {
+			before_mode.set(before_mode.get() + 1);
+			assert_eq!(
+				fd_xattr(fd, ACCESS).expect("read staged ACL"),
+				Some(expected),
+				"a mode change on the inherited ACL would widen its mask; the target ACL must come \
+				 first"
+			);
+		}));
+		let expected = target_acl.clone();
+		unix::set_before_write_hook(Box::new(move |fd| {
+			before_write.set(before_write.get() + 1);
+			assert_eq!(
+				fd_xattr(fd, ACCESS).expect("read staged ACL"),
+				Some(expected),
+				"the target ACL must be installed before any staged bytes exist"
+			);
+			// SAFETY: zero is a valid initialized representation of stat.
+			let mut staged: libc::stat = unsafe { std::mem::zeroed() };
+			// SAFETY: fd is live and staged is writable for its full size.
+			assert_eq!(unsafe { libc::fstat(fd, &raw mut staged) }, 0);
+			assert_eq!(staged.st_size, 0, "no payload may be staged before the ACL is applied");
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace with inherited default ACL");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(linux_xattr(&target, ACCESS).expect("read ACL"), Some(target_acl));
+		assert_eq!(calls.get(), 2, "both hooks must run");
+	}
+
+	/// Number of entries in the extended ACL of `fd`.
+	#[cfg(target_os = "macos")]
+	fn macos_acl_entries(fd: libc::c_int) -> usize {
+		unsafe extern "C" {
+			fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+			fn acl_get_entry(
+				acl: *mut libc::c_void,
+				entry_id: libc::c_int,
+				entry: *mut *mut libc::c_void,
+			) -> libc::c_int;
+			fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+		}
+		const ACL_FIRST_ENTRY: libc::c_int = 0;
+		const ACL_NEXT_ENTRY: libc::c_int = -1;
+		// SAFETY: fd is live; a non-null result is an owned ACL freed below.
+		let acl = unsafe { acl_get_fd(fd) };
+		if acl.is_null() {
+			return 0;
+		}
+		let mut entry = std::ptr::null_mut();
+		let mut count = 0;
+		// SAFETY: acl is live and entry is writable.
+		while unsafe {
+			acl_get_entry(
+				acl,
+				if count == 0 {
+					ACL_FIRST_ENTRY
+				} else {
+					ACL_NEXT_ENTRY
+				},
+				&raw mut entry,
+			)
+		} == 0
+		{
+			count += 1;
+		}
+		// SAFETY: acl is the allocation returned by acl_get_fd.
+		unsafe { acl_free(acl) };
+		count
+	}
+
+	#[test]
+	fn write_atomic_discards_nothing_but_its_own_staged_file() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		let foreign = root.path().join("foreign.txt");
+		fs::write(&foreign, "foreign").expect("write foreign file");
+		let hook_target = target.clone();
+		unix::set_before_publish_hook(Box::new(move || {
+			fs::write(&hook_target, "concurrent").expect("create the target first");
+		}));
+		let hook_root = root.path().to_path_buf();
+		unix::set_before_discard_hook(Box::new(move || {
+			// The identity check has passed; removal by name would delete this file.
+			let staging = staging_entries(&hook_root).pop().expect("staging entry");
+			fs::rename(&foreign, staging).expect("replace staging entry");
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("concurrent creation must fail publication");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "concurrent");
+		assert_eq!(staging_contents(root.path()), vec!["foreign".to_owned()]);
+		assert_eq!(fs::read_dir(root.path()).expect("list root").count(), 2, "no directory is left");
+	}
+
+	#[test]
+	fn write_atomic_leaves_nothing_beside_the_target() {
+		let root = Root::new();
+		let root_id = root.id();
+		let long_name = "n".repeat(255);
+		for name in ["target.txt", long_name.as_str()] {
+			for data in ["created", "replaced"] {
+				unix::write_atomic(root.str(), &root_id, name, data.as_bytes(), false).expect("write");
+				assert_eq!(fs::read_to_string(root.path().join(name)).expect("read"), data);
+			}
+		}
+		assert_eq!(fs::read_dir(root.path()).expect("list root").count(), 2);
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn write_atomic_failure_leaves_nothing_when_an_acl_denies_deletion() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		let denied = std::process::Command::new("/bin/chmod")
+			.args(["+a", "everyone deny delete"])
+			.arg(&target)
+			.status()
+			.expect("run chmod");
+		assert!(denied.success());
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect_err("a file that must not be deleted is not replaced");
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "old");
+		assert_eq!(fs::read_dir(root.path()).expect("list root").count(), 1);
+		let _ = std::process::Command::new("/bin/chmod")
+			.arg("-N")
+			.arg(&target)
+			.status();
+	}
+
+	/// A reader that opens the staged file before the target's ACL is on it
+	/// keeps a descriptor to the bytes written later, so no grant may ever be
+	/// there.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn write_atomic_stages_where_no_inherited_acl_applies() {
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		allow_everyone(root.path(), "read,search,list,file_inherit,directory_inherit");
+		let checked = std::rc::Rc::new(std::cell::Cell::new(false));
+		let hook_checked = checked.clone();
+		let hook_root = root.path().to_path_buf();
+		unix::set_after_stage_hook(Box::new(move |dir, fd| {
+			assert_eq!(macos_acl_entries(dir), 0, "the private directory must grant nobody access");
+			let staging = staging_entries(&hook_root).pop().expect("staged file");
+			let private = fs::metadata(staging.parent().unwrap()).expect("private directory");
+			assert_eq!(private.permissions().mode() & 0o777, 0o700);
+			assert_eq!(macos_acl_entries(fd), 0, "the staged file must be created without a grant");
+			hook_checked.set(true);
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false)
+			.expect("atomic replace under an inheriting parent");
+		assert!(checked.get());
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		// A new file has no policy of its own and keeps what the parent hands down.
+		unix::write_atomic(root.str(), &root_id, "created.txt", b"new", false).expect("create");
+		let created = fs::File::open(root.path().join("created.txt")).expect("open created");
+		assert!(macos_acl_entries(std::os::fd::AsRawFd::as_raw_fd(&created)) > 0);
+	}
+
+	#[cfg(target_os = "macos")]
+	fn allow_everyone(path: &Path, rights: &str) {
+		let granted = std::process::Command::new("/bin/chmod")
+			.args(["+a", &format!("everyone allow {rights}")])
+			.arg(path)
+			.status()
+			.expect("run chmod");
+		assert!(granted.success(), "the temp volume must support ACLs");
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn write_atomic_installs_target_acl_before_mode_and_bytes_on_macos() {
+		use std::os::fd::AsRawFd;
+		let root = Root::new();
+		let root_id = root.id();
+		let target = root.path().join("target.txt");
+		fs::write(&target, "old").expect("write target");
+		allow_everyone(&target, "read");
+		let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+		let (before_mode, before_write) = (calls.clone(), calls.clone());
+		unix::set_before_mode_hook(Box::new(move |fd| {
+			assert_eq!(macos_acl_entries(fd), 1, "the target ACL must come before the mode");
+			before_mode.set(before_mode.get() + 1);
+		}));
+		unix::set_before_write_hook(Box::new(move |fd| {
+			assert_eq!(macos_acl_entries(fd), 1, "the target ACL must come before the bytes");
+			before_write.set(before_write.get() + 1);
+		}));
+		unix::write_atomic(root.str(), &root_id, "target.txt", b"new", false).expect("replace");
+		assert_eq!(calls.get(), 2);
+		assert_eq!(fs::read_to_string(&target).expect("read target"), "new");
+		assert_eq!(macos_acl_entries(fs::File::open(&target).expect("open target").as_raw_fd()), 1);
 	}
 }
