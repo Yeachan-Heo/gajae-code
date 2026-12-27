@@ -21,6 +21,27 @@ test("CLI login uses the storage provider's models.yml destination and rejects i
 	}
 });
 
+test("CLI Kiro login resolves the OAuth region endpoint instead of the bundled API host", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "gjc-cli-kiro-"));
+	const saved = {
+		KIRO_REGION: process.env.KIRO_REGION,
+		KIRO_API_REGION: process.env.KIRO_API_REGION,
+		KIRO_BASE_URL: process.env.KIRO_BASE_URL,
+	};
+	delete process.env.KIRO_BASE_URL;
+	process.env.KIRO_REGION = "ap-northeast-1";
+	process.env.KIRO_API_REGION = "eu-west-3";
+	try {
+		expect(getCredentialBaseUrl("kiro", dir)).toBe("https://codewhisperer.ap-northeast-1.amazonaws.com/");
+	} finally {
+		for (const [name, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 test.each([
 	["", "https://chatgpt.com/backend-api"],
 	["https://proxy.example/custom", "https://proxy.example/custom"],

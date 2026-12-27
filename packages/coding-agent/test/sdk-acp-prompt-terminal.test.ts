@@ -2591,6 +2591,42 @@ test("ACP keeps generic correlated agent_failed additive until authoritative age
 		fixture.sendStopped("end_turn");
 		expect(await bounded(pending, "authoritative agent_end settlement")).toEqual({ stopReason: "end_turn" });
 		await waitFor(() => fixture.updates.length > updatesBefore, "post-settlement failure diagnostic update");
+		expect(
+			fixture.updates.some(
+				update => (update.update as { _meta?: { gjcAgentFailed?: boolean } })._meta?.gjcAgentFailed === true,
+			),
+		).toBe(true);
+		expect(
+			fixture.updates.some(
+				update => (update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed === true,
+			),
+		).toBe(false);
+	} finally {
+		fixture.dispose();
+	}
+});
+
+test("ACP emits gjcTurnFailed only from a validated terminal failed outcome", async () => {
+	const fixture = await createFixture();
+	try {
+		const pending = prompt(fixture, "terminal failure status");
+		await bounded(fixture.promptDelivered, "prompt delivery");
+		fixture.sendDiagnostic();
+		fixture.sendFailed("prompt_failed");
+		await expect(bounded(pending, "terminal failure settlement")).rejects.toMatchObject({ code: "prompt_failed" });
+		await waitFor(
+			() =>
+				fixture.updates.some(
+					update => (update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed === true,
+				),
+			"terminal turn-failed status",
+		);
+		const failedDiagnostics = fixture.updates.filter(
+			update => (update.update as { _meta?: { gjcAgentFailed?: boolean } })._meta?.gjcAgentFailed === true,
+		);
+		expect(failedDiagnostics.length).toBeGreaterThan(0);
+		for (const update of failedDiagnostics)
+			expect((update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed).toBeUndefined();
 	} finally {
 		fixture.dispose();
 	}
@@ -3109,6 +3145,41 @@ test("ACP failure settlement cannot publish stale phase state over a replacement
 		);
 	} finally {
 		fixture.releaseIdleUpdate();
+		fixture.dispose();
+	}
+});
+
+test("ACP failed-turn metadata does not leak onto a settled successor turn", async () => {
+	const fixture = await createFixture({ blockIdleUpdate: true, blockWorkingReconciliation: true });
+	try {
+		const failed = prompt(fixture, "failed turn with blocked idle metadata");
+		await bounded(fixture.promptDelivered, "first prompt delivery");
+		fixture.sendFailed("prompt_failed");
+		await expect(bounded(failed, "failed prompt settlement")).rejects.toMatchObject({ code: "prompt_failed" });
+		await bounded(fixture.idleUpdateEntered, "blocked failed idle publication");
+		const idleBefore = idlePhaseUpdates(fixture.updates);
+		const turnFailedIdleUpdates = (): number =>
+			fixture.updates.filter(
+				update =>
+					update.update.sessionUpdate === "session_info_update" &&
+					(update.update as { _meta?: { gjcPhase?: string } })._meta?.gjcPhase === "idle" &&
+					(update.update as { _meta?: { gjcTurnFailed?: boolean } })._meta?.gjcTurnFailed === true,
+			).length;
+
+		const { pending: successor } = await promptWhenDelivered(fixture, "successor after failed turn", 2);
+		fixture.releaseIdleUpdate();
+		await bounded(fixture.workingUpdateEntered, "blocked successor working publication");
+		fixture.sendStopped("end_turn");
+		expect(await bounded(successor, "successor settlement")).toEqual({ stopReason: "end_turn" });
+		fixture.releaseWorkingUpdate();
+		await waitFor(
+			() => idlePhaseUpdates(fixture.updates) >= idleBefore + 3,
+			"successor phase and end-of-turn idle updates",
+		);
+		expect(turnFailedIdleUpdates()).toBe(1);
+	} finally {
+		fixture.releaseIdleUpdate();
+		fixture.releaseWorkingUpdate();
 		fixture.dispose();
 	}
 });
@@ -4799,6 +4870,19 @@ test("ACP changed connection during recovery fails uncertain and reattaches the 
 // #4356: a reattach after transport loss resumes the session with the MCP servers the client
 // declared, not none, and a reattach that fails is reported to the client.
 const DECLARED_MCP_SERVERS = [{ name: "docs", command: process.execPath, args: ["--version"], env: [] }];
+
+for (const code of ["host_unreachable", "dns_failure", "network_timeout", "connection_reset"] as const) {
+	test(`ACP treats reconnect-exhausted typed transport failure as recoverable (${code})`, async () => {
+		const fixture = await createRecoveryFixture("accepted");
+		try {
+			fixture.notify(code);
+			await waitFor(() => fixture.resumeInputs.length === 1, `session.resume after ${code}`);
+			expect(fixture.resumeInputs).toHaveLength(1);
+		} finally {
+			fixture.dispose();
+		}
+	});
+}
 
 test("ACP resumes with the declared MCP servers after transport loss (#4356)", async () => {
 	const fixture = await createRecoveryFixture("accepted", undefined, { mcpServers: DECLARED_MCP_SERVERS });
