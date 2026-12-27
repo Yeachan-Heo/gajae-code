@@ -3059,32 +3059,20 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			const signedDev = -1n;
 			const signedPath = (target: unknown): boolean => {
 				const base = path.basename(String(target));
-				return (
-					base.startsWith(".gjc-replace-cleanup-") || base.startsWith(".gjc-receipt-remove-")
-				);
+				return base.startsWith(".gjc-replace-cleanup-") || base.startsWith(".gjc-receipt-remove-");
 			};
 			const signed = (stat: fs.BigIntStats): fs.BigIntStats =>
 				Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: signedDev }) as fs.BigIntStats;
-			vi.spyOn(fs, "openSync").mockImplementation(((
-				target: fs.PathLike,
-				flags: fs.OpenMode,
-				mode?: fs.Mode,
-			) => {
+			vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
 				const descriptor = rawOpen(target, flags, mode);
 				descriptors.set(descriptor, path.resolve(String(target)));
 				return descriptor;
 			}) as typeof fs.openSync);
-			vi.spyOn(fs, "lstatSync").mockImplementation(((
-				target: fs.PathLike,
-				options?: fs.StatSyncOptions,
-			) => {
+			vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
 				const stat = rawLstat(target, options) as fs.BigIntStats;
 				return typeof stat.dev === "bigint" && signedPath(target) ? signed(stat) : stat;
 			}) as typeof fs.lstatSync);
-			vi.spyOn(fs, "fstatSync").mockImplementation(((
-				descriptor: number,
-				options?: fs.StatSyncOptions,
-			) => {
+			vi.spyOn(fs, "fstatSync").mockImplementation(((descriptor: number, options?: fs.StatSyncOptions) => {
 				if (!raced && receipt && descriptors.get(descriptor) === path.resolve(receipt)) {
 					receiptFstatCount += 1;
 					if (receiptFstatCount === 2) {
@@ -3094,9 +3082,7 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 					}
 				}
 				const stat = rawFstat(descriptor, options) as fs.BigIntStats;
-				return typeof stat.dev === "bigint" && signedPath(descriptors.get(descriptor) ?? "")
-					? signed(stat)
-					: stat;
+				return typeof stat.dev === "bigint" && signedPath(descriptors.get(descriptor) ?? "") ? signed(stat) : stat;
 			}) as typeof fs.fstatSync);
 			try {
 				const file = path.join(root, "session.jsonl");
