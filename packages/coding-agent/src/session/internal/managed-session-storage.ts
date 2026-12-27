@@ -4761,8 +4761,8 @@ export async function publishManagedFileNoReplace(
 		await handle.sync();
 		secureFileDescriptor(staging, handle.fd, "verify");
 		stagingIdentity = await handle.stat({ bigint: true });
-		if (onPublished) {
-			// Strict rename opens the exact source with FILE_SHARE_READ on Windows, excluding writers.
+		if (onPublished && process.platform === "win32") {
+			// FILE_SHARE_READ excludes the writer. POSIX keeps its descriptor for security verification.
 			await handle.close();
 			handle = undefined;
 		}
@@ -4829,7 +4829,7 @@ export async function publishManagedFileNoReplace(
 			secureFileDescriptor(destination, handle.fd, "verify");
 			await handle.close();
 			handle = undefined;
-		} else if (onPublished) {
+		} else if (onPublished && process.platform === "win32") {
 			verifyExistingManagedPathSecurity(destination, "file", stagingIdentity);
 		}
 		assertManagedDirectoryRoot(receiptParent);

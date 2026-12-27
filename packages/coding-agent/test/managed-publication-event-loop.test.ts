@@ -114,7 +114,7 @@ describe("async native no-replace publication boundary (issue #4394)", () => {
 		});
 	});
 
-	it("closes the staging writer before strict rename and delivers the published identity", async () => {
+	it("closes the Windows writer but retains the POSIX security descriptor through strict rename", async () => {
 		await withTempDir("gjc-strict-writer-", async dir => {
 			const destination = path.join(dir, "session.jsonl");
 			const open = fsp.open;
@@ -126,7 +126,8 @@ describe("async native no-replace publication boundary (issue #4394)", () => {
 				return handle;
 			});
 			const renamed = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation((...args) => {
-				expect(writer?.fd).toBe(-1);
+				if (process.platform === "win32") expect(writer?.fd).toBe(-1);
+				else expect(writer?.fd).toBeGreaterThanOrEqual(0);
 				expect(args[2]).toBe(true);
 				expect(args[3]?.size).toBe(3n);
 				return rename(...args);
@@ -137,6 +138,7 @@ describe("async native no-replace publication boundary (issue #4394)", () => {
 					receipts.push(id.ino);
 				});
 				expect(renamed).toHaveBeenCalledTimes(1);
+				expect(writer?.fd).toBe(-1);
 				expect(receipts).toEqual([canonicalFileId((await fsp.stat(destination, { bigint: true })).ino)]);
 				expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
 			} finally {
