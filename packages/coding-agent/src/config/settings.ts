@@ -1106,11 +1106,17 @@ export class Settings implements NotificationSettingsReader {
 	#nextGeneration = 0;
 	/** Runtime intent is separate from durable-path CAS ownership. */
 	#runtimeGeneration = 0;
-	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol; replacement: symbol | undefined }>();
+	#overrideRevisions = new Map<
+		SettingPath,
+		{
+			generation: number;
+			token: symbol;
+			replacement: symbol | undefined;
+			/** Copy-on-write so a tentative config reload cannot mutate its own rollback snapshot. */
+			removedKeys?: ReadonlySet<string>;
+		}
+	>();
 	#overrideEntryRevisions = new Map<SettingPath, Map<string, symbol>>();
-	// A profile may omit an entry that a later single-role edit explicitly clears.
-	// Its replacement token lives only as long as the publication or a pending rollback.
-	#removedOverrideKeys = new WeakMap<symbol, Set<string>>();
 	#pathRevisions = new Map<string, number>();
 	#pendingDurableReservations = new Map<string, DurableBatchRevision>();
 	#nextRevision = 0;
@@ -2313,6 +2319,7 @@ export class Settings implements NotificationSettingsReader {
 	): {
 		revision: symbol;
 		previousReplacement: symbol | undefined;
+		previousRemovedKeys?: ReadonlySet<string>;
 		value: SettingValue<P>;
 		entryRevisions: ReadonlyMap<string, symbol>;
 	} {
@@ -2333,25 +2340,32 @@ export class Settings implements NotificationSettingsReader {
 			}
 		}
 		this.#overrideEntryRevisions.set(path, nextEntries);
-		const previousReplacement = this.#overrideRevisions.get(path)?.replacement;
+		const prior = this.#overrideRevisions.get(path);
+		const previousReplacement = prior?.replacement;
 		const replacement = claimed === undefined || options?.claimOmissions ? revision : previousReplacement;
+		let removedKeys = claimed ? prior?.removedKeys : undefined;
 		if (options?.claimOmissions) {
-			this.#removedOverrideKeys.set(revision, new Set());
-		} else if (claimed && replacement && !options?.entryRevisions) {
-			const removed = this.#removedOverrideKeys.get(replacement);
-			if (removed) {
-				for (const key of claimed) {
-					if (nextEntries.has(key)) removed.delete(key);
-					else removed.add(key);
-				}
+			removedKeys = new Set<string>();
+		} else if (claimed && removedKeys && !options?.entryRevisions) {
+			const updated = new Set(removedKeys);
+			for (const key of claimed) {
+				if (nextEntries.has(key)) updated.delete(key);
+				else updated.add(key);
 			}
+			removedKeys = updated;
 		}
-		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision, replacement });
+		this.#overrideRevisions.set(path, {
+			generation: ++this.#runtimeGeneration,
+			token: revision,
+			replacement,
+			removedKeys,
+		});
 		setByPath(this.#overrides, path.split("."), clonedValue);
 		this.#rebuildMerged();
 		const publication = {
 			revision,
 			previousReplacement,
+			previousRemovedKeys: prior?.removedKeys,
 			value: structuredClone(clonedValue),
 			entryRevisions: new Map(nextEntries),
 		};
@@ -2377,17 +2391,19 @@ export class Settings implements NotificationSettingsReader {
 	/** Return omission ownership even when the restored map needs no write. */
 	rollbackOverrideReplacement(
 		path: SettingPath,
-		publication: { revision: symbol; previousReplacement: symbol | undefined } | undefined,
+		publication:
+			| { revision: symbol; previousReplacement: symbol | undefined; previousRemovedKeys?: ReadonlySet<string> }
+			| undefined,
 	): { ownsOmissions: boolean; removedKeys?: ReadonlySet<string> } {
 		const current = this.#overrideRevisions.get(path);
 		if (!current || !publication || current.replacement !== publication.revision) return { ownsOmissions: false };
-		const removedKeys = this.#removedOverrideKeys.get(publication.revision);
-		const previous = publication.previousReplacement;
-		const inherited = previous && this.#removedOverrideKeys.get(previous);
-		if (inherited && removedKeys) {
-			for (const key of removedKeys) inherited.add(key);
-		}
-		this.#overrideRevisions.set(path, { ...current, replacement: previous });
+		const { removedKeys } = current;
+		const inherited = publication.previousRemovedKeys;
+		this.#overrideRevisions.set(path, {
+			...current,
+			replacement: publication.previousReplacement,
+			removedKeys: inherited && removedKeys?.size ? new Set([...inherited, ...removedKeys]) : inherited,
+		});
 		return { ownsOmissions: true, removedKeys };
 	}
 
@@ -2429,8 +2445,13 @@ export class Settings implements NotificationSettingsReader {
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
 		const token = Symbol();
-		const replacement = options?.preserveReplacement ? this.getOverrideReplacementRevision(path) : token;
-		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token, replacement });
+		const prior = options?.preserveReplacement ? this.#overrideRevisions.get(path) : undefined;
+		this.#overrideRevisions.set(path, {
+			generation: ++this.#runtimeGeneration,
+			token,
+			replacement: options?.preserveReplacement ? prior?.replacement : token,
+			removedKeys: prior?.removedKeys,
+		});
 		this.#overrideEntryRevisions.delete(path);
 		if (!this.hasOverride(path)) return;
 		deleteByPath(this.#overrides, path.split("."));

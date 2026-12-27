@@ -166,6 +166,7 @@ type PublishedOverrideSnapshot = {
 	override: Readonly<Record<string, ModelSelectorValue>> | undefined;
 	revision: symbol;
 	previousReplacement: symbol | undefined;
+	previousRemovedKeys?: ReadonlySet<string>;
 	entryRevisions: ReadonlyMap<string, symbol>;
 };
 
@@ -2786,6 +2787,7 @@ function sameSerializedValue(left: unknown, right: unknown): boolean {
 function snapshotOverridePublication(publication: {
 	revision: symbol;
 	previousReplacement: symbol | undefined;
+	previousRemovedKeys?: ReadonlySet<string>;
 	value: unknown;
 	entryRevisions: ReadonlyMap<string, symbol>;
 }): PublishedOverrideSnapshot {
@@ -2793,6 +2795,7 @@ function snapshotOverridePublication(publication: {
 		override: publication.value as Readonly<Record<string, ModelSelectorValue>> | undefined,
 		revision: publication.revision,
 		previousReplacement: publication.previousReplacement,
+		previousRemovedKeys: publication.previousRemovedKeys,
 		entryRevisions: publication.entryRevisions,
 	};
 }
