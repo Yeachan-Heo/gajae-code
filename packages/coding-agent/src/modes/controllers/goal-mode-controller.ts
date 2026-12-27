@@ -342,8 +342,10 @@ export class GoalModeController {
 		const cwd = this.ctx.sessionManager.getCwd();
 		const recoveryHydration = options?.recoveryHydration === true;
 		const savedGoal = normalizeGoal(sessionContext.modeData?.goal) ?? undefined;
+		const goalOwnerBeforeCancellationCheck = this.#goalOwnerId(session);
 		const cancelled = await session.isGoalRunCancelled({ goal: savedGoal });
 		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		if (this.#goalOwnerId(session) !== goalOwnerBeforeCancellationCheck) return false;
 		if (cancelled) {
 			this.cancelContinuation();
 			if (sessionContext.mode !== "goal" && sessionContext.mode !== "goal_paused") return false;
@@ -472,6 +474,10 @@ export class GoalModeController {
 	#hasReplacementGoal(session: AgentSession, restorationGoalId: string): boolean {
 		const current = session.getGoalModeState()?.goal;
 		return current !== undefined && current.id !== restorationGoalId;
+	}
+
+	#goalOwnerId(session: AgentSession): string | undefined {
+		return session.getGoalModeState()?.goal?.id;
 	}
 
 	async #restoreStillValid(session: AgentSession, sessionId: string, cwd: string, goalId: string): Promise<boolean> {
