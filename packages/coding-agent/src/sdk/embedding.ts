@@ -357,8 +357,8 @@ function projectHistory(
 	// v1 transcripts have no stable entry ids: migration would mint fresh ids on every read.
 	if (header.version === undefined || header.version < 2) return undefined;
 	for (const entry of entries) {
-		if (entry.type !== "message") continue;
-		if (!isValidTranscriptMessage(entry.message)) return undefined;
+		if (entry.type === "message" && !isValidTranscriptMessage(entry.message)) return undefined;
+		if (entry.type === "custom_message" && !isUserContent(entry.content)) return undefined;
 	}
 	const sessionEntries = validatedSessionEntries(entries);
 	if (!sessionEntries) return undefined;

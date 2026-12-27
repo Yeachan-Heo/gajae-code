@@ -163,7 +163,6 @@ test("has nothing to show for a message that is not a valid built-in AgentMessag
 			content: [null],
 			timestamp: 1,
 		},
-		{ role: "assistant", content: [{ type: "toolCall", id: "call", name: "bash" }], timestamp: 1 },
 		{ role: "user", content: "missing timestamp" },
 	];
 	for (const [index, message] of messages.entries()) {
@@ -174,9 +173,39 @@ test("has nothing to show for a message that is not a valid built-in AgentMessag
 	}
 });
 
-test("keeps valid built-in messages and app extension roles", async () => {
+test("validates every custom_message block before returning history", async () => {
+	const { file, second } = await transcript();
+	const prefix = await Bun.file(file).text();
+	const entry = {
+		type: "custom_message",
+		id: "note",
+		parentId: second,
+		timestamp: "2026-01-01T00:00:00Z",
+		customType: "note",
+		display: true,
+	};
+	const blocks = [
+		{ type: "text", text: "note" },
+		{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" },
+	];
+	for (const content of ["note", blocks]) {
+		await Bun.write(file, `${prefix}\n${JSON.stringify({ ...entry, content })}\n`);
+		expect((await readEmbeddedTranscriptHistory(file))?.messages.at(-1)).toMatchObject({ role: "custom", content });
+	}
+	await Bun.write(file, `${prefix}\n${JSON.stringify({ ...entry, content: [null] })}\n`);
+	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+});
+
+test("keeps valid built-in messages and app extension roles but rejects a malformed assistant block", async () => {
 	const { directory } = await transcript();
 	const header = { type: "session", version: 5, id: "valid-messages", timestamp: "0", cwd: directory };
+	const toolCall = { type: "toolCall", id: "call", name: "bash" };
+	const assistantContent: unknown[] = [
+		{ type: "text", text: "hi" },
+		{ type: "thinking", thinking: "why" },
+		{ type: "redactedThinking", data: "redacted" },
+		{ ...toolCall, arguments: { command: "ls" } },
+	];
 	const messages = [
 		{ role: "user", content: "hello", timestamp: 1 },
 		{ role: "developer", content: [{ type: "text", text: "dev" }], timestamp: 1 },
@@ -194,12 +223,7 @@ test("keeps valid built-in messages and app extension roles", async () => {
 				totalTokens: 3,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
-			content: [
-				{ type: "text", text: "hi" },
-				{ type: "thinking", thinking: "why" },
-				{ type: "redactedThinking", data: "redacted" },
-				{ type: "toolCall", id: "call", name: "bash", arguments: { command: "ls" } },
-			],
+			content: assistantContent,
 			timestamp: 1,
 		},
 		{
@@ -227,6 +251,10 @@ test("keeps valid built-in messages and app extension roles", async () => {
 	await Bun.write(file, `${[header, ...entries].map(record => JSON.stringify(record)).join("\n")}\n`);
 	const history = await readEmbeddedTranscriptHistory(file);
 	expect<unknown>(history?.messages).toEqual(messages);
+
+	assistantContent[assistantContent.length - 1] = toolCall;
+	await Bun.write(file, `${[header, ...entries].map(record => JSON.stringify(record)).join("\n")}\n`);
+	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
 });
 
 test("has nothing to show for a record type the strict resume schema does not recognize", async () => {
