@@ -35,6 +35,7 @@ export const TtyWriter = nativeBindings.TtyWriter;
 
 // functions
 export const __gjcInstallTokioRuntime = nativeBindings.__gjcInstallTokioRuntime;
+export const __piNativesConfinedFsV1 = nativeBindings.__piNativesConfinedFsV1;
 export const __piNativesPublishOutcomeV2 = nativeBindings.__piNativesPublishOutcomeV2;
 export const __piNativesTwoPassPruneV1 = nativeBindings.__piNativesTwoPassPruneV1;
 export const __piNativesV0_24_1 = nativeBindings.__piNativesV0_24_1;
