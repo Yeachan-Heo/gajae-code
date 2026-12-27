@@ -2604,7 +2604,13 @@ interface ConfiguredDiscoveryResult {
 	withheldDiscoveredModelIds?: readonly string[];
 }
 
-type ProviderRefreshFence = { providerId: string; generation: number } | { generations: ReadonlyMap<string, number> };
+type ProviderRefreshFence = (
+	| { providerId: string; generation: number }
+	| { generations: ReadonlyMap<string, number> }
+) & {
+	/** Non-target role discovery may use existing credentials but not renew them. */
+	refreshOAuth?: boolean;
+};
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
 type SavedModelCommit = { pending: boolean; failed: boolean; readonly settled: Promise<void> };
 
@@ -4202,6 +4208,7 @@ export class ModelRegistry {
 		providerId: string,
 		strategy: ModelRefreshStrategy = "online",
 		credentialSessionId?: string,
+		{ refreshOAuth = true }: { refreshOAuth?: boolean } = {},
 	): Promise<void> {
 		if (this.#disposed) return;
 		// Offline refresh can reuse another account's last-known rows, even for this scope.
@@ -4237,6 +4244,7 @@ export class ModelRegistry {
 					{
 						providerId,
 						generation: providerRefreshGeneration,
+						refreshOAuth,
 					},
 					credentialSessionId,
 				);
@@ -6402,7 +6410,7 @@ export class ModelRegistry {
 					provider,
 					await this.#peekApiKeyForProvider(provider, {
 						ignoreCredentiallessFallback: optionalAuth,
-						refreshOAuth: true,
+						refreshOAuth: providerRefresh?.refreshOAuth !== false,
 						baseUrl: providerConfig.baseUrl,
 						credentialSessionId,
 					}),
@@ -6593,7 +6601,7 @@ export class ModelRegistry {
 				preflightCompleted
 					? preflightApiKey
 					: this.#peekApiKeyForProvider(provider.provider, {
-							refreshOAuth: true,
+							refreshOAuth: providerRefresh?.refreshOAuth !== false,
 							baseUrl: provider.baseUrl,
 							credentialSessionId,
 						}),
@@ -6750,6 +6758,7 @@ export class ModelRegistry {
 			providerFilter,
 			credentialSessionId,
 			strategy,
+			providerRefresh?.refreshOAuth,
 		);
 		if (managerOptions.length === 0) {
 			return [];
@@ -6812,6 +6821,7 @@ export class ModelRegistry {
 		providerFilter?: ReadonlySet<string>,
 		credentialSessionId?: string,
 		strategy?: ModelRefreshStrategy,
+		allowOAuthRefresh = true,
 	): Promise<ModelManagerDiscoveryOptions[]> {
 		const specialProviderDescriptors = this.#specialProviderDescriptors(credentialSessionId);
 		const disabledProviders = getDisabledProviderIdsFromSettings(this.#settings);
@@ -6883,6 +6893,7 @@ export class ModelRegistry {
 			// For other strategies, refresh near-expiry tokens so network discovery proceeds with valid credentials.
 			let refreshOAuth = false;
 			if (
+				allowOAuthRefresh &&
 				strategy !== "offline" &&
 				strategy !== "online-if-uncached" &&
 				this.authStorage.hasOAuth(descriptor.providerId)
@@ -7151,6 +7162,10 @@ export class ModelRegistry {
 				this.authStorage.getEffectiveCredentialType(options.providerId, credentialSessionId, {
 					owner: this.#authStorageConfigOwner,
 				}) === "oauth";
+			const refreshOnCacheMiss =
+				providerRefresh?.refreshOAuth !== false &&
+				strategy === "online-if-uncached" &&
+				this.authStorage.hasOAuth(options.providerId);
 			const manager = createModelManager({
 				...options,
 				copilotSubscriptionAuth,
@@ -7159,13 +7174,12 @@ export class ModelRegistry {
 					return reusableCacheProvenance === undefined ? cacheDynamicModelProvenance : currentProvenance();
 				},
 				canPublishCache,
-				...(options.fetchDynamicModels ||
-				(strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId))
+				...(options.fetchDynamicModels || refreshOnCacheMiss
 					? {
 							fetchDynamicModels: async () => {
 								if (!isCurrentDiscovery()) return null;
 								let fetchDynamicModels = options.fetchDynamicModels;
-								if (strategy === "online-if-uncached" && this.authStorage.hasOAuth(options.providerId)) {
+								if (refreshOnCacheMiss) {
 									if (!isCurrentDiscovery()) return null;
 									// The manager calls this only after cache admission requires network discovery.
 									const [refreshed] = await this.#collectBuiltInModelManagerOptions(

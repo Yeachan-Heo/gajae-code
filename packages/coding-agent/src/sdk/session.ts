@@ -2768,8 +2768,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (options.credentialSelector && pinProvider)
 			applyCredentialSelector(credentialSessionId, pinProvider, options.credentialSelector.selector);
 		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
-			// Even offline discovery can rotate OAuth tokens. Narrow the preflight itself,
-			// not just the later online discovery, to the explicit target or account.
+			// Even offline discovery can rotate OAuth tokens. Only preflight the explicit target or account.
 			const target = pinProvider ?? startupModelReference?.provider ?? preferredCredentialProvider;
 			if (target) await modelRegistry.refreshProvider(target, "offline", credentialSessionId);
 			else await modelRegistry.refresh("offline", credentialSessionId);
@@ -2777,16 +2776,26 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// A literal selector must pass stored-cache admission, not trigger a fetch.
 			let selectors = options.embeddedModelSelectors;
 			if (!options.model && options.modelPattern && options.credentialSelector) {
-				selectors = [];
-			} else if (!options.model && options.modelPattern && startupModelReference) {
-				selectors = [options.modelPattern];
-			} else if (target) {
 				selectors = selectors.filter(
-					selector => parseModelString(selector)?.provider.toLowerCase() === target.toLowerCase(),
+					selector => parseModelString(selector)?.provider.toLowerCase() !== target?.toLowerCase(),
 				);
+			} else if (!options.model && options.modelPattern && startupModelReference) {
+				selectors = [options.modelPattern, ...selectors];
 			}
 			try {
-				await refreshMissingQualifiedModelProviders(selectors, modelRegistry, credentialSessionId);
+				// Configured roles and fallbacks still need their catalogs, but must not rotate unrelated tokens.
+				await refreshMissingQualifiedModelProviders(
+					selectors,
+					{
+						getAvailable: id => modelRegistry.getAvailable(id),
+						getRefreshableProviders: () => modelRegistry.getRefreshableProviders(),
+						refreshProvider: (provider, strategy, id) =>
+							target && provider.toLowerCase() !== target.toLowerCase()
+								? modelRegistry.refreshProvider(provider, strategy, id, { refreshOAuth: false })
+								: modelRegistry.refreshProvider(provider, strategy, id),
+					},
+					credentialSessionId,
+				);
 			} catch {
 				// Resolution below remains authoritative; never retry through a different account.
 				logger.debug("Workspace model discovery failed");

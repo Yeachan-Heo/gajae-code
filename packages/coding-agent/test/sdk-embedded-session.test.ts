@@ -21,6 +21,7 @@ import * as sessionRuntime from "../src/sdk/host/session-runtime";
 import { InheritedContextGate } from "../src/sdk/inherited-context";
 import { AuthStorage } from "../src/session/auth-storage";
 import { primaryControlSurfaceFor, setPrimaryControlSurface } from "../src/session/primary-control-surface";
+import { CONFINEMENT_UNSUPPORTED_ERROR, isConfinementSupported } from "../src/session/session-confinement";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import {
 	resetSessionOwnershipForTests,
@@ -30,6 +31,7 @@ import {
 } from "../src/session/session-ownership";
 import { resetSessionOwnershipModeForTests } from "../src/session/session-ownership-mode";
 
+const confinedTest = test.skipIf(!isConfinementSupported());
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	while (cleanups.length) await cleanups.pop()?.();
@@ -409,7 +411,7 @@ test("a confined manager disables project settings while an unconfined manager k
 		observed.push(options.settings?.get("task.isolation.mode") ?? "");
 		throw stopped;
 	};
-	for (const confined of [true, false]) {
+	for (const confined of isConfinementSupported() ? [true, false] : [false]) {
 		const manager = SessionManager.create(
 			cwd,
 			path.join(cwd, ...(confined ? [".gjc", "confined-transcripts"] : ["unconfined-transcripts"])),
@@ -421,7 +423,7 @@ test("a confined manager disables project settings while an unconfined manager k
 			stopped,
 		);
 	}
-	expect(observed).toEqual(["none", "apfs"]);
+	expect(observed).toEqual(isConfinementSupported() ? ["none", "apfs"] : ["apfs"]);
 });
 
 test("a confined manager with an agent directory inside its root is refused before settings or provider side effects and closes", async () => {
@@ -450,7 +452,9 @@ test("a confined manager with an agent directory inside its root is refused befo
 				throw stopped;
 			},
 		}),
-	).rejects.toThrow("--confine refused: the agent directory");
+	).rejects.toThrow(
+		isConfinementSupported() ? "--confine refused: the agent directory" : CONFINEMENT_UNSUPPORTED_ERROR,
+	);
 	expect(sideEffects.load).not.toHaveBeenCalled();
 	expect(sideEffects.refresh).not.toHaveBeenCalled();
 	expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
@@ -480,7 +484,7 @@ test("a confined manager rejects a PATH inside its root before settings or provi
 					throw stopped;
 				},
 			}),
-		).rejects.toThrow("--confine refused: the PATH entry");
+		).rejects.toThrow(isConfinementSupported() ? "--confine refused: the PATH entry" : CONFINEMENT_UNSUPPORTED_ERROR);
 	} finally {
 		if (previousPath === undefined) delete process.env.PATH;
 		else process.env.PATH = previousPath;
@@ -492,47 +496,21 @@ test("a confined manager rejects a PATH inside its root before settings or provi
 	expect(closeCalls()).toBe(1);
 });
 
-test("a confined transcript resume with an agent directory inside its recorded root is refused before settings or provider side effects", async () => {
-	const { root, cwd } = await workspace();
-	const seeded = await seedConfinedTranscript(cwd, path.join(root, "confined-transcripts"));
-	const confinedAgentDir = path.join(cwd, "agent");
-	await fs.mkdir(confinedAgentDir, { recursive: true });
-	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
-	cleanups.push(async () => authStorage.close());
-	const sideEffects = guardPreflightSideEffects();
-	let constructed = false;
-	await expect(
-		createEmbeddedAgentSession({
-			cwd,
-			agentDir: confinedAgentDir,
-			storage: { directory: seeded.directory, file: seeded.file },
-			authStorage,
-			createSession: async () => {
-				constructed = true;
-				throw stopped;
-			},
-		}),
-	).rejects.toThrow("--confine refused: the agent directory");
-	expect(sideEffects.load).not.toHaveBeenCalled();
-	expect(sideEffects.refresh).not.toHaveBeenCalled();
-	expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
-	expect(constructed).toBe(false);
-});
-
-test("a confined transcript resume rejects a PATH inside its recorded root before settings or provider side effects", async () => {
-	const { root, agentDir, cwd } = await workspace();
-	const seeded = await seedConfinedTranscript(cwd, path.join(root, "confined-transcripts"));
-	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
-	cleanups.push(async () => authStorage.close());
-	const sideEffects = guardPreflightSideEffects();
-	const previousPath = process.env.PATH;
-	let constructed = false;
-	try {
-		process.env.PATH = `${path.join(cwd, "bin")}${path.delimiter}${previousPath ?? ""}`;
+confinedTest(
+	"a confined transcript resume with an agent directory inside its recorded root is refused before settings or provider side effects",
+	async () => {
+		const { root, cwd } = await workspace();
+		const seeded = await seedConfinedTranscript(cwd, path.join(root, "confined-transcripts"));
+		const confinedAgentDir = path.join(cwd, "agent");
+		await fs.mkdir(confinedAgentDir, { recursive: true });
+		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		cleanups.push(async () => authStorage.close());
+		const sideEffects = guardPreflightSideEffects();
+		let constructed = false;
 		await expect(
 			createEmbeddedAgentSession({
 				cwd,
-				agentDir,
+				agentDir: confinedAgentDir,
 				storage: { directory: seeded.directory, file: seeded.file },
 				authStorage,
 				createSession: async () => {
@@ -540,16 +518,48 @@ test("a confined transcript resume rejects a PATH inside its recorded root befor
 					throw stopped;
 				},
 			}),
-		).rejects.toThrow("--confine refused: the PATH entry");
-	} finally {
-		if (previousPath === undefined) delete process.env.PATH;
-		else process.env.PATH = previousPath;
-	}
-	expect(sideEffects.load).not.toHaveBeenCalled();
-	expect(sideEffects.refresh).not.toHaveBeenCalled();
-	expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
-	expect(constructed).toBe(false);
-});
+		).rejects.toThrow("--confine refused: the agent directory");
+		expect(sideEffects.load).not.toHaveBeenCalled();
+		expect(sideEffects.refresh).not.toHaveBeenCalled();
+		expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
+		expect(constructed).toBe(false);
+	},
+);
+
+confinedTest(
+	"a confined transcript resume rejects a PATH inside its recorded root before settings or provider side effects",
+	async () => {
+		const { root, agentDir, cwd } = await workspace();
+		const seeded = await seedConfinedTranscript(cwd, path.join(root, "confined-transcripts"));
+		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		cleanups.push(async () => authStorage.close());
+		const sideEffects = guardPreflightSideEffects();
+		const previousPath = process.env.PATH;
+		let constructed = false;
+		try {
+			process.env.PATH = `${path.join(cwd, "bin")}${path.delimiter}${previousPath ?? ""}`;
+			await expect(
+				createEmbeddedAgentSession({
+					cwd,
+					agentDir,
+					storage: { directory: seeded.directory, file: seeded.file },
+					authStorage,
+					createSession: async () => {
+						constructed = true;
+						throw stopped;
+					},
+				}),
+			).rejects.toThrow("--confine refused: the PATH entry");
+		} finally {
+			if (previousPath === undefined) delete process.env.PATH;
+			else process.env.PATH = previousPath;
+		}
+		expect(sideEffects.load).not.toHaveBeenCalled();
+		expect(sideEffects.refresh).not.toHaveBeenCalled();
+		expect(sideEffects.refreshProvider).not.toHaveBeenCalled();
+		expect(constructed).toBe(false);
+	},
+);
 
 test("a failed construction closes the manager and releases settings even when the close fails", async () => {
 	const { agentDir, cwd } = await workspace();
@@ -874,7 +884,7 @@ test("confined discovery and refresh exclude project slash commands while keepin
 	await fs.mkdir(path.join(cwd, ".gjc", "commands"), { recursive: true });
 	await Bun.write(path.join(agentDir, "commands", "user-fixture.md"), "USER_FIXTURE_MARKER\n");
 	await Bun.write(path.join(cwd, ".gjc", "commands", "project-fixture.md"), "PROJECT_FIXTURE_MARKER\n");
-	for (const confined of [true, false]) {
+	for (const confined of isConfinementSupported() ? [true, false] : [false]) {
 		const manager = SessionManager.create(
 			cwd,
 			path.join(cwd, ".gjc", confined ? "confined-transcripts" : "unconfined-transcripts"),
@@ -991,48 +1001,57 @@ test("persistent sessions use scoped off ownership when the process mode enforce
 	expect(seen).toEqual({ surface: "sdk", mode: "off" });
 });
 
-test("confined file-backed sessions disable project selectors and provider discovery before preflight", async () => {
-	const { root, agentDir, cwd } = await workspace();
-	const target = "google/gemini-3.8-flash-tiered";
-	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
-	await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles: { default: target } }));
-	const sessions = path.join(cwd, ".gjc", "sessions");
-	const confined = SessionManager.create(cwd, SessionManager.explicitDestination(sessions), undefined, "exempt", true);
-	confined.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
-	await confined.ensureOnDisk();
-	await confined.flush();
-	const file = confined.getSessionFile();
-	if (!file || !confined.isFilesystemConfined()) throw new Error("Missing confined transcript file");
-	await confined.close();
-	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
-	cleanups.push(async () => authStorage.close());
-	const refreshSpy = vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
-	const refreshProviderSpy = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
-	cleanups.push(async () => {
-		refreshSpy.mockRestore();
-		refreshProviderSpy.mockRestore();
-	});
-	let modelRoles: unknown;
-	let sessionConfined: boolean | undefined;
-	const error = await failureOf(
-		createEmbeddedAgentSession({
+confinedTest(
+	"confined file-backed sessions disable project selectors and provider discovery before preflight",
+	async () => {
+		const { root, agentDir, cwd } = await workspace();
+		const target = "google/gemini-3.8-flash-tiered";
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles: { default: target } }));
+		const sessions = path.join(cwd, ".gjc", "sessions");
+		const confined = SessionManager.create(
 			cwd,
-			agentDir,
-			storage: { directory: sessions, file },
-			authStorage,
-			createSession: async (options: CreateAgentSessionOptions) => {
-				modelRoles = options.settings?.get("modelRoles");
-				sessionConfined = options.sessionManager?.isFilesystemConfined();
-				throw stopped;
-			},
-		}),
-	);
-	expect(error).toBe(stopped);
-	expect(sessionConfined).toBe(true);
-	expect(modelRoles ?? {}).toEqual({});
-	expect(refreshSpy).not.toHaveBeenCalled();
-	expect(refreshProviderSpy).not.toHaveBeenCalled();
-});
+			SessionManager.explicitDestination(sessions),
+			undefined,
+			"exempt",
+			true,
+		);
+		confined.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+		await confined.ensureOnDisk();
+		await confined.flush();
+		const file = confined.getSessionFile();
+		if (!file || !confined.isFilesystemConfined()) throw new Error("Missing confined transcript file");
+		await confined.close();
+		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		cleanups.push(async () => authStorage.close());
+		const refreshSpy = vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
+		const refreshProviderSpy = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
+		cleanups.push(async () => {
+			refreshSpy.mockRestore();
+			refreshProviderSpy.mockRestore();
+		});
+		let modelRoles: unknown;
+		let sessionConfined: boolean | undefined;
+		const error = await failureOf(
+			createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { directory: sessions, file },
+				authStorage,
+				createSession: async (options: CreateAgentSessionOptions) => {
+					modelRoles = options.settings?.get("modelRoles");
+					sessionConfined = options.sessionManager?.isFilesystemConfined();
+					throw stopped;
+				},
+			}),
+		);
+		expect(error).toBe(stopped);
+		expect(sessionConfined).toBe(true);
+		expect(modelRoles ?? {}).toEqual({});
+		expect(refreshSpy).not.toHaveBeenCalled();
+		expect(refreshProviderSpy).not.toHaveBeenCalled();
+	},
+);
 
 test("a project mismatch is rejected before opening writes the terminal breadcrumb", async () => {
 	const { root, agentDir, cwd } = await workspace();
@@ -1175,11 +1194,23 @@ async function embeddedAccountWorkspace({ publishModel = false, withRole = true,
 	) {
 		if (strategy === "offline") return refreshProvider.call(this, provider, strategy, id);
 		rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
-		if (!publishModel || provider !== "google") return;
+		if (!publishModel || (provider !== "google" && provider !== "anthropic")) return;
 		this.registerProvider(provider, {
-			baseUrl: "https://google.example.test/v1beta",
-			api: "google-generative-ai",
-			apiKey: "fixture-key",
+			baseUrl: provider === "google" ? "https://google.example.test/v1beta" : "https://anthropic.example.test/v1",
+			api: provider === "google" ? "google-generative-ai" : "anthropic-messages",
+			// Preserve the selected Google OAuth account instead of installing an unrelated key override.
+			...(provider === "anthropic"
+				? { apiKey: "fixture-key" }
+				: {
+						oauth: {
+							name: "Fixture OAuth",
+							login: async () => {
+								throw new Error("Unexpected fixture login");
+							},
+							refreshToken: async credentials => credentials,
+							getApiKey: credentials => credentials.access,
+						},
+					}),
 			models: [
 				{
 					id: "cold-model",
@@ -1277,6 +1308,55 @@ for (const choice of ["concrete model", "preferred account"] as const) {
 				["google", "online-if-uncached", scope],
 			]);
 			if (choice === "concrete model") expect(embedded.session.model?.id).toBe(google.id);
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	});
+}
+
+for (const choice of ["role", "fallback"] as const) {
+	test(`explicit targets discover a cold ${choice} provider without refreshing its OAuth token`, async () => {
+		const { cwd, agentDir, authStorage, scope, pinned, discovery } = await embeddedAccountWorkspace({
+			publishModel: true,
+		});
+		const modelPattern = "google/cold-model";
+		const other = "anthropic/cold-model";
+		const modelRoles = choice === "role" ? { slow: other } : { default: [modelPattern, other] };
+		await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles }));
+		const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			authStorage,
+			credentialSessionId: scope,
+			modelPattern,
+			credentialSelector:
+				choice === "fallback"
+					? {
+							provider: "google",
+							selector: { kind: "id", value: String(pinned.id) },
+							raw: `google/id:${pinned.id}`,
+						}
+					: undefined,
+			storage: { persist: false },
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		try {
+			expect(embedded.session.model).toMatchObject({ provider: "google", id: "cold-model" });
+			expect(embedded.session.modelRegistry.find("anthropic", "cold-model", scope)).toBeDefined();
+			expect(discovery.mock.calls.filter(([provider]) => provider === "anthropic")).toEqual([
+				["anthropic", "online-if-uncached", scope, { refreshOAuth: false }],
+			]);
+			expect(key.mock.calls.map(([provider]) => provider)).not.toContain("anthropic");
+			if (choice === "fallback") {
+				expect(authStorage.getSelectedOAuthCredentialRowId("google", scope)).toBe(pinned.id);
+			}
 		} finally {
 			await embedded.session.dispose();
 			await embedded.releaseResources();
@@ -1606,48 +1686,51 @@ test("trustedPromptOnly preserves the CLI primary control surface across option 
 	}
 });
 
-test("a confined transcript replacement during settings preflight is rejected before construction", async () => {
-	const { root, agentDir, cwd } = await workspace();
-	const seeded = await seedTranscript(cwd);
-	const confined = SessionManager.create(
-		cwd,
-		SessionManager.explicitDestination(path.join(root, "confined")),
-		undefined,
-		"exempt",
-		true,
-	);
-	confined.appendMessage({ role: "user", content: "confined", timestamp: Date.now() });
-	await confined.ensureOnDisk();
-	await confined.flush();
-	const confinedFile = confined.getSessionFile();
-	if (!confinedFile) throw new Error("Missing confined transcript file");
-	const confinedContent = await Bun.file(confinedFile).text();
-	await confined.close();
-	const originalLoad = Settings.loadForScope;
-	let replaced = false;
-	const loadSpy = vi.spyOn(Settings, "loadForScope").mockImplementation(async options => {
-		const loaded = await originalLoad.call(Settings, options);
-		if (!replaced) {
-			replaced = true;
-			await Bun.write(seeded.file, confinedContent);
-		}
-		return loaded;
-	});
-	cleanups.push(async () => loadSpy.mockRestore());
-	let constructed = false;
-	await expect(
-		createEmbeddedAgentSession({
+confinedTest(
+	"a confined transcript replacement during settings preflight is rejected before construction",
+	async () => {
+		const { root, agentDir, cwd } = await workspace();
+		const seeded = await seedTranscript(cwd);
+		const confined = SessionManager.create(
 			cwd,
-			agentDir,
-			storage: { directory: seeded.directory, file: seeded.file },
-			createSession: async () => {
-				constructed = true;
-				throw stopped;
-			},
-		}),
-	).rejects.toThrow("Cannot open a confined transcript as an unconfined session.");
-	expect(constructed).toBe(false);
-});
+			SessionManager.explicitDestination(path.join(root, "confined")),
+			undefined,
+			"exempt",
+			true,
+		);
+		confined.appendMessage({ role: "user", content: "confined", timestamp: Date.now() });
+		await confined.ensureOnDisk();
+		await confined.flush();
+		const confinedFile = confined.getSessionFile();
+		if (!confinedFile) throw new Error("Missing confined transcript file");
+		const confinedContent = await Bun.file(confinedFile).text();
+		await confined.close();
+		const originalLoad = Settings.loadForScope;
+		let replaced = false;
+		const loadSpy = vi.spyOn(Settings, "loadForScope").mockImplementation(async options => {
+			const loaded = await originalLoad.call(Settings, options);
+			if (!replaced) {
+				replaced = true;
+				await Bun.write(seeded.file, confinedContent);
+			}
+			return loaded;
+		});
+		cleanups.push(async () => loadSpy.mockRestore());
+		let constructed = false;
+		await expect(
+			createEmbeddedAgentSession({
+				cwd,
+				agentDir,
+				storage: { directory: seeded.directory, file: seeded.file },
+				createSession: async () => {
+					constructed = true;
+					throw stopped;
+				},
+			}),
+		).rejects.toThrow("Cannot open a confined transcript as an unconfined session.");
+		expect(constructed).toBe(false);
+	},
+);
 
 test("a same-cwd transcript replacement during settings preflight is rejected before construction", async () => {
 	const { agentDir, cwd } = await workspace();
