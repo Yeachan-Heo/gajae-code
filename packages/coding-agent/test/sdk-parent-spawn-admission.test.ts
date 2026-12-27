@@ -497,6 +497,7 @@ describe("connection-owned parent spawn admission", () => {
 		options.allowPersistedChildren = true;
 		let filter: ((id: string) => boolean) | undefined;
 		const service = createSubsessionService(options, config => {
+			expect(config.subsessionRouter).toBe(true);
 			filter = config.attachFilter;
 			return new SessionRouter({ ...config, deps: { createIndex: () => f.broker.index } });
 		});

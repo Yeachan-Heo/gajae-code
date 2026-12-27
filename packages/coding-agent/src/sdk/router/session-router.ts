@@ -37,6 +37,7 @@ import {
 	NOTIFICATION_ROUTER_CAPABILITY,
 	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
+	SUBSESSION_ROUTER_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
 	TURN_STREAM_COMPACT_CAPABILITY,
 } from "../host/host";
@@ -318,6 +319,8 @@ export interface SessionRouterOptions {
 	attachFilter?: (sessionId: string) => boolean;
 	/** Marks default SDK clients as notification-only observers; demanding by default. */
 	observer?: boolean;
+	/** Marks the internal parent-side subsession router; never a legacy notification adapter. */
+	subsessionRouter?: boolean;
 	/** Require explicit notification eligibility; legacy hosts did not advertise opt-out. */
 	excludeNotificationsOptOut?: boolean;
 	/** Advertise only when the attachment can answer workflow gates. */
@@ -671,6 +674,7 @@ export class SessionRouter {
 	readonly #sessionIds: ReadonlySet<string> | undefined;
 	readonly #attachFilter: ((sessionId: string) => boolean) | undefined;
 	readonly #observer: boolean;
+	readonly #subsessionRouter: boolean;
 	readonly #excludeNotificationsOptOut: boolean;
 	readonly #gateResponder: boolean;
 	readonly #turnStream: boolean;
@@ -725,6 +729,7 @@ export class SessionRouter {
 		this.#sessionIds = options.sessionIds === undefined ? undefined : new Set(options.sessionIds);
 		this.#attachFilter = options.attachFilter;
 		this.#observer = options.observer === true;
+		this.#subsessionRouter = options.subsessionRouter === true;
 		this.#excludeNotificationsOptOut = options.excludeNotificationsOptOut === true;
 		this.#gateResponder = options.gateResponder === true;
 		this.#executionApprovalResponder = options.executionApprovalResponder === true;
@@ -1765,6 +1770,7 @@ export class SessionRouter {
 					: []),
 			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
 			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
+			...(this.#subsessionRouter ? [SUBSESSION_ROUTER_CAPABILITY] : []),
 			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
 			...(this.#executionApprovalResponder ? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY] : []),
 			...(this.#excludeNotificationsOptOut ? [NOTIFICATION_ROUTER_CAPABILITY] : []),

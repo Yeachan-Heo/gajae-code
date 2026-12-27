@@ -209,14 +209,20 @@ export const LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
 	SESSION_HOST_OBSERVER_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
 ];
+/**
+ * Explicit role for the internal parent-side subsession router. It shares the
+ * non-demanding observer and turn-stream capabilities with legacy notification
+ * daemons, so it must be excluded from the legacy signature to keep hosted
+ * child control/query RPCs admitted on an opted-out host.
+ */
+export const SUBSESSION_ROUTER_CAPABILITY = "subsession_router_v1";
 
 /** True when negotiated capabilities identify a notification-adapter connection. */
 export function isNotificationAdapterCapabilities(capabilities: ReadonlySet<string> | undefined): boolean {
 	if (capabilities === undefined) return false;
-	return (
-		NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability)) ||
-		LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES.every(capability => capabilities.has(capability))
-	);
+	if (NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability))) return true;
+	if (capabilities.has(SUBSESSION_ROUTER_CAPABILITY)) return false;
+	return LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES.every(capability => capabilities.has(capability));
 }
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],

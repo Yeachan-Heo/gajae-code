@@ -17,6 +17,7 @@ import {
 	CLIENT_PING_PONG_CAPABILITY,
 	NOTIFICATION_ROUTER_CAPABILITY,
 	SESSION_HOST_OBSERVER_CAPABILITY,
+	SUBSESSION_ROUTER_CAPABILITY,
 	TOOL_ACTIVITY_CAPABILITY,
 	TURN_STREAM_CAPABILITY,
 } from "../src/sdk/host/host";
@@ -2029,6 +2030,58 @@ describe("notification opt-out suppression (#8383)", () => {
 						frame => frame.type === "query_response" && frame.id === "observer-only-query",
 					) as { error?: { code?: string } } | undefined;
 					expect(observerOnlyQuery?.error?.code).not.toBe("operation_prohibited");
+
+					// The internal parent-side subsession router shares observer +
+					// turn_stream but is not a legacy notification adapter: its child
+					// control and query RPCs must pass admission under opt-out.
+					const subsessionRouter = await connect([
+						SESSION_HOST_OBSERVER_CAPABILITY,
+						TURN_STREAM_CAPABILITY,
+						SUBSESSION_ROUTER_CAPABILITY,
+					]);
+					subsessionRouter.ws.send(JSON.stringify({ type: "event_replay", id: "subsession-replay", fromSeq: 0 }));
+					subsessionRouter.ws.send(
+						JSON.stringify({
+							type: "control_request",
+							id: "subsession-control",
+							operation: "turn.prompt",
+							input: { text: "parent authorized child prompt" },
+						}),
+					);
+					subsessionRouter.ws.send(
+						JSON.stringify({
+							type: "query_request",
+							id: "subsession-query",
+							query: "session.status",
+							input: {},
+						}),
+					);
+					await waitFor(
+						() =>
+							subsessionRouter.frames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "subsession-replay",
+							) &&
+							subsessionRouter.frames.some(
+								frame => frame.type === "control_response" && frame.id === "subsession-control",
+							) &&
+							subsessionRouter.frames.some(
+								frame => frame.type === "query_response" && frame.id === "subsession-query",
+							),
+						4_000,
+						"subsession router responses",
+					);
+					const subsessionReplay = subsessionRouter.frames.find(
+						frame => frame.type === "event_replay_result" && frame.id === "subsession-replay",
+					) as { ok?: boolean; events?: unknown[] } | undefined;
+					expect(subsessionReplay?.ok).toBe(true);
+					const subsessionControl = subsessionRouter.frames.find(
+						frame => frame.type === "control_response" && frame.id === "subsession-control",
+					) as { error?: { code?: string } } | undefined;
+					const subsessionQuery = subsessionRouter.frames.find(
+						frame => frame.type === "query_response" && frame.id === "subsession-query",
+					) as { error?: { code?: string } } | undefined;
+					expect(subsessionControl?.error?.code).not.toBe("operation_prohibited");
+					expect(subsessionQuery?.error?.code).not.toBe("operation_prohibited");
 				} finally {
 					for (const ws of openSockets.splice(0)) ws.close();
 					await handlers.get("session_shutdown")?.({ type: "session_shutdown" }, ctx);
