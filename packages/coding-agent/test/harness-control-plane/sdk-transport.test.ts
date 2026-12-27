@@ -217,12 +217,20 @@ describe("SDK harness prompt acceptance", () => {
 		expect(sdk.isLive?.()).toBe(false);
 	});
 
-	for (const scenario of ["live ACK", "restored ACK", "failed turn after ACK", "exhausted reconnect"]) {
+	for (const scenario of [
+		"live ACK",
+		"restored ACK",
+		"restored ACK with rejected replay retried on observe",
+		"failed turn after ACK",
+		"exhausted reconnect",
+	]) {
 		it(`settles only the acknowledged command on successful SDK reconnect: ${scenario}`, async () => {
 			const root = await mkdtemp(path.join(tmpdir(), "h"));
 			const sessionId = "session";
 			const commandId = "command-id";
-			const restored = scenario === "restored ACK";
+			const retry = scenario === "restored ACK with rejected replay retried on observe";
+			const restored = scenario === "restored ACK" || retry;
+			const retryGate = Promise.withResolvers<void>();
 			const failed = scenario === "failed turn after ACK";
 			const input = { goal: "finish", prompt: "finish", maxIterations: 0 };
 			let owner: RuntimeOwner | undefined;
@@ -262,6 +270,8 @@ describe("SDK harness prompt acceptance", () => {
 					request: async (...args: unknown[]) => {
 						expect(args[0]).toMatchObject({ type: "event_replay" });
 						requests++;
+						if (retry && requests === 2) throw new Error("reconnect replay rejected");
+						if (retry && requests === 3) await retryGate.promise;
 						return responses.replay;
 					},
 					control: async () => {
@@ -280,6 +290,14 @@ describe("SDK harness prompt acceptance", () => {
 					(await readEvents(root, sessionId, 0)).filter(
 						event => event.kind === "rpc_agent_completed" || event.kind === "rpc_agent_failed",
 					);
+				const observe = async () => {
+					expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({ ok: true });
+				};
+				const drainReplay = async () => {
+					const turn = Promise.withResolvers<void>();
+					setImmediate(turn.resolve);
+					await turn.promise;
+				};
 				const replay = async (events: Record<string, unknown>[]) => {
 					responses.replay = {
 						type: "event_replay_result",
@@ -292,14 +310,12 @@ describe("SDK harness prompt acceptance", () => {
 					const before = requests;
 					reconnect();
 					// The SDK callback returns void. Let the in-memory replay resolve, then drain the owner's frame queue.
-					const turn = Promise.withResolvers<void>();
-					setImmediate(turn.resolve);
-					await turn.promise;
-					expect(requests).toBeGreaterThan(before);
-					await callEndpoint(socketPath, { verb: "observe", input: {} });
+					await drainReplay();
+					expect(requests).toBe(before + 1);
+					await observe();
 				};
 				const foreign = { type: "event", payload: { type: "agent_end", sessionId, commandId: "other" } };
-				for (const events of [[], [foreign]]) {
+				for (const events of retry ? [] : [[], [foreign]]) {
 					await replay(events);
 					expect(await ends()).toHaveLength(0);
 					for (const verb of ["submit", "operate"]) {
@@ -315,7 +331,22 @@ describe("SDK harness prompt acceptance", () => {
 					exhausted();
 					expect(sdk.isLive?.()).toBe(false);
 				}
-				await replay([foreign, end, end]);
+				if (retry) {
+					// One reconnect rejects; only the owner's observe may start the next request.
+					await replay([promptStart(), foreign, end, end]);
+					expect(requests).toBe(3);
+					expect(await ends()).toHaveLength(0);
+					expect((await readSessionState(root, sessionId))?.promptStartPending).toBe(true);
+					await observe();
+					expect(requests).toBe(3);
+					retryGate.resolve();
+					await drainReplay();
+					await observe();
+					expect(requests).toBe(3);
+					expect(await sdk.waitForAgentStart(0, 0, commandId)).toBeNull();
+				} else {
+					await replay([foreign, end, end]);
+				}
 				expect(sdk.isLive?.()).toBe(true);
 				const settled = await ends();
 				expect(settled).toHaveLength(1);

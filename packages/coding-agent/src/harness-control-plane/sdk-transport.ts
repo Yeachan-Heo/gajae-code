@@ -242,7 +242,8 @@ export async function createSdkSessionTransport(
 	let earlyEnds: Set<string> | undefined;
 	let awaitingCommand: string | undefined;
 	// Unlike start evidence, a terminal is still needed after the start wait ends.
-	let pendingTerminal: string | undefined;
+	type PendingTerminal = { commandId: string; retryOnObservation: boolean };
+	let pendingTerminal: PendingTerminal | undefined;
 	let reconnectEpoch = 0;
 	let lastLiveStart: { cursor: number; commandId: string | undefined } | undefined;
 	let lastFrameAt: string | null = null;
@@ -259,7 +260,7 @@ export async function createSdkSessionTransport(
 			const terminal = (event.type ?? event.kind) === "agent_end" && typeof id === "string";
 			if (terminal) {
 				earlyEnds?.add(id);
-				if (id === pendingTerminal) pendingTerminal = undefined;
+				if (id === pendingTerminal?.commandId) pendingTerminal = undefined;
 			}
 			if (terminal && missedEnds && !missedEnds.has(id)) {
 				const outcome = event.outcome as { kind?: unknown; reason?: unknown } | undefined;
@@ -317,10 +318,14 @@ export async function createSdkSessionTransport(
 
 	// Never replay historical starts or unrelated activity into a live owner.
 	// A gap, a failed read or a late response cannot release the pending command.
-	async function recoverTerminal(commandId: string): Promise<void> {
+	async function recoverTerminal(pending: PendingTerminal): Promise<void> {
+		// Consume the retry before yielding so concurrent observations cannot duplicate it.
+		pending.retryOnObservation = false;
+		const { commandId } = pending;
+		const epoch = reconnectEpoch;
 		try {
 			const { events } = await readReplay();
-			if (!live || pendingTerminal !== commandId) return;
+			if (!live || pendingTerminal !== pending || epoch !== reconnectEpoch) return;
 			for (const event of events) {
 				if (event.type !== "event" || !event.payload || typeof event.payload !== "object") continue;
 				const payload = event.payload as Record<string, unknown>;
@@ -331,10 +336,11 @@ export async function createSdkSessionTransport(
 				return;
 			}
 		} catch (error) {
-			if (live && pendingTerminal === commandId)
-				logger.warn("Harness SDK terminal replay failed; command remains pending", {
-					error: error instanceof Error ? error.name : "unknown",
-				});
+			if (!live || pendingTerminal !== pending || epoch !== reconnectEpoch) return;
+			pending.retryOnObservation = true;
+			logger.warn("Harness SDK terminal replay failed; command remains pending", {
+				error: error instanceof Error ? error.name : "unknown",
+			});
 		}
 	}
 	const unsubscribeReconnect = client.onReconnect(() => {
@@ -384,6 +390,7 @@ export async function createSdkSessionTransport(
 	return {
 		initialReplay,
 		async getState(): Promise<SessionStateSnapshot> {
+			if (live && pendingTerminal?.retryOnObservation) void recoverTerminal(pendingTerminal);
 			const [metadata, context] = await Promise.all([client.query("session.metadata"), client.query("context.get")]);
 			metadataItem(metadata);
 			return contextItem(context);
@@ -404,7 +411,7 @@ export async function createSdkSessionTransport(
 					),
 				);
 				awaitingCommand = commandId;
-				pendingTerminal = earlyEnds.has(commandId) ? undefined : commandId;
+				pendingTerminal = earlyEnds.has(commandId) ? undefined : { commandId, retryOnObservation: false };
 				if (pendingTerminal && sentEpoch !== reconnectEpoch) void recoverTerminal(pendingTerminal);
 				const start = earlyStarts.get(commandId);
 				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
@@ -455,8 +462,8 @@ export async function createSdkSessionTransport(
 			if (missed) listener(sdkEventToAgentWire({ type: "event", payload: missed }));
 			frames.add(listener);
 			if (resumeCommandId && !missed) {
-				pendingTerminal = resumeCommandId;
-				if (reconnectEpoch > 0) void recoverTerminal(resumeCommandId);
+				pendingTerminal = { commandId: resumeCommandId, retryOnObservation: false };
+				if (reconnectEpoch > 0) void recoverTerminal(pendingTerminal);
 			}
 			return () => frames.delete(listener);
 		},
