@@ -15,6 +15,7 @@ import {
 	parseGreenDevRuns,
 	runCanaries,
 	selectAuthorityBase,
+	selectAuthorityBasePaged,
 	type GreenDevRun,
 	type VirtualIntegrationInputs,
 } from "./ci-virtual-integration";
@@ -172,6 +173,124 @@ describe("authority base selection", () => {
 		const ancestors = new Set([GREEN_B]);
 		const selected = selectAuthorityBase([malformed, valid], ancestors);
 		expect(selected.baseSha).toBe(GREEN_B);
+	});
+});
+
+describe("authority base selection pagination", () => {
+	const PAGE_SIZE = 100;
+	const SEARCH_PAGES = 10;
+
+	function shaFor(n: number): string {
+		return n.toString(16).padStart(40, "0");
+	}
+
+	function runAt(n: number): Record<string, unknown> {
+		return { head_sha: shaFor(n), id: 10000 + n, conclusion: "success" };
+	}
+
+	function pagePayload(start: number, count: number): { workflow_runs: Array<Record<string, unknown>>; total_count: number } {
+		return {
+			total_count: count,
+			workflow_runs: Array.from({ length: count }, (_, i) => runAt(start + i)),
+		};
+	}
+
+	test("finds an eligible reachable green run on page two", async () => {
+		const target = shaFor(10000);
+		const requested: number[] = [];
+		const result = await selectAuthorityBasePaged(async page => {
+			requested.push(page);
+			if (page === 1) return pagePayload(1, PAGE_SIZE);
+			if (page === 2) {
+				return {
+					total_count: 1,
+					workflow_runs: [{ head_sha: target, id: 777, conclusion: "success" }],
+				};
+			}
+			throw new Error(`unexpected page ${page}`);
+		}, new Set([target]));
+		expect(requested).toEqual([1, 2]);
+		expect(result).toEqual({ baseSha: target, baseRunId: "777", baseConclusion: "success" });
+	});
+
+	test("stops after one request when page one has a reachable green run", async () => {
+		const target = shaFor(42);
+		let calls = 0;
+		const result = await selectAuthorityBasePaged(async page => {
+			calls++;
+			if (page !== 1) throw new Error(`unexpected page ${page}`);
+			return {
+				total_count: PAGE_SIZE,
+				workflow_runs: [
+					runAt(999),
+					{ head_sha: target, id: 2, conclusion: "success" },
+					...Array.from({ length: PAGE_SIZE - 2 }, (_, i) => runAt(1000 + i)),
+				],
+			};
+		}, new Set([target]));
+		expect(calls).toBe(1);
+		expect(result.baseSha).toBe(target);
+		expect(result.baseRunId).toBe("2");
+	});
+
+	test("fails closed after a short or empty exhausted page", async () => {
+		const shortCalls: number[] = [];
+		await expect(
+			selectAuthorityBasePaged(async page => {
+				shortCalls.push(page);
+				return pagePayload(1, 3);
+			}, new Set([shaFor(5)])),
+		).rejects.toThrow(/no reachable terminal-green/);
+		expect(shortCalls).toEqual([1]);
+
+		const emptyCalls: number[] = [];
+		await expect(
+			selectAuthorityBasePaged(async page => {
+				emptyCalls.push(page);
+				return { workflow_runs: [] };
+			}, new Set([shaFor(1)])),
+		).rejects.toThrow(/no reachable terminal-green/);
+		expect(emptyCalls).toEqual([1]);
+	});
+
+	test("handles the filtered Actions search limit as exhausted without requesting past it", async () => {
+		const requested: number[] = [];
+		await expect(
+			selectAuthorityBasePaged(async page => {
+				requested.push(page);
+				return pagePayload((page - 1) * PAGE_SIZE, PAGE_SIZE);
+			}, new Set([shaFor(100000)])),
+		).rejects.toThrow(/no reachable terminal-green/);
+		expect(requested).toEqual(Array.from({ length: SEARCH_PAGES }, (_, i) => i + 1));
+	});
+
+	test("rejects unavailable and malformed run list evidence", async () => {
+		await expect(
+			selectAuthorityBasePaged(async () => {
+				throw new Error("virtual-integration-invalid: green dev run list unavailable");
+			}, new Set([shaFor(1)])),
+		).rejects.toThrow(/green dev run list unavailable/);
+
+		const requested: number[] = [];
+		await expect(
+			selectAuthorityBasePaged(async page => {
+				requested.push(page);
+				return { workflow_runs: "not-an-array" };
+			}, new Set([shaFor(1)])),
+		).rejects.toThrow(/green dev run list malformed/);
+		expect(requested).toEqual([1]);
+	});
+
+	test("rejects unrelated green evidence on later pages without falling back", async () => {
+		const requested: number[] = [];
+		await expect(
+			selectAuthorityBasePaged(async page => {
+				requested.push(page);
+				if (page === 1) return pagePayload(1000, PAGE_SIZE);
+				return { workflow_runs: [{ head_sha: shaFor(9999), id: 99, conclusion: "success" }] };
+			}, new Set([shaFor(50)])),
+		).rejects.toThrow(/no reachable terminal-green/);
+		expect(requested).toEqual([1, 2]);
 	});
 });
 
