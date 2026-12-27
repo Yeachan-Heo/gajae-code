@@ -330,14 +330,19 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
  * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
  * Generation 246 reclaims scrubbed append lock files after release on Unix.
- * Generation 247 negotiates provider human-reply provenance for human-blocked asks,
- * combines headless notification gate bridging, and carries the human-authoritative goal force-drop seam.
- * Generation 248 awaits predecessor reverse disposal and fences SDK runtime generation teardown,
- * and attests provider credential provenance bound to the exact connection, replacing owners that only declare a client capability.
+ * Generation 247 negotiates the provider human-reply capability so human-blocked
+ * asks only accept provider-verified chat replies, combines headless notification gate bridging,
+ * and carries the human-authoritative goal force-drop seam.
+ * Generation 248 attests provider credential provenance bound to the exact
+ * connection, replacing owners that only declare a client capability, awaits predecessor
+ * reverse disposal, and fences SDK runtime generation teardown.
  * Generation 249 combines generation 248's teardown fences with the human-authoritative goal force-drop seam.
  * Generation 251 carries the merged provider human-reply provenance and human-authoritative goal force-drop lifecycle contracts.
+ * Generation 253 keeps Telegram notification subscriptions attached across slow
+ * frames and lets an idle host re-attach without displacing a live attachment.
+ * Generation 254 combines generation 253's notification attachment continuity with the human-authoritative goal force-drop seam.
  */
-export const DAEMON_GENERATION = 253;
+export const DAEMON_GENERATION = 254;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

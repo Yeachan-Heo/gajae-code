@@ -11217,6 +11217,23 @@ test("SDK endpoint applies typed skill, plan, goal, and config controls with obs
 			message: "config.patch rejects invalid settings: noSuchSetting (Setting is not recognized by this version.)",
 		},
 	});
+	expect(
+		await request("legacy-fallback-tails-error", {
+			type: "control_request",
+			id: "legacy-fallback-tails-error",
+			operation: "config.patch",
+			input: { patch: { legacyFallbackTails: { default: ["fixture/tail"] } } },
+		}),
+	).toEqual({
+		type: "control_response",
+		id: "legacy-fallback-tails-error",
+		ok: false,
+		error: {
+			code: "invalid_input",
+			message:
+				"config.patch rejects invalid settings: legacyFallbackTails (Legacy fallback-tail provenance is internal to settings migration and cannot be patched generically.)",
+		},
+	});
 	for (const [index, patch] of [
 		{ "modelProfile.default": "profile-b" },
 		{ "theme.dark": "dark", "modelProfile.default": "profile-b" },
