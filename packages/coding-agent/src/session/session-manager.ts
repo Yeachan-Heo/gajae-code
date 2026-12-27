@@ -1233,6 +1233,16 @@ export type SessionEntry =
 	| ModeChangeEntry
 	| ConfiguredModelChainEntry;
 
+/** @internal Payload-free topology used by prompt revision navigation. */
+export type SessionRevisionNode = Pick<SessionEntry, "id" | "parentId" | "type" | "timestamp"> & {
+	role?: AgentMessage["role"];
+};
+
+function revisionNode(entry: SessionEntry): SessionRevisionNode {
+	const { id, parentId, type, timestamp } = entry;
+	return { id, parentId, type, timestamp, ...(type === "message" ? { role: entry.message.role } : {}) };
+}
+
 type EntryPatchRecord = StoredEntryPatchRecord<AgentMessage>;
 
 export type SessionPatchRecord = HeaderPatchRecord | EntryPatchRecord;
@@ -5345,6 +5355,7 @@ function publishForkTranscriptStreaming(
 	destination: SessionDestination,
 	entries: readonly FileEntry[],
 	persist: (entry: FileEntry) => FileEntry,
+	onPublicationStarted?: () => void,
 ): string {
 	if (typeof storage.openStagedWriter !== "function") throw new Error("fork_publication_storage_unsupported");
 	const staged: StagedStreamingWriter = storage.openStagedWriter(sessionFile, {
@@ -5361,6 +5372,7 @@ function publishForkTranscriptStreaming(
 		}
 		staged.fsync();
 		staged.closeSync();
+		onPublicationStarted?.();
 		staged.publishNoReplace();
 	} catch (error) {
 		try {
@@ -9164,6 +9176,7 @@ export class SessionManager {
 	#restartSeedAgentDir: string | undefined;
 	#restartSeedMask: SecretObfuscator | undefined;
 	#entryRevision = 0;
+	#coldBranchRebindings = 0;
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
@@ -17153,7 +17166,11 @@ export class SessionManager {
 	 * from the transcript. Any malformed/corrupt/missing/stale evidence returns
 	 * undefined so the caller falls back to the authoritative cold scan.
 	 */
-	#readParentChildrenFromArtifact(parentId: string, indexStat: SessionStorageStat): SessionEntry[] | undefined {
+	#readParentChildrenFromArtifact<T>(
+		parentId: string,
+		indexStat: SessionStorageStat,
+		project: (entry: SessionEntry) => T,
+	): T[] | undefined {
 		const runtime = this.#sidecarRuntime;
 		const artifact = runtime?.parentArtifact;
 		if (!artifact) return undefined;
@@ -17224,13 +17241,11 @@ export class SessionManager {
 			if (!runtime.coldEntries.has(record.childId) && runtime.blockCache.tryAllocate(record.residentBytes))
 				runtime.coldEntries.set(record.childId, record.index);
 		}
-		const cache = new Map<string, string>();
-		const stores = this.#residentBlobStores();
-		const children: SessionEntry[] = [];
+		const children: T[] = [];
 		for (const record of records) {
 			const entry = this.#resolveColdChild(record.childId, record.index, parentId);
 			if (!entry) return fail();
-			children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
+			children.push(project(entry));
 		}
 		const cacheBytes =
 			residentStringBytes(parentId) +
@@ -17881,7 +17896,18 @@ export class SessionManager {
 		return undefined;
 	}
 
-	#activateColdBranch(leafId: string): boolean {
+	/** @internal Entry fence excluding only the cache invalidation for a cold branch swap. */
+	getRevisionTopologyVersion(): number {
+		return this.#entryRevision - this.#coldBranchRebindings;
+	}
+
+	/** @internal Cold navigation must use the same bounded activation as native branch selection. */
+	canSelectRevisionLeaf(leafId: string): boolean {
+		if (leafId === this.#leafId || !this.#coldSidecarActive()) return true;
+		return this.#activateColdBranch(leafId, true);
+	}
+
+	#activateColdBranch(leafId: string, validateOnly = false): boolean {
 		const runtime = this.#sidecarRuntime;
 		if (
 			!this.#coldSidecarActive() ||
@@ -17952,6 +17978,7 @@ export class SessionManager {
 			1024 * 1024;
 		const targetAccountedBytes = fixedReservedBytes + retainedAccountedBytes;
 		if (targetAccountedBytes > runtime.accountant.snapshot().budgetBytes) return false;
+		if (validateOnly) return true;
 		const nextEntries: FileEntry[] = [header, ...retainedLeafToBoundary.reverse()];
 		let transition: PreparedResidentStoreTransition;
 		try {
@@ -17985,6 +18012,8 @@ export class SessionManager {
 			nextEntries.filter((entry): entry is SessionEntry => entry.type !== "session").map(entry => [entry.id, entry]),
 		);
 		this.#commitResidentTextStoreTransition(transition, false);
+		// The store swap invalidates resident caches, but does not edit transcript entries.
+		this.#coldBranchRebindings++;
 		this.#usageStatistics = aggregateUsageStatistics;
 		this.#moveLeaf(leafId);
 		runtime.reducer = reducer;
@@ -24065,7 +24094,7 @@ export class SessionManager {
 		return ids[failure === undefined ? latest : held] ?? null;
 	}
 
-	#readColdChildren(parentId: string): SessionEntry[] | undefined {
+	#readColdChildren<T>(parentId: string | null, project: (entry: SessionEntry) => T): T[] | undefined {
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled || !runtime.indexPath || typeof this.#storage.readRangeSync !== "function")
 			return undefined;
@@ -24076,7 +24105,7 @@ export class SessionManager {
 			return undefined;
 		}
 		const size = indexStat.size;
-		const cached = runtime.parentChildrenCache.get(parentId);
+		const cached = parentId === null ? undefined : runtime.parentChildrenCache.get(parentId);
 		if (
 			cached &&
 			runtime.validatedIndexDescriptor &&
@@ -24085,31 +24114,30 @@ export class SessionManager {
 			(cached.bucketDescriptor === undefined ||
 				this.#parentBucketDescriptorMatches(cached.bucketDescriptor, cached.bucketIndex))
 		) {
-			const cache = new Map<string, string>();
-			const stores = this.#residentBlobStores();
-			const children: SessionEntry[] = [];
+			const children: T[] = [];
 			for (const id of cached.ids) {
-				const entry = this.#resolveEntry(id);
+				const entry = this.#resolveEntry(id, false);
 				if (!entry || entry.parentId !== parentId) return undefined;
-				children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
+				children.push(project(entry));
 			}
 			return children;
 		}
-		if (cached) {
+		if (cached && parentId !== null) {
 			runtime.parentChildrenCache.delete(parentId);
 			runtime.blockCache.release(cached.bytes);
 		}
 		// Persistent artifact fast path: one bounded bucket read, never a complete
 		// `.spill.idx` digest+scan. The artifact is disposable derived proof bound
 		// to the exact index digest; any miss falls through to the authoritative
-		// cold scan below.
+		// cold scan below. Roots have no parent bucket.
 		if (
+			parentId !== null &&
 			runtime.parentArtifact &&
 			runtime.parentArtifact.indexDigest === runtime.indexDigest &&
 			runtime.validatedIndexDescriptor &&
 			sameDescriptor(runtime.validatedIndexDescriptor, indexStat)
 		) {
-			const artifactChildren = this.#readParentChildrenFromArtifact(parentId, indexStat);
+			const artifactChildren = this.#readParentChildrenFromArtifact(parentId, indexStat, project);
 			if (artifactChildren) return artifactChildren;
 		}
 		if (!this.#coldIndexDigestValid()) return undefined;
@@ -24137,7 +24165,10 @@ export class SessionManager {
 				}
 				if (value.parentId === parentId) {
 					collectNeighboringParents = true;
-					if (childIds.length >= PARENT_CHILDREN_MAX_CHILDREN_PER_PARENT) return false;
+					if (childIds.length >= PARENT_CHILDREN_MAX_CHILDREN_PER_PARENT) {
+						malformed = true;
+						return false;
+					}
 					childIds.push(value.id);
 				} else if (collectNeighboringParents && value.parentId !== null) {
 					if (!neighboringParents.add(value.parentId, value.id)) {
@@ -24171,14 +24202,13 @@ export class SessionManager {
 			}
 		});
 		if (failure || malformed) return undefined;
-		const cache = new Map<string, string>();
-		const stores = this.#residentBlobStores();
-		const children: SessionEntry[] = [];
+		const children: T[] = [];
 		for (const id of childIds) {
-			const entry = this.#resolveEntry(id);
+			const entry = this.#resolveEntry(id, false);
 			if (!entry || entry.parentId !== parentId) return undefined;
-			children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
+			children.push(project(entry));
 		}
+		if (parentId === null) return children;
 		const cacheBytes =
 			residentStringBytes(parentId) + 48 + childIds.reduce((total, id) => total + residentStringBytes(id) + 8, 0);
 		if (runtime.blockCache.tryAllocate(cacheBytes)) {
@@ -24206,16 +24236,32 @@ export class SessionManager {
 		return children;
 	}
 
-	/**
-	 * Get all direct children of an entry.
-	 */
-	getChildren(parentId: string): SessionEntry[] {
-		if (this.#coldSidecarActive()) {
-			const coldChildren = this.#readColdChildren(parentId);
-			if (coldChildren) return coldChildren;
+	/** @internal Read a revision node without materializing its message payload. */
+	getRevisionNode(id: string): SessionRevisionNode | undefined {
+		const entry = this.#resolveEntry(id, false);
+		return entry && revisionNode(entry);
+	}
+
+	/** @internal A missing cold index is not permission to materialize the whole transcript. */
+	getRevisionChildren(parentId: string | null): SessionRevisionNode[] | undefined {
+		if (this.#coldSidecarActive()) return this.#readColdChildren(parentId, revisionNode);
+		const children: SessionRevisionNode[] = [];
+		for (const entry of this.#byId.values()) {
+			if (entry.parentId === parentId) children.push(revisionNode(entry));
 		}
+		return children;
+	}
+
+	/** Get all direct children of an entry. */
+	getChildren(parentId: string): SessionEntry[] {
 		const cache = new Map<string, string>();
 		const stores = this.#residentBlobStores();
+		if (this.#coldSidecarActive()) {
+			const coldChildren = this.#readColdChildren(parentId, entry =>
+				cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)),
+			);
+			if (coldChildren) return coldChildren;
+		}
 		this.#ensureFullHotView();
 		const children: SessionEntry[] = [];
 		for (const entry of this.#byId.values()) {
@@ -24869,12 +24915,14 @@ export class SessionManager {
 	 * will create a child of that entry, forming a new branch. Existing entries
 	 * are not modified or deleted.
 	 */
-	branch(branchFromId: string): void {
+	branch(branchFromId: string, options?: { boundedOnly?: boolean }): void {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#activateColdBranch(branchFromId)) {
 			this.#leafRevision++;
 			return;
 		}
+		if (options?.boundedOnly && this.#coldSidecarActive())
+			throw Object.assign(new Error("Bounded cold branch activation is unavailable."), { code: "invalid_input" });
 		this.#deactivateColdForBranchMutation();
 		if (!this.#resolveEntry(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#moveLeaf(branchFromId);
@@ -25550,6 +25598,7 @@ export class SessionManager {
 
 	async #tryForkFromCapturedBounded(
 		snapshot: CapturedSessionTranscriptSnapshot,
+		onPublicationStarted?: () => void,
 	): Promise<StrictSessionForkResult | undefined> {
 		if (
 			this.#effectiveSessionMemoryMode(snapshot.identity.size) !== "enabled" ||
@@ -25689,6 +25738,7 @@ export class SessionManager {
 			staged.fsync();
 			staged.closeSync();
 			if (this.destination.kind === "managed") this.#managedTranscriptStore(fresh.sessionFile).assertBound();
+			onPublicationStarted?.();
 			staged.publishNoReplace();
 			published = true;
 			if (this.destination.kind === "managed") {
@@ -27509,6 +27559,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		sourceEntryId?: string | null,
 		ownership?: SessionOwnershipDecision,
+		onPublicationStarted?: () => void,
 	): Promise<StrictSessionForkResult> {
 		const owner = resolveSessionOwnership(ownership);
 		if (
@@ -27574,7 +27625,7 @@ export class SessionManager {
 			}
 			let bounded: StrictSessionForkResult | undefined;
 			try {
-				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot);
+				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot, onPublicationStarted);
 			} catch (error) {
 				boundedManager.#clearBoundedManagedSource();
 				await boundedManager.close().catch(() => {});
@@ -27720,6 +27771,7 @@ export class SessionManager {
 						materializeResidentEntryForPersistenceSync(entry, activeManager.#residentBlobStores(), new Map()),
 						activeManager.#blobStore,
 					),
+				privateStagingDir ? undefined : onPublicationStarted,
 			);
 			if (privateStagingDir) {
 				const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
@@ -27769,6 +27821,7 @@ export class SessionManager {
 						throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
 					privateStagingSnapshot = capturedStaging.snapshot;
 					fsyncManagedArtifactTree(privateStagingDir);
+					onPublicationStarted?.();
 					const outcome = classifyNativePublishOutcome(
 						nativeSessionManager().renameNoReplacePath(privateStagingDir, dir),
 					);
