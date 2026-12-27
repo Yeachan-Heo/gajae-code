@@ -516,6 +516,12 @@ export class RuntimeOwner {
 		});
 	}
 
+	async #startAmbiguousDispatchReconciliation(clientRef: string): Promise<void> {
+		this.#admissionReconcileActive = true;
+		await this.#markDispatchUnresolved(clientRef).catch(() => undefined);
+		void this.#requestReconcile();
+	}
+
 	async #reconcileAfterReconnect(): Promise<void> {
 		if (this.#stopPromise || this.#retiring) return;
 		try {
@@ -1522,10 +1528,12 @@ export class RuntimeOwner {
 				},
 			});
 		} catch (error) {
-			if (dispatchedClientRef !== null && isExplicitNonAdmission(error)) {
+			if (dispatchedClientRef !== null) {
 				const current = await readSessionState(this.#opts.root, this.#opts.sessionId).catch(() => null);
 				if (current?.pendingDispatch?.clientRef === dispatchedClientRef) {
-					await this.#clearDispatchIntent(dispatchedClientRef).catch(() => undefined);
+					if (isExplicitNonAdmission(error))
+						await this.#clearDispatchIntent(dispatchedClientRef).catch(() => undefined);
+					else await this.#startAmbiguousDispatchReconciliation(dispatchedClientRef);
 				}
 			}
 			throw error;
@@ -1608,14 +1616,14 @@ export class RuntimeOwner {
 					null,
 				);
 			}
-			if (
-				latest.pendingDispatch &&
-				captured.clientRef !== null &&
-				latest.pendingDispatch.clientRef === captured.clientRef
-			) {
-				await this.#markDispatchUnresolved(captured.clientRef);
-				this.#admissionReconcileActive = true;
-				void this.#requestReconcile();
+			if (captured.clientRef !== null) {
+				const pending = latest.pendingDispatch;
+				if (
+					pending?.clientRef === captured.clientRef &&
+					pending.phase === "intent" &&
+					!latest.blockers.includes(DISPATCH_UNKNOWN_BLOCKER)
+				)
+					await this.#startAmbiguousDispatchReconciliation(captured.clientRef);
 				state = await this.#loadState();
 				await this.#emit("critical", "dispatch_reconcile_unresolved", {
 					reason: "dispatch-send-failed",

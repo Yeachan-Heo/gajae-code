@@ -1196,6 +1196,55 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.reconcileCalls).toBeGreaterThanOrEqual(2);
 	});
 
+	it("reconciles a timed-out operate dispatch and drains its buffered terminal frame", async () => {
+		const transport = new DurableHostTransport();
+		let failReconcile = true;
+		transport.reconcilePrompt = async clientRef => {
+			transport.reconcileCalls += 1;
+			if (failReconcile) throw new Error("host reconnect in progress");
+			return transport.records.get(clientRef) ?? { status: "unknown" };
+		};
+		transport.onSend = async clientRef => {
+			transport.records.set(clientRef, {
+				status: "admitted",
+				commandId: "sdk-command-operate-timeout",
+				turnId: "turn-operate-timeout",
+			});
+			throw Object.assign(new Error("turn.prompt timed out after send"), { code: "timeout" });
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			admissionReconcileMs: 20,
+		});
+		const info = await owner.start();
+
+		await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "operate timeout", maxIterations: 1 },
+		}).catch(() => undefined);
+		await waitFor(async () => {
+			const current = await readSessionState(root, SID);
+			return (
+				current?.pendingDispatch?.phase === "intent" &&
+				current.blockers.includes("dispatch-outcome-unknown") &&
+				transport.reconcileCalls >= 1
+			);
+		});
+
+		transport.emitLifecycle("agent_end", "sdk-command-operate-timeout");
+		await Bun.sleep(20);
+		expect((await readSessionState(root, SID))?.pendingDispatch?.phase).toBe("intent");
+		failReconcile = false;
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("finalizing");
+		expect(state?.blockers).toEqual([]);
+		expect(transport.reconcileCalls).toBeGreaterThanOrEqual(2);
+	});
+
 	it("preserves a failed prompt fence across an empty operate observation window", async () => {
 		const transport = new DurableHostTransport();
 		transport.terminalOutcomeBeforeAck = { kind: "failed", code: "prompt_failed", message: "provider failed" };
