@@ -2200,7 +2200,7 @@ export class ModelSelectorComponent extends Container {
 		const next: Record<string, ModelSelectorValue> = { ...(overrides as Record<string, ModelSelectorValue>) };
 		if (value !== undefined) next[role.name] = value;
 		else delete next[role.name];
-		this.#settings.override(role.path, next);
+		this.#settings.override(role.path, next, Symbol(), { claimedKeys: [role.name] });
 	}
 
 	#commitRoleChain(
