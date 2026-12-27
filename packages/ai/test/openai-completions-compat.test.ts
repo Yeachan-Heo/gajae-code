@@ -679,6 +679,7 @@ describe("openai-completions compatibility", () => {
 			supportsToolChoice: true,
 			supportsForcedToolChoice: true,
 			supportsUltrafastTier: false,
+			supportsVideoRead: false,
 			toolChoiceSupport: "named",
 			disableReasoningOnForcedToolChoice: false,
 			disableReasoningOnToolChoice: false,

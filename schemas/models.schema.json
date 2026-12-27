@@ -83,6 +83,9 @@
 							"supportsUltrafastTier": {
 								"type": "boolean"
 							},
+							"supportsVideoRead": {
+								"type": "boolean"
+							},
 							"supportsMultipleSystemMessages": {
 								"type": "boolean"
 							},
@@ -577,6 +580,9 @@
 										"supportsUltrafastTier": {
 											"type": "boolean"
 										},
+										"supportsVideoRead": {
+											"type": "boolean"
+										},
 										"supportsMultipleSystemMessages": {
 											"type": "boolean"
 										},
@@ -984,6 +990,9 @@
 											"type": "boolean"
 										},
 										"supportsUltrafastTier": {
+											"type": "boolean"
+										},
+										"supportsVideoRead": {
 											"type": "boolean"
 										},
 										"supportsMultipleSystemMessages": {
