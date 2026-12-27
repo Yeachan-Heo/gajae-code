@@ -88,7 +88,12 @@ import { registerOAuthProvider, unregisterOAuthProviders } from "@gajae-code/ai/
 import { getGitHubCopilotBaseUrl, parseGitHubCopilotApiKey } from "@gajae-code/ai/utils/oauth/github-copilot";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@gajae-code/ai/utils/oauth/types";
 import { $pickCredentialEnv, $rotatingCredentialEnv, getAgentDir, isRecord, logger } from "@gajae-code/utils";
-import { parseModelString, resolveProviderModelReference, splitSelectorThinkingSuffix } from "../config/model-resolver";
+import {
+	getResolverAliasSource,
+	parseModelString,
+	resolveProviderModelReference,
+	splitSelectorThinkingSuffix,
+} from "../config/model-resolver";
 import { isValidThemeColor, type ThemeColor } from "../modes/theme/theme";
 import {
 	type ActiveProviderDescriptor,
@@ -2060,7 +2065,7 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 	if (override.name !== undefined) result.name = override.name;
 	if (override.reasoning !== undefined) result.reasoning = override.reasoning;
 	if (override.thinking !== undefined) result.thinking = override.thinking as ThinkingConfig;
-	if (override.input !== undefined) result.input = override.input as ("text" | "image")[];
+	if (override.input !== undefined) result.input = override.input;
 	if (override.output !== undefined) result.output = override.output as ("text" | "image")[];
 	if (override.cacheRetention !== undefined) result.cacheRetention = override.cacheRetention;
 	if (override.streamIdleTimeoutMs !== undefined) {
@@ -2154,7 +2159,7 @@ interface CustomModelDefinitionLike {
 	baseUrl?: string;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: Model<Api>["input"];
 	output?: ("text" | "image")[];
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow?: number;
@@ -2181,7 +2186,7 @@ type CustomModelOverlay = {
 	name?: string;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: Model<Api>["input"];
 	output?: ("text" | "image")[];
 	cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
 	contextWindow?: number;
@@ -2327,7 +2332,7 @@ function buildCustomModelOverlay(
 		name: modelDef.name,
 		reasoning: modelDef.reasoning,
 		thinking: modelDef.thinking as ThinkingConfig | undefined,
-		input: modelDef.input as ("text" | "image")[] | undefined,
+		input: modelDef.input,
 		output: modelDef.output as ("text" | "image")[] | undefined,
 		cost: modelDef.cost,
 		contextWindow: modelDef.contextWindow,
@@ -2475,7 +2480,7 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 			resolvedModel.reasoning ??
 			(modelReasoningEffortMap ? true : (reference?.reasoning ?? (options.useDefaults ? false : undefined))),
 		thinking: resolvedModel.thinking ?? (modelReasoningEffortMap ? undefined : reference?.thinking),
-		input: input as ("text" | "image")[],
+		input: input as Model<Api>["input"],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
 		contextWindow:
@@ -2941,7 +2946,17 @@ function sameModelsConfigContent(
 }
 
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#modelRows: Model<Api>[] = [];
+	// Every row this registry has published, including rows a later refresh replaced, so a
+	// handle it issued stays recognizable as its own after the row it came from is gone.
+	#publishedModels = new WeakSet<Model<Api>>();
+	get #models(): Model<Api>[] {
+		return this.#modelRows;
+	}
+	set #models(models: Model<Api>[]) {
+		this.#modelRows = models;
+		for (const model of models) this.#publishedModels.add(model);
+	}
 	#catalogChangeListeners: Set<() => void> = new Set();
 	#canonicalIndex: CanonicalModelIndex | undefined;
 	#copilotFallbackIndex: CanonicalModelIndex | undefined;
@@ -3540,10 +3555,12 @@ export class ModelRegistry {
 			else target.set(provider, value);
 		};
 		const stagedModelKeys = new Set(registry.#models.map(model => `${model.provider}/${model.id}`));
-		for (const model of this.#models) {
-			if (!unchangedProviders.has(model.provider) || stagedModelKeys.has(`${model.provider}/${model.id}`)) continue;
-			registry.#models.push(model);
-		}
+		registry.#models = [
+			...registry.#models,
+			...this.#models.filter(
+				model => unchangedProviders.has(model.provider) && !stagedModelKeys.has(`${model.provider}/${model.id}`),
+			),
+		];
 		registry.#discoveryManager.retainStatesFrom(this.#discoveryManager, unchangedProviders);
 		const retainedActivity = new Map(registry.#providerActivity);
 		for (const provider of unchangedProviders) {
@@ -3577,8 +3594,10 @@ export class ModelRegistry {
 			);
 			if (changedProviders.size === 0) return;
 
-			registry.#models = registry.#models.filter(model => !changedProviders.has(model.provider));
-			registry.#models.push(...this.#models.filter(model => changedProviders.has(model.provider)));
+			registry.#models = [
+				...registry.#models.filter(model => !changedProviders.has(model.provider)),
+				...this.#models.filter(model => changedProviders.has(model.provider)),
+			];
 			for (const provider of changedProviders) registry.#discoveryManager.invalidate(provider);
 			registry.#discoveryManager.retainStatesFrom(this.#discoveryManager, changedProviders);
 			const providerActivity = new Map(registry.#providerActivity);
@@ -4004,10 +4023,12 @@ export class ModelRegistry {
 			else target.set(provider, value);
 		};
 		const providerActivity = new Map(this.#providerActivity);
-		this.#models = this.#models.filter(model => !restoredProviders.has(model.provider));
+		this.#models = [
+			...this.#models.filter(model => !restoredProviders.has(model.provider)),
+			...[...restoredProviders].flatMap(provider => snapshots.get(provider)!.models),
+		];
 		for (const provider of restoredProviders) {
 			const snapshot = snapshots.get(provider)!;
-			this.#models.push(...snapshot.models);
 			this.#discoveryManager.restoreState(provider, snapshot.discoveryState);
 			setEntry(this.#configuredDiscoveryEvidence, provider, snapshot.configuredEvidence);
 			setEntry(this.#descriptorDiscoveryEvidence, provider, snapshot.descriptorEvidence);
@@ -4175,6 +4196,20 @@ export class ModelRegistry {
 	/** @internal A commit reload is queued and has not settled. Synchronous, for admission checks. */
 	hasPendingSavedModelCommit(): boolean {
 		return this.#savedModelCommit?.pending === true;
+	}
+
+	/**
+	 * @internal Settles once the pending commit reload finishes, or immediately when none is pending
+	 * or the registry is disposed (its commit may then never settle).
+	 */
+	pendingSavedModelCommit(): Promise<void> | undefined {
+		const commit = this.#savedModelCommit;
+		return commit?.pending && !this.#disposed ? this.#untilDisposed(commit.settled) : undefined;
+	}
+
+	/** @internal The latest commit reload failed or left a models.yml error that no later reload cleared. */
+	hasFailedSavedModelCommit(): boolean {
+		return this.#savedModelCommit?.failed === true;
 	}
 
 	refreshInBackground(strategy: ModelRefreshStrategy = "online-if-uncached", credentialSessionId?: string): void {
@@ -4942,6 +4977,14 @@ export class ModelRegistry {
 			merged[existingIndex] = {
 				...existingWithoutStreamIdleTimeout,
 				...registryMetadataWithoutStreamIdleTimeout,
+				// Older signed presets predate audio. Preserve a bundled capability on the
+				// same transport; explicit user overrides are still applied afterwards.
+				input:
+					registryApiMatchesEffectiveTransport &&
+					existing.input.includes("audio") &&
+					!registryModel.input.includes("audio")
+						? [...registryModel.input, "audio"]
+						: registryModel.input,
 				...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
 				api: explicitTransport?.api ?? existing.api,
 				baseUrl: existing.baseUrl,
@@ -8713,6 +8756,76 @@ export class ModelRegistry {
 		return credentialSessionId === undefined ? this.#models : this.#getCredentialScopedCatalog(credentialSessionId);
 	}
 
+	/** Whether this registry ever published `model` as a catalog row, including rows a later refresh replaced. */
+	isCatalogModel(model: Model<Api>): boolean {
+		if (this.#publishedModels.has(model)) return true;
+		const source = getResolverAliasSource(model);
+		return source !== undefined && this.#publishedModels.has(source);
+	}
+
+	/**
+	 * Whether `model` is a resolver-created alias clone (an OpenRouter route/date-suffix id) whose
+	 * published source row this registry owns.
+	 */
+	isResolverAliasModel(model: Model<Api>): boolean {
+		const source = getResolverAliasSource(model);
+		return source !== undefined && this.#publishedModels.has(source) && !this.#publishedModels.has(model);
+	}
+
+	#catalogRowSelectable(provider: string, credentialSessionId: string | undefined): boolean {
+		if (getDisabledProviderIdsFromSettings(this.#settings).has(provider)) return false;
+		// Mirrors `isSessionCredentialPinBlocking`: a runtime or literal config key outranks the pin.
+		const auth = this.authStorage;
+		return (
+			auth.hasRuntimeApiKey(provider) ||
+			auth.hasLiteralConfigApiKey(provider, this.#authStorageConfigOwner) ||
+			!auth.hasSessionCredentialUnavailable(provider, credentialSessionId)
+		);
+	}
+
+	/**
+	 * The row currently published for exactly `provider`/`id` (no alias or reference resolution) when
+	 * it can serve `credentialSessionId`: listed by {@link getAvailable}, with no unavailable session
+	 * credential pin blocking its provider. `allowMissingCredential` also returns a row whose provider
+	 * is enabled but merely has no credential, so the caller's own sign-in error stays in charge.
+	 */
+	getCurrentModelRow(
+		provider: string,
+		id: string,
+		credentialSessionId: string | undefined,
+		options?: { allowMissingCredential?: boolean },
+	): Model<Api> | undefined {
+		if (!this.#catalogRowSelectable(provider, credentialSessionId)) return undefined;
+		const exact = (model: Model<Api>) => model.provider === provider && model.id === id;
+		const available = this.getAvailable(credentialSessionId).find(exact);
+		if (available || !options?.allowMissingCredential) return available;
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		return this.getAll(credentialSessionId).find(
+			model => exact(model) && this.#isModelInventoryAvailable(model, undefined, copilotIds),
+		);
+	}
+
+	/**
+	 * Re-resolve a resolver-created alias against the currently published catalog, preserving its
+	 * requested provider/id. Undefined when the alias no longer resolves to a selectable row.
+	 */
+	getCurrentResolverAliasRow(
+		model: Model<Api>,
+		credentialSessionId: string | undefined,
+		options?: { allowMissingCredential?: boolean },
+	): Model<Api> | undefined {
+		if (!this.#catalogRowSelectable(model.provider, credentialSessionId)) return undefined;
+		const resolve = (models: readonly Model<Api>[]) =>
+			resolveProviderModelReference(model.provider, model.id, models);
+		const available = resolve(this.getAvailable(credentialSessionId));
+		if (available || !options?.allowMissingCredential) return available;
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		const inventoryAvailable = this.getAll(credentialSessionId).filter(row =>
+			this.#isModelInventoryAvailable(row, undefined, copilotIds),
+		);
+		return resolve(inventoryAvailable);
+	}
+
 	/** Provider ids declared in models.yml, including override-only providers. */
 	getConfiguredProviderIds(): readonly string[] {
 		return [...this.#configuredProviderIds];
@@ -8837,11 +8950,9 @@ export class ModelRegistry {
 		return evidence.subscriptionIds;
 	}
 
-	#isModelAvailable(
+	#isModelInventoryAvailable(
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
-		credentialSessionId?: string,
-		passiveEnvironment = false,
 		copilotIds?: ReadonlySet<string> | null,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
@@ -8856,6 +8967,18 @@ export class ModelRegistry {
 			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
 		)
 			return false;
+		return true;
+	}
+
+	#isModelAvailable(
+		model: Model<Api>,
+		disabledProviders?: ReadonlySet<string>,
+		credentialSessionId?: string,
+		passiveEnvironment = false,
+		copilotIds?: ReadonlySet<string> | null,
+	): boolean {
+		if (!this.#isModelInventoryAvailable(model, disabledProviders, copilotIds)) return false;
+		if (this.#keylessProviders.has(model.provider)) return true;
 		const configOverridePresent = passiveEnvironment
 			? this.#passiveConfigOverridePresence(model.provider)
 			: undefined;
@@ -9614,6 +9737,26 @@ export class ModelRegistry {
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
+	/** Preview the parent's stored account at the active model's dispatch destination. */
+	getTransferableCredentialRowId(model: Model<Api>, sessionId: string): number | undefined {
+		const provider = model.provider;
+		const owner = this.getAuthStorageOwner();
+		this.authStorage.assertPersistedCredentialContext(provider, sessionId, owner);
+		const baseUrl = this.#credentialBaseUrlForProvider(provider, modelCredentialBaseUrl(model), sessionId);
+		const row = this.authStorage.getEffectivePersistedCredentialRowId(provider, sessionId, { owner, baseUrl });
+		// A sticky parent already chose an account. Check that exact row at the
+		// model destination instead of ranking alternatives or switching accounts.
+		if (row === undefined) return undefined;
+		return this.authStorage.hasUsableAuth(provider, {
+			owner,
+			baseUrl,
+			sessionId,
+			credentialSelector: { kind: "id", value: String(row) },
+		})
+			? row
+			: undefined;
+	}
+
 	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
 	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
 		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
@@ -9804,6 +9947,13 @@ export class ModelRegistry {
 		);
 		this.#applyEffectiveAuthHeader(model, apiKey);
 		return apiKey;
+	}
+
+	/** Synchronize an environment-backed provider credential before capturing a send baseline. */
+	synchronizeProviderCredential(provider: string): void {
+		if (this.#runtimeProviderApiKeyEnvNames.has(provider)) this.#refreshRotatingConfigApiKey(provider);
+		if (this.#customProviderApiKeyEnvNames.has(provider) && !this.#runtimeProviderCredentialInstalled.has(provider))
+			this.#refreshRotatingConfigApiKey(provider, true);
 	}
 
 	/** Get a model API key together with the stored row that resolved it, when any. */
@@ -10706,7 +10856,7 @@ export interface ProviderConfigInput {
 		baseUrl?: string;
 		reasoning: boolean;
 		thinking?: ThinkingConfig;
-		input: ("text" | "image")[];
+		input: Model<Api>["input"];
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 		contextWindow: number;
 		maxTokens: number;

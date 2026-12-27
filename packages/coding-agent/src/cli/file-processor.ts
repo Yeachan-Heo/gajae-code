@@ -11,6 +11,7 @@ import { escapePromptMetadata } from "../session/messages";
 import { resolveReadPath } from "../tools/path-utils";
 import { formatBytes } from "../tools/render-utils";
 import { namesNothing, WorkspaceConfinement } from "../tools/workspace-confine";
+import { type AudioFileReference, audioMimeType, createAudioReference, isAudioOnlyWebm } from "../utils/audio";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { createVideoReference, videoMimeType } from "../utils/video";
 
@@ -23,6 +24,7 @@ export interface ProcessedFiles {
 	text: string;
 	images: ImageContent[];
 	videos: VideoReferenceContent[];
+	audios: AudioFileReference[];
 }
 
 export interface ProcessFileOptions {
@@ -56,7 +58,10 @@ async function openFileArgument(file: string): Promise<FileArgumentSource | unde
 		return {
 			size,
 			confined: true,
-			bytes: size > MAX_CLI_IMAGE_BYTES || videoMimeType(file) ? undefined : await handle.readFile(),
+			bytes:
+				size > MAX_CLI_IMAGE_BYTES || videoMimeType(file) || audioMimeType(file)
+					? undefined
+					: await handle.readFile(),
 		};
 	} finally {
 		await handle.close();
@@ -69,6 +74,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 	let text = "";
 	const images: ImageContent[] = [];
 	const videos: VideoReferenceContent[] = [];
+	const audios: AudioFileReference[] = [];
 
 	for (const fileArg of fileArgs) {
 		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
@@ -86,7 +92,33 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			process.exit(1);
 		}
 
+		const audioMime = audioMimeType(absolutePath);
+		if (audioMime) {
+			const name = escapePromptMetadata(path.basename(absolutePath));
+			// A confined file must never be reopened by path for a later decoder pass.
+			const audioReference = source.confined ? undefined : await createAudioReference(absolutePath);
+			if (audioReference) {
+				audios.push(audioReference);
+				text += `<file name="${name}">(audio, ${audioReference.mimeType}, ${formatBytes(source.size)})</file>\n`;
+			} else {
+				text += `<file name="${name}">(audio not attached: ${audioMime}, ${formatBytes(source.size)})</file>\n`;
+			}
+			continue;
+		}
+
 		const videoMime = videoMimeType(absolutePath);
+		if (videoMime === "video/webm" && !source.confined && (await isAudioOnlyWebm(absolutePath))) {
+			const name = escapePromptMetadata(path.basename(absolutePath));
+			const audioReference = await createAudioReference(absolutePath, { mimeType: "audio/webm" });
+			if (audioReference) {
+				audios.push(audioReference);
+				text += `<file name="${name}">(audio, ${audioReference.mimeType}, ${formatBytes(source.size)})</file>\n`;
+			} else {
+				text += `<file name="${name}">(audio not attached: audio/webm, ${formatBytes(source.size)})</file>\n`;
+			}
+			continue;
+		}
+
 		if (videoMime) {
 			const name = escapePromptMetadata(path.basename(absolutePath));
 			// A confined file must never be reopened by path for a later decoder pass.
@@ -180,5 +212,5 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		}
 	}
 
-	return { text, images, videos };
+	return { text, images, videos, audios };
 }

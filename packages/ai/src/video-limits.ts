@@ -1,5 +1,7 @@
-import type { ImageContent, Message, VideoReadMediaWireOutput } from "./types";
+import type { AudioAttachment, ImageContent, Message, VideoReadMediaWireOutput } from "./types";
 
+export const MAX_AUDIO_DURATION_SECONDS = 20 * 60;
+export const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 export const MAX_VIDEO_INLINE_BYTES = 512 * 1024 * 1024 - 1;
 export const MAX_VIDEO_FRAMES = 16_384;
 export const MAX_VIDEO_MEDIA_BYTES = 50 * 1024 * 1024;
@@ -8,7 +10,7 @@ export const VIDEO_LIMIT_DIAGNOSTIC = "Inline media limit exceeded. Try a shorte
 // The aggregate limit includes URL prefixes and base64 padding, unlike the decoded image limit.
 export class VideoMediaBudget {
 	#remaining = MAX_VIDEO_INLINE_BYTES;
-	#remainingAudio = 64 * 1024 * 1024;
+	#remainingAudio = MAX_AUDIO_BYTES;
 
 	get remainingInlineBytes(): number {
 		return this.#remaining;
@@ -50,10 +52,16 @@ export class VideoMediaBudget {
 	}
 }
 
-/** Count the active branch only. Never charge a session for a prior session's reads. */
+/** New recordings displace older input_audio at serialization. Reserve only non-evictable
+ * media for their admission; video reads still account for every prior result. */
 export function getVideoMediaBudget(
-	messages: readonly (Message | { role: string; files?: { image?: ImageContent }[]; providerPayload?: unknown })[],
+	messages: readonly (
+		| Message
+		| { role: string; files?: { image?: ImageContent; audio?: AudioAttachment }[]; providerPayload?: unknown }
+	)[],
+	purpose: "video-read" | "audio-admission" = "video-read",
 ): VideoMediaBudget {
+	const includeRecordings = purpose === "video-read";
 	let budget = new VideoMediaBudget();
 	for (const message of messages) {
 		const history =
@@ -71,15 +79,24 @@ export function getVideoMediaBudget(
 					if (!Array.isArray(parts)) continue;
 					for (const part of parts) {
 						if (typeof part?.image_url === "string") budget.consume(part.image_url);
-						if (typeof part?.audio_url === "string") budget.consume(part.audio_url, true);
+						if (includeRecordings && typeof part?.audio_url === "string") budget.consume(part.audio_url, true);
 					}
 				}
 			}
 			continue;
 		}
+		if (includeRecordings && "audioAttachments" in message) {
+			for (const audio of message.audioAttachments ?? []) budget.consume(audio.audio_url, true);
+		}
+		if (includeRecordings && "providerMetadata" in message && message.providerMetadata?.type === "audio_read") {
+			budget.consume(message.providerMetadata.output.audio_url, true);
+		}
 		if ("providerMetadata" in message && message.providerMetadata?.type === "video_read") {
-			const { output } = message.providerMetadata;
-			if (typeof output !== "string") budget.consumeRead(output);
+			const { output, codex } = message.providerMetadata;
+			if (typeof output !== "string") {
+				// Codex projects the soundtrack to input_audio, unlike a native atomic read.
+				budget.consumeRead(codex && !includeRecordings ? { frames: output.frames } : output);
+			}
 		}
 		if ("content" in message && Array.isArray(message.content)) {
 			for (const part of message.content) {
@@ -88,6 +105,7 @@ export function getVideoMediaBudget(
 		}
 		if (message.role === "fileMention" && "files" in message) {
 			for (const file of message.files ?? []) {
+				if (includeRecordings && file.audio) budget.consume(file.audio.audio_url, true);
 				if (file.image) budget.consume(`data:${file.image.mimeType};base64,${file.image.data}`);
 			}
 		}

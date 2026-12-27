@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import { getBundledModel, type Model } from "@gajae-code/ai/core";
 import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
@@ -9,6 +9,7 @@ import { Settings } from "../src/config/settings";
 import { createAgentSession } from "../src/sdk/session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import * as audioUtils from "../src/utils/audio";
 
 // Only the HTTP transport is substituted. Exercise prompt expansion, the native stream,
 // tool admission, the local decoder, result wrappers and the subsequent replay request.
@@ -115,6 +116,14 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 			);
 			expect(requests[2].match(/data:image\/jpeg;base64,/g)).toHaveLength(2);
 			expect(requests[2].match(/data:audio\/wav;base64,/g)).toHaveLength(2);
+			// A standalone @mention must see the reserved native soundtracks before choosing a codec.
+			const remaining = getVideoMediaBudget(session.messages).remainingAudioBytes;
+			const voice = path.join(cwd, "voice.wav");
+			await $`ffmpeg -v error -f lavfi -i sine=frequency=660:duration=0.1 ${voice}`;
+			using prepare = spyOn(audioUtils, "prepareAudio");
+			await session.prompt("Compare @voice.wav");
+			expect(prepare.mock.calls[0]?.[1]?.remainingAudioBytes).toBe(remaining);
+			expect(requests[3].match(/data:audio\/wav;base64,/g)).toHaveLength(3);
 			await session.setModelTemporary(getBundledModel("openai", "gpt-5-mini")!, undefined, {
 				cause: "temporary-operation",
 				reason: "temporary-cycle",

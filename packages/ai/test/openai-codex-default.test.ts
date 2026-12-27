@@ -43,7 +43,7 @@ describe("OpenAI Codex defaults", () => {
 				name,
 				api: "openai-codex-responses",
 				reasoning: true,
-				input: ["text", "image"],
+				input: id === "gpt-6.3-astra" ? ["text", "image", "audio"] : ["text", "image"],
 				contextWindow: 1_050_000,
 				maxTokens: 128_000,
 				preferWebsockets: true,
