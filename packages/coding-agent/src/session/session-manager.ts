@@ -4282,7 +4282,7 @@ function createForkTranscriptPublicationRecorder(input: {
 					publishedSha256: confirmation.publishedSha256,
 					publishedIdentity: confirmation.publishedIdentity,
 				};
-			} else if (input.storage instanceof MemorySessionStorage) {
+			} else if (!(input.storage instanceof FileSessionStorage)) {
 				publication = {
 					kind: "explicit-storage",
 					sessionFile,
@@ -19172,10 +19172,17 @@ export class SessionManager {
 			} catch {
 				// Preserve the staging failure.
 			}
-			try {
-				this.#storage.unlinkSync(tempPath);
-			} catch {
-				// A successfully published temp may already have been removed by cleanup.
+			// Only remove the generated temp path when the publication still has the
+			// exact identity it was confirmed with. An ambiguous failure or a path
+			// replaced by another writer is preserved for reconciliation.
+			const publishedIdentity = staged.getPublicationIdentity?.() ?? staged.getConfirmedPublicationIdentity?.();
+			if (publishedIdentity) {
+				try {
+					if (samePublishedTranscriptIdentity(publishedIdentity, this.#storage.statSync(tempPath)))
+						this.#storage.unlinkSync(tempPath);
+				} catch {
+					// The temp path is absent, unreadable, or replaced by another writer.
+				}
 			}
 			throw toError(error);
 		}

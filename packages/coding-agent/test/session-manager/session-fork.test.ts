@@ -256,6 +256,52 @@ describe("SessionManager fork transcript post-publication failures", () => {
 		}
 	});
 
+	it("rolls back an identity-less non-file adapter publication through the adapter", async () => {
+		using tempDir = TempDir.createSync("@gjc-fork-nonfile-adapter-");
+		const root = fs.realpathSync(tempDir.path());
+		const fileStorage = new FileSessionStorage();
+		const adapter = new Proxy(fileStorage, {
+			getPrototypeOf: () => null,
+			get(target, property) {
+				if (property === "openStagedWriter") {
+					return (filePath: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter => {
+						const writer = target.openStagedWriter(filePath, options);
+						return {
+							writeLine: bytes => writer.writeLine(bytes),
+							seekToLine: ordinal => writer.seekToLine(ordinal),
+							patchLine: (ordinal, bytes) => writer.patchLine(ordinal, bytes),
+							flush: () => writer.flush(),
+							fsync: () => writer.fsync(),
+							closeSync: () => writer.closeSync(),
+							publishNoReplace: () => writer.publishNoReplace(),
+						};
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as SessionStorage;
+		const { session, sourceFile } = await createSourceSession(root, root, { storage: adapter });
+		const hookFailure = new Error("post_publish_hook_failed");
+		SessionManagerTestHooks.afterForkTranscriptPublished = () => {
+			throw hookFailure;
+		};
+		try {
+			let error: unknown;
+			try {
+				await session.fork();
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBe(hookFailure);
+			expect(transcriptJsonlNames(root)).toEqual([path.basename(sourceFile)]);
+			expect(session.getSessionFile()).toBe(sourceFile);
+		} finally {
+			SessionManagerTestHooks.afterForkTranscriptPublished = undefined;
+			await session.close();
+		}
+	});
+
 	it("refuses hash-only deletion when a delegating writer hides publication identity getters", async () => {
 		using tempDir = TempDir.createSync("@gjc-fork-getterless-");
 		const root = fs.realpathSync(tempDir.path());
@@ -352,4 +398,41 @@ describe("SessionManager fork transcript post-publication failures", () => {
 			}
 		});
 	}
+
+	it("keeps the published transcript when the fork destination parent directory sync fails", async () => {
+		using tempDir = TempDir.createSync("@gjc-fork-newdir-parent-sync-");
+		const root = fs.realpathSync(tempDir.path());
+		const destinationDir = path.join(root, "new-fork-dir");
+		const { session, sourceFile } = await createSourceSession(root, root);
+		await session.close();
+		const captured = SessionManager.captureTranscriptStrict(sourceFile);
+		if (captured.kind !== "captured") throw new Error(`Expected captured transcript: ${captured.reason}`);
+		const realOpen = fs.promises.open;
+		const syncFailure = new Error("parent_directory_sync_failed");
+		let durabilityAttempted = false;
+		fs.promises.open = (async (...args: Parameters<typeof fs.promises.open>) => {
+			if (String(args[0]) === path.dirname(destinationDir) && args[1] === "r") {
+				durabilityAttempted = true;
+				throw syncFailure;
+			}
+			return await realOpen(...args);
+		}) as typeof fs.promises.open;
+		try {
+			let error: unknown;
+			try {
+				await SessionManager.forkFromCaptured(captured.snapshot, root, destinationDir);
+			} catch (caught) {
+				error = caught;
+			}
+			expect(error).toBe(syncFailure);
+			expect(durabilityAttempted).toBe(true);
+			const published = transcriptJsonlNames(destinationDir);
+			expect(published).toHaveLength(1);
+			expect(fs.readFileSync(path.join(destinationDir, published[0]!), "utf8")).toContain("hello");
+			expect(fs.existsSync(sourceFile)).toBe(true);
+		} finally {
+			fs.promises.open = realOpen;
+			captured.snapshot.close();
+		}
+	});
 });
