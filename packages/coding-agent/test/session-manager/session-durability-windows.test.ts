@@ -45,7 +45,11 @@ import {
 	rebindArtifactTreeDevices,
 	restorePreparedArtifactRoot,
 } from "../../src/session/internal/managed-session-scope";
-import { ManagedSessionStorageTestHooks } from "../../src/session/internal/managed-session-storage";
+import {
+	ManagedSessionDescendantStore,
+	ManagedSessionStorageTestHooks,
+	managedDirectoryRoot,
+} from "../../src/session/internal/managed-session-storage";
 import { SessionManager } from "../../src/session/session-manager";
 import { makeAssistantMessage } from "./helpers";
 
@@ -1751,6 +1755,41 @@ describe("managed session Windows durability", () => {
 			ManagedSessionScopeTestHooks.platform = undefined;
 			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
 			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+		}
+	});
+
+	it("rejects a Windows subtree identity capture that diverges from the expected root", () => {
+		const parent = temporaryDirectory("gjc-managed-store-capture-");
+		temporaryDirectories.push(parent);
+		const sessionsRoot = path.join(parent, "sessions");
+		syncFs.mkdirSync(sessionsRoot, { mode: 0o700 });
+		const root = managedDirectoryRoot(parent);
+		const raw = syncFs.lstatSync(sessionsRoot, { bigint: true });
+		const expected = Object.freeze({
+			canonicalPath: sessionsRoot,
+			dev: BigInt.asUintN(64, raw.dev),
+			ino: BigInt.asUintN(64, raw.ino),
+		});
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = () => ({
+			ok: true,
+			platform: "win32",
+			canonicalPath: `\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\sessions`,
+			dev: (raw.dev + 1n).toString(),
+			ino: (raw.ino + 1n).toString(),
+		});
+		const verify = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		try {
+			expect(
+				() => new ManagedSessionDescendantStore(root, sessionsRoot, undefined, undefined, parent, expected),
+			).toThrow("Managed subtree authority changed during establishment");
+		} finally {
+			verify.mockRestore();
+			Object.defineProperty(process, "platform", platform!);
 		}
 	});
 });

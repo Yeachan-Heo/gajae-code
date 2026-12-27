@@ -1903,6 +1903,18 @@ export class ManagedSessionDescendantStore {
 			subtreePlatform,
 			managedStorageIdentityResolver(),
 		);
+		const capturedStatDev = canonicalDeviceId(subtreeStat.dev, subtreePlatform);
+		const capturedStatIno = canonicalFileId(subtreeStat.ino);
+		if (
+			subtreeIdentity.dev !== capturedStatDev ||
+			subtreeIdentity.ino !== capturedStatIno ||
+			(expectedSubtreeRoot &&
+				(subtreeIdentity.dev !== expectedSubtreeRoot.dev ||
+					subtreeIdentity.ino !== expectedSubtreeRoot.ino ||
+					(expectedSubtreeRoot.volumeGuid !== undefined &&
+						subtreeIdentity.volumeGuid !== expectedSubtreeRoot.volumeGuid)))
+		)
+			throw new Error("Managed subtree authority changed during establishment");
 		this.#subtreeRoot = Object.freeze({
 			canonicalPath: this.#baseDir,
 			dev: subtreeIdentity.dev,
