@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
 import { $ } from "bun";
+import { settingsCapability } from "../src/capability/settings";
 import { withAtomicYamlConfigTransaction } from "../src/config/atomic-yaml-patch";
 import { FileLockTestHooks } from "../src/config/file-lock";
 import { Settings } from "../src/config/settings";
@@ -33,6 +34,71 @@ afterEach(async () => {
 function recover(publish: (snapshot: Readonly<Record<string, unknown>>, enabledModels: string[]) => void) {
 	return withAtomicYamlConfigTransaction(globalPath, global => settings.withRecoveryModelPolicy(global, publish));
 }
+
+test.skipIf(process.platform === "win32")("refuses a redirected global lock in a confined session", async () => {
+	await settings.close();
+	const agentDir = path.dirname(globalPath);
+	settings = await Settings.loadForScope({ cwd: temp.path(), agentDir, projectSettings: false });
+	const original = path.join(agentDir, "original.yml");
+	const other = path.join(agentDir, "other.yml");
+	await fs.rename(globalPath, original);
+	await fs.symlink(original, globalPath);
+	await Bun.write(other, JSON.stringify({ disabledProviders: ["openai"] }));
+	FileLockTestHooks.afterParentMkdir = async candidate => {
+		if (candidate !== `${original}.lock`) return;
+		await fs.unlink(globalPath);
+		await fs.symlink(other, globalPath);
+	};
+	let published = false;
+	const recovery = recover(() => {
+		published = true;
+	});
+	await expect(recovery).rejects.toThrow("Global settings redirected");
+	expect(published).toBe(false);
+});
+
+for (const name of ["config.yml", "settings.json"]) {
+	test.skipIf(process.platform === "win32")(`uses the pinned ${name} through an intermediate link ABA`, async () => {
+		const native = settingsCapability.providers.find(provider => provider.id === "native");
+		if (!native) throw new Error("Missing native settings provider");
+		const root = path.dirname(globalPath);
+		const link = path.join(root, "current");
+		const file = path.join(path.dirname(projectPath), name);
+		await Bun.write(path.join(root, "A", name), JSON.stringify(policy));
+		await Bun.write(path.join(root, "B", name), "{}");
+		await fs.symlink("A", link);
+		await fs.symlink(path.join(link, name), file);
+		const load = native.load.bind(native);
+		const spy = spyOn(native, "load").mockImplementation(async ctx => {
+			await fs.unlink(link);
+			await fs.symlink("B", link);
+			try {
+				return await load(ctx);
+			} finally {
+				await fs.unlink(link);
+				await fs.symlink("A", link);
+			}
+		});
+		try {
+			const published: string[][] = [];
+			await recover((_, models) => published.push(models));
+			expect(spy).toHaveBeenCalledTimes(1);
+			expect(published).toEqual([policy.enabledModels]);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+}
+
+test("rejects a skipped legacy input, but respects a disabled native provider", async () => {
+	await Bun.write(path.join(path.dirname(projectPath), "settings.json"), "{");
+	const published: string[][] = [];
+	await expect(recover((_, models) => published.push(models))).rejects.toThrow("Missing project settings");
+	expect(published).toEqual([]);
+	settings.override("disabledProviders", ["native"]);
+	await recover((_, models) => published.push(models));
+	expect(published).toEqual([[]]);
+});
 
 for (const alias of ["shared", "global"]) {
 	test.skipIf(process.platform === "win32")(`locks the ${alias} symlink target exactly once`, async () => {

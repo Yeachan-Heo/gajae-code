@@ -620,7 +620,7 @@ async function readYamlFileState(configPath: string): Promise<YamlFileState> {
 	}
 }
 
-export async function readYaml(configPath: string): Promise<YamlReadResult> {
+async function readYaml(configPath: string): Promise<YamlReadResult> {
 	const file = await readYamlFileState(configPath);
 	const root = file.exists ? YAML.parse(file.raw) : undefined;
 	return { ...file, current: record(root) ?? {}, root };

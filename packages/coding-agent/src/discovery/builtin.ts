@@ -1000,6 +1000,41 @@ registerProvider<CustomTool>(toolCapability.id, {
 });
 
 // Settings
+export interface RecoveryProjectFile {
+	target: string;
+	read(): Promise<string>;
+}
+
+// Only the unpublished recovery view uses pinned inputs. Ordinary and isolated
+// discovery continue to resolve their own files through the normal reader.
+const recoveryFiles = new WeakMap<NonNullable<LoadContext["settings"]>, ReadonlyMap<string, RecoveryProjectFile>>();
+
+export async function withRecoveryProjectFiles<T>(
+	view: NonNullable<LoadContext["settings"]>,
+	files: ReadonlyMap<string, RecoveryProjectFile>,
+	load: () => Promise<T>,
+): Promise<T> {
+	recoveryFiles.set(view, files);
+	try {
+		return await load();
+	} finally {
+		recoveryFiles.delete(view);
+	}
+}
+
+async function readSettingsFile(ctx: LoadContext, file: string, scope: ReadScope): Promise<string | null> {
+	const files = scope === "project" && !ctx.isolatedHome && ctx.settings ? recoveryFiles.get(ctx.settings) : undefined;
+	if (!files) return readBuiltinFile(ctx, file, scope);
+	const pinned = files.get(path.resolve(file));
+	if (!pinned) return null;
+	// Keep the project reader's containment check on the selected real target,
+	// not on the lexical link which could temporarily name a different file.
+	const root = await fs.realpath(ctx.repoRoot ?? ctx.cwd);
+	const relative = path.relative(root, pinned.target);
+	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+	return pinned.read();
+}
+
 async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 	const items: Settings[] = [];
 	const warnings: string[] = [];
@@ -1018,7 +1053,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 	for (const { dir, level } of await getConfigDirs(ctx)) {
 		const scope = readScopeForLevel(level);
 		const settingsPath = await canonicalBuiltinPath(ctx, path.join(dir, "settings.json"), scope);
-		const settingsContent = settingsPath ? await readBuiltinFile(ctx, settingsPath, scope) : null;
+		const settingsContent = settingsPath ? await readSettingsFile(ctx, settingsPath, scope) : null;
 		if (settingsContent && settingsPath) {
 			const data = tryParseJson<Record<string, unknown>>(settingsContent);
 			if (data) {
@@ -1035,7 +1070,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 
 		const configPath = await canonicalBuiltinPath(ctx, path.join(dir, "config.yml"), scope);
 		if (!configPath) continue;
-		const configContent = await readBuiltinFile(ctx, configPath, scope);
+		const configContent = await readSettingsFile(ctx, configPath, scope);
 		if (!configContent) continue;
 
 		const data = parseYamlSettings(configContent, configPath);

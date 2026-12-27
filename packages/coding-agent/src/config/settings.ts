@@ -35,6 +35,7 @@ import { YAML } from "bun";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
 import { loadCapability } from "../discovery";
+import { type RecoveryProjectFile, withRecoveryProjectFiles } from "../discovery/builtin";
 import { extractWorkflowSetting, type WorkflowSettingKey } from "../gjc-runtime/workflow-settings";
 import { isLightTheme, setAutoThemeMapping, setColorBlindMode, setSymbolPreset } from "../modes/theme/theme";
 import {
@@ -61,7 +62,6 @@ import {
 	deleteByPath,
 	enqueueAtomicYamlOperation,
 	isSafeAtomicYamlPath,
-	readYaml,
 	reserveDeferredSettingsSave,
 	setByPath,
 	withAtomicYamlConfigTransaction,
@@ -1102,25 +1102,31 @@ export class Settings implements NotificationSettingsReader {
 		) => void,
 	): Promise<void> {
 		const view = new Settings({ cwd: this.#cwd, agentDir: this.#agentDir, inMemory: true });
-		if (!this.#projectSettings) {
-			const snapshot = global.current;
-			view.#global = snapshot as RawSettings;
-			view.#overrides = structuredClone(this.#overrides);
-			view.#rebuildMerged();
-			return publish(snapshot, view.get("enabledModels"), view.get("disabledProviders"));
-		}
-
-		const dir = path.resolve(this.#cwd, ".gjc");
-		const projectPath = path.join(dir, "config.yml");
-		const directory = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
-		const projectTarget = canonicalConfigPath(projectPath);
+		const globalPath = this.#configPath ?? global.configPath;
+		if (canonicalConfigPath(globalPath) !== global.configPath)
+			throw new Error("Global settings redirected during recovery");
 		// Pin both the lexical entry and the file it reaches before waiting for the
 		// project lock. An in-place edit can be reread; a different target cannot.
 		const watch = (file: string, target = canonicalConfigPath(file)) => {
 			const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 			const initial = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 			if (entry && !initial?.isFile()) throw new Error(`Expected a regular settings file: ${file}`);
-			return () => {
+			const pinned = initial && {
+				target,
+				async read() {
+					const flags = fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : fs.constants.O_NONBLOCK);
+					const handle = await fs.promises.open(target, flags);
+					try {
+						const opened = await handle.stat({ bigint: true });
+						if (!opened.isFile() || opened.dev !== initial.dev || opened.ino !== initial.ino)
+							throw new Error("Settings replaced during profile recovery");
+						return await handle.readFile("utf8");
+					} finally {
+						await handle.close();
+					}
+				},
+			};
+			const version = () => {
 				const link = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 				const current = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 				if (
@@ -1134,12 +1140,19 @@ export class Settings implements NotificationSettingsReader {
 				}
 				return current && `${current.size}:${current.mtimeNs}:${current.ctimeNs}`;
 			};
+			return { file, pinned, version };
 		};
-		const versions = [
-			watch(this.#configPath ?? global.configPath, global.configPath),
-			watch(projectPath, projectTarget),
-			watch(path.join(dir, "settings.json")),
-		];
+		const globalFile = watch(globalPath, global.configPath);
+		const dir = path.resolve(this.#cwd, ".gjc");
+		const projectPath = path.join(dir, "config.yml");
+		const directory = this.#projectSettings ? fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }) : undefined;
+		const projectTarget = this.#projectSettings ? canonicalConfigPath(projectPath) : undefined;
+		const projectFiles = new Map<string, RecoveryProjectFile>();
+		const project = projectTarget ? [watch(projectPath, projectTarget), watch(path.join(dir, "settings.json"))] : [];
+		for (const { file, pinned } of project) {
+			if (pinned) projectFiles.set(file, pinned);
+		}
+		const versions = [globalFile, ...project].map(file => file.version);
 		const refresh = async () => {
 			// Editors need not take writer locks. Retry only discovery, never publication,
 			// and rebuild every layer so a newly restrictive policy takes effect too.
@@ -1147,16 +1160,21 @@ export class Settings implements NotificationSettingsReader {
 				const before = versions.map(version => version());
 				const runtimeGeneration = this.#runtimeGeneration;
 				view.#overrides = structuredClone(this.#overrides);
-				const snapshot = (await readYaml(global.configPath)).current;
-				if (attempt && projectTarget !== global.configPath) await readYaml(projectTarget);
-				view.#global = snapshot as RawSettings;
+				const snapshot = globalFile.pinned
+					? (rawSettingsRecord(YAML.parse(await globalFile.pinned.read())) ?? {})
+					: {};
+				view.#global = snapshot;
 				view.#project = {};
 				view.#rebuildMerged();
-				view.#project = await view.#loadProjectSettings(true);
-				view.#rebuildMerged();
-				const current = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
-				if (directory?.dev !== current?.dev || directory?.ino !== current?.ino)
-					throw new Error("Project directory changed during recovery");
+				if (this.#projectSettings) {
+					view.#project = await withRecoveryProjectFiles(view, projectFiles, () =>
+						view.#loadProjectSettings(true, projectFiles),
+					);
+					view.#rebuildMerged();
+					const current = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+					if (directory?.dev !== current?.dev || directory?.ino !== current?.ino)
+						throw new Error("Project directory changed during recovery");
+				}
 				if (versions.some((version, index) => version() !== before[index])) continue;
 				if (runtimeGeneration !== this.#runtimeGeneration) continue;
 				return publish(snapshot, view.get("enabledModels"), view.get("disabledProviders"));
@@ -1164,7 +1182,7 @@ export class Settings implements NotificationSettingsReader {
 			throw new Error("Settings changed during profile recovery");
 		};
 		// Never create a project configuration directory just to store a lock.
-		if (!directory) return refresh();
+		if (!directory || !projectTarget) return refresh();
 		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(dir)))
 			throw new Error("Cannot verify the project configuration directory during recovery");
 		if (projectTarget === global.configPath) return refresh();
@@ -2843,7 +2861,10 @@ export class Settings implements NotificationSettingsReader {
 		return reconciled.settings;
 	}
 
-	async #loadProjectSettings(bypassCache = false): Promise<RawSettings> {
+	async #loadProjectSettings(
+		bypassCache = false,
+		recoveryFiles?: ReadonlyMap<string, RecoveryProjectFile>,
+	): Promise<RawSettings> {
 		if (!this.#projectSettings) return {};
 		try {
 			const result = await loadCapability(settingsCapability.id, {
@@ -2852,6 +2873,18 @@ export class Settings implements NotificationSettingsReader {
 				settings: this,
 				bypassCache,
 			});
+			if (recoveryFiles && !this.get("disabledProviders").includes("native")) {
+				// Provider errors and invalid items normally become warnings. Recovery
+				// must not interpret a missing input as a more permissive policy.
+				const discovered = new Set(
+					(result.items as SettingsCapabilityItem[])
+						.filter(item => item.level === "project" && item._source.provider === "native")
+						.map(item => path.resolve(item.path)),
+				);
+				for (const file of recoveryFiles.keys()) {
+					if (!discovered.has(file)) throw new Error(`Missing project settings during recovery: ${file}`);
+				}
+			}
 			let merged: RawSettings = {};
 
 			// Log any warnings from settings discovery (parse failures, unreadable files, etc.)
@@ -2885,6 +2918,7 @@ export class Settings implements NotificationSettingsReader {
 			const reconciled = reconcileSettingsSchema(migrated);
 			return reconciled.settings;
 		} catch (error) {
+			if (recoveryFiles) throw error;
 			// A malformed project file is tolerated (its layer is skipped), but a
 			// marker-read failure (EACCES/EISDIR/transient I/O - an fs error with
 			// a code, not a parse error) must PROPAGATE: silently returning {}
