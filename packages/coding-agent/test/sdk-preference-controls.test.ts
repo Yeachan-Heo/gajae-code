@@ -4978,7 +4978,7 @@ describe("SDK preference controls", () => {
 		expect(requests.map(model => `${model.provider}/${model.id}`)).toEqual(["openrouter/xai/grok-4.3"]);
 	});
 
-	it("isolates a bare sibling's failed required proxy restore and task dispatch from the profile publisher", async () => {
+	async function recoverBareProxySibling() {
 		const f = await fixture(true);
 		const direct: Model = { ...first, id: "grok-4.3", provider: "xai" };
 		const proxied: Model = { ...direct, id: "xai/grok-4.3", provider: "litellm" };
@@ -5007,18 +5007,7 @@ describe("SDK preference controls", () => {
 		expect(planner).toBeDefined();
 		const session = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
 		f.sessions.push(session);
-		const controls = createSdkPreferenceControls(session);
-		try {
-			await controls.selectModel({
-				provider: "fixture",
-				modelId: second.id,
-				scope: "session",
-				preserveGlobalProfile: true,
-			});
-		} finally {
-			controls.dispose();
-		}
-		expect(session.model).toBe(second);
+		await preserveSecond(session);
 		expect(session.getProfileInstalledOverrideState().agentModelOverrides.size).toBe(0);
 		f.settings.setGlobalModelRole("default", "fixture/first");
 		vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
@@ -5052,6 +5041,101 @@ describe("SDK preference controls", () => {
 		expect(modelSelectorList(await dispatchSdkExecutorModel({ ...f, session }))).toEqual([
 			"litellm/xai/grok-4.3:high",
 		]);
+		return { f, session, planner };
+	}
+
+	async function preserveSecond(session: AgentSession) {
+		const controls = createSdkPreferenceControls(session);
+		try {
+			await controls.selectModel({
+				provider: "fixture",
+				modelId: second.id,
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			expect(session.model).toBe(second);
+		} finally {
+			controls.dispose();
+		}
+	}
+
+	async function failRequiredProxyRestore(f: Fixture, session: AgentSession) {
+		f.settings.set("modelProfile.proxyProvider", "missing-proxy");
+		f.settings.set("modelProfile.proxyMode", "always");
+		await f.settings.flush();
+		await expect(session.newSession()).resolves.toBe(true);
+		expect(session.model).toBe(first);
+		expect(modelSelectorList(await dispatchSdkExecutorModel({ ...f, session }))).toEqual(["fixture/first"]);
+		expect(session.getAgentModelOverrides().executor).toBeUndefined();
+		expect(session.resolveRoleModelWithThinking("executor").model).toBeUndefined();
+		expect(session.getAgentModelOverrides().planner).toBe("fixture/nested/second:high");
+	}
+
+	it("isolates a bare sibling's failed required proxy restore and task dispatch from the profile publisher", async () => {
+		const { f, session, planner } = await recoverBareProxySibling();
+		await preserveSecond(session);
+		await failRequiredProxyRestore(f, session);
+		expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(planner);
+		expect(modelSelectorList(await dispatchSdkExecutorModel(f))).toEqual(["xai/grok-4.3:high"]);
+	});
+
+	async function checkSiblingPublication(f: Fixture, session: AgentSession) {
+		const shared = structuredClone(f.settings.getOverride("task.agentModelOverrides"));
+		expect(shared?.executor).toBe("xai/grok-4.3:high");
+		const revision = f.settings.getOverrideRevision("task.agentModelOverrides");
+		const executor = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "executor");
+		const planner = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+		expect(executor).toBeDefined();
+		expect(planner).toBeDefined();
+		await failRequiredProxyRestore(f, session);
+		expect(f.settings.getOverride("task.agentModelOverrides")).toEqual(shared);
+		expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(revision);
+		expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "executor")).toBe(executor);
+		expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(planner);
+	}
+
+	it("excludes a sibling's direct republication of the same profile after a proxied install", async () => {
+		const { f, session } = await recoverBareProxySibling();
+		await preserveSecond(session);
+		const publisher = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(publisher);
+		await preserveSecond(publisher);
+		f.settings.set("modelProfile.proxyMode", "fallback");
+		await f.settings.flush();
+		await expect(publisher.newSession()).resolves.toBe(true);
+		await checkSiblingPublication(f, session);
+		expect(modelSelectorList(await dispatchSdkExecutorModel({ ...f, session: publisher }))).toEqual([
+			"xai/grok-4.3:high",
+		]);
+	});
+
+	it("excludes a sibling's temporary direct publication while syncEagerDelegation is pending", async () => {
+		const { f } = await recoverBareProxySibling();
+		const session = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(session);
+		await preserveSecond(session);
+		expect(session.getProfileInstalledOverrideState().agentModelOverrides.size).toBe(0);
+		const publisher = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+		f.sessions.push(publisher);
+		await preserveSecond(publisher);
+		f.settings.set("modelProfile.proxyMode", "fallback");
+		await f.settings.flush();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const sync = publisher.syncEagerDelegation.bind(publisher);
+		vi.spyOn(publisher, "syncEagerDelegation").mockImplementationOnce(async () => {
+			entered.resolve();
+			await release.promise;
+			await sync();
+		});
+		const transition = publisher.newSession();
+		try {
+			await expect(Promise.race([entered.promise, transition])).resolves.toBeUndefined();
+			await checkSiblingPublication(f, session);
+		} finally {
+			release.resolve();
+			await expect(transition).resolves.toBe(true);
+		}
 	});
 
 	it("falls back to the independent default without leaving direct task roles after required proxy validation fails during restore", async () => {

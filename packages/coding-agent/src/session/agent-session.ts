@@ -303,7 +303,9 @@ import {
 	type PreparedModelProfileActivation,
 	type ProfileInstalledOverrideOwnership,
 	prepareModelProfileActivation,
+	profileAgentRoute,
 	publishPreparedModelProfileActivation,
+	publishProfileAgentOverrides,
 	recordPublishedModelProfileActivationUsage,
 	resolveMissingSessionModelRecovery,
 	resolveModelProfileDefaultChain,
@@ -3554,10 +3556,6 @@ export interface AgentSessionProfileInstalledOverrideState {
 	activationDurableConfigFingerprint?: string;
 	activationDurableConfigWriteEpoch?: number;
 }
-
-// Shared Settings can expose another session's rewritten profile selectors. Track
-// their entry tokens separately from the session's authority to undo a publication.
-const publishedProfileAgentOverrides = new WeakMap<symbol, string>();
 
 interface PreservedGlobalDefaultRestore {
 	model?: Model;
@@ -27328,11 +27326,10 @@ export class AgentSession {
 			published = true;
 			const activatedModelRolesOverrideRevision = modelRolesPublication.revision;
 			const activatedModelRoleEntryRevisions = modelRolesPublication.entryRevisions;
-			const agentModelOverridesPublication = this.settings.override(
-				"task.agentModelOverrides",
-				{ ...prepared.baseAgentModelOverrides, ...prepared.agentModelOverrides },
+			const agentModelOverridesPublication = publishProfileAgentOverrides(
+				prepared,
 				agentModelOverridesRevision,
-				{ claimedKeys: Object.keys(prepared.agentModelOverrides) },
+				false,
 			);
 			publication.publishedAgentModelOverrideEntryRevisions = agentModelOverridesPublication.entryRevisions;
 			const activatedAgentModelOverridesOverrideRevision = agentModelOverridesPublication.revision;
@@ -29263,15 +29260,18 @@ export class AgentSession {
 	 * excluded for this session only.
 	 */
 	#releaseFailedProfileRoleOverrides(profile: ModelProfileDefinition | undefined): void {
+		const foreignRoutes = new Set<string>();
 		if (profile) {
 			for (const role of Object.keys(resolveProfileBindings(profile).agentModelOverrides)) {
 				const revision = this.settings.getOverrideEntryRevision("task.agentModelOverrides", role);
-				const publisher = revision && publishedProfileAgentOverrides.get(revision);
+				const publisher = profileAgentRoute(revision);
 				if (
-					!this.#activeProfileInstalledAgentOverrides.has(role) &&
 					publisher &&
-					this.#modelProfileNamesMatch(publisher, profile.name)
+					this.#modelProfileNamesMatch(publisher.profile, profile.name) &&
+					(!this.#activeProfileInstalledAgentOverrides.has(role) ||
+						this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role) !== revision)
 				) {
+					foreignRoutes.add(role);
 					this.#failedProfileAgentModelOverrideExclusions.set(role, undefined);
 				}
 			}
@@ -29333,8 +29333,9 @@ export class AgentSession {
 		const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
 		let agentOverridesChanged = false;
 		const agentOverridesClaimedKeys: string[] = [];
+		const restoredRevisions = new Map<string, symbol>();
 		for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
-			if (this.#activeProfileManualAgentModelOverrides.has(role)) continue;
+			if (foreignRoutes.has(role) || this.#activeProfileManualAgentModelOverrides.has(role)) continue;
 			const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
 			if (
 				installed !== undefined &&
@@ -29345,7 +29346,14 @@ export class AgentSession {
 			)
 				continue;
 			const restoredBaseline = baseline ?? globalAgentOverrides?.[role as never];
-			if (!agentModelOverridesOwned) {
+			const route = profileAgentRoute(this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role));
+			// A sibling's original selector belongs back in Settings, but is not
+			// an independently validated route for this failed restoration.
+			if (route?.baselineRevision && baseline !== undefined) {
+				this.#failedProfileAgentModelOverrideExclusions.set(role, undefined);
+				if (!agentModelOverridesOwned) continue;
+				restoredRevisions.set(role, route.baselineRevision);
+			} else if (!agentModelOverridesOwned) {
 				this.#failedProfileAgentModelOverrideExclusions.set(role, restoredBaseline);
 				continue;
 			}
@@ -29356,6 +29364,7 @@ export class AgentSession {
 					agentOverridesChanged = true;
 				}
 			} else if (
+				restoredRevisions.has(role) ||
 				!util.isDeepStrictEqual(
 					normalizeModelSelectorValue(agentOverrides[role]),
 					normalizeModelSelectorValue(restoredBaseline),
@@ -29369,6 +29378,7 @@ export class AgentSession {
 		if (agentOverridesChanged) {
 			const publication = this.settings.override("task.agentModelOverrides", agentOverrides, Symbol(), {
 				claimedKeys: agentOverridesClaimedKeys,
+				...(restoredRevisions.size ? { entryRevisions: restoredRevisions } : {}),
 			});
 			this.#activeProfileAgentModelOverridesOverrideRevision = publication.revision;
 		}
@@ -29654,18 +29664,6 @@ export class AgentSession {
 					? ownership.agentModelOverrideEntryRevisions.get(role)
 					: this.settings.getOverrideEntryRevision("task.agentModelOverrides", role),
 			);
-		const profile = this.getActivatedModelProfile();
-		if (profile && agentModelOverrides.length > 0) {
-			for (const [role, revision] of this.#activeProfileInstalledAgentOverrideEntryRevisions) {
-				if (
-					revision !== undefined &&
-					!this.#activeProfileManualAgentModelOverrides.has(role) &&
-					this.settings.getOverrideEntryRevision("task.agentModelOverrides", role) === revision
-				) {
-					publishedProfileAgentOverrides.set(revision, profile);
-				}
-			}
-		}
 		if (this.#activeProfileActivationDurableRoles === undefined) {
 			this.#activeProfileActivationDurableRoles = {
 				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),

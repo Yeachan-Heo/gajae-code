@@ -2997,6 +2997,59 @@ function rollbackProfileInstallation(
 	return previous;
 }
 
+// A shared role becomes visible to sibling sessions inside Settings.override(),
+// before delegation sync and before installation is confirmed. Bind provenance
+// to the entry token up front, independently of authority to undo the write.
+interface ProfileAgentRoute {
+	profile: string;
+	baselineRevision?: symbol;
+}
+const profileAgentRoutes = new WeakMap<symbol, ProfileAgentRoute>();
+
+export function profileAgentRoute(revision: symbol | undefined): ProfileAgentRoute | undefined {
+	return revision === undefined ? undefined : profileAgentRoutes.get(revision);
+}
+
+export function publishProfileAgentOverrides(
+	prepared: PreparedModelProfileActivation,
+	revision = Symbol(),
+	claimOmissions = true,
+) {
+	const claimedKeys = Object.keys(prepared.agentModelOverrides);
+	const entryRevisions = new Map<string, symbol>();
+	for (const role of claimedKeys) {
+		const token = Symbol();
+		entryRevisions.set(role, token);
+		const previous = prepared.previousAgentModelOverrideEntryRevisions.get(role);
+		const installed = prepared.previousProfileInstalledOverrideState;
+		const baseline = prepared.baseAgentModelOverrides[role];
+		let baselineRevision: symbol | undefined;
+		if (baseline !== undefined) {
+			if (
+				installed?.agentModelOverrides.has(role) &&
+				selectorValuesEqual(baseline, installed.agentModelOverrides.get(role))
+			) {
+				// Reapplying our own route keeps the original baseline, not our last publication.
+				baselineRevision = profileAgentRoute(
+					installed.installedAgentModelOverrideEntryRevisions?.get(role),
+				)?.baselineRevision;
+			} else if (
+				profileAgentRoute(previous) &&
+				selectorValuesEqual(baseline, prepared.previousAgentModelOverridesOverride?.[role])
+			) {
+				baselineRevision = previous;
+			}
+		}
+		profileAgentRoutes.set(token, { profile: prepared.profileName, baselineRevision });
+	}
+	return prepared.settings.override(
+		"task.agentModelOverrides",
+		{ ...prepared.baseAgentModelOverrides, ...prepared.agentModelOverrides },
+		revision,
+		{ claimedKeys, claimOmissions, entryRevisions },
+	);
+}
+
 function capturePublishedModelProfileActivationState(
 	prepared: PreparedModelProfileActivation,
 	publishedOverrides: {
@@ -3109,15 +3162,7 @@ export function publishPreparedModelProfileActivation(
 		Symbol(),
 		{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
 	);
-	const agentModelOverridesPublication = prepared.settings.override(
-		"task.agentModelOverrides",
-		{
-			...prepared.baseAgentModelOverrides,
-			...prepared.agentModelOverrides,
-		},
-		Symbol(),
-		{ claimedKeys: Object.keys(prepared.agentModelOverrides), claimOmissions: true },
-	);
+	const agentModelOverridesPublication = publishProfileAgentOverrides(prepared);
 	const publishedModelRoles = snapshotOverridePublication(modelRolesPublication);
 	const publishedAgentModelOverrides = snapshotOverridePublication(agentModelOverridesPublication);
 	prepared.session.setActiveModelProfile?.(prepared.profileName, true, prepared.projectSourcedDefault);
@@ -3428,15 +3473,7 @@ export async function applyPreparedModelProfileActivation(
 			activatedModelRolesPublication = snapshotOverridePublication(modelRolesPublication);
 			modelRolesChanged = true;
 			activationStage = "agent role overrides";
-			const agentModelOverridesPublication = prepared.settings.override(
-				"task.agentModelOverrides",
-				{
-					...prepared.baseAgentModelOverrides,
-					...prepared.agentModelOverrides,
-				},
-				Symbol(),
-				{ claimedKeys: Object.keys(prepared.agentModelOverrides), claimOmissions: true },
-			);
+			const agentModelOverridesPublication = publishProfileAgentOverrides(prepared);
 			activatedAgentModelOverridesPublication = snapshotOverridePublication(agentModelOverridesPublication);
 			overridesChanged = true;
 		}
@@ -4095,17 +4132,7 @@ export async function applyModelProfileRuntimeBindings(
 				{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
 			),
 		);
-		activatedAgentModelOverridesPublication = snapshotOverridePublication(
-			prepared.settings.override(
-				"task.agentModelOverrides",
-				{
-					...prepared.baseAgentModelOverrides,
-					...prepared.agentModelOverrides,
-				},
-				Symbol(),
-				{ claimedKeys: Object.keys(prepared.agentModelOverrides), claimOmissions: true },
-			),
-		);
+		activatedAgentModelOverridesPublication = snapshotOverridePublication(publishProfileAgentOverrides(prepared));
 		prepared.session.setActiveModelProfile?.(prepared.profileName, true, prepared.projectSourcedDefault);
 		try {
 			await prepared.session.syncEagerDelegation?.();
