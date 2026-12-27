@@ -88,6 +88,7 @@ import {
 	type GitDelta,
 	type Harness as HarnessKind,
 	type Observation,
+	type PrimitiveResponse,
 	type RecoveryClassification,
 	type RetryBudget,
 	SESSION_SCHEMA_VERSION,
@@ -1846,19 +1847,30 @@ export default class Harness extends Command {
 		if (restoredOwner?.live) {
 			const resolved = await resolveOwner(root, sessionId);
 			if (resolved.live && resolved.socketPath) {
-				state = await loadState(root, sessionId);
-				writeJson(
-					buildResponse(state, true, {
+				// Only the restored owner knows whether replay left the prior command
+				// unresolved. Reuse its live action list, not a lifecycle-only guess.
+				const live = (await callEndpoint(resolved.socketPath, {
+					verb: "observe",
+					input: { sessionId },
+				})) as PrimitiveResponse;
+				if (!live.ok) {
+					writeJson(live);
+					process.exitCode = 1;
+					return;
+				}
+				writeJson({
+					...live,
+					evidence: {
 						pending: false,
 						...(ownerNeverStarted ? { bootstrappedOwner: true } : { restoredOwner: true }),
 						decision,
-						observation: { ...observation, lifecycle: state.lifecycle, ownerLive: true },
+						observation: { ...observation, ...(live.evidence.observation as Observation), ownerLive: true },
 						ownerExit: beforeExit,
 						ownerRuntime: restoredOwner.runtime,
 						...(restoredOwner.fallbackReason ? { ownerFallbackReason: restoredOwner.fallbackReason } : {}),
 						...(vanishReceiptId ? { vanishReceiptId } : {}),
-					}),
-				);
+					},
+				});
 				return;
 			}
 		}

@@ -491,7 +491,7 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		expect(controlRequests).toBe(1);
 	}, 60_000);
 
-	for (const outcome of ["failed", "completed"]) {
+	for (const outcome of ["failed", "completed", "unresolved"]) {
 		it(`recover preserves a replayed ${outcome} prompt when restoring a dead owner`, async () => {
 			gitInit(workspace);
 			const started = await runHarness([
@@ -505,8 +505,9 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			const commandId = "fixture-command";
 			await writeSessionState(root, {
 				...state,
-				lifecycle: "submitted",
-				promptStartPending: true,
+				...(outcome === "unresolved"
+					? { lifecycle: "observing" as const }
+					: { lifecycle: "submitted" as const, promptStartPending: true }),
 				promptCommandId: commandId,
 			});
 			await acquireLease(root, SID, {
@@ -517,17 +518,20 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 				ttlMs: 30_000,
 			});
 			const failed = outcome === "failed";
-			replayEvents = [
-				{
-					type: "event",
-					payload: {
-						type: "agent_end",
-						sessionId: SID,
-						commandId,
-						...(failed ? { outcome: { kind: "failed" } } : {}),
-					},
-				},
-			];
+			replayEvents =
+				outcome === "unresolved"
+					? []
+					: [
+							{
+								type: "event",
+								payload: {
+									type: "agent_end",
+									sessionId: SID,
+									commandId,
+									...(failed ? { outcome: { kind: "failed" } } : {}),
+								},
+							},
+						];
 
 			const recovered = await runHarness(["recover", "--session", SID]);
 			expect(recovered.code).toBe(0);
@@ -546,6 +550,27 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			const ends = (await readEvents(root, SID, 0)).filter(
 				event => event.kind === "rpc_agent_completed" || event.kind === "rpc_agent_failed",
 			);
+			if (outcome === "unresolved") {
+				expect(ends).toHaveLength(0);
+				expect(recovered.json?.nextAllowedActions).toContainEqual({
+					verb: "submit",
+					available: false,
+					reason: "prompt-terminal-pending",
+				});
+				expect(
+					(
+						await runHarness([
+							"operate",
+							"--session",
+							SID,
+							"--input",
+							JSON.stringify({ goal: "finish", maxIterations: 0 }),
+						])
+					).code,
+				).toBe(1);
+				expect(controlRequests).toBe(0);
+				return;
+			}
 			expect(ends).toHaveLength(1);
 			expect(ends[0]).toMatchObject({ kind: `rpc_agent_${outcome}`, evidence: { commandId } });
 			if (failed) {
