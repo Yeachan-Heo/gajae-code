@@ -19605,13 +19605,15 @@ export class SessionManager {
 				}
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
-					if (
-						!stage.boundedCold &&
-						stage.sourceSha256 !== undefined &&
-						this.#transcriptTextSha256(this.#sessionFile) !== stage.sourceSha256
-					) {
+					if (!stage.boundedCold && stage.sourceSha256 !== undefined) {
+						if (this.#transcriptTextSha256(this.#sessionFile) !== stage.sourceSha256) {
+							transition.dispose();
+							return { kind: "not_promoted" };
+						}
+						// Without replaceExactSync there is no atomic compare-and-replace across the
+						// digest check and rename, so a concurrent append could be overwritten.
 						transition.dispose();
-						return { kind: "not_promoted" };
+						return { kind: "unknown", error: new Error("Exact staged replacement is unavailable") };
 					}
 					this.#closePersistWriterInternalSync();
 					if (stage.boundedCold) {
