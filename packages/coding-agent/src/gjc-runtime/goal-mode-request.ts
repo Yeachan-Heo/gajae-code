@@ -16,6 +16,7 @@ import { removeFileAudited, writeJsonAtomic } from "./state-writer";
 export const GJC_SESSION_FILE_ENV = "GJC_SESSION_FILE";
 export const GJC_SESSION_ID_ENV = "GJC_SESSION_ID";
 export const GJC_SESSION_CWD_ENV = "GJC_SESSION_CWD";
+export const GJC_SKIP_PROJECT_SETTINGS_ENV = "GJC_SKIP_PROJECT_SETTINGS";
 
 const REQUEST_VERSION = 1;
 export const DEFAULT_ULTRAGOAL_OBJECTIVE =
@@ -276,8 +277,11 @@ export function buildGjcRuntimeSessionEnv(input: {
 	sessionFile?: string | null;
 	sessionId?: string | null;
 	cwd?: string | null;
+	skipProjectSettings?: boolean;
 }): Record<string, string> {
-	const env: Record<string, string> = {};
+	const env: Record<string, string> = {
+		[GJC_SKIP_PROJECT_SETTINGS_ENV]: input.skipProjectSettings === true ? "1" : "0",
+	};
 	if (input.sessionFile) env[GJC_SESSION_FILE_ENV] = input.sessionFile;
 	if (input.sessionId) env[GJC_SESSION_ID_ENV] = input.sessionId;
 	if (input.cwd) env[GJC_SESSION_CWD_ENV] = input.cwd;

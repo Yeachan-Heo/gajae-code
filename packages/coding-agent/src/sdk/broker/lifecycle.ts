@@ -8222,8 +8222,7 @@ async function releaseIdleHost(
 		});
 	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
 		if (
-			!current ||
-			!current.live ||
+			!current?.live ||
 			current.terminal ||
 			current.terminalUncertain ||
 			current.ephemeral ||
