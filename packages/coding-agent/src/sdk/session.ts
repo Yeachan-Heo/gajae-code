@@ -224,6 +224,7 @@ import {
 	captureMonitorNotificationDestination,
 	type ForkContextSeed,
 	isSessionDisposalIncompleteError,
+	postToolSessionCleanupCapability,
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
 	sendMonitorNotification,
@@ -7398,7 +7399,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		hasSession = true;
 		// Register terminal cleanup before any startup check can throw so a rejected
 		// construction still unregisters the agent, retires owned jobs, and closes owned
-		// settings/auth storage through session disposal.
+		// settings/auth storage once registered tool cleanup has settled.
 		{
 			let cleanupPromise: Promise<void> | undefined;
 			const finishCleanup = async (): Promise<void> => {
@@ -7422,16 +7423,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						} catch (error) {
 							failures.push(error);
 						}
-						try {
-							await closeOwnedAuthStorage();
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedSettings();
-						} catch (error) {
-							failures.push(error);
-						}
 					}
 					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
 				})();
@@ -7439,7 +7430,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				void cleanup.catch(() => {});
 				return cleanup;
 			};
+			let ownedResourceCleanupPromise: Promise<void> | undefined;
+			const finishOwnedResourceCleanup = async (): Promise<void> => {
+				if (ownedResourceCleanupPromise) return ownedResourceCleanupPromise;
+				const cleanup = (async () => {
+					const failures: unknown[] = [];
+					try {
+						await closeOwnedAuthStorage();
+					} catch (error) {
+						failures.push(error);
+					}
+					try {
+						await closeOwnedSettings();
+					} catch (error) {
+						failures.push(error);
+					}
+					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
+				})();
+				ownedResourceCleanupPromise = cleanup;
+				void cleanup.catch(() => {});
+				return cleanup;
+			};
 			session.registerToolSessionCleanup(finishCleanup);
+			// Owned auth storage/settings close only after every registered tool cleanup settles.
+			session[postToolSessionCleanupCapability](finishOwnedResourceCleanup);
 		}
 		// Empty-config grants can acquire session servers later, without a deferred starter.
 		// Their restores still belong to teardown, and must never disconnect a successor.

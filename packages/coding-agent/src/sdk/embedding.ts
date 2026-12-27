@@ -24,116 +24,14 @@ import {
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { FileSessionStorage } from "../session/session-storage";
 import { createSdkPreferenceControls } from "./preference-controls";
-import type { SdkRevisionInput, SdkRevisionResult } from "./protocol/revision-contracts";
-import { reviseSession, SdkRevisionError, type SdkRevisionRuntimeOptions } from "./revision-controls";
+import {
+	type EmbeddedRevisionInput,
+	type EmbeddedRevisionOptions,
+	reviseSession,
+	SdkRevisionError,
+	type SdkRevisionResult,
+} from "./revision-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
-
-export type EmbeddedRevisionInput =
-	| Omit<Extract<SdkRevisionInput, { action?: "edit" }>, "sessionId">
-	| Omit<Extract<SdkRevisionInput, { action: "select" }>, "sessionId">;
-export type EmbeddedRevisionOptions = Pick<SdkRevisionRuntimeOptions, "onRunAccepted" | "onPreflightAcceptCommit">;
-export type { SdkRevisionResult } from "./protocol/revision-contracts";
-export { SdkRevisionError } from "./revision-controls";
-
-/** Answered sibling prompt revisions; identifiers are exact transcript entry IDs. */
-export interface EmbeddedPromptRevision {
-	index: number;
-	count: number;
-	previous?: string;
-	next?: string;
-}
-
-const promptRevisionCache = new WeakMap<
-	SessionManager,
-	{
-		identity: number;
-		leaf: string | null;
-		revisions: Map<string, EmbeddedPromptRevision | null>;
-	}
->();
-
-const isUserPrompt = (entry: SessionEntry | undefined): boolean =>
-	entry?.type === "message" && entry.message.role === "user";
-const isConversation = (entry: SessionEntry): boolean =>
-	entry.type === "message" ||
-	entry.type === "custom_message" ||
-	entry.type === "compaction" ||
-	entry.type === "branch_summary";
-
-/** Oldest first, retaining manager order for ties and unreadable timestamps. */
-function orderedRevisionEntries(entries: SessionEntry[]): SessionEntry[] {
-	return entries
-		.map((entry, order) => ({ entry, order, time: Date.parse(entry.timestamp) }))
-		.sort((left, right) => {
-			const elapsed = left.time - right.time;
-			return (Number.isNaN(elapsed) ? 0 : elapsed) || left.order - right.order;
-		})
-		.map(item => item.entry);
-}
-
-/** Public read-only projection. Revision navigation belongs exclusively to the factory's revise control. */
-export function getEmbeddedPromptRevision(
-	session: CreateAgentSessionResult["session"],
-	entryId: string,
-): EmbeddedPromptRevision | undefined {
-	if (session.sessionLifecycle.disposed || session.sessionLifecycle.transitioning) return undefined;
-	const manager = session.sessionManager;
-	const identity = manager.getSessionIdentityGeneration();
-	const leaf = manager.getLeafId();
-	let cache = promptRevisionCache.get(manager);
-	if (!cache || cache.identity !== identity) {
-		cache = { identity, leaf, revisions: new Map() };
-		promptRevisionCache.set(manager, cache);
-	} else if (cache.leaf !== leaf) {
-		let current = leaf;
-		let answersOnly = false;
-		for (let steps = 0; current && steps < 64; steps++) {
-			const entry = manager.getEntry(current);
-			if (!entry || isUserPrompt(entry)) break;
-			if (current === cache.leaf) {
-				answersOnly = true;
-				break;
-			}
-			current = entry.parentId;
-		}
-		if (!answersOnly) cache.revisions.clear();
-		cache.leaf = leaf;
-	}
-	const cached = cache.revisions.get(entryId);
-	if (cached !== undefined) return cached ? { ...cached } : undefined;
-	const entry = manager.getEntry(entryId);
-	if (!entry || !isUserPrompt(entry)) return undefined;
-	let anchor = entry.parentId;
-	while (anchor) {
-		const parent = manager.getEntry(anchor);
-		if (!parent || isConversation(parent)) break;
-		anchor = parent.parentId;
-	}
-	const children = (id: string | null) =>
-		orderedRevisionEntries(id === null ? manager.getTree().map(node => node.entry) : manager.getChildren(id));
-	const prompts: SessionEntry[] = [];
-	const pending = children(anchor);
-	for (let index = 0; index < pending.length; index++) {
-		const candidate = pending[index]!;
-		if (isUserPrompt(candidate)) prompts.push(candidate);
-		else if (!isConversation(candidate)) pending.push(...children(candidate.id));
-	}
-	const revisions = orderedRevisionEntries(prompts).filter(
-		prompt => prompt.id === entryId || manager.getChildren(prompt.id).length > 0,
-	);
-	const index = revisions.findIndex(prompt => prompt.id === entryId);
-	const result =
-		index < 0 || revisions.length < 2
-			? undefined
-			: {
-					index,
-					count: revisions.length,
-					...(index > 0 ? { previous: revisions[index - 1]!.id } : {}),
-					...(index < revisions.length - 1 ? { next: revisions[index + 1]!.id } : {}),
-				};
-	cache.revisions.set(entryId, result ?? null);
-	return result ? { ...result } : undefined;
-}
 
 export interface EmbeddedAgentSessionOptions
 	extends Omit<CreateAgentSessionOptions, "sessionManager" | "settings" | "modelRegistry" | "agentRegistry"> {
@@ -487,45 +385,6 @@ export async function createEmbeddedAgentSession(
 		}
 		if (failures.length > 1) throw new AggregateError(failures, "Embedding initialization and cleanup failed");
 		throw error;
-	}
-}
-
-/** Read-only inventory; neither recovery nor writer admission is performed. */
-export async function listEmbeddedProjectSessions(input: { cwd: string; agentDir: string; directory: string }) {
-	const [managed, local] = await Promise.all([
-		SessionManager.listManagedForResumePickerReadOnly(input.cwd, input.agentDir),
-		SessionManager.listForResumePickerReadOnly(input.cwd, input.directory),
-	]);
-	return { managed, local };
-}
-
-/** Capture and copy through the SDK's strict immutable transcript boundary. */
-export async function forkEmbeddedSession(
-	input: { file: string; cwd: string; owner?: { readonly surface: SessionOwnerSurface } } & (
-		| { directory: string }
-		| { agentDir: string; managed: true }
-	),
-) {
-	// The source is read in place and never claimed, so a session another process holds forks too;
-	// the copy is claimed under the embedding's surface.
-	const capture = SessionManager.captureTranscriptStrict(input.file);
-	if (capture.kind !== "captured") throw new Error("Could not capture source transcript for fork");
-	try {
-		const destination =
-			"managed" in input ? SessionManager.managedDestination(input.cwd, input.agentDir) : input.directory;
-		const copied = await SessionManager.forkFromCaptured(
-			capture.snapshot,
-			input.cwd,
-			destination,
-			undefined,
-			undefined,
-			undefined,
-			embeddedOwnership(input.owner),
-		);
-		if (copied.kind !== "forked") throw new Error("Could not create captured session fork");
-		return copied.manager;
-	} finally {
-		capture.snapshot.close();
 	}
 }
 

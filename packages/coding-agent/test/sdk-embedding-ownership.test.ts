@@ -2,8 +2,14 @@ import { afterEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { findSessionOwnershipError, isTranscriptBusy, SessionOwnershipError } from "../src/sdk";
-import { createEmbeddedAgentSession, deleteEmbeddedSession, forkEmbeddedSession } from "../src/sdk/embedding";
+import {
+	createEmbeddedAgentSession,
+	deleteEmbeddedSession,
+	findSessionOwnershipError,
+	forkEmbeddedSession,
+	isTranscriptBusy,
+	SessionOwnershipError,
+} from "../src/sdk";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 import { primaryControlSurfaceFor } from "../src/session/primary-control-surface";
 import { SessionManager } from "../src/session/session-manager";
