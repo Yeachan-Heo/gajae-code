@@ -812,29 +812,36 @@ function reconcileLegacyRoleTails(
 	const requestedPaths = new Set(patches.map(patch => patch.path));
 	const rawTails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
 	const persistedLegacyTails = legacyFallbackTailsRecord(getByPath(current, ["legacyFallbackTails"]));
+	const resultingActiveModelRoles: Record<string, unknown> = {
+		...after,
+		...projectModelRoles,
+		...overrideModelRoles,
+	};
 	const remainingRawTails = { ...rawTails };
 	const removedTails = new Map<string, string[]>();
 	let touchedLegacyTail = false;
 	let removedRawTail = false;
 	for (const role of changed) {
 		const hasRawTail = Object.hasOwn(rawTails, role);
+		const rawTailSelectors = selectorChain(rawTails[role]);
 		const trackedTails = migratedLegacyTails.get(role) ?? [];
+		const overrideRole = selectorChain(overrideModelRoles[role]);
+		const effectiveProjectRole = overrideRole.length > 0 ? overrideRole : selectorChain(projectModelRoles[role]);
+		// Project and runtime override chains are not persisted by Settings. Keep
+		// the raw global tail while it is the only durable source for an
+		// effective non-global role chain.
+		const keepRawTail = hasRawTail && rawTailSelectors.some(selector => effectiveProjectRole.includes(selector));
 		if (hasRawTail || trackedTails.length > 0) touchedLegacyTail = true;
-		if (hasRawTail) removedRawTail = true;
-		mergeLegacyTailSelectors(removedTails, role, selectorChain(rawTails[role]));
+		if (hasRawTail && !keepRawTail) removedRawTail = true;
+		mergeLegacyTailSelectors(removedTails, role, rawTailSelectors);
 		mergeLegacyTailSelectors(removedTails, role, trackedTails);
-		delete remainingRawTails[role];
+		if (!keepRawTail) delete remainingRawTails[role];
 	}
 	if (!touchedLegacyTail) return;
 
 	const retry = rawSettingsRecord(getByPath(current, ["retry"])) ?? {};
 	const retryKeys = Object.keys(retry);
 	const hasPolicy = getByPath(current, ["retry", "fallbackRevertPolicy"]) !== undefined;
-	const resultingActiveModelRoles: Record<string, unknown> = {
-		...after,
-		...projectModelRoles,
-		...overrideModelRoles,
-	};
 	const policyTails = new Map<string, string[]>();
 	for (const [role, selectors] of Object.entries(persistedLegacyTails))
 		mergeLegacyTailSelectors(policyTails, role, selectors);
@@ -862,7 +869,7 @@ function reconcileLegacyRoleTails(
 				mergeLegacyTailSelectors(provenance, role, selectorChain(tail));
 			}
 			for (const [role, selectors] of provenance) {
-				const active = selectorChain(after[role]);
+				const active = selectorChain(resultingActiveModelRoles[role]);
 				const activeTails = selectors.filter(selector => active.includes(selector));
 				if (activeTails.length > 0) next[role] = activeTails;
 			}
@@ -1013,6 +1020,43 @@ function applySettingsPatch(raw: RawSettings, patch: SettingsPatch): void {
 		return;
 	}
 	setByPath(raw, patch.path.split("."), patch.value);
+}
+
+/** Build requested patches for reconciling ordinary (queued) role writes. */
+function ordinaryRoleReconcilePatches(
+	current: RawSettings,
+	captured: readonly SettingsPatch[],
+): AtomicYamlPatch[] | undefined {
+	const hasUserRoleChange = captured.some(
+		patch =>
+			!patch.legacyFallbackMigration &&
+			(patch.modelRole !== undefined || patch.path === "modelRoles" || patch.path.startsWith("modelRoles.")),
+	);
+	if (!hasUserRoleChange) return undefined;
+	const after = structuredClone(current);
+	for (const patch of captured) {
+		if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+		applySettingsPatch(after, { ...patch, value: structuredClone(patch.value) });
+	}
+	const requested: AtomicYamlPatch[] = [];
+	const afterModelRoles = getByPath(after, ["modelRoles"]);
+	requested.push(
+		afterModelRoles === undefined
+			? { path: "modelRoles", op: "unset" }
+			: { path: "modelRoles", op: "set", value: afterModelRoles },
+	);
+	for (const patch of captured) {
+		if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+		if (patch.legacyFallbackMigration) continue;
+		if (patch.modelRole !== undefined || patch.path === "modelRoles" || patch.path.startsWith("modelRoles."))
+			continue;
+		requested.push(
+			patch.value === undefined
+				? { path: patch.path, op: "unset" }
+				: { path: patch.path, op: "set", value: structuredClone(patch.value) },
+		);
+	}
+	return requested;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3067,16 +3111,24 @@ export class Settings implements NotificationSettingsReader {
 		const storedLegacyTailsRaw = getByPath(this.#global, ["legacyFallbackTails"]);
 		const storedLegacyTails = legacyFallbackTailsRecord(storedLegacyTailsRaw);
 		const persistedGlobalRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
+		const persistedProjectRoles = shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"]));
+		const persistedOverrideRoles = shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"]));
 		const restoredLegacyTails = new Map<string, string[]>();
 		for (const [role, tails] of Object.entries(storedLegacyTails)) {
-			const active = selectorChain(persistedGlobalRoles[role]);
-			const activeTails = tails.filter(selector => active.includes(selector));
+			const candidates = new Set([
+				...selectorChain(persistedGlobalRoles[role]),
+				...selectorChain(persistedProjectRoles[role]),
+				...selectorChain(persistedOverrideRoles[role]),
+				...selectorChain(globalChains[role]),
+				...selectorChain(projectChains[role]),
+				...selectorChain(overrideChains[role]),
+			]);
+			const activeTails = tails.filter(selector => candidates.has(selector));
 			if (activeTails.length > 0) restoredLegacyTails.set(role, activeTails);
 		}
 		this.#rememberMigratedLegacyTails(restoredLegacyTails);
 		const retainedGlobalChains: Record<string, unknown> = {};
 		const migratedTails = new Map<string, string[]>();
-		const globalMigratedTails = new Map<string, string[]>();
 		const effectiveRoles = shallowModelSelectorRecord(getByPath(this.#merged, ["modelRoles"]));
 		for (const role of roles) {
 			const source = Object.hasOwn(overrideChains, role)
@@ -3109,7 +3161,6 @@ export class Settings implements NotificationSettingsReader {
 			setByPath(target, ["modelRoles"], { ...targetRoles, [role]: chain });
 			migratedTails.set(role, tail);
 			if (target === this.#global) {
-				globalMigratedTails.set(role, tail);
 				this.#recordLegacyFallbackMigrationPatch("modelRoles", getByPath(this.#global, ["modelRoles"]));
 			}
 			if (target !== this.#global && Object.hasOwn(globalChains, role))
@@ -3120,11 +3171,30 @@ export class Settings implements NotificationSettingsReader {
 				);
 			}
 		}
+		const retainedGlobalChainRoles = Object.keys(retainedGlobalChains);
+		const hadGlobalPolicy = getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined;
+		if (storedLegacyTailsRaw === undefined && hadGlobalPolicy && retainedGlobalChainRoles.length > 0) {
+			// A base-version partial migration folded a global legacy tail into a
+			// multi-selector global role without persisted provenance while
+			// retaining raw tails for project/override-owned roles. Recover those
+			// folded tails so replacing the folded role can still retire the
+			// policy preserved alongside the retained chains.
+			const globalRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
+			for (const [role, value] of Object.entries(globalRoles)) {
+				if (roles.has(role)) continue;
+				if (hasOwnModelRole(this.#project, role) || hasOwnModelRole(this.#overrides, role)) continue;
+				const chain = selectorChain(value);
+				if (chain.length < 2) continue;
+				mergeLegacyTailSelectors(migratedTails, role, chain.slice(1));
+			}
+		}
 		this.#rememberMigratedLegacyTails(migratedTails);
 		this.#rebuildMerged();
 		const activeModelRoles = shallowModelSelectorRecord(getByPath(this.#merged, ["modelRoles"]));
+		const hadStoredLegacyTails = Object.keys(storedLegacyTails).length > 0;
 		const shouldRetirePolicy =
-			roles.size > 0 && !activeRoleDependsOnLegacyTail(activeModelRoles, this.#migratedLegacyTails);
+			(roles.size > 0 || hadStoredLegacyTails) &&
+			!activeRoleDependsOnLegacyTail(activeModelRoles, this.#migratedLegacyTails);
 		for (const source of [this.#project, this.#overrides]) {
 			deleteByPath(source, ["retry", "fallbackChains"]);
 			if (shouldRetirePolicy) deleteByPath(source, ["retry", "fallbackRevertPolicy"]);
@@ -3155,7 +3225,6 @@ export class Settings implements NotificationSettingsReader {
 		// Persist only genuinely migrated legacy tails so a restart can still
 		// clear fallbackRevertPolicy when those tails are replaced without
 		// mistaking user-authored multi-selector chains for migration output.
-		const finalGlobalRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
 		const hasGlobalPolicy = getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined;
 		const nextLegacyTails: Record<string, string[]> = {};
 		if (hasGlobalPolicy) {
@@ -3163,11 +3232,11 @@ export class Settings implements NotificationSettingsReader {
 			for (const [role, selectors] of restoredLegacyTails) {
 				mergeLegacyTailSelectors(provenance, role, selectors);
 			}
-			for (const [role, selectors] of globalMigratedTails) {
+			for (const [role, selectors] of migratedTails) {
 				mergeLegacyTailSelectors(provenance, role, selectors);
 			}
 			for (const [role, selectors] of provenance) {
-				const active = selectorChain(finalGlobalRoles[role]);
+				const active = selectorChain(activeModelRoles[role]);
 				const activeTails = selectors.filter(selector => active.includes(selector));
 				if (activeTails.length > 0) nextLegacyTails[role] = activeTails;
 			}
@@ -7130,6 +7199,19 @@ export class Settings implements NotificationSettingsReader {
 							}
 						}
 						this.#fenceNotificationValidationForExternalDurableDelta(current, captured);
+						const requestedRolePatches = ordinaryRoleReconcilePatches(current, captured);
+						let roleCleanupPatches: AtomicYamlPatch[] = [];
+						if (requestedRolePatches) {
+							const requestedCount = requestedRolePatches.length;
+							reconcileLegacyRoleTails(
+								current,
+								requestedRolePatches,
+								shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"])),
+								shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"])),
+								this.#migratedLegacyTails,
+							);
+							roleCleanupPatches = requestedRolePatches.slice(requestedCount);
+						}
 						durableBeforeWrite = structuredClone(current);
 						const roleWritePatchEntry = captured.find(
 							patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
@@ -7142,6 +7224,10 @@ export class Settings implements NotificationSettingsReader {
 							if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
 							applySettingsPatch(current, patch);
 						}
+						for (const patch of roleCleanupPatches) {
+							if (patch.op === "unset") deleteByPath(current, patch.path.split("."));
+							else setByPath(current, patch.path.split("."), structuredClone(patch.value));
+						}
 						if (hasRoleWritePatch && pendingRoleWriteRoles.length > 0) {
 							const rebased = buildDurableModelProfileRoleWritePatch(current, pendingRoleWriteRoles);
 							if (rebased?.op === "set") {
@@ -7152,7 +7238,7 @@ export class Settings implements NotificationSettingsReader {
 								);
 							}
 						}
-						return { shouldWrite: captured.length > 0 };
+						return { shouldWrite: captured.length > 0 || roleCleanupPatches.length > 0 };
 					},
 					shouldWrite: result => result.shouldWrite,
 					mutationPaths: () => captured.map(settingsPatchKey),

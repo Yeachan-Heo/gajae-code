@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "@gajae-code/coding-agent/config/file-lock";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { validateSettingPatch } from "@gajae-code/coding-agent/config/settings-schema";
 import { logger } from "@gajae-code/utils";
 import { YAML } from "bun";
 
@@ -126,9 +127,18 @@ describe("retry.fallbackChains migration", () => {
 		]);
 		const durable = await readGlobal();
 		expect(durable.modelRoles).toEqual({ default: "global/new" });
-		expect(durable.retry).toEqual({ fallbackRevertPolicy: "never" });
+		expect(durable.retry).toEqual({
+			fallbackRevertPolicy: "never",
+			fallbackChains: { default: ["global/tail"] },
+		});
+		expect(durable.legacyFallbackTails).toEqual({ default: ["global/tail"] });
 		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
 		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		expect(restarted.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(restarted.get("retry.fallbackRevertPolicy")).toBe("never");
 	});
 
 	test("preserves an explicit project retry.fallbackRevertPolicy across a runtime global-tail removal", async () => {
@@ -154,7 +164,7 @@ describe("retry.fallbackChains migration", () => {
 		]);
 		const durable = await readGlobal();
 		expect(durable.modelRoles).toEqual({ default: "global/new" });
-		expect(durable.retry).toBeUndefined();
+		expect(durable.retry).toEqual({ fallbackChains: { default: ["global/tail"] } });
 		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
 		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
 	});
@@ -183,7 +193,7 @@ describe("retry.fallbackChains migration", () => {
 		]);
 		const durable = await readGlobal();
 		expect(durable.modelRoles).toEqual({ default: "global/new" });
-		expect(durable.retry).toBeUndefined();
+		expect(durable.retry).toEqual({ fallbackChains: { default: ["global/tail"] } });
 		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
 		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
 	});
@@ -487,6 +497,154 @@ describe("post-migration ordinary saves", () => {
 
 		const persisted = await readGlobal();
 		expect((persisted.modelRoles as Record<string, unknown>).default).toBe("user/new-choice");
+	});
+
+	test("retires retry.fallbackRevertPolicy after setModelRole replacement and restart", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+
+		settings.setModelRole("default", "global/new");
+		await settings.flush();
+
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(durable.legacyFallbackTails).toBeUndefined();
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		expect(restarted.getModelRole("default")).toBe("global/new");
+		expect(restarted.getGlobal("retry.fallbackRevertPolicy")).toBeUndefined();
+	});
+
+	test("reconciles provenance and policy when set replaces modelRoles wholesale", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		settings.set("modelRoles", { default: "global/new" });
+		await settings.flush();
+
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(durable.legacyFallbackTails).toBeUndefined();
+	});
+});
+
+describe("base-version partial migration upgrade", () => {
+	test("preserves retained project tails and recovered base-folded provenance across restart", async () => {
+		await writeGlobal({
+			modelRoles: {
+				default: ["global/head", "global/tail"],
+				executor: "global/exec",
+			},
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { executor: ["global/executor-tail"] },
+			},
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({ modelRoles: { executor: "project/head" } }),
+		);
+
+		const first = await Settings.init({ agentDir: root, cwd: root });
+		expect(first.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(first.getModelRole("executor")).toEqual(["project/head", "global/executor-tail"]);
+		let durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({
+			default: ["global/head", "global/tail"],
+			executor: "global/exec",
+		});
+		expect(durable.retry).toEqual({
+			fallbackRevertPolicy: "never",
+			fallbackChains: { executor: ["global/executor-tail"] },
+		});
+		expect(durable.legacyFallbackTails).toEqual({
+			default: ["global/tail"],
+			executor: ["global/executor-tail"],
+		});
+
+		await first.commitAtomicBatchWithCurrent(async () => [
+			{
+				path: "modelRoles",
+				op: "set",
+				value: { default: ["global/head", "global/tail"], executor: "global/new" },
+			},
+		]);
+		durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({
+			default: ["global/head", "global/tail"],
+			executor: "global/new",
+		});
+		expect(durable.retry).toEqual({
+			fallbackRevertPolicy: "never",
+			fallbackChains: { executor: ["global/executor-tail"] },
+		});
+		expect(durable.legacyFallbackTails).toEqual({
+			default: ["global/tail"],
+			executor: ["global/executor-tail"],
+		});
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		expect(restarted.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(restarted.getModelRole("executor")).toEqual(["project/head", "global/executor-tail"]);
+
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{
+				path: "modelRoles",
+				op: "set",
+				value: { default: "global/new-default", executor: "global/exec" },
+			},
+		]);
+		durable = await readGlobal();
+		expect(durable.retry).toEqual({
+			fallbackRevertPolicy: "never",
+			fallbackChains: { executor: ["global/executor-tail"] },
+		});
+		expect(durable.legacyFallbackTails).toEqual({ executor: ["global/executor-tail"] });
+
+		restarted.override("modelRoles", { executor: "override/new" });
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{
+				path: "modelRoles",
+				op: "set",
+				value: { default: "global/new-default", executor: "global/new" },
+			},
+		]);
+		durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new-default", executor: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(durable.legacyFallbackTails).toBeUndefined();
+	});
+});
+
+describe("legacy fallback provenance patch ingress", () => {
+	test("rejects legacyFallbackTails at generic config.patch validation", () => {
+		const detail =
+			"Legacy fallback-tail provenance is internal to settings migration and cannot be patched generically.";
+		expect(validateSettingPatch({ legacyFallbackTails: { default: ["global/tail"] } })).toEqual([
+			{ path: "legacyFallbackTails", detail },
+		]);
+		expect(validateSettingPatch({ "legacyFallbackTails.default": ["global/tail"] })).toEqual([
+			{ path: "legacyFallbackTails.default", detail },
+		]);
 	});
 });
 

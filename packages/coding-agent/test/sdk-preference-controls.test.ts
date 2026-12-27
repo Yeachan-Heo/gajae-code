@@ -760,6 +760,7 @@ describe("SDK preference controls", () => {
 			{ temperature: Number.NaN },
 			{ "modelProfile.default": profile.name },
 			{ "modelProfile.ownership": { version: 1 } },
+			{ legacyFallbackTails: { default: ["fixture/first"] } },
 			{ modelRoles: { default: "fixture/first" } },
 			{ "task.agentModelOverrides": { critic: "fixture/first" } },
 			{ "notifications.telegram.enabled": true },

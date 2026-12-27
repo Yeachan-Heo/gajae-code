@@ -4633,6 +4633,14 @@ export function validateSettingPatch(patch: Record<string, unknown>): Array<{ pa
 	const issues: Array<{ path: string; detail: string }> = [];
 	const knownPaths = new Set(Object.keys(SETTINGS_SCHEMA));
 	for (const [path, value] of Object.entries(patch)) {
+		if (path === "legacyFallbackTails" || path.startsWith("legacyFallbackTails.")) {
+			issues.push({
+				path,
+				detail:
+					"Legacy fallback-tail provenance is internal to settings migration and cannot be patched generically.",
+			});
+			continue;
+		}
 		if (path === "modelProfile.default") {
 			issues.push({
 				path,

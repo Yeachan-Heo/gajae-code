@@ -111,6 +111,37 @@ describe("config CLI schema coverage", () => {
 		).rejects.toThrow("process.exit");
 	});
 
+	it("hides the internal legacy fallback-tail provenance record from config CLI operations", async () => {
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("process.exit");
+		}) as never);
+		const provenance = { default: ["global/tail"] } as const;
+		await Settings.init();
+		settings.set("legacyFallbackTails", provenance as never);
+
+		await runConfigCommand({ action: "list", flags: { json: true } });
+		const listed = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0])) as Record<string, unknown>;
+		expect(listed).not.toHaveProperty("legacyFallbackTails");
+
+		await expect(
+			runConfigCommand({ action: "get", key: "legacyFallbackTails", flags: { json: true } }),
+		).rejects.toThrow("process.exit");
+		await expect(
+			runConfigCommand({
+				action: "set",
+				key: "legacyFallbackTails",
+				value: '{"default":["global/tail"]}',
+				flags: { json: true },
+			}),
+		).rejects.toThrow("process.exit");
+		await expect(
+			runConfigCommand({ action: "reset", key: "legacyFallbackTails", flags: { json: true } }),
+		).rejects.toThrow("process.exit");
+		expect(settings.getGlobal("legacyFallbackTails") as unknown).toEqual(provenance);
+	});
+
 	it("hides the internal model-profile role-write record from config CLI operations", async () => {
 		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 		vi.spyOn(console, "error").mockImplementation(() => {});
