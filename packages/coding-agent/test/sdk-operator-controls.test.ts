@@ -444,7 +444,9 @@ describe("session-bound SDK operator controls", () => {
 		restores.push(() => execute.mockRestore());
 		const ref = { operationId: controls.execute({ text: "$ owned()" }).operation.operationId };
 		const unrelated = session.executePython("unrelated()", undefined, { excludeFromContext: true });
-		await settle();
+		// executePython reaches its module-mocked executor after an async import.
+		const signalsDeadline = Date.now() + 1000;
+		while (signals.length < 2 && Date.now() < signalsDeadline) await Bun.sleep(0);
 		expect(signals).toHaveLength(2);
 		controls.cancel(ref);
 		expect(signals[0]?.aborted).toBe(true);
