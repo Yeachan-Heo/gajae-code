@@ -329,6 +329,530 @@ describe("Telegram provider supervisor ownership", () => {
 			fs.rmSync(agentDir, { recursive: true, force: true });
 		}
 	});
+	test("local publication-attempt persistence does not run inside the paused provider-wait scope", async () => {
+		const agentDir = tempAgentDir();
+		const events: Array<{ kind: string; pauseDepth: number }> = [];
+		let pauseDepth = 0;
+		const control = {
+			pauseTimeout: () => {
+				pauseDepth += 1;
+				let active = true;
+				return () => {
+					if (!active) return;
+					active = false;
+					pauseDepth -= 1;
+				};
+			},
+		};
+		const fsImpl = {
+			...fs.promises,
+			writeFile: async (file: string, data: string, options?: fs.WriteFileOptions): Promise<void> => {
+				if (file.includes("telegram-presentation-state.json.")) events.push({ kind: "persist", pauseDepth });
+				await fs.promises.writeFile(file, data, options);
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async () => {
+				events.push({ kind: "botApi", pauseDepth });
+				return { ok: true, result: { message_id: 1 } };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			const receipts = daemon.publicationReceiptHarnessForTest();
+			const frames = daemon.notificationFrameHarnessForTest();
+			await receipts.claimPublication("frame:pause:1");
+			events.length = 0;
+			const result = await frames.runWithControl(control, () =>
+				frames.callPublicationBotApiClassified("frame:pause:1", "sendMessage", { chat_id: "42", text: "x" }),
+			);
+			expect(result.outcome.kind).toBe("accepted");
+			expect(events.filter(event => event.kind === "persist").length).toBeGreaterThan(0);
+			expect(events.filter(event => event.kind === "persist").every(event => event.pauseDepth === 0)).toBe(true);
+			expect(events.filter(event => event.kind === "botApi")).toEqual([{ kind: "botApi", pauseDepth: 1 }]);
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("notification-to-flush path keeps local receipt persistence inside the active timeout", async () => {
+		const agentDir = tempAgentDir();
+		const events: Array<{ kind: string; method?: string; pauseDepth: number }> = [];
+		let pauseDepth = 0;
+		const control = {
+			pauseTimeout: () => {
+				pauseDepth += 1;
+				let active = true;
+				return () => {
+					if (!active) return;
+					active = false;
+					pauseDepth -= 1;
+				};
+			},
+		};
+		const fsImpl = {
+			...fs.promises,
+			writeFile: async (file: string, data: string, options?: fs.WriteFileOptions): Promise<void> => {
+				if (file.includes("telegram-presentation-state.json.")) events.push({ kind: "persist", pauseDepth });
+				await fs.promises.writeFile(file, data, options);
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async method => {
+				events.push({ kind: "botApi", method, pauseDepth });
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				return { ok: true, result: { message_id: 1 } };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			const subscription = notificationSubscription("flush-pause-session");
+			daemon.attachmentRoutingHarnessForTest().attach(subscription);
+			const session = daemon.sessions.get(subscription.sessionId);
+			if (!session) throw new Error("Expected routed attachment session.");
+			session.replayPending = false;
+			events.length = 0;
+			await daemon.notificationFrameHarnessForTest().deliverFrame(
+				subscription,
+				{
+					body: { type: "turn_stream", sessionId: subscription.sessionId, text: "hello", phase: "finalized" },
+					name: "turn_stream",
+					sessionId: subscription.sessionId,
+					generation: 1,
+					publicationId: "frame:pause:flush:1",
+					seq: 1,
+				},
+				control,
+			);
+			const persists = events.filter(event => event.kind === "persist");
+			expect(persists.length).toBeGreaterThan(0);
+			expect(persists.every(event => event.pauseDepth === 0)).toBe(true);
+			expect(
+				events.some(event => event.kind === "botApi" && event.method === "sendMessage" && event.pauseDepth === 1),
+			).toBe(true);
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("notification-frame topic creation and identity rename pause provider waits but not local persistence", async () => {
+		const agentDir = tempAgentDir();
+		const events: Array<{ kind: string; method?: string; pauseDepth: number }> = [];
+		let pauseDepth = 0;
+		const control = {
+			pauseTimeout: () => {
+				pauseDepth += 1;
+				let active = true;
+				return () => {
+					if (!active) return;
+					active = false;
+					pauseDepth -= 1;
+				};
+			},
+		};
+		const fsImpl = {
+			...fs.promises,
+			fsyncFile: async (file: string): Promise<void> => {
+				const handle = await fs.promises.open(file, "r+");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+			fsyncDirectory: async (directory: string): Promise<void> => {
+				const handle = await fs.promises.open(directory, "r");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+			writeFile: async (file: string, data: string, options?: fs.WriteFileOptions): Promise<void> => {
+				if (file.includes("telegram-topics.json.") || file.includes("telegram-presentation-state.json."))
+					events.push({ kind: "persist", pauseDepth });
+				await fs.promises.writeFile(file, data, options);
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async method => {
+				events.push({ kind: "botApi", method, pauseDepth });
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "createForumTopic") return { ok: true, result: { message_thread_id: 555 } };
+				if (method === "sendMessage") return { ok: true, result: { message_id: 1 } };
+				return { ok: true, result: true };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			await daemon.loadTopics();
+			const subscription = notificationSubscription("topic-pause-session");
+			daemon.attachmentRoutingHarnessForTest().attach(subscription);
+			const session = daemon.sessions.get(subscription.sessionId);
+			if (!session) throw new Error("Expected routed attachment session.");
+			session.replayPending = false;
+			const frames = daemon.notificationFrameHarnessForTest();
+			events.length = 0;
+			await frames.runWithControl(control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Initial topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			await frames.runWithControl(control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Renamed topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			const methodDepths = (method: string): number[] =>
+				events.filter(event => event.kind === "botApi" && event.method === method).map(event => event.pauseDepth);
+			expect(methodDepths("createForumTopic")).toEqual([1]);
+			expect(methodDepths("editForumTopic")).toEqual([1]);
+			expect(events.filter(event => event.kind === "persist").length).toBeGreaterThan(0);
+			expect(events.filter(event => event.kind === "persist").every(event => event.pauseDepth === 0)).toBe(true);
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("callers awaiting a shared topic creation pause while the provider call is held", async () => {
+		const agentDir = tempAgentDir();
+		const createStarted = Promise.withResolvers<void>();
+		const releaseCreate = Promise.withResolvers<void>();
+		let createCalls = 0;
+		const makeControl = () => {
+			let depth = 0;
+			return {
+				get depth() {
+					return depth;
+				},
+				control: {
+					pauseTimeout: () => {
+						depth += 1;
+						let active = true;
+						return () => {
+							if (!active) return;
+							active = false;
+							depth -= 1;
+						};
+					},
+				},
+			};
+		};
+		const fsImpl = {
+			...fs.promises,
+			fsyncFile: async (file: string): Promise<void> => {
+				const handle = await fs.promises.open(file, "r+");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+			fsyncDirectory: async (directory: string): Promise<void> => {
+				const handle = await fs.promises.open(directory, "r");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async method => {
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "createForumTopic") {
+					createCalls += 1;
+					createStarted.resolve();
+					await releaseCreate.promise;
+					return { ok: true, result: { message_thread_id: 555 } };
+				}
+				if (method === "sendMessage") return { ok: true, result: { message_id: 1 } };
+				return { ok: true, result: true };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			await daemon.loadTopics();
+			const subscription = notificationSubscription("shared-topic-pause-session");
+			daemon.attachmentRoutingHarnessForTest().attach(subscription);
+			const session = daemon.sessions.get(subscription.sessionId);
+			if (!session) throw new Error("Expected routed attachment session.");
+			session.replayPending = false;
+			const frames = daemon.notificationFrameHarnessForTest();
+			const firstControl = makeControl();
+			const secondControl = makeControl();
+			const first = frames.runWithControl(firstControl.control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Shared topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			await createStarted.promise;
+			const second = frames.runWithControl(secondControl.control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Shared topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			const deadline = Date.now() + 1_000;
+			while (secondControl.depth !== 1) {
+				if (Date.now() > deadline) throw new Error("Shared topic waiter did not pause during provider creation.");
+				await Bun.sleep(5);
+			}
+			expect(firstControl.depth).toBe(1);
+			expect(secondControl.depth).toBe(1);
+			releaseCreate.resolve();
+			await Promise.all([first, second]);
+			expect(createCalls).toBe(1);
+			expect(firstControl.depth).toBe(0);
+			expect(secondControl.depth).toBe(0);
+		} finally {
+			releaseCreate.resolve();
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("frames queued behind an active provider-paid flush pause their timeout until their own work starts", async () => {
+		const agentDir = tempAgentDir();
+		const held = Promise.withResolvers<void>();
+		const heldStarted = Promise.withResolvers<void>();
+		let holdFirstTurn = true;
+		const botApi: BotApi = {
+			call: async (method, body) => {
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "sendMessage") {
+					const text = String((body as { text?: unknown }).text ?? "");
+					if (holdFirstTurn && text.startsWith("queued-")) {
+						holdFirstTurn = false;
+						heldStarted.resolve();
+						await held.promise;
+					}
+					return { ok: true, result: { message_id: 1 } };
+				}
+				return { ok: true, result: true };
+			},
+		};
+		const makeControl = () => {
+			let depth = 0;
+			return {
+				get depth() {
+					return depth;
+				},
+				control: {
+					pauseTimeout: () => {
+						depth += 1;
+						let active = true;
+						return () => {
+							if (!active) return;
+							active = false;
+							depth -= 1;
+						};
+					},
+				},
+			};
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				botApi,
+			});
+			const frames = daemon.notificationFrameHarnessForTest();
+			const subscriptions: NotificationSubscription[] = [];
+			for (let index = 0; index < 6; index++) {
+				const subscription = notificationSubscription(`flush-contention-${index}`);
+				subscriptions.push(subscription);
+				daemon.attachmentRoutingHarnessForTest().attach(subscription);
+				const session = daemon.sessions.get(subscription.sessionId);
+				if (!session) throw new Error("Expected routed attachment session.");
+				session.replayPending = false;
+			}
+			const makeFrame = (index: number) => ({
+				body: {
+					type: "turn_stream",
+					sessionId: subscriptions[index]!.sessionId,
+					text: `queued-${index}`,
+					phase: "finalized",
+				},
+				name: "turn_stream",
+				sessionId: subscriptions[index]!.sessionId,
+				generation: 1,
+				publicationId: `frame:contention:${index}`,
+				seq: 1,
+			});
+			const firstControl = makeControl();
+			const firstDelivery = frames.deliverFrame(subscriptions[0]!, makeFrame(0), firstControl.control);
+			await heldStarted.promise;
+			const queuedControls = Array.from({ length: 5 }, () => makeControl());
+			const queuedDeliveries = queuedControls.map(({ control }, index) =>
+				frames.deliverFrame(subscriptions[index + 1]!, makeFrame(index + 1), control),
+			);
+			const deadline = Date.now() + 1_000;
+			while (!queuedControls.every(({ depth }) => depth === 1)) {
+				if (Date.now() > deadline) throw new Error("Queued frame callbacks did not pause behind the active flush.");
+				await Bun.sleep(5);
+			}
+			held.resolve();
+			await Promise.all([firstDelivery, ...queuedDeliveries]);
+			expect(firstControl.depth).toBe(0);
+			expect(queuedControls.every(({ depth }) => depth === 0)).toBe(true);
+		} finally {
+			held.resolve();
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("deferred continuation delivery resumes the timeout before durable receipt persistence", async () => {
+		const agentDir = tempAgentDir();
+		const publicationId = "frame:deferred:1";
+		const events: Array<{ kind: string; method?: string; pauseDepth: number }> = [];
+		const deliveredPersistStarted = Promise.withResolvers<void>();
+		const releaseDeliveredPersist = Promise.withResolvers<void>();
+		const secondProviderHeld = Promise.withResolvers<void>();
+		const secondProviderStarted = Promise.withResolvers<void>();
+		let sendCount = 0;
+		let pauseDepth = 0;
+		const control = {
+			pauseTimeout: () => {
+				pauseDepth += 1;
+				let active = true;
+				return () => {
+					if (!active) return;
+					active = false;
+					pauseDepth -= 1;
+				};
+			},
+		};
+		const fsImpl = {
+			...fs.promises,
+			writeFile: async (file: string, data: string, options?: fs.WriteFileOptions): Promise<void> => {
+				if (file.includes("telegram-presentation-state.json.")) {
+					let delivered = false;
+					try {
+						const parsed = JSON.parse(String(data)) as { delivered?: Record<string, unknown> };
+						delivered = parsed.delivered?.[publicationId] !== undefined;
+					} catch {
+						delivered = false;
+					}
+					if (delivered) {
+						events.push({ kind: "delivered-persist", pauseDepth });
+						deliveredPersistStarted.resolve();
+						await releaseDeliveredPersist.promise;
+					}
+				}
+				await fs.promises.writeFile(file, data, options);
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async method => {
+				events.push({ kind: "botApi", method, pauseDepth });
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "sendMessage") {
+					sendCount += 1;
+					if (sendCount === 2) {
+						secondProviderStarted.resolve();
+						await secondProviderHeld.promise;
+					}
+					return { ok: true, result: { message_id: sendCount } };
+				}
+				return { ok: true, result: true };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			const frames = daemon.notificationFrameHarnessForTest();
+			const subscription = notificationSubscription("deferred-continuation-session");
+			daemon.attachmentRoutingHarnessForTest().attach(subscription);
+			const session = daemon.sessions.get(subscription.sessionId);
+			if (!session) throw new Error("Expected routed attachment session.");
+			session.replayPending = false;
+			const delivery = frames.deliverFrame(
+				subscription,
+				{
+					body: {
+						type: "turn_stream",
+						sessionId: subscription.sessionId,
+						text: "chunked-text-".repeat(600),
+						phase: "finalized",
+					},
+					name: "turn_stream",
+					sessionId: subscription.sessionId,
+					generation: 1,
+					publicationId,
+					seq: 1,
+				},
+				control,
+			);
+			const firstSendDeadline = Date.now() + 1_000;
+			while (sendCount < 1) {
+				if (Date.now() > firstSendDeadline) throw new Error("Initial publication chunk was not dispatched.");
+				await Bun.sleep(5);
+			}
+			await Bun.sleep(20);
+			const continuationFlush = frames.flushPool();
+			await secondProviderStarted.promise;
+			expect(events.filter(event => event.kind === "botApi" && event.method === "sendMessage")[1]?.pauseDepth).toBe(
+				1,
+			);
+			secondProviderHeld.resolve();
+			await deliveredPersistStarted.promise;
+			expect(events.filter(event => event.kind === "delivered-persist").map(event => event.pauseDepth)).toEqual([0]);
+			releaseDeliveredPersist.resolve();
+			await Promise.all([delivery, continuationFlush]);
+		} finally {
+			secondProviderHeld.resolve();
+			releaseDeliveredPersist.resolve();
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("drops logical-session ownership when a router replacement retires its predecessor", async () => {
 		const agentDir = tempAgentDir();
 		try {
@@ -3111,6 +3635,66 @@ async function startGapHost(agentDir: string, sessionId: string) {
 	};
 }
 
+async function attachThroughHostPumpingReplays(
+	daemon: TelegramNotificationDaemon,
+	host: SessionSdkHost,
+	sessionId: string,
+	subscriptionId: string,
+	receive: (connectionId: string, frame: Record<string, unknown>) => void,
+	delivered: Record<string, unknown>[],
+): Promise<{ session: AttachmentSession; sent: Record<string, unknown>[]; cancelReasons: Array<string | undefined> }> {
+	const routing = daemon.attachmentRoutingHarnessForTest();
+	const sent: Record<string, unknown>[] = [];
+	const cancelReasons: Array<string | undefined> = [];
+	const base = notificationSubscription(sessionId, host.generation, subscriptionId);
+	const subscription = {
+		...base,
+		send: (frame: Record<string, unknown>) => {
+			sent.push(frame);
+		},
+		cancel: (reason?: string) => {
+			cancelReasons.push(reason);
+			base.cancel();
+		},
+	};
+	routing.attach(subscription);
+	const session = daemon.sessions.get(sessionId);
+	if (!session) throw new Error("Expected a routed attachment session.");
+	await routing.ready(subscription);
+	let index = 0;
+	let rounds = 0;
+	while (index < sent.length && rounds < 8) {
+		rounds += 1;
+		while (index < sent.length) {
+			const frame = sent[index++]!;
+			if (frame.type !== "event_replay") continue;
+			const before = delivered.length;
+			receive("telegram", frame);
+			for (let attempt = 0; attempt < 20; attempt++) {
+				await Bun.sleep(0);
+				if (delivered.slice(before).some(result => result.type === "event_replay_result" && result.id === frame.id))
+					break;
+			}
+			const result = delivered
+				.slice(before)
+				.find(result => result.type === "event_replay_result" && result.id === frame.id);
+			if (!result) throw new Error("Expected the host to answer the replay request.");
+			await daemon.handleSessionMessage(session, result);
+		}
+	}
+	return { session, sent, cancelReasons };
+}
+
+async function mutatePersistedTopicsState(
+	agentDir: string,
+	mutate: (state: { topics: Record<string, Record<string, unknown>> }) => void,
+): Promise<void> {
+	const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
+	const state = (await Bun.file(statePath).json()) as { topics: Record<string, Record<string, unknown>> };
+	mutate(state);
+	await Bun.write(statePath, `${JSON.stringify(state)}\n`);
+}
+
 async function persistedTopic(agentDir: string, sessionId: string): Promise<Record<string, unknown> | undefined> {
 	const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
 	const file = Bun.file(statePath);
@@ -3336,6 +3920,447 @@ test("an action_needed whose request fell inside an admitted gap is not re-surfa
 	} finally {
 		await host.stop();
 		daemon.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("an idle session admitted past the grace re-attaches to its existing topic after a daemon restart", async () => {
+	const agentDir = tempAgentDir();
+	const { bot, calls } = topicAdmissionBot();
+	const sessionId = "idle-expired-grace-session";
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: bot,
+		installationHostId: "provider-owner",
+	});
+	const { host, delivered, receive } = await startGapHost(agentDir, sessionId);
+	try {
+		await first.loadTopics();
+		host.emitEvent({
+			kind: "identity_header",
+			payload: { type: "identity_header", sessionId, telegramTopicsEnabled: true },
+		});
+		const initial = await attachThroughHostPumpingReplays(
+			first,
+			host,
+			sessionId,
+			"router:idle-first",
+			receive,
+			delivered,
+		);
+		expect(initial.cancelReasons).toEqual([]);
+		expect(initial.session.replayPending).toBe(false);
+		const topicBefore = await persistedTopic(agentDir, sessionId);
+		expect(topicBefore?.topicId).toBe("555");
+		const cursorGeneration = topicBefore?.replayGeneration as number;
+		const cursorSeq = topicBefore?.replaySeq as number;
+		expect(cursorSeq).toBeGreaterThan(0);
+		expect(calls.filter(call => call.method === "createForumTopic")).toHaveLength(1);
+		first.requestStop();
+
+		await mutatePersistedTopicsState(agentDir, state => {
+			const topic = state.topics[sessionId]!;
+			topic.authorityState = "disconnect_grace";
+			topic.orphanedAt = 1;
+			topic.disconnectGraceExpiresAt = 1;
+		});
+		const secondBot = topicAdmissionBot();
+		const second = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: "provider-owner",
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: secondBot.bot,
+			installationHostId: "provider-owner",
+		});
+		try {
+			await second.loadTopics();
+			const attached = await attachThroughHostPumpingReplays(
+				second,
+				host,
+				sessionId,
+				"router:idle-second",
+				receive,
+				delivered,
+			);
+			expect(attached.cancelReasons).toEqual([]);
+			expect(attached.session.replayPending).toBe(false);
+			expect(second.sessions.get(sessionId)).toBe(attached.session);
+			const replayRequests = attached.sent.filter(frame => frame.type === "event_replay");
+			expect(replayRequests).toHaveLength(2);
+			expect(replayRequests[0]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: cursorSeq });
+			expect(replayRequests[1]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: 0 });
+			const topicAfter = await persistedTopic(agentDir, sessionId);
+			expect(topicAfter?.topicId).toBe("555");
+			expect(topicAfter?.authorityState).toBe("active");
+			expect(secondBot.calls.filter(call => call.method === "createForumTopic")).toEqual([]);
+		} finally {
+			second.requestStop();
+		}
+	} finally {
+		await host.stop();
+		first.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("expired-grace identity replay restores an unresolved ask covered by the persisted cursor", async () => {
+	const agentDir = tempAgentDir();
+	const firstBot = topicAdmissionBot();
+	const withRichReceipt = (fixture: { bot: BotApi; calls: Array<{ method: string; body: unknown }> }): BotApi => ({
+		call: async (method, body, callOpts) => {
+			const result = await fixture.bot.call(method, body, callOpts);
+			if (
+				method === "sendRichMessage" &&
+				result &&
+				typeof result === "object" &&
+				(result as { ok?: unknown }).ok === true
+			)
+				return { ok: true, result: { message_id: fixture.calls.length } };
+			return result;
+		},
+	});
+	const sessionId = "expired-grace-ask-session";
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: withRichReceipt(firstBot),
+		installationHostId: "provider-owner",
+	});
+	const { host, delivered, receive } = await startGapHost(agentDir, sessionId);
+	try {
+		await first.loadTopics();
+		host.emitEvent({
+			kind: "identity_header",
+			payload: { type: "identity_header", sessionId, telegramTopicsEnabled: true },
+		});
+		host.emitEvent(gapAsk(sessionId, "ask-expired-grace", "still waiting?"));
+		const initial = await attachThroughHostPumpingReplays(
+			first,
+			host,
+			sessionId,
+			"router:ask-first",
+			receive,
+			delivered,
+		);
+		expect(initial.cancelReasons).toEqual([]);
+		expect(initial.session.replayPending).toBe(false);
+		expect(initial.session.pending.has("ask-expired-grace")).toBe(true);
+		expect(
+			firstBot.calls.filter(
+				call =>
+					(call.method === "sendMessage" || call.method === "sendRichMessage") &&
+					JSON.stringify(call.body).includes("still waiting?"),
+			),
+		).toHaveLength(1);
+		const before = await persistedTopic(agentDir, sessionId);
+		const cursorGeneration = before?.replayGeneration as number;
+		const cursorSeq = before?.replaySeq as number;
+		expect(cursorSeq).toBeGreaterThanOrEqual(2);
+		first.requestStop();
+
+		await mutatePersistedTopicsState(agentDir, state => {
+			const topic = state.topics[sessionId]!;
+			topic.authorityState = "disconnect_grace";
+			topic.orphanedAt = 1;
+			topic.disconnectGraceExpiresAt = 1;
+		});
+		const secondBot = topicAdmissionBot();
+		const second = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: "provider-owner",
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: withRichReceipt(secondBot),
+			installationHostId: "provider-owner",
+		});
+		try {
+			await second.loadTopics();
+			await second.publicationReceiptHarnessForTest().loadPresentationState();
+			const attached = await attachThroughHostPumpingReplays(
+				second,
+				host,
+				sessionId,
+				"router:ask-second",
+				receive,
+				delivered,
+			);
+			expect(attached.cancelReasons).toEqual([]);
+			expect(attached.session.replayPending).toBe(false);
+			expect(second.sessions.get(sessionId)).toBe(attached.session);
+			const replayRequests = attached.sent.filter(frame => frame.type === "event_replay");
+			expect(replayRequests).toHaveLength(2);
+			expect(replayRequests[0]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: cursorSeq });
+			expect(replayRequests[1]).toMatchObject({ sinceGeneration: cursorGeneration, sinceSeq: 0 });
+			expect(attached.session.pending.get("ask-expired-grace")).toEqual({
+				sessionId,
+				actionId: "ask-expired-grace",
+			});
+			expect(
+				secondBot.calls.filter(
+					call =>
+						(call.method === "sendMessage" || call.method === "sendRichMessage") &&
+						JSON.stringify(call.body).includes("still waiting?"),
+				),
+			).toHaveLength(0);
+			const topicAfter = await persistedTopic(agentDir, sessionId);
+			expect(topicAfter?.authorityState).toBe("active");
+		} finally {
+			second.requestStop();
+		}
+	} finally {
+		await host.stop();
+		first.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test.each([
+	"foreign lease",
+	"different chat",
+	"duplicate topic id",
+])("expired grace re-attach refuses a topic with %s", async condition => {
+	const agentDir = tempAgentDir();
+	const { bot } = topicAdmissionBot();
+	const sessionId = `expired-grace-fence-${condition.replaceAll(" ", "-")}`;
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: bot,
+		installationHostId: "provider-owner",
+	});
+	const { host, delivered, receive } = await startGapHost(agentDir, sessionId);
+	try {
+		await first.loadTopics();
+		host.emitEvent({
+			kind: "identity_header",
+			payload: { type: "identity_header", sessionId, telegramTopicsEnabled: true },
+		});
+		const initial = await attachThroughHostPumpingReplays(
+			first,
+			host,
+			sessionId,
+			`router:fence-first-${condition}`,
+			receive,
+			delivered,
+		);
+		expect(initial.session.replayPending).toBe(false);
+		first.requestStop();
+
+		const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
+		await mutatePersistedTopicsState(agentDir, state => {
+			const topic = state.topics[sessionId]!;
+			topic.authorityState = "disconnect_grace";
+			topic.orphanedAt = 1;
+			topic.disconnectGraceExpiresAt = 1;
+			if (condition === "foreign lease") {
+				topic.leaseOwner = "foreign";
+				topic.leaseExpiresAt = Date.now() + 600_000;
+			}
+			if (condition === "different chat") {
+				topic.chatId = "99";
+				topic.telegramBinding = { chatId: "99", transport: "telegram" };
+			}
+			if (condition === "duplicate topic id") {
+				const duplicate: Record<string, unknown> = {
+					...topic,
+					authorityState: "active",
+					sessionUuid: crypto.randomUUID(),
+				};
+				delete duplicate.disconnectGraceExpiresAt;
+				delete duplicate.orphanedAt;
+				state.topics.other = duplicate;
+			}
+		});
+		const before = await Bun.file(statePath).text();
+		const secondBot = topicAdmissionBot();
+		const second = new TelegramNotificationDaemon({
+			settings: settings(agentDir),
+			ownerId: "provider-owner",
+			botToken: BOT_TOKEN,
+			chatId: "42",
+			botApi: secondBot.bot,
+			installationHostId: "provider-owner",
+		});
+		try {
+			await second.loadTopics();
+			const attached = await attachThroughHostPumpingReplays(
+				second,
+				host,
+				sessionId,
+				`router:fence-second-${condition}`,
+				receive,
+				delivered,
+			);
+			expect(attached.cancelReasons).toContain("recovery_rejected");
+			expect(second.sessions.has(sessionId)).toBe(false);
+			expect(attached.sent.filter(frame => frame.type === "event_replay")).toHaveLength(1);
+			expect(await Bun.file(statePath).text()).toBe(before);
+			expect(
+				secondBot.calls.filter(call => call.method === "createForumTopic" || call.method === "sendMessage"),
+			).toEqual([]);
+		} finally {
+			second.requestStop();
+		}
+	} finally {
+		await host.stop();
+		first.requestStop();
+		await fs.promises.rm(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("identity replay proof refuses to displace another live attachment for the proved session", async () => {
+	const agentDir = tempAgentDir();
+	const sessionA = "identity-replay-displace-a";
+	const sessionB = "identity-replay-displace-b";
+	const { bot: firstBot } = topicAdmissionBot();
+	const first = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: firstBot,
+		installationHostId: "provider-owner",
+	});
+	try {
+		await first.loadTopics();
+		const routing = first.attachmentRoutingHarnessForTest();
+		const base = notificationSubscription(sessionA, 1, "router:identity-displace-seed");
+		const subscription = { ...base, send: () => undefined };
+		routing.attach(subscription);
+		const session = first.sessions.get(sessionA);
+		if (!session) throw new Error("Expected a routed Telegram attachment session.");
+		await routing.ready(subscription);
+		await first.handleSessionMessage(session, {
+			type: "event_replay_result",
+			id: session.replayId,
+			ok: true,
+			generation: 1,
+			lastSeq: 1,
+			events: [{ seq: 1, payload: { type: "identity_header", sessionId: sessionA, telegramTopicsEnabled: true } }],
+		});
+		expect(session.replayPending).toBe(false);
+		const statePath = path.join(daemonPaths(agentDir).dir, "telegram-topics.json");
+		const state = (await Bun.file(statePath).json()) as {
+			topics: Record<string, Record<string, unknown>>;
+		};
+		const source = state.topics[sessionA];
+		if (!source) throw new Error("Expected a seeded durable topic for session A.");
+		const topicB: Record<string, unknown> = {
+			...structuredClone(source),
+			topicId: "556",
+			sessionUuid: crypto.randomUUID(),
+			name: "second topic",
+		};
+		delete topicB.replayGeneration;
+		delete topicB.replaySeq;
+		state.topics[sessionB] = topicB;
+		source.authorityState = "disconnect_grace";
+		source.orphanedAt = 1;
+		source.disconnectGraceExpiresAt = 1;
+		delete source.replayGeneration;
+		delete source.replaySeq;
+		const now = Date.now();
+		for (const record of [source, topicB]) {
+			record.leaseOwner = "provider-owner";
+			record.leaseHeartbeatAt = now;
+			record.leaseExpiresAt = now + 600_000;
+		}
+		await Bun.write(statePath, `${JSON.stringify(state)}\n`);
+	} finally {
+		first.requestStop();
+	}
+	const secondBot = topicAdmissionBot();
+	const second = new TelegramNotificationDaemon({
+		settings: settings(agentDir),
+		ownerId: "provider-owner",
+		botToken: BOT_TOKEN,
+		chatId: "42",
+		botApi: secondBot.bot,
+		installationHostId: "provider-owner",
+	});
+	try {
+		await second.loadTopics();
+		const routing = second.attachmentRoutingHarnessForTest();
+		const sentA: Record<string, unknown>[] = [];
+		const cancelledA: Array<string | undefined> = [];
+		const baseA = notificationSubscription(sessionA, 1, "router:identity-displace-a");
+		const subA = {
+			...baseA,
+			send: (frame: Record<string, unknown>) => {
+				sentA.push(frame);
+			},
+			cancel: (reason?: string) => {
+				cancelledA.push(reason);
+				baseA.cancel();
+			},
+		};
+		routing.attach(subA);
+		const sessionA2 = second.sessions.get(sessionA);
+		if (!sessionA2) throw new Error("Expected a routed Telegram attachment session for A.");
+		await routing.ready(subA);
+		const initialReplay = sentA.find(frame => frame.type === "event_replay");
+		if (!initialReplay) throw new Error("Expected an initial replay request for A.");
+		await second.handleSessionMessage(sessionA2, {
+			type: "event_replay_result",
+			id: initialReplay.id,
+			ok: true,
+			generation: 1,
+			lastSeq: 0,
+			events: [],
+		});
+		const replayRequestsA = sentA.filter(frame => frame.type === "event_replay");
+		expect(replayRequestsA).toHaveLength(2);
+		expect(replayRequestsA[1]).toMatchObject({ sinceSeq: 0 });
+		const identityReplayId = replayRequestsA[1]?.id as string;
+
+		const sentB: Record<string, unknown>[] = [];
+		const baseB = notificationSubscription(sessionB, 1, "router:identity-displace-b");
+		const subB = {
+			...baseB,
+			send: (frame: Record<string, unknown>) => {
+				sentB.push(frame);
+			},
+		};
+		routing.attach(subB);
+		const sessionB2 = second.sessions.get(sessionB);
+		if (!sessionB2) throw new Error("Expected a routed Telegram attachment session for B.");
+		await routing.ready(subB);
+		const initialReplayB = sentB.find(frame => frame.type === "event_replay");
+		if (!initialReplayB) throw new Error("Expected an initial replay request for B.");
+		await second.handleSessionMessage(sessionB2, {
+			type: "event_replay_result",
+			id: initialReplayB.id,
+			ok: true,
+			generation: 1,
+			lastSeq: 0,
+			events: [{ payload: { type: "identity_header", sessionId: sessionB, telegramTopicsEnabled: true } }],
+		});
+		expect(sessionB2.replayPending).toBe(false);
+		expect(routing.ownsLogicalSession(sessionB)).toBe(true);
+
+		await second.handleSessionMessage(sessionA2, {
+			type: "event_replay_result",
+			id: identityReplayId,
+			ok: true,
+			generation: 1,
+			lastSeq: 0,
+			events: [{ payload: { type: "identity_header", sessionId: sessionB, telegramTopicsEnabled: true } }],
+		});
+		expect(cancelledA).toContain("recovery_rejected");
+		expect(second.sessions.has(sessionA)).toBe(false);
+		expect(routing.ownsLogicalSession(sessionB)).toBe(true);
+		expect(sessionB2.recoveryLease?.state).toBe("authorized");
+		expect(sessionB2.logicalSessionId).toBe(sessionB);
+	} finally {
+		second.requestStop();
 		await fs.promises.rm(agentDir, { recursive: true, force: true });
 	}
 });
