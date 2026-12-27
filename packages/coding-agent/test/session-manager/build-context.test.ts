@@ -600,12 +600,7 @@ describe("buildSessionContext", () => {
 			];
 			const ctx = buildSessionContext(entries);
 
-			expect(ctx.messages.map(message => message.role)).toEqual([
-				"compactionSummary",
-				"user",
-				"assistant",
-				"user",
-			]);
+			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "user", "assistant", "user"]);
 			expect((ctx.messages[1] as { content: string }).content).toBe("kept recent request");
 			const summary = ctx.messages[0];
 			if (summary?.role !== "compactionSummary") throw new Error("Expected compaction summary");

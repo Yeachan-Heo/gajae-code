@@ -3891,7 +3891,8 @@ function projectSessionContext(
 		): Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> | undefined => {
 			if (typeof content === "string") return [{ type: "input_text", text: content }];
 			if (!Array.isArray(content)) return undefined;
-			const normalized: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> = [];
+			const normalized: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> =
+				[];
 			for (const block of content) {
 				if (!block || typeof block !== "object") return undefined;
 				const record = block as Record<string, unknown>;
@@ -3936,13 +3937,13 @@ function projectSessionContext(
 				if (truncatedBlocks[index]?.type === "input_text") return false;
 			}
 			const markerBlock = truncatedBlocks[markerIndex];
-			if (!markerBlock || markerBlock.type !== "input_text") return false;
+			if (markerBlock?.type !== "input_text") return false;
 			const rawPrefix = markerBlock.text.slice(0, -CODEX_RETAINED_TRUNCATION_MARKER.length);
 			const prefix = rawPrefix.endsWith("\n") ? rawPrefix.slice(0, -1) : rawPrefix;
 			let truncatedText = "";
 			for (let index = 0; index < truncatedBlocks.length; index++) {
 				const block = truncatedBlocks[index];
-				if (!block || block.type !== "input_text") continue;
+				if (block?.type !== "input_text") continue;
 				truncatedText += index === markerIndex ? prefix : block.text;
 			}
 			if (truncatedText.length === 0) return false;
