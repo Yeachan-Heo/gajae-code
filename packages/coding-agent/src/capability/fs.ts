@@ -37,7 +37,7 @@ function resolvePath(filePath: string): string {
 	return path.resolve(filePath);
 }
 
-export function isWithinOrEqual(root: string, candidate: string): boolean {
+function isWithinOrEqual(root: string, candidate: string): boolean {
 	const relative = path.relative(root, candidate);
 	return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 }

@@ -32,11 +32,11 @@ import {
 // gate: the package barrel's procmgr namespace pulls @gajae-code/natives.
 import { getShellConfig as resolveShellConfig } from "@gajae-code/utils/shell-config";
 import { YAML } from "bun";
-import { findRepoRoot, isWithinOrEqual } from "../capability/fs";
+import { findRepoRoot } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
 import { loadCapability } from "../discovery";
-import { withRecoveryProjectFiles } from "../discovery/helpers";
+import { isRecoveryProjectPath, withRecoveryProjectFiles } from "../discovery/helpers";
 import { extractWorkflowSetting, type WorkflowSettingKey } from "../gjc-runtime/workflow-settings";
 import { isLightTheme, setAutoThemeMapping, setColorBlindMode, setSymbolPreset } from "../modes/theme/theme";
 import {
@@ -1153,7 +1153,7 @@ export class Settings implements NotificationSettingsReader {
 			: undefined;
 		const projectTargetFor = (file: string) => {
 			const target = canonicalConfigPath(file);
-			if (!projectRoot || !isWithinOrEqual(projectRoot, target))
+			if (!projectRoot || !isRecoveryProjectPath(projectRoot, target))
 				throw new Error("Project settings outside the repository during recovery");
 			return target;
 		};
@@ -1196,7 +1196,7 @@ export class Settings implements NotificationSettingsReader {
 								return file === projectPath && content === "" ? "{}" : content;
 							}
 							const target = canonicalConfigPath(file);
-							if (!projectRoot || !isWithinOrEqual(projectRoot, target)) {
+							if (!projectRoot || !isRecoveryProjectPath(projectRoot, target)) {
 								// Ordinary discovery ignores out-of-repository provider links.
 								// A link redirected back into scope requires fresh discovery.
 								providerChecks.push(() => canonicalConfigPath(file) === target);

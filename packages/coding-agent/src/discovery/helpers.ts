@@ -203,6 +203,12 @@ export function getProjectPath(ctx: LoadContext, source: SourceId, subpath: stri
 	return path.join(ctx.cwd, paths.projectDir, subpath);
 }
 
+/** Both paths are canonical and absolute. Windows path.relative folds even
+ * case-sensitive siblings, so require the exact root spelling and boundary. */
+export function isRecoveryProjectPath(root: string, target: string, separator: string = path.sep): boolean {
+	return target === root || target.startsWith(root.endsWith(separator) ? root : root + separator);
+}
+
 type ProjectSettingsReader = (file: string) => Promise<string | null>;
 
 // Only the unpublished recovery view pins settings inputs. User settings,

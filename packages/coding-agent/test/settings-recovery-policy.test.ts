@@ -8,6 +8,7 @@ import { settingsCapability } from "../src/capability/settings";
 import { withAtomicYamlConfigTransaction } from "../src/config/atomic-yaml-patch";
 import { FileLockTestHooks } from "../src/config/file-lock";
 import { Settings } from "../src/config/settings";
+import { isRecoveryProjectPath } from "../src/discovery/helpers";
 
 let temp: TempDir;
 let settings: Settings;
@@ -35,6 +36,55 @@ afterEach(async () => {
 function recover(publish: (snapshot: Readonly<Record<string, unknown>>, enabledModels: string[]) => void) {
 	return withAtomicYamlConfigTransaction(globalPath, global => settings.withRecoveryModelPolicy(global, publish));
 }
+
+test("requires an exact canonical Windows project boundary during recovery", () => {
+	const root = "C:\\Work\\Repo";
+	const contains = (target: string) => isRecoveryProjectPath(root, target, path.win32.sep);
+	expect(contains(root)).toBe(true);
+	expect(contains("C:\\Work\\Repo\\.cursor\\settings.json")).toBe(true);
+	expect(contains("C:\\Work\\repo\\.cursor\\settings.json")).toBe(false);
+	expect(contains("C:\\Work\\repo\\.gjc\\config.yml")).toBe(false);
+	expect(contains("C:\\work\\Repo\\.gjc")).toBe(false);
+	expect(contains("C:\\Work\\RepoBackup\\opencode.json")).toBe(false);
+});
+
+test("preserves drive and UNC share boundaries during recovery", () => {
+	const sep = path.win32.sep;
+	expect(isRecoveryProjectPath("C:\\", "C:\\Repo\\.gjc", sep)).toBe(true);
+	expect(isRecoveryProjectPath("C:\\", "D:\\Repo\\.gjc", sep)).toBe(false);
+	const share = "\\\\server\\share\\";
+	expect(isRecoveryProjectPath(share, "\\\\server\\share\\Repo", sep)).toBe(true);
+	expect(isRecoveryProjectPath(share, "\\\\server\\share2\\Repo", sep)).toBe(false);
+	expect(isRecoveryProjectPath(`${share}Repo`, `${share}repo\\.gjc`, sep)).toBe(false);
+});
+
+test("ignores linked provider settings and refuses a linked .gjc in a sibling repository", async () => {
+	const parent = path.dirname(path.dirname(projectPath));
+	const cwd = path.join(parent, "Repo");
+	await fs.mkdir(cwd);
+	// Prefer a case-only sibling; on a case-insensitive volume exercise the
+	// same link and publication paths with a distinct common-prefix sibling.
+	const sibling = path.join(parent, syncFs.existsSync(path.join(parent, "repo")) ? "RepoBackup" : "repo");
+	await fs.mkdir(sibling);
+	await fs.mkdir(path.join(cwd, ".git"));
+	await settings.close();
+	settings = await Settings.loadReadonly({ cwd, agentDir: path.dirname(globalPath) });
+	const linkType = process.platform === "win32" ? "junction" : "dir";
+	await Bun.write(path.join(sibling, "settings.json"), JSON.stringify(policy));
+	await fs.symlink(sibling, path.join(cwd, ".cursor"), linkType);
+	const published: string[][] = [];
+	await recover((_, models) => published.push(models));
+	expect(published).toEqual([[]]);
+	await Bun.write(path.join(sibling, "config.yml"), JSON.stringify(policy));
+	await fs.symlink(sibling, path.join(cwd, ".gjc"), linkType);
+	const locks: string[] = [];
+	FileLockTestHooks.afterParentMkdir = candidate => {
+		locks.push(candidate);
+	};
+	await expect(recover((_, models) => published.push(models))).rejects.toThrow(/outside|containment/i);
+	expect(locks).toEqual([`${globalPath}.lock`]);
+	expect(published).toEqual([[]]);
+});
 
 test("publishes once without creating an absent project settings directory", async () => {
 	const dir = path.dirname(projectPath);
