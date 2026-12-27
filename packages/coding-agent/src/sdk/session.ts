@@ -15,6 +15,7 @@ import {
 	supportsIntentField,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
+import type { CursorExecHandlers as ICursorExecHandlers } from "@gajae-code/ai/core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -27,6 +28,8 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
+	modelSupportsCodexVideoFrames,
+	modelSupportsVideoAttachments,
 	type ProviderSessionState,
 	type ResolvedApiKey,
 	resolveOAuthStorageProvider,
@@ -34,6 +37,7 @@ import {
 	streamSimple,
 	type ToolResultMessage,
 } from "@gajae-code/ai/core";
+import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
@@ -63,7 +67,6 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
-import { asConfigDatabaseError } from "../config/machine-identity";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	isSessionCredentialPinBlocking,
@@ -98,20 +101,15 @@ import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "../config/prompt-templates";
 import { Settings, type SkillsSettings } from "../config/settings";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
-import { CursorExecHandlers } from "../cursor";
-import { EditTool } from "../edit";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import { disposeKernelSessionsByOwner } from "../eval/py/executor";
+import type { CursorExecHandlers } from "../cursor";
+import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
 import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
-import { wrapUntrustedContent } from "../tools/fetch";
-import { SearchTool } from "../tools/search";
 import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
-import { resolveApiKeyConfigValue } from "../config/resolve-config-value";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
 import { getEmbeddedDefaultGjcSkills } from "../defaults/gjc-defaults";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "../defaults/gjc-grok-cli";
@@ -226,29 +224,25 @@ import {
 	type SessionMcpDeclaredServer,
 	sendMonitorNotification,
 } from "../session/agent-session";
+import type { AuthStorage } from "../session/auth-storage";
 import {
-	AuthBrokerClient,
-	AuthStorage,
-	HybridAuthCredentialStore,
-	inspectBrokerLocalRecoveryState,
-	RemoteAuthCredentialStore,
-	SqliteAuthCredentialStore,
-} from "../session/auth-storage";
+	attachStartupCleanupDiagnostic,
+	discoverAuthStorage,
+	sanitizeProviderForLog,
+} from "../session/discover-auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
-import { type CustomMessage, convertToLlm } from "../session/messages";
+import { type CustomMessage, convertToLlm, wrapUntrustedContent } from "../session/messages";
 import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
 import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
-	brokerCredentialStoreIdentity,
 	parseBrokerCredentialStoreIdentity,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
 	type StartupAuthConfigSnapshot,
-	startupAuthConfigError,
 } from "../session/startup-auth-config";
 import {
 	classifyOwnedEnvelope,
@@ -925,134 +919,7 @@ function getDefaultAgentDir(): string {
 
 // Discovery Functions
 
-/**
- * Create an AuthStorage instance.
- *
- * Default: local SQLite store at `<agentDir>/agent.db`.
- *
- * Broker mode: when `GJC_AUTH_BROKER_URL` is set, credentials are pulled from
- * a remote auth-broker over the wire. Refresh tokens never leave the broker;
- * the client receives access tokens with `refresh = "__remote__"` and calls
- * back into the broker through the {@link AuthStorageOptions.refreshOAuthCredential}
- * override to re-mint access tokens when needed.
- */
-export async function discoverAuthStorage(
-	agentDir: string = getDefaultAgentDir(),
-	startupAuth?: StartupAuthConfigSnapshot,
-): Promise<AuthStorage> {
-	const resolvedStartupAuth = startupAuth ?? (await resolveStartupAuthConfig(agentDir));
-	const brokerConfig = resolvedStartupAuth.broker;
-	const credentialRankingMode = resolvedStartupAuth.credentialRankingMode;
-	const credentialPreferences = resolvedStartupAuth.credentialPreferences;
-	if (brokerConfig) {
-		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
-		const dbPath = getAgentDbPath(agentDir);
-		// Inspect without creating or writing local SQLite: broker-only startup must not
-		// require a writable agent directory when no local fallback/recovery state exists.
-		const localInspection = await inspectBrokerLocalRecoveryState(dbPath);
-		let localStore: SqliteAuthCredentialStore | undefined;
-		if (localInspection.hasRecoveryState) {
-			localStore = await SqliteAuthCredentialStore.open(dbPath);
-		}
-		const snapshotOutcome = await client.fetchSnapshot().then(
-			result =>
-				result.status === 200
-					? { ok: true as const, snapshot: result.snapshot }
-					: { ok: false as const, error: new Error("Auth broker returned no initial snapshot") },
-			error => ({ ok: false as const, error }),
-		);
-		if (!snapshotOutcome.ok && !localInspection.hasRecoveryState) {
-			localStore?.close();
-			throw snapshotOutcome.error;
-		}
-		if (!snapshotOutcome.ok) {
-			logger.warn("Auth broker unavailable at startup; loading persisted local fallback credentials", {
-				error:
-					snapshotOutcome.error instanceof Error ? snapshotOutcome.error.message : String(snapshotOutcome.error),
-			});
-		}
-		const brokerStore = new RemoteAuthCredentialStore({
-			client,
-			...(snapshotOutcome.ok ? { initialSnapshot: snapshotOutcome.snapshot } : {}),
-		});
-		// Wrap broker store with HybridAuthCredentialStore to provide local fallback
-		// when the broker doesn't serve a provider's credentials.
-		let storage: AuthStorage;
-		try {
-			const store = new HybridAuthCredentialStore({
-				broker: brokerStore,
-				...(localStore ? { local: localStore } : { localPath: dbPath }),
-			});
-			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
-			await store.retryPendingRevocations();
-			storage = new AuthStorage(store, {
-				configValueResolver: resolveApiKeyConfigValue,
-				sourceLabel: `broker ${brokerConfig.url}`,
-				credentialRankingMode,
-				credentialPreferences,
-				credentialStoreIdentity: brokerCredentialStoreIdentity(brokerConfig.url, brokerStore.brokerIncarnation),
-			});
-		} catch (error) {
-			try {
-				localStore?.close();
-			} finally {
-				brokerStore.close();
-			}
-			throw error;
-		}
-		return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
-	}
-	const dbPath = getAgentDbPath(agentDir);
-	let storage: AuthStorage;
-	try {
-		storage = await AuthStorage.create(dbPath, {
-			configValueResolver: resolveApiKeyConfigValue,
-			sourceLabel: `local ${dbPath}`,
-			credentialRankingMode,
-			credentialPreferences,
-			credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
-		});
-	} catch (error) {
-		// A read-only home (or agent dir) fails here first at startup (#8074). With an
-		// existing database the denial surfaces as a SQLite code instead of an errno.
-		throw (await asConfigDatabaseError(error, dbPath)) ?? error;
-	}
-	return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
-}
-
-async function reloadDiscoveredAuthStorage(storage: AuthStorage): Promise<AuthStorage> {
-	try {
-		await storage.reload();
-	} catch (error) {
-		try {
-			storage.close();
-		} catch (cleanupError) {
-			throw attachStartupCleanupDiagnostic(error, cleanupError);
-		}
-		throw error;
-	}
-	return storage;
-}
-
-/**
- * Two preference entries can name one stored account through different selectors (`email:` and `account:` for the
- * same login). Only the loaded rows reveal that, so the startup-config check finishes here and fails closed like any
- * other invalid preference list.
- */
-function rejectDuplicateCredentialPreferences(storage: AuthStorage, agentDir: string): AuthStorage {
-	const duplicates = storage.findDuplicateCredentialPreferences();
-	if (duplicates.length === 0) return storage;
-	logger.warn("Configured credential preferences name one account twice", {
-		providers: duplicates.map(({ provider }) => sanitizeProviderForLog(provider)),
-	});
-	const error = startupAuthConfigError(agentDir, "invalid-credential-preferences");
-	try {
-		storage.close();
-	} catch (cleanupError) {
-		throw attachStartupCleanupDiagnostic(error, cleanupError);
-	}
-	throw error;
-}
+export { discoverAuthStorage };
 
 /** Ranking is resolved as part of the typed startup-auth snapshot. */
 
@@ -1667,11 +1534,6 @@ function safeErrorForLog(value: unknown): unknown {
 	return safeErrorDescription(value);
 }
 
-function sanitizeProviderForLog(provider: string): string {
-	const sanitized = provider.replace(/[^\x20-\x7e]/g, "?").slice(0, 128);
-	return sanitized.length > 0 ? sanitized : "<empty>";
-}
-
 function attachMcpCleanupDiagnostic(primary: unknown, cleanup: unknown): unknown {
 	const diagnostic = { code: "MCP_MANAGER_CLEANUP_FAILED" as const, cause: cleanup };
 	if (primary && (typeof primary === "object" || typeof primary === "function")) {
@@ -1688,31 +1550,6 @@ function attachMcpCleanupDiagnostic(primary: unknown, cleanup: unknown): unknown
 		}
 	}
 	return new McpManagerCleanupDiagnosticError(primary, cleanup);
-}
-
-function attachStartupCleanupDiagnostic(primary: unknown, cleanup: unknown): unknown {
-	const diagnostic = { code: "STARTUP_RESOURCE_CLEANUP_FAILED" as const, cause: cleanup };
-	if (primary && (typeof primary === "object" || typeof primary === "function")) {
-		try {
-			Object.defineProperty(primary, "startupCleanupDiagnostic", {
-				value: diagnostic,
-				enumerable: false,
-				configurable: true,
-			});
-			if ((primary as { startupCleanupDiagnostic?: unknown }).startupCleanupDiagnostic === diagnostic)
-				if ((primary as { startupCleanupDiagnostic?: unknown }).startupCleanupDiagnostic === diagnostic)
-					return primary;
-		} catch {
-			// Frozen or hostile proxy errors retain their original message in this typed wrapper.
-		}
-	}
-	const wrapped = new AggregateError([primary, cleanup], safeErrorDescription(primary), { cause: primary });
-	Object.defineProperty(wrapped, "startupCleanupDiagnostic", {
-		value: diagnostic,
-		enumerable: false,
-		configurable: true,
-	});
-	return wrapped;
 }
 
 function findExactMcpToolNameCollisions(
@@ -3807,6 +3644,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Create or inherit the session-global task concurrency pool
 		const taskPool = options.parentTaskPool ?? new SessionTaskPool(settings);
 
+		// Recover only pre-compaction attachments on this leaf. Do not materialize old
+		// tool results, collect sibling IDs, or move a newer video into an earlier turn.
+		const attachedVideos = (message: AgentMessage) => {
+			if (message.role === "user") return message.videoReferences ?? [];
+			if (message.role === "fileMention") return message.files.flatMap(file => (file.video ? [file.video] : []));
+			return [];
+		};
+		const compactedVideos = (restorePreviews = false) => {
+			const branch = session.sessionManager.getActivePathEntriesCanonical();
+			const end = branch.findLastIndex(entry => entry.type === "compaction");
+			if (end < 0) return [];
+			return branch.slice(0, end).flatMap(entry => {
+				if (entry.type !== "message") return [];
+				const refs = attachedVideos(entry.message);
+				if (!restorePreviews || !refs.some(ref => typeof ref.codexPreview === "object")) return refs;
+				// Canonical entries reference external blobs. Resolve just this attachment,
+				// never the full branch or historical tool-result images.
+				const restored = session.sessionManager.getEntry(entry.id);
+				return restored?.type === "message" ? attachedVideos(restored.message) : [];
+			});
+		};
+
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -4209,6 +4068,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
+			canReadAudio: () => session?.canReadAudio() === true,
+			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
+			getVideoMessages: () => {
+				if (
+					!modelSupportsVideoAttachments(session?.model) ||
+					session.sessionManager.isFilesystemConfined() ||
+					settings.get("images.blockImages") ||
+					!session.getActiveToolNames().includes("video_read")
+				)
+					return [];
+				const messages = session.messages;
+				if (!messages.some(message => message.role === "compactionSummary")) return messages;
+				const refs = compactedVideos();
+				return refs.length
+					? [...messages, { role: "user", content: [], videoReferences: refs, timestamp: 0 }]
+					: messages;
+			},
 			getToolByName: name => session?.getToolByName(name),
 			getToolForExecution: (name, toolOptions) => session?.getToolForExecution(name, toolOptions),
 			agentRegistry,
@@ -5235,15 +5111,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						!session.credentialStoreIdentity
 					)
 						throw new Error("Hosted children require persisted authentication and transferable tools.");
-					authStorage.assertPersistedCredentialContext(
-						session.model.provider,
+					const credentialRowId = modelRegistry.getTransferableCredentialRowId(
+						session.model,
 						session.credentialSessionId,
-						modelRegistry.getAuthStorageOwner(),
-					);
-					const credentialRowId = authStorage.getEffectivePersistedCredentialRowId(
-						session.model.provider,
-						session.credentialSessionId,
-						{ owner: modelRegistry.getAuthStorageOwner() },
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
@@ -5309,16 +5179,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
-				authStorage.assertPersistedCredentialContext(
-					model.provider,
-					credentialSessionId,
-					modelRegistry.getAuthStorageOwner(),
-				);
-				if (
-					authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
-						owner: modelRegistry.getAuthStorageOwner(),
-					}) === undefined
-				)
+				if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
 					throw new Error("Hosted children require a bound persisted credential row.");
 			} catch {
 				parentCapabilityGrant.revoke();
@@ -6149,7 +6010,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				toolRegistry.set(tool.name, wrapped);
 			}
 		}
-		const rawCursorReplaceEditTool = captureCursorEditTool(toolRegistry, () => new EditTool(toolSession, "replace"));
+		let rawCursorReplaceEditTool: AgentTool | undefined;
+		if (toolRegistry.has("edit")) {
+			const { EditTool } = await import("../edit");
+			rawCursorReplaceEditTool = captureCursorEditTool(toolRegistry, () => new EditTool(toolSession, "replace")) as
+				| AgentTool
+				| undefined;
+		}
 		const cursorReplaceEditTool: AgentTool | undefined = rawCursorReplaceEditTool
 			? extensionRunner
 				? (new ExtensionToolWrapper(rawCursorReplaceEditTool, extensionRunner) as AgentTool)
@@ -6203,22 +6070,50 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 
 		let cursorEventEmitter: ((event: AgentEvent) => void) | undefined;
-		const cursorExecHandlers = new CursorExecHandlers({
-			cwd,
-			tools: toolRegistry,
-			getEditReplaceTool: () => cursorReplaceEditTool,
-			createSearchTool: options => {
-				if (!toolRegistry.has("search")) return undefined;
-				const search = new SearchTool(toolSession, options);
-				return extensionRunner
-					? (new ExtensionToolWrapper(search as unknown as AgentTool, extensionRunner) as AgentTool)
-					: (search as unknown as AgentTool);
-			},
-			getToolContext: () => toolContextStore.getContext(),
-			emitEvent: event => cursorEventEmitter?.(event),
-			createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
-			filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
-		});
+		let cursorExecHandlersInstance: CursorExecHandlers | undefined;
+		const getCursorExecHandlers = async (): Promise<CursorExecHandlers> => {
+			if (!cursorExecHandlersInstance) {
+				const [{ CursorExecHandlers: CursorExecHandlersImpl }, { SearchTool }] = await Promise.all([
+					import("../cursor"),
+					import("../tools/search"),
+				]);
+				cursorExecHandlersInstance = new CursorExecHandlersImpl({
+					cwd,
+					tools: toolRegistry,
+					getEditReplaceTool: () => cursorReplaceEditTool,
+					createSearchTool: options => {
+						if (!toolRegistry.has("search")) return undefined;
+						const search = new SearchTool(toolSession, options);
+						return extensionRunner
+							? (new ExtensionToolWrapper(search as unknown as AgentTool, extensionRunner) as AgentTool)
+							: (search as unknown as AgentTool);
+					},
+					getToolContext: () => toolContextStore.getContext(),
+					emitEvent: event => cursorEventEmitter?.(event),
+					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
+					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+				});
+			}
+			return cursorExecHandlersInstance;
+		};
+		const cursorExecHandlers: ICursorExecHandlers = {
+			read: async (...args) => (await getCursorExecHandlers()).read(...args),
+			ls: async (...args) => (await getCursorExecHandlers()).ls(...args),
+			grep: async (...args) => (await getCursorExecHandlers()).grep(...args),
+			write: async (...args) => (await getCursorExecHandlers()).write(...args),
+			delete: async (...args) => (await getCursorExecHandlers()).delete(...args),
+			shell: async (...args) => (await getCursorExecHandlers()).shell(...args),
+			shellStream: async (...args) => (await getCursorExecHandlers()).shellStream(...args),
+			diagnostics: async (...args) => (await getCursorExecHandlers()).diagnostics(...args),
+			mcp: async (...args) => (await getCursorExecHandlers()).mcp(...args),
+			piRead: async (...args) => (await getCursorExecHandlers()).piRead(...args),
+			piBash: async (...args) => (await getCursorExecHandlers()).piBash(...args),
+			piEdit: async (...args) => (await getCursorExecHandlers()).piEdit(...args),
+			piWrite: async (...args) => (await getCursorExecHandlers()).piWrite(...args),
+			piGrep: async (...args) => (await getCursorExecHandlers()).piGrep(...args),
+			piFind: async (...args) => (await getCursorExecHandlers()).piFind(...args),
+			piLs: async (...args) => (await getCursorExecHandlers()).piLs(...args),
+		};
 
 		const repeatToolDescriptions = settings.get("repeatToolDescriptions");
 		// Re-resolved per prompt build so a profile activated after session start is
@@ -6569,6 +6464,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
 
+		// Keep the built-in registered for model switches, but out of the active prompt and tools elsewhere.
+		if (
+			!modelSupportsVideoAttachments(model) ||
+			sessionManager.isFilesystemConfined() ||
+			settings.get("images.blockImages")
+		) {
+			initialToolNames = initialToolNames.filter(name => name !== "video_read");
+		}
+
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
 		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
@@ -6607,6 +6511,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Filter out ImageContent from all messages, replacing with text placeholder
 			return converted.map(msg => {
 				if (msg.role === "user" || msg.role === "toolResult") {
+					if (msg.role === "user" && (msg.videoReferences || msg.audioAttachments))
+						msg = { ...msg, videoReferences: undefined, audioAttachments: undefined };
+					if (msg.role === "toolResult" && msg.providerMetadata) msg = { ...msg, providerMetadata: undefined };
 					const content = msg.content;
 					if (Array.isArray(content)) {
 						const hasImages = content.some(c => c.type === "image");
@@ -6632,6 +6539,41 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Final convertToLlm: chain block-images filter with secret obfuscation
 		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
 			const converted = convertToLlmWithBlockImages(messages);
+			// The compact endpoint may drop client references. Restore missing IDs on the
+			// first real follow-up, not inside encrypted history or a synthetic reminder.
+			if (
+				modelSupportsVideoAttachments(session?.model) &&
+				!settings.get("images.blockImages") &&
+				!session.sessionManager.isFilesystemConfined() &&
+				session.getActiveToolNames().includes("video_read")
+			) {
+				const history = messages.findLast(message => message.role === "compactionSummary")?.providerPayload;
+				if (history?.type === "openaiResponsesHistory" && history.provider === session.model?.provider) {
+					const summaryIndex = converted.findIndex(
+						message => message.role === "user" && message.providerPayload === history,
+					);
+					const next = converted.find(
+						(message, index) =>
+							index > summaryIndex &&
+							message.role === "user" &&
+							!message.synthetic &&
+							message.attribution === "user" &&
+							!message.providerPayload,
+					);
+					if (next?.role === "user" && summaryIndex >= 0) {
+						const retained = submittedVideoIds(history.items);
+						const codex = modelSupportsCodexVideoFrames(session.model);
+						for (const message of converted) {
+							if (message.role === "user")
+								for (const ref of message.videoReferences ?? []) retained.add(ref.videoId);
+						}
+						const missing = compactedVideos(codex).filter(
+							ref => (ref.codexPreview !== undefined) === codex && !retained.has(ref.videoId),
+						);
+						if (missing.length) next.videoReferences = [...(next.videoReferences ?? []), ...missing];
+					}
+				}
+			}
 			if (!obfuscator?.hasSecrets() || !obfuscateMessagesFn) return converted;
 			return obfuscateMessagesFn(obfuscator, converted);
 		};
@@ -8211,7 +8153,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		parentCapabilityGrant?.revoke();
 		releaseSavedModelRestore?.();
 		// Capture pending owner work before asynchronous startup teardown can yield.
-		const startupPythonCleanup = disposeKernelSessionsByOwner(evalKernelOwnerId);
+		const startupPythonCleanup = disposeKernelSessionsByOwnerIfLoaded(evalKernelOwnerId);
 		void startupPythonCleanup.catch(() => {});
 		let cleanupDiagnostic: unknown;
 		let ownedMcpCleanupFailed = false;
@@ -8276,7 +8218,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					ownedMcpCleanupError = cleanupError;
 				});
 			await attemptCleanup(() => startupPythonCleanup);
-			await attemptCleanup(() => disposeVmContextsByOwner(evalKernelOwnerId));
+			await attemptCleanup(() => disposeVmContextsByOwnerIfLoaded(evalKernelOwnerId));
 			await attemptCleanup(closeOwnedSettings);
 		}
 		await attemptCleanup(async () => {

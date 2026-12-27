@@ -70269,7 +70269,8 @@
       "id": "gpt-6.3-astra",
       "input": [
         "text",
-        "image"
+        "image",
+        "audio"
       ],
       "longContextPricing": {
         "cost": {
@@ -70296,6 +70297,9 @@
         "maxLevel": "max",
         "minLevel": "low",
         "mode": "effort"
+      },
+      "compat": {
+        "supportsVideoRead": true
       }
     }
   },
@@ -71269,7 +71273,8 @@
       "id": "gpt-6.3-astra",
       "input": [
         "text",
-        "image"
+        "image",
+        "audio"
       ],
       "longContextPricing": {
         "cost": {

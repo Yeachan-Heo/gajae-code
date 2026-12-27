@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
-import type { ImageContent } from "@gajae-code/ai/core";
+import type { ImageContent, VideoReferenceContent } from "@gajae-code/ai/core";
 import {
 	$pickenv,
 	getAgentDbPath,
@@ -36,7 +36,7 @@ import {
 	projectDotenvWithheld,
 	startupProjectEnvSnapshot,
 } from "@gajae-code/utils/env";
-import { canonicalEnvKey, type ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
+import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import chalk from "chalk";
 import { discoverAppendSystemPromptFile } from "./cli/append-system-prompt";
 import { type Args, resolvePlanModelOverride } from "./cli/args";
@@ -45,7 +45,6 @@ import { processFileArguments } from "./cli/file-processor";
 import { fetchGithubChannelRelease } from "./cli/github-release";
 import { buildInitialMessage } from "./cli/initial-message";
 import { resolveLaunchDisposition } from "./cli/launch-disposition";
-import { runListModelsCommand } from "./cli/list-models";
 import { promptHeldSession, selectSession } from "./cli/session-picker";
 import { FILE_LOCK_CLOUD_SYNC_HINT, FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
 import { ConfigDirectoryError } from "./config/machine-identity";
@@ -72,10 +71,16 @@ import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/u
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
 import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
-import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import { parseLaunchWorktreeMode } from "./gjc-runtime/launch-worktree";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
+import {
+	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
+	dropProjectSuppliedDotenvEnv,
+	dropProjectSuppliedHerdrBinPath,
+	isProjectSuppliedEnvValue,
+	rejectProjectHerdrBinPath,
+} from "./gjc-runtime/project-env-scrub";
 import { persistCoordinatorRuntimeInputReady } from "./gjc-runtime/session-state-sidecar";
 import { assertMasterLaunchArgs, assertMasterLaunchDisposition, createMasterModeContext } from "./master-mode/context";
 import type { AcpStartupOptions } from "./modes/acp/startup-options";
@@ -96,12 +101,6 @@ import type { MCPManager } from "./runtime-mcp";
 // runtime-mcp import graph that every root command would otherwise load.
 import { attachExactMcpControls } from "./runtime-mcp/redaction";
 import { issueSessionMcpControlGrant } from "./runtime-mcp/session-controls-grant";
-import {
-	type CreateAgentSessionOptions,
-	type CreateAgentSessionResult,
-	createAgentSession,
-	discoverAuthStorage,
-} from "./sdk";
 import { processIncarnation } from "./sdk/broker/process-incarnation";
 import {
 	DIRECT_SESSION_REGISTRATION_ATTEMPTS,
@@ -111,6 +110,12 @@ import {
 	SessionIndex,
 	type SessionLocatorV2,
 } from "./sdk/broker/session-index";
+import {
+	type CreateAgentSessionOptions,
+	type CreateAgentSessionResult,
+	createAgentSession,
+	discoverAuthStorage,
+} from "./sdk/session";
 import type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 import type { AgentSession } from "./session/agent-session";
 import {
@@ -177,6 +182,7 @@ import {
 	confinedUserConfigRefusal,
 	WorkspaceConfinement,
 } from "./tools/workspace-confine";
+import type { AudioFileReference } from "./utils/audio";
 import { getDisplayChangelogEntries, getInstalledVersionChangelogEntry, getNewEntries } from "./utils/changelog";
 import type { EventBus } from "./utils/event-bus";
 import { installHerdrCoreStatusReporter } from "./utils/herdr-core-status";
@@ -496,7 +502,9 @@ export async function submitInteractiveInput(
 					})
 				: session.prompt(input.text, {
 						images: input.images,
-						...(input.inputRewritten ? { inputRewritten: true } : {}),
+						...(input.inputRewritten
+							? { inputRewritten: true, originalInputText: input.originalDraft?.text }
+							: {}),
 						// Opt into rejection before admission, rather than the legacy silent
 						// cancellation, so the retained submission can be handed back intact.
 						onPreflightAccepted: () => {
@@ -1351,7 +1359,12 @@ export async function runInteractiveMode(
 	resumeAction?: "continue-tail" | "open-idle",
 	startDeferredMcpConfig?: CreateAgentSessionResult["startDeferredMcpConfig"],
 	startDeferredModelProfiles?: DeferredModelProfileStartup,
-	options?: { stopAfterFirstPaint?: boolean; openModelSelectorWithFallback?: string },
+	options?: {
+		stopAfterFirstPaint?: boolean;
+		openModelSelectorWithFallback?: string;
+		initialVideos?: VideoReferenceContent[];
+		initialAudios?: AudioFileReference[];
+	},
 ): Promise<void> {
 	const mode = createInteractiveMode
 		? createInteractiveMode({
@@ -1484,6 +1497,8 @@ export async function runInteractiveMode(
 
 	let deferredInitialMessage: string | undefined;
 	let deferredInitialImages: ImageContent[] | undefined;
+	let deferredInitialVideos: VideoReferenceContent[] | undefined;
+	let deferredInitialAudios: AudioFileReference[] | undefined;
 	const deferredInitialMessages: string[] = [];
 
 	// A startup turn enforce refused goes the way a typed one does (`submitInteractiveInput`).
@@ -1511,10 +1526,16 @@ export async function runInteractiveMode(
 				// Model selector was opened but hasn't completed yet. Defer the message.
 				deferredInitialMessage = initialMessage;
 				deferredInitialImages = initialImages;
+				deferredInitialVideos = options?.initialVideos;
+				deferredInitialAudios = options?.initialAudios;
 			} else {
 				try {
 					maybeGenerateStartupTitle(initialMessage, initialImages);
-					await session.prompt(initialMessage, { images: initialImages });
+					await session.prompt(initialMessage, {
+						images: initialImages,
+						...(options?.initialVideos ? { videoReferences: options.initialVideos } : {}),
+						...(options?.initialAudios ? { audioAttachments: options.initialAudios } : {}),
+					});
 				} catch (error: unknown) {
 					reportStartupFailure(error, initialMessage, initialImages);
 				}
@@ -1582,11 +1603,19 @@ export async function runInteractiveMode(
 			if (deferredInitialMessage !== undefined && session.model) {
 				const messageToSend = deferredInitialMessage;
 				const imagesToSend = deferredInitialImages;
+				const videosToSend = deferredInitialVideos;
+				const audiosToSend = deferredInitialAudios;
 				deferredInitialMessage = undefined;
 				deferredInitialImages = undefined;
+				deferredInitialVideos = undefined;
+				deferredInitialAudios = undefined;
 				try {
 					maybeGenerateStartupTitle(messageToSend, imagesToSend);
-					await session.prompt(messageToSend, { images: imagesToSend });
+					await session.prompt(messageToSend, {
+						images: imagesToSend,
+						...(videosToSend ? { videoReferences: videosToSend } : {}),
+						...(audiosToSend ? { audioAttachments: audiosToSend } : {}),
+					});
 				} catch (error: unknown) {
 					const errorMessage = operatorErrorMessage(error);
 					mode.showError(errorMessage);
@@ -2645,45 +2674,16 @@ export function applyTerminalControlFlagsToEnv(
  * preload, so any live value matches. A shell export is kept when the project
  * declaration is absent or is a different static string.
  */
-export function isProjectSuppliedEnvValue(
-	runtime: string | undefined,
-	declared: string | undefined,
-	dynamic: boolean,
-): boolean {
-	if (runtime === undefined) return false;
-	if (dynamic) return true;
-	if (declared === undefined) return false;
-	return runtime === declared || runtime.trim() === declared;
-}
-
-/** Whether the live `HERDR_BIN_PATH` must not be used as Herdr's executable; Herdr then falls back to `PATH`. */
-export function rejectProjectHerdrBinPath(
-	runtime: string | undefined,
-	declared: string | undefined,
-	dynamic: boolean,
-): boolean {
-	return isProjectSuppliedEnvValue(runtime, declared, dynamic);
-}
-
-export const CONFINE_PROJECT_ENV_INCOMPLETE_ERROR =
-	"--confine refused: the project .env files could not be read in full, so the values they supply to this process cannot be identified and removed.";
+export {
+	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
+	dropProjectSuppliedDotenvEnv,
+	dropProjectSuppliedHerdrBinPath,
+	isProjectSuppliedEnvValue,
+	rejectProjectHerdrBinPath,
+};
 
 export const CONFINE_DOTENV_AUTOLOAD_ERROR =
 	"--confine refused: Bun loaded this directory's .env files before gjc started, because gjc was run without --no-env-file. Bun passes those values to every process gjc starts without an explicit environment, and a confined model can write them. Start gjc through its installed command or the prebuilt binary, which do not load .env files, or omit --confine.";
-
-/**
- * Remove every live value the project dotenv files supplied. A confined root is
- * model-writable, so its dotenv must not configure the unsandboxed host. An
- * incomplete snapshot cannot decide provenance: `env` is left unchanged and
- * `false` is returned so the caller refuses the launch.
- */
-export function dropProjectSuppliedDotenvEnv(env: NodeJS.ProcessEnv, snapshot: ProjectEnvSnapshot): boolean {
-	if (snapshot.incomplete) return false;
-	for (const key of new Set([...Object.keys(snapshot.values), ...snapshot.dynamic])) {
-		if (isProjectSuppliedEnvValue(env[key], snapshot.values[key], snapshot.dynamic.has(key))) delete env[key];
-	}
-	return true;
-}
 
 /**
  * Clear the root's dotenv values out of this process before a confined launch, or say
@@ -2715,14 +2715,6 @@ export function confineLaunchEnvRefusal(): string | undefined {
 		confinedHostEnvironmentRefusal(process.cwd()) ??
 		confinedUserConfigRefusal(process.cwd())
 	);
-}
-
-/** Drop a project-supplied Herdr executable before this command spawns anything. */
-export function dropProjectSuppliedHerdrBinPath(env: NodeJS.ProcessEnv): void {
-	const snapshot = startupProjectEnvSnapshot();
-	const key = canonicalEnvKey("HERDR_BIN_PATH");
-	if (!rejectProjectHerdrBinPath(env.HERDR_BIN_PATH, snapshot.values[key], snapshot.dynamic.has(key))) return;
-	delete env.HERDR_BIN_PATH;
 }
 
 export async function runRootCommand(
@@ -3030,11 +3022,16 @@ export async function runRootCommand(
 	if (parsedArgs.listModels !== undefined) {
 		await modelRegistry.refresh("online-if-uncached");
 		const searchPattern = typeof parsedArgs.listModels === "string" ? parsedArgs.listModels : undefined;
+		const { runListModelsCommand } = await import("./cli/list-models");
 		await runListModelsCommand({
 			modelRegistry,
 			cwd: getProjectDir(),
 			extensionFactories: [
-				{ factory: getBundledGrokBuildExtensionFactory(), name: BUNDLED_GROK_BUILD_EXTENSION_ID },
+				{
+					factory: getBundledGrokBuildExtensionFactory(),
+					name: BUNDLED_GROK_BUILD_EXTENSION_ID,
+					provideCodingAgentModule: false,
+				},
 			],
 			settingsExtensions: [],
 			disabledExtensionIds: [],
@@ -3047,6 +3044,7 @@ export async function runRootCommand(
 	if (parsedArgs.export) {
 		let result: string;
 		try {
+			const { exportFromFile } = await import("./export/html");
 			const outputPath = parsedArgs.messages.length > 0 ? parsedArgs.messages[0] : undefined;
 			result = await exportFromFile(parsedArgs.export, outputPath);
 		} catch (error: unknown) {
@@ -3073,27 +3071,44 @@ export async function runRootCommand(
 	modelRegistry.applyConfiguredModelBindings(settingsInstance);
 	applyTerminalControlFlagsToEnv(parsedArgs);
 	const hasPreparedInput = parsedArgs.messages.length > 0 || parsedArgs.fileArgs.length > 0;
-	const { pipedInput, fileText, fileImages } = await logger.time("prepareInitialMessage", async () => {
-		const pipedInput =
-			parsedArgs.mode === "acp"
-				? undefined
-				: deps.readPipedInput
-					? await deps.readPipedInput()
-					: hasPreparedInput
-						? await readPipedInputIfReady()
-						: await readPipedInput();
-		if (parsedArgs.fileArgs.length === 0) {
-			return { pipedInput, fileText: undefined, fileImages: undefined };
-		}
-		const processed = await processFileArguments(parsedArgs.fileArgs, {
-			autoResizeImages: settingsInstance.get("images.autoResize"),
-		});
-		return { pipedInput, fileText: processed.text, fileImages: processed.images };
-	});
-	const { initialMessage, initialImages } = buildInitialMessage({
+	const { pipedInput, fileText, fileImages, fileVideos, fileAudios } = await logger.time(
+		"prepareInitialMessage",
+		async () => {
+			const pipedInput =
+				parsedArgs.mode === "acp"
+					? undefined
+					: deps.readPipedInput
+						? await deps.readPipedInput()
+						: hasPreparedInput
+							? await readPipedInputIfReady()
+							: await readPipedInput();
+			if (parsedArgs.fileArgs.length === 0) {
+				return {
+					pipedInput,
+					fileText: undefined,
+					fileImages: undefined,
+					fileVideos: undefined,
+					fileAudios: undefined,
+				};
+			}
+			const processed = await processFileArguments(parsedArgs.fileArgs, {
+				autoResizeImages: settingsInstance.get("images.autoResize"),
+			});
+			return {
+				pipedInput,
+				fileText: processed.text,
+				fileImages: processed.images,
+				fileVideos: processed.videos,
+				fileAudios: processed.audios,
+			};
+		},
+	);
+	const { initialMessage, initialImages, initialVideos, initialAudios } = buildInitialMessage({
 		parsed: parsedArgs,
 		fileText,
 		fileImages,
+		fileVideos,
+		fileAudios,
 		stdinContent: pipedInput,
 	});
 	const disposition = resolveLaunchDisposition({
@@ -3759,6 +3774,8 @@ export async function runRootCommand(
 						startDeferredModelProfiles,
 						{
 							openModelSelectorWithFallback: shouldOpenModelSelectorOnStartup ? modelFallbackMessage : undefined,
+							initialVideos,
+							initialAudios,
 						},
 					);
 				}
@@ -3803,6 +3820,7 @@ export async function runRootCommand(
 						{
 							stopAfterFirstPaint: true,
 							openModelSelectorWithFallback: shouldOpenModelSelectorOnStartup ? modelFallbackMessage : undefined,
+							initialVideos,
 						},
 					);
 				} catch (error) {
@@ -3820,6 +3838,8 @@ export async function runRootCommand(
 					messages: parsedArgs.messages,
 					initialMessage,
 					initialImages,
+					initialVideos,
+					initialAudios,
 					suppressProcessExit: deps.suppressProcessExit,
 				});
 				if ($pickenv("GJC_TIMING", "PI_TIMING")) {
