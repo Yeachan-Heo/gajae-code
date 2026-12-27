@@ -3057,7 +3057,11 @@ function findCredentialContainerEnd(
 			quoteEscapeDepth = 0;
 			// A bare apostrophe after ambiguous prose can still be an elision.
 			// Protect this depth until a definite literal takes over or closes.
-			ambiguousDepth = elisions && character === "'" && followsFoldedWord(text, index) ? closing.length : 0;
+			ambiguousDepth =
+				(elisions && character === "'" && followsFoldedWord(text, index)) ||
+				(character === "'" && isAfterPossessive(text, index, start))
+					? closing.length
+					: 0;
 			continue;
 		}
 		if (!quote || ambiguousDepth > 0) {
@@ -3093,11 +3097,15 @@ function findCredentialContainerEnd(
 			(character === '"' || character === "'" || character === "`") &&
 			(mode !== "current" ||
 				opensQuotedValue(text, index, start) ||
+				isAfterPossessive(text, index, start) ||
 				/(?:^|\W)(?:rb|br|b)$/i.test(text.slice(Math.max(start, index - 3), index)))
 		) {
 			quote = character;
 			ambiguousDepth =
-				mode === "folded" && character === "'" && isWordApostrophe(text, index, index) ? closing.length : 0;
+				character === "'" &&
+				((mode === "folded" && isWordApostrophe(text, index, index)) || isAfterPossessive(text, index, start))
+					? closing.length
+					: 0;
 		}
 	}
 	return { value: unclosedEnd, scanned: preScanned + (limit - start) };
@@ -3113,13 +3121,21 @@ function isWordApostrophe(text: string, index: number, apostrophe: number): bool
 	if (/\p{L}s$/iu.test(text.slice(Math.max(0, index - 3), index))) {
 		let next = apostrophe + 1;
 		while (text[next] === " " || text[next] === "\t") next++;
-		if (next > apostrophe + 1 && /^\p{L}/u.test(text.slice(next, next + 2))) return true;
+		if (next > apostrophe + 1 && /^[\p{L}'"`]/u.test(text.slice(next, next + 1))) return true;
 	}
 	return (
 		/\p{L}$/u.test(text.slice(Math.max(0, index - 2), index)) &&
 		/^\p{L}/u.test(text.slice(apostrophe + 1, apostrophe + 3)) &&
 		!hasLiteralPrefix(text, index)
 	);
+}
+
+/** A quote after a possessive (`users' 'alpha`) opens its own literal. */
+function isAfterPossessive(text: string, index: number, start: number): boolean {
+	let previous = index - 1;
+	while (previous >= start && (text[previous] === " " || text[previous] === "\t")) previous--;
+	if (previous < start || text[previous] !== "'") return false;
+	return /\p{L}s$/iu.test(text.slice(Math.max(start, previous - 3), previous));
 }
 
 function followsFoldedWord(text: string, index: number): boolean {

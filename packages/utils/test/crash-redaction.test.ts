@@ -623,6 +623,28 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks a quoted secret after a possessive in LF and CRLF containers", () => {
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			for (const newline of ["\n", "\r\n"]) {
+				const input = [
+					"password:",
+					"[",
+					"users' 'alpha]",
+					"Error: FAKECANARYz793'",
+					"]",
+					"Error: usefulDiagnostic",
+					" at main (app.ts:2:3)",
+				].join(newline);
+				const redacted = redact(input);
+				expect(redacted).not.toContain("FAKECANARYz793");
+				expect(redacted).toContain("Error: usefulDiagnostic");
+				if (redact === redactCrashSecretsPreservingLines) {
+					expect(redacted.split(newline)).toHaveLength(input.split(newline).length);
+				}
+			}
+		}
+	});
+
 	it("keeps diagnostics after chained contractions and fixed apostrophe words in folded credentials", () => {
 		const diagnostics = "Error: keep\n    at main (app.ts:2:3)";
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {

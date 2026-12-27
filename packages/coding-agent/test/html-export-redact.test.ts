@@ -66,6 +66,34 @@ describe("session HTML export embed", () => {
 		}
 	});
 
+	it("scrubs a CRLF secret quoted after a possessive from the embedded session", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-crlf-possessive-"));
+		const session = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		try {
+			session.appendMessage({
+				role: "user",
+				content: [
+					"password:",
+					"[",
+					"users' 'alpha]",
+					"Error: FAKECANARYz793'",
+					"]",
+					"Error: usefulDiagnostic",
+					" at main (app.ts:2:3)",
+				].join("\r\n"),
+				timestamp: 1,
+			});
+			const outputPath = path.join(tempDir, "export.html");
+			await exportSessionToHtml(session, undefined, { outputPath });
+			const embedded = embeddedSessionText(await Bun.file(outputPath).text());
+			expect(embedded).not.toContain("FAKECANARYz793");
+			expect(embedded).toContain("Error: usefulDiagnostic");
+		} finally {
+			await session.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
 	it("scrubs credential-shaped text from the embedded session", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-scrub-"));
 		let session: SessionManager | undefined;
