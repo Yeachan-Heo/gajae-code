@@ -915,6 +915,65 @@ describe("Broker spawn substrate provider", () => {
 		});
 	});
 
+	it("recovers a pre-proof headless launch from the child's exact lifecycle identity", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-lifecycle-identity-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-lifecycle-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		const childSessionId = "recovered-child";
+		let incarnation: string | undefined = "linux:1201";
+		const provider = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+			launchStateRoot,
+			processIncarnation: pid => (pid === 1201 ? incarnation : undefined),
+			isProcessGone: pid => pid === 1201 && incarnation === undefined,
+			signalHeadless: () => {
+				incarnation = undefined;
+				return true;
+			},
+			sleep: async () => {},
+		});
+		const recoveryDirectory = path.join(
+			launchStateRoot,
+			"sdk",
+			"spawn-launches",
+			createHash("sha256").update(childSessionId, "utf8").digest("hex"),
+		);
+		await fs.mkdir(recoveryDirectory, { recursive: true });
+		await fs.writeFile(
+			path.join(recoveryDirectory, "pending.json"),
+			`${JSON.stringify({ version: 2, phase: "pre_dispatch", childSessionId })}\n`,
+		);
+		await fs.writeFile(
+			path.join(recoveryDirectory, "dispatched.json"),
+			`${JSON.stringify({ version: 1, childSessionId })}\n`,
+		);
+		expect(await provider.recoverLaunch!({ childSessionId, cwd })).toEqual({ kind: "uncertain" });
+
+		const lifecycleDirectory = path.join(cwd, ".gjc", "state", "sdk");
+		await fs.mkdir(lifecycleDirectory, { recursive: true });
+		const readyPath = path.join(lifecycleDirectory, `${childSessionId}.lifecycle.ready.json`);
+		await fs.writeFile(
+			readyPath,
+			`${JSON.stringify({ pid: 1201, effectMarker: "effect-identity", incarnation: "linux:1201" })}\n`,
+		);
+		const recovered = await provider.recoverLaunch!({ childSessionId, cwd });
+		expect(recovered).toEqual({
+			kind: "found",
+			proof: {
+				substrateKind: "headless",
+				providerIdentity: "lifecycle:1201:linux:1201",
+				pid: 1201,
+				processIncarnation: "linux:1201",
+				stateFileProof: { stateFile: readyPath, childSessionId },
+			},
+		});
+		if (recovered.kind !== "found") throw new Error("expected lifecycle launch proof");
+		expect(await provider.verify(recovered.proof)).toBe("verified");
+		expect(await provider.close(recovered.proof)).toEqual({ ok: true });
+		expect(await provider.verify(recovered.proof)).toBe("gone");
+	});
+
 	it("requires a viable managed substrate on Darwin and allows headless elsewhere", () => {
 		const unavailable = createSpawnSubstrateProvider({
 			platform: "darwin",

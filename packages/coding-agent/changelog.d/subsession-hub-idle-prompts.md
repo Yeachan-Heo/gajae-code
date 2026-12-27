@@ -5,3 +5,4 @@
 ### Fixed
 
 - Agent Hub hosted GJC rows now derive closing, closed, and uncertain display states from host state instead of preferring a cached turn result after the child leaves the open state.
+- Hosted idle prompts now carry an atomic idle-admission fence, so a child turn that becomes active after the UI check rejects the prompt and retains the draft instead of queueing it as steering.

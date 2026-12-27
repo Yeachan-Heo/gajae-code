@@ -319,7 +319,7 @@ export class InheritedContextGate {
 		if (!this.installed) throw new Error("Inherited context must be installed before accepting a turn.");
 	}
 
-	assertTool(name: string, mcpServerIdentity?: string | null): void {
+	assertTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		this.assertTurn();
 		const context = this.#context!;
 		if (INHERITED_CONTEXT_DENIED_TOOLS.has(name)) {
@@ -327,7 +327,7 @@ export class InheritedContextGate {
 		}
 		if (
 			!context.tools.includes(name) ||
-			((context.readOnly || context.plan) && !["read", "find", "search"].includes(name))
+			((context.readOnly || context.plan) && (!["read", "find", "search"].includes(name) || !builtinProvenance))
 		)
 			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
 		const expectedMcpIdentity = Object.hasOwn(context.mcpTools, name) ? context.mcpTools[name] : undefined;

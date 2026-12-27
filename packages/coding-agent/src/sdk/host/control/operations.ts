@@ -44,6 +44,7 @@ export interface ControlSurface {
 		clientRef?: string,
 		stagedImages?: ControlValue,
 		holdAwaitedJobs?: boolean,
+		expectedSdkRunToken?: string | null,
 	): Promise<ControlValue> | ControlValue;
 	imageBegin?(input: ControlValue): Promise<ControlValue> | ControlValue;
 	imageAppend?(input: ControlValue): Promise<ControlValue> | ControlValue;

@@ -849,6 +849,7 @@ test("publishes exact durable authority generation 253 at serving epoch 88", () 
 	// Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
 	// Generation 246 reclaims scrubbed append lock files after release on Unix.
 	// Generation 247 negotiates provider human-reply provenance for human-blocked asks.
+	// Generation 248 attests provider credential provenance bound to the exact connection.
 	// Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
 	// Generation 250 carries the attach operator-abort expectedSdkRunToken binding.
 	// Generation 251 merges current dev provider human-reply changes with the attach operator-abort token binding.

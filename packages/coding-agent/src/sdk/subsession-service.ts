@@ -89,7 +89,8 @@ export interface SubsessionChild {
 	readonly transcriptRef: string;
 	readonly initialTurn: SubsessionTurn;
 	readonly relation?: SpawnRelationV1;
-	prompt(text: string, clientRef: string): Promise<SubsessionTurn>;
+	/** `expectedTurn` null fences fresh admission to an idle child. */
+	prompt(text: string, clientRef: string, expectedTurn?: SubsessionTurn | null): Promise<SubsessionTurn>;
 	steer(text: string, clientRef: string, expected: SubsessionTurn): Promise<"queued" | "acknowledged">;
 	result(turn: SubsessionTurn): Promise<TurnResultPage>;
 	read(input: { cursor?: string; limit: number; maxBytes: number }): Promise<SubsessionTranscriptPage>;
@@ -368,13 +369,20 @@ export class SubsessionService {
 		return this.spawn(existing.request, signal);
 	}
 
-	prompt(handle: string, prompt: string, requestKey: string): Promise<SubsessionTurn> {
+	prompt(
+		handle: string,
+		prompt: string,
+		requestKey: string,
+		expectedTurn?: SubsessionTurn | null,
+	): Promise<SubsessionTurn> {
 		this.#assertOpen();
 		const record = this.#owned(handle);
 		if (record.hostState !== "open") throw new SubsessionError("closed", "The child is not open for prompts.");
 		text(prompt, 1_000_000, "prompt");
 		text(requestKey, 256, "requestKey");
-		const binding = digest(prompt);
+		const expected =
+			expectedTurn === undefined || expectedTurn === null ? expectedTurn : this.#turn(record, expectedTurn);
+		const binding = digest({ prompt, ...(expected === undefined ? {} : { expectedTurn: expected }) });
 		const existing = record.prompts.get(requestKey);
 		if (existing) {
 			if (existing.digest !== binding)
@@ -389,7 +397,7 @@ export class SubsessionService {
 			if (record.hostState !== "open") throw new SubsessionError("closed", "The child is not open for prompts.");
 			const admission = this.#jobs?.manager.reserveCapacity();
 			try {
-				const turn = copyTurn(await record.child.prompt(prompt, clientRef));
+				const turn = copyTurn(await record.child.prompt(prompt, clientRef, expected));
 				if (turn.clientRef !== clientRef)
 					throw new SubsessionError("unavailable", "The child returned a mismatched prompt reference.");
 				record.turns.set(turn.clientRef, turn);

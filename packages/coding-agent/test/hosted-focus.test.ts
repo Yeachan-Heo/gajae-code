@@ -5,6 +5,7 @@ import { SessionObserverRegistry } from "../src/modes/session-observer-registry"
 import { initTheme } from "../src/modes/theme/theme";
 import {
 	type SubsessionChild,
+	SubsessionError,
 	SubsessionService,
 	type SubsessionTranscriptPage,
 	type SubsessionTurn,
@@ -125,6 +126,24 @@ test("ambiguous delivery retries with the same request identity", async () => {
 	f.children.get("alpha")!.steer = async (_, ref) => {
 		refs.push(ref);
 		if (refs.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return "acknowledged";
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(refs).toHaveLength(2);
+	expect(refs[0]).toBe(refs[1]);
+	expect(f.view()).toContain("Steer acknowledged");
+});
+test("uncertain host steer outcome retains the retry identity", async () => {
+	const f = await fixture();
+	const refs: string[] = [];
+	f.children.get("alpha")!.steer = async (_, ref) => {
+		refs.push(ref);
+		if (refs.length === 1)
+			throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
 		return "acknowledged";
 	};
 	f.keys("i", "retain", "\r");
@@ -317,6 +336,30 @@ test("hosted focus continues beyond 32 pages and follows newly completed output"
 	await f.service.dispose();
 });
 
+test("hosted focus restores a saved selection beyond the first 32-page batch", async () => {
+	const f = await fixture();
+	f.children.get("alpha")!.read = async ({ cursor }) => {
+		const index = cursor === undefined ? 0 : Number(cursor);
+		return {
+			entries: [{ id: `page-${index}`, text: JSON.stringify({ role: "assistant", body: `tail page ${index}` }) }],
+			...(index + 1 < 41 ? { cursor: String(index + 1) } : {}),
+			truncated: index + 1 < 41,
+			retentionGap: false,
+		};
+	};
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	const saved = f.overlay.selectedEntryId;
+	expect(saved).toBeDefined();
+	f.keys("]");
+	await flush();
+	f.keys("[");
+	await flush();
+	expect(f.overlay.selectedEntryId).toBe(saved);
+	f.overlay.dispose();
+	await f.service.dispose();
+});
+
 test("bounded transcript previews remain readable without losing the subscription", async () => {
 	const f = await fixture();
 	f.children.get("alpha")!.read = async () => ({
@@ -358,6 +401,31 @@ test("turn_not_active steer rejection releases the retry identity and preserves 
 	expect(f.view()).toContain("Steer queued");
 });
 
+test("idle prompt carries its idle fence across an uncertain retry", async () => {
+	const f = await fixture();
+	const child = f.children.get("alpha")!;
+	child.result = async () => ({ status: "terminal_ok" });
+	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
+	await flush();
+	expect(f.view()).toContain("Finished");
+	const calls: Array<{ text: string; ref: string; expectedTurn: SubsessionTurn | null | undefined }> = [];
+	child.prompt = async (text, clientRef, expectedTurn) => {
+		calls.push({ text, ref: clientRef, expectedTurn });
+		if (calls.length === 1) throw Object.assign(new Error("lost"), { phase: "ambiguous" });
+		return { clientRef, commandId: "command", turnId: "turn" };
+	};
+	f.keys("i", "retain", "\r");
+	await flush();
+	expect(f.view()).toContain("Delivery unconfirmed");
+	f.keys("\r");
+	await flush();
+	expect(calls).toHaveLength(2);
+	expect(calls[0]!.ref).toBe(calls[1]!.ref);
+	expect(calls.map(call => call.expectedTurn)).toEqual([null, null]);
+	expect(f.view()).toContain("Prompt accepted");
+	await f.service.dispose();
+});
+
 test("confirmed busy rejection releases prompt identity so an edited draft can be sent", async () => {
 	const f = await fixture();
 	const child = f.children.get("alpha")!;
@@ -365,9 +433,9 @@ test("confirmed busy rejection releases prompt identity so an edited draft can b
 	f.listeners.get("alpha")?.({ type: "agent_end", messages: [] });
 	await flush();
 	expect(f.view()).toContain("Finished");
-	const calls: { text: string; ref: string }[] = [];
-	child.prompt = async (text, clientRef) => {
-		calls.push({ text, ref: clientRef });
+	const calls: Array<{ text: string; ref: string; expectedTurn: SubsessionTurn | null | undefined }> = [];
+	child.prompt = async (text, clientRef, expectedTurn) => {
+		calls.push({ text, ref: clientRef, expectedTurn });
 		if (calls.length === 1) throw Object.assign(new Error("session is busy"), { code: "busy" });
 		return { clientRef, commandId: "command", turnId: "turn" };
 	};
@@ -379,6 +447,7 @@ test("confirmed busy rejection releases prompt identity so an edited draft can b
 	await flush();
 	expect(calls.map(call => call.text)).toEqual(["retain", "retain!"]);
 	expect(calls[0]!.ref).not.toBe(calls[1]!.ref);
+	expect(calls.map(call => call.expectedTurn)).toEqual([null, null]);
 	expect(f.view()).toContain("Prompt accepted");
 });
 
