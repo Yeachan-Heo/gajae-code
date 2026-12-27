@@ -1761,7 +1761,7 @@ describe("managed session Windows durability", () => {
 					(await fs.readdir(receiptsDirectory))
 						.filter(name => name.endsWith(".prepared.json"))
 						.map(async name => {
-							const record = JSON.parse(await fs.readFile(path.join(receiptsDirectory, name), "utf8")) as {
+							const record = JSON.parse(await Bun.file(path.join(receiptsDirectory, name)).text()) as {
 								source?: { identity?: { dev?: unknown } };
 							};
 							return record.source?.identity?.dev;

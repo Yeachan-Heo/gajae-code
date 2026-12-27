@@ -6615,7 +6615,10 @@ export function restorePreparedArtifactRoot(
 			if (originalExists) {
 				if (detachedExists) throw new Error("durability_failed");
 				assertPreparedTree(quarantine.path);
-				if (lock) retireSupersededMigrationReceipts(scope, source, lock);
+				if (lock) {
+					fsyncManagedParent(quarantine.path);
+					retireSupersededMigrationReceipts(scope, source, lock);
+				}
 				return;
 			}
 		} else if (record.detachOutcome === "cleanup_pending") {
@@ -6675,7 +6678,10 @@ export function restorePreparedArtifactRoot(
 			)
 		) {
 			assertPreparedTree(quarantine.path);
-			if (lock && !fs.existsSync(quarantine.detachedPath)) retireSupersededMigrationReceipts(scope, source, lock);
+			if (lock && !fs.existsSync(quarantine.detachedPath)) {
+				fsyncManagedParent(quarantine.path);
+				retireSupersededMigrationReceipts(scope, source, lock);
+			}
 		}
 		// A changed source pathname is independent retained authority. Do not replace
 		// it with the detached original; retain both roots for recovery.
@@ -6687,7 +6693,10 @@ export function restorePreparedArtifactRoot(
 		directory: true,
 	});
 	if (!result.ok && result.code !== "cleanup_pending") throw new Error("durability_failed");
-	if (lock) retireSupersededMigrationReceipts(scope, source, lock, quarantine.detachedPath);
+	if (lock) {
+		fsyncManagedParent(quarantine.path);
+		retireSupersededMigrationReceipts(scope, source, lock, quarantine.detachedPath);
+	}
 }
 
 function restoreDetachedArtifactRoot(detached: DetachedArtifactRoot, cleanup?: SourceArtifactCleanup): void {
