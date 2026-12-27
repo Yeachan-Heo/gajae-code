@@ -34,7 +34,8 @@ export type SignedInlineGoalCancellationMarker = InlineGoalCancellationMarker & 
 	hostAuthKeyId: string;
 };
 export type PublicationGenerationMarker = { generation: string; hostAuth: string; hostAuthKeyId: string };
-export type StoppedHistoryMarker = { held: true };
+export type StoppedHistoryState = "stopped" | "resumed";
+export type StoppedHistoryMarker = { state: StoppedHistoryState };
 export type SignedStoppedHistoryMarker = StoppedHistoryMarker & {
 	hostAuth: string;
 	hostAuthKeyId: string;
@@ -84,8 +85,8 @@ function publicationMarkerPayload(cwd: string, sessionId: string, generation: st
 	return JSON.stringify(["publication-generation", path.resolve(cwd), sessionId, generation]);
 }
 
-function stoppedHistoryMarkerPayload(cwd: string, sessionId: string): string {
-	return JSON.stringify(["stopped-history", path.resolve(cwd), sessionId]);
+function stoppedHistoryMarkerPayload(cwd: string, sessionId: string, marker: StoppedHistoryMarker): string {
+	return JSON.stringify(["stopped-history", path.resolve(cwd), sessionId, marker.state]);
 }
 
 export async function createHumanCancellationMarker(
@@ -152,9 +153,16 @@ export async function createPublicationGenerationMarker(
 	return { generation: eventId, ...envelope };
 }
 
-export async function createStoppedHistoryFence(cwd: string, sessionId: string): Promise<SignedStoppedHistoryMarker> {
-	const marker: StoppedHistoryMarker = { held: true };
-	const envelope = await signHostEvidenceEnvelope(STOPPED_HISTORY_DOMAIN, stoppedHistoryMarkerPayload(cwd, sessionId));
+export async function createStoppedHistoryMarker(
+	cwd: string,
+	sessionId: string,
+	state: StoppedHistoryState = "stopped",
+): Promise<SignedStoppedHistoryMarker> {
+	const marker: StoppedHistoryMarker = { state };
+	const envelope = await signHostEvidenceEnvelope(
+		STOPPED_HISTORY_DOMAIN,
+		stoppedHistoryMarkerPayload(cwd, sessionId, marker),
+	);
 	return { ...marker, ...envelope };
 }
 
@@ -364,34 +372,32 @@ async function readAuthenticatedStoppedHistoryFence(
 	sessionId: string,
 ): Promise<MarkerVerification<StoppedHistoryMarker>> {
 	const raw = await readRegularJsonFile(stoppedHistoryFencePath(cwd, sessionId));
-	if (!isRecord(raw) || raw.held !== true) return { state: "absent" };
+	if (!isRecord(raw)) return { state: "absent" };
 	const keys = Object.keys(raw);
-	if (keys.some(key => key !== "held" && key !== "hostAuth" && key !== "hostAuthKeyId")) return { state: "absent" };
+	if (keys.some(key => key !== "state" && key !== "hostAuth" && key !== "hostAuthKeyId")) return { state: "absent" };
+	if (raw.state !== "stopped" && raw.state !== "resumed") return { state: "absent" };
 	const hostAuth = raw.hostAuth;
 	if (typeof hostAuth !== "string") return { state: "absent" };
 	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
-	const marker: StoppedHistoryMarker = { held: true };
+	const marker: StoppedHistoryMarker = { state: raw.state };
 	return verifyMarkerEvidence(
 		STOPPED_HISTORY_DOMAIN,
-		stoppedHistoryMarkerPayload(cwd, sessionId),
+		stoppedHistoryMarkerPayload(cwd, sessionId, marker),
 		hostAuth,
 		keyId,
 		marker,
 	);
 }
 
-/** A stopped-history fence keeps a fresh host from resuming the stopped transcript tail. */
-export async function stoppedHistoryFenceExists(cwd: string, sessionId: string): Promise<boolean> {
-	return (await readAuthenticatedStoppedHistoryFence(cwd, sessionId)).state === "trusted";
+/** Persistent distinction between a stopped transcript tail and work admitted after the stop. */
+export async function readStoppedHistoryState(cwd: string, sessionId: string): Promise<StoppedHistoryState | "absent"> {
+	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
+	return verification.state === "trusted" ? verification.marker.state : "absent";
 }
 
-/** Clear the stopped-history fence once genuinely new work has been persisted. */
-export async function clearStoppedHistoryFence(cwd: string, sessionId: string): Promise<void> {
-	try {
-		await fs.unlink(stoppedHistoryFencePath(cwd, sessionId));
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-	}
+/** A stopped-history fence keeps a fresh host from resuming the stopped transcript tail. */
+export async function stoppedHistoryFenceExists(cwd: string, sessionId: string): Promise<boolean> {
+	return (await readStoppedHistoryState(cwd, sessionId)) === "stopped";
 }
 
 /** Project files can veto continuation only when they carry authenticated host evidence. */

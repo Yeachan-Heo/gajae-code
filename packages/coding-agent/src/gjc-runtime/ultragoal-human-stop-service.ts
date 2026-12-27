@@ -6,12 +6,13 @@ import {
 	createInlineGoalCancellationMarker,
 	createInlineGoalCancellationMarkerAtFile,
 	createPublicationGenerationMarker,
-	createStoppedHistoryFence,
+	createStoppedHistoryMarker,
 	humanCancellationPath,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
 	publicationGenerationPath,
 	readHumanCancellationGoalId,
+	readStoppedHistoryState,
 	stoppedHistoryFencePath,
 } from "./ultragoal-cancellation";
 import {
@@ -53,6 +54,16 @@ export function registerHumanGoalStopAbortHost(session: AgentSession, abort: Hum
 /** @internal Resolve the host-bound terminal-abort handler, if one is registered. */
 export function humanGoalStopAbortHost(session: AgentSession): HumanGoalStopAbortHandler | undefined {
 	return humanGoalStopAbortHosts.get(session);
+}
+
+/** Record that fresh work persisted after a stop, so recovery can distinguish it from the stopped tail. */
+export async function clearStoppedHistoryFence(cwd: string, sessionId: string): Promise<void> {
+	if ((await readStoppedHistoryState(cwd, sessionId)) !== "stopped") return;
+	await writeJsonAtomic(
+		stoppedHistoryFencePath(cwd, sessionId),
+		await createStoppedHistoryMarker(cwd, sessionId, "resumed"),
+		{ cwd },
+	);
 }
 
 /** Called only by the owning session's human-stop service, never a CLI mutation verb. */
@@ -161,7 +172,7 @@ export async function cancelUltragoalRun(
 			if (inlineGoalId) {
 				await writeJsonAtomic(
 					stoppedHistoryFencePath(cwd, sessionId),
-					await createStoppedHistoryFence(cwd, sessionId),
+					await createStoppedHistoryMarker(cwd, sessionId),
 					{ cwd },
 				);
 			}
@@ -200,6 +211,11 @@ export async function cancelUltragoalRun(
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
 			await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), { cwd });
+			await writeJsonAtomic(
+				stoppedHistoryFencePath(cwd, sessionId),
+				await createStoppedHistoryMarker(cwd, sessionId),
+				{ cwd },
+			);
 			// Dispatch owned abort at the shared-fence commit, before any secondary
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.

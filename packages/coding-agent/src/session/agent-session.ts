@@ -502,13 +502,13 @@ import {
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
 import {
-	clearStoppedHistoryFence,
 	humanCancellationHoldsGoal,
 	inlineGoalCancellationEvidenceExists,
-	stoppedHistoryFenceExists,
+	readStoppedHistoryState,
 } from "../gjc-runtime/ultragoal-cancellation";
 import {
 	cancelUltragoalRun,
+	clearStoppedHistoryFence,
 	humanGoalStopAbortHost,
 	registerUltragoalHumanStopSession,
 } from "../gjc-runtime/ultragoal-human-stop-service";
@@ -12979,8 +12979,16 @@ export class AgentSession {
 		return canContinuePersistedHistory(this.agent.state.messages, this.#isCleanupWarning);
 	}
 
-	async #stoppedHistoryHeld(): Promise<boolean> {
-		return stoppedHistoryFenceExists(this.sessionManager.getCwd(), this.sessionManager.getSessionId());
+	async #stoppedHistoryState(): Promise<"stopped" | "resumed" | "absent"> {
+		return readStoppedHistoryState(this.sessionManager.getCwd(), this.sessionManager.getSessionId());
+	}
+
+	async #persistedRecoveryHeld(): Promise<boolean> {
+		if (this.#committingGoalStops.has(this.sessionManager.getSessionId())) return true;
+		const history = await this.#stoppedHistoryState();
+		if (history === "stopped") return true;
+		if (history === "resumed") return false;
+		return (await this.#goalSessionHeld()) || (await this.#goalContinuationHeld());
 	}
 
 	async #clearStoppedHistoryFence(): Promise<void> {
@@ -19533,11 +19541,7 @@ export class AgentSession {
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		// A persisted human stop survives restart; a stopped transcript tail must
 		// not resume the abandoned run on startup continuation or audit replay.
-		if (
-			(await this.#goalSessionHeld()) ||
-			(await this.#goalContinuationHeld()) ||
-			(await this.#stoppedHistoryHeld())
-		) {
+		if (await this.#persistedRecoveryHeld()) {
 			throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 		}
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
@@ -20145,8 +20149,10 @@ export class AgentSession {
 
 	/** Allow maintenance recovery for an independently admitted post-stop turn without reopening a held goal. */
 	async #goalContinuationRecoveryHeld(): Promise<boolean> {
-		if (await this.#stoppedHistoryHeld()) return true;
-		if (this.#isIndependentPostStopTurnRetry()) {
+		if (this.#committingGoalStops.has(this.sessionManager.getSessionId())) return true;
+		const history = await this.#stoppedHistoryState();
+		if (history === "stopped") return true;
+		if (history === "resumed" || this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
 			return goal !== undefined && (await this.#isGoalHeld(goal));
 		}
@@ -38873,12 +38879,7 @@ export class AgentSession {
 		if (this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
 			if (goal && (await this.#isGoalHeld(goal))) return false;
-		} else if (
-			(await this.#goalSessionHeld()) ||
-			(await this.#goalContinuationHeld()) ||
-			(await this.#stoppedHistoryHeld())
-		)
-			return false;
+		} else if (await this.#persistedRecoveryHeld()) return false;
 		if (!retryOwnershipUnchanged()) return false;
 
 		const messages = this.agent.state.messages;

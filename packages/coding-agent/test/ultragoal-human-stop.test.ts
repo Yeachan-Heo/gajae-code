@@ -22,6 +22,7 @@ import {
 	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	readStoppedHistoryState,
 	stoppedHistoryFenceExists,
 	stoppedHistoryFencePath,
 } from "../src/gjc-runtime/ultragoal-cancellation";
@@ -1205,7 +1206,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			for (let attempt = 0; attempt < 200 && (await stoppedHistoryFenceExists(cwd, sessionId)); attempt++) {
 				await Bun.sleep(5);
 			}
-			expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(false);
+			expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
 			expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, savedGoal.id)).toBe(true);
 		} finally {
 			await h.session.abort();
@@ -1218,10 +1219,111 @@ describe("human-authoritative Ultragoal stop", () => {
 		const cwd = h.root.path();
 		const sessionId = h.manager.getSessionId();
 		const path = stoppedHistoryFencePath(cwd, sessionId);
-		await Bun.write(path, JSON.stringify({ held: true }));
+		await Bun.write(path, JSON.stringify({ state: "stopped" }));
 		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(false);
-		await Bun.write(path, JSON.stringify({ held: true, hostAuth: "a".repeat(64), hostAuthKeyId: "0".repeat(32) }));
+		await Bun.write(
+			path,
+			JSON.stringify({ state: "stopped", hostAuth: "a".repeat(64), hostAuthKeyId: "0".repeat(32) }),
+		);
 		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(false);
+	});
+
+	test("durable force drop allows restart continuation of genuinely new persisted work", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		const prompt = h.session.prompt("Fresh follow-up after durable cancellation");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		await h.session.abort();
+		await prompt;
+
+		const user = {
+			role: "user",
+			content: "Fresh follow-up after durable cancellation",
+			timestamp: Date.now(),
+		} as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const continueSpy = vi.spyOn(agent, "continue").mockResolvedValue();
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await reloaded.continuePersistedHistory();
+			expect(continueSpy).toHaveBeenCalledTimes(1);
+			expect(agent.state.messages).toContainEqual(user);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
+	test("durable force drop allows retry of genuinely new persisted work after restart", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const prompt = h.session.prompt("Fresh follow-up after durable cancellation");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		await h.session.abort();
+		await prompt;
+
+		const user = {
+			role: "user",
+			content: "Fresh follow-up after durable cancellation",
+			timestamp: Date.now(),
+		} as const;
+		const aborted = { ...createAssistantMessage("cancelled"), stopReason: "aborted" } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user, aborted] } });
+		vi.spyOn(agent, "continue").mockResolvedValue();
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			expect(await reloaded.retry()).toBe(true);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
+	test("unauthenticated resumed marker cannot bypass a durable run hold", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		await Bun.write(stoppedHistoryFencePath(cwd, sessionId), JSON.stringify({ state: "resumed" }));
+		const user = { role: "user", content: "Resume the stopped tail", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(await reloaded.retry()).toBe(false);
+		} finally {
+			await reloaded.dispose();
+		}
 	});
 
 	test("inline cleanup retry clears the goal marker without promoting to a durable run hold", async () => {
