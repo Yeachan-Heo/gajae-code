@@ -245,6 +245,8 @@ an event times out. This does not extend the public disposal deadline. Browser
 tabs and leases may be reclaimed at that deadline. If `session.dispose()` raises
 `SessionDisposalIncompleteError`, wait for `session.awaitDisposeCompletion()`
 before releasing resources the session borrowed from the host.
+The drain itself has no time limit: later cleanup does not start until every
+startup handler settles, so handlers must not wait forever.
 
 `subscribe()` and `snapshot()` expose bounded detached pending requests. Replies
 require matching session, connection and request IDs. Reconnect rotates responder
