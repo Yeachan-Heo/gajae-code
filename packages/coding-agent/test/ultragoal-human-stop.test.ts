@@ -1228,6 +1228,39 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(false);
 	});
 
+	test("a fresh durable stop overwrites resumed stopped-history state", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const prompt = h.session.prompt("Fresh follow-up after durable cancellation");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		await h.stop();
+		expect(h.errors).toEqual([]);
+		await prompt;
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+
+		const user = { role: "user", content: "Resume the second stopped tail", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(await reloaded.retry()).toBe(false);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	test("durable force drop allows restart continuation of genuinely new persisted work", async () => {
 		const h = await harness();
 		const cwd = h.root.path();

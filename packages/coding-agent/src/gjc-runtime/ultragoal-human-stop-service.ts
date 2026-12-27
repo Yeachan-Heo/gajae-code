@@ -240,7 +240,7 @@ export async function cancelUltragoalRun(
 			binding?.onExistingCommit?.();
 		}
 		try {
-			if ((await readStoppedHistoryState(cwd, sessionId)) === "absent") {
+			if (onCommit || (await readStoppedHistoryState(cwd, sessionId)) === "absent") {
 				await writeJsonAtomic(
 					stoppedHistoryFencePath(cwd, sessionId),
 					await createStoppedHistoryMarker(cwd, sessionId),
