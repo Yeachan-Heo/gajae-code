@@ -12,7 +12,6 @@ import type { AgentSession, AgentSessionEvent } from "@gajae-code/coding-agent/s
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { isProviderSafetyStopModelTrusted } from "../../ai/src/adapter-internals/provider-safety-stop";
-import { bindCredentialToOrigin } from "../../ai/src/auth-storage";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const SOURCE_ID = "authheader-credential-race-test";
@@ -338,9 +337,10 @@ describe("authHeader credential race through a real session", () => {
 		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 		authStorages.push(authStorage);
 		const credentialKeys = options.credentials ?? [KEY_A, KEY_B];
+		const origin = new URL(BASE_URL).origin;
 		await authStorage.set(
 			PROVIDER,
-			credentialKeys.map(key => bindCredentialToOrigin({ type: "api_key" as const, key }, BASE_URL)),
+			credentialKeys.map(key => ({ type: "api_key" as const, key, origin })),
 		);
 		const modelRegistry = await createRegistry(dir, authStorage);
 		modelRegistries.push(modelRegistry);
