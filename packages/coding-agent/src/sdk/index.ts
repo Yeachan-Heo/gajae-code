@@ -33,13 +33,13 @@ export type {
 	SessionAgentModelRole,
 	TrackedSendUserMessageOptions,
 } from "../session/agent-session";
-export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
 // Continue here (design §12, §13 L1): take over a session a broker-launched host holds, between turns.
 export {
 	type ResolvedSessionOwnership,
 	resolveSessionOwnership,
 	type SessionOwnershipDecision,
 } from "../session/internal/session-claim-set";
+export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
 export {
 	checkSessionHandover,
 	handOverSession,
