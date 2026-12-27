@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
-import { $ } from "bun";
+import { $, YAML } from "bun";
 import { settingsCapability } from "../src/capability/settings";
 import { withAtomicYamlConfigTransaction } from "../src/config/atomic-yaml-patch";
 import { FileLockTestHooks } from "../src/config/file-lock";
@@ -112,6 +112,77 @@ for (const source of ["global", "legacy"]) {
 		expect(published).toEqual([policy.enabledModels]);
 	});
 }
+
+for (const phase of ["project lock", "discovery"]) {
+	for (const key of ["enabledModels", "disabledProviders"] as const) {
+		test(`refuses stale policy when an ordinary ${key} save queues during ${phase}`, async () => {
+			await settings.close();
+			const agentDir = path.dirname(globalPath);
+			settings = await Settings.loadForScope({ cwd: path.dirname(agentDir), agentDir });
+			await Bun.write(projectPath, JSON.stringify(key === "disabledProviders" ? policy : {}));
+			const value = key === "enabledModels" ? policy.enabledModels : ["native"];
+			// Register outside the transaction's async context, like an independent caller.
+			const trigger = Promise.withResolvers<void>();
+			const queued = trigger.promise.then(() => settings.set(key, value));
+			const native = settingsCapability.providers.find(provider => provider.id === "native");
+			if (!native) throw new Error("Missing native settings provider");
+			const load = native.load.bind(native);
+			const spy = spyOn(native, "load").mockImplementation(async ctx => {
+				if (phase === "discovery") {
+					trigger.resolve();
+					await queued;
+				}
+				return load(ctx);
+			});
+			FileLockTestHooks.afterParentMkdir = async candidate => {
+				if (phase !== "project lock" || candidate !== `${projectPath}.lock`) return;
+				trigger.resolve();
+				await queued;
+			};
+			const published: string[][] = [];
+			try {
+				const recovery = recover((_, models) => published.push(models));
+				await expect(recovery).rejects.toThrow("policy changed during recovery");
+				expect(published).toEqual([]);
+			} finally {
+				FileLockTestHooks.afterParentMkdir = undefined;
+				spy.mockRestore();
+			}
+			await settings.flushOrThrow();
+			expect(YAML.parse(await Bun.file(globalPath).text())).toMatchObject({ [key]: value });
+		}, 5000);
+	}
+}
+
+test.skipIf(process.platform === "win32")("rejects an external project target before locking it", async () => {
+	const external = TempDir.createSync("@external-recovery-policy-");
+	try {
+		const target = path.join(await fs.realpath(external.path()), "config.yml");
+		await Bun.write(target, JSON.stringify(policy));
+		await fs.symlink(target, projectPath);
+		const locks: string[] = [];
+		FileLockTestHooks.afterParentMkdir = candidate => {
+			locks.push(candidate);
+		};
+		const published: string[][] = [];
+		await expect(recover((_, models) => published.push(models))).rejects.toThrow(/outside|containment/i);
+		expect(locks).toEqual([`${globalPath}.lock`]);
+		expect(published).toEqual([]);
+	} finally {
+		external.removeSync();
+	}
+});
+
+test.skipIf(process.platform === "win32")("applies policy through an in-repository .gjc directory link", async () => {
+	const dir = path.dirname(projectPath);
+	const target = path.join(path.dirname(dir), "project-settings");
+	await fs.rename(dir, target);
+	await fs.symlink(target, dir);
+	await Bun.write(projectPath, JSON.stringify(policy));
+	const published: string[][] = [];
+	await recover((_, models) => published.push(models));
+	expect(published).toEqual([policy.enabledModels]);
+});
 
 for (const alias of ["shared", "global"]) {
 	test.skipIf(process.platform === "win32")(`locks the ${alias} symlink target exactly once`, async () => {

@@ -11,7 +11,7 @@ import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
 import { type Extension, type ExtensionManifest, extensionCapability } from "../capability/extension";
 import { type ExtensionModule, extensionModuleCapability } from "../capability/extension-module";
-import { isSingleLinkRegularFileAt, type ReadScope, readDirEntries, readFile } from "../capability/fs";
+import { isSingleLinkRegularFileAt, isWithinOrEqual, type ReadScope, readDirEntries, readFile } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
 import { type Instruction, instructionCapability } from "../capability/instruction";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
@@ -1030,8 +1030,7 @@ async function readSettingsFile(ctx: LoadContext, file: string, scope: ReadScope
 	// Keep the project reader's containment check on the selected real target,
 	// not on the lexical link which could temporarily name a different file.
 	const root = await fs.realpath(ctx.repoRoot ?? ctx.cwd);
-	const relative = path.relative(root, pinned.target);
-	if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+	if (!isWithinOrEqual(root, pinned.target)) return null;
 	const content = await pinned.read();
 	// An empty YAML document was successfully read and contributes no settings.
 	// Keep missing files and invalid legacy JSON distinct from that case.

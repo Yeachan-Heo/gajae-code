@@ -32,6 +32,7 @@ import {
 // gate: the package barrel's procmgr namespace pulls @gajae-code/natives.
 import { getShellConfig as resolveShellConfig } from "@gajae-code/utils/shell-config";
 import { YAML } from "bun";
+import { findRepoRoot, isWithinOrEqual } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
 import { loadCapability } from "../discovery";
@@ -72,6 +73,7 @@ import {
 	validateAutoroutingLocal,
 } from "./autorouting-contract";
 import { type ConfigHotReloadFileSnapshot, isTransientConfigReloadFailure } from "./config-hot-reload";
+import { withFileLock } from "./file-lock";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
@@ -1145,10 +1147,23 @@ export class Settings implements NotificationSettingsReader {
 		const globalFile = watch(globalPath, global.configPath);
 		const dir = path.resolve(this.#cwd, ".gjc");
 		const projectPath = path.join(dir, "config.yml");
-		const directory = this.#projectSettings ? fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }) : undefined;
-		const projectTarget = this.#projectSettings ? canonicalConfigPath(projectPath) : undefined;
+		const legacyPath = path.join(dir, "settings.json");
+		const projectRoot = this.#projectSettings
+			? fs.realpathSync((await findRepoRoot(this.#cwd)) ?? this.#cwd)
+			: undefined;
+		const projectTargetFor = (file: string) => {
+			const target = canonicalConfigPath(file);
+			if (!projectRoot || !isWithinOrEqual(projectRoot, target))
+				throw new Error("Project settings outside the repository during recovery");
+			return target;
+		};
+		const directoryPath = projectRoot ? projectTargetFor(dir) : undefined;
+		const directory = directoryPath ? fs.statSync(directoryPath, { bigint: true, throwIfNoEntry: false }) : undefined;
+		const projectTarget = projectRoot ? projectTargetFor(projectPath) : undefined;
 		const projectFiles = new Map<string, RecoveryProjectFile>();
-		const project = projectTarget ? [watch(projectPath, projectTarget), watch(path.join(dir, "settings.json"))] : [];
+		const project = projectTarget
+			? [watch(projectPath, projectTarget), watch(legacyPath, projectTargetFor(legacyPath))]
+			: [];
 		for (const { file, pinned } of project) {
 			if (pinned) projectFiles.set(file, pinned);
 		}
@@ -1171,26 +1186,37 @@ export class Settings implements NotificationSettingsReader {
 						view.#loadProjectSettings(true, projectFiles),
 					);
 					view.#rebuildMerged();
-					const current = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
-					if (directory?.dev !== current?.dev || directory?.ino !== current?.ino)
+					const current = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
+					if (
+						projectTargetFor(dir) !== directoryPath ||
+						directory?.dev !== current?.dev ||
+						directory?.ino !== current?.ino
+					)
 						throw new Error("Project directory changed during recovery");
 				}
 				if (versions.some((version, index) => version() !== before[index])) continue;
 				if (runtimeGeneration !== this.#runtimeGeneration) continue;
+				// Ordinary setters update memory immediately but their save is queued
+				// behind our global transaction. Never wait for it or publish stale policy.
+				for (const key of ["enabledModels", "disabledProviders"]) {
+					if (this.#modified.has(key) || this.#pendingDurableReservations.has(key))
+						throw new Error("Model policy changed during recovery");
+				}
 				return publish(snapshot, view.get("enabledModels"), view.get("disabledProviders"));
 			}
 			throw new Error("Settings changed during profile recovery");
 		};
 		// Never create a project configuration directory just to store a lock.
-		if (!directory || !projectTarget) return refresh();
-		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(dir)))
+		if (!directory || !directoryPath || !projectTarget) return refresh();
+		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(directoryPath)))
 			throw new Error("Cannot verify the project configuration directory during recovery");
 		if (projectTarget === global.configPath) return refresh();
-		if (canonicalConfigPath(projectPath) !== projectTarget)
-			throw new Error("Project settings redirected during recovery");
-		await withAtomicYamlConfigTransaction(projectTarget, transaction => {
-			if (transaction.configPath !== projectTarget) throw new Error("Project settings redirected during recovery");
-			return refresh();
+		// Use the same queue and writer lock, without an eager YAML read or mkdir.
+		// Only the identity-checked readers above may consume a project file.
+		await enqueueAtomicYamlOperation(projectTarget, async target => {
+			if (target !== projectTarget || projectTargetFor(projectPath) !== projectTarget)
+				throw new Error("Project settings redirected during recovery");
+			return withFileLock(target, refresh);
 		});
 	}
 
