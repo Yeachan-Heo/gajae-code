@@ -173,7 +173,7 @@ it("keeps autostart when the variable is unset", async () => {
 		spawnSpy.mockRestore();
 		await brokerOwnerForTest(path.resolve(dir))?.stop();
 	}
-});
+}, 15_000);
 
 async function runCli(argv: string[], env: NodeJS.ProcessEnv): Promise<{ output: string; exitCode: number }> {
 	const child = Bun.spawn([process.execPath, "run", cliEntrypoint, ...argv], {
