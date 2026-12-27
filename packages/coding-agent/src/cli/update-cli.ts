@@ -21,6 +21,7 @@ import { installDefaultGjcDefinitions } from "../defaults/gjc-defaults";
 import { theme } from "../modes/theme/theme";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
+import { daemonPaths } from "../sdk/bus/daemon-paths";
 import type { TelemetryDetails, TelemetryEventName } from "../telemetry";
 import { recordTelemetryEvent } from "../telemetry";
 import { runDaemonCommand } from "./daemon-cli";
@@ -2231,6 +2232,97 @@ async function runPreReplaceRetirement(runtimePath: string): Promise<void> {
 	await runPreReplaceRetirementForTest(runtimePath);
 }
 
+const DAEMON_RECOVERY_INTENT_SCHEMA = "gjc.notification-recovery-intent.v1";
+
+export function daemonRecoveryIntentPath(settings: Pick<Settings, "getAgentDir">): string {
+	return daemonPaths(settings.getAgentDir()).recoveryIntent;
+}
+
+export async function hasDaemonRecoveryIntent(settings: Pick<Settings, "getAgentDir">): Promise<boolean> {
+	try {
+		await fs.promises.access(daemonRecoveryIntentPath(settings));
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Persist the crash-recovery intent before retirement stops any daemon. The
+ * marker is idempotent: a normal installed-runtime start or full update
+ * recovery consumes it after the stopping runtime has been replaced or proved
+ * current, and retire-only never consumes it because that would start daemons
+ * from a staged candidate.
+ */
+export async function writeDaemonRecoveryIntent(settings: Pick<Settings, "getAgentDir">): Promise<void> {
+	const intentPath = daemonRecoveryIntentPath(settings);
+	const dir = path.dirname(intentPath);
+	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+	const tempPath = `${intentPath}.tmp-${randomUUID()}`;
+	try {
+		const handle = await fs.promises.open(tempPath, "wx", 0o600);
+		try {
+			await handle.writeFile(
+				JSON.stringify({
+					schema: DAEMON_RECOVERY_INTENT_SCHEMA,
+					version: VERSION,
+					createdAt: new Date().toISOString(),
+				}),
+				"utf8",
+			);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.promises.rename(tempPath, intentPath);
+		try {
+			const dirHandle = await fs.promises.open(dir, "r");
+			try {
+				await dirHandle.sync();
+			} finally {
+				await dirHandle.close();
+			}
+		} catch {
+			// Directory fsync is best-effort; the file itself is already synced.
+		}
+	} catch (error) {
+		await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
+
+export async function clearDaemonRecoveryIntent(settings: Pick<Settings, "getAgentDir">): Promise<void> {
+	await fs.promises.rm(daemonRecoveryIntentPath(settings), { force: true });
+}
+
+/**
+ * Consume a durable daemon-retirement intent from normal startup or recovery.
+ * Returns true only when a full recovery completed and cleared the intent;
+ * failures keep the marker so the next start retries idempotently.
+ */
+export async function recoverPendingDaemonRetirement(
+	settings: Settings,
+	deps: Pick<
+		UpdateCommandDependencies,
+		| "stopDaemon"
+		| "restartDaemon"
+		| "recoverNotifications"
+		| "inspectLegacyNotificationHosts"
+		| "writeRecoveryWarning"
+	> = {},
+): Promise<boolean> {
+	if (!(await hasDaemonRecoveryIntent(settings))) return false;
+	try {
+		await runManagedNotifyRecovery({ ...deps, settings: async () => settings });
+		return true;
+	} catch (error) {
+		logger.warn("Pending post-update notification recovery failed; will retry on next start", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return false;
+	}
+}
+
 export async function runManagedNotifyRecovery(
 	deps: Pick<
 		UpdateCommandDependencies,
@@ -2244,6 +2336,7 @@ export async function runManagedNotifyRecovery(
 	options: { retireOnly?: boolean } = {},
 ): Promise<void> {
 	const settings = await (deps.settings ?? (() => Settings.init()))();
+	if (options.retireOnly) await writeDaemonRecoveryIntent(settings);
 	if (!options.retireOnly) {
 		const legacyHosts = await (deps.inspectLegacyNotificationHosts ?? inspectLiveLegacyNotificationHosts)(settings);
 		const warning = formatLiveLegacyNotificationHostWarning(legacyHosts);
@@ -2264,6 +2357,7 @@ export async function runManagedNotifyRecovery(
 			throw new Error(`Post-update ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
+	if (!options.retireOnly) await clearDaemonRecoveryIntent(settings);
 }
 
 async function performUpdate(
@@ -2397,8 +2491,17 @@ export async function runUpdateCommand(
 	const lookupRelease = deps.getLatestRelease ?? getLatestRelease;
 	const resolveTarget = deps.resolveUpdateTarget ?? resolveUpdateTarget;
 	const verifyTarget = deps.verifyMigrationTarget ?? verifyMigrationTarget;
-	const recoverPostUpdate = deps.runPostUpdateRecovery ?? runPostUpdateRecovery;
-	const retireBeforeReplace = deps.runPreReplaceRetirement ?? runPreReplaceRetirement;
+	const loadUpdateSettings = deps.settings ?? (() => Settings.init());
+	const baseRecoverPostUpdate = deps.runPostUpdateRecovery ?? runPostUpdateRecovery;
+	const recoverPostUpdate = async (runtimePath: string): Promise<void> => {
+		await baseRecoverPostUpdate(runtimePath);
+		await clearDaemonRecoveryIntent(await loadUpdateSettings());
+	};
+	const baseRetireBeforeReplace = deps.runPreReplaceRetirement ?? runPreReplaceRetirement;
+	const retireBeforeReplace = async (runtimePath: string): Promise<void> => {
+		await writeDaemonRecoveryIntent(await loadUpdateSettings());
+		await baseRetireBeforeReplace(runtimePath);
+	};
 	const update =
 		deps.performUpdate ??
 		((target: UpdateTarget, expectedVersion: string, registry?: string) =>

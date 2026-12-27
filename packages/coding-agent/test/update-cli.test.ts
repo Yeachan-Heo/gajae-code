@@ -22,6 +22,7 @@ import {
 	ActivationRetryCandidateRepointError,
 	assertSupportedLinuxLibcForTest,
 	buildReleaseBinaryUrlForTest,
+	clearDaemonRecoveryIntent,
 	compareVersionsForTest,
 	defaultUserBinaryPathForTest,
 	formatBinaryDownloadFailureMessageForTest,
@@ -31,6 +32,7 @@ import {
 	formatVerifiedBinaryInvocation,
 	fsyncFileForTest,
 	getLatestReleaseForTest,
+	hasDaemonRecoveryIntent,
 	hasManagedNotifySetup,
 	InstallationAccessDeniedError,
 	InstallationRollbackAclPresentError,
@@ -40,6 +42,7 @@ import {
 	isUpdateStagingNameForTest,
 	parseReportedVersionForTest,
 	parseUpdateArgs,
+	recoverPendingDaemonRetirement,
 	recoverWindowsUpdateJournal,
 	replaceBinaryForUpdate,
 	resolveGjcPathForTest,
@@ -58,6 +61,7 @@ import {
 	verifyInstalledVersionForTest,
 	verifyMigrationTargetAdapterForTest,
 	verifyMigrationTargetForTest,
+	writeDaemonRecoveryIntent,
 } from "../src/cli/update-cli";
 import { runUpdateRecoveryCommand } from "../src/commands/update";
 import { Settings } from "../src/config/settings";
@@ -1478,6 +1482,16 @@ describe("update-cli managed notification recovery", () => {
 		} as never);
 	}
 
+	function settingsWithAgentDir(agentDir: string, overrides: Record<string, unknown> = {}): Settings {
+		return new Proxy(configuredSettings(overrides), {
+			get(target, property) {
+				if (property === "getAgentDir") return () => agentDir;
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as Settings;
+	}
+
 	it("executes recovery through the verified runtime with an argv array and propagates nonzero exits", async () => {
 		const argv: Array<readonly string[]> = [];
 		await runPostUpdateRecoveryForTest(
@@ -2075,12 +2089,16 @@ describe("update-cli managed notification recovery", () => {
 	});
 
 	it("retire-only recovery stops daemons without restarting or running notify recovery", async () => {
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
 		const calls: string[] = [];
+		let intentPresentDuringStop = false;
 		await runManagedNotifyRecovery(
 			{
-				settings: async () => configuredSettings(),
+				settings: async () => settings,
 				stopDaemon: async () => {
 					calls.push("stop");
+					intentPresentDuringStop = await hasDaemonRecoveryIntent(settings);
 				},
 				restartDaemon: async () => {
 					calls.push("restart");
@@ -2092,6 +2110,69 @@ describe("update-cli managed notification recovery", () => {
 			{ retireOnly: true },
 		);
 		expect(calls).toEqual(["stop"]);
+		expect(intentPresentDuringStop).toBe(true);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(true);
+	});
+
+	it("full recovery consumes a pending retirement intent and failure preserves it for the next start", async () => {
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		await writeDaemonRecoveryIntent(settings);
+		const calls: string[] = [];
+		await runManagedNotifyRecovery({
+			settings: async () => settings,
+			stopDaemon: async () => {
+				calls.push("stop");
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+		});
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
+
+		await writeDaemonRecoveryIntent(settings);
+		await expect(
+			runManagedNotifyRecovery({
+				settings: async () => settings,
+				stopDaemon: async () => {
+					throw new Error("stop failed");
+				},
+			}),
+		).rejects.toThrow("stop failed");
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(true);
+		await clearDaemonRecoveryIntent(settings);
+	});
+
+	it("consumes a pending retirement intent idempotently on normal startup recovery", async () => {
+		const root = await makeTempDir();
+		const settings = settingsWithAgentDir(root);
+		const calls: string[] = [];
+		const deps = {
+			stopDaemon: async () => {
+				calls.push("stop");
+			},
+			restartDaemon: async () => {
+				calls.push("restart");
+			},
+			recoverNotifications: async () => {
+				calls.push("recovery");
+			},
+		};
+		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(false);
+		expect(calls).toEqual([]);
+
+		await writeDaemonRecoveryIntent(settings);
+		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(true);
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
+
+		calls.length = 0;
+		expect(await recoverPendingDaemonRetirement(settings, deps)).toBe(false);
+		expect(calls).toEqual([]);
 	});
 
 	it("stops quarantined or disabled configured daemons without restarting them", async () => {
@@ -2192,11 +2273,14 @@ describe("update-cli managed notification recovery", () => {
 		process.exitCode = 0;
 		const recoveryPaths: string[] = [];
 		const retirementSteps: string[] = [];
+		const settings = settingsWithAgentDir(root);
+		let intentDuringRetirement = false;
 		try {
 			await expect(
 				runUpdateCommand(
 					{ force: true, check: false },
 					{
+						settings: async () => settings,
 						getLatestRelease: async () => ({
 							tag: "v999.0.0",
 							version: "999.0.0",
@@ -2205,6 +2289,7 @@ describe("update-cli managed notification recovery", () => {
 						}),
 						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
 						runPreReplaceRetirement: async () => {
+							intentDuringRetirement = await hasDaemonRecoveryIntent(settings);
 							retirementSteps.push("stopped:telegram");
 							throw new Error("daemon retirement blocked");
 						},
@@ -2220,8 +2305,10 @@ describe("update-cli managed notification recovery", () => {
 				),
 			).rejects.toThrow("exit called");
 			expect(errorSpy.mock.calls.flat().join("\n")).toContain("daemon retirement blocked");
+			expect(intentDuringRetirement).toBe(true);
 			expect(retirementSteps).toEqual(["stopped:telegram"]);
 			expect(recoveryPaths).toEqual([targetPath]);
+			expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
 		} finally {
 			fetchSpy.mockRestore();
 			logSpy.mockRestore();
@@ -2229,6 +2316,84 @@ describe("update-cli managed notification recovery", () => {
 			process.exitCode = priorExitCode ?? 0;
 		}
 		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
+	});
+
+	it("preserves the daemon recovery intent across an interrupted retirement and consumes it on the next start", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/999.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await writeFixtureFile(targetPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const priorExitCode = process.exitCode;
+		process.exitCode = 0;
+		const settings = settingsWithAgentDir(root);
+		let intentDuringRetirement = false;
+		try {
+			await expect(
+				runUpdateCommand(
+					{ force: true, check: false },
+					{
+						settings: async () => settings,
+						getLatestRelease: async () => ({
+							tag: "v999.0.0",
+							version: "999.0.0",
+							registry: DEFAULT_NPM_REGISTRY,
+							warnings: [],
+						}),
+						resolveUpdateTarget: async () => ({ method: "binary", path: targetPath }),
+						runPreReplaceRetirement: async () => {
+							intentDuringRetirement = await hasDaemonRecoveryIntent(settings);
+							throw new Error("simulated interruption after retirement");
+						},
+						runPostUpdateRecovery: async () => {
+							throw new Error("simulated process interruption before recovery");
+						},
+						refreshInstalledDefaultSkills: async () => {},
+						recordTelemetryEvent: () => {},
+						exit: () => {
+							throw new Error("exit called");
+						},
+					},
+				),
+			).rejects.toThrow("exit called");
+			expect(intentDuringRetirement).toBe(true);
+			expect(await hasDaemonRecoveryIntent(settings)).toBe(true);
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+			process.exitCode = priorExitCode ?? 0;
+		}
+		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
+
+		const calls: string[] = [];
+		expect(
+			await recoverPendingDaemonRetirement(settings, {
+				stopDaemon: async () => {
+					calls.push("stop");
+				},
+				restartDaemon: async () => {
+					calls.push("restart");
+				},
+				recoverNotifications: async () => {
+					calls.push("recovery");
+				},
+			}),
+		).toBe(true);
+		expect(calls).toEqual(["stop", "restart", "recovery"]);
+		expect(await hasDaemonRecoveryIntent(settings)).toBe(false);
 	});
 
 	it("restores old-runtime notification service when replacement verification rolls back", async () => {
