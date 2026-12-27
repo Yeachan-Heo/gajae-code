@@ -286,10 +286,18 @@ describe("anchored conversation during normal CLI interaction", () => {
 		[120, 60],
 		[40, 17],
 	]) {
-		for (const mode of ["live", "manual", "Apple Terminal", "Apple Terminal with disabled markers", "psmux"]) {
+		for (const mode of [
+			"live",
+			"manual",
+			"Apple Terminal",
+			"Apple Terminal with disabled markers",
+			"psmux",
+			"suspended psmux",
+		]) {
 			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (${mode})`, async () => {
 				const manual = mode === "manual";
-				const psmux = mode === "psmux";
+				const suspended = mode === "suspended psmux";
+				const psmux = suspended || mode === "psmux";
 				const markers = mode.endsWith("disabled markers") ? { TMUX: "0", STY: "off" } : {};
 				class ProfileTerminal extends VirtualTerminal {
 					override readonly resizeReflow = appleTerminalReflow(psmux ? psmuxMarkers : markers);
@@ -328,7 +336,12 @@ describe("anchored conversation during normal CLI interaction", () => {
 						expect(visible(term)).toEqual([...text.slice(29, 51), ...footer]);
 					}
 					for (const width of [narrow, wide]) {
+						if (suspended) {
+							tui.suspend();
+							await term.flush();
+						}
 						term.resize(width, 24);
+						if (suspended) tui.start();
 						await term.waitForRender();
 						await Bun.sleep(40);
 						await term.flush();

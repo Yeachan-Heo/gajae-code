@@ -214,7 +214,7 @@ Escape exits inactive mode by clearing editor text and restoring border color; w
 `InputController.handleCtrlZ()`:
 
 1. Registers one-shot `SIGCONT` handler to restart TUI and force render.
-2. Suspends the TUI without tearing down its history. A full anchored conversation hands off the pinned bottom row rather than scrolling the first visible row into history. The first repaint uses the retained history boundary, including output added while suspended. For a full, settled conversation the TUI retains the last physical frame and maps a resize observed on return just as it would a live resize. It cannot observe intermediate sizes or writes by other programs. A host with no declared reflow policy may clip the right side of rows that entered history during a simultaneous width and height reduction; those cells cannot be recovered reliably on return.
+2. Suspends the TUI without tearing down its history. A full anchored conversation hands off the pinned bottom row rather than scrolling the first visible row into history. The first repaint uses the retained history boundary, including output added while suspended. For a full, settled conversation the TUI retains the last physical frame and maps a resize observed on return just as it would a live resize. This does not guarantee exact history if the inline pager still owns the screen when suspended, or if the pane becomes both narrower and taller after paging. The TUI cannot observe intermediate sizes or writes by other programs. A host with no declared reflow policy may clip the right side of rows that entered history during a simultaneous width and height reduction; those cells cannot be recovered reliably on return.
 3. Sends `SIGTSTP` to process group.
 
 ### Background mode (`/background` or `/bg`)
