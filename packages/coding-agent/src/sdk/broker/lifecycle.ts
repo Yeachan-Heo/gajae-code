@@ -9405,10 +9405,26 @@ async function executeLifecycleResponse(
 				}
 			}
 		}
-		// Select the replay backend from durable receipt provenance: hostStore-tagged
-		// receipts replay through the configured host store, historical untagged file
-		// receipts replay through the legacy file-backed path even when a host store is
-		// now configured, and current configuration applies only to a new delete.
+		// A fresh delete must not select a backend that disagrees with the provider binding
+		// retained in the session index: an unset or different configured provider could
+		// otherwise match a duplicate transcript while leaving the session's own host-store
+		// transcript behind. Replay backends instead come from durable receipt provenance:
+		// hostStore-tagged receipts replay through the configured host store, and historical
+		// untagged file receipts replay through the legacy file-backed path even when a host
+		// store is now configured.
+		if (cleanup === undefined && record !== undefined) {
+			let configuredHostStorageModule: string | undefined;
+			try {
+				configuredHostStorageModule = brokerHostSessionStorageModule();
+			} catch (error) {
+				return fail("invalid_input", error instanceof Error ? error.message : String(error));
+			}
+			if (!hostSessionStorageProviderBindingMatches(record.hostStorageModule, configuredHostStorageModule))
+				return fail(
+					"unavailable",
+					"Saved session is bound to a host session storage provider that does not match the configured provider; restore the bound provider to finish the deletion.",
+				);
+		}
 		const hostReceiptReplay = cleanup?.hostStorage === true;
 		const hostStorageLoading =
 			cleanup !== undefined && !hostReceiptReplay

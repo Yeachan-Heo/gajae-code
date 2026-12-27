@@ -145,6 +145,34 @@ async function registerLiveHostRow(
 	});
 }
 
+async function registerStaleHostRow(
+	broker: Broker,
+	input: { root: string; sessionId: string; hostStorageModule?: string },
+): Promise<void> {
+	const stateRoot = path.join(input.root, ".gjc", "state");
+	const endpointPath = path.join(stateRoot, "sdk", `${input.sessionId}.json`);
+	await fs.mkdir(path.dirname(endpointPath), { recursive: true });
+	await fs.writeFile(
+		endpointPath,
+		JSON.stringify({
+			sessionId: input.sessionId,
+			pid: process.pid,
+			url: "ws://127.0.0.1:1",
+			token: "legacy-host-token",
+		}),
+	);
+	await broker.index.append({
+		type: "host_registered",
+		sessionId: input.sessionId,
+		locator: { cwd: input.root, worktreeRoot: null, stateRoot },
+		endpointGeneration: 1,
+		pid: process.pid,
+		endpointMtimeMs: (await fs.stat(endpointPath)).mtimeMs,
+		ts: 1,
+		...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+	});
+}
+
 describe("broker session.resume with a host-supplied session store", () => {
 	it("admits and resumes a transcript that exists only in the store", async () => {
 		const { root, agentDir, vault, broker } = await fixture(vaultModule);
@@ -587,6 +615,54 @@ describe("broker session.resume with a host-supplied session store", () => {
 			if (previous === undefined) delete process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE;
 			else process.env.GJC_TEST_VAULT_NO_VERIFIED_DELETE = previous;
 		}
+	});
+
+	it("refuses fresh deletion of a non-live host-backed session when its provider is unset", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "bound host transcript");
+		// A valid same-id/cwd managed local transcript at the requested path must not let
+		// an unconfigured provider route the deletion to file storage.
+		await fs.mkdir(path.dirname(sessionPath), { recursive: true });
+		await fs.writeFile(sessionPath, storage.readTextSync(sessionPath), { mode: 0o600 });
+		await registerStaleHostRow(broker, { root, sessionId, hostStorageModule: vaultModule });
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		try {
+			const response = await broker.handleRequest(
+				"session.delete",
+				{ sessionId, sessionPath, cwd: root, target: { path: root } },
+				"bound-host-delete-unset",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
+			expect(storage.existsSync(sessionPath)).toBe(true);
+			expect(await fs.stat(sessionPath).then(() => true, () => false)).toBe(true);
+			expect(broker.index.listSessions().sessions.some(row => row.sessionId === sessionId)).toBe(true);
+		} finally {
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+		}
+	});
+
+	it("refuses fresh deletion of a non-live session bound to a different provider", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(
+			root,
+			agentDir,
+			"configured provider candidate",
+		);
+		// The configured store contains a matching candidate, but the session is bound to another provider.
+		await registerStaleHostRow(broker, {
+			root,
+			sessionId,
+			hostStorageModule: path.join(import.meta.dir, "fixtures", "host-session-storage-module.ts"),
+		});
+		const response = await broker.handleRequest(
+			"session.delete",
+			{ sessionId, sessionPath, cwd: root, target: { path: root } },
+			"bound-host-delete-other-provider",
+		);
+		expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
+		expect(storage.existsSync(sessionPath)).toBe(true);
 	});
 
 	it("rejects a broker resume identity with matching digest but changed inode", async () => {
