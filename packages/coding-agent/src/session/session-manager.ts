@@ -450,9 +450,10 @@ type ResidentBlobMissingPolicy = "throw" | "placeholder";
 
 const MAX_STAGED_ATTEMPT_ID_LENGTH = 128;
 
-function assertSafeStagedAttemptId(attemptId: string): void {
+function assertStagedSessionInputs(attemptId: string, storage: SessionStorage): void {
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) || attemptId.length > MAX_STAGED_ATTEMPT_ID_LENGTH)
 		throw new Error("Unsafe artifact attempt id");
+	if (!(storage instanceof FileSessionStorage)) throw new Error("Staged sessions require FileSessionStorage");
 }
 
 const ATTEMPT_REMAP_STRUCTURAL_KEYS = new Set(["id", "parentId", "timestamp"]);
@@ -25974,12 +25975,8 @@ export class SessionManager {
 	}
 
 	/**
-	 * Open a specific session file.
-	 * @param path Path to session file
-	 * @param sessionDir Optional session directory for /new or /branch. If omitted, derives from file's parent.
-	 */
-	/**
 	 * Open an unpublished candidate transcript below the reserved staging directory.
+	 * Requires FileSessionStorage so appends target the same file as the staged header.
 	 * `filesystemScope` is set before the staged header is written; confinement
 	 * cannot be added once the candidate transcript exists. `cwd` is the candidate's
 	 * session root, which a confined candidate is confined to.
@@ -25992,11 +25989,10 @@ export class SessionManager {
 		cwd: string = getProjectDir(),
 		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
-		assertSafeStagedAttemptId(attemptId);
+		assertStagedSessionInputs(attemptId, storage);
 
 		if (isStagedSessionPath(finalSessionFile)) throw new Error("Final session path cannot be staged");
-		const finalPath =
-			storage instanceof FileSessionStorage ? canonicalizeTrustedPath(finalSessionFile) : finalSessionFile;
+		const finalPath = canonicalizeTrustedPath(finalSessionFile);
 		const finalDestination = explicitDestination(path.dirname(finalPath));
 		const stagingDir = path.join(path.dirname(finalPath), SESSION_STAGING_DIRNAME);
 		await fs.promises.mkdir(stagingDir, { recursive: true, mode: 0o700 });
@@ -26028,7 +26024,7 @@ export class SessionManager {
 		return manager.#initializeStagedSession(parentArtifacts);
 	}
 
-	/** Managed-authority variant of {@link openStaged}. */
+	/** Managed-authority variant of {@link openStaged}; also requires FileSessionStorage. */
 	static async stagedNestedManaged(
 		finalSessionFile: string,
 		destination: SessionDestination,
@@ -26039,7 +26035,7 @@ export class SessionManager {
 		cwd: string = getProjectDir(),
 		artifactParent?: ArtifactManager,
 	): Promise<SessionManager> {
-		assertSafeStagedAttemptId(attemptId);
+		assertStagedSessionInputs(attemptId, storage);
 
 		if (destination.kind !== "managed" || !trustedSessionDestinations.has(destination))
 			throw new Error("Nested managed session authority is unavailable");
@@ -26113,7 +26109,7 @@ export class SessionManager {
 			throw error;
 		}
 	}
-	/** Publish the candidate-owned staged transcript and artifacts at the real accept fence. */
+	/** Open a managed candidate with {@link stagedNestedManaged}; requires FileSessionStorage. */
 	static async openStagedNestedManaged(
 		finalSessionFile: string,
 		destination: SessionDestination,
@@ -26134,6 +26130,7 @@ export class SessionManager {
 		);
 	}
 
+	/** Publish the candidate-owned staged transcript and artifacts at the real accept fence. */
 	async commitStaged(options?: { deferArtifactFinalize?: boolean }): Promise<void> {
 		if (this.#stagedCommitInProgress) throw new Error("staged_commit_in_progress");
 		this.#stagedCommitInProgress = true;
