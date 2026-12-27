@@ -32,6 +32,7 @@ import type { LoadContext, LoadResult, LoadResultRefusal, SourceMeta } from "../
 import { resolveRefuseInstallLoadersPolicy } from "../config/skill-settings-defaults";
 import type { ForkContextPolicy, UrlReadsPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
+import { recoveryProjectReader } from "./recovery-project-files";
 
 type DiscoveryNativeModule = {
 	FileType: typeof FileTypeEnum;
@@ -201,6 +202,11 @@ export function getProjectPath(ctx: LoadContext, source: SourceId, subpath: stri
 	if (!paths.projectDir) return null;
 
 	return path.join(ctx.cwd, paths.projectDir, subpath);
+}
+
+export function readProjectSettingsFile(ctx: LoadContext, file: string): Promise<string | null> {
+	const reader = recoveryProjectReader(ctx);
+	return reader ? reader(path.resolve(file)) : readFile(file, getReadOptions(ctx, "project"));
 }
 
 /** Build the filesystem authority for a provider read. */

@@ -74,7 +74,10 @@ import {
 	resolveMissingSessionModelRecovery,
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
-import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
+import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
 import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
@@ -87,6 +90,7 @@ import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
 	type ChainResolutionRegistry,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	type ModelMatchPreferences,
 	parseModelPattern,
 	parseModelString,
@@ -312,6 +316,31 @@ export type { AutomationToolName, AutomationTools } from "../tools";
 
 const MAX_STARTUP_CREDENTIAL_DISABLED_EVENT_BUFFER = 32;
 const startupCredentialDisabledEventsByAuthStorage = new WeakMap<AuthStorage, CredentialDisabledEvent[]>();
+const asyncJobManagerPredecessors = new WeakMap<AsyncJobManager, readonly WeakRef<AsyncJobManager>[]>();
+
+function recordLiveAsyncJobManagerPredecessors(manager: AsyncJobManager, prior: AsyncJobManager): void {
+	const livePredecessors: AsyncJobManager[] = [];
+	if (prior.isLive()) livePredecessors.push(prior);
+	for (const ref of asyncJobManagerPredecessors.get(prior) ?? []) {
+		const candidate = ref.deref();
+		if (candidate?.isLive()) livePredecessors.push(candidate);
+	}
+	if (livePredecessors.length > 0)
+		asyncJobManagerPredecessors.set(
+			manager,
+			livePredecessors.map(candidate => new WeakRef(candidate)),
+		);
+}
+
+function resolveLiveAsyncJobManager(candidate: AsyncJobManager | undefined): AsyncJobManager | undefined {
+	if (candidate === undefined) return undefined;
+	if (candidate.isLive()) return candidate;
+	for (const ref of asyncJobManagerPredecessors.get(candidate) ?? []) {
+		const predecessor = ref.deref();
+		if (predecessor?.isLive()) return predecessor;
+	}
+	return undefined;
+}
 
 type AsyncResultEntry = {
 	jobId: string;
@@ -2723,7 +2752,8 @@ async function createRegisteredSession(
 				: undefined;
 		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
 			sessionId: sessionManager.getSessionId(),
-			transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
+			legacyTranscriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 			persistedChain: persistedDefaultChain,
 			persistedChainEntryId,
 			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
@@ -4140,6 +4170,7 @@ async function createRegisteredSession(
 			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
+			canReadAudio: () => session?.canReadAudio() === true,
 			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
 			getVideoMessages: () => {
 				if (
@@ -4263,6 +4294,7 @@ async function createRegisteredSession(
 				}
 				asyncJobManagerAdmitted = true;
 				priorAsyncJobManager = AsyncJobManager.instance();
+				if (priorAsyncJobManager) recordLiveAsyncJobManagerPredecessors(asyncJobManager, priorAsyncJobManager);
 				AsyncJobManager.setInstance(asyncJobManager);
 			}
 		}
@@ -5182,15 +5214,9 @@ async function createRegisteredSession(
 						!session.credentialStoreIdentity
 					)
 						throw new Error("Hosted children require persisted authentication and transferable tools.");
-					authStorage.assertPersistedCredentialContext(
-						session.model.provider,
+					const credentialRowId = modelRegistry.getTransferableCredentialRowId(
+						session.model,
 						session.credentialSessionId,
-						modelRegistry.getAuthStorageOwner(),
-					);
-					const credentialRowId = authStorage.getEffectivePersistedCredentialRowId(
-						session.model.provider,
-						session.credentialSessionId,
-						{ owner: modelRegistry.getAuthStorageOwner() },
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
@@ -5256,16 +5282,7 @@ async function createRegisteredSession(
 			// Only the SDK WebSocket host currently supports the private handshake.
 			// Check credentials before advertising, then again at Broker challenge.
 			try {
-				authStorage.assertPersistedCredentialContext(
-					model.provider,
-					credentialSessionId,
-					modelRegistry.getAuthStorageOwner(),
-				);
-				if (
-					authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
-						owner: modelRegistry.getAuthStorageOwner(),
-					}) === undefined
-				)
+				if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
 					throw new Error("Hosted children require a bound persisted credential row.");
 			} catch {
 				parentCapabilityGrant.revoke();
@@ -5693,7 +5710,6 @@ async function createRegisteredSession(
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
-				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
 				if (interruptedMaterialization && defaultModelEntries.length > 0) {
 					recoveredMaterializationDefaultChain = {
 						entries: [...defaultModelEntries],
@@ -5701,6 +5717,7 @@ async function createRegisteredSession(
 						skips: [...restoredAfterExtensions.skips],
 					};
 				}
+				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
 				restoredSavedAllowedModels = lateAllowedModels;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
@@ -5795,6 +5812,82 @@ async function createRegisteredSession(
 				}
 			}
 			endSavedModelRestore();
+		}
+
+		if (
+			interruptedMaterialization &&
+			!savedDefaultWasUnresolved &&
+			recoveredMaterializationDefaultChain &&
+			recoveredMaterializationDefaultChain.entries.length > 0 &&
+			model
+		) {
+			// Extension reconciliation can replace the provider/model instance resolved
+			// before extensions loaded. Re-resolve the recovered receipt chain against the
+			// reconciled catalog so Agent construction binds the current registration,
+			// and fail closed when the recovered chain is no longer available.
+			const recoveryEntries = recoveredMaterializationDefaultChain.entries;
+			const reconciledAllowedModels = await resolveAllowedModels(
+				modelRegistry,
+				settings,
+				modelMatchPreferences,
+				credentialSessionId,
+			);
+			const reconciled = await resolveModelChainWithAuth(
+				savedHeadPinBlocked() ? recoveryEntries.slice(0, 1) : recoveryEntries,
+				allowedModelChainRegistry(modelRegistry, reconciledAllowedModels),
+				settings,
+				credentialSessionId,
+				{
+					managedFallback: recoveryEntries.length > 1,
+					canonicalSessionId: providerSessionId,
+					isCredentialUnavailable: isCredentialPinBlocking,
+					chatRoleFilter: "chat",
+					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+				},
+			);
+			if (
+				!reconciled.model ||
+				(preferredCredentialProvider && reconciled.model.provider !== preferredCredentialProvider)
+			) {
+				const enabledPatterns = settings.get("enabledModels");
+				const previous = model;
+				const isPreviousModel = (candidate: Model<Api>) =>
+					candidate.provider === previous.provider && candidate.id === previous.id;
+				if (
+					enabledPatterns?.length &&
+					modelRegistry.getAvailable(credentialSessionId).some(isPreviousModel) &&
+					!reconciledAllowedModels.some(isPreviousModel)
+				) {
+					throw new Error(
+						"Recovered session model is no longer allowed by the durable enabledModels policy before session publication.",
+					);
+				}
+				throw new Error(
+					`Recovered session model ${recoveryEntries.join(" -> ")} is no longer available after extension provider reconciliation.`,
+				);
+			}
+			model = reconciled.model;
+			restoredSavedSelector = recoveryEntries[reconciled.activeIndex];
+			restoredSavedAllowedModels = reconciledAllowedModels;
+			recoveredMaterializationDefaultChain = {
+				entries: [...recoveryEntries],
+				activeIndex: reconciled.activeIndex,
+				skips: [...reconciled.skips],
+			};
+			if (options.thinkingLevel !== undefined) {
+				thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
+			} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
+				thinkingLevel = resolveThinkingLevelForModel(model, restoredThinkingLevel);
+			} else {
+				thinkingLevel = resolveThinkingLevelForModel(
+					model,
+					reconciled.explicitThinkingLevel
+						? reconciled.thinkingLevel
+						: hasExplicitDefaultThinkingLevel
+							? settings.get("defaultThinkingLevel")
+							: (model.thinking?.defaultLevel ?? settings.get("defaultThinkingLevel")),
+				);
+			}
 		}
 
 		let startupCredentialModelRejected = false;
@@ -6600,7 +6693,8 @@ async function createRegisteredSession(
 			// Filter out ImageContent from all messages, replacing with text placeholder
 			return converted.map(msg => {
 				if (msg.role === "user" || msg.role === "toolResult") {
-					if (msg.role === "user" && msg.videoReferences) msg = { ...msg, videoReferences: undefined };
+					if (msg.role === "user" && (msg.videoReferences || msg.audioAttachments))
+						msg = { ...msg, videoReferences: undefined, audioAttachments: undefined };
 					if (msg.role === "toolResult" && msg.providerMetadata) msg = { ...msg, providerMetadata: undefined };
 					const content = msg.content;
 					if (Array.isArray(content)) {
@@ -7352,6 +7446,53 @@ async function createRegisteredSession(
 			forkContextSeed: options.forkContextSeed,
 			providerSessionState: options.providerSessionState,
 		});
+		// A constructed session owns resources even if a later startup check fails.
+		hasSession = true;
+		// Register terminal cleanup before any startup check can throw so a rejected
+		// construction still unregisters the agent, retires owned jobs, and closes owned
+		// settings/auth storage through session disposal.
+		{
+			let cleanupPromise: Promise<void> | undefined;
+			const finishCleanup = async (): Promise<void> => {
+				if (cleanupPromise) return cleanupPromise;
+				const cleanup = (async () => {
+					const failures: unknown[] = [];
+					try {
+						registration.unregister();
+						releaseCredentialDisabledSubscription();
+						releaseLocalProtocolOverride();
+					} catch (error) {
+						failures.push(error);
+					} finally {
+						try {
+							if (!options.parentTaskPrefix) {
+								retireOwnedRegistrationsForEndpoint(
+									AsyncJobManager.endpointIdOf(asyncJobManager) ?? asyncJobEndpointId,
+								);
+								AsyncJobManager.unregisterManager(asyncJobManager);
+							}
+						} catch (error) {
+							failures.push(error);
+						}
+						try {
+							await closeOwnedAuthStorage();
+						} catch (error) {
+							failures.push(error);
+						}
+						try {
+							await closeOwnedSettings();
+						} catch (error) {
+							failures.push(error);
+						}
+					}
+					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
+				})();
+				cleanupPromise = cleanup;
+				void cleanup.catch(() => {});
+				return cleanup;
+			};
+			session.registerToolSessionCleanup(finishCleanup);
+		}
 		// Empty-config grants can acquire session servers later, without a deferred starter.
 		// Their restores still belong to teardown, and must never disconnect a successor.
 		if (sessionMcpGrant) {
@@ -7366,11 +7507,15 @@ async function createRegisteredSession(
 		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
 			const recovered = recoveredMaterializationDefaultChain;
 			if (recovered && recovered.entries.length > 0) {
+				const recoveredModel = model;
 				const targetSessionId = sessionManager.getSessionId();
-				await withMaterializationEvidence(settings, durableSnapshot => {
+				let recoveryValidated = false;
+				let recoveryFailure = "unavailable";
+				await withMaterializationEvidence(settings, (durableSnapshot, enabledPatterns, disabledProviders) => {
 					if (sessionManager.getSessionId() !== targetSessionId) return;
-					// Startup awaits can outlive a newer durable default write or chain append.
-					// Re-read both the receipt and the persisted target chain before publishing.
+					// Startup awaits can outlive a newer durable default write, chain append,
+					// or enabledModels narrowing. Re-read the receipt, persisted target chain,
+					// and current durable enabledModels policy before publishing.
 					const currentDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
 					const recoveryStillCurrent =
 						currentDefaultEntries.length === recovered.entries.length &&
@@ -7379,27 +7524,63 @@ async function createRegisteredSession(
 							durableSnapshot,
 							settings,
 							sessionId: sessionManager.getSessionId(),
-							transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+							transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
+							legacyTranscriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 							persistedChain: session.getConfiguredModelChainState("default"),
 							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
 							currentDefaultEntries,
 						});
-					if (recoveryStillCurrent) {
-						if (sessionManager.isReadOnlySnapshot()) {
-							session.installRecoveredDefaultFallbackChain(
-								recovered.entries,
-								undefined,
-								recovered.activeIndex,
-								recovered.skips,
-								{
-									emitResolutionEvent: false,
-								},
-							);
-						} else {
-							session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
-						}
+					if (!recoveryStillCurrent) {
+						recoveryFailure = "stale";
+						return;
 					}
+					if (disabledProviders.includes(recoveredModel.provider)) {
+						throw new Error(
+							"Recovered session model is prohibited by the durable disabledProviders policy before session publication.",
+						);
+					}
+					if (
+						!isModelAllowedByEnabledPatternsSync(
+							recoveredModel,
+							enabledPatterns,
+							modelRegistry,
+							modelMatchPreferences,
+							credentialSessionId,
+						)
+					) {
+						recoveryFailure = "policy";
+						return;
+					}
+					if (sessionManager.isReadOnlySnapshot()) {
+						session.installRecoveredDefaultFallbackChain(
+							recovered.entries,
+							undefined,
+							recovered.activeIndex,
+							recovered.skips,
+							{
+								emitResolutionEvent: false,
+							},
+						);
+					} else {
+						session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+					}
+					recoveryValidated = true;
 				});
+				// Do not expose the receipt-derived model installed in Agent.initialState
+				// unless final evidence validation succeeded under the durable lock.
+				if (!recoveryValidated) {
+					if (recoveryFailure === "policy") {
+						throw new Error(
+							"Recovered session model is no longer allowed by the durable enabledModels policy before session publication.",
+						);
+					}
+					if (recoveryFailure === "stale") {
+						throw new Error(
+							"Recovered session model evidence was invalidated by a newer durable default write before session publication.",
+						);
+					}
+					throw new Error("Recovered session model evidence could not be validated before session publication.");
+				}
 			}
 		}
 		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
@@ -7416,7 +7597,6 @@ async function createRegisteredSession(
 		// durable warning for interactive and print consumers; ACP delivery is
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
-		hasSession = true;
 		if (parentCapabilityGrant && asyncJobManager && !parentHostStopped) {
 			const jobs = { manager: asyncJobManager, ownerId: resolvedAgentId };
 			const bindSubsessions = (grant: ParentCapabilityGrant, sessionCwd: string): (() => Promise<void>) =>
@@ -7580,49 +7760,7 @@ async function createRegisteredSession(
 			build: buildMcpNotificationBatchMessage,
 		});
 
-		{
-			let cleanupPromise: Promise<void> | undefined;
-			const finishCleanup = async (): Promise<void> => {
-				if (cleanupPromise) return cleanupPromise;
-				const cleanup = (async () => {
-					const failures: unknown[] = [];
-					try {
-						registration.unregister();
-						releaseCredentialDisabledSubscription();
-						releaseLocalProtocolOverride();
-					} catch (error) {
-						failures.push(error);
-					} finally {
-						try {
-							if (!options.parentTaskPrefix) {
-								retireOwnedRegistrationsForEndpoint(
-									AsyncJobManager.endpointIdOf(asyncJobManager) ?? asyncJobEndpointId,
-								);
-								AsyncJobManager.unregisterManager(asyncJobManager);
-							}
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedAuthStorage();
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedSettings();
-						} catch (error) {
-							failures.push(error);
-						}
-					}
-					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
-				})();
-				cleanupPromise = cleanup;
-				void cleanup.catch(() => {});
-				return cleanup;
-			};
-			session.registerToolSessionCleanup(finishCleanup);
-		}
-		// Install cleanup before checking that we still own the pre-registered ref.
+		// Attach only after startup recovery, and only to the original registration.
 		registration.attach(session, sessionManager.getSessionFile() ?? null);
 
 		if (model?.api === "openai-codex-responses") {
@@ -8279,6 +8417,17 @@ async function createRegisteredSession(
 					await session.awaitDisposeCompletion();
 				}
 			});
+			if (asyncJobManagerAdmitted && asyncJobManager) {
+				const failedAsyncJobManager = asyncJobManager;
+				await attemptCleanup(() => {
+					// Disposing this failed session cleared the process-global manager it owned.
+					// Restore the most recent still-live previous owner unless a newer session
+					// installed one while disposal awaited; terminated predecessors are skipped.
+					const current = AsyncJobManager.instance();
+					if (current === undefined || current === failedAsyncJobManager)
+						AsyncJobManager.setInstance(resolveLiveAsyncJobManager(priorAsyncJobManager));
+				});
+			}
 			await attemptCleanup(() => startupPythonCleanup);
 		}
 		// Startup can fail before terminal cleanup is installed, even after construction.
@@ -8292,7 +8441,7 @@ async function createRegisteredSession(
 				if (asyncJobManagerAdmitted)
 					await attemptCleanup(() => {
 						if (AsyncJobManager.instance() === ownedAsyncJobManager)
-							AsyncJobManager.setInstance(priorAsyncJobManager);
+							AsyncJobManager.setInstance(resolveLiveAsyncJobManager(priorAsyncJobManager));
 					});
 				await attemptCleanup(async () => {
 					await ownedAsyncJobManager.dispose({ timeoutMs: 100 });

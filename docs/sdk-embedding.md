@@ -7,6 +7,15 @@ Use it when you want direct access to agent state, event streaming, tool wiring,
 
 For process-isolated control, use a managed SDK-core adapter backed by `SessionRouter`; raw endpoint discovery and direct WebSocket clients are not public integration surfaces.
 
+## Local host utilities
+
+Import these helpers from `@gajae-code/coding-agent/sdk`:
+
+- `getEmbeddedAvailableModels(session)` filters the current local catalog by the session's credential pins. It does not refresh providers or change the selection.
+- `validateEmbeddedConfigPatch(patch)` returns path-specific validation issues without writing settings. Validation does not authorize a write.
+- `operatorErrorMessage(error, fallback)` formats local operator guidance. It is not a credential redactor; mask sensitive values before displaying or logging the result.
+- `registerEmbeddedProcessCleanup(name, cleanup)` registers a synchronous or asynchronous callback with the process-wide shutdown handler. Ordinary process exit does not wait for returned promises. Use a unique name and call the returned function to unregister. This is not a replacement for session disposal.
+
 ## Installation
 
 ```bash
@@ -344,6 +353,9 @@ try {
 
 - `owner: { surface }` names this process to others while it holds the session `createAgentSession` creates (default `sdk`). For a supplied manager, pass the same `{ surface }` as the factory's last argument; `{ surface }` is the only supported form of that argument.
 - `probeSessionOwners` never takes a claim and never creates files. A held session it reports as `self: true` is one this process holds; opening it again shares that claim.
+- `sessionOwnerHolderPhrase(error.holder)` names the holder for display, for example `the Gajae Code app (pid 4242)`; a malformed or unknown holder reads as `another gjc process`.
+- **Continue here** takes a session from a broker-launched host between turns. `resolveSessionOwnership({ surface })` names the caller's surface (or `"exempt"` for a manager that never claims). `checkSessionHandover(error, agentDir, options?)` returns `{ error, target }`: `error` is `undefined` when a wait or recheck finds the session free or held by this process, and `target` is present when the holder is a live broker-launched host the caller can close. `handOverSession(error, agentDir, ownership)` closes a discovered host between turns and then attempts to claim the session for the caller, returning `{ kind: "closed", claim }` or `{ kind: "refused", message }`; a host running a turn refuses with `SESSION_HANDOVER_BUSY_MESSAGE`. `closed` does not prove a host exited: the session may already have been free. `claim` can be absent on fail-open, under `"exempt"` or `off`, or when `observe` or a relaxed live mode permits proceeding despite a conflict or failed check. These modes do not prevent closing a discovered host. If present, the caller keeps `claim` until an open or switch under the same ownership takes its own claim, and releases it with `claim?.release()` in a `finally` on success, failure or cancellation.
+- Under `enforce`, a claim that cannot lock (Windows, a filesystem without locks, a stalled lock) fails open and raises one notice per process (once per install on an unsupported platform such as Windows). Without a registered sink it goes to stderr, so an embedding whose stderr nobody reads registers `setSessionOwnershipNoticeSink(message => …)` before its first session opens and shows the message itself; `observe` and `off` stay quiet. The sink is best-effort and non-blocking: the notice is delivered once without waiting for the sink, and a synchronous exception or a returned promise rejection is neither propagated nor logged, so existing `void` callbacks (including `async` functions) remain compatible. A session's own notices (a turn that runs without a claim, an automatic compaction that did not run) arrive as `notice` events on `subscribe`.
 - Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
 
 **A process that serves several sessions** (an application with one endpoint per session) must not be closed for one of them:
