@@ -83,6 +83,9 @@
 							"supportsUltrafastTier": {
 								"type": "boolean"
 							},
+							"supportsVideoRead": {
+								"type": "boolean"
+							},
 							"supportsMultipleSystemMessages": {
 								"type": "boolean"
 							},
@@ -299,6 +302,7 @@
 									"type": "string",
 									"enum": [
 										"openai-completions",
+										"openai-responses",
 										"anthropic-messages"
 									]
 								}
@@ -575,6 +579,9 @@
 											"type": "boolean"
 										},
 										"supportsUltrafastTier": {
+											"type": "boolean"
+										},
+										"supportsVideoRead": {
 											"type": "boolean"
 										},
 										"supportsMultipleSystemMessages": {
@@ -984,6 +991,9 @@
 											"type": "boolean"
 										},
 										"supportsUltrafastTier": {
+											"type": "boolean"
+										},
+										"supportsVideoRead": {
 											"type": "boolean"
 										},
 										"supportsMultipleSystemMessages": {
