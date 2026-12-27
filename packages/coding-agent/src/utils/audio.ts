@@ -252,6 +252,7 @@ function parseWav(bytes: Uint8Array, fileSize = bytes.byteLength): WavInfo | und
 	if (bytes.byteLength < 12) return undefined;
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) return undefined;
+	if (view.getUint32(4, true) + 8 !== fileSize) return undefined;
 	const info: WavInfo = {};
 	let offset = 12;
 	let blockAlign = 0;
@@ -261,8 +262,10 @@ function parseWav(bytes: Uint8Array, fileSize = bytes.byteLength): WavInfo | und
 		const chunkId = view.getUint32(offset, false);
 		const chunkSize = view.getUint32(offset + 4, true);
 		const payload = offset + 8;
+		const next = payload + chunkSize + (chunkSize & 1);
+		if (next > fileSize) return undefined;
 		if (chunkId === 0x666d7420) {
-			if (chunkSize < 16 || payload + chunkSize > fileSize || payload + 16 > bytes.byteLength) return undefined;
+			if (sawFormat || chunkSize < 16 || payload + 16 > bytes.byteLength) return undefined;
 			const audioFormat = view.getUint16(payload, true);
 			const channels = view.getUint16(payload + 2, true);
 			const sampleRate = view.getUint32(payload + 4, true);
@@ -292,18 +295,17 @@ function parseWav(bytes: Uint8Array, fileSize = bytes.byteLength): WavInfo | und
 			info.bitsPerSample = bitsPerSample;
 			info.codec = audioFormat === 1 ? (bitsPerSample === 8 ? "pcm_u8" : `pcm_s${bitsPerSample}le`) : "pcm_f32le";
 		} else if (chunkId === 0x64617461) {
-			if (!sawFormat || blockAlign <= 0 || byteRate <= 0) return undefined;
-			if (chunkSize === 0 || chunkSize % blockAlign !== 0 || payload + chunkSize > fileSize) return undefined;
+			if (!sawFormat || info.dataOffset !== undefined || chunkSize === 0 || chunkSize % blockAlign !== 0)
+				return undefined;
 			info.dataOffset = payload;
 			info.dataSize = chunkSize;
 			info.duration = chunkSize / byteRate;
-			break;
 		}
-		const next = payload + chunkSize + (chunkSize & 1);
-		if (next <= offset) return undefined;
 		offset = next;
 	}
-	return sawFormat && info.dataOffset !== undefined ? info : undefined;
+	// A prefix can estimate duration, but only the full scan can authorize native bytes.
+	if (bytes.byteLength === fileSize && offset !== fileSize) return undefined;
+	return info.dataOffset !== undefined ? info : undefined;
 }
 
 function computeWaveformPeaks(
@@ -520,7 +522,7 @@ export async function prepareAudio(
 					const bytes = await readHandleBytes(handle, input.size);
 					if (bytes.byteLength !== input.size) throw new MediaDiagnostic(REATTACH);
 					const wav = mimeType === "audio/wav" ? parseWav(bytes) : undefined;
-					if (!info && mimeType === "audio/wav" && !wav) throw new MediaDiagnostic(PROBE_FAILED);
+					if (!info && !wav) throw new MediaDiagnostic(AUDIO_UNVERIFIED_DURATION_DIAGNOSTIC);
 					const durationSeconds = range.duration ?? wav?.duration ?? info?.duration;
 					if (!isFinitePositive(durationSeconds)) {
 						throw new MediaDiagnostic(AUDIO_UNVERIFIED_DURATION_DIAGNOSTIC);

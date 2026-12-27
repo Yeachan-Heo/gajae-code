@@ -6,6 +6,7 @@ import {
 	AUDIO_DURATION_DIAGNOSTIC,
 	AUDIO_LIMIT_DIAGNOSTIC,
 	AUDIO_UNVERIFIED_DURATION_DIAGNOSTIC,
+	type AudioFileReference,
 	createAudioReference,
 	prepareAudio,
 } from "../src/utils/audio";
@@ -92,21 +93,28 @@ decode("transcodes clips without copying source tags", async () => {
 decode("accepts only complete locally verified WAV layouts when ffprobe is unavailable", async () => {
 	using dir = TempDir.createSync("gjc-wav-noprobe-");
 	const good = path.join(dir.path(), "good.wav");
-	fixture(good);
+	// Extend beyond the prefix probe so duplicate chunks are caught by the full scan.
+	fixture(good, 3);
 	const valid = Buffer.from(await Bun.file(good).arrayBuffer());
 	const wrongByteRate = Buffer.from(valid);
 	wrongByteRate.writeUInt32LE(1, 28);
 	const truncated = valid.subarray(0, valid.byteLength - 2);
-	const malformed = [path.join(dir.path(), "rate.wav"), path.join(dir.path(), "truncated.wav")];
-	await Bun.write(malformed[0]!, wrongByteRate);
-	await Bun.write(malformed[1]!, truncated);
+	const multiData = Buffer.concat([valid, valid.subarray(valid.indexOf("data"))]);
+	multiData.writeUInt32LE(multiData.length - 8, 4);
+	const multiFormat = Buffer.concat([valid, valid.subarray(12, 36)]);
+	multiFormat.writeUInt32LE(multiFormat.length - 8, 4);
 	const goodRef = await attach(good);
-	const malformedRefs = await Promise.all(malformed.map(attach));
+	const malformedRefs: AudioFileReference[] = [];
+	for (const [name, bytes] of Object.entries({ wrongByteRate, truncated, multiData, multiFormat })) {
+		const file = path.join(dir.path(), `${name}.wav`);
+		await Bun.write(file, bytes);
+		malformedRefs.push(await attach(file));
+	}
 	await withoutFfprobe(async () => {
 		const whole = await prepareAudio(goodRef);
 		if (typeof whole === "string") throw new Error(whole);
 		expect(whole.audio_url).toBe(`data:audio/wav;base64,${valid.toBase64()}`);
-		expect(whole.durationSeconds).toBeCloseTo(1);
+		expect(whole.durationSeconds).toBeCloseTo(3);
 		for (const ref of malformedRefs) {
 			await expect(prepareAudio(ref)).resolves.toBe(AUDIO_UNVERIFIED_DURATION_DIAGNOSTIC);
 		}
