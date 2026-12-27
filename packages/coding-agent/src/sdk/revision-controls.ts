@@ -201,16 +201,26 @@ function rememberBranch(manager: SessionManager): void {
 	if (changed) state.version++;
 }
 
-function selectionLeaf(manager: SessionManager, entryId: string): string | undefined {
+type RevisionChildrenMap = ReadonlyMap<string | null, SessionRevisionNode[]>;
+
+function revisionChildren(
+	manager: SessionManager,
+	parentId: string | null,
+	children: RevisionChildrenMap | undefined,
+): SessionRevisionNode[] | undefined {
+	return children ? (children.get(parentId) ?? []) : manager.getRevisionChildren(parentId);
+}
+
+function selectionLeaf(manager: SessionManager, entryId: string, children?: RevisionChildrenMap): string | undefined {
 	const remembered = branchLeaves(manager).get(entryId);
 	if (remembered && branchAnswer(manager, entryId, remembered) === true) return remembered;
 	const visited = new Set<string>();
 	let current = entryId;
 	while (!visited.has(current)) {
 		visited.add(current);
-		const children = manager.getRevisionChildren(current);
-		if (!children) return undefined;
-		const next = orderedRevisionEntries(children).at(-1);
+		const siblings = revisionChildren(manager, current, children);
+		if (!siblings) return undefined;
+		const next = orderedRevisionEntries(siblings).at(-1);
 		if (!next) break;
 		current = next.id;
 	}
@@ -234,15 +244,19 @@ function branchAnswer(manager: SessionManager, entryId: string, leaf: string): b
 }
 
 /** Read-only equivalent of the leaf a select of `entryId` would navigate to. */
-function revisionSelectionLeaf(manager: SessionManager, entryId: string): string | undefined {
+function revisionSelectionLeaf(
+	manager: SessionManager,
+	entryId: string,
+	children?: RevisionChildrenMap,
+): string | undefined {
 	const leaf = manager.getLeafId();
 	if (leaf && branchAnswer(manager, entryId, leaf) === true) return leaf;
-	return selectionLeaf(manager, entryId);
+	return selectionLeaf(manager, entryId, children);
 }
 
 /** Whether selecting `entryId` would land on a branch with an assistant answer after it. */
-function isRevisionSelectable(manager: SessionManager, entryId: string): boolean {
-	const leaf = revisionSelectionLeaf(manager, entryId);
+function isRevisionSelectable(manager: SessionManager, entryId: string, children?: RevisionChildrenMap): boolean {
+	const leaf = revisionSelectionLeaf(manager, entryId, children);
 	return leaf !== undefined && branchAnswer(manager, entryId, leaf) === true && manager.canSelectRevisionLeaf(leaf);
 }
 
@@ -272,6 +286,7 @@ const promptRevisionCache = new WeakMap<
 		memoryVersion: number;
 		entryRevision: number;
 		leafRevision: number;
+		children: RevisionChildrenMap | undefined;
 		revisions: Map<string, EmbeddedPromptRevision | null>;
 	}
 >();
@@ -299,10 +314,12 @@ export function getEmbeddedPromptRevision(session: AgentSession, entryId: string
 			memoryVersion,
 			entryRevision: snapshot.entry,
 			leafRevision: snapshot.leaf,
+			children: manager.getRevisionChildrenMap(),
 			revisions: new Map(),
 		};
 		promptRevisionCache.set(manager, cache);
 	}
+	const children = cache.children;
 	const cached = cache.revisions.get(entryId);
 	if (cached !== undefined) return cached ? { ...cached } : undefined;
 	const entry = manager.getRevisionNode(entryId);
@@ -318,7 +335,7 @@ export function getEmbeddedPromptRevision(session: AgentSession, entryId: string
 		anchor = parent.parentId;
 	}
 	const prompts: SessionRevisionNode[] = [];
-	const pending = manager.getRevisionChildren(anchor);
+	const pending = revisionChildren(manager, anchor, children);
 	if (!pending) return undefined;
 	const visited = new Set<string>();
 	for (let index = 0; index < pending.length; index++) {
@@ -327,9 +344,9 @@ export function getEmbeddedPromptRevision(session: AgentSession, entryId: string
 		visited.add(candidate.id);
 		if (isUserPrompt(candidate)) prompts.push(candidate);
 		else if (!isConversation(candidate)) {
-			const children = manager.getRevisionChildren(candidate.id);
-			if (!children) return undefined;
-			for (const child of children) pending.push(child);
+			const descendants = revisionChildren(manager, candidate.id, children);
+			if (!descendants) return undefined;
+			for (const child of descendants) pending.push(child);
 		}
 	}
 	if (prompts.length < 2) {
@@ -337,7 +354,7 @@ export function getEmbeddedPromptRevision(session: AgentSession, entryId: string
 		return undefined;
 	}
 	const revisions = orderedRevisionEntries(prompts).filter(
-		prompt => (prompt.id === entryId && leaf === entryId) || isRevisionSelectable(manager, prompt.id),
+		prompt => (prompt.id === entryId && leaf === entryId) || isRevisionSelectable(manager, prompt.id, children),
 	);
 	const index = revisions.findIndex(prompt => prompt.id === entryId);
 	const result =
@@ -433,7 +450,10 @@ export async function reviseSession(
 
 	// Resolve the selection leaf before rememberBranch can evict the remembered
 	// continuation, so read-only projections and select observe the same target.
-	const leafToSelect = request.action === "select" ? revisionSelectionLeaf(manager, entryId) : undefined;
+	const leafToSelect =
+		request.action === "select"
+			? revisionSelectionLeaf(manager, entryId, manager.getRevisionChildrenMap())
+			: undefined;
 	if (
 		request.action === "select" &&
 		(!leafToSelect || !branchAnswer(manager, entryId, leafToSelect) || !manager.canSelectRevisionLeaf(leafToSelect))

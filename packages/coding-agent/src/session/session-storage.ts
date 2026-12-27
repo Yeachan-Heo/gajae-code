@@ -551,6 +551,21 @@ export interface StagedStreamingWriter {
 	publishNoReplace(): void;
 }
 
+export type StagedPublicationOutcome = "not_published" | "unknown";
+const stagedPublicationOutcomes = new WeakMap<Error, StagedPublicationOutcome>();
+
+/** @internal Record whether a failed staged publication could have mutated the destination. */
+export function markStagedPublicationFailure(error: unknown, outcome: StagedPublicationOutcome): Error {
+	const normalized = toError(error);
+	stagedPublicationOutcomes.set(normalized, outcome);
+	return normalized;
+}
+
+/** @internal Fail-closed classification of a staged publication failure. */
+export function stagedPublicationOutcomeOf(error: unknown): StagedPublicationOutcome {
+	return error instanceof Error ? (stagedPublicationOutcomes.get(error) ?? "unknown") : "unknown";
+}
+
 export interface SessionStorageExclusiveLock {
 	releaseSync(): void;
 }
@@ -2122,6 +2137,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		let outcome: NativePublishOutcome | undefined;
 		let linkPublished = false;
 		let failure: unknown;
+		let publicationOutcome: StagedPublicationOutcome = "not_published";
 		try {
 			if (this.#pendingPatches.size > 0) {
 				materialized = this.#materializePatchedCopy();
@@ -2129,6 +2145,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 			}
 			const staged = fs.lstatSync(publishSource, { bigint: true });
 			stagedIdentity = { dev: staged.dev, ino: staged.ino };
+			publicationOutcome = "unknown";
 			outcome = classifyNativePublishOutcome(
 				nativeSessionStorage().renameNoReplacePath(publishSource, this.#destinationPath),
 			);
@@ -2138,7 +2155,10 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 				);
 				linkPublished = outcome.ok;
 			}
-			if (!outcome.ok) throw new Error(`staged_publish_rejected:${outcome.reason}`);
+			if (!outcome.ok) {
+				if (mayCleanCurrentStaging(outcome)) publicationOutcome = "not_published";
+				throw new Error(`staged_publish_rejected:${outcome.reason}`);
+			}
 			const named = fs.lstatSync(this.#destinationPath, { bigint: true });
 			if (
 				!named.isFile() ||
@@ -2162,7 +2182,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 				unlinkOwnedStagedSync(this.#stagingPath, stagedIdentity);
 			}
 		}
-		if (failure !== undefined) throw failure;
+		if (failure !== undefined) throw markStagedPublicationFailure(failure, publicationOutcome);
 	}
 
 	/** Second bounded streaming pass: materialize staged lines with pending patches applied. */
@@ -3847,11 +3867,12 @@ class MemoryStagedStreamingWriter implements StagedStreamingWriter {
 		if (this.#published) throw new Error("Staged writer already published");
 		if (!this.#closed) throw new Error("Staged writer must be closed before publication");
 		if (this.#error) throw this.#error;
-		if (this.#storage.existsSync(this.#path)) throw new Error("destination_conflict");
+		if (this.#storage.existsSync(this.#path))
+			throw markStagedPublicationFailure(new Error("destination_conflict"), "not_published");
 		const selectedLines = this.#lines.map((line, index) => this.#pendingPatches.get(index) ?? line);
 		const totalBytes = selectedLines.reduce((total, line) => total + line.byteLength + 1, 0);
 		if (totalBytes > STAGED_MEMORY_WRITER_MAX_BYTES + STAGED_WRITER_PATCH_LIMIT_BYTES)
-			throw new Error("staged_memory_capacity_exceeded");
+			throw markStagedPublicationFailure(new Error("staged_memory_capacity_exceeded"), "not_published");
 		const content = Buffer.allocUnsafe(totalBytes);
 		let offset = 0;
 		for (const line of selectedLines) {
@@ -3861,7 +3882,12 @@ class MemoryStagedStreamingWriter implements StagedStreamingWriter {
 		}
 		this.#lines.length = 0;
 		this.#pendingPatches.clear();
-		this.#storage.writeBytesOwnedSync(this.#path, content);
+		try {
+			this.#storage.writeBytesOwnedSync(this.#path, content);
+		} catch (error) {
+			this.#error = markStagedPublicationFailure(error, "unknown");
+			throw this.#error;
+		}
 		this.#published = true;
 	}
 }
