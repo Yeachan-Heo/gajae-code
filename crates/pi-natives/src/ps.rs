@@ -155,6 +155,29 @@ impl Process {
 		core_process::Process::observe(pid as i32).into()
 	}
 
+	/// Kernel-reported UTC process start timestamp in milliseconds (whole-second
+	/// resolution) when the platform exposes an authoritative UTC epoch matching
+	/// `TZ=UTC LC_ALL=C ps -o lstart=` (macOS). Returns `null` for invalid or
+	/// dead PIDs and on platforms that use other identity sources.
+	#[napi]
+	pub fn start_time_utc_ms(pid: f64) -> Option<f64> {
+		if !pid.is_finite() || pid.fract() != 0.0 || pid <= 0.0 || pid > f64::from(i32::MAX) {
+			return None;
+		}
+		core_process::Process::start_time_utc_ms(pid as i32)
+	}
+
+	/// Kernel-reported UTC process start timestamp formatted identically to
+	/// `TZ=UTC LC_ALL=C ps -o lstart= -p <pid>` (macOS). Returns `null` for
+	/// invalid or dead PIDs and on platforms that use other identity sources.
+	#[napi]
+	pub fn start_time_utc_lstart(pid: f64) -> Option<String> {
+		if !pid.is_finite() || pid.fract() != 0.0 || pid <= 0.0 || pid > f64::from(i32::MAX) {
+			return None;
+		}
+		core_process::Process::start_time_utc_lstart(pid as i32)
+	}
+
 	/// Operating-system process identifier for this process reference.
 	#[napi(getter)]
 	pub const fn pid(&self) -> i32 {
@@ -277,5 +300,48 @@ impl Process {
 impl Process {
 	const fn from_inner(inner: core_process::Process) -> Self {
 		Self { inner }
+	}
+}
+
+/// Hardware platform UUID on macOS via `gethostuuid(2)`.
+///
+/// Matches the lowercased `IOPlatformUUID` reported by
+/// `/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice` without spawning a
+/// subprocess. Returns `null` on other platforms or if the kernel reports an
+/// all-zero/unavailable UUID.
+#[napi]
+#[cfg_attr(
+	not(target_os = "macos"),
+	allow(clippy::missing_const_for_fn, reason = "macOS invokes gethostuuid(2)")
+)]
+pub fn host_machine_uuid() -> Option<String> {
+	#[cfg(target_os = "macos")]
+	{
+		let mut uuid = [0u8; 16];
+		let timeout = libc::timespec { tv_sec: 5, tv_nsec: 0 };
+		// SAFETY: `uuid` is a valid 16-byte writable buffer and `timeout` is a
+		// valid initialized `timespec` pointer as required by `gethostuuid(2)`.
+		let rc = unsafe { libc::gethostuuid(uuid.as_mut_ptr(), &raw const timeout) };
+		if rc != 0 || uuid.iter().all(|&b| b == 0) {
+			return None;
+		}
+		const HEX: &[u8; 16] = b"0123456789abcdef";
+		let mut out = [0u8; 36];
+		let mut pos = 0usize;
+		for (idx, &byte) in uuid.iter().enumerate() {
+			if matches!(idx, 4 | 6 | 8 | 10) {
+				out[pos] = b'-';
+				pos += 1;
+			}
+			out[pos] = HEX[(byte >> 4) as usize];
+			out[pos + 1] = HEX[(byte & 0x0f) as usize];
+			pos += 2;
+		}
+		// SAFETY: `out` contains only ASCII hex digits and hyphens.
+		Some(unsafe { String::from_utf8_unchecked(out.to_vec()) })
+	}
+	#[cfg(not(target_os = "macos"))]
+	{
+		None
 	}
 }

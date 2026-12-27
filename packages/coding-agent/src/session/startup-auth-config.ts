@@ -114,17 +114,40 @@ export function parsePersistedCredentialSelector(value: string): AuthCredentialS
 	return undefined;
 }
 
+const BROKER_CREDENTIAL_STORE_PREFIX = "broker:";
+
+/** Identity parts parsed from a broker credential-store identity (`broker:<url>[#<incarnation>]`). */
+export interface ParsedBrokerCredentialStoreIdentity {
+	url: string;
+	incarnation?: string;
+}
+
 /** Broker store identity; an incarnation suffix binds numeric pins to one durable broker database. */
 export function brokerCredentialStoreIdentity(url: string, incarnation?: string): string {
-	return incarnation ? `broker:${url}#${incarnation}` : `broker:${url}`;
+	return incarnation
+		? `${BROKER_CREDENTIAL_STORE_PREFIX}${url}#${incarnation}`
+		: `${BROKER_CREDENTIAL_STORE_PREFIX}${url}`;
+}
+
+/**
+ * Parse a broker store identity. Canonical broker URLs have no fragment, so the first `#` after
+ * `broker:` separates the URL from an incarnation that may itself contain `#`.
+ */
+export function parseBrokerCredentialStoreIdentity(
+	identity: string | undefined,
+): ParsedBrokerCredentialStoreIdentity | undefined {
+	if (!identity?.startsWith(BROKER_CREDENTIAL_STORE_PREFIX)) return undefined;
+	const remainder = identity.slice(BROKER_CREDENTIAL_STORE_PREFIX.length);
+	if (remainder.length === 0) return undefined;
+	const separator = remainder.indexOf("#");
+	if (separator === -1) return { url: remainder };
+	if (separator === 0 || separator === remainder.length - 1) return undefined;
+	return { url: remainder.slice(0, separator), incarnation: remainder.slice(separator + 1) };
 }
 
 /** Extract the durable incarnation suffix from a broker store identity, if present. */
 export function parseBrokerCredentialStoreIncarnation(identity: string | undefined): string | undefined {
-	if (!identity?.startsWith("broker:")) return undefined;
-	const separator = identity.lastIndexOf("#");
-	if (separator <= "broker:".length || separator === identity.length - 1) return undefined;
-	return identity.slice(separator + 1);
+	return parseBrokerCredentialStoreIdentity(identity)?.incarnation;
 }
 
 export function isValidPersistedCredentialSelector(value: string): boolean {

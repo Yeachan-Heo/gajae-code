@@ -12,7 +12,7 @@ import {
 } from "@gajae-code/natives";
 import { getAgentDir, logger, postmortem } from "@gajae-code/utils";
 import { CliParseError, Command } from "@gajae-code/utils/cli";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
+import { startupProjectEnvSnapshot, withoutUserFileEnv } from "@gajae-code/utils/env";
 import { type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { gjcChildInheritedEnv, projectEnvLaunchProvenanceMatches } from "@gajae-code/utils/shell-config";
 import { discoverAppendSystemPromptFile, readAppendSystemPromptFile } from "../cli/append-system-prompt";
@@ -84,11 +84,13 @@ import {
 	spawnAnchorAttestationRestartNotice,
 } from "../sdk/cli/spawn-anchor-attestation-cli";
 import { runSdkGuidesCli } from "../sdk/guides/cli";
+import { InheritedContextGate } from "../sdk/inherited-context";
 import {
 	type CreateLifecycleAgentSessionResult,
 	createLifecycleAgentSession,
 	type SdkLifecycleStartupOwner,
 } from "../sdk/lifecycle-session";
+import { getSecureLocalAuthority } from "../sdk/secure-local-authority";
 import { listManagedSessionCandidates, resolveManagedSessionScope } from "../sdk/session-directory";
 import type { ResumeSessionIdentity } from "../sdk/session-readonly/storage";
 import {
@@ -718,6 +720,14 @@ export async function runSessionHost(
 	let constructionCleanupComplete = true;
 	const agentDir = process.env.GJC_AGENT_DIR;
 	if (!agentDir) throw new Error("GJC_AGENT_DIR is required for sdk session-host-internal.");
+	const inheritedContext = request.inheritedContext
+		? new InheritedContextGate(
+				await getSecureLocalAuthority(agentDir),
+				request.inheritedContext,
+				agentDir,
+				request.modelId!,
+			)
+		: undefined;
 	const cwd = timing.cwd ?? process.cwd();
 	const cwdSeamSnapshots = sdkCwdEqualitySnapshots(cwd);
 	// Drop rejected copies before startup work can spawn a child that inherits them.
@@ -1298,6 +1308,13 @@ export async function runSessionHost(
 			async () => {
 				sessionManagerTransferred = true;
 				const sessionOptions: Parameters<typeof createLifecycleSession>[0] = {
+					inheritedContext,
+					// Hosted-child MCP discovery is deferred until the signed inherited context
+					// installs. Deny managed notification delivery without disabling the SDK
+					// lifecycle identity stream.
+					...(inheritedContext
+						? { enableMcpAutoload: inheritedContext.enableMcpAutoload, notificationHostModeSupported: false }
+						: {}),
 					cwd,
 					agentDir,
 					ephemeral: request.ephemeral,
@@ -1380,7 +1397,7 @@ export async function runSessionHost(
 		throw failure;
 	}
 	const { parsed } = opened;
-	const { session, startDeferredMemoryBackend } = created;
+	const { session, startDeferredMemoryBackend, startDeferredMcpConfig } = created;
 	let lifecycleTranscriptPath: string | undefined;
 	session.registerToolSessionTransitionCleanup(async () => {
 		await session.sessionManager.ensureOnDisk();
@@ -1688,6 +1705,19 @@ export async function runSessionHost(
 		});
 	});
 	await startupCommitWrite;
+	if (inheritedContext) {
+		if (!(await inheritedContext.awaitInstallation(10_000))) {
+			await requestSessionStop();
+			return;
+		}
+		if (startDeferredMcpConfig) {
+			try {
+				await startDeferredMcpConfig();
+			} catch (error) {
+				logger.warn("Hosted child MCP startup failed", { error: String(error) });
+			}
+		}
+	}
 	// Readiness is published; the session is live. Memory startup issues one LLM
 	// request per queued rollout, so it must run outside the readiness window and
 	// its failure must never take the session down.
@@ -2043,9 +2073,12 @@ async function runSdkInternal(internal: SdkInternalArgv, publicBrokerRun = false
 		launchEnvProvenance = launchProvenance.provenance;
 		process.stdin.destroy();
 	}
+	// Values this process read from the user's own files were not passed on by the launcher, even
+	// when a project file declares the same ones. In the home directory, `~/.env` is both.
 	const embeddedLaunchEnvVerified =
 		publicBrokerRun ||
-		(launchEnvProvenance !== undefined && projectEnvLaunchProvenanceMatches(process.env, launchEnvProvenance));
+		(launchEnvProvenance !== undefined &&
+			projectEnvLaunchProvenanceMatches(withoutUserFileEnv(process.env), launchEnvProvenance));
 	const spawnAttemptNonce = process.env.GJC_SDK_BROKER_SPAWN_ATTEMPT_NONCE;
 	let broker: Broker | undefined;
 	let runningBroker: Broker | undefined;

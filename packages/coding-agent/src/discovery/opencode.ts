@@ -39,6 +39,7 @@ import {
 	getReadOptions,
 	getUserPath,
 	loadFilesFromDir,
+	readProjectSettingsFile,
 	scanSkillsFromDir,
 } from "./helpers";
 
@@ -107,8 +108,9 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	const results = await Promise.all(promises);
 	const items = results.flatMap(r => r.items);
 	const warnings = results.flatMap(r => r.warnings || []);
+	const refusals = results.flatMap(r => r.refusals ?? []);
 
-	return { items, warnings };
+	return { items, warnings, ...(refusals.length > 0 ? { refusals } : {}) };
 }
 
 // =============================================================================
@@ -237,7 +239,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<SettingsCapabi
 		"project",
 	);
 	if (projectConfigPath) {
-		const content = await readFile(projectConfigPath, getReadOptions(ctx, "project"));
+		const content = await readProjectSettingsFile(ctx, projectConfigPath);
 		if (content) {
 			const parsed = tryParseJson<Record<string, unknown>>(content);
 			if (parsed) {

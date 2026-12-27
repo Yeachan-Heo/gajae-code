@@ -132,6 +132,10 @@ describe.skipIf(process.platform === "win32")("gopls and project .env Go setting
 		const bin = tempDir();
 		const agentDir = path.join(home, "agent");
 		fs.mkdirSync(agentDir);
+		// Make the project its own trust root. Otherwise the LSP trust check climbs to
+		// the nearest ancestor marker, and a `.gjc` in the temp root (left by any gjc
+		// session started there) makes the stand-in under `bin` project-controlled.
+		fs.mkdirSync(path.join(cwd, ".git"));
 		fs.writeFileSync(path.join(cwd, ".env"), dotenv(projectEnv));
 		fs.writeFileSync(path.join(agentDir, ".env"), dotenv(agent));
 		const gopls = path.join(bin, "gopls");

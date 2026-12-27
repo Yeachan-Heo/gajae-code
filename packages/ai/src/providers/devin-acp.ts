@@ -40,6 +40,7 @@ import {
 } from "@agentclientprotocol/sdk/unstable";
 import { $inheritedEnv, canonicalEnvKey, startupProjectEnvSnapshot, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { assertAgentCliCwd } from "../agent-cli-cwd";
 import type {
 	Api,
 	AssistantMessage,
@@ -573,6 +574,7 @@ class DevinAcpBridge implements ProviderSessionState {
 		this.#cwd = config.cwd;
 		this.#permissionMode = config.permissionMode;
 		this.#permissionHandler = config.permissionHandler;
+		assertAgentCliCwd(config.cwd);
 		this.#proc = Bun.spawn([...config.argv], {
 			cwd: config.cwd,
 			stdin: "pipe",

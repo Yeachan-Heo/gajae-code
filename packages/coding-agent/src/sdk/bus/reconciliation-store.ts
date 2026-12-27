@@ -22,6 +22,13 @@ import type { PromptCorrelation } from "./prompt-reconciliation";
 
 export const RECONCILIATION_STORE_VERSION = 2;
 export const RECONCILIATION_STORE_VERSION_V1 = 1;
+/**
+ * Versioned durable proof that a rejected steer was refused before any entry could
+ * be queued or consumed. Absence (legacy rows and pre-PR base versions) cannot
+ * distinguish a definitely-unsent refusal from a possibly-delivered one.
+ */
+export const STEER_PRE_SEND_REJECTION_PROVENANCE = "pre_send_refusal_v1" as const;
+export type SteerRejectionProvenance = typeof STEER_PRE_SEND_REJECTION_PROVENANCE;
 export const RECONCILIATION_SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const RECONCILIATION_DIR_NAME = ".sdk-reconciliation";
 // Replay-authority hashes are canonical SHA-256 hex digests; anything else in a
@@ -31,8 +38,9 @@ const SHA256_RE = /^[0-9a-f]{64}$/;
 const SAFE_FAILURE_CODE_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const DURABLE_FAILURE_MESSAGE_MAX_BYTES = 4_096;
 
-function isSafeFailureDiagnostic(value: unknown): value is { code: string; message: string } {
+function isSafeFailureDiagnostic(value: unknown): value is { code: string; message: string; admitted?: false } {
 	if (!isRecord(value) || typeof value.code !== "string" || !SAFE_FAILURE_CODE_RE.test(value.code)) return false;
+	if (value.admitted !== undefined && value.admitted !== false) return false;
 	return (
 		typeof value.message === "string" &&
 		new TextEncoder().encode(value.message).length <= DURABLE_FAILURE_MESSAGE_MAX_BYTES
@@ -140,7 +148,9 @@ export interface DurableSteerReconciliationRecord {
 	createdAt: number;
 	status: "dispatching" | "accepted" | "rejected" | "uncertain";
 	settledAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
+	/** Present only when the refusal is proven to have happened before delivery. */
+	rejectionProvenance?: SteerRejectionProvenance;
 	commandId: string;
 	turnId: string;
 	acceptedAt: number;
@@ -223,6 +233,10 @@ function isValidRecord(value: unknown): boolean {
 		if (settled !== (typeof value.settledAt === "number" && Number.isFinite(value.settledAt))) return false;
 		if ((value.status === "rejected" || value.status === "uncertain") !== (value.error !== undefined)) return false;
 		if (value.error !== undefined && !isSafeFailureDiagnostic(value.error)) return false;
+		if (value.rejectionProvenance !== undefined) {
+			if (value.status !== "rejected" || value.rejectionProvenance !== STEER_PRE_SEND_REJECTION_PROVENANCE)
+				return false;
+		}
 		return value.receiptState === undefined && value.outcome === undefined;
 	}
 	if (kind !== "prompt" && kind !== "skill") return false;

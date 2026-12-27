@@ -22,6 +22,7 @@ import {
 	runGjcGcCommand,
 } from "../src/gjc-runtime/gc-runtime";
 import { SessionIndex } from "../src/sdk/broker/session-index";
+import { ArtifactManager } from "../src/session/artifacts";
 import { listCanonicalBlobs, removeCanonicalBlob } from "../src/session/blob-store";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1661,7 +1662,10 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 			]);
 			expect(disk.surfaces.artifacts.scanned).toBe(7);
 			expect(disk.surfaces.artifacts.scanned_bytes).toBe(payloadBytes);
-			expect(disk.surfaces.artifacts.reclaimable).toBe(7);
+			expect(disk.surfaces.artifacts.reclaimable).toBe(6);
+			expect(reasonById(disk, "artifacts").get("worked-session/.artifact-id-7")).toBe(
+				"keep:artifact_id_high_water_mark",
+			);
 			expect(disk.surfaces.artifacts.reclaimable_bytes).toBe(payloadBytes);
 
 			// The sessions surface still keeps this session, which is why nothing
@@ -1695,13 +1699,59 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 				"reclaimed:unreferenced_by_any_live_session",
 			);
 			expect(reasonById(disk, "artifacts").get("worked-session/.artifact-id-7")).toBe(
-				"reclaimed:unreferenced_by_any_live_session",
+				"keep:artifact_id_high_water_mark",
 			);
 			expect(disk.totals.reclaimed_bytes).toBeGreaterThanOrEqual(payloadBytes);
 
-			expect(await fsp.readdir(directory)).toEqual([]);
+			expect(await fsp.readdir(directory)).toEqual([".artifact-id-7"]);
 			// The transcript itself is user-visible history and is not artifact bytes.
 			expect(await Bun.file(transcript).exists()).toBe(true);
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps the highest numeric claim per surviving transcript for a reopened manager", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			await writeSession(fixture, "repo-a", "first", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "second", { ageDays: 10 });
+			await writeSession(fixture, "repo-a", "newest", { ageDays: 0 });
+			const first = await writeArtifacts(
+				fixture,
+				"repo-a",
+				"first",
+				{
+					".artifact-id-9": "",
+					".artifact-id-10": "",
+					"10.bash.log": "old",
+				},
+				10,
+			);
+			const second = await writeArtifacts(
+				fixture,
+				"repo-a",
+				"second",
+				{
+					".artifact-id-0": "",
+					"20.bash.log": "claimless",
+				},
+				10,
+			);
+
+			const dry = requireDisk(await runDisk(fixture, ["--disk", "--json"]));
+			const disk = requireDisk(await runDisk(fixture, ["--disk", "--prune", "--json"]));
+			for (const report of [dry, disk]) {
+				const reasons = reasonById(report, "artifacts");
+				expect(reasons.get("first/.artifact-id-10")).toBe("keep:artifact_id_high_water_mark");
+				expect(reasons.get("second/.artifact-id-0")).toBe("keep:artifact_id_high_water_mark");
+				expect(report.surfaces.artifacts.families).toContainEqual({ family: ".artifact-id-*", count: 3, bytes: 0 });
+			}
+			expect(dry.surfaces.artifacts.reclaimable).toBe(3);
+			expect(disk.surfaces.artifacts.reclaimed).toBe(3);
+			expect(await fsp.readdir(first)).toEqual([".artifact-id-10"]);
+			expect(await fsp.readdir(second)).toEqual([".artifact-id-0"]);
+			expect(await new ArtifactManager(first).save("new", "bash")).toBe("11");
 		} finally {
 			await fsp.rm(fixture.root, { recursive: true, force: true });
 		}
@@ -1721,6 +1771,7 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 			const userData = path.join(outside, "user-data.txt");
 			await Bun.write(userData, "not gc's to delete");
 			await fsp.symlink(userData, path.join(directory, "8.bash.log"));
+			await fsp.symlink(userData, path.join(directory, ".artifact-id-99"));
 			await fsp.mkdir(path.join(directory, "nested"), { recursive: true });
 			await Bun.write(path.join(directory, "nested", "inner.bin"), "keep me");
 
@@ -1729,7 +1780,9 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 
 			expect(reasons.get("worked-session/8.bash.log")).toBe("keep:unverified_entry: symlink");
 			expect(reasons.get("worked-session/nested")).toBe("keep:unverified_entry: not_a_regular_file");
-			for (const name of ["8.bash.log", "nested"]) {
+			expect(reasons.get("worked-session/.artifact-id-99")).toBe("keep:unverified_entry: symlink");
+			expect(reasons.get("worked-session/.artifact-id-7")).toBe("keep:artifact_id_high_water_mark");
+			for (const name of ["8.bash.log", ".artifact-id-99", "nested"]) {
 				const record = disk.surfaces.artifacts.records.find(entry => entry.id === `worked-session/${name}`);
 				expect(record?.withheld).toBe(true);
 				expect(record?.bytes).toBe(0);
@@ -1784,7 +1837,7 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 			);
 			expect((await fsp.readdir(liveDirectory)).sort()).toEqual(Object.keys(payload).sort());
 			expect(disk.surfaces.artifacts.reclaimed_bytes).toBe(payloadBytes);
-			expect(await fsp.readdir(idleDirectory)).toEqual([]);
+			expect(await fsp.readdir(idleDirectory)).toEqual([".artifact-id-7"]);
 		} finally {
 			await fsp.rm(fixture.root, { recursive: true, force: true });
 		}

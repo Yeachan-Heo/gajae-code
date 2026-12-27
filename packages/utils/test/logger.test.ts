@@ -35,3 +35,29 @@ describe("logger transport suppression", () => {
 		expect(`${stdout}${stderr}`).toContain("visible-log-record");
 	});
 });
+
+describe("scoped log sink", () => {
+	it("routes in-scope records to the per-call sink instead of configured transports", async () => {
+		const records: logger.LogRecord[] = [];
+		const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		const stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		logger.setTransports({ console: true });
+
+		await logger.withLogSink(
+			record => records.push(record),
+			async () => {
+				logger.warn("scoped-warning", { value: 1 });
+				await Bun.sleep(0);
+				logger.error("scoped-async-error");
+			},
+		);
+		await Bun.sleep(50);
+
+		expect(records).toEqual([
+			{ level: "warn", message: "scoped-warning", context: { value: 1 } },
+			{ level: "error", message: "scoped-async-error", context: undefined },
+		]);
+		expect(stdoutWrite).not.toHaveBeenCalled();
+		expect(stderrWrite).not.toHaveBeenCalled();
+	});
+});

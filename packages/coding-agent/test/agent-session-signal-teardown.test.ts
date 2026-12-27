@@ -4,12 +4,12 @@ import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import * as contextManager from "@gajae-code/coding-agent/eval/js/context-manager";
+import * as evalCleanup from "@gajae-code/coding-agent/eval/owner-cleanup";
 import * as pyExecutor from "@gajae-code/coding-agent/eval/py/executor";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import * as tabSupervisor from "@gajae-code/coding-agent/tools/browser/tab-supervisor";
+import * as browserCleanup from "@gajae-code/coding-agent/tools/browser/owner-cleanup";
 import { TempDir } from "@gajae-code/utils";
 
 const disposeOwnedPythonKernels = pyExecutor.disposeKernelSessionsByOwner;
@@ -38,9 +38,9 @@ describe("AgentSession.disposeChildSubprocesses (#698 signal teardown)", () => {
 		sessionManager = SessionManager.inMemory();
 		session = new AgentSession({ agent, sessionManager, settings: Settings.isolated(), modelRegistry });
 
-		releaseTabs = vi.spyOn(tabSupervisor, "releaseTabsForOwner").mockResolvedValue(0);
-		disposeKernels = vi.spyOn(pyExecutor, "disposeKernelSessionsByOwner").mockResolvedValue(undefined);
-		disposeVms = vi.spyOn(contextManager, "disposeVmContextsByOwner").mockResolvedValue(undefined);
+		releaseTabs = vi.spyOn(browserCleanup, "releaseTabsForOwnerIfLoaded").mockResolvedValue(0);
+		disposeKernels = vi.spyOn(evalCleanup, "disposeKernelSessionsByOwnerIfLoaded").mockResolvedValue(undefined);
+		disposeVms = vi.spyOn(evalCleanup, "disposeVmContextsByOwnerIfLoaded").mockResolvedValue(undefined);
 	});
 
 	afterEach(async () => {

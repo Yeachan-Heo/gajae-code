@@ -5,7 +5,7 @@ import * as path from "node:path";
 import telegramDaemonGenerationManifest from "./telegram-daemon-generation-manifest.json" with { type: "json" };
 import { BATCH_OVERHEAD_MINUTES, batchTaskShards, describeTasks, estimateTaskCost, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, matrixBatchIdentity, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, runCommandWithTimeout, taskTimeoutMinutes, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type TaskMatrixEntry, type WorkspacePackage } from "./ci-dev-affected";
 import fc from "fast-check";
-import { enumerateTestFiles } from "./run-bun-test-files";
+import { enumerateTestFiles, selectShard } from "./run-bun-test-files";
 import {
 	runSdkProductionHostIsolated,
 	sdkProductionHostIsolatedSuites,
@@ -2156,6 +2156,18 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 			keys,
 		)).toEqual([]);
 	});
+	test("complete coding-agent shards cover only tests actually included by the harness", async () => {
+		const changed = "packages/coding-agent/test/sdk-session-view-controls.test.ts";
+		const excluded = "packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts";
+		const other = "packages/tui/test/bottom-pinned-layout.test.ts";
+		const files = await enumerateTestFiles("packages/coding-agent");
+		expect(files).toContain(changed);
+		expect(files).not.toContain(excluded);
+		const total = Number(Bun.env.CI_CODING_AGENT_TEST_SHARDS ?? 8);
+		const keys = Array.from({ length: total }, (_, i) => `test:@gajae-code/coding-agent:shard-${i + 1}-of-${total}`);
+		expect(omittedPackageTestPaths([changed, excluded, other], keys)).toEqual([excluded, other]);
+		expect(omittedPackageTestPaths([changed], keys.slice(1))).toEqual([changed]);
+	});
 	test("a missing package test and a source file stay off the focused-task contract", async () => {
 		const missing = "packages/ai/test/not-a-real-selection-gap.test.ts";
 		const source = "packages/ai/src/providers/openai-responses-shared.ts";
@@ -2296,6 +2308,47 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(keys).toContain("test:packages/coding-agent/test/agent-session-before-agent-start-attribution.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/agent-session-promotion-identity.test.ts");
 		expect(keys).toContain("test:packages/coding-agent/test/agent-session-terminal-abort-chain.test.ts");
+	});
+	test("session regressions select startup credential handoff and awaited-job host suites independently and together", async () => {
+		const sdkSession = "packages/coding-agent/src/sdk/session.ts";
+		const agentSession = "packages/coding-agent/src/session/agent-session.ts";
+		const startupFile = "packages/coding-agent/test/startup-credential-pin-handoff.test.ts";
+		const awaitedFile = "packages/coding-agent/test/awaited-jobs-held-host.test.ts";
+		const startupTest = `test:${startupFile}`;
+		const awaitedTest = `test:${awaitedFile}`;
+		const sdkKeys = (await targeted([sdkSession])).map(task => task.key);
+		expect(sdkKeys.filter(key => key === startupTest)).toHaveLength(1);
+		expect(sdkKeys).toContain("test:packages/coding-agent/test/sdk-mcp-discovery.test.ts");
+		expect(sdkKeys).not.toContain("test:@gajae-code/coding-agent");
+		expect(sdkKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
+		const agentKeys = (await targeted([agentSession])).map(task => task.key);
+		expect(agentKeys.filter(key => key === awaitedTest)).toHaveLength(1);
+		expect(agentKeys).toContain("test:packages/coding-agent/test/agent-session-concurrent.test.ts");
+		expect(agentKeys).not.toContain("test:@gajae-code/coding-agent");
+		expect(agentKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
+		const combinedKeys = (await targeted([sdkSession, agentSession])).map(task => task.key);
+		expect(combinedKeys.filter(key => key === startupTest)).toHaveLength(1);
+		expect(combinedKeys.filter(key => key === awaitedTest)).toHaveLength(1);
+		expect(combinedKeys).toHaveLength(new Set(combinedKeys).size);
+		expect(new Set(combinedKeys)).toEqual(new Set([...sdkKeys, ...agentKeys]));
+		expect(combinedKeys).not.toContain("test:@gajae-code/coding-agent");
+		expect(combinedKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"))).toEqual([]);
+		const fullShardKeys = (await targeted(["tsconfig.json", sdkSession, agentSession])).map(task => task.key);
+		const fullShardTaskKeys = fullShardKeys.filter(key => key.startsWith("test:@gajae-code/coding-agent:shard-"));
+		expect(fullShardTaskKeys).toHaveLength(8);
+		const shardFiles = await enumerateTestFiles("packages/coding-agent");
+		for (const file of [startupFile, awaitedFile]) {
+			const coveringShards = Array.from({ length: 8 }, (_, index) => index + 1).filter(shard =>
+				selectShard(shardFiles, { index: shard, total: 8 }).includes(file),
+			);
+			expect(coveringShards).toHaveLength(1);
+			expect(fullShardTaskKeys).toContain(`test:@gajae-code/coding-agent:shard-${coveringShards[0]}-of-8`);
+		}
+		expect(fullShardKeys).not.toContain(startupTest);
+		expect(fullShardKeys).not.toContain(awaitedTest);
+		expect(fullShardKeys.filter(key => key.startsWith("test:packages/coding-agent/"))).toEqual([
+			"test:packages/coding-agent/test/tools/bash-master-owner-session-id.test.ts",
+		]);
 	});
 	test("agent lifecycle source changes select force-abort and managed-attempt regressions", async () => {
 		const keys = ((await targeted(["packages/agent/src/agent.ts"]))).map(task => task.key);
@@ -3061,13 +3114,19 @@ describe("generated JSON schema sync selection", () => {
 			expect(task).toBeDefined();
 			expect(task?.command).toEqual(CHECK_SCHEMAS);
 			expect(task?.cwd).toBeUndefined();
+			const described = (await describeTasks(tasks)).find(entry => entry.key === "check-schemas");
+			expect(described?.native).toBe(true);
 		}
+		const targeted = await planTargetedTasks(["schemas/config.schema.json"], schemaPackages, []);
+		expect(targeted.some(candidate => candidate.key === "native-linux-x64")).toBe(true);
 	});
 
 	test("changing the settings schema alone selects the sync check in both planners", async () => {
 		for (const tasks of await plans([SETTINGS_SCHEMA])) {
 			expect(tasks.find(candidate => candidate.key === "check-schemas")?.command).toEqual(CHECK_SCHEMAS);
 		}
+		const targeted = await planTargetedTasks([SETTINGS_SCHEMA], schemaPackages, []);
+		expect(targeted.some(candidate => candidate.key === "native-linux-x64")).toBe(true);
 	});
 
 	test("an unrelated path never selects the sync check", async () => {

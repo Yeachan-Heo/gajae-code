@@ -8,7 +8,11 @@ import {
 	verifyOwnerOnlyPathSecurityExpected,
 } from "@gajae-code/natives";
 import { isEnoent, postmortem } from "@gajae-code/utils";
-import { ownedTempRootTemplate, resolveTempRoot } from "../../gjc-runtime/owned-temp-root";
+import {
+	assertOwnerProtectedPosixTempParent,
+	ownedTempRootTemplate,
+	resolveTempRoot,
+} from "../../gjc-runtime/owned-temp-root";
 
 // Canonical scope for in-process pi packages. Plugins published against any of
 // the aliased scopes below (mariozechner's original publish, earendil-works'
@@ -384,36 +388,6 @@ async function releaseMirrorRoot(root: PrivateMirrorRoot): Promise<boolean> {
 }
 
 /**
- * Resolve the temp root and require every POSIX ancestor to be owner-protected against
- * cross-user replacement: owned by root or the current user, and group/other-writable
- * ancestors must carry the sticky bit (as `/tmp` does). A shared non-sticky parent would let
- * another user rename the unpredictable mirror root and substitute their own directory.
- */
-async function assertSafePosixTempParent(tempRoot: string): Promise<string> {
-	const canonical = await fs.realpath(tempRoot);
-	const uid = typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
-	let current = canonical;
-	while (true) {
-		const stat = await fs.lstat(current, { bigint: true });
-		if (!stat.isDirectory() || stat.isSymbolicLink()) {
-			throw new Error("Legacy extension mirror temp parent is not a directory");
-		}
-		if (uid !== undefined && stat.uid !== 0n && stat.uid !== uid) {
-			throw new Error("Legacy extension mirror temp parent is not owner-protected");
-		}
-		const writable = (stat.mode & 0o022n) !== 0n;
-		const sticky = (stat.mode & 0o1000n) !== 0n;
-		if (writable && !sticky) {
-			throw new Error("Legacy extension mirror temp parent is not owner-protected");
-		}
-		const parent = path.dirname(current);
-		if (parent === current) break;
-		current = parent;
-	}
-	return canonical;
-}
-
-/**
  * Register the authoritative rewritten source snapshot for one verified mirror root.
  * The shared dispatcher below serves every active root from this removable registry, so each
  * extension load does not register another permanent Bun plugin callback.
@@ -476,7 +450,9 @@ function installMirrorModuleDispatcher(): void {
 async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 	const configuredTempRoot = resolveTempRoot(process.env);
 	const tempRoot =
-		process.platform === "win32" ? configuredTempRoot : await assertSafePosixTempParent(configuredTempRoot);
+		process.platform === "win32"
+			? configuredTempRoot
+			: await assertOwnerProtectedPosixTempParent(configuredTempRoot, "Legacy extension mirror");
 	const rootPath = await fs.mkdtemp(ownedTempRootTemplate(tempRoot, "legacy_pi_mirrors"));
 	try {
 		if (process.platform === "win32") {

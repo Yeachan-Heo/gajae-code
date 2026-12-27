@@ -38,6 +38,8 @@ pub mod doctor_link;
 
 pub mod edit;
 pub mod fd;
+#[cfg(unix)]
+pub(crate) mod file_acl;
 pub mod file_lock;
 pub mod fs_cache;
 pub mod glob;
@@ -66,6 +68,8 @@ pub mod prof;
 pub mod ps;
 pub mod pty;
 pub mod recovery_fs;
+pub mod registry_verify;
+pub mod resident_cache;
 pub mod shell;
 pub mod summary;
 pub mod task;
@@ -285,7 +289,7 @@ mod runtime_tests {
 /// MUST stay in sync with `VERSION_SENTINEL_EXPORT` in
 /// `packages/natives/native/index.js` (which derives the name from
 /// `package.json#version`).
-#[napi(js_name = "__piNativesV0_23_0")]
+#[napi(js_name = "__piNativesV0_24_1")]
 pub const fn pi_natives_version_sentinel() {}
 
 /// Publish-result wire-contract sentinel.
@@ -300,6 +304,14 @@ pub const fn pi_natives_publish_outcome_sentinel() {}
 /// API.
 #[napi(js_name = "__piNativesTwoPassPruneV1")]
 pub const fn pi_natives_two_pass_prune_sentinel() {}
+
+/// Confined filesystem capability sentinel.
+///
+/// The loader and embedder require this sentinel so a same-version artifact
+/// whose confined writes publish without the exclusive or exchange rename
+/// fails closed.
+#[napi(js_name = "__piNativesConfinedFsV1")]
+pub const fn pi_natives_confined_fs_sentinel() {}
 
 /// Returns the operating system's canonical path for the running executable.
 /// Unlike argv, this is not supplied by the process caller.

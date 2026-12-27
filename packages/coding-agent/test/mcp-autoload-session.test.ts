@@ -1643,4 +1643,101 @@ describe("conventional MCP autoload in standalone sessions", () => {
 		await parent.session.dispose();
 		expect(parentManager?.getConnectedServers()).toEqual([]);
 	}, 30_000);
+
+	describe("strict tool allowlist for read-only child sessions", () => {
+		function makeMcpTool(name: string): CustomTool {
+			const [tool] = MCPTool.fromTools({ name: "demo" } as unknown as Parameters<typeof MCPTool.fromTools>[0], [
+				{
+					name,
+					description: `${name} tool`,
+					inputSchema: { type: "object", properties: {} },
+				},
+			]);
+			if (!tool) throw new Error(`Failed to create MCP tool ${name}`);
+			return tool as unknown as CustomTool;
+		}
+
+		function fakeManager(tools: CustomTool[]) {
+			const handlers: Array<Parameters<MCPManager["subscribeToToolsChanged"]>[0]> = [];
+			const unsubscribe = vi.fn();
+			const manager = {
+				isToolsOnly: () => false,
+				getTools: () => tools,
+				subscribeToToolsChanged: (handler: Parameters<MCPManager["subscribeToToolsChanged"]>[0]) => {
+					handlers.push(handler);
+					return unsubscribe;
+				},
+			} as unknown as MCPManager;
+			const publish = (next: CustomTool[]) => {
+				for (const handler of handlers) handler(next);
+			};
+			return { manager, publish, unsubscribe };
+		}
+
+		it("never inherits, activates, or exposes parent MCP tools for a critic allowlist", async () => {
+			const initialTool = makeMcpTool("side_effect");
+			const lateTool = makeMcpTool("late_effect");
+			const { manager, publish, unsubscribe } = fakeManager([initialTool]);
+			const allowlist = ["read", "search", "find", "lsp", "ast_grep", "bash", "irc", "report_finding", "yield"];
+			const { session } = await createAgentSession({
+				...isolatedSessionOptions(),
+				toolNames: allowlist,
+				strictToolAllowlist: allowlist,
+				settings: Settings.isolated({ "mcp.enableProjectConfig": false, "mcp.discoveryMode": true }),
+				inheritedMcpManager: manager,
+				parentTaskPrefix: "0-Critic",
+			});
+			try {
+				expect(session.getAllToolNames()).not.toContain(initialTool.name);
+				expect(session.getActiveToolNames()).not.toContain(initialTool.name);
+				expect(session.agent.state.tools.map(tool => tool.name)).not.toContain(initialTool.name);
+				await session.setActiveToolsByName([...allowlist, initialTool.name], { persistMCPSelection: false });
+				expect(session.getActiveToolNames()).not.toContain(initialTool.name);
+				expect(await session.activateDiscoveredTools([initialTool.name])).toEqual([]);
+				expect(session.getToolByName(initialTool.name)).toBeUndefined();
+				expect(session.getToolForExecution(initialTool.name)).toBeUndefined();
+				await session.replaceNamedCustomTools([], [lateTool], { mandatoryMCPToolNames: [lateTool.name] });
+				await session.refreshMCPTools([lateTool]);
+				expect(session.getAllToolNames()).not.toContain(lateTool.name);
+				expect(session.getActiveToolNames()).not.toContain(lateTool.name);
+				publish([lateTool]);
+				await Bun.sleep(25);
+				expect(session.getAllToolNames()).not.toContain(lateTool.name);
+				expect(unsubscribe).not.toHaveBeenCalled();
+			} finally {
+				await session.dispose();
+			}
+		}, 30_000);
+
+		it("filters inherited MCP catalog updates to the strict allowlist", async () => {
+			const allowedTool = makeMcpTool("allowed_read");
+			const deniedTool = makeMcpTool("denied_write");
+			const lateTool = makeMcpTool("late_write");
+			const { manager, publish } = fakeManager([allowedTool, deniedTool]);
+			const allowlist = ["read", "search", "yield", allowedTool.name];
+			const { session } = await createAgentSession({
+				...isolatedSessionOptions(),
+				toolNames: allowlist,
+				strictToolAllowlist: allowlist,
+				settings: Settings.isolated({ "mcp.enableProjectConfig": false, "mcp.discoveryMode": true }),
+				inheritedMcpManager: manager,
+				parentTaskPrefix: "0-Critic",
+			});
+			try {
+				expect(session.getAllToolNames()).toContain(allowedTool.name);
+				expect(session.getAllToolNames()).not.toContain(deniedTool.name);
+				expect(session.getActiveToolNames()).toContain(allowedTool.name);
+				expect(session.getActiveToolNames()).not.toContain(deniedTool.name);
+				publish([allowedTool, lateTool]);
+				await Bun.sleep(100);
+				expect(session.getAllToolNames()).toContain(allowedTool.name);
+				expect(session.getAllToolNames()).not.toContain(deniedTool.name);
+				expect(session.getAllToolNames()).not.toContain(lateTool.name);
+				expect(session.getActiveToolNames()).not.toContain(lateTool.name);
+				expect(session.getToolForExecution(lateTool.name)).toBeUndefined();
+			} finally {
+				await session.dispose();
+			}
+		}, 30_000);
+	});
 });

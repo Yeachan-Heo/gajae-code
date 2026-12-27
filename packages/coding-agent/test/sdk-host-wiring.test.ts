@@ -8014,6 +8014,7 @@ test("SDK host abort-and-prompt replay whose steer record retention evicts befor
 		createdAt: at,
 		acceptedAt: at,
 		status: "rejected" as const,
+		rejectionProvenance: "pre_send_refusal_v1" as const,
 		settledAt: at,
 		error: { code: "turn_not_active", message: "The expected run is not active." },
 	});
@@ -11178,6 +11179,23 @@ test("SDK endpoint applies typed skill, plan, goal, and config controls with obs
 		error: {
 			code: "invalid_input",
 			message: "config.patch rejects invalid settings: noSuchSetting (Setting is not recognized by this version.)",
+		},
+	});
+	expect(
+		await request("legacy-fallback-tails-error", {
+			type: "control_request",
+			id: "legacy-fallback-tails-error",
+			operation: "config.patch",
+			input: { patch: { legacyFallbackTails: { default: ["fixture/tail"] } } },
+		}),
+	).toEqual({
+		type: "control_response",
+		id: "legacy-fallback-tails-error",
+		ok: false,
+		error: {
+			code: "invalid_input",
+			message:
+				"config.patch rejects invalid settings: legacyFallbackTails (Legacy fallback-tail provenance is internal to settings migration and cannot be patched generically.)",
 		},
 	});
 	for (const [index, patch] of [

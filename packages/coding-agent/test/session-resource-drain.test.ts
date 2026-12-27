@@ -6,7 +6,8 @@ import { getBundledModel } from "@gajae-code/ai";
 import { Settings } from "../src/config/settings";
 import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import type { ExtensionFactory, LoadExtensionsResult } from "../src/extensibility/extensions/types";
-import { createAgentSession } from "../src/sdk";
+import { AgentRegistry } from "../src/registry/agent-registry";
+import { type CreateAgentSessionOptions, createAgentSession } from "../src/sdk";
 import { SessionDisposalIncompleteError } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
@@ -91,6 +92,35 @@ async function createSessionWithExtension(
 		session,
 		state: () => ({ cleanupRan, extensionResourcesReleased }),
 	};
+}
+
+async function createOwnedSession(overrides: Partial<CreateAgentSessionOptions> = {}) {
+	const { agentDir, cwd } = await workspace();
+	const agentRegistry = new AgentRegistry();
+	const agentId = overrides.agentId ?? "owned-session";
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir,
+		agentId,
+		agentRegistry,
+		model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+		sessionManager: SessionManager.inMemory(cwd),
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		loadGjcPlugins: false,
+		skills: [],
+		rules: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		skipPythonPreflight: true,
+		...overrides,
+	});
+	cleanups.push(async () => {
+		await session.dispose().catch(() => {});
+	});
+	return { session, agentId, agentRegistry, agentDir, cwd };
 }
 
 async function isStillPending(promise: Promise<unknown>): Promise<boolean> {
@@ -729,4 +759,145 @@ test("signal teardown starts transition cleanup accepted after an in-flight newS
 		"transition.b.end",
 		"registry.dispose",
 	]);
+});
+
+test("normal dispose unregisters the agent and closes owned resources once", async () => {
+	const { session, agentId, agentRegistry } = await createOwnedSession();
+	const disposeRegistry = vi.spyOn(session.modelRegistry, "dispose");
+	const closeAuthStorage = vi.spyOn(session.modelRegistry.authStorage, "close");
+	const closeSettings = vi.spyOn(session.settings, "close");
+	expect(agentRegistry.get(agentId)?.session).toBe(session);
+
+	await session.dispose();
+	await session.dispose();
+
+	expect(agentRegistry.get(agentId)).toBeUndefined();
+	expect(disposeRegistry).toHaveBeenCalledTimes(1);
+	expect(closeAuthStorage).toHaveBeenCalledTimes(1);
+	expect(closeSettings).toHaveBeenCalledTimes(1);
+});
+
+test("owned resources close only after a running tool cleanup settles", async () => {
+	const { session, agentId, agentRegistry } = await createOwnedSession();
+	const cleanupEntered = Promise.withResolvers<void>();
+	const releaseCleanup = Promise.withResolvers<void>();
+	const disposeRegistry = vi.spyOn(session.modelRegistry, "dispose");
+	const closeAuthStorage = vi.spyOn(session.modelRegistry.authStorage, "close");
+	const closeSettings = vi.spyOn(session.settings, "close");
+	session.setDisposeTimeoutForTests(10);
+	session.registerToolSessionCleanup(async () => {
+		cleanupEntered.resolve();
+		await releaseCleanup.promise;
+	});
+	try {
+		const disposing = session.dispose();
+		await expect(disposing).rejects.toBeInstanceOf(SessionDisposalIncompleteError);
+		await cleanupEntered.promise;
+		expect(agentRegistry.get(agentId)).toBeUndefined();
+		expect(disposeRegistry).not.toHaveBeenCalled();
+		expect(closeAuthStorage).not.toHaveBeenCalled();
+		expect(closeSettings).not.toHaveBeenCalled();
+
+		releaseCleanup.resolve();
+		await session.awaitDisposeCompletion();
+		expect(disposeRegistry).toHaveBeenCalledTimes(1);
+		expect(closeAuthStorage).toHaveBeenCalledTimes(1);
+		expect(closeSettings).toHaveBeenCalledTimes(1);
+	} finally {
+		releaseCleanup.resolve();
+		await session.awaitDisposeCompletion().catch(() => {});
+	}
+});
+
+test("createAgentSession cleans up a constructed session when startup fails afterwards", async () => {
+	const { agentDir, cwd } = await workspace();
+	const agentRegistry = new AgentRegistry();
+	const startupFailure = new Error("memory startup boom");
+	let startupSession: { isDisposed: boolean } | undefined;
+	let peekCount = 0;
+	type MemoryBackendService = NonNullable<CreateAgentSessionOptions["runtimeServices"]>["memoryBackend"];
+	const memoryBackend = {
+		prewarm: async () => {},
+		status: () => ({ state: "ready" as const }),
+		peek: () => {
+			peekCount += 1;
+			if (peekCount === 1) return undefined;
+			return {
+				start: async ({ session }: { session: { isDisposed: boolean } }) => {
+					startupSession = session;
+					throw startupFailure;
+				},
+			};
+		},
+	} as unknown as MemoryBackendService;
+	const closeSettings = vi.spyOn(Settings.prototype, "close");
+	const closeAuthStorage = vi.spyOn(AuthStorage.prototype, "close");
+
+	await expect(
+		createAgentSession({
+			cwd,
+			agentDir,
+			agentId: "startup-failure",
+			agentRegistry,
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			sessionManager: SessionManager.inMemory(cwd),
+			runtimeServices: { memoryBackend },
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			loadGjcPlugins: false,
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			skipPythonPreflight: true,
+		}),
+	).rejects.toBe(startupFailure);
+
+	expect(startupSession?.isDisposed).toBe(true);
+	expect(agentRegistry.get("startup-failure")).toBeUndefined();
+	expect(closeSettings).toHaveBeenCalledTimes(1);
+	expect(closeAuthStorage).toHaveBeenCalledTimes(1);
+});
+
+test("dispose leaves a replacement registration intact after ownership is lost", async () => {
+	const { session, agentId, agentRegistry } = await createOwnedSession({ agentId: "replaced-after-attach" });
+	expect(agentRegistry.get(agentId)?.session).toBe(session);
+	const replacement = agentRegistry.register({
+		id: agentId,
+		displayName: "replacement",
+		kind: "main",
+		session: null,
+	});
+
+	await session.dispose();
+
+	expect(agentRegistry.get(agentId)).toBe(replacement);
+	expect(replacement.session).toBeNull();
+});
+
+test("an owned resource cleanup failure still runs the remaining cleanup steps", async () => {
+	const { session, agentId, agentRegistry } = await createOwnedSession({ agentId: "cleanup-error" });
+	const registryFailure = new Error("registry dispose failed");
+	const disposeRegistry = vi.spyOn(session.modelRegistry, "dispose").mockRejectedValue(registryFailure);
+	const closeAuthStorage = vi.spyOn(session.modelRegistry.authStorage, "close");
+	const closeSettings = vi.spyOn(session.settings, "close");
+
+	const disposeError = await session.dispose().catch((error: unknown) => error);
+
+	expect(disposeError).toBeInstanceOf(AggregateError);
+	const stepErrors = (disposeError as AggregateError).errors;
+	expect(stepErrors).toHaveLength(1);
+	expect(stepErrors[0]).toBeInstanceOf(AggregateError);
+	expect((stepErrors[0] as AggregateError).message).toBe("Post-tool session cleanup failed.");
+	const postToolErrors = (stepErrors[0] as AggregateError).errors;
+	expect(postToolErrors).toHaveLength(1);
+	expect(postToolErrors[0]).toBeInstanceOf(AggregateError);
+	expect((postToolErrors[0] as AggregateError).message).toContain("SDK disposal cleanup failed.");
+	expect((postToolErrors[0] as AggregateError).errors).toEqual([registryFailure]);
+	expect(disposeRegistry).toHaveBeenCalledTimes(1);
+	expect(closeAuthStorage).toHaveBeenCalledTimes(1);
+	expect(closeSettings).toHaveBeenCalledTimes(1);
+	expect(agentRegistry.get(agentId)).toBeUndefined();
 });

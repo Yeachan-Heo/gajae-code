@@ -150,6 +150,12 @@ export class YieldQueue {
 		return this.#builtEntries.get(message)?.kind === kind;
 	}
 
+	isBuiltFromAwaitedResult(message: AgentMessage): boolean {
+		const built = this.#builtEntries.get(message);
+		const matches = this.#options.isAwaitedResult;
+		return built?.kind === "async-result" && !!matches && built.entries.every(matches);
+	}
+
 	/** A run or failure handler now owns the batch, so a purge cannot take it back. */
 	acceptIdleBatch(messages: AgentMessage[]): void {
 		this.#pendingIdleBatches.delete(messages);
@@ -450,8 +456,7 @@ export class YieldQueue {
 			survivors.push(entry);
 		}
 		if (survivors.length === 0) return null;
-		// Build one message per ownership-origin group (when the dispatcher
-		// declares a groupKey) so a later owned-scope drop of one group never
+		// Split awaited results even without a dispatcher groupKey, so a drop of one group never
 		// suppresses another group's entries. Groups are partitioned into
 		// CONTIGUOUS origin runs (preserving the queued FIFO chronology): with
 		// entries A1, B1, A2, a map grouping every A together would deliver A2
@@ -459,14 +464,17 @@ export class YieldQueue {
 		// (review thread P2).
 		const groups: unknown[][] = [];
 		let currentGroupKey: string | undefined;
+		let currentAwaited = false;
 		for (const entry of survivors) {
 			const key = dispatcher.groupKey ? dispatcher.groupKey(entry) : "default";
+			const awaited = kind === "async-result" && !!this.#options.isAwaitedResult?.(entry);
 			const last = groups[groups.length - 1];
-			if (last !== undefined && currentGroupKey === key) {
+			if (last !== undefined && currentGroupKey === key && currentAwaited === awaited) {
 				last.push(entry);
 			} else {
 				groups.push([entry]);
 				currentGroupKey = key;
+				currentAwaited = awaited;
 			}
 		}
 		const messages: AgentMessage[] = [];

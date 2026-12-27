@@ -155,15 +155,19 @@ async function loadConfig(agentDir: string, kind: ChatDaemonKind): Promise<ChatD
 const DISABLED_READS_BEFORE_RETIRE = 2;
 
 /**
- * True only when the current config definitely disables this provider:
- * `notifications.enabled: false`, the provider switched off, or a missing
- * config file (the same results that keep a new owner from starting). Read or
- * validation errors (half-written file, incomplete or quarantined provider) are
- * indeterminate and keep the owner serving.
+ * True only when the current config definitely disables this provider or
+ * assigns it a different durable owner identity (credentials, destination, or
+ * Slack actor authorization). A missing/disabled config means this owner is
+ * retired just like the operator stop path; an identity change means a
+ * successor configuration is authoritative and this owner must not keep
+ * serving with its captured actor authorizer. Read or validation errors
+ * (half-written file, incomplete or quarantined provider) are indeterminate
+ * and keep the owner serving.
  */
-async function configDisablesProvider(agentDir: string, kind: ChatDaemonKind): Promise<boolean> {
+async function configRetiresOwner(agentDir: string, kind: ChatDaemonKind, identity: string): Promise<boolean> {
 	try {
-		return (await loadConfig(agentDir, kind)) === undefined;
+		const current = await loadConfig(agentDir, kind);
+		return current === undefined || current.identity !== identity;
 	} catch {
 		return false;
 	}
@@ -254,13 +258,13 @@ export async function runChatDaemonInternal(
 			return;
 		}
 		await runtime.start();
-		let disabledReads = 0;
-		const retireIfDisabled = async (): Promise<void> => {
-			if (!(await configDisablesProvider(agentDir, kind))) {
-				disabledReads = 0;
+		let staleReads = 0;
+		const retireIfStale = async (): Promise<void> => {
+			if (!(await configRetiresOwner(agentDir, kind, config.identity))) {
+				staleReads = 0;
 				return;
 			}
-			if (++disabledReads < DISABLED_READS_BEFORE_RETIRE || stopping) return;
+			if (++staleReads < DISABLED_READS_BEFORE_RETIRE || stopping) return;
 			// Same orderly path as an operator stop: stop the transport, let the
 			// serve loop exit, and release ownership as stopped in `finally`.
 			stopping = true;
@@ -271,7 +275,7 @@ export async function runChatDaemonInternal(
 			return (async () => {
 				try {
 					if (!(await renewHeartbeat())) await terminateForLostOwnership();
-					else await retireIfDisabled();
+					else await retireIfStale();
 				} catch (error) {
 					terminalError ??= error;
 					stopping = true;

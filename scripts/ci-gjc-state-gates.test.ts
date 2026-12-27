@@ -39,11 +39,12 @@ async function commit(dir: string): Promise<string> {
 	return (await $`git rev-parse HEAD`.cwd(dir).quiet()).stdout.toString().trim();
 }
 
-async function emitRelevance(dir: string, base: string) {
+async function emitRelevance(dir: string, base: string, extraEnv: Record<string, string> = {}) {
 	const output = path.join(dir, "github-output");
+	await fs.rm(output, { force: true });
 	const result = Bun.spawn([process.execPath, path.join(dir, "scripts/ci-gjc-state-gates.ts"), "--emit-relevance"], {
 		cwd: dir,
-		env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_SHA: base, GITHUB_EVENT_BEFORE: "", GITHUB_OUTPUT: output },
+		env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_SHA: base, GITHUB_EVENT_BEFORE: "", GITHUB_OUTPUT: output, ...extraEnv },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -169,6 +170,30 @@ describe("GJC state gate relevance", () => {
 		expect(result.output).toBe("relevant=false\n");
 	});
 
+	test("includes the target-to-head diff union on criss-cross histories", async () => {
+		const dir = await fixture();
+		const statePath = "packages/coding-agent/src/gjc-runtime/state-runtime.ts";
+		await Bun.write(path.join(dir, statePath), "base\n");
+		const base = await commit(dir);
+		await $`git checkout -q -b lower ${base}`.cwd(dir).quiet();
+		await Bun.write(path.join(dir, statePath), "lower\n");
+		const lowerTip = await commit(dir);
+		await $`git checkout -q -b head ${base}`.cwd(dir).quiet();
+		await Bun.write(path.join(dir, statePath), "side\n");
+		await Bun.write(path.join(dir, "packages/unrelated/src/index.ts"), "side\n");
+		const sideTip = await commit(dir);
+		await $`git merge -q --no-commit --no-ff ${lowerTip}`.cwd(dir).quiet().nothrow();
+		// Resolve back to the side base's content so sideTip..head omits the state file.
+		await Bun.write(path.join(dir, statePath), "side\n");
+		await Bun.write(path.join(dir, "docs/guide.md"), "documentation only\n");
+		await commit(dir);
+		const withoutTarget = await emitRelevance(dir, sideTip);
+		expect(withoutTarget.output).toBe("relevant=false\n");
+		const withTarget = await emitRelevance(dir, sideTip, { CI_DEV_TARGET_BASE_SHA: lowerTip });
+		expect(withTarget.exitCode).toBe(0);
+		expect(withTarget.output).toBe("relevant=true\n");
+	});
+
 	test("diff preserves removed relevant paths and newline filenames", async () => {
 		const dir = await fixture();
 		const old = "packages/coding-agent/src/old.ts";
@@ -190,6 +215,7 @@ interface WorkflowJob {
 	if?: string;
 	needs?: string[];
 	outputs?: Record<string, string>;
+	env?: Record<string, string>;
 	steps: { name?: string; id?: string; uses?: string; run?: string; with?: Record<string, unknown> }[];
 }
 
@@ -210,10 +236,11 @@ describe("GJC state gate workflow dependency contract", () => {
 		expect(relevance.steps.filter(step => step.uses).map(step => step.uses?.split("@")[0])).toEqual(["actions/checkout", "oven-sh/setup-bun"]);
 		expect(relevance.steps.at(-1)?.id).toBe("relevance");
 		for (const name of ["gjc-state-gates-matrix"]) {
-			expect(jobs[name].needs).toContain("gjc-state-gates-relevance");
+				expect(jobs[name].needs).toContain("gjc-state-gates-relevance");
 			expect(jobs[name].if).toBe("${{ needs.gjc-state-gates-relevance.result == 'success' && needs.gjc-state-gates-relevance.outputs.relevant == 'true' }}");
 		}
 		for (const name of ["gjc-state-gates-relevance", "gjc-state-gates-matrix"]) {
+			expect(jobs[name].env?.CI_DEV_TARGET_BASE_SHA).toBe("${{ github.event.pull_request.base.sha }}");
 			expect(jobs[name].steps.find(step => step.uses?.startsWith("actions/checkout@"))?.with?.ref).toBe("${{ github.event.pull_request.head.sha || github.sha }}");
 		}
 		const aggregate = jobs["gjc-state-gates"];

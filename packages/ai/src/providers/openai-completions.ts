@@ -352,7 +352,7 @@ type OpenAICompletionsParams = Omit<OpenAI.Chat.Completions.ChatCompletionCreate
 	enable_thinking?: boolean;
 	chat_template_kwargs?: { enable_thinking: boolean };
 	reasoning?: { effort?: string } | { enabled: false };
-	reasoning_effort?: OpenAICompletionsOptions["reasoning"];
+	reasoning_effort?: OpenAICompletionsOptions["reasoning"] | "none";
 	provider?: OpenAICompat["openRouterRouting"];
 	providerOptions?: { gateway?: { only?: string[]; order?: string[] } };
 };
@@ -2426,7 +2426,7 @@ function buildParams(
 	const messages = convertMessages(model, context, compat);
 	maybeAddOpenRouterAnthropicCacheControl(model, messages);
 	const supportsReasoningParams =
-		model.provider !== "github-copilot" &&
+		(model.provider !== "github-copilot" || model.compat?.supportsReasoningEffort === true) &&
 		!isGroqCompoundReasoningUnsupported(model) &&
 		modelSupportsReasoningControl(model, resolvedBaseUrl);
 
@@ -2562,7 +2562,9 @@ function buildParams(
 		delete params.tool_choice;
 	}
 
-	if (supportsReasoningParams && getMiniMaxThinkingMode(model, resolvedBaseUrl) === "toggle") {
+	if (supportsReasoningParams && model.provider === "github-copilot" && options?.disableReasoning) {
+		if (model.thinking?.supportsOff) params.reasoning_effort = "none";
+	} else if (supportsReasoningParams && getMiniMaxThinkingMode(model, resolvedBaseUrl) === "toggle") {
 		// MiniMax-M3 accepts an on/off switch, not reasoning_effort. Omitting
 		// the switch preserves the OpenAI-compatible endpoint's default (on).
 		if (options?.disableReasoning) params.thinking = { type: "disabled" };
@@ -2606,7 +2608,7 @@ function buildParams(
 		compat.supportsReasoningEffort
 	) {
 		// OpenAI-style reasoning_effort
-		if (model.provider === "opencode-go" && model.id === "kimi-k3.1-pro") {
+		if (model.provider === "github-copilot" || (model.provider === "opencode-go" && model.id === "kimi-k3.1-pro")) {
 			requireSupportedEffort(model, options.reasoning as Effort);
 		}
 		params.reasoning_effort = mapReasoningEffort(options.reasoning, compat.reasoningEffortMap) as StandardEffort;

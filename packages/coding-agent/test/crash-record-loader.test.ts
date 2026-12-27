@@ -168,6 +168,17 @@ describe("parseCrashRecords", () => {
 		]);
 	});
 
+	it("recovers a base-produced v3 record whose diagnostic literally contains an auth marker", () => {
+		const fingerprint = "5aa0c36cc6b2f50f11a3d15491de9010";
+		const text =
+			`2026-08-11T12:00:00.000Z pid=4242 [Uncaught Exception] Error: Bearer «redacted-auth»\n` +
+			`${formatCrashRecordMarker(fingerprint, 3, "4123456789abcdef")}\n\n`;
+
+		const records = parseRecoverableCrashRecords(text);
+		expect(records.map(record => [record.fingerprint, record.fpv])).toEqual([[fingerprint, 3]]);
+		expect(records[0]?.messageClass).toBe("Bearer «redacted-auth»");
+	});
+
 	it("accepts a bound record with a serialized object payload after its stack", () => {
 		const valid = boundRecord("0123456789abcdef", "bound crash", "    at frame (packages/coding-agent/src/x.ts:1:1)");
 		const withPayload = valid.text.replace(
