@@ -1,13 +1,11 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import { pathIdentityKey, postmortem } from "@gajae-code/utils";
+import { pathIdentityKey } from "@gajae-code/utils";
 import { releaseSettingsScope } from "../capability";
-import { isSessionCredentialPinBlocking } from "../config/model-profile-activation";
 import { createRegistrySelectorIndex, ModelRegistry, registrySelectorResolvesToModel } from "../config/model-registry";
 import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { Settings } from "../config/settings";
-import { validateSettingPatch } from "../config/settings-schema";
 import { loadSlashCommands } from "../extensibility/slash-commands";
 import { initializeLocalRoot } from "../internal-urls";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../modes/runtime-init";
@@ -137,15 +135,6 @@ export function getEmbeddedPromptRevision(
 	return result ? { ...result } : undefined;
 }
 
-/** Credential-aware local catalog, including session-pin failures. */
-export function getEmbeddedAvailableModels(session: CreateAgentSessionResult["session"]) {
-	return session
-		.getAvailableModels()
-		.filter(
-			model => !isSessionCredentialPinBlocking(session.modelRegistry, model.provider, session.credentialSessionId),
-		);
-}
-
 export interface EmbeddedAgentSessionOptions
 	extends Omit<CreateAgentSessionOptions, "sessionManager" | "settings" | "modelRegistry" | "agentRegistry"> {
 	cwd: string;
@@ -187,11 +176,6 @@ function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | un
 	readonly surface: SessionOwnerSurface;
 } {
 	return { surface: owner?.surface ?? sessionOwnerSurface() };
-}
-
-/** Public validation without exposing mutable schema definitions or granting write authority. */
-export function validateEmbeddedConfigPatch(patch: Record<string, unknown>): Array<{ path: string; detail: string }> {
-	return validateSettingPatch(patch);
 }
 
 /** Admit either an explicit local writer or the canonical verified managed/shared-session writer. */
@@ -778,9 +762,4 @@ export async function deleteEmbeddedSession(
 		return;
 	}
 	await new FileSessionStorage().deleteSessionArtifacts(file);
-}
-
-/** Process-entrypoint cleanup, run by the shared postmortem handler that owns signal exit status. */
-export function registerEmbeddedProcessCleanup(name: string, cleanup: () => Promise<void>): () => void {
-	return postmortem.register(name, cleanup);
 }

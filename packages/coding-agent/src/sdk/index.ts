@@ -39,7 +39,6 @@ export {
 	resolveSessionOwnership,
 	type SessionOwnershipDecision,
 } from "../session/internal/session-claim-set";
-export { operatorErrorMessage } from "../session/operator-error-message";
 export { findSessionOwnershipError, isTranscriptBusy } from "../session/passing-refusal";
 export {
 	checkSessionHandover,
@@ -63,7 +62,11 @@ export {
 	SessionOwnershipError,
 	type SessionOwnerUnknownReason,
 	sessionOwnerHolderPhrase,
-	/** Where an embedding shows the once-per-process notice that claims could not lock (design §2.7). */
+	/**
+	 * Where an embedding shows the once-per-process notice that claims could not lock (design §2.7).
+	 * Best-effort and non-blocking: a synchronous exception or a returned promise rejection is neither
+	 * propagated nor logged, and existing `void` callbacks keep working.
+	 */
 	setSessionOwnershipNoticeSink,
 } from "../session/session-ownership";
 export { SessionDeleteVerificationError } from "../session/session-storage";
@@ -86,6 +89,7 @@ export type {
 	ExternalPermissionResponseInput,
 } from "./host/external-permissions";
 export { sdkEndpointAttachedClients } from "./host/websocket-transport";
+export * from "./host-utilities";
 export * from "./image-input";
 export * from "./job-observation";
 export * as lifecycle from "./lifecycle";
