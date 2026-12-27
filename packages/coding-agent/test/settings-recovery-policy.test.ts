@@ -51,6 +51,32 @@ test("publishes once without creating an absent project settings directory", asy
 	expect(syncFs.existsSync(`${dir}.lock`)).toBe(false);
 });
 
+test.skipIf(process.platform === "win32")(
+	"locks a writable shared checkout without trusting a foreign settings directory",
+	async () => {
+		const dir = path.dirname(projectPath);
+		await fs.rmdir(dir);
+		const uid = (await fs.stat(path.dirname(dir))).uid;
+		const getuid = spyOn(process, "getuid").mockReturnValue(uid + 1);
+		const published: string[][] = [];
+		try {
+			await recover((_, models) => {
+				expect(syncFs.existsSync(`${dir}.lock`)).toBe(true);
+				expect(syncFs.existsSync(dir)).toBe(false);
+				published.push(models);
+			});
+			expect(syncFs.existsSync(`${dir}.lock`)).toBe(false);
+			await fs.mkdir(dir);
+			await expect(recover((_, models) => published.push(models))).rejects.toThrow(
+				"Cannot verify the project configuration directory",
+			);
+			expect(published).toEqual([[]]);
+		} finally {
+			getuid.mockRestore();
+		}
+	},
+);
+
 test("refuses an absent snapshot when a writer creates the project directory before lock acquisition", async () => {
 	const dir = path.dirname(projectPath);
 	await fs.rmdir(dir);

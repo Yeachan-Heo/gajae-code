@@ -1255,10 +1255,11 @@ export class Settings implements NotificationSettingsReader {
 			if (
 				directoryEntry ||
 				directoryPath !== path.join(cwd, ".gjc") ||
-				projectTarget !== path.join(directoryPath, "config.yml") ||
-				!(await this.#projectConfigDirIsUsable(cwd))
+				projectTarget !== path.join(directoryPath, "config.yml")
 			)
 				throw new Error("Cannot verify the absent project configuration directory during recovery");
+			// A shared checkout need not belong to us. Pin its identity and require
+			// successful lock creation; ownership checks apply to an existing .gjc.
 			const expectedParent = fs.lstatSync(cwd, { bigint: true });
 			await enqueueAtomicYamlOperation(projectTarget, async target => {
 				if (target !== projectTarget) throw new Error("Project settings redirected during recovery");
