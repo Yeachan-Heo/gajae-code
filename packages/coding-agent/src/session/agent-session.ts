@@ -505,7 +505,11 @@ import {
 	humanCancellationHoldsGoal,
 	inlineGoalCancellationEvidenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
-import { cancelUltragoalRun, registerUltragoalHumanStopSession } from "../gjc-runtime/ultragoal-human-stop-service";
+import {
+	cancelUltragoalRun,
+	humanGoalStopAbortHost,
+	registerUltragoalHumanStopSession,
+} from "../gjc-runtime/ultragoal-human-stop-service";
 import {
 	hasUnfinishedUltragoalState,
 	isUltragoalRunHeld,
@@ -4987,7 +4991,6 @@ export class AgentSession {
 	#goalModeState: GoalModeState | undefined;
 	#workflowGateEmitter: WorkflowGateEmitter | undefined;
 	#goalRuntime: GoalRuntime;
-	#humanGoalStopAbort: ((key: string) => Promise<unknown>) | undefined;
 	#humanGoalStopGeneration = 0;
 	#humanStoppedGoalSessions = new Map<string, HumanGoalStopRecord>();
 	#humanGoalStopRetries = new Map<string, HumanGoalStopRecord>();
@@ -19508,6 +19511,12 @@ export class AgentSession {
 			preflightSignal,
 		);
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+		// A persisted human stop survives restart; a stopped transcript tail must
+		// not resume the abandoned run on startup continuation or audit replay.
+		if ((await this.#goalSessionHeld()) || (await this.#goalContinuationHeld())) {
+			throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
+		}
+		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		const inFlightPrompt = this.#beginInFlight();
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
@@ -19970,10 +19979,6 @@ export class AgentSession {
 		return this.#sdkPlanModeHandler(on);
 	}
 
-	registerHumanGoalStopAbort(abort: (key: string) => Promise<unknown>): void {
-		this.#humanGoalStopAbort = abort;
-	}
-
 	async #inlineGoalHeld(goalId: string): Promise<boolean> {
 		const { sessionManager } = this;
 		return inlineGoalCancellationEvidenceExists(sessionManager.getCwd(), sessionManager.getSessionId(), goalId);
@@ -20225,7 +20230,7 @@ export class AgentSession {
 		};
 		this.#humanGoalStopGeneration++;
 		this.#deferredAutoContinueDuringTransition = undefined;
-		const abortOwned = this.#humanGoalStopAbort;
+		const abortOwned = humanGoalStopAbortHost(this);
 		const generation = this.#promptGeneration;
 		const stopTurnLineageIdHash = this.#turnLineageIdHash;
 		const stopTurnAttemptEpoch = this.getTerminalTurnEpoch();
@@ -20303,6 +20308,10 @@ export class AgentSession {
 			// path; terminalAbort then returns no_store before aborting any work.
 			if (isNoStoreTerminalAbortResult(result)) return finishLocally();
 			if (!abortStopped(result)) return finishLocally(result);
+			// A hosted stopped result is trusted only when the session's own foreground
+			// state confirms the captured turn ended. A replaceable or broken host
+			// callback must not report a confirmed stop while the prompt still runs.
+			if (this.agent.state.isStreaming || this.activePromptHandle !== undefined) return finishLocally();
 			// Hosted success can settle only the active attempt. Settle every
 			// remaining goal-owned registration (including earlier attempts) and
 			// any surviving active-attempt job before accepting stopped.

@@ -4380,4 +4380,16 @@ describe("git apply mutation guard", () => {
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
 		}
 	});
+
+	it("exempts dry-run clean after directory changes outside planning", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of ["cd src && git clean -nd", "cd src && git clean --dry-run -fdx"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of ["cd src && git clean -fd", "cd src && git clean -n --no-dry-run -f"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
 });

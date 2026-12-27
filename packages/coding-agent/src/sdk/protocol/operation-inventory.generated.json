@@ -5061,17 +5061,6 @@
 		]
 	},
 	{
-		"sourceId": "agent_session:registerHumanGoalStopAbort",
-		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
-		"sourceKind": "agent_session",
-		"decision": "exclude",
-		"rationale": "internal host-owned terminal-abort binding for human goal stop; never exposed through ExtensionContext",
-		"exclusionMetadata": {
-			"adapterMappings": "not_applicable",
-			"testIds": "not_applicable"
-		}
-	},
-	{
 		"sourceId": "agent_session:isGoalRunCancelled",
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",

@@ -4294,7 +4294,6 @@ async function collectPatchApplicationWrites(
 			if (action === "list" || action === "show") continue;
 		}
 		if (subcommand !== "clean" && !GIT_MUTATING_SUBCOMMANDS.has(subcommand ?? "")) continue;
-		targets.explicitMutation = true;
 		let dryRun = false;
 		let endOfOptions = false;
 		let expectsExclude = false;
@@ -4331,7 +4330,8 @@ async function collectPatchApplicationWrites(
 			}
 			pathspecs.push(word);
 		}
-		if (dryRun) continue;
+		if (subcommand === "clean" && dryRun) continue;
+		targets.explicitMutation = true;
 		// A worktree override or a subcommand whose pathspecs we cannot model
 		// fails closed: the real target can no longer be established.
 		if (worktreeOverride || subcommand !== "clean") {

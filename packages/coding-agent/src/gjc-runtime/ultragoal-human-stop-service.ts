@@ -34,6 +34,25 @@ export function registerUltragoalHumanStopSession(session: AgentSession): void {
 	authorizedHumanStopSessions.add(session);
 }
 
+type HumanGoalStopAbortHandler = (key: string) => Promise<unknown>;
+
+/**
+ * Sessions whose owning SDK host bound a terminal-abort handler for confirmed
+ * human goal stops. Kept outside the public AgentSession surface so a consumer
+ * sharing an in-process session cannot replace the host's abort behavior.
+ */
+const humanGoalStopAbortHosts = new WeakMap<AgentSession, HumanGoalStopAbortHandler>();
+
+/** @internal Bind the owning host's terminal-abort handler for human goal stops. */
+export function registerHumanGoalStopAbortHost(session: AgentSession, abort: HumanGoalStopAbortHandler): void {
+	humanGoalStopAbortHosts.set(session, abort);
+}
+
+/** @internal Resolve the host-bound terminal-abort handler, if one is registered. */
+export function humanGoalStopAbortHost(session: AgentSession): HumanGoalStopAbortHandler | undefined {
+	return humanGoalStopAbortHosts.get(session);
+}
+
 /** Called only by the owning session's human-stop service, never a CLI mutation verb. */
 export async function cancelUltragoalRun(
 	session: AgentSession,

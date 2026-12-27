@@ -23,7 +23,7 @@ import {
 	isUltragoalRunHeld,
 } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
-import { cancelUltragoalRun } from "../src/gjc-runtime/ultragoal-human-stop-service";
+import { cancelUltragoalRun, registerHumanGoalStopAbortHost } from "../src/gjc-runtime/ultragoal-human-stop-service";
 import * as ultragoalRuntime from "../src/gjc-runtime/ultragoal-runtime";
 import {
 	createUltragoalPlan,
@@ -188,7 +188,7 @@ async function harness(
 			ownedWork: proof.status === "settled" ? "stopped" : "uncertain",
 		};
 	};
-	if (hosted) session.registerHumanGoalStopAbort(abortHosted);
+	if (hosted) registerHumanGoalStopAbortHost(session, abortHosted);
 	let confirm: boolean | Promise<boolean> = true;
 	let confirmations = 0;
 	const confirmMessages: string[] = [];
@@ -451,7 +451,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const saved = h.session.getGoalModeState()!;
 		const marker = inlineGoalCancellationPath(h.manager.getCwd(), h.manager.getSessionId(), saved.goal.id);
 		let fencedAtAbort = false;
-		h.session.registerHumanGoalStopAbort(async () => {
+		registerHumanGoalStopAbortHost(h.session, async () => {
 			fencedAtAbort = fsSync.existsSync(marker);
 			return { turn: "no_active_turn" };
 		});
@@ -488,7 +488,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			const saved = h.session.getGoalModeState()!;
 			const marker = inlineGoalCancellationPath(cwd, sessionId, saved.goal.id);
 			let fencedAtAbort = false;
-			h.session.registerHumanGoalStopAbort(async () => {
+			registerHumanGoalStopAbortHost(h.session, async () => {
 				// Abort dispatches at the shared run-fence commit; the goal-scoped
 				// markers are secondary cleanup after terminal abort is on its way.
 				fencedAtAbort = fsSync.existsSync(humanCancellationPath(cwd, sessionId));
@@ -957,7 +957,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const h = await harness();
 		const prompt = h.session.prompt("Execute the durable plan");
 		await h.started.promise;
-		h.session.registerHumanGoalStopAbort(async () => ({
+		registerHumanGoalStopAbortHost(h.session, async () => ({
 			ok: true,
 			selection: "owned",
 			turn: "no_store",
@@ -1127,7 +1127,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		};
 		// Live owned work the registered abort cannot prove stopped.
 		registerOwnedRegistration(key, { isJobTerminal: () => false });
-		h.session.registerHumanGoalStopAbort(async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
 		try {
 			await h.drop();
 			// The documented boundary is a new session: a turn that would overlap the
@@ -1417,7 +1417,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		// An ordinary user goal with no Ultragoal state takes the inline branch, and a
 		// hosted terminal abort that cannot prove its owned work stopped must still fence
 		// a later root turn instead of admitting it beside the surviving work.
-		h.session.registerHumanGoalStopAbort(async () => ({ turn: "no_active_turn", ownedWork: "uncertain" }));
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "no_active_turn", ownedWork: "uncertain" }));
 		// A live endpoint-owned registration is what the admission re-settlement consults:
 		// without the latch the inline stop admits this turn beside the registered work.
 		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
@@ -1473,7 +1473,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		const h = await harness();
 		const prompt = h.session.prompt("Execute despite host failure");
 		await h.started.promise;
-		h.session.registerHumanGoalStopAbort(async () => {
+		registerHumanGoalStopAbortHost(h.session, async () => {
 			throw new Error("host unavailable");
 		});
 		await h.drop();
@@ -1485,13 +1485,30 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");
 	});
 
+	test("a hosted stopped result without foreground settlement falls back to the local abort", async () => {
+		const h = await harness();
+		const prompt = h.session.prompt("Execute with an unsettled hosted abort");
+		await h.started.promise;
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "stopped", ownedWork: "stopped" }));
+		const result = await h.stop();
+		expect(result).toMatchObject({
+			cancelled: true,
+			execution: { turn: "stopped", ownedWork: "stopped" },
+		});
+		expect(h.aborts()).toBe(0);
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.activePromptHandle).toBeUndefined();
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		await prompt;
+	});
+
 	test("force drop still aborts the local turn after a delayed hosted-abort rejection", async () => {
 		const h = await harness();
 		const prompt = h.session.prompt("Execute despite delayed host failure");
 		await h.started.promise;
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		h.session.registerHumanGoalStopAbort(async () => {
+		registerHumanGoalStopAbortHost(h.session, async () => {
 			entered.resolve();
 			await release.promise;
 			throw new Error("host unavailable");
@@ -1522,7 +1539,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		await h.started.promise;
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		h.session.registerHumanGoalStopAbort(async () => {
+		registerHumanGoalStopAbortHost(h.session, async () => {
 			entered.resolve();
 			await release.promise;
 			return { turn: "uncertain", ownedWork: "uncertain" };
@@ -2627,6 +2644,28 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("continuePersistedHistory refuses a stopped transcript after durable cancellation", async () => {
+		const h = await harness();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const user = { role: "user", content: "Resume the stopped work", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		const continueSpy = vi.spyOn(agent, "continue");
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(continueSpy).not.toHaveBeenCalled();
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	test("reloading stale inline state preserves the goal without repairing a human row or continuing", async () => {
 		const h = await harness();
 		const saved = h.session.getGoalModeState()!;
@@ -2752,6 +2791,14 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(Object.hasOwn(ultragoalRuntime, "cancelUltragoalRun")).toBe(false);
 	});
 
+	test("session does not expose a replaceable public abort-handler setter", async () => {
+		const h = await harness("steer", false, false);
+		expect(Object.hasOwn(h.session, "registerHumanGoalStopAbort")).toBe(false);
+		expect(
+			(h.session as unknown as { registerHumanGoalStopAbort?: unknown }).registerHumanGoalStopAbort,
+		).toBeUndefined();
+	});
+
 	test("package exports block private cancellation and host-evidence modules", async () => {
 		const pkg = (await Bun.file(path.join(import.meta.dir, "..", "package.json")).json()) as {
 			exports?: Record<string, unknown>;
@@ -2804,7 +2851,7 @@ describe("human-authoritative Ultragoal stop", () => {
 	test("durable cancellation is committed before terminal abort can terminate the process", async () => {
 		const h = await harness();
 		let cancelledAtAbort: boolean | undefined;
-		h.session.registerHumanGoalStopAbort(async () => {
+		registerHumanGoalStopAbortHost(h.session, async () => {
 			cancelledAtAbort = (await readUltragoalPlan(h.root.path(), h.manager.getSessionId()))?.stopHeld === true;
 			return { turn: "stopped", ownedWork: "stopped" };
 		});
@@ -2814,7 +2861,7 @@ describe("human-authoritative Ultragoal stop", () => {
 
 	test("unproven abort reports uncertainty while retaining durable cancellation", async () => {
 		const h = await harness();
-		h.session.registerHumanGoalStopAbort?.(async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
 		await h.drop();
 		expect(h.warnings.join("\n")).toContain("termination is uncertain");
 		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");

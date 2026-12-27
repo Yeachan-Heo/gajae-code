@@ -166,6 +166,7 @@ import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../e
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
+import { registerHumanGoalStopAbortHost } from "../gjc-runtime/ultragoal-human-stop-service";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
 import { initializeLocalRoot, LocalProtocolHandler, type LocalProtocolOptions } from "../internal-urls";
@@ -5449,7 +5450,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							terminalAbortSeams: {
 								registerHumanGoalStopAbort: abort => {
 									if (!session) throw new Error("Human stop session is not initialized.");
-									session.registerHumanGoalStopAbort(abort);
+									registerHumanGoalStopAbortHost(session, abort);
 								},
 								getTerminalRunOwnerForEvent: event => {
 									if (!session) throw new Error("Terminal owner session is not initialized.");
@@ -5546,7 +5547,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							terminalAbortSeams: {
 								registerHumanGoalStopAbort: abort => {
 									if (!session) throw new Error("Human stop session is not initialized.");
-									session.registerHumanGoalStopAbort(abort);
+									registerHumanGoalStopAbortHost(session, abort);
 								},
 								getReconciliationStore: () => {
 									const sessionId = sessionManager.getSessionId();
