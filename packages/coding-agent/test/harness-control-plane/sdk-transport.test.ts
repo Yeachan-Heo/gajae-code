@@ -152,6 +152,70 @@ describe("SDK harness prompt acceptance", () => {
 		await expect(sdk.waitForAgentStart(1, 5)).resolves.toBeNull();
 	});
 
+	it("does not share a start with an overlapping submission and releases the guard after errors", async () => {
+		responses = validResponses();
+		let emit!: (frame: Record<string, unknown>) => void;
+		let calls = 0;
+		const sent = Promise.withResolvers<void>();
+		const ack = Promise.withResolvers<void>();
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+			control: async () => {
+				calls++;
+				if (calls === 1) {
+					sent.resolve();
+					await ack.promise;
+				} else if (calls === 2) throw new Error("control failed");
+				else if (calls === 4) emit(event("agent_start"));
+				return responses.control;
+			},
+		});
+		const first = singleFlightAccept(sdk, "first", 100);
+		await sent.promise;
+		try {
+			await expect(singleFlightAccept(sdk, "overlap", 100)).resolves.toMatchObject({
+				accepted: false,
+				commandId: null,
+				reason: "pre-state-not-idle",
+			});
+			expect(calls).toBe(1);
+		} finally {
+			emit(event("agent_start"));
+			ack.resolve();
+		}
+		await expect(first).resolves.toMatchObject({ accepted: true, agentStartCursor: 1 });
+		await expect(singleFlightAccept(sdk, "error", 100)).rejects.toThrow("control failed");
+		await expect(singleFlightAccept(sdk, "timeout", 5)).resolves.toMatchObject({
+			reason: "no-agent-start-within-timeout",
+		});
+		await expect(singleFlightAccept(sdk, "retry", 100)).resolves.toMatchObject({
+			accepted: true,
+			agentStartCursor: 2,
+		});
+	});
+
+	it("ignores a live start explicitly attributed to another command", async () => {
+		responses = validResponses();
+		let emit!: (frame: Record<string, unknown>) => void;
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+			control: async () => {
+				emit({ ...event("agent_start"), commandId: "another-command" });
+				return responses.control;
+			},
+		});
+		await expect(singleFlightAccept(sdk, "hello", 5)).resolves.toMatchObject({
+			accepted: false,
+			agentStartCursor: null,
+		});
+	});
+
 	it("requires a fresh live start, not replay, a previous start, or completion alone", async () => {
 		responses = validResponses();
 		responses.replay = {

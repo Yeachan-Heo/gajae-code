@@ -20,7 +20,7 @@ export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
 	sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }>;
 	eventCursor(): number;
-	waitForAgentStart(afterCursor: number, timeoutMs: number): Promise<{ cursor: number } | null>;
+	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<{ cursor: number } | null>;
 	/**
 	 * Await every transport-owned cleanup step. close() MUST NOT call public
 	 * RuntimeOwner.stop(), which would circularly await this close and hang. A transport
@@ -44,51 +44,61 @@ export interface AcceptanceResult {
 	preSubmitState: SessionStateSnapshot;
 }
 
+// Both direct submit and operate use this entry point. Reserve the transport
+// before polling idle state so one live start cannot acknowledge two prompts.
+const accepting = new WeakSet<HarnessSessionTransport>();
+
 export async function singleFlightAccept(
 	transport: HarnessSessionTransport,
 	prompt: string,
 	timeoutMs: number,
 ): Promise<AcceptanceResult> {
-	const pre = await transport.getState();
-	const preSubmitCursor = transport.eventCursor();
-	if (pre.isStreaming || pre.steeringQueueDepth > 0 || pre.followupQueueDepth > 0) {
+	const busy = accepting.has(transport);
+	if (!busy) accepting.add(transport);
+	try {
+		const pre = await transport.getState();
+		const preSubmitCursor = transport.eventCursor();
+		if (busy || pre.isStreaming || pre.steeringQueueDepth > 0 || pre.followupQueueDepth > 0) {
+			return {
+				accepted: false,
+				reason: "pre-state-not-idle",
+				commandId: null,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
+		const { commandId, ack } = await transport.sendPrompt(prompt);
+		if (!ack) {
+			return {
+				accepted: false,
+				reason: "no-ack",
+				commandId,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
+		const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs, commandId);
+		if (!started) {
+			return {
+				accepted: false,
+				reason: "no-agent-start-within-timeout",
+				commandId,
+				preSubmitCursor,
+				agentStartCursor: null,
+				preSubmitState: pre,
+			};
+		}
 		return {
-			accepted: false,
-			reason: "pre-state-not-idle",
-			commandId: null,
-			preSubmitCursor,
-			agentStartCursor: null,
-			preSubmitState: pre,
-		};
-	}
-	const { commandId, ack } = await transport.sendPrompt(prompt);
-	if (!ack) {
-		return {
-			accepted: false,
-			reason: "no-ack",
+			accepted: true,
+			reason: "protocol-ack-single-flight",
 			commandId,
 			preSubmitCursor,
-			agentStartCursor: null,
+			agentStartCursor: started.cursor,
 			preSubmitState: pre,
 		};
+	} finally {
+		if (!busy) accepting.delete(transport);
 	}
-	const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs);
-	if (!started) {
-		return {
-			accepted: false,
-			reason: "no-agent-start-within-timeout",
-			commandId,
-			preSubmitCursor,
-			agentStartCursor: null,
-			preSubmitState: pre,
-		};
-	}
-	return {
-		accepted: true,
-		reason: "protocol-ack-single-flight",
-		commandId,
-		preSubmitCursor,
-		agentStartCursor: started.cursor,
-		preSubmitState: pre,
-	};
 }

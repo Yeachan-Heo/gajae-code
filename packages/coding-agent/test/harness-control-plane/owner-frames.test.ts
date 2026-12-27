@@ -171,35 +171,39 @@ describe("owner frame -> observability", () => {
 		expect(obs.lifecycle).toBe("finalizing");
 	});
 
-	it("keeps finalizing when agent_end is persisted before the prompt ACK", async () => {
-		const transport = new FrameTransport();
-		let startCursor: number | null = null;
-		transport.sendPrompt = async () => {
-			transport.emit({ type: "agent_start" });
-			startCursor = transport.eventCursor();
-			transport.emit({ type: "agent_end" });
-			const events = await waitForEventKind("rpc_agent_completed");
-			expect(events.map(event => event.kind)).toContain("rpc_agent_completed");
-			return { commandId: "c", ack: true };
-		};
-		transport.waitForAgentStart = async () => (startCursor === null ? null : { cursor: startCursor });
-		owner = new RuntimeOwner({ root, sessionId: SID, transport });
-		const info = await owner.start();
-		const res = (await callEndpoint(info.socketPath, {
-			verb: "submit",
-			input: { prompt: "quick turn" },
-		})) as PrimitiveResponse;
+	for (const timing of ["queued", "persisted"]) {
+		it(`keeps finalizing when agent_end is ${timing} before the prompt ACK`, async () => {
+			const transport = new FrameTransport();
+			let startCursor: number | null = null;
+			transport.sendPrompt = async () => {
+				transport.emit({ type: "agent_start" });
+				startCursor = transport.eventCursor();
+				transport.emit({ type: "agent_end" });
+				if (timing === "persisted") {
+					const events = await waitForEventKind("rpc_agent_completed");
+					expect(events.map(event => event.kind)).toContain("rpc_agent_completed");
+				}
+				return { commandId: "c", ack: true };
+			};
+			transport.waitForAgentStart = async () => (startCursor === null ? null : { cursor: startCursor });
+			owner = new RuntimeOwner({ root, sessionId: SID, transport });
+			const info = await owner.start();
+			const res = (await callEndpoint(info.socketPath, {
+				verb: "submit",
+				input: { prompt: "quick turn" },
+			})) as PrimitiveResponse;
 
-		expect(res.evidence.accepted).toBe(true);
-		expect(res.evidence.agentStartCursor).toBe(startCursor);
-		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
-		expect(res.state.lifecycle).toBe("finalizing");
-		expect(res.nextAllowedActions).toContainEqual({
-			verb: "submit",
-			available: false,
-			reason: "lifecycle-not-idle:finalizing",
+			expect(res.evidence.accepted).toBe(true);
+			expect(res.evidence.agentStartCursor).toBe(startCursor);
+			expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+			expect(res.state.lifecycle).toBe("finalizing");
+			expect(res.nextAllowedActions).toContainEqual({
+				verb: "submit",
+				available: false,
+				reason: "lifecycle-not-idle:finalizing",
+			});
 		});
-	});
+	}
 
 	it("maps real partial/error tool frames without persisting raw args or output", async () => {
 		const transport = new FrameTransport();

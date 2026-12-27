@@ -232,7 +232,7 @@ export async function createSdkSessionTransport(
 		throw error;
 	}
 	let cursor = 0;
-	let lastLiveStart: number | undefined;
+	let lastLiveStart: { cursor: number; commandId: unknown } | undefined;
 	let lastFrameAt: string | null = null;
 	let live = true;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
@@ -251,7 +251,7 @@ export async function createSdkSessionTransport(
 			"event_type" in payload &&
 			payload.event_type === "agent_start"
 		) {
-			lastLiveStart = cursor;
+			lastLiveStart = { cursor, commandId: frame.commandId };
 		}
 		for (const listener of frames) listener(normalized);
 	});
@@ -306,11 +306,27 @@ export async function createSdkSessionTransport(
 			};
 		},
 		eventCursor: () => cursor,
-		async waitForAgentStart(afterCursor: number, timeout: number): Promise<{ cursor: number } | null> {
-			if (lastLiveStart !== undefined && lastLiveStart > afterCursor) return { cursor: lastLiveStart };
+		async waitForAgentStart(
+			afterCursor: number,
+			timeout: number,
+			commandId?: string,
+		): Promise<{ cursor: number } | null> {
+			const matchingStart = () => {
+				if (!lastLiveStart || lastLiveStart.cursor <= afterCursor) return null;
+				if (
+					commandId !== undefined &&
+					lastLiveStart.commandId !== undefined &&
+					lastLiveStart.commandId !== commandId
+				)
+					return null;
+				return { cursor: lastLiveStart.cursor };
+			};
+			const early = matchingStart();
+			if (early) return early;
 			const pending = Promise.withResolvers<{ cursor: number } | null>();
 			const listener = (): void => {
-				if (lastLiveStart !== undefined && lastLiveStart > afterCursor) pending.resolve({ cursor: lastLiveStart });
+				const start = matchingStart();
+				if (start) pending.resolve(start);
 			};
 			frames.add(listener);
 			const timer = setTimeout(() => pending.resolve(null), timeout);

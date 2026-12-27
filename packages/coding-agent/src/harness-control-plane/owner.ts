@@ -926,6 +926,7 @@ export class RuntimeOwner {
 
 	async #submit(input: Record<string, unknown>): Promise<PrimitiveResponse> {
 		const prompt = typeof input.prompt === "string" ? input.prompt : "";
+		await this.#framePump;
 		let state = await this.#loadState();
 		if (!prompt) {
 			return this.#response(
@@ -935,7 +936,11 @@ export class RuntimeOwner {
 				"empty-prompt",
 			);
 		}
-		const lifecycleGate = submitUnavailableReason(state.lifecycle, true);
+		const lifecycleGate = submitUnavailableReason(
+			state.lifecycle,
+			true,
+			this.#framePumpFailure === null ? null : "frame-persistence-failed",
+		);
 		if (lifecycleGate) {
 			return this.#response(
 				state,
@@ -946,11 +951,13 @@ export class RuntimeOwner {
 		}
 		const result = await singleFlightAccept(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs);
 		if (result.accepted) {
-			// Completion can already be durable by the time the ACK arrives.
+			// Drain already received frames outside the lifecycle lock: completion
+			// can be queued or durable by the time the ACK arrives.
+			await this.#framePump;
 			state = await this.#withLifecycleMutation(async () => {
 				const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
 				if (!current) throw new Error(`session_not_found:${this.#opts.sessionId}`);
-				if (submitUnavailableReason(current.lifecycle, true)) return current;
+				if (this.#framePumpFailure !== null || submitUnavailableReason(current.lifecycle, true)) return current;
 				current.lifecycle = "observing";
 				current.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 				await writeSessionState(this.#opts.root, current);
@@ -963,7 +970,12 @@ export class RuntimeOwner {
 		} else {
 			await this.#emit("warn", "prompt_not_accepted", { reason: result.reason });
 		}
-		const submitGateReason = result.accepted ? null : result.reason === "pre-state-not-idle" ? "rpc-not-idle" : null;
+		const submitGateReason =
+			this.#framePumpFailure !== null
+				? "frame-persistence-failed"
+				: result.reason === "pre-state-not-idle"
+					? "rpc-not-idle"
+					: null;
 		return this.#response(
 			state,
 			{
