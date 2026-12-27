@@ -1,6 +1,6 @@
-import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "@gajae-code/ai";
 import * as z from "zod/v4";
 import { getBundledModels } from "../../models";
+import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "../../provider-models/openai-compat";
 import type { Model } from "../../types";
 import { fetchDiscovery } from "../loopback-transport";
 

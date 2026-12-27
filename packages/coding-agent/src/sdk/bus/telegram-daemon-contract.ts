@@ -335,8 +335,10 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * connection, replacing owners that only declare a client capability.
  * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
  * Generation 251 carries hosted subsession parent lifecycle and notification authority changes over dev generation 250.
+ * Generation 253 keeps Telegram notification subscriptions attached across slow
+ * frames and lets an idle host re-attach without displacing a live attachment.
  */
-export const DAEMON_GENERATION = 252;
+export const DAEMON_GENERATION = 253;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
