@@ -592,12 +592,109 @@ function Invoke-PostInstallRecovery {
     try { & $ExePath notify recovery | Out-Null } catch {}
 }
 
+function Test-UpdateRecoverySupported {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    return $helpExit -eq 0 -and $help -match "update-recovery"
+}
+
+# Prefer the installed destination runtime, then any other installed runtime,
+# but only when it can restore a daemon stopped by legacy pre-publish retirement.
+function Resolve-PrePublishRecoveryRuntime {
+    param(
+        [string]$InstalledPath
+    )
+    if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath) -and (Test-UpdateRecoverySupported -ExePath $InstalledPath)) {
+        return $InstalledPath
+    }
+    $installed = Resolve-InstalledGjc
+    if ($installed -and (Test-UpdateRecoverySupported -ExePath $installed)) {
+        return $installed
+    }
+    return $null
+}
+
+# Structured daemon_mixed partialResults are authoritative: unconfigured
+# providers are harmless no-ops, while any failed configured provider or
+# unknown shape must fail closed.
+function Test-LegacyDaemonStopOnlyUnconfigured {
+    param(
+        [string]$StopOutput
+    )
+    try {
+        $parsed = $StopOutput | ConvertFrom-Json
+        if ($parsed.schema -ne "gjc.command-error") { return $false }
+        if (-not $parsed.error -or $parsed.error.kind -ne "daemon_mixed") { return $false }
+        $results = @($parsed.error.partialResults)
+        if ($results.Count -eq 0) { return $false }
+        $seen = @{}
+        foreach ($result in $results) {
+            if (-not $result.kind -or $result.action -ne "stop") { return $false }
+            $seen[[string]$result.kind] = $true
+            if ($result.ok -eq $true) { continue }
+            $before = $result.before
+            if ($null -eq $before -or $before.configured -ne $false -or $before.health -ne "not_configured") {
+                return $false
+            }
+            $after = $result.after
+            if ($null -ne $after -and ($after.configured -ne $false -or $after.health -ne "not_configured")) {
+                return $false
+            }
+        }
+        foreach ($kind in "telegram", "discord", "slack") {
+            if (-not $seen.ContainsKey($kind)) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+# A legacy candidate without retire-only performs a raw stop that can exit
+# nonzero only after stopping an earlier configured provider. Without a
+# recovery-capable installed runtime, only an inactive status is safe to stop.
+function Test-LegacyStopSafeWithoutRecovery {
+    param(
+        [string]$ExePath
+    )
+    try {
+        $statusOutput = (& $ExePath daemon status --all --json 2>$null | Out-String)
+        if ($LASTEXITCODE -ne 0) { return $false }
+        $statuses = @($statusOutput | ConvertFrom-Json)
+        if ($statuses.Count -eq 0) { return $false }
+        $seen = @{}
+        foreach ($status in $statuses) {
+            if (-not $status.kind) { return $false }
+            $seen[[string]$status.kind] = $true
+            if ($status.health -ne "not_configured" -and $status.health -ne "stopped") {
+                return $false
+            }
+        }
+        foreach ($kind in "telegram", "discord", "slack") {
+            if (-not $seen.ContainsKey($kind)) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 # Retire daemons with a staged candidate without starting any daemon from that
 # candidate generation. Starting before the candidate is installed and verified
 # would leave a newer daemon behind if replacement verification rolls back.
 function Invoke-PrePublishRetirement {
     param(
-        [string]$ExePath
+        [string]$ExePath,
+        [string]$InstalledPath = ""
     )
     $help = ""
     $helpExit = 1
@@ -612,15 +709,15 @@ function Invoke-PrePublishRetirement {
         if ($LASTEXITCODE -eq 0) { return }
         throw "Pre-publish daemon retirement failed (exit $LASTEXITCODE). Run '$ExePath update update-recovery --retire-only' after resolving the reported problem."
     }
+    $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
+    if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
+        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active."
+    }
     try {
-        $stopOutput = (& $ExePath daemon stop --all --force 2>&1 | Out-String)
+        $stopOutput = (& $ExePath daemon stop --all --force --json 2>&1 | Out-String)
         $stopExit = $LASTEXITCODE
-        if ($stopExit -ne 0) {
-            $lines = @($stopOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
-            $unexpected = @($lines | Where-Object { $_ -notmatch 'notifications are not configured' })
-            if ($lines.Count -eq 0 -or $unexpected.Count -gt 0) {
-                throw "daemon stop exited $stopExit`n$stopOutput"
-            }
+        if ($stopExit -ne 0 -and -not (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $stopOutput)) {
+            throw "daemon stop exited $stopExit`n$stopOutput"
         }
     } catch {
         throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. $($_.Exception.Message)"
@@ -634,14 +731,15 @@ function Invoke-PrePublishRetirementWithRecovery {
         [string]$ExpectedVersion
     )
     try {
-        Invoke-PrePublishRetirement -ExePath $ExePath
+        Invoke-PrePublishRetirement -ExePath $ExePath -InstalledPath $InstalledPath
     } catch {
         $retirementError = $_.Exception.Message
-        if (Test-Path -LiteralPath $InstalledPath) {
+        $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
+        if ($recoveryPath) {
             try {
-                Invoke-PostInstallRecovery -ExePath $InstalledPath -ExpectedVersion $ExpectedVersion -RestoredPrevious
+                Invoke-PostInstallRecovery -ExePath $recoveryPath -ExpectedVersion $ExpectedVersion -RestoredPrevious
             } catch {
-                throw "Pre-publish daemon retirement failed ($retirementError), and post-update daemon recovery failed for the existing install at $InstalledPath ($($_.Exception.Message)). Existing install was not changed."
+                throw "Pre-publish daemon retirement failed ($retirementError), and post-update daemon recovery failed for the existing install at $recoveryPath ($($_.Exception.Message)). Existing install was not changed."
             }
         }
         throw $retirementError
@@ -794,28 +892,14 @@ function Invoke-PreReplaceRecovery {
     # install must not leave the previous installation without notification
     # service and restarting an opt-out-blind daemon is unsafe. The new runtime
     # retires and replaces that daemon during post-install recovery after the
-    # package replacement succeeds. Runtimes whose full recovery honors opt-out
-    # can be stopped now and safely recovered if the Bun install fails.
+    # package replacement succeeds. Runtimes that advertise retire-only persist
+    # durable recovery intent before stopping daemons and never start a daemon
+    # from the soon-to-be-replaced package.
     if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) { return }
-    try {
-        # Stop only: restarting from the old binary could spawn the same
-        # opt-out-blind daemon we are retiring before the package replacement.
-        $stopOutput = (& $existingGjc daemon stop --all --force 2>&1 | Out-String)
-        $stopExit = $LASTEXITCODE
-        if ($stopExit -ne 0) {
-            # Older installed runtimes reject `daemon stop --all` when a provider
-            # is unconfigured, even when no daemon is running. Accept that exact
-            # no-op rejection while still failing closed on any real stop error.
-            $lines = @($stopOutput -split "`r?`n" | Where-Object { $_.Trim().Length -gt 0 })
-            $unexpected = @($lines | Where-Object { $_ -notmatch 'notifications are not configured' })
-            if ($lines.Count -eq 0 -or $unexpected.Count -gt 0) {
-                throw "daemon stop exited $stopExit`n$stopOutput"
-            }
-        }
-    } catch {
-        throw "Pre-install daemon stop failed for $existingGjc. Existing install was not changed. $($_.Exception.Message)"
+    & $existingGjc update update-recovery --retire-only
+    if ($LASTEXITCODE -ne 0) {
+        throw "Pre-install daemon retirement failed for $existingGjc. Existing install was not changed."
     }
-    try { & $existingGjc notify recovery | Out-Null } catch {}
 }
 
 # A failed Bun replacement can leave the pre-replace stop in place. Recover with

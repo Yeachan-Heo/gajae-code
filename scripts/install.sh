@@ -675,11 +675,69 @@ verify_installed_binary() {
     return 0
 }
 
+runtime_supports_update_recovery() {
+    "$1" update --help 2>/dev/null | grep -q "update-recovery"
+}
+
+# Prefer the installed destination runtime, then any other installed runtime,
+# but only when it can restore a daemon stopped by legacy pre-publish retirement.
+resolve_pre_publish_recovery_runtime() {
+    if [ -n "$DEST_PATH" ] && [ -x "$DEST_PATH" ] && runtime_supports_update_recovery "$DEST_PATH"; then
+        printf '%s\n' "$DEST_PATH"
+        return 0
+    fi
+    installed=$(resolve_installed_gjc 2>/dev/null || true)
+    if [ -n "$installed" ] && runtime_supports_update_recovery "$installed"; then
+        printf '%s\n' "$installed"
+        return 0
+    fi
+    return 1
+}
+
+# A legacy candidate without retire-only performs a raw stop that can exit
+# nonzero only after stopping an earlier configured provider. Without a
+# recovery-capable installed runtime, only an inactive status is safe to stop.
+legacy_daemon_status_is_inactive() {
+    dest="$1"
+    status_output=$("$dest" daemon status --all --json 2>/dev/null) || return 1
+    compact=$(printf '%s' "$status_output" | tr -d ' \t\r\n')
+    case "$compact" in
+        "["*"]") ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$compact" | grep -q '"health":"' || return 1
+    remaining=$(printf '%s' "$compact" | sed 's/"health":"not_configured"//g; s/"health":"stopped"//g')
+    if printf '%s' "$remaining" | grep -q '"health":"'; then
+        return 1
+    fi
+    return 0
+}
+
+# Structured daemon_mixed partialResults are authoritative: unconfigured
+# providers are harmless no-ops, while any failed configured provider or
+# unknown shape must fail closed.
+legacy_daemon_stop_only_unconfigured_failures() {
+    compact=$(printf '%s' "$1" | tr -d ' \t\r\n')
+    printf '%s' "$compact" | grep -q '"schema":"gjc.command-error"' || return 1
+    printf '%s' "$compact" | grep -q '"kind":"daemon_mixed"' || return 1
+    printf '%s' "$compact" | grep -q '"partialResults":\[' || return 1
+    for kind in telegram discord slack; do
+        if printf '%s' "$compact" | grep -q "\"kind\":\"${kind}\",\"action\":\"stop\",\"ok\":true"; then
+            continue
+        fi
+        if printf '%s' "$compact" | grep -q "\"kind\":\"${kind}\",\"action\":\"stop\",\"ok\":false,\"before\":{\"kind\":\"${kind}\",\"configured\":false,\"health\":\"not_configured\""; then
+            continue
+        fi
+        return 1
+    done
+    return 0
+}
+
 # A replaced binary must retire an old-generation chat daemon before a resumed
 # session can register with the previous daemon's opt-out-blind router.
 run_post_install_recovery() {
     dest="$1"
-    if "$dest" update --help 2>/dev/null | grep -q "update-recovery"; then
+    if runtime_supports_update_recovery "$dest"; then
         if "$dest" update update-recovery; then
             return 0
         fi
@@ -697,20 +755,34 @@ run_post_install_recovery() {
 # would leave a newer daemon behind if replacement verification rolls back.
 run_pre_publish_retirement() {
     dest="$1"
-    if "$dest" update --help 2>/dev/null | grep -q "retire-only"; then
+    if runtime_supports_optout_recovery "$dest"; then
         if "$dest" update update-recovery --retire-only; then
             return 0
         fi
         return 1
     fi
-    stop_status=0
-    stop_output=$("$dest" daemon stop --all --force 2>&1) || stop_status=$?
-    if [ "$stop_status" -ne 0 ]; then
-        unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
-        configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
-        if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
-            printf '%s\n' "$stop_output" >&2
+    if ! resolve_pre_publish_recovery_runtime >/dev/null 2>&1; then
+        if ! legacy_daemon_status_is_inactive "$dest"; then
+            echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active." >&2
             return 1
+        fi
+    fi
+    stop_status=0
+    stop_output=$("$dest" daemon stop --all --force --json 2>&1) || stop_status=$?
+    if [ "$stop_status" -ne 0 ]; then
+        compact=$(printf '%s' "$stop_output" | tr -d ' \t\r\n')
+        if printf '%s' "$compact" | grep -q '"schema":"gjc.command-error"'; then
+            if ! legacy_daemon_stop_only_unconfigured_failures "$stop_output"; then
+                printf '%s\n' "$stop_output" >&2
+                return 1
+            fi
+        else
+            unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
+            configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
+            if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
+                printf '%s\n' "$stop_output" >&2
+                return 1
+            fi
         fi
     fi
     return 0
@@ -759,20 +831,12 @@ run_pre_replace_recovery() {
     if ! runtime_supports_optout_recovery "$installed"; then
         return 0
     fi
-    stop_status=0
-    stop_output=$("$installed" daemon stop --all --force 2>&1) || stop_status=$?
-    if [ "$stop_status" -ne 0 ]; then
-        # Older installed runtimes reject `daemon stop --all` when a provider is
-        # unconfigured, even when no daemon is running. Accept that exact no-op
-        # rejection while still failing closed on any real stop error.
-        unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
-        configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
-        if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
-            printf '%s\n' "$stop_output" >&2
-            die "Pre-install daemon stop failed for ${installed}. Existing install was not changed."
-        fi
+    # Retire-only persists the durable recovery intent before stopping daemons
+    # and never starts a daemon from the soon-to-be-replaced package. An abrupt
+    # interruption is recovered by startup or the post-install recovery pass.
+    if ! "$installed" update update-recovery --retire-only; then
+        die "Pre-install daemon retirement failed for ${installed}. Existing install was not changed."
     fi
-    "$installed" notify recovery >/dev/null 2>&1 || true
 }
 
 # A failed Bun replacement can leave the pre-replace stop in place. Recover with
@@ -904,8 +968,12 @@ install_binary() {
     # attached to a resumed opted-out session. Retirement only: the verified
     # installed binary runs full recovery only after verification succeeds.
     if ! run_pre_publish_retirement "$DOWNLOAD_TMP"; then
-        if [ -x "$DEST_PATH" ] && ! run_post_install_recovery "$DEST_PATH"; then
-            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed for the existing install at ${DEST_PATH}. Existing install was not changed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+        recovery_runtime=$(resolve_pre_publish_recovery_runtime 2>/dev/null || true)
+        if [ -n "$recovery_runtime" ] && ! run_post_install_recovery "$recovery_runtime"; then
+            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed for the existing install at ${recovery_runtime}. Existing install was not changed. Run '${recovery_runtime} update update-recovery' after resolving the reported problem."
+        fi
+        if [ -n "$recovery_runtime" ]; then
+            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${recovery_runtime} update update-recovery --retire-only' after resolving the reported problem."
         fi
         die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
     fi

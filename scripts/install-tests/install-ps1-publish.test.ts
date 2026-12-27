@@ -282,12 +282,100 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
 			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PrePublishRetirementWithRecovery' }, $true)",
 			"Invoke-Expression $fn.Extent.Text",
-			"function Invoke-PrePublishRetirement { param($ExePath) throw 'Pre-publish daemon retirement failed after stopping telegram' }",
+			"function Invoke-PrePublishRetirement { param($ExePath, $InstalledPath) throw 'Pre-publish daemon retirement failed after stopping telegram' }",
+			"function Resolve-PrePublishRecoveryRuntime { param([string]$InstalledPath) if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath)) { return $InstalledPath } if ($env:GJC_TEST_RESOLVED_RECOVERY) { return $env:GJC_TEST_RESOLVED_RECOVERY } return $null }",
 			"function Invoke-PostInstallRecovery { param($ExePath, $ExpectedVersion, [switch]$RestoredPrevious) Add-Content -LiteralPath $env:GJC_TEST_RECOVERY_LOG -Value \"$ExePath|$ExpectedVersion|$RestoredPrevious\" }",
 			`try { Invoke-PrePublishRetirementWithRecovery -ExePath 'C:\\fake\\candidate.exe' -InstalledPath '${installedPath}' -ExpectedVersion '9.9.9'; 'OK' } catch { 'ERROR: ' + $_.Exception.Message }`,
 		].join("\n");
 		const result = await runPowershell(script, { GJC_TEST_RECOVERY_LOG: recoveryLog });
 		expect(result.stdout).toContain("ERROR: Pre-publish daemon retirement failed after stopping telegram");
 		expect((await Bun.file(recoveryLog).text()).trim()).toBe(`${installedPath}|9.9.9|True`);
+	}, 60_000);
+
+	test("a failed pre-publish retirement recovers a resolved runtime when the destination is absent", async () => {
+		const installDir = await makeDir();
+		const missingPath = path.join(installDir, "gjc.exe");
+		const recoveryLog = path.join(installDir, "recovery.log");
+		const script = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PrePublishRetirementWithRecovery' }, $true)",
+			"Invoke-Expression $fn.Extent.Text",
+			"function Invoke-PrePublishRetirement { param($ExePath, $InstalledPath) throw 'Pre-publish daemon retirement failed after stopping telegram' }",
+			"function Resolve-PrePublishRecoveryRuntime { param([string]$InstalledPath) if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath)) { return $InstalledPath } if ($env:GJC_TEST_RESOLVED_RECOVERY) { return $env:GJC_TEST_RESOLVED_RECOVERY } return $null }",
+			"function Invoke-PostInstallRecovery { param($ExePath, $ExpectedVersion, [switch]$RestoredPrevious) Add-Content -LiteralPath $env:GJC_TEST_RECOVERY_LOG -Value \"$ExePath|$ExpectedVersion|$RestoredPrevious\" }",
+			`try { Invoke-PrePublishRetirementWithRecovery -ExePath 'C:\\fake\\candidate.exe' -InstalledPath '${missingPath}' -ExpectedVersion '9.9.9'; 'OK' } catch { 'ERROR: ' + $_.Exception.Message }`,
+		].join("\n");
+		const result = await runPowershell(script, {
+			GJC_TEST_RECOVERY_LOG: recoveryLog,
+			GJC_TEST_RESOLVED_RECOVERY: "C:\\fake\\resolved.exe",
+		});
+		expect(result.stdout).toContain("ERROR: Pre-publish daemon retirement failed after stopping telegram");
+		expect((await Bun.file(recoveryLog).text()).trim()).toBe("C:\\fake\\resolved.exe|9.9.9|True");
+	}, 60_000);
+
+	test("legacy pre-publish stop accepts only structured unconfigured-provider failures", async () => {
+		const dir = await makeDir();
+		const script = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopOnlyUnconfigured' }, $true)",
+			"Invoke-Expression $fn.Extent.Text",
+			"$json = Get-Content -Raw $env:GJC_TEST_STOP_JSON",
+			"if (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+		].join("\n");
+		const unconfiguredJson = path.join(dir, "unconfigured.json");
+		await Bun.write(
+			unconfiguredJson,
+			JSON.stringify({
+				schema: "gjc.command-error",
+				error: {
+					kind: "daemon_mixed",
+					partialResults: [
+						{ kind: "telegram", action: "stop", ok: true },
+						{
+							kind: "discord",
+							action: "stop",
+							ok: false,
+							before: { kind: "discord", configured: false, health: "not_configured" },
+						},
+						{
+							kind: "slack",
+							action: "stop",
+							ok: false,
+							before: { kind: "slack", configured: false, health: "not_configured" },
+						},
+					],
+				},
+			}),
+		);
+		const unconfigured = await runPowershell(script, { GJC_TEST_STOP_JSON: unconfiguredJson });
+		expect(unconfigured.stdout).toContain("ACCEPT");
+
+		const configuredJson = path.join(dir, "configured.json");
+		await Bun.write(
+			configuredJson,
+			JSON.stringify({
+				schema: "gjc.command-error",
+				error: {
+					kind: "daemon_mixed",
+					partialResults: [
+						{ kind: "telegram", action: "stop", ok: true },
+						{
+							kind: "discord",
+							action: "stop",
+							ok: false,
+							before: { kind: "discord", configured: true, health: "running" },
+						},
+						{
+							kind: "slack",
+							action: "stop",
+							ok: false,
+							before: { kind: "slack", configured: false, health: "not_configured" },
+						},
+					],
+				},
+			}),
+		);
+		const configured = await runPowershell(script, { GJC_TEST_STOP_JSON: configuredJson });
+		expect(configured.stdout).toContain("REJECT");
 	}, 60_000);
 });

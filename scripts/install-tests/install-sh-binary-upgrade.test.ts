@@ -53,6 +53,79 @@ function fakeGjcScript(options: {
 	].join("\n");
 }
 
+// Legacy candidate without retire-only: it supports update-recovery and emits
+// the public daemon error envelope that the installer must parse per provider.
+function legacyCandidateScript(options: {
+	version: string;
+	logPrefix?: string;
+	statusJson?: string;
+	statusExit?: number;
+	stopJson: string;
+	stopExit?: number;
+	recoveryFails?: boolean;
+}): string {
+	const logPrefix = options.logPrefix ?? "";
+	const statusJson =
+		options.statusJson ??
+		'[{"kind":"telegram","configured":false,"health":"not_configured"},{"kind":"discord","configured":false,"health":"not_configured"},{"kind":"slack","configured":false,"health":"not_configured"}]';
+	const statusExit = options.statusExit ?? 0;
+	const stopExit = options.stopExit ?? 1;
+	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
+	return [
+		"#!/bin/sh",
+		`if [ -n "\${GJC_FAKE_GJC_LOG:-}" ]; then printf '%s\\n' "${logPrefix}$*" >> "$GJC_FAKE_GJC_LOG"; fi`,
+		`if [ "$1" = "--version" ]; then echo "gjc/${options.version}"; exit 0; fi`,
+		`if [ "$1" = "--smoke-test" ]; then exit 0; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery"; exit 0; fi`,
+		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" != "--retire-only" ]; then ${recovery}; fi`,
+		`if [ "$1" = "daemon" ] && [ "$2" = "status" ]; then`,
+		"  cat <<'JSON'",
+		statusJson,
+		"JSON",
+		`  exit ${statusExit}`,
+		"fi",
+		`if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then`,
+		"  cat <<'JSON'",
+		options.stopJson,
+		"JSON",
+		`  exit ${stopExit}`,
+		"fi",
+		"exit 0",
+		"",
+	].join("\n");
+}
+
+function daemonMixedErrorEnvelope(partialResults: Array<Record<string, unknown>>): string {
+	return JSON.stringify({
+		schema: "gjc.command-error",
+		version: 1,
+		ok: false,
+		command: ["daemon", "stop"],
+		error: {
+			kind: "daemon_mixed",
+			proof: "unknown",
+			code: "daemon_mixed",
+			message: "Some daemon targets failed. Do not repeat mutations that already succeeded.",
+			steps: [],
+			partialResults,
+		},
+		omittedOptional: [],
+		complete: true,
+		evidence: { status: "inline" },
+		continuation: null,
+	});
+}
+
+function daemonResult(kind: string, ok: boolean, configured: boolean, beforeHealth: string, afterHealth: string) {
+	return {
+		kind,
+		action: "stop",
+		ok,
+		before: { kind, configured, health: beforeHealth },
+		after: { kind, configured, health: afterHealth },
+	};
+}
+
 interface Sandbox {
 	root: string;
 	shimDir: string;
@@ -702,6 +775,98 @@ exec "${realMv}" "$@"
 		expect(calls).toContain("old:update update-recovery");
 	});
 
+	test("legacy pre-publish stop accepts structured unconfigured-provider failures without a destination runtime", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(oldRuntimeDir, { recursive: true });
+		const oldRuntime = path.join(oldRuntimeDir, "gjc");
+		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
+		fs.chmodSync(oldRuntime, 0o755);
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", true, true, "running", "stopped"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).toContain("new:update update-recovery");
+		expect(calls).not.toContain("old:update update-recovery");
+	});
+
+	test("legacy pre-publish partial failure recovers the installed runtime when the destination is absent", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const oldRuntimeDir = path.join(sandbox.root, ".bun", "bin");
+		fs.mkdirSync(oldRuntimeDir, { recursive: true });
+		const oldRuntime = path.join(oldRuntimeDir, "gjc");
+		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
+		fs.chmodSync(oldRuntime, 0o755);
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", true, true, "running", "stopped"),
+			daemonResult("discord", false, true, "running", "running"),
+			daemonResult("slack", true, false, "stopped", "stopped"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).toContain("old:update update-recovery");
+	});
+
+	test("legacy pre-publish stop refuses to stop an active daemon without a recovery runtime", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", true, true, "running", "stopped"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const activeStatus = JSON.stringify([
+			{ kind: "telegram", configured: true, health: "running" },
+			{ kind: "discord", configured: false, health: "not_configured" },
+			{ kind: "slack", configured: false, health: "not_configured" },
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			statusJson: activeStatus,
+			stopJson,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("no installed gjc runtime supports update-recovery");
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon status --all --json");
+		expect(calls).not.toContain("new:daemon stop --all --force --json");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
 	test("a failed post-install daemon recovery reports failure after verified replacement", async () => {
 		const existingPath = path.join(sandbox.installDir, "gjc");
 		fs.writeFileSync(existingPath, EXISTING_BINARY);
@@ -816,7 +981,8 @@ exit 98
 		const installIndex = lines.indexOf("bun install -g");
 		expect(installIndex).toBeGreaterThan(0);
 		const before = lines.slice(0, installIndex);
-		expect(before).toContain("daemon stop --all --force");
+		expect(before).toContain("update update-recovery --retire-only");
+		expect(before).not.toContain("daemon stop --all --force");
 		expect(before).not.toContain("update update-recovery");
 		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
 	});
@@ -849,7 +1015,8 @@ exit 98
 		const lines = fs.readFileSync(orderLog, "utf8").trim().split("\n");
 		const installIndex = lines.indexOf("bun install -g FAILED");
 		expect(installIndex).toBeGreaterThan(0);
-		expect(lines.slice(0, installIndex)).toContain("daemon stop --all --force");
+		expect(lines.slice(0, installIndex)).toContain("update update-recovery --retire-only");
+		expect(lines.slice(0, installIndex)).not.toContain("daemon stop --all --force");
 		expect(lines.slice(installIndex + 1)).toContain("update update-recovery");
 		expect(lines.slice(0, installIndex)).not.toContain("update update-recovery");
 	});
@@ -929,14 +1096,17 @@ esac
 			"run install:dev:bin",
 		]);
 		const calls = fs.readFileSync(gjcLog, "utf8").trim().split("\n");
-		const stopIndex = calls.indexOf("daemon stop --all --force");
+		const stopIndex = calls.indexOf("update update-recovery --retire-only");
 		expect(stopIndex).toBeGreaterThan(-1);
 		expect(calls.slice(stopIndex + 1)).toContain("update update-recovery");
+		expect(calls).not.toContain("daemon stop --all --force");
 	});
 
-	test("--source tolerates an unconfigured-provider stop rejection with no daemon running", async () => {
+	test("--source persists recovery intent with retire-only before replacing the package", async () => {
 		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
 		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-intent-order.log");
+		const intentFile = path.join(sandbox.root, "notification-recovery-intent.json");
 		const gjcPath = path.join(sourceBinDir, "gjc");
 		fs.writeFileSync(
 			gjcPath,
@@ -944,26 +1114,53 @@ esac
 if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
 if [ "$1" = "--smoke-test" ]; then exit 0; fi
 if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery retire-only"; exit 0; fi
-if [ "$1" = "update" ] && [ "$2" = "update-recovery" ]; then exit 0; fi
-if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then
-  echo "telegram stop: failed - telegram notifications are not configured"
-  echo "discord stop: failed - discord notifications are not configured"
-  echo "slack stop: failed - slack notifications are not configured"
-  exit 1
+if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" = "--retire-only" ]; then
+  printf '%s\\n' "retire-only" >> "$GJC_ORDER_LOG"
+  : > "$GJC_INTENT_FILE"
+  exit 0
 fi
+if [ "$1" = "update" ] && [ "$2" = "update-recovery" ]; then
+  if [ -f "$GJC_INTENT_FILE" ]; then printf '%s\\n' "recovery-with-intent" >> "$GJC_ORDER_LOG"; else printf '%s\\n' "recovery-without-intent" >> "$GJC_ORDER_LOG"; fi
+  rm -f "$GJC_INTENT_FILE"
+  exit 0
+fi
+if [ "$1" = "daemon" ]; then printf '%s\\n' "unexpected-daemon-command" >> "$GJC_ORDER_LOG"; exit 1; fi
 exit 0
 `,
 		);
 		fs.chmodSync(gjcPath, 0o755);
-		writeSourceBun(sandbox.shimDir, sourceBinDir);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then
+  if [ -f "$GJC_INTENT_FILE" ]; then printf '%s\\n' "intent-before-replace" >> "$GJC_ORDER_LOG"; else printf '%s\\n' "missing-intent-before-replace" >> "$GJC_ORDER_LOG"; fi
+  exit 0
+fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
 
-		const result = await runInstaller(["--source"]);
+		const result = await runInstaller(["--source"], {
+			GJC_ORDER_LOG: orderLog,
+			GJC_INTENT_FILE: intentFile,
+		});
 		expect(result.exitCode).toBe(0);
+		expect(fs.readFileSync(orderLog, "utf8").trim().split("\n")).toEqual([
+			"retire-only",
+			"intent-before-replace",
+			"recovery-with-intent",
+		]);
+		expect(fs.existsSync(intentFile)).toBe(false);
 	}, 20_000);
 
-	test("--source still aborts when a live daemon stop fails", async () => {
+	test("--source aborts before package replacement when retire-only retirement fails", async () => {
 		const sourceBinDir = path.join(sandbox.root, ".bun", "bin");
 		fs.mkdirSync(sourceBinDir, { recursive: true });
+		const orderLog = path.join(sandbox.root, "source-retire-failure.log");
 		const gjcPath = path.join(sourceBinDir, "gjc");
 		fs.writeFileSync(
 			gjcPath,
@@ -971,16 +1168,27 @@ exit 0
 if [ "$1" = "--version" ]; then echo "gjc/${VERSION}"; exit 0; fi
 if [ "$1" = "--smoke-test" ]; then exit 0; fi
 if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery retire-only"; exit 0; fi
-if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then echo "old daemon did not exit after SIGKILL"; exit 1; fi
+if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" = "--retire-only" ]; then exit 1; fi
 exit 0
 `,
 		);
 		fs.chmodSync(gjcPath, 0o755);
-		writeSourceBun(sandbox.shimDir, sourceBinDir);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		fs.writeFileSync(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.3.14"; exit 0; fi
+if [ "$1" = "pm" ] && [ "$2" = "bin" ] && [ "$3" = "-g" ]; then printf '%s\\n' "${sourceBinDir}"; exit 0; fi
+if [ "$1" = "install" ] && [ "$2" = "-g" ]; then printf '%s\\n' "bun-install-should-not-run" >> "$GJC_ORDER_LOG"; exit 0; fi
+exit 98
+`,
+		);
+		fs.chmodSync(bunPath, 0o755);
 
-		const result = await runInstaller(["--source"]);
+		const result = await runInstaller(["--source"], { GJC_ORDER_LOG: orderLog });
 		expect(result.exitCode).not.toBe(0);
-		expect(result.stderr + result.stdout).toContain("Pre-install daemon stop failed");
+		expect(result.stderr + result.stdout).toContain("Pre-install daemon retirement failed");
+		expect(fs.existsSync(orderLog)).toBe(false);
 	}, 20_000);
 
 	test("--source without bun fails and never downloads bun", async () => {
