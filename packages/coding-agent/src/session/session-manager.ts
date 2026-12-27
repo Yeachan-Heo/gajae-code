@@ -19268,6 +19268,10 @@ export class SessionManager {
 		return this.persist;
 	}
 
+	#transcriptTextSha256(sessionFile: string): string {
+		return crypto.createHash("sha256").update(this.#storage.readTextSync(sessionFile), "utf8").digest("hex");
+	}
+
 	async stageDefaultModelSelection(
 		model: string,
 		thinkingLevel: string | undefined,
@@ -19309,6 +19313,15 @@ export class SessionManager {
 			this.#coldSidecarActive() &&
 			!this.#sidecarBranchActivationDirty &&
 			(boundedExplicit || managedAppendExpectation !== undefined);
+		// Without exact replacement the full stage is published by a plain rename. Hash the
+		// source before hydrating it, so promotion can refuse a transcript that changed since.
+		const renamedSourceSha256 =
+			persistsToExistingFile &&
+			this.#coldSidecarActive() &&
+			this.destination.kind !== "managed" &&
+			typeof this.#storage.replaceExactSync !== "function"
+				? this.#transcriptTextSha256(sessionFile)
+				: undefined;
 		if (!boundedCold) this.#ensureFullHotView();
 		const entryRevision = this.#entryRevision;
 		const leafRevision = this.#leafRevision;
@@ -19409,7 +19422,7 @@ export class SessionManager {
 			persistsToExistingFile && this.destination.kind !== "managed"
 				? (boundedStage?.tempPath ?? (await this.#writeStagedDefaultModelSelection(entries, sessionFile)))
 				: undefined;
-		const sourceSha256 = boundedStage?.sourceSha256;
+		const sourceSha256 = boundedStage?.sourceSha256 ?? renamedSourceSha256;
 		return {
 			persistenceBarrier,
 			entryRevision,
@@ -19563,6 +19576,14 @@ export class SessionManager {
 				}
 				try {
 					this.#ownershipClaims.checkWrite("default model promotion");
+					if (
+						!stage.boundedCold &&
+						stage.sourceSha256 !== undefined &&
+						this.#transcriptTextSha256(this.#sessionFile) !== stage.sourceSha256
+					) {
+						transition.dispose();
+						return { kind: "not_promoted" };
+					}
 					this.#closePersistWriterInternalSync();
 					if (stage.boundedCold) {
 						if (!this.#storage.replaceExactSync || !stage.sourceStat || !stage.sourceSha256) {
