@@ -225,6 +225,7 @@ export class RuntimeOwner {
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
 	#coalesced = new Map<string, true>();
+	#bufferedTerminalFrames: Array<{ mapped: AgentWireOwnerObservation; commandId: string }> = [];
 	#stopPromise: Promise<void> | null = null;
 	#preserveUnreadableLease = false;
 	#retiring = false;
@@ -335,6 +336,20 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
+		// Subscribe before reconciling so a host turn that finishes during owner
+		// replacement cannot be lost before the replacement can observe it.
+		const startupFrames: Record<string, unknown>[] = [];
+		let bufferingStartupFrames = true;
+		if (this.#opts.transport.onEventFrame) {
+			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(frame => {
+				if (bufferingStartupFrames) {
+					startupFrames.push(frame);
+					if (startupFrames.length > 256) startupFrames.shift();
+				} else {
+					this.#handleFrame(frame);
+				}
+			});
+		}
 		const dispatchReconciliation = await this.#reconcilePendingDispatch();
 		await this.#server.listen();
 		await this.#emit("info", "owner_started", { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch });
@@ -345,9 +360,8 @@ export class RuntimeOwner {
 				dispatchReconciliation.evidence,
 			);
 		}
-		if (this.#opts.transport.onEventFrame) {
-			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(frame => this.#handleFrame(frame));
-		}
+		bufferingStartupFrames = false;
+		for (const frame of startupFrames) this.#handleFrame(frame);
 		return { ownerId: this.ownerId, socketPath: this.#socketPath, leaseEpoch: this.#leaseEpoch };
 	}
 
@@ -448,6 +462,7 @@ export class RuntimeOwner {
 				)
 					current.lifecycle = reconciled.status === "in_flight" ? "observing" : "submitted";
 			});
+			await this.#drainBufferedTerminalFrames(reconciled.commandId);
 			return {
 				severity: "info",
 				kind: "dispatch_reconciled",
@@ -540,18 +555,40 @@ export class RuntimeOwner {
 		await this.#emit("info", "rpc_activity", { coalescedFrames }, true);
 	}
 
+	async #drainBufferedTerminalFrames(commandId?: string): Promise<void> {
+		const buffered = this.#bufferedTerminalFrames;
+		if (buffered.length === 0) return;
+		this.#bufferedTerminalFrames = [];
+		for (const frame of buffered) {
+			if (commandId !== undefined && frame.commandId !== commandId) continue;
+			await this.#emitMapped(frame.mapped, frame.commandId);
+		}
+	}
+
 	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: string | undefined): Promise<void> {
 		const isTerminalFrame = mapped.kind === "rpc_agent_completed" || mapped.kind === "rpc_agent_failed";
 		if (isTerminalFrame) {
 			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 			if (state?.pendingDispatch) {
+				const pending = state.pendingDispatch;
+				// Before the ACK persists the commandId, a fast invocation can already
+				// emit its correlated terminal frame. Buffer it while intent identity is
+				// open, then drain it against the durable commandId after ACK persistence.
+				if (pending.phase === "intent") {
+					if (typeof commandId === "string") {
+						this.#bufferedTerminalFrames.push({ mapped, commandId });
+						if (this.#bufferedTerminalFrames.length > 16) this.#bufferedTerminalFrames.shift();
+					}
+					return;
+				}
 				// An unrelated host run or an uncorrelated frame cannot settle the
 				// harness-owned command. Only its exact accepted commandId may.
-				if (typeof commandId !== "string" || commandId !== state.pendingDispatch.commandId) return;
+				if (typeof commandId !== "string" || commandId !== pending.commandId) return;
 				await this.#withLifecycleMutation(async () => {
 					const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
 					if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
 					delete current.pendingDispatch;
+					current.blockers = removeDispatchBlockers(current.blockers);
 					if (mapped.kind === "rpc_agent_completed") {
 						if (
 							current.lifecycle !== "completed" &&
@@ -1170,6 +1207,7 @@ export class RuntimeOwner {
 		transport: HarnessSessionTransport,
 		prompt: string,
 		timeoutMs: number,
+		onIntent?: (clientRef: string) => void,
 	): Promise<AcceptanceResult> {
 		return await singleFlightAccept(transport, prompt, timeoutMs, {
 			beforeDispatch: async ({ clientRef, promptDigest }) => {
@@ -1190,6 +1228,7 @@ export class RuntimeOwner {
 					};
 					await this.#framePersistence.writeSessionState(this.#opts.root, state);
 				});
+				onIntent?.(clientRef);
 			},
 			onAcknowledged: async ({ clientRef, commandId, turnId }) => {
 				await this.#persistPendingDispatch(clientRef, (state, pending) => {
@@ -1199,6 +1238,7 @@ export class RuntimeOwner {
 					pending.updatedAt = this.#nowIso();
 					if (state.lifecycle === "started" || state.lifecycle === "new") state.lifecycle = "submitted";
 				});
+				await this.#drainBufferedTerminalFrames(commandId);
 			},
 		});
 	}
@@ -1241,18 +1281,24 @@ export class RuntimeOwner {
 				DISPATCH_UNSUPPORTED_REASON,
 			);
 		}
+		const captured: { clientRef: string | null } = { clientRef: null };
 		let result: AcceptanceResult;
 		try {
-			result = await this.#acceptPrompt(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs);
+			result = await this.#acceptPrompt(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs, clientRef => {
+				captured.clientRef = clientRef;
+			});
 		} catch (error) {
 			const latest = await this.#loadState();
-			if (latest.pendingDispatch) {
-				const clientRef = latest.pendingDispatch.clientRef;
-				await this.#markDispatchUnresolved(clientRef);
+			if (
+				latest.pendingDispatch &&
+				captured.clientRef !== null &&
+				latest.pendingDispatch.clientRef === captured.clientRef
+			) {
+				await this.#markDispatchUnresolved(captured.clientRef);
 				state = await this.#loadState();
 				await this.#emit("critical", "dispatch_reconcile_unresolved", {
 					reason: "dispatch-send-failed",
-					clientRef,
+					clientRef: captured.clientRef,
 					errorName: error instanceof Error ? error.name : "Error",
 				});
 				return this.#response(
@@ -1286,13 +1332,17 @@ export class RuntimeOwner {
 			});
 		} else {
 			state = await this.#loadState();
-			if (state.pendingDispatch && result.reason !== "no-agent-start-within-timeout") {
-				const clientRef = state.pendingDispatch.clientRef;
-				await this.#markDispatchUnresolved(clientRef);
+			if (
+				state.pendingDispatch &&
+				captured.clientRef !== null &&
+				state.pendingDispatch.clientRef === captured.clientRef &&
+				result.reason !== "no-agent-start-within-timeout"
+			) {
+				await this.#markDispatchUnresolved(captured.clientRef);
 				state = await this.#loadState();
 				await this.#emit("critical", "dispatch_reconcile_unresolved", {
 					reason: result.reason,
-					clientRef,
+					clientRef: captured.clientRef,
 				});
 			}
 			await this.#emit("warn", "prompt_not_accepted", {

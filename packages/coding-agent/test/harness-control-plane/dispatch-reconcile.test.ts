@@ -26,6 +26,8 @@ class DurableHostTransport implements HarnessSessionTransport {
 	hostExecutions = 0;
 	capability = true;
 	startMode: "correlated" | "uncorrelated" = "correlated";
+	emitTerminalBeforeAck = false;
+	reconcileHook: ((clientRef: string) => Promise<void> | void) | null = null;
 	state: SessionStateSnapshot = { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
 	records = new Map<string, PromptReconciliationResult>();
 	starts: Array<{ cursor: number; commandId: string }> = [];
@@ -52,6 +54,10 @@ class DurableHostTransport implements HarnessSessionTransport {
 		if (this.startMode === "correlated") {
 			this.cursor += 1;
 			this.starts.push({ cursor: this.cursor, commandId });
+			if (this.emitTerminalBeforeAck) {
+				this.emitLifecycle("agent_end", commandId);
+				await Bun.sleep(10);
+			}
 		} else {
 			this.emitLifecycle("agent_start");
 		}
@@ -67,7 +73,9 @@ class DurableHostTransport implements HarnessSessionTransport {
 	}
 	async reconcilePrompt(clientRef: string): Promise<PromptReconciliationResult> {
 		this.reconcileCalls += 1;
-		return this.records.get(clientRef) ?? { status: "unknown" };
+		const result = this.records.get(clientRef) ?? { status: "unknown" };
+		if (this.reconcileHook) await this.reconcileHook(clientRef);
+		return result;
 	}
 	onEventFrame(listener: (frame: Record<string, unknown>) => void): () => void {
 		this.listeners.add(listener);
@@ -187,6 +195,28 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(JSON.stringify(events)).not.toContain("SECRET_PROMPT_TEXT");
 	});
 
+	it("settles a correlated terminal frame received before ACK persistence", async () => {
+		const transport = new DurableHostTransport();
+		transport.emitTerminalBeforeAck = true;
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const res = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "fast terminal" },
+		})) as Record<string, unknown>;
+
+		expect(res.ok).toBe(true);
+		expect((res.evidence as Record<string, unknown>).accepted).toBe(true);
+		expect(transport.sendCalls).toBe(1);
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("finalizing");
+		expect(state?.blockers).toEqual([]);
+		const events = await readEvents(root, SID, 0);
+		expect(events.map(event => event.kind)).toContain("rpc_agent_completed");
+	});
+
 	it("keeps busy preflight zero-send and retryable", async () => {
 		const transport = new DurableHostTransport();
 		transport.state = { isStreaming: true, steeringQueueDepth: 0, followupQueueDepth: 0 };
@@ -296,6 +326,100 @@ describe("durable harness dispatch reconciliation", () => {
 			reason: "prompt-terminal-pending",
 		});
 		expect(transport.sendCalls).toBe(1);
+	});
+
+	it("drains terminal frames that arrive during startup reconciliation", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			pendingDispatch: pendingIntent("client-ref-startup"),
+		});
+		const transport = new DurableHostTransport();
+		transport.records.set("client-ref-startup", {
+			status: "in_flight",
+			commandId: "sdk-command-startup",
+		});
+		transport.reconcileHook = () => {
+			transport.emitLifecycle("agent_end", "sdk-command-startup");
+		};
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		await owner.start();
+
+		expect(transport.sendCalls).toBe(0);
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("finalizing");
+		const events = await readEvents(root, SID, 0);
+		expect(events.map(event => event.kind)).toContain("dispatch_reconciled");
+		expect(events.map(event => event.kind)).toContain("rpc_agent_completed");
+	});
+
+	it("does not mark another request's dispatch unresolved when its own submit is busy-rejected", async () => {
+		const transport = new DurableHostTransport();
+		const aStateStarted = Promise.withResolvers<void>();
+		const bStateStarted = Promise.withResolvers<void>();
+		const releaseBState = Promise.withResolvers<void>();
+		const aSendStarted = Promise.withResolvers<void>();
+		const releaseASend = Promise.withResolvers<void>();
+		let getStateCalls = 0;
+		transport.getState = async () => {
+			getStateCalls += 1;
+			if (getStateCalls === 1) {
+				aStateStarted.resolve();
+				await bStateStarted.promise;
+				return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
+			}
+			if (getStateCalls === 2) {
+				bStateStarted.resolve();
+				await releaseBState.promise;
+				return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
+			}
+			return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
+		};
+		transport.onSend = async () => {
+			aSendStarted.resolve();
+			releaseBState.resolve();
+			await releaseASend.promise;
+		};
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const first = callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "first" },
+		});
+		await aStateStarted.promise;
+		const second = callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "second" },
+		});
+		await bStateStarted.promise;
+		await aSendStarted.promise;
+		const secondRes = (await second) as Record<string, unknown>;
+		expect(secondRes.ok).toBe(false);
+		expect(secondRes.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "pre-state-not-idle",
+		});
+		const mid = await readSessionState(root, SID);
+		expect(mid?.pendingDispatch?.phase).toBe("intent");
+		expect(mid?.blockers).toEqual([]);
+
+		releaseASend.resolve();
+		const firstRes = (await first) as Record<string, unknown>;
+		expect(firstRes.ok).toBe(true);
+		expect((firstRes.evidence as Record<string, unknown>).accepted).toBe(true);
+		const acknowledged = await readSessionState(root, SID);
+		expect(acknowledged?.pendingDispatch?.commandId).toBe("sdk-command-1");
+		expect(acknowledged?.blockers).toEqual([]);
+
+		transport.emitLifecycle("agent_end", "sdk-command-1");
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const settled = await readSessionState(root, SID);
+		expect(settled?.lifecycle).toBe("finalizing");
+		expect(settled?.blockers).not.toContain("dispatch-outcome-unknown");
+		const observed = (await callEndpoint(info.socketPath, { verb: "observe", input: {} })) as Record<string, unknown>;
+		expect(observed.nextAllowedActions).toContainEqual({ verb: "finalize", available: true });
 	});
 
 	it("reconciles an unacknowledged dispatch on restart against the same target and clientRef", async () => {
