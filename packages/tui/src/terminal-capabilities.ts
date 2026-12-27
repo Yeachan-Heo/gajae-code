@@ -87,17 +87,26 @@ export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = Bun.env): boole
 	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
 }
 
-export function isUnderTmux(env: NodeJS.ProcessEnv = Bun.env): boolean {
+function isUnderPsmux(env: NodeJS.ProcessEnv): boolean {
+	// PSMUX_SESSION is a session name (including "0"), not an enable flag.
+	return !!env.PSMUX_SESSION?.trim() || /^\/tmp\/psmux-\d+\//.test(env.TMUX ?? "");
+}
+
+function hasTmuxMarkers(env: NodeJS.ProcessEnv): boolean {
 	return (
 		multiplexerEnvEnabled(env.TMUX) ||
 		multiplexerEnvEnabled(env.TMUX_PANE) ||
-		multiplexerEnvEnabled(env.GJC_TMUX_LAUNCHED) ||
 		!!env.TERM?.trim().toLowerCase().startsWith("tmux")
 	);
 }
 
+export function isUnderTmux(env: NodeJS.ProcessEnv = Bun.env): boolean {
+	// psmux also exports TMUX and TMUX_PANE for command compatibility.
+	return hasTmuxMarkers(env) && !isUnderPsmux(env);
+}
+
 /**
- * Returns whether the process runs under a terminal multiplexer (tmux, GNU
+ * Returns whether the process runs under a terminal multiplexer (tmux, psmux, GNU
  * screen, or zellij). Recognizes the same host markers as the renderer's
  * multiplexer predicate in tui.ts so capability selection and viewport-repaint
  * policy agree on what counts as a multiplexed host. Multiplexers intercept
@@ -106,7 +115,10 @@ export function isUnderTmux(env: NodeJS.ProcessEnv = Bun.env): boolean {
  */
 export function isUnderTerminalMultiplexer(env: NodeJS.ProcessEnv = Bun.env): boolean {
 	return (
-		isUnderTmux(env) ||
+		// Both the POSIX tmux and Windows psmux launchers set this marker.
+		multiplexerEnvEnabled(env.GJC_TMUX_LAUNCHED) ||
+		hasTmuxMarkers(env) ||
+		isUnderPsmux(env) ||
 		multiplexerEnvEnabled(env.STY) ||
 		multiplexerEnvEnabled(env.ZELLIJ) ||
 		!!env.TERM?.trim().toLowerCase().startsWith("screen")

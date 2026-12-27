@@ -1,10 +1,17 @@
 import { describe, expect, it } from "bun:test";
-import { Container, ProcessTerminal, TUI } from "@gajae-code/tui";
+import { Container, isUnderTerminalMultiplexer, ProcessTerminal, TUI } from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
 
-function appleTerminalReflow(disabledMarkers = false) {
+const psmuxMarkers = {
+	GJC_TMUX_LAUNCHED: "1",
+	PSMUX_SESSION: "0",
+	TMUX: "/tmp/psmux-123/default,5678,0",
+	TMUX_PANE: "%0",
+};
+
+function appleTerminalReflow(markers: NodeJS.ProcessEnv = {}) {
 	const saved = new Map(
 		[
 			"TERM_PROGRAM",
@@ -12,6 +19,7 @@ function appleTerminalReflow(disabledMarkers = false) {
 			"COLORTERM",
 			"TMUX",
 			"TMUX_PANE",
+			"PSMUX_SESSION",
 			"GJC_TMUX_LAUNCHED",
 			"STY",
 			"ZELLIJ",
@@ -28,10 +36,7 @@ function appleTerminalReflow(disabledMarkers = false) {
 		for (const key of saved.keys()) delete Bun.env[key];
 		Bun.env.TERM_PROGRAM = "Apple_Terminal";
 		Bun.env.TERM = "xterm-256color";
-		if (disabledMarkers) {
-			Bun.env.TMUX = "0";
-			Bun.env.STY = "off";
-		}
+		Object.assign(Bun.env, markers);
 		return new ProcessTerminal().resizeReflow;
 	} finally {
 		for (const [key, value] of saved) {
@@ -42,6 +47,19 @@ function appleTerminalReflow(disabledMarkers = false) {
 }
 
 describe("rewind admission", () => {
+	it("does not infer full reflow from a shared launch marker or psmux compatibility variables", () => {
+		for (const markers of [
+			{ GJC_TMUX_LAUNCHED: "1" },
+			{ PSMUX_SESSION: "0" },
+			{ TMUX: psmuxMarkers.TMUX },
+			{ ...psmuxMarkers, TMUX: "/custom/socket,5678,0", TERM: "tmux-256color" },
+		]) {
+			expect(isUnderTerminalMultiplexer(markers)).toBe(true);
+			expect(appleTerminalReflow(markers)).toBeUndefined();
+		}
+		expect(appleTerminalReflow({ GJC_TMUX_LAUNCHED: "1", TMUX: "/tmp/tmux-501/default,123,0" })).toBe("all");
+	});
+
 	for (const mode of [
 		"forced redraw",
 		"manual history",
@@ -197,14 +215,16 @@ describe("anchored conversation during normal CLI interaction", () => {
 		[120, 60],
 		[40, 17],
 	]) {
-		for (const mode of ["live", "manual", "Apple Terminal", "Apple Terminal with disabled markers"]) {
+		for (const mode of ["live", "manual", "Apple Terminal", "Apple Terminal with disabled markers", "psmux"]) {
 			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (${mode})`, async () => {
 				const manual = mode === "manual";
-				class AppleProfileTerminal extends VirtualTerminal {
-					override readonly resizeReflow = appleTerminalReflow(mode.endsWith("disabled markers"));
+				const psmux = mode === "psmux";
+				const markers = mode.endsWith("disabled markers") ? { TMUX: "0", STY: "off" } : {};
+				class ProfileTerminal extends VirtualTerminal {
+					override readonly resizeReflow = appleTerminalReflow(psmux ? psmuxMarkers : markers);
 				}
-				const Host = mode.startsWith("Apple Terminal") ? AppleProfileTerminal : VirtualTerminal;
-				const term = new Host(wide, 24, { isProcessTerminal: true });
+				const Host = psmux || mode.startsWith("Apple Terminal") ? ProfileTerminal : VirtualTerminal;
+				const term = new Host(wide, 24, { isProcessTerminal: true, windowsMode: psmux });
 				const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 				const body = new Container();
 				const text = rows("row", 72).map(line => `${line}:`.padEnd(wide, "x"));
@@ -246,6 +266,13 @@ describe("anchored conversation during normal CLI interaction", () => {
 							expect(term.getScrollBuffer().slice(0, -24).join("")).toBe(
 								`prior-shell${text.slice(0, 50).join("")}`,
 							);
+						} else if (psmux && width === narrow) {
+							// The clipped suffixes are hidden, but no logical row can disappear.
+							const buffer = term.getScrollBuffer().join("");
+							expect(Array.from(buffer.matchAll(/row-\d+:/g), match => match[0])).toEqual(
+								rows("row", 72).map(line => `${line}:`),
+							);
+							expect(visible(term).slice(-2)).toEqual(footer);
 						} else checkHistory();
 					}
 					if (manual) {
