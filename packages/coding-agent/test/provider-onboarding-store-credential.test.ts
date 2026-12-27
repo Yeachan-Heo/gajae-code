@@ -268,7 +268,9 @@ describe("custom provider store-backed credentials", () => {
 	it("falls back to the stored key when apiKeyEnv points at an unset variable", async () => {
 		const envName = "GJC_STORE_CREDENTIAL_TEST_UNSET_ENV";
 		expect(Bun.env[envName]).toBeUndefined();
-		await authStorage!.set("env-pointer-provider", [{ type: "api_key", key: "sk-stored-over-env" }]);
+		await authStorage!.set("env-pointer-provider", [
+			{ type: "api_key", key: "sk-stored-over-env", origin: "https://api.example.com" },
+		]);
 		await Bun.write(
 			modelsPath,
 			[
@@ -413,6 +415,87 @@ describe("custom provider store-backed credentials", () => {
 			expect(countDeclarations(warn)).toBe(1);
 		} finally {
 			warn.mockRestore();
+		}
+	});
+
+	it("keeps staged origin quarantine isolated until publication and undoes committed rollback", async () => {
+		const providerId = "staged-origin-quarantine";
+		await authStorage!.set(providerId, { type: "api_key", key: "sk-originless-legacy" });
+		const registry = new ModelRegistry(authStorage!, modelsPath);
+		await registry.refresh("offline");
+		expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-originless-legacy");
+		const stagedConfig = [
+			"providers:",
+			`  ${providerId}:`,
+			"    baseUrl: https://api.example.com/v1",
+			"    api: openai-completions",
+			"    credential: store",
+			"    models:",
+			"      - id: staged-model",
+			"",
+		].join("\n");
+		const discarded = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: stagedConfig,
+			identity: "staged-origin-discarded",
+		});
+		expect(discarded.valid).toBe(true);
+		discarded.rollback();
+		expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-originless-legacy");
+
+		const published = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: stagedConfig,
+			identity: "staged-origin-published",
+		});
+		expect(published.valid).toBe(true);
+		published.commit();
+		expect(authStorage!.getEndpointOwnedProviders().has(providerId)).toBe(true);
+		expect(await registry.getApiKeyForProvider(providerId)).toBeUndefined();
+		published.rollback();
+		expect(authStorage!.getEndpointOwnedProviders().has(providerId)).toBe(false);
+		// A reload after rollback must not reuse the rolled-back endpoint-owned status to re-quarantine.
+		await authStorage!.reloadFresh();
+		expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-originless-legacy");
+	});
+
+	it("quarantines a base-version originless key left with an apiKeyEnv provider after an endpoint move", async () => {
+		const providerId = "moved-env-origin";
+		const movedUrl = "https://moved.example.com/v1";
+		const envName = "MOVED_ENV_ORIGIN_KEY";
+		const previousEnv = process.env[envName];
+		process.env[envName] = "sk-env-moved";
+		try {
+			// Older versions could persist the moved endpoint beside an apiKeyEnv reference while
+			// retaining the originless stored key from the previous endpoint.
+			await Bun.write(
+				modelsPath,
+				[
+					"providers:",
+					`  ${providerId}:`,
+					`    baseUrl: ${movedUrl}`,
+					"    api: openai-completions",
+					`    apiKeyEnv: ${envName}`,
+					"    models:",
+					"      - id: moved-env-model",
+					"",
+				].join("\n"),
+			);
+			await authStorage!.set(providerId, { type: "api_key", key: "sk-originless-old-endpoint" });
+			const registry = new ModelRegistry(authStorage!, modelsPath);
+			try {
+				await registry.refresh("offline");
+				expect(authStorage!.getOriginBoundProviders().has(providerId)).toBe(true);
+				expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-env-moved");
+				expect(await authStorage!.peekApiKey(providerId, { baseUrl: movedUrl })).toBe("sk-env-moved");
+				await authStorage!.reloadFresh();
+				expect(await registry.getApiKeyForProvider(providerId)).toBe("sk-env-moved");
+			} finally {
+				await registry.dispose();
+			}
+		} finally {
+			if (previousEnv === undefined) delete process.env[envName];
+			else process.env[envName] = previousEnv;
 		}
 	});
 
