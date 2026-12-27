@@ -21,7 +21,9 @@ function isKnownFirstPartyOpenAIImageEndpoint(model: Model): boolean {
 				url.origin === new URL(OPENAI_CODEX_BASE_URL).origin &&
 				url.username === "" &&
 				url.password === "" &&
-				(url.pathname === "/backend-api" || url.pathname === "/backend-api/codex") &&
+				(url.pathname === "/backend-api" ||
+					url.pathname === "/backend-api/codex" ||
+					url.pathname === "/backend-api/codex/responses") &&
 				url.search === "" &&
 				url.hash === ""
 			);

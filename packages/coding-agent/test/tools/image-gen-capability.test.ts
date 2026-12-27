@@ -50,6 +50,26 @@ describe("isOpenAIHostedImageModel", () => {
 				}),
 			),
 		).toBe(true);
+		expect(
+			isOpenAIHostedImageModel(
+				model({
+					id: "gpt-5.5",
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					baseUrl: "https://chatgpt.com/backend-api/codex",
+				}),
+			),
+		).toBe(true);
+		expect(
+			isOpenAIHostedImageModel(
+				model({
+					id: "gpt-5.5",
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					baseUrl: "https://chatgpt.com/backend-api/codex/responses",
+				}),
+			),
+		).toBe(true);
 	});
 
 	it("rejects the first-party heuristic when OPENAI_BASE_URL diverts requests to a proxy", () => {
