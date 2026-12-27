@@ -67,7 +67,9 @@ export interface OperateResult {
 export async function operate(goal: string, opts: OperateOptions): Promise<OperateResult> {
 	const budget: RetryBudget = { ...DEFAULT_RETRY_BUDGET, ...opts.retryBudget };
 	const acceptanceTimeoutMs = opts.acceptanceTimeoutMs ?? 30_000;
-	const maxIterations = opts.maxIterations ?? 10;
+	// A completed turn still needs one safety classification before finalization,
+	// even when the caller requested no further polling.
+	const maxIterations = opts.finalizing ? Math.max(1, opts.maxIterations ?? 10) : (opts.maxIterations ?? 10);
 	const subject: ReceiptSubject = { workspace: opts.workspace, branch: opts.branch, head: null, commit: null };
 	const classifications: RecoveryClassification[] = [];
 	const vanishReceiptIds: string[] = [];
