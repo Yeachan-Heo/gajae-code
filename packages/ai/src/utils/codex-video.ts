@@ -1,0 +1,83 @@
+import { modelSupportsCodexVideoFrames } from "../model-thinking";
+import type { Context, ImageContent, Message, Model, TextContent, VideoReadMediaWireOutput } from "../types";
+import { VideoMediaBudget } from "../video-limits";
+
+/** Video images only exist in the final Codex request, never as portable image history. */
+export function hasCodexVideo(model: Model, context: Context): boolean {
+	return (
+		modelSupportsCodexVideoFrames(model) &&
+		context.tools?.some(tool => tool.name === "video_read") === true &&
+		context.messages.some(
+			message => message.role === "user" && message.videoReferences?.some(ref => ref.codexPreview !== undefined),
+		)
+	);
+}
+
+const JPEG = "data:image/jpeg;base64,";
+
+/** Prefer recent samples when a long conversation exceeds the replay window. */
+export function projectCodexVideoFrames(messages: Message[]): Message[] {
+	const projected = messages.slice();
+	const budget = new VideoMediaBudget();
+	let remaining = 48;
+	let bytes = 32 * 1024 * 1024;
+	function images(frames: VideoReadMediaWireOutput["frames"]): ImageContent[] {
+		if (
+			!Array.isArray(frames) ||
+			!frames.length ||
+			frames.length > remaining ||
+			frames.some(
+				frame =>
+					typeof frame?.image_url !== "string" ||
+					!frame.image_url.startsWith(JPEG) ||
+					!Number.isFinite(frame.timestamp_seconds),
+			)
+		)
+			return [];
+		const size = frames.reduce((sum, frame) => sum + frame.image_url.length, 0);
+		if (size > bytes || !budget.consumeRead({ frames })) return [];
+		bytes -= size;
+		remaining -= frames.length;
+		return frames.map(frame => ({ type: "image", mimeType: "image/jpeg", data: frame.image_url.slice(JPEG.length) }));
+	}
+	for (let i = projected.length - 1; i >= 0; i--) {
+		const msg = projected[i];
+		if (msg.role === "user" && msg.videoReferences?.length) {
+			const content: (TextContent | ImageContent)[] =
+				typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : [...msg.content];
+			for (const { videoId, codexPreview: preview } of msg.videoReferences) {
+				if (preview === undefined) continue;
+				const label = `Video video_id=${videoId} (visual frames only, no audio)`;
+				if (typeof preview === "string") {
+					content.push({ type: "text", text: `${label}: ${preview}` });
+					continue;
+				}
+				const samples = images(preview.frames);
+				content.push({
+					type: "text",
+					text: `${label}, ${preview.durationSeconds}s, ${preview.width}x${preview.height}. ${samples.length ? "Sampled frames in time order:" : "Preview unavailable. Request a short interval with video_read."}`,
+				});
+				for (const [index, image] of samples.entries()) {
+					content.push({ type: "text", text: `${preview.frames[index].timestamp_seconds.toFixed(3)}s` }, image);
+				}
+			}
+			projected[i] = { ...msg, content };
+		} else if (
+			msg.role === "toolResult" &&
+			msg.toolName === "video_read" &&
+			msg.providerMetadata?.codex &&
+			msg.providerMetadata.type === "video_read"
+		) {
+			const output = msg.providerMetadata.output;
+			if (typeof output === "string" || msg.isError) continue;
+			const samples = images(output.frames);
+			projected[i] = {
+				...msg,
+				content: samples.length
+					? [...msg.content, ...samples]
+					: [{ type: "text", text: "Previous video frames unavailable. Request a shorter interval." }],
+			};
+		}
+	}
+	return projected;
+}
