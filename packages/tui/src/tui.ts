@@ -3295,10 +3295,7 @@ export class TUI extends Container {
 		const anchoredHandoffState = anchoredHandoff
 			? {
 					frameLines: anchoredHandoffLines.slice(),
-					frontier: Math.max(
-						0,
-						Math.max(this.#maxLinesRendered, anchoredHandoffLines.length) - Math.max(1, this.terminal.rows),
-					),
+					frontier: Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0),
 					manualViewportTop: this.#manualViewportTop,
 				}
 			: undefined;
@@ -5344,17 +5341,23 @@ export class TUI extends Container {
 		}
 	}
 
+	#anchoredHandoffRowText(line: string): string {
+		const text = reflowBoundaryText(line);
+		// Preserve physical blank rows as explicit boundaries so a committed blank
+		// row before the frontier cannot be mistaken for the start of the tail.
+		return text.length > 0 ? text : "\n";
+	}
+
 	#findAnchoredHandoffResumeStart(
 		prefixLines: string[],
 		newLines: string[],
 	): { start: number; suffix?: string } | null {
-		const target = prefixLines.map(line => reflowBoundaryText(line)).join("");
+		const target = prefixLines.map(line => this.#anchoredHandoffRowText(line)).join("");
 		if (target.length === 0) return { start: 0 };
 		let consumed = 0;
 		for (let index = 0; index < newLines.length; index++) {
 			const line = newLines[index] ?? "";
-			const text = reflowBoundaryText(line);
-			if (text.length === 0) continue;
+			const text = this.#anchoredHandoffRowText(line);
 			const remaining = target.length - consumed;
 			if (text.length <= remaining) {
 				if (target.slice(consumed, consumed + text.length) !== text) return null;
@@ -5364,6 +5367,7 @@ export class TUI extends Container {
 			}
 			const prefixPart = target.slice(consumed);
 			if (!text.startsWith(prefixPart)) return null;
+			if (text === "\n") return null;
 			const plain = Bun.stripANSI(line).replace(/[ \t]+$/g, "");
 			let skipped = 0;
 			let end = 0;
@@ -5375,7 +5379,15 @@ export class TUI extends Container {
 				end += step;
 			}
 			if (skipped !== prefixPart.length) return null;
-			return { start: index, suffix: plain.slice(end).trimEnd() };
+			const suffixPlain = plain.slice(end).trimEnd();
+			const startColumn = visibleWidth(plain.slice(0, end));
+			const suffixWidth = visibleWidth(suffixPlain);
+			const styled = suffixWidth > 0 ? sliceByColumn(line, startColumn, suffixWidth, false) : "";
+			const terminator = line.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET;
+			return {
+				start: index,
+				suffix: styled.length > 0 ? styled + terminator : suffixPlain,
+			};
 		}
 		return null;
 	}
@@ -5389,6 +5401,7 @@ export class TUI extends Container {
 		nextTranscriptLineCount: number,
 		nextSuffixLineCount: number,
 		frontierSpacerLineCount: number,
+		nextKittyPlacementSpans: KittyPlacementSpan[],
 	): "done" | "continue" | "fallback" {
 		const handoff = this.#anchoredHandoff;
 		if (!handoff) return "fallback";
@@ -5420,14 +5433,18 @@ export class TUI extends Container {
 		const viewportTop = Math.max(0, newLines.length - height);
 		let buffer = "";
 		if (tail.length > height) {
-			// The tail overflows the viewport: scrolling the tail from the bottom
-			// admits its head to native history while leaving the last viewport
-			// rows on screen.
-			buffer += `\x1b[${height};1H\r\n`;
-			for (let index = 0; index < tail.length; index++) {
-				if (index > 0) buffer += "\r\n";
-				buffer += tail[index] ?? "";
+			// The tail overflows the viewport: admit only its off-screen head to
+			// native history, then paint the last viewport rows from the top of the
+			// cleared screen so no blank screen rows are scrolled into history.
+			// If the pane grew during handoff, first scroll the exposed prior-history
+			// rows back out of the viewport so the tail owns the whole screen.
+			if (this.#handoffHeight > 0 && height > this.#handoffHeight) {
+				if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+				buffer += "\n".repeat(height - this.#handoffHeight);
 			}
+			const historyRows = tail.length - height;
+			buffer = this.#appendAnchoredHistoryAdmission(buffer, tail.slice(0, historyRows), height);
+			buffer = this.#appendAnchoredTailRows(buffer, tail.slice(historyRows), 0);
 		} else {
 			// The tail fits in the viewport. Rows above it are either already
 			// pulled into the viewport by a host height growth or remain in native
@@ -5458,7 +5475,12 @@ export class TUI extends Container {
 			this.#durableRawLines = rawLines.slice();
 			if (this.#virtualViewport) this.#latestRaw = rawLines.slice();
 			this.#latestRenderedLines = newLines.slice();
-			this.#kittyPlacementSpans = [];
+			this.#kittyPlacementSpans = this.#kittyCommittedPlacementsAfterPaint(
+				[],
+				nextKittyPlacementSpans,
+				{ deletedKeys: new Set<string>(), output: "" },
+				[{ top: mapping.start, bottom: newLines.length }],
+			);
 			this.#restartViewportRepaintPending = false;
 			this.#restartNeedsClear = false;
 			this.#handoffHeight = 0;
@@ -6481,6 +6503,7 @@ export class TUI extends Container {
 				nextTranscriptLineCount,
 				nextSuffixLineCount,
 				frontierSpacerLineCount,
+				nextKittyPlacementSpans,
 			);
 			if (outcome === "done") return;
 		}

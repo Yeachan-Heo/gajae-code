@@ -1,5 +1,14 @@
 import { describe, expect, it } from "bun:test";
-import { Container, TUI } from "@gajae-code/tui";
+import {
+	Container,
+	encodeKittyPlacement,
+	encodeKittyPlacementDelete,
+	extractKittyPlacementReferences,
+	ImageProtocol,
+	setTerminalImageProtocol,
+	TERMINAL,
+	TUI,
+} from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const FOOTER = ["status", "editor"];
@@ -18,6 +27,13 @@ async function settleRender(term: VirtualTerminal): Promise<void> {
 	await term.flush();
 }
 
+function scrollbackBlankCount(term: VirtualTerminal): number {
+	return term
+		.getScrollBuffer()
+		.slice(0, -term.rows)
+		.filter(line => line.trimEnd().length === 0).length;
+}
+
 function assertSafeNativeWrites(term: VirtualTerminal): void {
 	const writes = term.getWriteLog().join("");
 	expect(writes).not.toContain("\x1b[3J");
@@ -26,7 +42,11 @@ function assertSafeNativeWrites(term: VirtualTerminal): void {
 	}
 }
 
-function createAnchoredTui(wide: number, height: number, options: { windowsMode?: boolean; textRows?: string[] } = {}) {
+function createAnchoredTui(
+	wide: number,
+	height: number,
+	options: { windowsMode?: boolean; textRows?: string[]; raw?: boolean } = {},
+) {
 	const term = new VirtualTerminal(wide, height, {
 		isProcessTerminal: true,
 		reflowCursorLine: false,
@@ -37,7 +57,8 @@ function createAnchoredTui(wide: number, height: number, options: { windowsMode?
 	const textRows = options.textRows ?? makeRows(wide);
 	const replyRows: string[] = [];
 	body.addChild({
-		render: (width: number) => wrapRows([...textRows, ...replyRows], width),
+		render: (width: number) =>
+			options.raw ? [...textRows, ...replyRows] : wrapRows([...textRows, ...replyRows], width),
 		invalidate() {},
 	});
 	const pinned = { render: () => [...FOOTER], invalidate() {} };
@@ -83,10 +104,12 @@ describe("suspend and pane resize history handoff", () => {
 				tui.suspend();
 				await term.flush();
 				term.resize(narrow, narrowHeight);
+				const blankHistoryBeforeResume = scrollbackBlankCount(term);
 				tui.start();
 				await settleRender(term);
 				expect(joined()).toBe(expected());
 				expect(visible(term).slice(-2)).toEqual(FOOTER);
+				expect(scrollbackBlankCount(term)).toBe(blankHistoryBeforeResume);
 
 				tui.suspend();
 				await term.flush();
@@ -369,6 +392,144 @@ describe("suspend and pane resize history handoff", () => {
 				assertSafeNativeWrites(term);
 			} finally {
 				tui.stop();
+			}
+		});
+	}
+
+	it("does not scroll cleared viewport rows into history when the resumed tail overflows", async () => {
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			term.resize(40, 22);
+			const blankHistoryBeforeResume = scrollbackBlankCount(term);
+			const scrollbackBeforeResume = term.getScrollBuffer().length - term.rows;
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			const reflowed = wrapRows([...makeRows(80), ...FOOTER], 40);
+			expect(term.getScrollBuffer().length - term.rows - scrollbackBeforeResume).toBe(reflowed.length - 100 - 22);
+			expect(scrollbackBlankCount(term)).toBe(blankHistoryBeforeResume);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps committed blank frontier rows out of the resumed tail", async () => {
+		const textRows = makeRows(80);
+		textRows[48] = "   ";
+		textRows[49] = "";
+		const { term, tui, joined } = createAnchoredTui(80, 24, { textRows });
+		try {
+			await startAnchored(term, tui);
+			const committed = ["prior-shell", ...textRows.map(line => line.trimEnd()), ...FOOTER];
+			const expected = committed.join("");
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(committed);
+			tui.suspend();
+			await term.flush();
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected);
+			expect(term.getScrollBuffer().map(line => line.trimEnd())).toEqual(committed);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves SGR and OSC 8 state on a partial-row resumed suffix", async () => {
+		const textRows = makeRows(80);
+		const style = "\x1b[38;5;39m";
+		const linkOpen = "\x1b]8;;https://example.test\x07";
+		const linkClose = "\x1b]8;;\x07";
+		const styled = (text: string): string => `${style}${linkOpen}${text}${linkClose}\x1b[0m`;
+		textRows[49] = styled("hello");
+		const { term, tui } = createAnchoredTui(80, 24, { textRows, raw: true });
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			textRows[49] = styled("hello world");
+			term.clearWriteLog();
+			tui.start();
+			await settleRender(term);
+			const writes = term.getWriteLog().join("");
+			const suffixIndex = writes.indexOf(" world");
+			expect(suffixIndex).toBeGreaterThan(0);
+			expect(writes.slice(0, suffixIndex)).toContain(style);
+			expect(writes.slice(0, suffixIndex)).toContain(linkOpen);
+			expect(writes.slice(suffixIndex)).toContain(linkClose);
+			expect(writes.slice(suffixIndex)).toContain("\x1b[0m");
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.join(""),
+			).toBe(
+				["prior-shell", ...makeRows(80).slice(0, 49), "hello world", ...makeRows(80).slice(50), ...FOOTER].join(""),
+			);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("captures the native committed frontier when output grows during manual PageUp", async () => {
+		const { term, tui, textRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			for (let index = 72; index < 82; index++) {
+				textRows.push(`R${String(index).padStart(2, "0")}:`.padEnd(80, "g"));
+			}
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await settleRender(term);
+			tui.suspend();
+			await term.flush();
+			tui.start();
+			await settleRender(term);
+			expect(tui.followLiveViewport()).toBe(true);
+			await term.flush();
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	for (const action of ["repaint", "stop"] as const) {
+		it(`tracks Kitty placements emitted by anchored resume for later ${action}`, async () => {
+			const originalProtocol = TERMINAL.imageProtocol;
+			setTerminalImageProtocol(ImageProtocol.Kitty);
+			const placement = { imageId: 8801, placementId: 42, rows: 2 };
+			const textRows = makeRows(80);
+			textRows[70] = encodeKittyPlacement({ ...placement, columns: 4 });
+			const { term, tui, textRows: rows } = createAnchoredTui(80, 24, { textRows, raw: true });
+			let stopped = false;
+			try {
+				await startAnchored(term, tui);
+				tui.suspend();
+				await term.flush();
+				term.clearWriteLog();
+				tui.start();
+				await settleRender(term);
+				expect(extractKittyPlacementReferences(term.getWriteLog().join(""))).toEqual([placement]);
+				term.clearWriteLog();
+				if (action === "repaint") {
+					rows[70] = "plain".padEnd(80, "x");
+					tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+					await settleRender(term);
+				} else {
+					tui.stop();
+					stopped = true;
+				}
+				expect(term.getWriteLog().join("")).toContain(encodeKittyPlacementDelete(placement));
+			} finally {
+				if (!stopped) tui.stop();
+				setTerminalImageProtocol(originalProtocol);
 			}
 		});
 	}
