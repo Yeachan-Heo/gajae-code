@@ -1320,14 +1320,10 @@ export class SdkClient {
 		const resolveHello = incarnation.resolveHello;
 		incarnation.resolveHello = undefined;
 		incarnation.rejectHello = undefined;
-		const settleHello = (): void => {
-			resolveHello?.();
-		};
-		if (deferSettlement) this.#deferMessageSettlement(settleHello);
-		else settleHello();
-		// Reconnect observers must install their replay barrier before the next
-		// live frame can be processed, while promise continuations still yield
-		// past the WebSocket callback.
+		if (deferSettlement && resolveHello) this.#deferMessageSettlement(resolveHello);
+		else resolveHello?.();
+		// Replay consumers must hold live frames immediately, even when the hello
+		// promise settles on a later task to avoid re-entering Bun's receiver.
 		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 
