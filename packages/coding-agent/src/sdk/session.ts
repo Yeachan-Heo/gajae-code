@@ -7493,7 +7493,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const targetSessionId = sessionManager.getSessionId();
 				let recoveryValidated = false;
 				let recoveryFailure = "unavailable";
-				await withMaterializationEvidence(settings, durableSnapshot => {
+				await withMaterializationEvidence(settings, (durableSnapshot, enabledPatterns) => {
 					if (sessionManager.getSessionId() !== targetSessionId) return;
 					// Startup awaits can outlive a newer durable default write, chain append,
 					// or enabledModels narrowing. Re-read the receipt, persisted target chain,
@@ -7516,10 +7516,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						recoveryFailure = "stale";
 						return;
 					}
-					const enabledPatterns =
-						durableSnapshot !== undefined
-							? settings.resolveEnabledModelsFromDurableSnapshot(durableSnapshot)
-							: settings.get("enabledModels");
 					if (
 						!isModelAllowedByEnabledPatternsSync(
 							recoveredModel,

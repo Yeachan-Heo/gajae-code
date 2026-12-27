@@ -1090,17 +1090,41 @@ export class Settings implements NotificationSettingsReader {
 		return getDefault(path);
 	}
 
-	/**
-	 * Resolve effective `enabledModels` for a durable global config snapshot.
-	 * The cached global layer may lag an external durable write; project and
-	 * runtime layers still apply on top of the snapshot.
-	 */
-	resolveEnabledModelsFromDurableSnapshot(snapshot: Readonly<Record<string, unknown>>): string[] {
-		const merged = this.#mergeSettingsLayers(snapshot as RawSettings, this.#project, this.#overrides);
-		const value = getByPath(merged, ["enabledModels"]);
-		if (value === undefined) return structuredClone(getDefault("enabledModels"));
-		const pathScopedValue = resolvePathScopedStringArray("enabledModels", value, this.#cwd);
-		return structuredClone((pathScopedValue ?? value) as string[]);
+	/** Keep the project writer fence through the synchronous recovery append, inside the global transaction. */
+	async withRecoveryModelPolicy(
+		global: AtomicYamlConfigTransaction,
+		publish: (snapshot: Readonly<Record<string, unknown>>, enabledModels: string[]) => void,
+	): Promise<void> {
+		const apply = (project: RawSettings) => {
+			const snapshot = global.current;
+			const merged = this.#mergeSettingsLayers(snapshot as RawSettings, project, this.#overrides);
+			const value = getByPath(merged, ["enabledModels"]);
+			const patterns =
+				value === undefined
+					? getDefault("enabledModels")
+					: (resolvePathScopedStringArray("enabledModels", value, this.#cwd) ?? value);
+			publish(snapshot, structuredClone(patterns as string[]));
+		};
+		if (!this.#projectSettings) return apply({});
+
+		// Use the normal discovery pipeline (including legacy settings.json) without
+		// publishing a partially refreshed Settings instance to unrelated consumers.
+		const dir = path.resolve(this.#cwd, ".gjc");
+		const projectPath = path.join(dir, "config.yml");
+		const directory = fs.lstatSync(dir, { throwIfNoEntry: false });
+		if (!directory) {
+			// A read must not create a project configuration directory to store a lock.
+			const project = await this.#loadProjectSettings(true);
+			if (fs.lstatSync(dir, { throwIfNoEntry: false })) throw new Error("Project settings appeared during recovery");
+			return apply(project);
+		}
+		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(dir)))
+			throw new Error("Cannot verify the project configuration directory during recovery");
+		if (fs.lstatSync(projectPath, { throwIfNoEntry: false })?.isSymbolicLink())
+			throw new Error("Cannot lock a redirected project configuration during recovery");
+		const refresh = async () => apply(await this.#loadProjectSettings(true));
+		if (path.join(fs.realpathSync(dir), "config.yml") === global.configPath) return refresh();
+		await withAtomicYamlConfigTransaction(projectPath, refresh);
 	}
 
 	/**

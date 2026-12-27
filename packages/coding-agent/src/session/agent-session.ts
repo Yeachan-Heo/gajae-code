@@ -40208,7 +40208,7 @@ export class AgentSession {
 					let recoveryValidated = false;
 					let recoveryFailure = "unavailable";
 					pendingRecoveredDefaultChain = undefined;
-					await withMaterializationEvidence(this.settings, durableSnapshot => {
+					await withMaterializationEvidence(this.settings, (durableSnapshot, enabledPatterns) => {
 						assertStagedAuditSource();
 						if (
 							this.sessionManager.getSessionId() !== targetSessionId ||
@@ -40246,10 +40246,6 @@ export class AgentSession {
 							recoveryFailure = "stale";
 							return;
 						}
-						const enabledPatterns =
-							durableSnapshot !== undefined
-								? this.settings.resolveEnabledModelsFromDurableSnapshot(durableSnapshot)
-								: this.settings.get("enabledModels");
 						if (
 							!isModelAllowedByEnabledPatternsSync(
 								recoveredModel,

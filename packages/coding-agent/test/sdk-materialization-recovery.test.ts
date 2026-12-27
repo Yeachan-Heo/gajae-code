@@ -1498,8 +1498,11 @@ describe("SDK model-profile materialization recovery", () => {
 		});
 	}
 
-	it("holds the durable settings writer lock while appending a recovered default chain", async () => {
+	it("holds both durable settings writer locks while appending a recovered default chain", async () => {
 		const cwd = tempDir.path();
+		const projectPath = path.join(cwd, ".gjc", "config.yml");
+		await Bun.write(projectPath, "{}\n");
+		const projectLockPath = durableConfigLockPath(projectPath);
 		const agentDir = path.join(cwd, "profile");
 		const settings = await Settings.loadForScope({ cwd, agentDir });
 		try {
@@ -1536,7 +1539,7 @@ describe("SDK model-profile materialization recovery", () => {
 						chain.entries.length === newChain.length &&
 						chain.entries.every((entry, index) => entry === newChain[index])
 					) {
-						appendLockStates.push(fs.existsSync(lockPath));
+						appendLockStates.push(fs.existsSync(lockPath) && fs.existsSync(projectLockPath));
 					}
 					return originalAppend.call(this, chain);
 				});
@@ -1552,6 +1555,7 @@ describe("SDK model-profile materialization recovery", () => {
 			expect(appendLockStates.length).toBeGreaterThan(0);
 			expect(appendLockStates.every(Boolean)).toBe(true);
 			expect(fs.existsSync(lockPath)).toBe(false);
+			expect(fs.existsSync(projectLockPath)).toBe(false);
 		} finally {
 			await settings.close();
 		}
@@ -1868,6 +1872,59 @@ describe("SDK model-profile materialization recovery", () => {
 			await newerManager.dispose({ timeoutMs: 100 });
 		}
 	});
+
+	for (const installNewer of [false, true] as const) {
+		it(`idle release rollback after failed startup ${installNewer ? "preserves a newer owner" : "restores the predecessor"}`, async () => {
+			const oldHead = model("old-head");
+			const settings = recoverySettings();
+			const target = await createInterruptedTarget({
+				settings,
+				oldModel: oldHead,
+				oldChain: [selector(oldHead)],
+				newChain: [selector(model("new-head"))],
+			});
+			const openOwner = async () => {
+				const session = await createSdkSessionWithManager(
+					SessionManager.create(tempDir.path(), tempDir.path()),
+					recoverySettings(),
+				);
+				sessions.push(session);
+				const owner = AsyncJobManager.instance();
+				if (!owner) throw new Error("Missing startup manager");
+				return owner;
+			};
+			const predecessor = await openOwner();
+			const release = predecessor.beginIdleRelease();
+			if (!release) throw new Error("Expected idle predecessor");
+			let expected = predecessor;
+			try {
+				expect(predecessor.hasCapacity()).toBe(false);
+				let failedOwner: AsyncJobManager | undefined;
+				await expect(
+					createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
+						extensions: [
+							async () => {
+								if (failedOwner) return;
+								failedOwner = AsyncJobManager.instance();
+								await settings.setGlobalModelRoleAndFlush("default", selector(oldHead));
+							},
+						],
+					}),
+				).rejects.toThrow("invalidated by a newer durable default write");
+				expect(failedOwner).not.toBe(predecessor);
+				expect(failedOwner?.isLive()).toBe(false);
+				expect(AsyncJobManager.instance()).not.toBe(failedOwner);
+				if (installNewer) {
+					expected = await openOwner();
+					expect(expected).not.toBe(predecessor);
+				}
+			} finally {
+				release.rollback();
+			}
+			expect(predecessor.hasCapacity()).toBe(true);
+			expect(AsyncJobManager.instance()).toBe(expected);
+		});
+	}
 
 	it("does not restore a terminated previous async job manager after a failed startup", async () => {
 		const oldHead = model("old-head");
@@ -2266,21 +2323,35 @@ describe("SDK model-profile materialization recovery", () => {
 	});
 
 	for (const surface of ["startup", "switch"] as const) {
-		for (const externalWrite of [false, true] as const) {
-			it(`fails closed when enabledModels is narrowed during ${surface} recovery (${externalWrite ? "external" : "in-process"} write)`, async () => {
+		for (const write of ["in-process", "external", "project-only", "legacy-project"] as const) {
+			it(`fails closed when enabledModels is narrowed during ${surface} recovery (${write} write)`, async () => {
 				const oldHead = model("old-head");
 				const newHead = model("new-head");
 				const oldChain = [selector(oldHead)];
 				const newChain = [selector(newHead)];
+				const initialPolicy = [...oldChain, ...newChain];
+				const projectWrite = write === "project-only" || write === "legacy-project";
+				const projectPath = path.join(
+					tempDir.path(),
+					".gjc",
+					write === "legacy-project" ? "settings.json" : "config.yml",
+				);
+				if (projectWrite) await Bun.write(projectPath, JSON.stringify({ enabledModels: initialPolicy }));
 				const { settings, configPath } = await loadDurableRecoverySettings();
 				try {
 					const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
-					settings.set("enabledModels", [selector(oldHead), selector(newHead)]);
+					if (!projectWrite) settings.set("enabledModels", initialPolicy);
 					await settings.flushOrThrow();
+					expect(settings.get("enabledModels")).toEqual(initialPolicy);
+					const configBefore = await Bun.file(configPath).text();
 					const targetBefore = await Bun.file(target.file).text();
 					let raced = false;
 					const narrowEnabledModels = async (): Promise<void> => {
-						if (!externalWrite) {
+						if (projectWrite) {
+							await Bun.write(projectPath, JSON.stringify({ enabledModels: oldChain }));
+							return;
+						}
+						if (write === "in-process") {
 							settings.set("enabledModels", [selector(oldHead)]);
 							await settings.flushOrThrow();
 							return;
@@ -2347,7 +2418,12 @@ describe("SDK model-profile materialization recovery", () => {
 					}
 					expect(raced).toBe(true);
 					expect(await Bun.file(target.file).text()).toBe(targetBefore);
-					expect(await Bun.file(configPath).text()).toContain(selector(oldHead));
+					if (projectWrite) {
+						expect(await Bun.file(configPath).text()).toBe(configBefore);
+						expect(await Bun.file(projectPath).json()).toEqual({ enabledModels: oldChain });
+					} else {
+						expect(await Bun.file(configPath).text()).toContain(selector(oldHead));
+					}
 				} finally {
 					await settings.close();
 				}
