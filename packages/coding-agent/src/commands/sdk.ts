@@ -84,11 +84,13 @@ import {
 	spawnAnchorAttestationRestartNotice,
 } from "../sdk/cli/spawn-anchor-attestation-cli";
 import { runSdkGuidesCli } from "../sdk/guides/cli";
+import { InheritedContextGate } from "../sdk/inherited-context";
 import {
 	type CreateLifecycleAgentSessionResult,
 	createLifecycleAgentSession,
 	type SdkLifecycleStartupOwner,
 } from "../sdk/lifecycle-session";
+import { getSecureLocalAuthority } from "../sdk/secure-local-authority";
 import { listManagedSessionCandidates, resolveManagedSessionScope } from "../sdk/session-directory";
 import type { ResumeSessionIdentity } from "../sdk/session-readonly/storage";
 import {
@@ -718,6 +720,14 @@ export async function runSessionHost(
 	let constructionCleanupComplete = true;
 	const agentDir = process.env.GJC_AGENT_DIR;
 	if (!agentDir) throw new Error("GJC_AGENT_DIR is required for sdk session-host-internal.");
+	const inheritedContext = request.inheritedContext
+		? new InheritedContextGate(
+				await getSecureLocalAuthority(agentDir),
+				request.inheritedContext,
+				agentDir,
+				request.modelId!,
+			)
+		: undefined;
 	const cwd = timing.cwd ?? process.cwd();
 	const cwdSeamSnapshots = sdkCwdEqualitySnapshots(cwd);
 	// Drop rejected copies before startup work can spawn a child that inherits them.
@@ -1298,6 +1308,13 @@ export async function runSessionHost(
 			async () => {
 				sessionManagerTransferred = true;
 				const sessionOptions: Parameters<typeof createLifecycleSession>[0] = {
+					inheritedContext,
+					// Hosted-child MCP discovery is deferred until the signed inherited context
+					// installs. Deny managed notification delivery without disabling the SDK
+					// lifecycle identity stream.
+					...(inheritedContext
+						? { enableMcpAutoload: inheritedContext.enableMcpAutoload, notificationHostModeSupported: false }
+						: {}),
 					cwd,
 					agentDir,
 					ephemeral: request.ephemeral,
@@ -1380,7 +1397,7 @@ export async function runSessionHost(
 		throw failure;
 	}
 	const { parsed } = opened;
-	const { session, startDeferredMemoryBackend } = created;
+	const { session, startDeferredMemoryBackend, startDeferredMcpConfig } = created;
 	let lifecycleTranscriptPath: string | undefined;
 	session.registerToolSessionTransitionCleanup(async () => {
 		await session.sessionManager.ensureOnDisk();
@@ -1688,6 +1705,19 @@ export async function runSessionHost(
 		});
 	});
 	await startupCommitWrite;
+	if (inheritedContext) {
+		if (!(await inheritedContext.awaitInstallation(10_000))) {
+			await requestSessionStop();
+			return;
+		}
+		if (startDeferredMcpConfig) {
+			try {
+				await startDeferredMcpConfig();
+			} catch (error) {
+				logger.warn("Hosted child MCP startup failed", { error: String(error) });
+			}
+		}
+	}
 	// Readiness is published; the session is live. Memory startup issues one LLM
 	// request per queued rollout, so it must run outside the readiness window and
 	// its failure must never take the session down.

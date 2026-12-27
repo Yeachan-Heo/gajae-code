@@ -58,6 +58,7 @@ test("a failed Copilot refresh keeps the verified inventory without extending it
 		providerId: "github-copilot",
 		cacheDbPath,
 		cacheDynamicModelProvenance: "account-a",
+		copilotSubscriptionAuth: true,
 		cacheTtlMs: 1000,
 		now: () => now,
 		fetchDynamicModels: async () => null,
@@ -93,7 +94,13 @@ test("Copilot offline discovery rejects stale, unbound, foreign and incomplete s
 	const now = Date.now();
 	const [base] = getBundledModels("github-copilot");
 	const accountOnly = { ...base, id: "account-only" };
-	const options = { providerId: "github-copilot", cacheDbPath, cacheTtlMs: 1000, now: () => now };
+	const options = {
+		providerId: "github-copilot",
+		cacheDbPath,
+		copilotSubscriptionAuth: true,
+		cacheTtlMs: 1000,
+		now: () => now,
+	};
 	try {
 		for (const [age, authoritative, provenance, ids] of [
 			[1001, true, "current", [accountOnly.id]],
@@ -104,6 +111,43 @@ test("Copilot offline discovery rejects stale, unbound, foreign and incomplete s
 		] as const) {
 			writeModelCache("github-copilot", now - age, [accountOnly], authoritative, "", cacheDbPath, ids, provenance);
 			const result = await resolveProviderModels({ ...options, cacheDynamicModelProvenance: "current" }, "offline");
+			expect(result.dynamicModelIds).toBeUndefined();
+			expect(result.models.some(model => model.id === accountOnly.id)).toBe(false);
+			expect(result.models.some(model => model.id === base.id)).toBe(true);
+		}
+	} finally {
+		await fs.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("Copilot offline discovery serves an expired same-credential API-key cache", async () => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "copilot-api-key-offline-"));
+	const cacheDbPath = path.join(dir, "models.db");
+	const now = Date.now();
+	const [base] = getBundledModels("github-copilot");
+	const accountOnly = { ...base, id: "api-key-only" };
+	const options = {
+		providerId: "github-copilot",
+		cacheDbPath,
+		cacheDynamicModelProvenance: "current",
+		cacheTtlMs: 1000,
+		now: () => now,
+	};
+	try {
+		writeModelCache("github-copilot", now - 1001, [accountOnly], true, "", cacheDbPath, [accountOnly.id], "current");
+		const expired = await resolveProviderModels(options, "offline");
+		expect(expired.cacheFresh).toBe(false);
+		expect(expired.dynamicModelIds).toEqual([accountOnly.id]);
+		expect(expired.models.some(model => model.id === accountOnly.id)).toBe(true);
+		expect(expired.models.some(model => model.id === base.id)).toBe(true);
+
+		for (const [provenance, ids] of [
+			["other", [accountOnly.id]],
+			[undefined, [accountOnly.id]],
+			["current", ["missing"]],
+		] as const) {
+			writeModelCache("github-copilot", now, [accountOnly], true, "", cacheDbPath, ids, provenance);
+			const result = await resolveProviderModels(options, "offline");
 			expect(result.dynamicModelIds).toBeUndefined();
 			expect(result.models.some(model => model.id === accountOnly.id)).toBe(false);
 			expect(result.models.some(model => model.id === base.id)).toBe(true);
