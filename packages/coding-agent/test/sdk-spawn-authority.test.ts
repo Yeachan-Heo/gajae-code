@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withFileLock } from "../src/config/file-lock";
+import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import {
 	awaitSpawnHostRegistration,
 	Broker,
@@ -2642,6 +2643,89 @@ describe("Broker spawn flow driver", () => {
 			expect(dispatchesAfterRestart).toBe(0);
 		} finally {
 			await broker.stop();
+		}
+	});
+
+	it("closes a legacy Darwin proof-only headless child during startup recovery", async () => {
+		const agentDir = await temp();
+		const cwd = await temp();
+		const brokerKey = await getBrokerIdentityKey(agentDir);
+		const store = new SpawnAuthorityStore(agentDir, brokerKey);
+		await store.open();
+		const child = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		const childSessionId = "legacy-darwin-child";
+		try {
+			const incarnation = processIncarnation(child.pid);
+			if (!incarnation) throw new Error("child incarnation unavailable");
+			const providerIdentity = "legacy-darwin-provider";
+			const stateFile = path.join(
+				sessionRuntimeDir(cwd, childSessionId),
+				"spawn-substrates",
+				`${providerIdentity}.json`,
+			);
+			await fs.mkdir(path.dirname(stateFile), { recursive: true });
+			await fs.writeFile(
+				stateFile,
+				`${JSON.stringify({
+					version: 1,
+					pid: child.pid,
+					processIncarnation: incarnation,
+					providerIdentity,
+					childSessionId,
+					createdAt: Date.now(),
+				})}\n`,
+			);
+			const proof: SpawnSubstrateProof = {
+				substrateKind: "headless",
+				providerIdentity,
+				pid: child.pid,
+				processIncarnation: incarnation,
+				stateFileProof: { stateFile, childSessionId },
+			};
+			const owner = await store.claimOrJoin("legacy-darwin-proof-only", bindingMac, bindingMac, "root-session");
+			if (owner.kind !== "owner") throw new Error("expected owner");
+			await store.persistTransition("legacy-darwin-proof-only", {
+				claimId: owner.claim.claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: childSessionId,
+				launchCwd: cwd,
+			});
+			await store.persistTransition("legacy-darwin-proof-only", {
+				claimId: owner.claim.claimId,
+				from: "substrate_starting",
+				to: "substrate_starting",
+				childId: childSessionId,
+				substrateProof: proof,
+			});
+			await store.releaseOwner("legacy-darwin-proof-only");
+			const broker = new Broker({
+				agentDir,
+				masterCapabilityVerifier: verifier,
+				spawnSubstrateProvider: createSpawnSubstrateProvider({
+					platform: "darwin",
+					selectMultiplexer: () => "none",
+					launchStateRoot: agentDir,
+				}),
+			});
+			await broker.start();
+			try {
+				await Promise.race([
+					child.exited,
+					Bun.sleep(5_000).then(() => {
+						throw new Error("legacy Darwin headless child was not closed during startup recovery");
+					}),
+				]);
+				const recovered = new SpawnAuthorityStore(agentDir, brokerKey);
+				await recovered.open();
+				expect(recovered.claim("legacy-darwin-proof-only")?.state).toBe("closed");
+				expect(recovered.authority("legacy-darwin-proof-only")).toBeUndefined();
+			} finally {
+				await broker.stop();
+			}
+		} finally {
+			if (child.exitCode === null) child.kill(9);
+			await child.exited.catch(() => undefined);
 		}
 	});
 });
