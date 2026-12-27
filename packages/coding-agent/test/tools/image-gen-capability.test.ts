@@ -56,7 +56,9 @@ describe("isOpenAIHostedImageModel", () => {
 		Bun.env.OPENAI_BASE_URL = "https://proxy.example/v1";
 		try {
 			expect(
-				isOpenAIHostedImageModel(model({ id: "gpt-5.5", api: "openai-responses", provider: "openai", baseUrl: "" })),
+				isOpenAIHostedImageModel(
+					model({ id: "gpt-5.5", api: "openai-responses", provider: "openai", baseUrl: "" }),
+				),
 			).toBe(false);
 			expect(
 				isOpenAIHostedImageModel(
