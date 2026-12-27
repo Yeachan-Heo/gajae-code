@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils/temp";
 import * as whichModule from "@gajae-code/utils/which";
@@ -165,6 +166,14 @@ test("does not follow replaced files or expose decoder errors and paths", async 
 	expect(typeof failed).toBe("string");
 	expect(failed).not.toContain(dir.path());
 	expect(await prepareAudio(ref, { signal: AbortSignal.abort() })).toContain("cancelled");
-	await Bun.write(file, "different content");
+	// A same-length overwrite can share the original timestamp on coarse filesystems.
+	// Replace the file while both inodes exist, so this tests identity, not clock resolution.
+	const replacement = path.join(dir.path(), "replacement.wav");
+	await Bun.write(replacement, "different content");
+	await fs.rename(replacement, file);
 	expect(await prepareAudio(ref)).toContain("changed or is unavailable");
+	const rewritten = await attach(file);
+	await Bun.write(file, "not an audio file");
+	await fs.utimes(file, 1_700_000_000, 1_700_000_000);
+	expect(await prepareAudio(rewritten)).toContain("changed or is unavailable");
 });
