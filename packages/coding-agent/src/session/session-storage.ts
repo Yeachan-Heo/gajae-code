@@ -585,7 +585,11 @@ export interface SessionStorage extends SessionStorageReader {
 	 * Verified hard delete bound to exact identity evidence. Removes the verified
 	 * artifact directory first, revalidates, and unlinks the transcript last. Returns
 	 * typed partial-cleanup evidence for exact-identity retry; never returns success
-	 * for a partial deletion.
+	 * for a partial deletion. A provider may remove artifacts and transcript in one
+	 * call and return `{ kind: "deleted" }`. Replaying the target from a durable
+	 * pre-call receipt after an interruption must converge: when both are already
+	 * absent, return `{ kind: "deleted" }` or report the absent transcript as a `stat`
+	 * verification error; the broker treats absence of both as completion.
 	 */
 	deleteSessionVerified?(target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult>;
 	/**

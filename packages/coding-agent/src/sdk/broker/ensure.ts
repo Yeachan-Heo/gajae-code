@@ -917,7 +917,7 @@ function trustedBrokerTestSignalDirectory(
  */
 function hasConfiguredHostSessionStorageModule(environment: NodeJS.ProcessEnv): boolean {
 	for (const name of Object.keys(environment)) {
-		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		if (canonicalEnvKey(name) !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
 		if (environment[name]) return true;
 	}
 	return false;
@@ -978,7 +978,7 @@ function hostSessionStorageModuleLaunchState(
 		return { rejected: true };
 	const candidates: Array<{ name: string; value: string }> = [];
 	for (const name of Object.keys(environment)) {
-		if (name.toUpperCase() !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
+		if (canonicalEnvKey(name) !== HOST_SESSION_STORAGE_MODULE_ENV) continue;
 		const value = environment[name];
 		if (value) candidates.push({ name, value });
 	}

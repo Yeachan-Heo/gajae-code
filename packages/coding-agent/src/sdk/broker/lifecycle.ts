@@ -7590,6 +7590,31 @@ async function hostStoreTranscriptAbsent(
 	}
 }
 
+async function hostStoreArtifactsAbsent(
+	storage: SessionStorage,
+	target: VerifiedSessionDeleteTarget,
+): Promise<boolean> {
+	if (target.artifactsRemoved === true || target.artifactsAbsentAtAuthorization === true) return true;
+	const artifactRoot = target.transcriptPath.endsWith(".jsonl")
+		? target.transcriptPath.slice(0, -6)
+		: target.transcriptPath;
+	const candidates = [
+		artifactRoot,
+		target.detachedArtifactsPath,
+		target.plannedArtifactsPath,
+		target.plannedArtifactsPath ? `${target.plannedArtifactsPath}.removing` : undefined,
+		target.retainedArtifactsSuccessorPath,
+		target.retainedArtifactsPlaceholderPath,
+		target.retainedArtifactsUnknownPath,
+	].filter((candidate): candidate is string => candidate !== undefined);
+	try {
+		for (const candidate of candidates) if (await storage.exists(candidate)) return false;
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function executeHostStoreDelete(
 	broker: Broker,
 	identity: string,
@@ -7630,7 +7655,16 @@ async function executeHostStoreDelete(
 			result = await validated.storage.deleteSessionVerified!(target);
 		} catch (error) {
 			if (error instanceof SessionDeleteVerificationError) {
-				if (target.artifactsRemoved !== true) {
+				// A provider may remove artifacts and transcript in one call without a durable
+				// artifacts-removed handoff. After a crash before the terminal ledger transition,
+				// a replay from the pre-call receipt proves completion when both are already absent,
+				// even though `artifactsRemoved` is unset and the provider reports the missing
+				// transcript as a stat verification error.
+				const transcriptGone =
+					error.kind === "stat" && (await hostStoreTranscriptAbsent(validated.storage, target));
+				if (transcriptGone && (await hostStoreArtifactsAbsent(validated.storage, target))) {
+					result = { kind: "deleted" };
+				} else if (target.artifactsRemoved !== true) {
 					const receipt = hostStoreDeleteReceipt({
 						target,
 						metadataRoot: validated.metadataRoot,
@@ -7653,13 +7687,10 @@ async function executeHostStoreDelete(
 						response: pending,
 					});
 					return pending;
-				}
-				// Artifacts are already removed, so the transcript unlink may have landed before its
-				// completion was recorded. Absence in the host store is completion evidence; any other
-				// verification failure stays replayable instead of becoming an immutable terminal error.
-				const transcriptGone =
-					error.kind === "stat" && (await hostStoreTranscriptAbsent(validated.storage, target));
-				if (!transcriptGone) {
+				} else {
+					// Artifacts are already removed, so the transcript unlink may have landed before its
+					// completion was recorded. Absence in the host store is completion evidence; any other
+					// verification failure stays replayable instead of becoming an immutable terminal error.
 					const receipt = hostStoreDeleteReceipt({
 						target,
 						metadataRoot: validated.metadataRoot,
@@ -7681,7 +7712,6 @@ async function executeHostStoreDelete(
 					});
 					return pending;
 				}
-				result = { kind: "deleted" };
 			} else {
 				return fail(
 					"unavailable",

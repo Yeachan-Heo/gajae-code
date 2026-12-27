@@ -87,6 +87,13 @@ export function createSessionStorage(): SessionStorage {
 		return result;
 	};
 	const verifiedDelete = async (target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult> => {
+		if (process.env.GJC_TEST_VAULT_ONE_CALL_DELETE === "1") {
+			const mapped = mapTarget(target);
+			if (fsSync.existsSync(mapped.transcriptPath)) {
+				await inner.deleteSessionWithArtifacts(mapped.transcriptPath);
+				return { kind: "deleted" };
+			}
+		}
 		const detachCrashMarker = process.env.GJC_TEST_VAULT_FAIL_AFTER_ARTIFACT_DETACH_MARKER;
 		if (detachCrashMarker && fsSync.existsSync(detachCrashMarker)) {
 			fsSync.rmSync(detachCrashMarker, { force: true });

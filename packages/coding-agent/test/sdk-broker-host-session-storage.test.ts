@@ -280,6 +280,51 @@ describe("broker session.resume with a host-supplied session store", () => {
 		}
 	}, 120_000);
 
+	it("replays a one-call host-store deletion after a crash before the terminal ledger transition", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "one-call delete");
+		const logicalRoot = path.join(agentDir, "sessions");
+		const physicalTranscript = path.join(vault, path.relative(logicalRoot, sessionPath));
+		const physicalArtifacts = physicalTranscript.slice(0, -6);
+		await fs.mkdir(physicalArtifacts, { recursive: true });
+		await fs.writeFile(path.join(physicalArtifacts, "artifact.txt"), "one-call artifact payload");
+		const previousOneCall = process.env.GJC_TEST_VAULT_ONE_CALL_DELETE;
+		process.env.GJC_TEST_VAULT_ONE_CALL_DELETE = "1";
+		const key = "vault-one-call-delete-crash";
+		const originalTransition = broker.ledger.transition.bind(broker.ledger);
+		const transition = vi.spyOn(broker.ledger, "transition").mockImplementation(async (identity, state, fields) => {
+			if (state === "terminal_ok") throw new Error("simulated broker crash before terminal ledger transition");
+			return originalTransition(identity, state, fields);
+		});
+		try {
+			await expect(
+				broker.handleRequest("session.delete", { sessionId, sessionPath, cwd: root, target: { path: root } }, key),
+			).rejects.toThrow("simulated broker crash before terminal ledger transition");
+			expect(storage.existsSync(sessionPath)).toBe(false);
+			expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+			expect(await fs.stat(physicalArtifacts).catch(() => null)).toBeNull();
+		} finally {
+			transition.mockRestore();
+		}
+		try {
+			await broker.stop();
+			const fresh = new Broker({ agentDir });
+			cleanups.push(async () => {
+				await fresh.stop();
+			});
+			await fresh.start();
+			const replayed = await fresh.handleRequest("session.delete", { sessionId }, key);
+			expect(replayed).toMatchObject({ ok: true, result: { sessionId } });
+			expect(await fresh.handleRequest("session.delete", { sessionId }, key)).toMatchObject({
+				ok: true,
+				result: { sessionId },
+			});
+		} finally {
+			if (previousOneCall === undefined) delete process.env.GJC_TEST_VAULT_ONE_CALL_DELETE;
+			else process.env.GJC_TEST_VAULT_ONE_CALL_DELETE = previousOneCall;
+		}
+	});
+
 	it("deletes a host-store transcript through session.delete with durable cleanup replay", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
 		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "delete me");

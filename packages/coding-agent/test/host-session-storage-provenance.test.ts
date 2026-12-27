@@ -263,12 +263,26 @@ describe("broker auto-start environment host storage module provenance", () => {
 		});
 	});
 
-	it("rejects a lowercase project dotenv key passed through the named launch environment", async () => {
+	it("applies platform-aware matching to a lowercase project key passed through the named launch environment", async () => {
 		const lower = ENV.toLowerCase();
 		const environment = await brokerChildEnv(`${lower}=/project/module.ts\n`, "/project/module.ts", lower);
 		expect(environment).not.toHaveProperty(ENV);
 		expect(environment).not.toHaveProperty(lower);
-		expect(environment[REJECTED_ENV]).toBe("1");
+		// Windows environment names are case-insensitive; POSIX preserves case, so the
+		// lowercase alias is neither a configured module nor a rejection.
+		expect(environment[REJECTED_ENV]).toBe(process.platform === "win32" ? "1" : undefined);
+	});
+
+	it("does not promote a noncanonical lowercase launch key on POSIX", async () => {
+		const lower = ENV.toLowerCase();
+		const environment = await brokerChildEnv(undefined, "/opt/operator-module.ts", lower);
+		expect(environment).not.toHaveProperty(lower);
+		if (process.platform === "win32") {
+			expect(environment[ENV]).toBe("/opt/operator-module.ts");
+		} else {
+			expect(environment).not.toHaveProperty(ENV);
+			expect(environment[REJECTED_ENV]).toBeUndefined();
+		}
 	});
 
 	it("does not trust a rejection marker repeated by the project declaration", async () => {
