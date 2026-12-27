@@ -806,17 +806,22 @@ export class RuntimeOwner {
 						await this.#framePersistence.writeSessionState(this.#opts.root, current);
 					});
 				}
-			} else if (
-				mapped.kind === "rpc_agent_completed" &&
-				state &&
-				state.lifecycle !== "completed" &&
-				state.lifecycle !== "retired" &&
-				state.lifecycle !== "finalizing"
-			) {
-				state.lifecycle = "finalizing";
-				state.schemaVersion = SESSION_SCHEMA_VERSION;
-				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
-				await this.#framePersistence.writeSessionState(this.#opts.root, state);
+			} else if (mapped.kind === "rpc_agent_completed" && state) {
+				await this.#withLifecycleMutation(async () => {
+					const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+					if (
+						!current ||
+						current.pendingDispatch ||
+						current.lifecycle === "completed" ||
+						current.lifecycle === "retired" ||
+						current.lifecycle === "finalizing"
+					)
+						return;
+					current.lifecycle = "finalizing";
+					current.schemaVersion = SESSION_SCHEMA_VERSION;
+					current.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+					await this.#framePersistence.writeSessionState(this.#opts.root, current);
+				});
 			}
 		}
 		await this.#emit(

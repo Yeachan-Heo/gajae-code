@@ -1005,6 +1005,50 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.reconcileCalls).toBeGreaterThanOrEqual(2);
 	});
 
+	it("serializes an uncorrelated agent_end against a concurrent dispatch intent", async () => {
+		const transport = new DurableHostTransport();
+		const terminalWriteStarted = Promise.withResolvers<void>();
+		const releaseTerminalWrite = Promise.withResolvers<void>();
+		const intentWriteAttempted = Promise.withResolvers<void>();
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			framePersistence: {
+				async writeSessionState(writeRoot, state) {
+					if (state.pendingDispatch) intentWriteAttempted.resolve();
+					if (!state.pendingDispatch && state.lifecycle === "finalizing") {
+						terminalWriteStarted.resolve();
+						await releaseTerminalWrite.promise;
+					}
+					return writeSessionState(writeRoot, state);
+				},
+			},
+		});
+		const info = await owner.start();
+		transport.emitLifecycle("agent_end");
+		await terminalWriteStarted.promise;
+
+		const submitPromise = callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "racing dispatch" },
+		});
+		const reachedIntentWrite = await Promise.race([
+			intentWriteAttempted.promise.then(() => true),
+			Bun.sleep(50).then(() => false),
+		]);
+		releaseTerminalWrite.resolve();
+		const submitted = (await submitPromise) as Record<string, unknown>;
+		expect(reachedIntentWrite).toBe(false);
+		expect(submitted.ok).toBe(false);
+		expect(submitted.evidence).toMatchObject({ reason: "lifecycle-not-idle:finalizing" });
+		expect(transport.sendCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("finalizing");
+		expect(state?.pendingDispatch).toBeUndefined();
+	});
+
 	it("blocks a submit that passed entry checks from dispatching while finalization is in progress", async () => {
 		const stateLookupStarted = Promise.withResolvers<void>();
 		const releaseStateLookup = Promise.withResolvers<void>();
