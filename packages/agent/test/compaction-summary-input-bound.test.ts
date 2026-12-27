@@ -227,6 +227,90 @@ describe("generateSummary request stays within the context window", () => {
 		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(budgetTokens + 2_000);
 	});
 
+	it("keeps all Verified findings when the previous summary is cut", async () => {
+		const captured = spyCompleteSimple();
+		const summary = [
+			"## Goal\nShip the fix",
+			`## Notes\n${"p".repeat(30_000)}`,
+			"## Verified findings\n- src/app.ts:10-20 -> checked, no problem\n- src/auth.ts:44 -> missing null guard",
+			`## More notes\n${"q".repeat(30_000)}`,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
+
+		expect(captured).toHaveLength(1);
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previous = promptText.slice(promptText.indexOf("<previous-summary>"));
+		expect(previous).toContain("characters of the previous summary elided");
+		expect(previous).toContain("## Verified findings");
+		expect(previous).toContain("- src/app.ts:10-20 -> checked, no problem");
+		expect(previous).toContain("- src/auth.ts:44 -> missing null guard");
+		expect(previous).toContain("## Goal\nShip the fix");
+		expect(previous).toContain("## Progress\n- Latest step");
+		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(budgetTokens + 2_000);
+	});
+
+	it("fails before dispatch when Verified findings cannot fit the previous summary budget", async () => {
+		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage("summary text"));
+		const summary = [
+			"## Goal\nShip the fix",
+			`## Verified findings\n- src/file.ts:1-100 -> ${`x`.repeat(40_000)}`,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "Fix the build", timestamp: Date.now() },
+			makeAssistantMessage("Working on it."),
+		];
+
+		await expect(generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary)).rejects.toThrow(
+			/Verified findings/,
+		);
+		expect(complete).not.toHaveBeenCalled();
+	});
+
+	it("keeps all Verified findings when the generated summary is oversized", async () => {
+		const oversizedSummary = [
+			"## Goal\nShip the fix",
+			`## Notes\n${"p".repeat(30_000)}`,
+			"## Verified findings\n- src/app.ts:10-20 -> checked, no problem\n- src/auth.ts:44 -> missing null guard",
+			`## More notes\n${"q".repeat(30_000)}`,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage(oversizedSummary));
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key");
+
+		const maxTokens = Math.floor(0.8 * 2_000);
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(maxTokens);
+		expect(result).toContain("## Verified findings");
+		expect(result).toContain("- src/app.ts:10-20 -> checked, no problem");
+		expect(result).toContain("- src/auth.ts:44 -> missing null guard");
+	});
+
+	it("fails explicitly when generated summary Verified findings cannot fit the output budget", async () => {
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(
+			makeAssistantMessage(
+				[
+					"## Goal\nShip the fix",
+					`## Verified findings\n- src/file.ts:1-100 -> ${"x".repeat(40_000)}`,
+					"## Progress\n- Latest step",
+				].join("\n\n"),
+			),
+		);
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		await expect(generateSummary(messages, MODEL, 2_000, "test-key")).rejects.toThrow(
+			/model output budget cannot fit the Verified findings in the local summary/,
+		);
+	});
+
 	it("uses a positive output cap on a small window instead of expanding to the model default", async () => {
 		const requests: Array<{ context: Context; maxTokens?: number }> = [];
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context, options) => {

@@ -11,7 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
-import { artifactFileId, findArtifactFilename } from "./artifact-filename";
+import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
 	ensureManagedDirectory,
 	ManagedSessionDescendantStore,
@@ -42,14 +42,6 @@ function isSafeFilename(filename: string): boolean {
 const MAX_ATTEMPT_ID_LENGTH = 128;
 // Allow races with other writers, but never spin indefinitely on a busy ID namespace.
 const MAX_ID_CLAIM_ATTEMPTS = 64;
-
-function observedArtifactId(file: string): number {
-	const match = artifactFileId(file) ?? /^\.artifact-id-(\d+)$/.exec(file)?.[1];
-	if (!match) return -1;
-	const id = Number(match);
-	if (!Number.isSafeInteger(id)) throw new Error("artifact_id_out_of_range");
-	return id;
-}
 
 function assertSafeAttemptId(attemptId: string): void {
 	if (!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId) || attemptId.length > MAX_ATTEMPT_ID_LENGTH)
@@ -763,26 +755,28 @@ export class ArtifactManager {
 		return { store, filename, size: stat.size, expectedDescriptor: stat };
 	}
 
-	async readRange(id: string, range: ArtifactByteRange = {}): Promise<string> {
-		if (this.#store || this.#attemptId !== undefined) {
-			const artifact = await this.#captureManagedArtifact(id);
-			if (!artifact) throw new Error(`artifact://${id} not found`);
+	/** Bind size and subsequent byte reads to one verified leaf, never to a reopened pathname. */
+	async captureManagedRead(id: string) {
+		if (!this.#store) throw new Error("Managed artifact read requires retained authority");
+		return this.#captureRead(id);
+	}
+
+	async #captureRead(id: string) {
+		const artifact = await this.#captureManagedArtifact(id);
+		if (!artifact) return null;
+		const { store } = artifact;
+		const readRange = (range: ArtifactByteRange = {}): string => {
 			const { start, endExclusive } = normalizeByteRange(artifact.size, range);
 			const length = Math.max(0, endExclusive - start);
 			let bytes: Uint8Array;
 			if (length <= ARTIFACT_RANGE_READ_CHUNK_BYTES) {
-				bytes = artifact.store.readRangeExpectedSync(
-					artifact.filename,
-					start,
-					length,
-					artifact.expectedDescriptor,
-				).bytes;
+				bytes = store.readRangeExpectedSync(artifact.filename, start, length, artifact.expectedDescriptor).bytes;
 			} else {
 				const complete = Buffer.allocUnsafe(length);
 				let offset = 0;
 				while (offset < length) {
 					const chunkLength = Math.min(ARTIFACT_RANGE_READ_CHUNK_BYTES, length - offset);
-					const chunk = artifact.store.readRangeExpectedSync(
+					const chunk = store.readRangeExpectedSync(
 						artifact.filename,
 						start + offset,
 						chunkLength,
@@ -794,6 +788,15 @@ export class ArtifactManager {
 				bytes = complete;
 			}
 			return new TextDecoder().decode(bytes);
+		};
+		return { filename: artifact.filename, size: artifact.size, readRange };
+	}
+
+	async readRange(id: string, range: ArtifactByteRange = {}): Promise<string> {
+		if (this.#store || this.#attemptId !== undefined) {
+			const artifact = await this.#captureRead(id);
+			if (!artifact) throw new Error(`artifact://${id} not found`);
+			return artifact.readRange(range);
 		}
 		const artifactPath = await this.getPath(id);
 		if (!artifactPath) throw new Error(`artifact://${id} not found`);
