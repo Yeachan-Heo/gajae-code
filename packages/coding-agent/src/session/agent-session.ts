@@ -34192,20 +34192,51 @@ export class AgentSession {
 		// unique content matches unchanged clones, and a unique source timestamp covers
 		// security-boundary deep clones (such as function hooks) that drop symbols. A unique
 		// role/content match also covers rewritten clones that change only their timestamp.
-		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
-		const retainedUserEntryIds = retainedSourceMessages.map(message => {
+		// Strong matches reserve their entry ids before content-only fallback runs, so two
+		// transformed turns can never share one source id; ambiguous, conflicting, or
+		// rewritten turns omit provenance instead of guessing by position.
+		const retainedUserEntryIds: Array<string | undefined> = retainedSourceMessages.map(() => undefined);
+		const reservedEntryIds = new Set<string>();
+		const contentFallbackIndices: number[] = [];
+		for (let index = 0; index < retainedSourceMessages.length; index++) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
 			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
-			if (direct) return direct;
+			if (direct) {
+				if (reservedEntryIds.has(direct)) continue;
+				reservedEntryIds.add(direct);
+				retainedUserEntryIds[index] = direct;
+				continue;
+			}
 			const signature = JSON.stringify(message);
 			const matched = sourceIdBySignature.get(signature);
-			if (matched !== undefined) return matched ?? undefined;
+			if (matched !== undefined) {
+				if (matched && !reservedEntryIds.has(matched)) {
+					reservedEntryIds.add(matched);
+					retainedUserEntryIds[index] = matched;
+				}
+				continue;
+			}
 			const key = timestampKey(message);
 			const matchedTimestamp = key ? sourceIdByTimestamp.get(key) : undefined;
-			if (matchedTimestamp !== undefined) return matchedTimestamp ?? undefined;
+			if (matchedTimestamp !== undefined) {
+				if (matchedTimestamp && !reservedEntryIds.has(matchedTimestamp)) {
+					reservedEntryIds.add(matchedTimestamp);
+					retainedUserEntryIds[index] = matchedTimestamp;
+				}
+				continue;
+			}
+			contentFallbackIndices.push(index);
+		}
+		for (const index of contentFallbackIndices) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
 			const contentSignature = contentKey(message);
 			const matchedContent = contentSignature ? sourceIdByContentSignature.get(contentSignature) : undefined;
-			return matchedContent ?? undefined;
-		});
+			if (!matchedContent || reservedEntryIds.has(matchedContent)) continue;
+			reservedEntryIds.add(matchedContent);
+			retainedUserEntryIds[index] = matchedContent;
+		}
 		return {
 			context: {
 				systemPrompt: [...this.agent.state.systemPrompt],

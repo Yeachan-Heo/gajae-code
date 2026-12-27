@@ -7,7 +7,6 @@ import * as path from "node:path";
 import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
 import {
-	CODEX_RETAINED_TRUNCATION_MARKER,
 	getAnthropicNativeCompactionProviderPayload,
 	getPreservedAnthropicNativeCompactionData,
 	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
@@ -3831,18 +3830,6 @@ function projectSessionContext(
 			const blocks = normalizeUserContentBlocks(content);
 			return blocks ? JSON.stringify(blocks) : undefined;
 		};
-		const isTruncatedReplacementContent = (content: unknown): boolean => {
-			if (!Array.isArray(content)) return false;
-			return content.some(block => {
-				if (!block || typeof block !== "object") return false;
-				const record = block as Record<string, unknown>;
-				return (
-					record.type === "input_text" &&
-					typeof record.text === "string" &&
-					record.text.endsWith(CODEX_RETAINED_TRUNCATION_MARKER)
-				);
-			});
-		};
 		const toolResultImageKey = (content: unknown): string | undefined => {
 			if (!Array.isArray(content)) return undefined;
 			const images: string[] = [];
@@ -3898,9 +3885,8 @@ function projectSessionContext(
 				const record = item as Record<string, unknown>;
 				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
 				const entryId = rawEntryIds?.[index];
-				const truncated = isTruncatedReplacementContent(record.content);
 				if (typeof entryId === "string") {
-					if (truncatedEntryIds.has(entryId) || truncated) {
+					if (truncatedEntryIds.has(entryId)) {
 						const indices = truncatedReplacementIndicesByEntryId.get(entryId);
 						if (indices) indices.push(index);
 						else truncatedReplacementIndicesByEntryId.set(entryId, [index]);

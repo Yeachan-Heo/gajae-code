@@ -872,6 +872,24 @@ describe("Codex inline remote compaction", () => {
 		expect(result.truncatedRetainedUserEntryIds).toEqual(["turn-old"]);
 	});
 
+	test("does not infer prior truncation provenance from literal marker text", async () => {
+		using _hook = hookFetch(async () => codexCompactionStream(CODEX_COMPACTION_EVENTS));
+		const previousLiteral = userMessage("literal request [truncated to fit the Codex retained-message budget]");
+		const result = await requestOpenAiRemoteCompaction(CODEX_MODEL, "test-key", [], "ignored", undefined, {
+			providerContext: {
+				systemPrompt: ["Live system prompt"],
+				messages: [{ role: "user", content: "continue", timestamp: 2 }],
+			},
+			retainedUserMessages: [{ role: "user", content: "continue", timestamp: 2 }],
+			retainedUserTurnIds: ["turn-new"],
+			previousReplacementHistory: [previousLiteral, { type: "compaction", encrypted_content: "prior" }],
+			previousReplacementHistoryEntryIds: ["turn-old", null],
+		});
+		expect(result.replacementHistory.slice(0, 2)).toEqual([previousLiteral, userMessage("continue")]);
+		expect(result.retainedUserEntryIds).toEqual(["turn-old", "turn-new", null]);
+		expect(result.truncatedRetainedUserEntryIds).toBeUndefined();
+	});
+
 	test("does not split surrogate pairs when shortening oversized text", async () => {
 		const rule = userMessage("RULE: never push to main");
 		const continuation = userMessage("continue");

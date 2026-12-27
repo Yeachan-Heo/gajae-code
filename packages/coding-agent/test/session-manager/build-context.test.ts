@@ -535,6 +535,47 @@ describe("buildSessionContext", () => {
 			expect(summary.providerPayload.items).toEqual([{ type: "compaction", encrypted_content: "enc_123" }]);
 		});
 
+		it("preserves a base-format ID-bearing literal-marker turn without explicit truncation metadata", () => {
+			const literalContent = [
+				{
+					type: "input_text",
+					text: "persisted transformed content [truncated to fit the Codex retained-message budget]",
+				},
+			];
+			const remoteCompaction: CompactionEntry = {
+				...compaction("3", "2", "Remote summary", "1"),
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai-codex",
+						replacementHistory: [
+							{ type: "message", role: "user", content: literalContent },
+							{ type: "compaction", encrypted_content: "enc_123" },
+						],
+						retainedUserEntryIds: ["1", null],
+						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
+					},
+				},
+			};
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", "local source content"),
+				msg("2", "1", "assistant", "kept response"),
+				remoteCompaction,
+				msg("4", "3", "user", "after compact"),
+			];
+			const ctx = buildSessionContext(entries);
+
+			expect(ctx.messages.map(message => message.role)).toEqual(["compactionSummary", "assistant", "user"]);
+			expect(JSON.stringify(ctx.messages)).toContain("persisted transformed content");
+			expect(JSON.stringify(ctx.messages)).not.toContain("local source content");
+			const summary = ctx.messages[0];
+			if (summary?.role !== "compactionSummary") throw new Error("Expected compaction summary");
+			if (summary.providerPayload?.type !== "openaiResponsesHistory") throw new Error("Expected provider payload");
+			expect(summary.providerPayload.items).toEqual([
+				{ type: "message", role: "user", content: literalContent },
+				{ type: "compaction", encrypted_content: "enc_123" },
+			]);
+		});
+
 		it("preserves an ID-less legacy marker item when a distinct kept turn extends its marker-stripped prefix", () => {
 			const image = { type: "input_image", image_url: "data:image/png;base64,QUJD" };
 			const literalContent = [

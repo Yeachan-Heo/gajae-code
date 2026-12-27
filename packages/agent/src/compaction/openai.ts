@@ -854,20 +854,6 @@ function normalizeCodexPayloadItem(item: Record<string, unknown>): Record<string
 	return item.type === undefined && typeof item.role === "string" ? { type: "message", ...item } : item;
 }
 
-function isCodexRetainedTruncatedItem(item: Record<string, unknown>): boolean {
-	const content = item.content;
-	if (!Array.isArray(content)) return false;
-	return content.some(part => {
-		if (!part || typeof part !== "object") return false;
-		const record = part as Record<string, unknown>;
-		return (
-			record.type === "input_text" &&
-			typeof record.text === "string" &&
-			record.text.endsWith(CODEX_RETAINED_TRUNCATION_MARKER)
-		);
-	});
-}
-
 function codexPayloadItemKey(item: Record<string, unknown>): string {
 	return JSON.stringify(normalizeCodexPayloadItem(item));
 }
@@ -1095,11 +1081,13 @@ async function resolveCodexRetainedCandidates(
 	const previousTruncatedEntryIds = new Set(options.previousReplacementHistoryTruncatedEntryIds ?? []);
 	const previousCandidates = previous.map((item, index): CodexRetainedCandidate => {
 		const entryId = previousEntryIds[index];
-		const truncated =
-			isCodexRetainedTruncatedItem(item) || (typeof entryId === "string" && previousTruncatedEntryIds.has(entryId));
-		return typeof entryId === "string"
-			? { item, entryId, fromPrevious: true, ...(truncated ? { truncated: true } : {}) }
-			: { item, fromPrevious: true, ...(truncated ? { truncated: true } : {}) };
+		if (typeof entryId !== "string") return { item, fromPrevious: true };
+		return {
+			item,
+			entryId,
+			fromPrevious: true,
+			...(previousTruncatedEntryIds.has(entryId) ? { truncated: true } : {}),
+		};
 	});
 	const seenEntryIds = new Set(previousEntryIds.filter((entryId): entryId is string => typeof entryId === "string"));
 	const deduped = serialized.filter(candidate => {
