@@ -169,6 +169,41 @@ describe("Astra inline audio", () => {
 		expect(result[1].content[0].audio_url === audio_url).toBe(true);
 		expect(item.content[0].type).toBe("input_audio");
 	});
+	test("reserves a native video soundtrack before selecting the newest standalone recordings", () => {
+		const clip = (fill: string, mib: number) => ({
+			type: "input_audio",
+			audio_url: `data:audio/wav;base64,${fill.repeat(4 * Math.floor((mib * 1024 * 1024) / 3))}`,
+		});
+		const older = clip("A", 30),
+			current = clip("B", 30),
+			mention = clip("C", 2);
+		const audio = { start_seconds: 0, audio_url: clip("D", 6).audio_url };
+		const items = [
+			{ role: "user", content: [older] },
+			{
+				type: "video_read_call",
+				execution: "client",
+				video_id: "v",
+				status: "completed",
+				call_id: "c",
+				start_seconds: 0,
+				end_seconds: 60,
+			},
+			{ type: "video_read_call_output", execution: "client", call_id: "c", output: { audio } },
+			{ role: "user", content: [current, mention] },
+		];
+		const messages = [
+			{
+				...user,
+				audioAttachments: [older, current, mention].map(p => ({ audio_url: p.audio_url, durationSeconds: 180 })),
+			},
+		];
+		const result = finalizeVideoInput(items, true, { audio: true, messages });
+		expect(result[0]?.content?.[0]?.type).toBe("input_text");
+		expect(result[2]?.output?.audio.audio_url === audio.audio_url).toBe(true);
+		expect(result[3]?.content?.map(p => p.type)).toEqual(["input_audio", "input_audio"]);
+		expect(items[0]?.content?.[0]?.type).toBe("input_audio");
+	});
 	test("charges probed seconds for tiny compressed files on both routes without modifying history", async () => {
 		const clips = ["first", "middle", "last"].map(name => ({
 			audio_url: `data:audio/mpeg;base64,${Buffer.from(name).toBase64()}`,

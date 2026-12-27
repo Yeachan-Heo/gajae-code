@@ -74,9 +74,8 @@ function validatedAudio(part: Item): Item | undefined {
 }
 
 /** Work on the final replay snapshot. Give the newest recordings priority without mutating session history. */
-export function filterResponsesAudio<T>(items: T[], allowed: boolean): T[] {
+export function filterResponsesAudio<T>(items: T[], allowed: boolean, budget = new VideoMediaBudget()): T[] {
 	if (!hasResponsesAudio(items)) return items;
-	const budget = new VideoMediaBudget();
 	const result = items.slice();
 	for (let i = items.length - 1; i >= 0; i--) {
 		const item = items[i] as Item;
