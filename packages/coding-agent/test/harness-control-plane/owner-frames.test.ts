@@ -25,9 +25,13 @@ import {
 	type SessionHandle,
 	type SessionState,
 } from "../../src/harness-control-plane/types";
+import { observeAgentWireFrame } from "../../src/modes/shared/agent-wire/event-observation";
 
 /** In-process RPC that lets a test push event frames through the owner's onEventFrame path. */
 class FrameTransport implements HarnessSessionTransport {
+	initialReplay?: "complete" | "gap";
+	legacyCompletedCommandId?: string;
+	legacyReplayGeneration?: number;
 	cursor = 0;
 	live = true;
 	closeCalls = 0;
@@ -124,12 +128,12 @@ const passingChecks: FinalizeChecks = {
 	},
 };
 
-function finishingOwner(transport: FrameTransport): RuntimeOwner {
+function finishingOwner(transport: FrameTransport, checks = passingChecks): RuntimeOwner {
 	return new RuntimeOwner({
 		root,
 		sessionId: SID,
 		transport,
-		finalizeChecks: passingChecks,
+		finalizeChecks: checks,
 		validationCommands: [{ name: "test", command: "bun test" }],
 	});
 }
@@ -1097,6 +1101,153 @@ describe("owner frame -> observability", () => {
 		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
 	});
+
+	for (const history of [
+		"verified",
+		"multiple turns",
+		"newer host",
+		"turn before agent start",
+		"disconnect during validation",
+		"new command during validation",
+		"turn before acceptance",
+		"no owner acceptance",
+		"submit with start cursor",
+		"submit without start cursor",
+		"different goal",
+		"operate_started",
+		"rpc_turn_started",
+		"cancelled",
+		"maintenance",
+		"no SDK success",
+		"replay gap",
+		"missing",
+		"command-bound",
+		"error",
+		"aborted",
+		"rpc_agent_started",
+		"prompt_accepted",
+		"rpc_agent_failed",
+		"rpc_agent_completed",
+	]) {
+		it(`resumes legacy finalizing only with unambiguous completion evidence (${history})`, async () => {
+			owner = finishingOwner(new FrameTransport());
+			await owner.start();
+			await owner.stop();
+			const [started] = await readEvents(root, SID, 0);
+			if (started?.kind !== "owner_started") throw new Error("missing original owner event");
+			let cursor = started.cursor;
+			const state = seed(root);
+			delete state.promptCommandId;
+			const append = (
+				kind: string,
+				evidence: EventEnvelope["evidence"],
+				severity: EventEnvelope["severity"] = "info",
+			) => {
+				cursor++;
+				return storage.appendEvent(root, SID, {
+					...started,
+					eventId: `legacy-${cursor}`,
+					cursor,
+					createdAt: state.updatedAt,
+					state: { ...started.state, lifecycle: state.lifecycle },
+					kind,
+					evidence,
+					severity,
+				});
+			};
+			const rpc = (type: string, fields: Record<string, unknown> = {}) => {
+				const event = { type, sessionId: SID, ...fields };
+				const mapped = observeAgentWireFrame({ type: "event", payload: { event_type: type, event } });
+				if (!mapped) throw new Error(`missing observation for ${type}`);
+				const evidence = { ...mapped.evidence, signal: mapped.signal };
+				if (type === "agent_end" && history === "command-bound") Object.assign(evidence, { commandId: "foreign" });
+				return append(mapped.kind, evidence, mapped.severity);
+			};
+			const accepted = () =>
+				append("prompt_accepted", {
+					reason: "protocol-ack-single-flight",
+					...(history === "submit with start cursor" ? { agentStartCursor: 1 } : {}),
+				});
+			const submitted = history.startsWith("submit ");
+			if (!submitted) await append("operate_started", { goal: "finish" });
+			if (history === "turn before agent start") await rpc("turn_start");
+			await rpc("agent_start", { commandId: "original" });
+			if (history === "turn before acceptance") await rpc("turn_start");
+			if (history !== "no owner acceptance") await accepted();
+			if (!history.startsWith("turn before")) await rpc("turn_start");
+			if (history === "multiple turns") await rpc("turn_start");
+			// The old owner persisted finalizing before appending the commandless agent_end.
+			state.lifecycle = "finalizing";
+			await writeSessionState(root, state);
+			const outcome =
+				history === "cancelled"
+					? { kind: "stopped", reason: "cancelled", provenance: "client_cancel" }
+					: { kind: "stopped", reason: "end_turn", provenance: "agent" };
+			const end = history === "maintenance" ? {} : { commandId: "original", outcome };
+			if (history === "error" || history === "aborted") await rpc("agent_end", { stopReason: history });
+			else if (history !== "missing") await rpc("agent_end", end);
+			if (history === "operate_started") await append("operate_started", { goal: "later" });
+			if (history === "prompt_accepted") await accepted();
+			if (history === "rpc_agent_started") await rpc("agent_start");
+			if (history === "rpc_turn_started") await rpc("turn_start");
+			if (history === "rpc_agent_failed") await rpc("agent_failed");
+			if (history === "rpc_agent_completed") await rpc("agent_end", end);
+			// The legacy mapper drops the SDK outcome, even for cancellation and maintenance.
+			const restarted = new FrameTransport();
+			restarted.initialReplay = ["multiple turns", "newer host", "replay gap"].includes(history)
+				? "gap"
+				: "complete";
+			if (history === "multiple turns") restarted.legacyReplayGeneration = Date.parse(started.createdAt) - 1;
+			if (history === "newer host") restarted.legacyReplayGeneration = Date.parse(started.createdAt) + 1;
+			if (!["cancelled", "maintenance", "no SDK success"].includes(history)) {
+				restarted.legacyCompletedCommandId = "original";
+			}
+			const send = spyOn(restarted, "sendPrompt");
+			owner = finishingOwner(restarted, {
+				...passingChecks,
+				async prOrIssue() {
+					if (history === "disconnect during validation") {
+						restarted.live = false;
+						restarted.legacyCompletedCommandId = undefined;
+					} else if (history === "new command during validation") {
+						restarted.emit({ type: "agent_start", commandId: "later" });
+						restarted.legacyCompletedCommandId = undefined;
+					}
+					return passingChecks.prOrIssue();
+				},
+			});
+			const info = await owner.start();
+			const result = await callEndpoint(info.socketPath, {
+				verb: "operate",
+				input: { goal: history === "different goal" ? "other" : "finish", maxIterations: 1 },
+			});
+			expect(send).not.toHaveBeenCalled();
+			if (history.endsWith("during validation")) {
+				expect(restarted.legacyCompletedCommandId).toBeUndefined();
+				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+			}
+			if (
+				[
+					"verified",
+					"multiple turns",
+					"turn before agent start",
+					"turn before acceptance",
+					"submit with start cursor",
+				].includes(history)
+			) {
+				expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+				const kinds = (await readEvents(root, SID, 0)).map(event => event.kind);
+				expect(kinds.filter(kind => kind === "operate_started")).toHaveLength(submitted ? 0 : 1);
+				expect(kinds).toContain("operate_resumed");
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+			} else {
+				if (history === "different goal")
+					expect(result).toMatchObject({ ok: false, evidence: { reason: "prompt-goal-mismatch" } });
+				else expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+			}
+		});
+	}
 
 	it.each([
 		"absent",
