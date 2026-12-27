@@ -233,14 +233,24 @@ export async function createSdkSessionTransport(
 	}
 	let cursor = 0;
 	let lastFrameAt: string | null = null;
+	let lastAgentStartCursor: number | null = null;
 	let live = true;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
-	client.onFrame(frame => {
-		if (frame.type === "hello" || frame.type === "server_hello") return;
+	const isAgentStart = (frame: Record<string, unknown>): boolean => {
+		const payload = frame.payload;
+		if (!payload || typeof payload !== "object" || Array.isArray(payload)) return false;
+		return (payload as Record<string, unknown>).event_type === "agent_start";
+	};
+	const deliver = (frame: Record<string, unknown>): void => {
 		cursor += 1;
 		lastFrameAt = new Date().toISOString();
 		const normalized = sdkEventToAgentWire(frame);
+		if (isAgentStart(normalized)) lastAgentStartCursor = cursor;
 		for (const listener of frames) listener(normalized);
+	};
+	client.onFrame(frame => {
+		if (frame.type === "hello" || frame.type === "server_hello") return;
+		deliver(frame);
 	});
 	client.onReconnectFailed(() => {
 		live = false;
@@ -253,12 +263,7 @@ export async function createSdkSessionTransport(
 			sinceGeneration: 0,
 			sinceSeq: 0,
 		});
-		for (const event of replayEvents(response)) {
-			cursor += 1;
-			lastFrameAt = new Date().toISOString();
-			const normalized = sdkEventToAgentWire(event);
-			for (const listener of frames) listener(normalized);
-		}
+		for (const event of replayEvents(response)) deliver(event);
 	};
 	try {
 		await replay();
@@ -294,14 +299,14 @@ export async function createSdkSessionTransport(
 		},
 		eventCursor: () => cursor,
 		async waitForAgentStart(afterCursor: number, timeout: number): Promise<{ cursor: number } | null> {
+			// A deferred SDK response settlement can let the following agent_start
+			// frames be delivered before this caller resumes; consult the cursor we
+			// recorded rather than only listening for future frames.
+			if (lastAgentStartCursor !== null && lastAgentStartCursor > afterCursor)
+				return { cursor: lastAgentStartCursor };
 			return await new Promise(resolve => {
 				const listener = (frame: Record<string, unknown>): void => {
-					const payload = frame.payload;
-					const event =
-						payload && typeof payload === "object" && !Array.isArray(payload)
-							? (payload as Record<string, unknown>)
-							: {};
-					if (cursor > afterCursor && event.event_type === "agent_start") {
+					if (cursor > afterCursor && isAgentStart(frame)) {
 						clearTimeout(timer);
 						frames.delete(listener);
 						resolve({ cursor });
