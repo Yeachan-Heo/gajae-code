@@ -22,6 +22,7 @@ import {
 	MANAGED_ARTIFACT_MAX_TOTAL_BYTES,
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
 	sameIdentity,
+	U64_MAX,
 	validateManagedArtifactTree,
 	validateNativeSecurityResult,
 	windowsVolumeGuidForDirectory,
@@ -1299,6 +1300,11 @@ export function artifactTreeSnapshot(value: unknown): NativeDirectoryTreeSnapsho
 				!item.relativePath.split(/[\\/]/).includes("..") &&
 				(item.kind === "file" || item.kind === "directory") &&
 				typeof item.dev === "string" &&
+				(item.quarantineDev === undefined ||
+					(typeof item.quarantineDev === "string" &&
+						/^(0|[1-9][0-9]*)$/u.test(item.quarantineDev) &&
+						item.quarantineDev.length <= 20 &&
+						BigInt(item.quarantineDev) <= U64_MAX)) &&
 				typeof item.ino === "string" &&
 				typeof item.size === "string" &&
 				typeof item.mtimeNs === "string" &&

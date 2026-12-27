@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -6,6 +7,7 @@ import * as path from "node:path";
 import type { NativeDirectoryTreeSnapshot, NativeExactUnlinkResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
 import {
+	artifactTreeSnapshot,
 	bindManagedCandidateDigest,
 	cleanupAuthorityMatches,
 	inspectCandidate,
@@ -24,12 +26,14 @@ import {
 	stableOperationName,
 } from "../../src/sdk/session-readonly/scope";
 import {
+	artifactTreeReplayCompatible,
 	canonicalBindingOpenFlags,
 	detachArtifactRootForMigration,
 	fsyncCanonicalBinding,
 	matchesMigrationArtifactRoot,
 	openManagedCandidateForWrite,
 	prepareManagedSessionScopeForWriteSync,
+	rebindArtifactTreeDevices,
 	restorePreparedArtifactRoot,
 } from "../../src/session/internal/managed-session-scope";
 import { ManagedSessionStorageTestHooks } from "../../src/session/internal/managed-session-storage";
@@ -176,6 +180,78 @@ describe("managed session Windows durability", () => {
 		}
 		expect(flags).toContain(syncFs.constants.O_RDWR | syncFs.constants.O_NOFOLLOW);
 		expect(await fs.readFile(binding, "utf8")).toBe(expected);
+	});
+
+	it("preserves quarantine naming provenance when rebinding artifact trees across a Windows serial change", () => {
+		const namingDev = 0xabcdef01n;
+		const liveDev = namingDev + 1n;
+		const expected: NativeDirectoryTreeSnapshot = {
+			rootDev: namingDev.toString(),
+			rootIno: "10",
+			entries: [
+				{
+					relativePath: "",
+					kind: "directory",
+					dev: namingDev.toString(),
+					ino: "10",
+					nlink: "1",
+					size: "0",
+					mtimeNs: "1",
+					ctimeNs: "1",
+				},
+				{
+					relativePath: "nested",
+					kind: "directory",
+					dev: namingDev.toString(),
+					ino: "11",
+					nlink: "1",
+					size: "0",
+					mtimeNs: "1",
+					ctimeNs: "1",
+				},
+				{
+					relativePath: "nested/a.bin",
+					kind: "file",
+					dev: namingDev.toString(),
+					ino: "12",
+					nlink: "1",
+					size: "4",
+					mtimeNs: "2",
+					ctimeNs: "2",
+					sha256: "a".repeat(64),
+				},
+			],
+		};
+		const quarantineName = (entry: NativeDirectoryTreeSnapshot["entries"][number]): string => {
+			const material = `${entry.relativePath}\0${entry.dev}\0${entry.ino}`;
+			return `.pi-tree-detached-${createHash("sha256").update(material, "utf8").digest("hex")}`;
+		};
+		const rebound = rebindArtifactTreeDevices(expected, namingDev, liveDev, "win32");
+		expect(rebound.rootDev).toBe(liveDev.toString());
+		expect(rebound.entries.every(entry => entry.dev === liveDev.toString())).toBe(true);
+		expect(rebound.entries.every(entry => entry.quarantineDev === namingDev.toString())).toBe(true);
+		const [nestedNaming, childNaming] = [expected.entries[1]!, expected.entries[2]!];
+		const observedEntries = rebound.entries.map(entry => {
+			const { quarantineDev: _quarantineDev, ...observedEntry } = entry;
+			return observedEntry;
+		});
+		const [root, nested, child] = observedEntries;
+		if (!root || !nested || !child) throw new Error("Missing rebound entries");
+		const observed: NativeDirectoryTreeSnapshot = {
+			rootDev: liveDev.toString(),
+			rootIno: "10",
+			entries: [
+				root,
+				{ ...nested, relativePath: quarantineName(nestedNaming) },
+				{ ...child, relativePath: `${quarantineName(nestedNaming)}/${quarantineName(childNaming)}` },
+			],
+		};
+		expect(artifactTreeReplayCompatible(observed, rebound)).toBe(true);
+		const persisted = artifactTreeSnapshot(JSON.parse(JSON.stringify(rebound)));
+		expect(persisted?.entries.find(entry => entry.relativePath === "nested/a.bin")).toMatchObject({
+			dev: liveDev.toString(),
+			quarantineDev: namingDev.toString(),
+		});
 	});
 
 	it("lists an unchanged candidate when Windows exposes a signed device id", async () => {

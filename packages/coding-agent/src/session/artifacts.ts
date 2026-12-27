@@ -21,7 +21,11 @@ import {
 	snapshotDirectoryTree,
 } from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
-import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../sdk/session-readonly/inspection";
+import {
+	canonicalDeviceId,
+	canonicalFileId,
+	MANAGED_ARTIFACT_MAX_FILE_BYTES,
+} from "../sdk/session-readonly/inspection";
 import type { SessionStorageStat } from "../sdk/session-readonly/storage";
 import { findArtifactFilename, observedArtifactId } from "./artifact-filename";
 import {
@@ -1206,7 +1210,7 @@ export class ArtifactManager {
 			if (!root && !this.#dirCreated) return null;
 			if (!root?.isDirectory()) throw new Error("unsafe_staged_artifact");
 			const bound = managedDirectoryRoot(this.#dir);
-			if (bound.dev !== canonicalFileId(root.dev) || bound.ino !== canonicalFileId(root.ino))
+			if (bound.dev !== canonicalDeviceId(root.dev) || bound.ino !== canonicalFileId(root.ino))
 				throw new Error("unsafe_staged_artifact");
 			store = new ManagedSessionDescendantStore(
 				bound,

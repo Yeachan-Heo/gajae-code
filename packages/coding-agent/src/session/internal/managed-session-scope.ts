@@ -1625,20 +1625,42 @@ function reconcilePersistedTargetDeviceString(value: string, target: RetiredTarg
 	return reconciled === parsed ? value : reconciled.toString();
 }
 
+export function rebindArtifactTreeDevices(
+	tree: NativeDirectoryTreeSnapshot,
+	persistedDev: bigint,
+	liveDev: bigint,
+	platform: NodeJS.Platform = process.platform,
+): NativeDirectoryTreeSnapshot {
+	const persisted = canonicalPersistedDeviceId(persistedDev, platform);
+	const live = canonicalPersistedDeviceId(liveDev, platform);
+	if (persisted === live) return tree;
+	const liveString = live.toString();
+	const rebindValue = (value: string): string => {
+		let parsed: bigint;
+		try {
+			parsed = canonicalPersistedDeviceId(BigInt(value), platform);
+		} catch {
+			return value;
+		}
+		return parsed === persisted ? liveString : value;
+	};
+	return {
+		...tree,
+		rootDev: rebindValue(tree.rootDev),
+		entries: tree.entries.map(entry => {
+			const dev = rebindValue(entry.dev);
+			return dev === entry.dev ? entry : { ...entry, dev, quarantineDev: entry.quarantineDev ?? entry.dev };
+		}),
+	};
+}
+
 function reconcileArtifactTreeTargetDevices(
 	tree: NativeDirectoryTreeSnapshot | undefined,
 	target: RetiredTarget,
 	platform: NodeJS.Platform,
 ): NativeDirectoryTreeSnapshot | undefined {
 	if (!tree || target.persistedDev === undefined || target.persistedDev === target.identity.dev) return tree;
-	return {
-		...tree,
-		rootDev: reconcilePersistedTargetDeviceString(tree.rootDev, target, platform),
-		entries: tree.entries.map(entry => {
-			const dev = reconcilePersistedTargetDeviceString(entry.dev, target, platform);
-			return dev === entry.dev ? entry : { ...entry, dev };
-		}),
-	};
+	return rebindArtifactTreeDevices(tree, target.persistedDev, target.identity.dev, platform);
 }
 
 const MANAGED_GC_RETIREMENT_PREFIX = "gc-retirement-";
@@ -5182,7 +5204,7 @@ function artifactTreeQuarantineName(entry: ManagedArtifactTreeEntry): string {
 	const material = Buffer.concat([
 		Buffer.from(entry.relativePath),
 		Buffer.from([0]),
-		Buffer.from(entry.dev),
+		Buffer.from(entry.quarantineDev ?? entry.dev),
 		Buffer.from([0]),
 		Buffer.from(entry.ino),
 	]);
@@ -6373,24 +6395,7 @@ function reconcileReboundTreeDevices(
 	platform: NodeJS.Platform,
 ): NativeDirectoryTreeSnapshot {
 	if (rebinding === undefined) return tree;
-	const rebindValue = (value: string): string => {
-		let parsed: bigint;
-		try {
-			parsed = BigInt(value);
-		} catch {
-			return value;
-		}
-		const reconciled = reconcileReboundDevice(parsed, rebinding, platform);
-		return reconciled === parsed ? value : reconciled.toString();
-	};
-	return {
-		...tree,
-		rootDev: rebindValue(tree.rootDev),
-		entries: tree.entries.map(entry => {
-			const dev = rebindValue(entry.dev);
-			return dev === entry.dev ? entry : { ...entry, dev };
-		}),
-	};
+	return rebindArtifactTreeDevices(tree, rebinding.persistedDev, rebinding.liveDev, platform);
 }
 
 export function restorePreparedArtifactRoot(

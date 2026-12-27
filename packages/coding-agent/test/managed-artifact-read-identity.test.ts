@@ -384,3 +384,52 @@ describe("managed artifact leaf access without full tree capture", () => {
 });
 
 const ARTIFACT_TEST_STREAM_BYTES = 2 * 64 * 1024 + 17;
+
+describe("path-backed staged artifact reads with Windows signed device ids", () => {
+	it("accepts an unchanged staging root whose device id is sign-extended", async () => {
+		const root = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-artifact-signed-device-"));
+		directories.push(root);
+		await fsp.chmod(root, 0o700);
+		const parent = new ArtifactManager(path.join(root, "parent"));
+		const staging = await parent.createAttemptStaging("signed-device");
+		const id = await staging.save("signed-device payload", "tool");
+		const stagingDir = path.resolve(staging.dir);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const lstatSync = fs.lstatSync.bind(fs);
+		const signed = (stat: fs.BigIntStats) =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fs.BigIntStats;
+		const canonicalIdentity = native.canonicalExistingDirectoryIdentity;
+		const identitySpy = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+			const result = canonicalIdentity(typeof pathname === "string" ? pathname : Buffer.from(pathname));
+			return path.resolve(String(pathname)) === stagingDir && result.ok
+				? { ...result, platform: "win32", dev: "-1" }
+				: result;
+		});
+		const lstatSpy = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = lstatSync(target, options) as fs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || path.resolve(String(target)) !== stagingDir) return stat;
+			return signed(stat);
+		}) as typeof fs.lstatSync);
+		const verifyPath = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurity")
+			.mockReturnValue({ ok: true } as unknown as native.NativeOwnerOnlySecurityResult);
+		const verifyExpected = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+			.mockReturnValue({ ok: true } as unknown as native.NativeOwnerOnlySecurityResult);
+		try {
+			expect(await staging.readRange(id)).toBe("signed-device payload");
+			const stream = await staging.openReadStream(id);
+			expect(new TextDecoder().decode(await readStream(stream))).toBe("signed-device payload");
+		} finally {
+			identitySpy.mockRestore();
+			lstatSpy.mockRestore();
+			verifyPath.mockRestore();
+			verifyExpected.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+});
