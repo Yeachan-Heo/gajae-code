@@ -15,6 +15,7 @@ import {
 } from "@gajae-code/coding-agent/gjc-runtime/deep-interview-threshold";
 import { modeStatePath } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { createUltragoalPlan, readUltragoalLedger } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
+import { createAgentSession } from "@gajae-code/coding-agent/sdk/session";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
@@ -975,6 +976,61 @@ async function prepareUltragoalBudgetFixture(
 }
 
 for (const confined of [false, true]) {
+	test(`SDK initial ask guard ignores project nudge budget (confined: ${confined})`, async () => {
+		const f = await fixture();
+		await prepareUltragoalBudgetFixture(f.cwd, f.agentDir, 5, 0);
+		const settings = await Settings.loadForScope({
+			cwd: f.cwd,
+			agentDir: f.agentDir,
+			skipProjectSettings: !confined,
+		});
+		cleanups.push(() => settings.close());
+		const authStorage = await AuthStorage.create(path.join(f.root, "auth.db"));
+		cleanups.push(() => authStorage.close());
+		authStorage.setRuntimeApiKey("anthropic", "anthropic-test-key");
+		const sessionManager = SessionManager.inMemory(f.cwd);
+		if (confined) sessionManager.confineToCwd();
+		// Capture the first publication: later registry refreshes can replace the SDK's initial proxy.
+		const modelRegistry = new ModelRegistry(authStorage);
+		cleanups.push(() => modelRegistry.dispose());
+		const publish = vi.spyOn(Agent.prototype, "setTools");
+		const { session } = await createAgentSession({
+			cwd: f.cwd,
+			agentDir: f.agentDir,
+			sessionManager,
+			settings,
+			authStorage,
+			modelRegistry,
+			model: getBundledModel("anthropic", "claude-sonnet-4-5"),
+			hasUI: true,
+			toolNames: ["ask"],
+			strictToolAllowlist: ["ask"],
+			systemPrompt: ["Test"],
+			disableExtensionDiscovery: true,
+			loadGjcPlugins: false,
+			enableMcpAutoload: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+			deferMemoryBackendStartup: true,
+			sdkHostModeSupported: false,
+			notificationHostModeSupported: false,
+		});
+		cleanups.push(() => session.dispose());
+		const ask = publish.mock.calls[0]?.[0].find(tool => tool.name === "ask");
+		publish.mockRestore();
+		if (!ask) throw new Error("Expected ask in the initial SDK tool set");
+		const sessionId = sessionManager.getSessionId();
+		await createUltragoalPlan({ cwd: f.cwd, brief: "Implement the story", sessionId });
+		await expect(
+			ask.execute("call", {
+				questions: [{ id: "q", question: "Which option?", options: [{ label: "First" }, { label: "Second" }] }],
+			}),
+		).rejects.toThrow(/record-review-blockers/);
+		const ledger = await readUltragoalLedger(f.cwd, sessionId);
+		expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
+	}, 60_000);
+
 	test(`AskTool consumes session isolation policy for the ultragoal nudge budget (confined: ${confined})`, async () => {
 		const f = await fixture();
 		const sessionId = "ask-policy-builtin";
