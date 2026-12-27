@@ -162,6 +162,31 @@ test("has nothing to show when any non-empty line is not valid JSON", async () =
 	}
 });
 
+test("refuses malformed or misplaced patches instead of showing stale history", async () => {
+	const { directory } = await transcript();
+	const header = { type: "session", version: 5, id: "patched", timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("before") };
+	const custom = { type: "custom", id: "metadata", parentId: "first", timestamp: "0", customType: "metadata" };
+	const headerPatch = { type: "header_patch", patch: { title: "renamed" } };
+	const entryPatch = { type: "entry_patch", entryId: "first", patch: { message: user("after") } };
+	const cases = {
+		nonRecordMessage: [header, first, { ...entryPatch, patch: { message: "broken" } }],
+		unknownField: [header, first, { ...entryPatch, patch: { parentId: null } }],
+		blankTarget: [header, first, { ...entryPatch, entryId: "   " }],
+		missingTarget: [header, first, { ...entryPatch, entryId: "missing" }],
+		nonMessageTarget: [header, first, custom, { ...entryPatch, entryId: custom.id }],
+		beforeTarget: [header, entryPatch, first],
+		invalidTitle: [header, first, { ...headerPatch, patch: { title: false } }],
+		beforeHeader: [headerPatch, header, first],
+		legacyVersion: [{ ...header, version: 3 }, first, entryPatch],
+	};
+	for (const [name, records] of Object.entries(cases)) {
+		const file = path.join(directory, `${name}.jsonl`);
+		await Bun.write(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+		expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+	}
+});
+
 test("applies valid append-only patches once", async () => {
 	const { directory } = await transcript();
 	const file = path.join(directory, "patched.jsonl");

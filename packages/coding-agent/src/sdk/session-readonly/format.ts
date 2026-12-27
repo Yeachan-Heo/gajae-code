@@ -128,6 +128,13 @@ export function isEntryPatchRecord<TMessage = unknown>(
 export function buildStoredSessionEntries<T extends StoredSessionRecord>(
 	records: Array<T | StoredSessionPatchRecord>,
 ): T[] {
+	return normalizeStoredSessionEntries(records, false);
+}
+
+function normalizeStoredSessionEntries<T extends StoredSessionRecord>(
+	records: Array<T | StoredSessionPatchRecord>,
+	strictPatches: boolean,
+): T[] {
 	const rawHeader = records.find((record): record is T => record.type === "session");
 	if (!isSupportedSessionHeader(rawHeader)) {
 		throw new Error(`Unsupported session version: ${String(rawHeader?.version)}`);
@@ -137,14 +144,22 @@ export function buildStoredSessionEntries<T extends StoredSessionRecord>(
 	let header: T | undefined;
 	for (const record of records) {
 		if (record.type === "header_patch") {
-			if (header?.version !== undefined && header.version >= 4 && isHeaderPatchRecord(record))
+			if (header?.version !== undefined && header.version >= 4 && isHeaderPatchRecord(record)) {
 				applyHeaderPatch(header, record.patch);
+			} else if (strictPatches) {
+				throw new Error("Invalid session header patch.");
+			}
 			continue;
 		}
 		if (record.type === "entry_patch") {
 			if (header?.version !== undefined && header.version >= 4 && isEntryPatchRecord(record)) {
 				const entry = entriesById.get(record.entryId);
+				if (strictPatches && (!record.entryId.trim() || entry?.type !== "message")) {
+					throw new Error("Session entry patch must target an earlier message.");
+				}
 				if (entry?.type === "message" && record.patch.message) entry.message = record.patch.message;
+			} else if (strictPatches) {
+				throw new Error("Invalid session entry patch.");
 			}
 			continue;
 		}
@@ -172,8 +187,8 @@ export const STRICT_SESSION_MAX_RECORDS = 256 * 1024;
 /**
  * Parse a complete JSONL string line by line, refusing any non-empty line that is not valid JSON
  * and rejecting excessive empty-line or record counts, then apply the same append-only record
- * normalization as {@link parseStoredSessionEntries}. Readers that promise a trustworthy transcript
- * use this so a torn or corrupt line cannot silently truncate it.
+ * normalization as {@link parseStoredSessionEntries} but reject malformed or out-of-order patches.
+ * A torn or corrupt line must not silently truncate the transcript or leave stale content.
  */
 export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = StoredSessionRecord>(
 	content: string,
@@ -199,5 +214,5 @@ export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = 
 		if (newline === -1) break;
 		lineStart = newline + 1;
 	}
-	return buildStoredSessionEntries(records);
+	return normalizeStoredSessionEntries(records, true);
 }
