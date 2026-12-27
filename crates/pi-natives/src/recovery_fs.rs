@@ -1969,6 +1969,40 @@ impl RecoveryFsRoot {
 		}
 	}
 
+	/// Issue a managed tree without exposing a temporary destination directory.
+	#[napi]
+	pub fn rename_managed_tree_atomic_no_replace(
+		&self,
+		source_relative_path: String,
+		destination_relative_path: String,
+		expected: crate::path_identity::NativeDirectoryTreeSnapshot,
+	) -> RecoveryFsPublishResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root_publish(&self.root, |root| {
+				publish_managed_tree(
+					root,
+					&source_relative_path,
+					&destination_relative_path,
+					&expected,
+					TreeRenameMode::AtomicOnly,
+				)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (source_relative_path, destination_relative_path, expected);
+			RecoveryFsPublishResult::failure(
+				"not_committed",
+				"not_attempted",
+				"atomic_unavailable",
+				"preflight",
+				"atomic_unavailable",
+				None,
+			)
+		}
+	}
+
 	/// Remove an exact managed directory tree through retained authority.
 	#[napi]
 	pub fn remove_managed_tree(
@@ -5168,7 +5202,24 @@ fn rename_managed_tree_no_replace(
 	destination: &str,
 	expected: &crate::path_identity::NativeDirectoryTreeSnapshot,
 ) -> RecoveryFsPublishResult {
-	match rename_managed_tree_no_replace_inner(root, source, destination, expected) {
+	publish_managed_tree(root, source, destination, expected, TreeRenameMode::AllowMkdirClaim)
+}
+
+#[cfg(target_os = "linux")]
+enum TreeRenameMode {
+	AllowMkdirClaim,
+	AtomicOnly,
+}
+
+#[cfg(target_os = "linux")]
+fn publish_managed_tree(
+	root: &File,
+	source: &str,
+	destination: &str,
+	expected: &crate::path_identity::NativeDirectoryTreeSnapshot,
+	mode: TreeRenameMode,
+) -> RecoveryFsPublishResult {
+	match rename_managed_tree_no_replace_inner(root, source, destination, expected, mode) {
 		Ok(success) => finish_retained_publish(success),
 		Err(RetainedPublishError::SyncFailures(failures)) => {
 			publish_post_mutation_sync_failures(failures)
@@ -5202,6 +5253,7 @@ fn rename_managed_tree_no_replace_inner(
 	source: &str,
 	destination: &str,
 	expected: &crate::path_identity::NativeDirectoryTreeSnapshot,
+	mode: TreeRenameMode,
 ) -> Result<RetainedPublishSuccess, RetainedPublishError> {
 	let before = snapshot_managed_tree(root, source)?
 		.snapshot
@@ -5211,16 +5263,29 @@ fn rename_managed_tree_no_replace_inner(
 	}
 	let (source_parent, source_name) = open_parent(root, source)?;
 	let (destination_parent, destination_name) = open_parent(root, destination)?;
-	let primitive = match rename_tree_no_replace(
-		&source_parent,
-		&source_name,
-		&destination_parent,
-		&destination_name,
-	) {
+	let renamed = match mode {
+		TreeRenameMode::AllowMkdirClaim => rename_tree_no_replace(
+			&source_parent,
+			&source_name,
+			&destination_parent,
+			&destination_name,
+		),
+		TreeRenameMode::AtomicOnly => {
+			renameat2_no_replace(&source_parent, &source_name, &destination_parent, &destination_name)
+				.map(|()| NoReplacePrimitive::Renameat2)
+		},
+	};
+	let primitive = match renamed {
 		Ok(primitive) => primitive,
 		Err(error) => {
+			let errno = error.raw_os_error();
+			if matches!(mode, TreeRenameMode::AtomicOnly)
+				&& (rename_flags_unsupported(errno) || errno == Some(libc::EOPNOTSUPP))
+			{
+				return Err("atomic_unavailable".into());
+			}
 			return Err(
-				match error.raw_os_error() {
+				match errno {
 					Some(libc::EEXIST) => "already_exists",
 					Some(libc::ENOSYS) => "atomic_unavailable",
 					Some(libc::EINVAL) => "invalid_request",
@@ -6894,6 +6959,84 @@ mod tests {
 			.expect("snapshot tree")
 			.snapshot
 			.expect("tree snapshot present")
+	}
+
+	#[test]
+	fn atomic_tree_issuance_leaves_names_untouched_when_unsupported() {
+		for errno in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+			let temporary = TempDir::new();
+			let root = temporary.root();
+			let expected = managed_tree(&root, "source");
+			set_retained_publish_faults([RetainedPublishFault::Rename(errno)]);
+			let result = publish_managed_tree(
+				&root,
+				"source",
+				"destination",
+				&expected,
+				TreeRenameMode::AtomicOnly,
+			);
+			assert!(!result.ok);
+			assert_eq!(result.code.as_deref(), Some("atomic_unavailable"));
+			assert_eq!(result.mutation_state, "not_committed");
+			assert_eq!(result.durability_state, "not_attempted");
+			assert_eq!(
+				snapshot_managed_tree(&root, "source")
+					.expect("source")
+					.snapshot
+					.as_ref(),
+				Some(&expected)
+			);
+			assert!(
+				!temporary
+					.0
+					.join("destination")
+					.try_exists()
+					.expect("destination")
+			);
+		}
+	}
+
+	#[test]
+	fn atomic_tree_issuance_preserves_existing_empty_directory() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let expected = managed_tree(&root, "source");
+		ensure_managed_directory(&root, "destination").expect("occupy destination");
+		let before = snapshot_managed_tree(&root, "destination").expect("before");
+		let result = publish_managed_tree(
+			&root,
+			"source",
+			"destination",
+			&expected,
+			TreeRenameMode::AtomicOnly,
+		);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("already_exists"));
+		assert_eq!(result.mutation_state, "not_committed");
+		let after = snapshot_managed_tree(&root, "destination").expect("after");
+		assert_eq!(after.snapshot, before.snapshot);
+		assert!(temporary.0.join("source/nested/leaf").is_file());
+	}
+
+	#[test]
+	fn atomic_tree_issuance_moves_the_complete_tree() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let expected = managed_tree(&root, "source");
+		let result = publish_managed_tree(
+			&root,
+			"source",
+			"destination",
+			&expected,
+			TreeRenameMode::AtomicOnly,
+		);
+		assert!(result.ok, "{:?}", result.code);
+		assert_eq!(result.primitive, "renameat2_noreplace");
+		assert!(!temporary.0.join("source").exists());
+		assert_eq!(
+			fs::read(temporary.0.join("destination/nested/leaf")).expect("published leaf"),
+			b"leaf-contents"
+		);
 	}
 
 	/// `linkat` cannot hard-link a directory, so the file fallback does not
