@@ -335,7 +335,9 @@ export class SdkClient {
 	#disconnectHandlers = new Set<() => void>();
 	#closePromise: Promise<void> | undefined;
 	#deferredSettlements: Array<() => void> = [];
+	#deferredFrameObservers: Array<() => void> = [];
 	#settlementFlushScheduled = false;
+	#frameObserverFlushScheduled = false;
 
 	#closed = false;
 	connectionId?: string;
@@ -1151,7 +1153,7 @@ export class SdkClient {
 			}
 		}
 		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
-		this.#notifyFrameHandlers(frame);
+		this.#notifyFrameHandlersOrdered(frame);
 	}
 
 	/**
@@ -1167,7 +1169,37 @@ export class SdkClient {
 		void Bun.sleep(0).then(() => {
 			this.#settlementFlushScheduled = false;
 			for (const run of this.#deferredSettlements.splice(0)) run();
+			this.#scheduleDeferredFrameObservers();
 		});
+	}
+
+	#scheduleDeferredFrameObservers(): void {
+		if (this.#frameObserverFlushScheduled || this.#deferredFrameObservers.length === 0) return;
+		this.#frameObserverFlushScheduled = true;
+		void Bun.sleep(0).then(() => {
+			this.#frameObserverFlushScheduled = false;
+			for (const run of this.#deferredFrameObservers.splice(0)) run();
+		});
+	}
+
+	#notifyFrameHandlersOrdered(frame: Frame): void {
+		// Preserve wire order across a deferred response: the response's own observers
+		// can share its settlement macrotask, while later frames wait for the settlement
+		// continuations before their observers run.
+		if (this.#settlementFlushScheduled || this.#deferredSettlements.length > 0) {
+			if (frame.type === "control_response" || frame.type === "query_response") {
+				this.#deferMessageSettlement(() => this.#notifyFrameHandlers(frame));
+			} else {
+				this.#deferredFrameObservers.push(() => this.#notifyFrameHandlers(frame));
+			}
+			return;
+		}
+		if (this.#frameObserverFlushScheduled || this.#deferredFrameObservers.length > 0) {
+			this.#deferredFrameObservers.push(() => this.#notifyFrameHandlers(frame));
+			this.#scheduleDeferredFrameObservers();
+			return;
+		}
+		this.#notifyFrameHandlers(frame);
 	}
 
 	#notifyFrameHandlers(frame: Frame): void {
