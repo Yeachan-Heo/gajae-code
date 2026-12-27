@@ -7581,6 +7581,8 @@ async function hostStoreTranscriptAbsent(
 	const candidates = [
 		target.transcriptPath,
 		target.detachedTranscriptPath,
+		target.plannedTranscriptPath,
+		target.plannedTranscriptPath ? `${target.plannedTranscriptPath}.removing` : undefined,
 		target.retainedTranscriptSuccessorPath,
 		target.retainedTranscriptPlaceholderPath,
 		target.retainedTranscriptUnknownPath,
@@ -8434,6 +8436,27 @@ async function executeLifecycleResponse(
 						reused: true,
 					},
 				};
+			}
+			if (requestedSessionId) {
+				let configuredHostStorageModule: string | undefined;
+				try {
+					configuredHostStorageModule = brokerHostSessionStorageModule();
+				} catch (error) {
+					return fail("invalid_input", error instanceof Error ? error.message : String(error));
+				}
+				const retainedBinding = broker.index
+					.listSessions()
+					.sessions.filter(session => session.sessionId === requestedSessionId);
+				if (
+					retainedBinding.some(
+						session =>
+							!hostSessionStorageProviderBindingMatches(session.hostStorageModule, configuredHostStorageModule),
+					)
+				)
+					return fail(
+						"unavailable",
+						"Saved session is bound to a host session storage provider that does not match the configured provider; restore the bound provider to resume.",
+					);
 			}
 		}
 		const timing = lifecycleTiming(broker);

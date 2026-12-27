@@ -147,7 +147,7 @@ async function registerLiveHostRow(
 
 async function registerStaleHostRow(
 	broker: Broker,
-	input: { root: string; sessionId: string; hostStorageModule?: string },
+	input: { root: string; sessionId: string; hostStorageModule?: string; hostIncarnation?: string },
 ): Promise<void> {
 	const stateRoot = path.join(input.root, ".gjc", "state");
 	const endpointPath = path.join(stateRoot, "sdk", `${input.sessionId}.json`);
@@ -169,6 +169,7 @@ async function registerStaleHostRow(
 		pid: process.pid,
 		endpointMtimeMs: (await fs.stat(endpointPath)).mtimeMs,
 		ts: 1,
+		...(input.hostIncarnation === undefined ? {} : { hostIncarnation: input.hostIncarnation }),
 		...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
 	});
 }
@@ -560,6 +561,61 @@ describe("broker session.resume with a host-supplied session store", () => {
 		}
 	});
 
+	it("keeps a planned transcript quarantine cleanup-pending during host-store replay", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const marker = path.join(root, "fail-delete-planned-quarantine");
+		const previousMarker = process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+		const logicalRoot = path.join(agentDir, "sessions");
+		const toPhysical = (value: string) => path.join(vault, path.relative(logicalRoot, value));
+		try {
+			for (const removingAlias of [false, true]) {
+				const { storage, sessionId, sessionPath } = await saveThroughStore(
+					root,
+					agentDir,
+					`planned quarantine ${removingAlias}`,
+				);
+				const original = storage.readTextSync(sessionPath);
+				await fs.writeFile(marker, "1");
+				process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = marker;
+				const key = `vault-delete-planned-quarantine-${removingAlias}`;
+				const pending = (await broker.handleRequest(
+					"session.delete",
+					{ sessionId, sessionPath, cwd: root, target: { path: root } },
+					key,
+				)) as {
+					ok: false;
+					error: { code: string; cleanup?: { hostStorage?: boolean; plannedTranscriptPath?: string } };
+				};
+				expect(pending).toMatchObject({
+					ok: false,
+					error: { code: "cleanup_pending", cleanup: { hostStorage: true } },
+				});
+				const plannedTranscriptPath = pending.error.cleanup?.plannedTranscriptPath;
+				if (!plannedTranscriptPath) throw new Error("Expected a persisted planned transcript quarantine");
+				const physicalTranscript = toPhysical(sessionPath);
+				const physicalPlanned = toPhysical(plannedTranscriptPath);
+				const retainedPath = removingAlias ? `${physicalPlanned}.removing` : physicalPlanned;
+				// A host store may move transcript bytes into the receipt-bound quarantine under a
+				// fresh inode, then lose the canonical path before reporting a stat failure.
+				await fs.writeFile(retainedPath, original, { mode: 0o600 });
+				await fs.rm(physicalTranscript, { force: true });
+				const replayed = await broker.handleRequest("session.delete", { sessionId }, key);
+				expect(replayed).toMatchObject({
+					ok: false,
+					error: {
+						code: "cleanup_pending",
+						cleanup: { hostStorage: true, plannedTranscriptPath },
+					},
+				});
+				expect(await fs.readFile(retainedPath, "utf8")).toBe(original);
+				expect(storage.existsSync(sessionPath)).toBe(false);
+			}
+		} finally {
+			if (previousMarker === undefined) delete process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER;
+			else process.env.GJC_TEST_VAULT_FAIL_DELETE_MARKER = previousMarker;
+		}
+	});
+
 	it("keeps a possible successor pending during exchange-crash host-store replay", async () => {
 		const { root, agentDir, vault, broker } = await fixture(vaultModule);
 		const marker = path.join(root, "fail-delete-exchange-successor");
@@ -663,6 +719,42 @@ describe("broker session.resume with a host-supplied session store", () => {
 		);
 		expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
 		expect(storage.existsSync(sessionPath)).toBe(true);
+	});
+
+	it("refuses non-live resume of a host-backed session when its provider is unset", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "bound host resume");
+		// A valid same-id/cwd managed local transcript copy must not let an unset provider
+		// resume from file storage while the session is bound to the host store.
+		await fs.mkdir(path.dirname(sessionPath), { recursive: true });
+		await fs.writeFile(sessionPath, storage.readTextSync(sessionPath), { mode: 0o600 });
+		await registerStaleHostRow(broker, {
+			root,
+			sessionId,
+			hostStorageModule: vaultModule,
+			hostIncarnation: "stale-host-incarnation",
+		});
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const launch = vi.fn(() => {
+			throw new Error("provider-bound resume refusal must not launch a replacement host");
+		});
+		setLifecycleCommandResolverForTest(broker, launch);
+		try {
+			const response = await broker.handleRequest(
+				"session.resume",
+				{ cwd: root, sessionId, sessionPath, readinessTimeoutMs: 60_000 },
+				"bound-host-resume-unset",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
+			expect(launch).not.toHaveBeenCalled();
+			expect(storage.readTextSync(sessionPath)).toContain("bound host resume");
+			expect(await fs.stat(sessionPath).catch(() => null)).not.toBeNull();
+		} finally {
+			setLifecycleCommandResolverForTest(broker, undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+		}
 	});
 
 	it("rejects a broker resume identity with matching digest but changed inode", async () => {
