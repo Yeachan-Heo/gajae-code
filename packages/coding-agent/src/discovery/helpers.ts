@@ -203,6 +203,30 @@ export function getProjectPath(ctx: LoadContext, source: SourceId, subpath: stri
 	return path.join(ctx.cwd, paths.projectDir, subpath);
 }
 
+type ProjectSettingsReader = (file: string) => Promise<string | null>;
+
+// Only the unpublished recovery view pins settings inputs. User settings,
+// isolated-home discovery and other capabilities use the normal reader.
+const recoveryReaders = new WeakMap<NonNullable<LoadContext["settings"]>, ProjectSettingsReader>();
+
+export async function withRecoveryProjectFiles<T>(
+	view: NonNullable<LoadContext["settings"]>,
+	read: ProjectSettingsReader,
+	load: () => Promise<T>,
+): Promise<T> {
+	recoveryReaders.set(view, read);
+	try {
+		return await load();
+	} finally {
+		recoveryReaders.delete(view);
+	}
+}
+
+export function readProjectSettingsFile(ctx: LoadContext, file: string): Promise<string | null> {
+	const reader = !ctx.isolatedHome && ctx.settings ? recoveryReaders.get(ctx.settings) : undefined;
+	return reader ? reader(path.resolve(file)) : readFile(file, getReadOptions(ctx, "project"));
+}
+
 /** Build the filesystem authority for a provider read. */
 type DiscoveryReadContext = Pick<
 	LoadContext,

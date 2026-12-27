@@ -36,7 +36,7 @@ import { findRepoRoot, isWithinOrEqual } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
 import { loadCapability } from "../discovery";
-import { type RecoveryProjectFile, withRecoveryProjectFiles } from "../discovery/builtin";
+import { withRecoveryProjectFiles } from "../discovery/helpers";
 import { extractWorkflowSetting, type WorkflowSettingKey } from "../gjc-runtime/workflow-settings";
 import { isLightTheme, setAutoThemeMapping, setColorBlindMode, setSymbolPreset } from "../modes/theme/theme";
 import {
@@ -1114,7 +1114,6 @@ export class Settings implements NotificationSettingsReader {
 			const initial = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 			if (entry && !initial?.isFile()) throw new Error(`Expected a regular settings file: ${file}`);
 			const pinned = initial && {
-				target,
 				async read() {
 					const flags = fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : fs.constants.O_NONBLOCK);
 					const handle = await fs.promises.open(target, flags);
@@ -1128,7 +1127,7 @@ export class Settings implements NotificationSettingsReader {
 					}
 				},
 			};
-			const version = () => {
+			const version = (retryReplacement = false) => {
 				const link = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
 				const current = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
 				if (
@@ -1138,6 +1137,7 @@ export class Settings implements NotificationSettingsReader {
 					initial?.dev !== current?.dev ||
 					initial?.ino !== current?.ino
 				) {
+					if (retryReplacement) return null;
 					throw new Error("Settings replaced during profile recovery");
 				}
 				return current && `${current.size}:${current.mtimeNs}:${current.ctimeNs}`;
@@ -1161,7 +1161,7 @@ export class Settings implements NotificationSettingsReader {
 		const directoryEntry = directoryPath ? fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }) : undefined;
 		const directory = directoryPath ? fs.statSync(directoryPath, { bigint: true, throwIfNoEntry: false }) : undefined;
 		const projectTarget = projectRoot ? projectTargetFor(projectPath) : undefined;
-		const projectFiles = new Map<string, RecoveryProjectFile>();
+		const projectFiles = new Map<string, { read(): Promise<string> }>();
 		const project = projectTarget
 			? [watch(projectPath, projectTarget), watch(legacyPath, projectTargetFor(legacyPath))]
 			: [];
@@ -1183,9 +1183,34 @@ export class Settings implements NotificationSettingsReader {
 				view.#project = {};
 				view.#rebuildMerged();
 				if (this.#projectSettings) {
-					view.#project = await withRecoveryProjectFiles(view, projectFiles, () =>
-						view.#loadProjectSettings(true, projectFiles),
+					// Follow the enabled providers' actual reads, including missing files.
+					// Native files remain pinned across attempts under the writer lock.
+					const providerChecks: Array<() => boolean> = [];
+					let readFailure: unknown;
+					const read = async (file: string): Promise<string | null> => {
+						try {
+							if (file === projectPath || file === legacyPath) {
+								const pinned = projectFiles.get(file);
+								if (!pinned) return null;
+								const content = await pinned.read();
+								return file === projectPath && content === "" ? "{}" : content;
+							}
+							const input = watch(file, projectTargetFor(file));
+							const initial = input.version();
+							providerChecks.push(() => input.version(true) === initial);
+							return input.pinned ? await input.pinned.read() : null;
+						} catch (error) {
+							// Discovery converts a provider exception into a warning. Never
+							// publish a more permissive policy after a failed recovery read.
+							readFailure = error;
+							return null;
+						}
+					};
+					view.#project = await withRecoveryProjectFiles(view, read, () =>
+						view.#loadProjectSettings(true, projectFiles.keys()),
 					);
+					if (readFailure !== undefined) throw readFailure;
+					if (providerChecks.some(unchanged => !unchanged())) continue;
 					view.#rebuildMerged();
 					const entry = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
 					const current = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
@@ -2899,10 +2924,7 @@ export class Settings implements NotificationSettingsReader {
 		return reconciled.settings;
 	}
 
-	async #loadProjectSettings(
-		bypassCache = false,
-		recoveryFiles?: ReadonlyMap<string, RecoveryProjectFile>,
-	): Promise<RawSettings> {
+	async #loadProjectSettings(bypassCache = false, recoveryFiles?: Iterable<string>): Promise<RawSettings> {
 		if (!this.#projectSettings) return {};
 		try {
 			const result = await loadCapability(settingsCapability.id, {
@@ -2919,7 +2941,7 @@ export class Settings implements NotificationSettingsReader {
 						.filter(item => item.level === "project" && item._source.provider === "native")
 						.map(item => path.resolve(item.path)),
 				);
-				for (const file of recoveryFiles.keys()) {
+				for (const file of recoveryFiles) {
 					if (!discovered.has(file)) throw new Error(`Missing project settings during recovery: ${file}`);
 				}
 			}

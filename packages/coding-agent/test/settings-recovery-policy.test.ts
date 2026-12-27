@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
@@ -100,6 +101,78 @@ test("rejects a skipped legacy input, but respects a disabled native provider", 
 	expect(published).toEqual([[]]);
 });
 
+for (const [id, name] of [
+	["opencode", "opencode.json"],
+	["cursor", ".cursor/settings.json"],
+	["gemini", ".gemini/settings.json"],
+] as const) {
+	for (const change of ["update", "creation"]) {
+		test(`retries discovery after late ${name} ${change} and publishes only the restricted policy`, async () => {
+			const provider = settingsCapability.providers.find(candidate => candidate.id === id);
+			if (!provider) throw new Error(`Missing ${id} settings provider`);
+			const file = path.join(path.dirname(path.dirname(projectPath)), name);
+			await fs.mkdir(path.dirname(file), { recursive: true });
+			if (change === "update") await fs.writeFile(file, "{}");
+			const observed: unknown[] = [];
+			const load = provider.load.bind(provider);
+			const spy = spyOn(provider, "load").mockImplementation(async ctx => {
+				const result = await load(ctx);
+				observed.push(result.items.find(item => item.level === "project")?.data);
+				if (observed.length === 1) await fs.writeFile(file, JSON.stringify(policy));
+				return result;
+			});
+			try {
+				const published: string[][] = [];
+				await recover((_, models) => published.push(models));
+				expect(observed).toEqual([change === "update" ? {} : undefined, policy]);
+				expect(published).toEqual([policy.enabledModels]);
+			} finally {
+				spy.mockRestore();
+			}
+		});
+	}
+
+	test(`ignores ${name} when the ${id} settings provider is disabled`, async () => {
+		const provider = settingsCapability.providers.find(candidate => candidate.id === id);
+		if (!provider) throw new Error(`Missing ${id} settings provider`);
+		await Bun.write(path.join(path.dirname(path.dirname(projectPath)), name), JSON.stringify(policy));
+		settings.override("disabledProviders", [id]);
+		const spy = spyOn(provider, "load");
+		try {
+			const published: string[][] = [];
+			await recover((_, models) => published.push(models));
+			expect(spy).not.toHaveBeenCalled();
+			expect(published).toEqual([[]]);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+}
+
+test("does not publish when a provider atomically replaces its policy on every discovery", async () => {
+	const provider = settingsCapability.providers.find(candidate => candidate.id === "opencode");
+	if (!provider) throw new Error("Missing opencode settings provider");
+	const file = path.join(path.dirname(path.dirname(projectPath)), "opencode.json");
+	await Bun.write(file, "{}");
+	const load = provider.load.bind(provider);
+	const spy = spyOn(provider, "load").mockImplementation(async ctx => {
+		const result = await load(ctx);
+		await Bun.write(`${file}.new`, JSON.stringify({ disabledProviders: ["openai"] }));
+		await fs.rename(`${file}.new`, file);
+		return result;
+	});
+	try {
+		const published: string[][] = [];
+		await expect(recover((_, models) => published.push(models))).rejects.toThrow(
+			"Settings changed during profile recovery",
+		);
+		expect(spy).toHaveBeenCalledTimes(3);
+		expect(published).toEqual([]);
+	} finally {
+		spy.mockRestore();
+	}
+});
+
 for (const source of ["global", "legacy"]) {
 	test(`a readable empty project YAML keeps the ${source} model policy`, async () => {
 		await Bun.write(
@@ -193,6 +266,31 @@ test.skipIf(process.platform === "win32")("does not stage a lock in a substitute
 		expect(published).toEqual([]);
 	} finally {
 		FileLockTestHooks.afterStagingInfoWrite = undefined;
+		external.removeSync();
+	}
+});
+
+test.skipIf(process.platform === "win32")("stages through the pinned project parent after a path swap", async () => {
+	const external = TempDir.createSync("@external-recovery-parent-");
+	const dir = path.dirname(projectPath);
+	const original = `${dir}-original`;
+	let pendingName = "";
+	try {
+		await Bun.write(projectPath, JSON.stringify(policy));
+		FileLockTestHooks.beforePinnedMkdir = pendingPath => {
+			if (path.dirname(pendingPath) !== dir) return;
+			pendingName = path.basename(pendingPath);
+			syncFs.renameSync(dir, original);
+			syncFs.symlinkSync(external.path(), dir);
+		};
+		const published: string[][] = [];
+		await expect(recover((_, models) => published.push(models))).rejects.toThrow("File lock parent changed");
+		expect(pendingName).toContain(".pending.");
+		expect((await fs.lstat(path.join(original, pendingName))).isDirectory()).toBe(true);
+		expect(await fs.readdir(external.path())).toEqual([]);
+		expect(published).toEqual([]);
+	} finally {
+		FileLockTestHooks.beforePinnedMkdir = undefined;
 		external.removeSync();
 	}
 });

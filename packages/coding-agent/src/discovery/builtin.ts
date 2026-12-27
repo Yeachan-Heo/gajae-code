@@ -11,7 +11,7 @@ import { registerProvider } from "../capability";
 import { type ContextFile, contextFileCapability } from "../capability/context-file";
 import { type Extension, type ExtensionManifest, extensionCapability } from "../capability/extension";
 import { type ExtensionModule, extensionModuleCapability } from "../capability/extension-module";
-import { isSingleLinkRegularFileAt, isWithinOrEqual, type ReadScope, readDirEntries, readFile } from "../capability/fs";
+import { isSingleLinkRegularFileAt, type ReadScope, readDirEntries, readFile } from "../capability/fs";
 import { type Hook, hookCapability } from "../capability/hook";
 import { type Instruction, instructionCapability } from "../capability/instruction";
 import { type MCPServer, mcpCapability } from "../capability/mcp";
@@ -37,6 +37,7 @@ import {
 	getUserSkillScanDirs,
 	loadFilesFromDir,
 	readContainedFile,
+	readProjectSettingsFile,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "./helpers";
@@ -1000,41 +1001,10 @@ registerProvider<CustomTool>(toolCapability.id, {
 });
 
 // Settings
-export interface RecoveryProjectFile {
-	target: string;
-	read(): Promise<string>;
-}
-
-// Only the unpublished recovery view uses pinned inputs. Ordinary and isolated
-// discovery continue to resolve their own files through the normal reader.
-const recoveryFiles = new WeakMap<NonNullable<LoadContext["settings"]>, ReadonlyMap<string, RecoveryProjectFile>>();
-
-export async function withRecoveryProjectFiles<T>(
-	view: NonNullable<LoadContext["settings"]>,
-	files: ReadonlyMap<string, RecoveryProjectFile>,
-	load: () => Promise<T>,
-): Promise<T> {
-	recoveryFiles.set(view, files);
-	try {
-		return await load();
-	} finally {
-		recoveryFiles.delete(view);
-	}
-}
-
-async function readSettingsFile(ctx: LoadContext, file: string, scope: ReadScope): Promise<string | null> {
-	const files = scope === "project" && !ctx.isolatedHome && ctx.settings ? recoveryFiles.get(ctx.settings) : undefined;
-	if (!files) return readBuiltinFile(ctx, file, scope);
-	const pinned = files.get(path.resolve(file));
-	if (!pinned) return null;
-	// Keep the project reader's containment check on the selected real target,
-	// not on the lexical link which could temporarily name a different file.
-	const root = await fs.realpath(ctx.repoRoot ?? ctx.cwd);
-	if (!isWithinOrEqual(root, pinned.target)) return null;
-	const content = await pinned.read();
-	// An empty YAML document was successfully read and contributes no settings.
-	// Keep missing files and invalid legacy JSON distinct from that case.
-	return content === "" && path.basename(file) === "config.yml" ? "{}" : content;
+function readSettingsFile(ctx: LoadContext, file: string, scope: ReadScope): Promise<string | null> {
+	return scope === "project" && !ctx.isolatedHome
+		? readProjectSettingsFile(ctx, file)
+		: readBuiltinFile(ctx, file, scope);
 }
 
 async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {

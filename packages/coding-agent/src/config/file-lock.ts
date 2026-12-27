@@ -334,6 +334,7 @@ type LockInfo = FileLockOwnerToken;
 
 export const FileLockTestHooks: {
 	afterParentMkdir?: (lockPath: string) => void | Promise<void>;
+	beforePinnedMkdir?: (pendingPath: string) => void;
 	afterStagingInfoWrite?: (stagingPath: string) => void | Promise<void>;
 	stagingInfoIdentity?: (
 		infoPath: string,
@@ -3354,6 +3355,7 @@ function stageInExpectedParent(pending: string, expected: Pick<BigIntStats, "dev
 		mkdirAt ??= dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
 			mkdirat: { args: [FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
 		}).symbols.mkdirat;
+		FileLockTestHooks.beforePinnedMkdir?.(pending);
 		if (mkdirAt(fd, path.basename(pending), 0o700) !== 0) throw new Error("Could not stage lock in approved parent");
 	} finally {
 		fsSync.closeSync(fd);
