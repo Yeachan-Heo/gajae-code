@@ -1121,6 +1121,18 @@ describe("notification opt-out suppression (#8383)", () => {
 						4_000,
 						"sdk replay",
 					);
+					// A connection that has not negotiated capabilities yet models a legacy
+					// observer daemon during the asynchronous capability-callback window.
+					const unclassifiedFrames: Array<Record<string, unknown>> = [];
+					const unclassified = new WebSocket(`${url}/?token=${encodeURIComponent(token)}`);
+					openSockets.push(unclassified);
+					unclassified.addEventListener("message", ev =>
+						unclassifiedFrames.push(JSON.parse(String((ev as MessageEvent).data))),
+					);
+					await new Promise<void>((resolve, reject) => {
+						unclassified.addEventListener("open", () => resolve(), { once: true });
+						unclassified.addEventListener("error", () => reject(new Error("ws error")), { once: true });
+					});
 					sessionName = "Renamed secret title";
 					await waitFor(
 						() => sdkFrames.some(frame => frame.type === "identity_header" && frame.title === sessionName),
@@ -1138,6 +1150,10 @@ describe("notification opt-out suppression (#8383)", () => {
 
 					expect(legacyDelivered.filter(frame => frame.type === "identity_header")).toEqual([]);
 					expect(legacyDelivered.some(frame => frame.type === "activity")).toBe(false);
+					expect(unclassifiedFrames.filter(frame => frame.type === "identity_header")).toEqual([]);
+					expect(
+						unclassifiedFrames.some(frame => frame.type === "event" && frame.kind === "identity_header"),
+					).toBe(false);
 				} finally {
 					await legacyRouter.stop();
 					for (const ws of openSockets.splice(0)) ws.close();
@@ -1253,6 +1269,15 @@ describe("notification opt-out suppression (#8383)", () => {
 						ws.addEventListener("open", () => resolve());
 						ws.addEventListener("error", () => reject(new Error("ws error")));
 					});
+					ws.send(JSON.stringify({ type: "event_replay", id: "ordinary-pre-switch", fromSeq: 0 }));
+					await waitFor(
+						() =>
+							sdkFrames.some(
+								frame => frame.type === "event_replay_result" && frame.id === "ordinary-pre-switch",
+							),
+						4_000,
+						"ordinary SDK ready",
+					);
 
 					// Hold a prior controller operation in flight so B's reconciliation and
 					// its consent hook remain queued behind it.

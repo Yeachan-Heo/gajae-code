@@ -1384,6 +1384,8 @@ interface SessionRuntime {
 	notificationTranscriptFence: number;
 	/** Live notification-router connections withheld while notification delivery is revoked. */
 	notificationRouterConnections: () => string[];
+	/** Raw-fanout recipients while notification delivery is revoked; undefined permits native broadcast. */
+	consentFencedRawRecipients: (frameKind: string) => readonly string[] | undefined;
 	/** Revoke live notification delivery and notify attached notification routers. */
 	revokeNotificationDelivery: () => void;
 	/** Synchronously fence router delivery at a same-ID transcript transition. */
@@ -1594,7 +1596,12 @@ function readAwaitingInput(partialResult: unknown): { kind: AwaitingInputKind } 
 function deliverAwaitingInput(
 	runtime: Pick<
 		SessionRuntime,
-		"server" | "awaitingInput" | "notificationsActive" | "policySuspended" | "notificationRouterConnections"
+		| "server"
+		| "awaitingInput"
+		| "notificationsActive"
+		| "policySuspended"
+		| "notificationRouterConnections"
+		| "consentFencedRawRecipients"
 	>,
 	sessionId: string,
 ): void {
@@ -1603,7 +1610,9 @@ function deliverAwaitingInput(
 		if (entry.delivered) continue;
 		entry.delivered = true;
 		try {
-			runtime.server.pushFrame(
+			pushRawSessionFrame(
+				runtime,
+				"awaiting_input",
 				JSON.stringify({
 					type: "awaiting_input",
 					sessionId,
@@ -1693,28 +1702,69 @@ function notificationDeliveryExclusions(
 	return [...excluded];
 }
 
+function sendRawFrameToRecipients(
+	server: NotificationServer,
+	recipients: readonly string[],
+	json: string,
+	excluded: readonly string[],
+): boolean {
+	const excludedIds = new Set(excluded);
+	let accepted = false;
+	for (const connectionId of recipients) {
+		if (excludedIds.has(connectionId)) continue;
+		try {
+			server.sendTo(connectionId, json);
+			accepted = true;
+		} catch {
+			// Raw fallback is best effort; one closed connection must not block others.
+		}
+	}
+	return accepted;
+}
+
+function pushRawSessionFrame(
+	runtime: Pick<SessionRuntime, "server" | "consentFencedRawRecipients">,
+	frameKind: string,
+	json: string,
+	excluded: readonly string[],
+): boolean {
+	const recipients = runtime.consentFencedRawRecipients(frameKind);
+	if (recipients === undefined) {
+		runtime.server.pushFrame(json, [...excluded]);
+		return true;
+	}
+	return sendRawFrameToRecipients(runtime.server, recipients, json, excluded);
+}
+
 function pushSessionFrame(
-	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame" | "notificationRouterConnections">,
+	runtime: Pick<
+		SessionRuntime,
+		"server" | "host" | "broadcastEventFrame" | "notificationRouterConnections" | "consentFencedRawRecipients"
+	>,
 	frame: { type: string; [key: string]: unknown },
 ): boolean {
 	const positionedRecipients = emitSessionEvent(runtime, frame);
 	const excluded = notificationDeliveryExclusions(runtime, positionedRecipients);
 	if (frame.type === "turn_stream") {
-		const rawAccepted = runtime.server.pushTurnStreamUnchecked(
-			String(frame.sessionId),
-			frame.phase === "live" ? "live" : "finalized",
-			String(frame.text),
-			typeof frame.finalAnswer === "boolean" ? frame.finalAnswer : undefined,
-			typeof frame.messageRef === "string" ? frame.messageRef : undefined,
-			excluded,
-		);
+		const recipients = runtime.consentFencedRawRecipients("turn_stream");
+		const rawAccepted =
+			recipients === undefined
+				? runtime.server.pushTurnStreamUnchecked(
+						String(frame.sessionId),
+						frame.phase === "live" ? "live" : "finalized",
+						String(frame.text),
+						typeof frame.finalAnswer === "boolean" ? frame.finalAnswer : undefined,
+						typeof frame.messageRef === "string" ? frame.messageRef : undefined,
+						excluded,
+					)
+				: sendRawFrameToRecipients(runtime.server, recipients, JSON.stringify(frame), excluded);
 		// A retained lean settlement may be consumed only after either the
 		// positioned or legacy raw transport accepts the lead-in. Older native addons
 		// return undefined here, which deliberately fails closed unless the
 		// positioned leg has already proved acceptance.
 		return positionedRecipients.length > 0 || rawAccepted === true;
 	}
-	runtime.server.pushFrame(JSON.stringify(frame), excluded);
+	pushRawSessionFrame(runtime, frame.type, JSON.stringify(frame), excluded);
 	return positionedRecipients.length > 0;
 }
 
@@ -1730,25 +1780,44 @@ async function pushTerminalSessionFrame(
 }
 
 function pushFileAttachment(
-	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame" | "notificationRouterConnections">,
+	runtime: Pick<
+		SessionRuntime,
+		"server" | "host" | "broadcastEventFrame" | "notificationRouterConnections" | "consentFencedRawRecipients"
+	>,
 	frame: { type: "file_attachment"; sessionId: string; name: string; mime?: string; caption?: string },
 	data: Buffer,
 ): void {
-	const positionedRecipients = emitSessionEvent(runtime, frame, { ...frame, data: data.toString("base64") });
+	const payload = { ...frame, data: data.toString("base64") };
+	const positionedRecipients = emitSessionEvent(runtime, frame, payload);
 	const excluded = notificationDeliveryExclusions(runtime, positionedRecipients);
-	runtime.server.pushFileAttachmentUnchecked(frame.sessionId, frame.name, frame.mime, data, frame.caption, excluded);
+	const recipients = runtime.consentFencedRawRecipients("file_attachment");
+	if (recipients === undefined) {
+		runtime.server.pushFileAttachmentUnchecked(
+			frame.sessionId,
+			frame.name,
+			frame.mime,
+			data,
+			frame.caption,
+			excluded,
+		);
+		return;
+	}
+	sendRawFrameToRecipients(runtime.server, recipients, JSON.stringify(payload), excluded);
 }
 
 /** Agent lifecycle is SDK session truth, independent of optional chat delivery. */
 function emitAgentLifecycle(
-	runtime: Pick<SessionRuntime, "server" | "host" | "broadcastEventFrame" | "notificationRouterConnections">,
+	runtime: Pick<
+		SessionRuntime,
+		"server" | "host" | "broadcastEventFrame" | "notificationRouterConnections" | "consentFencedRawRecipients"
+	>,
 	frame: { type: "agent_start" | "agent_end"; sessionId: string; commandId?: string; turnId?: string },
 ): void {
 	try {
 		const json = JSON.stringify(frame);
 		const positionedRecipients = emitSessionEvent(runtime, frame);
 		const excluded = notificationDeliveryExclusions(runtime, positionedRecipients);
-		runtime.server.pushFrame(json, excluded);
+		pushRawSessionFrame(runtime, frame.type, json, excluded);
 	} catch (error) {
 		logger.warn(`sdk: lifecycle delivery failed: ${String(error)}`);
 	}
@@ -5959,6 +6028,18 @@ export function createNotificationsExtension(
 		const promptSubmissions = new Map<string, PromptSubmission>();
 		/** Connections fenced by a fatal prompt closure; their later frames are refused. */
 		const fencedConnections = new Set<string>();
+		const rawDeliveryRecipients = (frameKind: string): readonly string[] => {
+			const recipients: string[] = [];
+			for (const [connectionId, incarnation] of hostConnectionIncarnations) {
+				if (incarnation.closed || fencedConnections.has(connectionId)) continue;
+				const capabilities = liveHostCapabilities(connectionId);
+				// Fail closed: only positively classified non-adapter connections may
+				// receive raw frames while notification delivery is revoked.
+				if (capabilities === undefined || isNotificationAdapterCapabilities(capabilities)) continue;
+				if (canDeliverSdkEvent(frameKind, capabilities)) recipients.push(connectionId);
+			}
+			return recipients;
+		};
 		/**
 		 * Live positioned-event delivery to attached subscribers. The native
 		 * broadcast channel round-trips a closed frame enum and cannot carry the
@@ -9438,6 +9519,7 @@ export function createNotificationsExtension(
 			notificationConsentScoped: needsConsent && !hardOptOut,
 			notificationTranscriptFence: 0,
 			notificationRouterConnections: () => [],
+			consentFencedRawRecipients: () => undefined,
 			revokeNotificationDelivery: () => {},
 			fenceNotificationDelivery: () => {},
 			notificationOwnerState: "ready",
@@ -9571,6 +9653,8 @@ export function createNotificationsExtension(
 			}
 			return connectionIds;
 		};
+		initializedRuntime.consentFencedRawRecipients = frameKind =>
+			initializedRuntime.notificationDeliveryRevoked ? rawDeliveryRecipients(frameKind) : undefined;
 		initializedRuntime.revokeNotificationDelivery = () => {
 			const wasRevoked = initializedRuntime.notificationDeliveryRevoked;
 			initializedRuntime.notificationDeliveryRevoked = true;
@@ -10390,7 +10474,12 @@ export function createNotificationsExtension(
 			}
 
 			if (identityPublished && (lifecycleRequired || ownsIdentity()))
-				server.pushFrame(JSON.stringify(identityHeader), initializedRuntime.notificationRouterConnections());
+				pushRawSessionFrame(
+					initializedRuntime,
+					"identity_header",
+					JSON.stringify(identityHeader),
+					initializedRuntime.notificationRouterConnections(),
+				);
 			let publishedSessionName = identityHeader.title;
 			const publishCurrentIdentity = () => {
 				if (runtime?.stopping || runtimes.get(id) !== runtime) return;
@@ -10406,7 +10495,9 @@ export function createNotificationsExtension(
 				publishedSessionName = identity.title;
 				identityPublished = true;
 				const positionedRecipients = emitSessionEvent(initializedRuntime, identity);
-				server.pushFrame(
+				pushRawSessionFrame(
+					initializedRuntime,
+					"identity_header",
 					JSON.stringify(identity),
 					notificationDeliveryExclusions(initializedRuntime, positionedRecipients),
 				);

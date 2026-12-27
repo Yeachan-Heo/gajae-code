@@ -2280,7 +2280,9 @@ for (const [key, value] of [
 				const replayed = events.map(event => event.payload);
 				expect(replayed.filter(payload => payload?.type === "identity_header")).toEqual(expected);
 				const live = push.mock.calls.map(([frame]) => JSON.parse(frame));
-				expect(live.filter(frame => frame.type === "identity_header")).toEqual(expected);
+				// Opt-out raw broadcast fails closed until a connection is positively
+				// classified as a non-adapter; identity remains available on replay.
+				expect(live.filter(frame => frame.type === "identity_header")).toEqual([]);
 				expect(ensures).toBe(0);
 				expect(getAskAnswerSource(sessionId)).toBeUndefined();
 			} finally {

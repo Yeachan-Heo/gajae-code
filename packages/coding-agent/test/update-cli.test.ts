@@ -2289,6 +2289,68 @@ describe("update-cli managed notification recovery", () => {
 		}
 		expect(await fs.readFile(targetPath, "utf8")).toBe(oldBinary);
 	});
+
+	it("recovers notification service through the package-manager runtime when a fresh migration fails", async () => {
+		const root = await makeTempDir();
+		const targetPath = path.join(root, "standalone", "gjc");
+		const previousPath = path.join(root, "bin", "gjc");
+		const oldBinary = "#!/bin/sh\nexit 0\n";
+		const newBinary = '#!/bin/sh\nif [ "$1" = "--version" ]; then printf \'gjc/1.0.0\\n\'; exit 0; fi\nexit 0\n';
+		await fs.mkdir(path.dirname(previousPath), { recursive: true });
+		await writeFixtureFile(previousPath, oldBinary);
+		const binaryUrl = buildReleaseBinaryUrlForTest("999.0.0");
+		const binaryName = path.basename(new URL(binaryUrl).pathname);
+		const digest = createHash("sha256").update(newBinary).digest("hex");
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | Request | URL) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+			if (url === binaryUrl) return new Response(newBinary, { status: 200 });
+			if (url.endsWith("/gajae-release-binaries.sha256"))
+				return new Response(`${digest}  ${binaryName}\n`, { status: 200 });
+			return new Response("not found", { status: 404 });
+		}) as unknown as typeof fetch);
+		const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+		const priorExitCode = process.exitCode;
+		process.exitCode = 0;
+		let retirementCalls = 0;
+		const recoveryPaths: string[] = [];
+		try {
+			await expect(
+				runUpdateCommand(
+					{ force: true, check: false },
+					{
+						getLatestRelease: async () => ({
+							tag: "v999.0.0",
+							version: "999.0.0",
+							registry: DEFAULT_NPM_REGISTRY,
+							warnings: [],
+						}),
+						resolveUpdateTarget: async () => ({ method: "migrate", path: targetPath, previousPath }),
+						runPreReplaceRetirement: async () => {
+							retirementCalls += 1;
+						},
+						runPostUpdateRecovery: async runtimePath => {
+							recoveryPaths.push(runtimePath);
+						},
+						refreshInstalledDefaultSkills: async () => {},
+						recordTelemetryEvent: () => {},
+						exit: () => {
+							throw new Error("exit called");
+						},
+					},
+				),
+			).rejects.toThrow("exit called");
+			expect(retirementCalls).toBe(1);
+			expect(recoveryPaths).toEqual([previousPath]);
+		} finally {
+			fetchSpy.mockRestore();
+			logSpy.mockRestore();
+			errorSpy.mockRestore();
+			process.exitCode = priorExitCode ?? 0;
+		}
+		expect(await Bun.file(targetPath).exists()).toBe(false);
+		expect(await fs.readFile(previousPath, "utf8")).toBe(oldBinary);
+	});
 });
 
 describe("update-cli install lock", () => {

@@ -1555,7 +1555,9 @@ export interface BinaryUpdateFlow {
 	/** Called once fsync has succeeded, right before replacement begins. */
 	beforeReplace?(tempPath: string): void | Promise<void>;
 	/** Restore notification service from the restored old runtime after a failed replacement. */
-	recoverAfterFailedReplace?(targetPath: string): void | Promise<void>;
+	recoverAfterFailedReplace?(runtimePath: string): void | Promise<void>;
+	/** Existing runtime available for recovery when targetPath did not exist before replacement. */
+	recoveryRuntimePath?: string;
 }
 
 function binaryStagingPath(targetPath: string, stamp: string): string {
@@ -1799,9 +1801,10 @@ export async function runBinaryUpdateFlow(
 	if (failed) {
 		if (cleanupWarning)
 			logger.warn("Update artifact cleanup failed after unsuccessful update", { warning: cleanupWarning });
-		if (servicesRetired && originalTargetExists && flow.recoverAfterFailedReplace) {
+		const recoveryRuntimePath = originalTargetExists ? targetPath : flow.recoveryRuntimePath;
+		if (servicesRetired && recoveryRuntimePath && flow.recoverAfterFailedReplace) {
 			try {
-				await flow.recoverAfterFailedReplace(targetPath);
+				await flow.recoverAfterFailedReplace(recoveryRuntimePath);
 			} catch (recoveryError) {
 				logger.warn("Update rollback recovery failed after restoring the previous binary", {
 					error: recoveryError instanceof Error ? recoveryError.message : String(recoveryError),
@@ -1912,6 +1915,7 @@ async function updateViaBinaryAt(
 	registry?: string,
 	retireBeforeReplace: (runtimePath: string) => Promise<void> = runPreReplaceRetirement,
 	recoverAfterFailedReplace: (runtimePath: string) => Promise<void> = runPostUpdateRecovery,
+	recoveryRuntimePath?: string,
 ): Promise<InstalledVersionVerification> {
 	const linuxLibc = process.platform === "linux" ? detectLinuxLibc() : undefined;
 	if (linuxLibc !== undefined) assertSupportedLinuxLibc(linuxLibc);
@@ -1939,7 +1943,8 @@ async function updateViaBinaryAt(
 		// The replacement failure path has already restored the previous binary.
 		// Restart its notification service from that verified old runtime so a
 		// rolled-back update does not leave opted-in users without notifications.
-		recoverAfterFailedReplace: async () => await recoverAfterFailedReplace(targetPath),
+		recoverAfterFailedReplace: async runtimePath => await recoverAfterFailedReplace(runtimePath),
+		recoveryRuntimePath,
 	});
 
 	if (verification.cleanupWarning)
@@ -2282,6 +2287,7 @@ async function performUpdate(
 			registry,
 			retireBeforeReplace,
 			recoverAfterFailedReplace,
+			target.previousPath,
 		);
 	}
 	if (target.method === "binary") {
