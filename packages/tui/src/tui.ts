@@ -2502,6 +2502,13 @@ export class TUI extends Container {
 				this.#manualSuffixLineCount = liveSuffixLineCount;
 				this.#manualFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				this.#latestRenderedLines = liveLines.slice();
+				// A tool can finish while the manual page owns the screen. The
+				// repaint just committed its result; do not resume a stale preview
+				// if another foreground handoff follows immediately.
+				if (this.#liveTailActive && !this.#latestHasLiveTail) {
+					this.#liveTailActive = false;
+					this.#foldedHistory = undefined;
+				}
 				this.#paintedOutputSource = this.#viewportOutputSource;
 				this.#latestRenderedFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				if (
@@ -3549,30 +3556,27 @@ export class TUI extends Container {
 			// emitting a scroll-producing CRLF at the bottom margin. start() redraws the
 			// viewport and pinned suffix on resume.
 			const bottomRow = Math.max(1, this.terminal.rows);
+			const manualPage = pinnedHandoff && this.#manualPageCells !== undefined;
 			// During suspension the terminal can independently reflow visible
 			// conversation rows into history. Remove only the owned, restorable
 			// viewport before handoff, never the native history or shell prefix.
 			if (
-				temporary &&
-				this.#livePreviewStart !== undefined &&
-				this.#manualViewportTop === undefined &&
-				this.#liveTailBaselineViewportTop > 0 &&
-				displayedFrameLines >= bottomRow
+				(manualPage && this.terminal.resizeReflow === "all") ||
+				(temporary &&
+					this.#livePreviewStart !== undefined &&
+					this.#manualViewportTop === undefined &&
+					this.#liveTailBaselineViewportTop > 0 &&
+					displayedFrameLines >= bottomRow)
 			) {
 				this.#writeTerminal("\x1b[H\x1b[0J");
+				this.#manualPageCells = undefined;
 			}
-			// Keep a cursor page joined, including the length of its last
-			// fragment on hosts that reflow it. Park at the top so a height
-			// reduction discards the bottom, not a page of old transcript.
-			const cursorPage = pinnedHandoff && (this.#manualPageCells !== undefined || this.#needsCursorPage());
-			let clearRow = "\x1b[1L";
-			if (cursorPage && this.#manualPageCells !== undefined && this.terminal.resizeReflow === "all") {
-				const columns = Math.max(1, this.terminal.columns);
-				clearRow = " ".repeat(1 + ((this.#manualPageCells - 1) % columns));
-			} else if (cursorPage) {
-				clearRow = `\x1b[${this.terminal.columns}X`;
-			}
-			this.#writeTerminal(`\x1b[${bottomRow};1H${clearRow}${cursorPage ? "\x1b[H" : ""}`);
+			// Keep cursor pages joined and park at the top so a height
+			// reduction discards the bottom instead of archiving the page.
+			// Leave a clean row for a short shell prompt at either position.
+			const cursorPage = manualPage || (pinnedHandoff && this.#needsCursorPage());
+			const erase = `\x1b[${this.terminal.columns}X`;
+			this.#writeTerminal(`\x1b[${bottomRow};1H${cursorPage ? `${erase}\x1b[H${erase}` : "\x1b[1L"}`);
 			this.#hardwareCursorRow = this.#viewportTopRow + (cursorPage ? 0 : bottomRow - 1);
 		} else if (displayedFrameLines > 0) {
 			// The latest logical frame can differ from the last painted frame when a
@@ -3603,7 +3607,7 @@ export class TUI extends Container {
 		if (
 			pinnedHandoff &&
 			this.#viewportOutputSource &&
-			!this.#liveTailActive &&
+			(!this.#liveTailActive || this.#manualViewportTop !== undefined) &&
 			!this.overlayStack.length &&
 			!this.#clearOnShrinkReplays()
 		) {
@@ -5840,7 +5844,6 @@ export class TUI extends Container {
 		// Replace the owned physical rows, never the surrounding history.
 		if (
 			!preserveRasterLeases &&
-			!paintManual &&
 			this.#viewportAnchorComponent &&
 			this.#viewportOutputSource &&
 			this.#bottomPinnedComponent &&
@@ -6502,16 +6505,6 @@ export class TUI extends Container {
 			// history. Count those in the old coordinates before mapping a fold
 			// or rebuild; never count leading padding or a transient preview.
 			const reviewingHistory = this.#manualViewportTop !== undefined || this.overlayStack.length > 0;
-			if (
-				this.#handoffHeight > height &&
-				this.#manualViewportTop !== undefined &&
-				this.#manualPageCells !== undefined &&
-				this.terminal.resizeReflow === "all"
-			) {
-				// The cursor was parked at the top: the host dropped the last
-				// fragment before rewrapping the remaining full-width rows.
-				this.#manualPageCells = height * frontierPreviousWidth;
-			}
 			// A terminal growing with its cursor at the bottom restores physical
 			// history rows first. Reconcile in old coordinates before width mapping.
 			if (

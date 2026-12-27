@@ -209,6 +209,69 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
+	for (const profile of ["all", "except-cursor", "clip"] as const) {
+		it(`follows a tool completed during a manual handoff while still narrow (${profile})`, async () => {
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = profile === "clip" ? undefined : profile;
+			}
+			const term = new Host(40, 8, {
+				isProcessTerminal: true,
+				reflowCursorLine: profile === "all",
+				windowsMode: profile === "clip",
+			});
+			const tui = new TUI(term);
+			const body = new Container();
+			const text = rows("row", 24).map(line => line.padEnd(40, "x"));
+			let done = false;
+			body.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			body.addChild({
+				render: () => [done ? "result" : "pending"],
+				isTranscriptSettled: () => done,
+				invalidate() {},
+			});
+			const footer = { render: () => ["status", "editor"], invalidate() {} };
+			tui.addChild(body);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(body);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				expect(tui.scrollViewportPages(-1)).toBe(true);
+				await term.flush();
+				for (const width of [20, 40]) {
+					tui.suspend();
+					term.write("> ");
+					await term.flush();
+					expect(visible(term).filter(line => line.startsWith(">"))).toEqual([">"]);
+					term.resize(width, 8);
+					done = true;
+					tui.setViewportOutputSource({ identity: "chat", revision: BigInt(width) });
+					tui.start();
+					await term.waitForRender();
+					if (width === 20) {
+						expect(tui.followLiveViewport()).toBe(true);
+						await term.flush();
+					}
+					expect(
+						term
+							.getScrollBuffer()
+							.map(line => line.trimEnd())
+							.join(""),
+					).toBe(["prior-shell", ...text, "result", "status", "editor"].join(""));
+				}
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const [profile, paging, height, narrow] of [
 		["all", "reading", 6, 17],
 		["all", "followed", 10, 20],
