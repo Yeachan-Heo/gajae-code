@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as childProcess from "node:child_process";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
@@ -8,9 +8,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession, isSessionDisposalIncompleteError } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import type { BrowserReleaseTabOptions } from "@gajae-code/coding-agent/tools/browser/owner-cleanup";
-import * as browserOwnerCleanup from "@gajae-code/coding-agent/tools/browser/owner-cleanup";
-import type { TabSession } from "@gajae-code/coding-agent/tools/browser/tab-supervisor";
+import * as tabSupervisor from "@gajae-code/coding-agent/tools/browser/tab-supervisor";
 import type { Process } from "@gajae-code/natives";
 import { logger, TempDir } from "@gajae-code/utils";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
@@ -18,37 +16,12 @@ import type { Browser } from "puppeteer-core";
 import * as launch from "../src/tools/browser/launch";
 import { acquireBrowser, type BrowserHandle } from "../src/tools/browser/registry";
 
-// Session teardown reaches tab release through the lazy owner-cleanup registry,
-// so tab-supervisor is imported after wrapping its registration call. The capture
-// still receives the real exported release function, and assertions observe
-// teardown reaching it with the right owner and arguments.
-const releaseTabs = vi.fn<(ownerId: string | null | undefined, opts?: BrowserReleaseTabOptions) => Promise<number>>();
-const registerBrowserTabOwnerCleanup = browserOwnerCleanup.registerBrowserTabOwnerCleanup;
-const browserRegistration = vi
-	.spyOn(browserOwnerCleanup, "registerBrowserTabOwnerCleanup")
-	.mockImplementation(handlers =>
-		registerBrowserTabOwnerCleanup({
-			...handlers,
-			releaseTabsForOwner: (ownerId, opts) => releaseTabs(ownerId, opts),
-		}),
-	);
-const tabSupervisor = await import("@gajae-code/coding-agent/tools/browser/tab-supervisor");
-expect(browserRegistration).toHaveBeenCalledTimes(1);
-const registeredBrowserHandlers = browserRegistration.mock.calls[0]?.[0];
-if (!registeredBrowserHandlers) throw new Error("Expected tab-supervisor to register browser cleanup handlers");
-expect(registeredBrowserHandlers.releaseTabsForOwner).toBe(tabSupervisor.releaseTabsForOwner);
-browserRegistration.mockRestore();
-const realReleaseTabsForOwner = registeredBrowserHandlers.releaseTabsForOwner;
-
-afterAll(() => {
-	browserOwnerCleanup.registerBrowserTabOwnerCleanup(registeredBrowserHandlers);
-});
-
 describe("AgentSession disposal with browser tab release timeout", () => {
 	const nativePlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let session: AgentSession;
+	let releaseTabs: Mock<typeof tabSupervisor.releaseTabsForOwner>;
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@gjc-disposal-browser-timeout-");
@@ -65,16 +38,13 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 			settings: Settings.isolated(),
 			modelRegistry: new ModelRegistry(authStorage),
 		});
-		releaseTabs.mockReset();
-		releaseTabs.mockResolvedValue(0);
+		releaseTabs = vi.spyOn(tabSupervisor, "releaseTabsForOwner").mockResolvedValue(0);
 	});
 
 	afterEach(async () => {
 		Object.defineProperty(process, "platform", nativePlatform);
 		vi.useRealTimers();
 		vi.restoreAllMocks();
-		releaseTabs.mockReset();
-		releaseTabs.mockImplementation(realReleaseTabsForOwner);
 		await session.dispose().catch(() => {});
 		tabSupervisor.clearTabsForTest();
 		authStorage.close();
@@ -95,8 +65,7 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 	).flatMap(scenario => ["linux", "win32"].map(platform => ({ scenario, platform })))) {
 		it(`expires browser ownership before publishing disposal timeout: ${scenario} (${platform})`, async () => {
 			Object.defineProperty(process, "platform", { value: platform, configurable: true });
-			releaseTabs.mockReset();
-			releaseTabs.mockImplementation(realReleaseTabsForOwner);
+			releaseTabs.mockRestore();
 			const budget = scenario === "sdk outer" ? 5_000 : scenario === "already expired" ? 0 : 50;
 			const shouldKill = ["wedged close", "wedged worker", "sdk outer", "already expired"].includes(scenario);
 			session.setDisposeTimeoutForTests(budget);
@@ -180,7 +149,7 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 						return workerDone.promise;
 					},
 				},
-			} as unknown as TabSession;
+			} as unknown as tabSupervisor.TabSession;
 			tabSupervisor.setTabForTest(tab);
 			if (scenario === "shared") {
 				tabSupervisor.setTabForTest({ ...tab, name: "other-owner", ownerId: "other-session" });
