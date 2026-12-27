@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type PlanRequest, planTmuxOwnerIsolationSync } from "../../src/gjc-runtime/tmux-owner-isolation";
 import { resolveOwner } from "../../src/harness-control-plane/owner";
-import { readSessionState, writeSessionState } from "../../src/harness-control-plane/storage";
+import { readEvents, readSessionState, writeSessionState } from "../../src/harness-control-plane/storage";
 import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../../src/sdk/prompt-status";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 import { createHarnessCliEnvWithFixtureBroker, type HarnessCliBrokerFixture } from "./cli-workspace-env";
@@ -108,18 +108,38 @@ async function startSdkFixture(): Promise<void> {
 							},
 						}),
 					);
-					for (const type of ["agent_start", "tool_execution_start", "agent_end"])
-						ws.send(
-							JSON.stringify({
-								type: "event",
-								payload: {
-									type,
-									sessionId: SID,
-									commandId: "fixture-command",
-									turnId: "fixture-turn",
-								},
-							}),
-						);
+					void (async () => {
+						const deadline = Date.now() + 2000;
+						while (Date.now() < deadline) {
+							const state = await readSessionState(root, SID).catch(() => null);
+							const pending = state?.pendingDispatch;
+							if (pending?.phase === "acknowledged" && pending.commandId === "fixture-command") {
+								const events = await readEvents(root, SID, 0).catch(() => []);
+								if (
+									events.some(
+										event =>
+											event.kind === "prompt_accepted" &&
+											(event.evidence as { commandId?: unknown }).commandId === "fixture-command",
+									)
+								)
+									break;
+							}
+							await Bun.sleep(5);
+						}
+						if (ws.readyState !== 1) return;
+						for (const type of ["agent_start", "tool_execution_start", "agent_end"])
+							ws.send(
+								JSON.stringify({
+									type: "event",
+									payload: {
+										type,
+										sessionId: SID,
+										commandId: "fixture-command",
+										turnId: "fixture-turn",
+									},
+								}),
+							);
+					})();
 				}
 			},
 		},
