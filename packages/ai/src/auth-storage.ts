@@ -2990,6 +2990,36 @@ export class AuthStorage {
 		}
 	}
 
+	/** Preview the Copilot subscription without resolving tokens or advancing round-robin discovery. */
+	getCopilotDiscoveryAccount(
+		sessionId: string | undefined,
+		options: Pick<AuthApiKeyOptions, "owner" | "baseUrl">,
+	): { rowId: number; enterpriseUrl?: string } | undefined {
+		const provider = "github-copilot";
+		if (this.getEffectiveCredentialType(provider, sessionId, options) !== "oauth") return undefined;
+		const rows = this.#getStoredCredentials(provider);
+		const selected = sessionId
+			? this.getProspectiveCredentialRowId(provider, sessionId, options)
+			: (this.getSelectedOAuthCredentialRowId(provider, undefined, options) ??
+				this.getPreferredOAuthCredentialRowId(provider));
+		// Sessionless catalog reads (e.g. --list-models) use a stable default, not
+		// whichever account an unrelated session happened to discover last.
+		const row =
+			selected !== undefined
+				? rows.find(entry => entry.id === selected)
+				: !sessionId && !this.hasEffectiveCredentialSelector(provider)
+					? rows.find(
+							entry =>
+								entry.credential.type === "oauth" &&
+								credentialMatchesOrigin(entry.credential, options.baseUrl) &&
+								this.isCredentialAvailable(provider, entry.id),
+						)
+					: undefined;
+		if (row?.credential.type !== "oauth" || !credentialMatchesOrigin(row.credential, options.baseUrl))
+			return undefined;
+		return { rowId: row.id, enterpriseUrl: row.credential.enterpriseUrl };
+	}
+
 	/** Return the usable OAuth row selected by a soft preferred-credential selector. */
 	getPreferredOAuthCredentialRowId(provider: string): number | undefined {
 		const preferredSelector = this.#getPreferredCredentialSelector(provider);

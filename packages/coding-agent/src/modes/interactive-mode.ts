@@ -2576,10 +2576,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showSessionObserver(this.#observerRegistry);
 	}
 
-	showSessionsDashboard(): void {
-		void this.#selectorController.showSessionsDashboard();
-	}
-
 	isTranscriptViewerOpen(): boolean {
 		return this.#selectorController.isTranscriptViewerOpen();
 	}

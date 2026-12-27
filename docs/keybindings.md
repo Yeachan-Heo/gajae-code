@@ -166,7 +166,6 @@ Authoritative inventory of the keybinding registry, one row per action. Generate
 | `app.session.fork` | alt+shift+f | composer |
 | `app.session.resume` | alt+shift+r | composer |
 | `app.session.observe` | ctrl+s | composer |
-| `app.session.dashboard` | _(none)_ | composer |
 | `app.jobs.open` | alt+j | composer |
 | `app.session.togglePath` | ctrl+p | selector |
 | `app.session.toggleSort` | ctrl+s | selector |

@@ -80,7 +80,6 @@ const QUEUE_SELECTOR_NAVIGATION_ACTIONS = [
  * binding now dispatches instead of only being rendered by the selector.
  */
 export const AVAILABILITY_GATED_NAV_PALETTE_ACTIONS = [
-	"app.session.dashboard",
 	"app.transcript.browse",
 	"app.transcript.prevTurn",
 	"app.transcript.nextTurn",
@@ -222,7 +221,6 @@ export class InputController {
 			"app.session.observe": async () => {
 				await this.ctx.showSessionObserver();
 			},
-			"app.session.dashboard": () => this.ctx.showSessionsDashboard(),
 			"app.transcript.browse": () => this.ctx.showTranscriptViewer(),
 			"app.jobs.open": () => this.ctx.showJobsOverlay(),
 			"app.plan.toggle": () => this.ctx.planModeController.handleCommand(),
@@ -1039,7 +1037,7 @@ export class InputController {
 				return true;
 			});
 		}
-		// Six navigation actions that shipped with a registry callback and an
+		// Five navigation actions that shipped with a registry callback and an
 		// availability predicate but no curated palette entry and no key dispatch.
 		// The palette handler routes through `#executeAction` so the registry's
 		// availability check is enforced on selection as well as on listing, and

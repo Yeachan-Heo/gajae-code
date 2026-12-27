@@ -37,10 +37,22 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			throw new Error("No session - artifacts unavailable");
 		}
 
-		let foundPath: string | undefined;
-		let anyDirExists = false;
+		const managed = context?.managedArtifactReader;
+		const root = managed && path.resolve(managed.root);
+		const assertAuthority = () => {
+			if (!managed || !root || !dirs.includes(root) || !authorizedArtifactsDirsFromContext(context).includes(root)) {
+				throw new Error("Session artifact read is not authorized");
+			}
+			managed.assertAuthorized();
+		};
+		if (managed) assertAuthority();
+		const captured = managed ? await managed.capture(id) : null;
+		let foundPath = captured && root ? path.join(root, captured.filename) : undefined;
+		let anyDirExists = !!managed;
 
+		// Other roots can make a managed ID ambiguous, never supply its bytes.
 		for (const dir of dirs) {
+			if (dir === root) continue;
 			let directory: Dir;
 			try {
 				directory = await fs.opendir(dir);
@@ -57,12 +69,12 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 			throw new Error("No artifacts directory found");
 		}
 
-		if (!foundPath) {
+		if (!foundPath || (managed && !captured)) {
 			throw new Error(`artifact://${id} not found`);
 		}
 
-		const file = Bun.file(foundPath);
-		const fullSize = file.size;
+		const source = captured ?? Bun.file(foundPath);
+		const fullSize = source.size;
 		const range = url.searchParams.get("range");
 		let start = 0;
 		let end = fullSize;
@@ -80,14 +92,18 @@ export class ArtifactProtocolHandler implements ProtocolHandler {
 		// unexpectedly allocate an unbounded string in the protocol handler.
 		const boundedEnd = Math.min(fullSize, end);
 		const MAX_ARTIFACT_READ_BYTES = 16 * 1024 * 1024;
+		const truncated = range === null && fullSize > MAX_ARTIFACT_READ_BYTES;
+		const endExclusive = truncated ? MAX_ARTIFACT_READ_BYTES : boundedEnd;
 		let content: string;
-		if (range !== null) {
-			content = await file.slice(start, boundedEnd).text();
-		} else if (fullSize > MAX_ARTIFACT_READ_BYTES) {
-			const prefix = await file.slice(0, MAX_ARTIFACT_READ_BYTES).text();
-			content = `${prefix}\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${fullSize} bytes shown; use ?range=start-end for a bounded slice.]`;
+		if ("readRange" in source) {
+			assertAuthority();
+			content = source.readRange({ start, endExclusive });
+			assertAuthority();
 		} else {
-			content = await file.text();
+			content = await source.slice(start, endExclusive).text();
+		}
+		if (truncated) {
+			content += `\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${fullSize} bytes shown; use ?range=start-end for a bounded slice.]`;
 		}
 		return {
 			url: url.href,
