@@ -6628,7 +6628,7 @@ pub(crate) mod platform {
 			unsafe { libc::close(parent_fd) };
 			return NativeExactUnlinkResult::failure("io_error");
 		};
-		let result = exact_unlink_at_with_scrub(parent_fd, name, path, identity, disposition);
+		let result = exact_unlink_at_with_scrub(parent_fd, name, path, identity, disposition, None);
 		// SAFETY: this function owns the walked parent descriptor exactly once.
 		unsafe { libc::close(parent_fd) };
 		result
@@ -6783,7 +6783,7 @@ pub(crate) mod platform {
 		path: &Path,
 		identity: &ExactFileIdentity,
 	) -> NativeExactUnlinkResult {
-		exact_unlink_at_with_scrub(parent_fd, name, path, identity, ScrubDisposition::Retain)
+		exact_unlink_at_with_scrub(parent_fd, name, path, identity, ScrubDisposition::Retain, None)
 	}
 
 	fn exact_unlink_at_with_scrub(
@@ -6792,6 +6792,7 @@ pub(crate) mod platform {
 		path: &Path,
 		identity: &ExactFileIdentity,
 		disposition: ScrubDisposition,
+		replacement: Option<(&File, &mut Option<i64>)>,
 	) -> NativeExactUnlinkResult {
 		// SAFETY: zero is a valid initialized representation for this output struct.
 		let mut named: libc::stat = unsafe { std::mem::zeroed() };
@@ -7027,6 +7028,14 @@ pub(crate) mod platform {
 			// SAFETY: parent_fd and the private quarantine name remain live and
 			// identity-verified.
 			let unlinked = unsafe { libc::unlinkat(parent_fd, quarantine.as_ptr(), 0) } == 0;
+			// Removing the source alias is the last authorized generation change.
+			// Pin it before parent sync or any placeholder/predecessor cleanup.
+			if unlinked && let Some((source, ctime)) = replacement {
+				*ctime = fstat(source.as_raw_fd())
+					.ok()
+					.filter(|stat| stat.st_nlink == 1)
+					.and_then(|stat| i64::try_from(stat_ctime_ns(&stat)).ok());
+			}
 			// SAFETY: parent_fd remains live and binds the mutated quarantine namespace.
 			let synced = unsafe { libc::fsync(parent_fd) } == 0;
 			if !unlinked || !synced {
@@ -8613,18 +8622,14 @@ pub(crate) mod platform {
 				expected_source.ino,
 				std::process::id(),
 			));
-			let source_cleanup = exact_unlink_at(
+			let source_cleanup = exact_unlink_at_with_scrub(
 				source_parent,
 				source_name.clone(),
 				source_path,
 				&source_cleanup_identity,
+				ScrubDisposition::Retain,
+				Some((&source, &mut pinned_source_identity.ctime_ns)),
 			);
-			// Retiring our last alias is the final authorized ctime change. Do not
-			// adopt a later generation during predecessor cleanup or parent sync.
-			pinned_source_identity.ctime_ns = fstat(source.as_raw_fd())
-				.ok()
-				.filter(|stat| stat.st_nlink == 1)
-				.and_then(|stat| i64::try_from(stat_ctime_ns(&stat)).ok());
 			let mut destination_cleanup_identity = expected_destination.clone();
 			destination_cleanup_identity.ctime_ns = None;
 			destination_cleanup_identity.quarantine_name = Some(format!(
@@ -8638,6 +8643,7 @@ pub(crate) mod platform {
 				&private_path,
 				&destination_cleanup_identity,
 				ScrubDisposition::RemovePredecessor,
+				None,
 			);
 			let cleanup_accepted = |cleanup: &NativeExactUnlinkResult| {
 				cleanup.ok
