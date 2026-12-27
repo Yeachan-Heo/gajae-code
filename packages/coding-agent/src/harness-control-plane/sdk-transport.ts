@@ -132,14 +132,17 @@ function contextItem(value: unknown): SessionStateSnapshot {
 	};
 }
 
-function replayEvents(value: unknown): Record<string, unknown>[] {
+function replayEvents(value: unknown): { events: Record<string, unknown>[]; gap: boolean } {
 	const response = record(value, "SDK event replay response was not an object.");
 	if (response.type !== "event_replay_result" || response.ok !== true || typeof response.id !== "string")
 		invalidResponse("SDK event replay response had an invalid envelope.");
 	nonNegativeIntegerAt(response, "generation", "SDK event replay response had an invalid generation.");
 	nonNegativeIntegerAt(response, "lastSeq", "SDK event replay response had an invalid lastSeq.");
 	if (!Array.isArray(response.events)) invalidResponse("SDK event replay response was missing events.");
-	return response.events.map(event => record(event, "SDK event replay response contained a malformed event."));
+	return {
+		gap: response.gap != null,
+		events: response.events.map(event => record(event, "SDK event replay response contained a malformed event.")),
+	};
 }
 
 function acceptedPrompt(value: unknown): string {
@@ -290,21 +293,21 @@ export async function createSdkSessionTransport(
 		live = false;
 	});
 
-	const replay = async (): Promise<void> => {
+	let initialReplay: "complete" | "gap";
+	try {
 		const response = await client.request({
 			type: "event_replay",
 			id: randomUUID(),
 			sinceGeneration: 0,
 			sinceSeq: 0,
 		});
-		for (const event of replayEvents(response)) {
+		const { events, gap } = replayEvents(response);
+		initialReplay = gap ? "gap" : "complete";
+		for (const event of events) {
 			cursor += 1;
 			lastFrameAt = new Date().toISOString();
 			deliver(event, sdkEventToAgentWire(event));
 		}
-	};
-	try {
-		await replay();
 	} catch (error) {
 		const failures: unknown[] = [error];
 		try {
@@ -322,6 +325,7 @@ export async function createSdkSessionTransport(
 	}
 
 	return {
+		initialReplay,
 		async getState(): Promise<SessionStateSnapshot> {
 			const [metadata, context] = await Promise.all([client.query("session.metadata"), client.query("context.get")]);
 			metadataItem(metadata);

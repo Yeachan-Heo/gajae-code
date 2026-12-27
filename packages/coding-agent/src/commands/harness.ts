@@ -286,7 +286,11 @@ function pushUnique(out: string[], value: unknown): void {
 }
 
 function isCurrentCompletion(state: SessionState, event: EventEnvelope): boolean {
-	if (!state.promptCommandId) return event.kind === "rpc_agent_completed" || event.evidence?.signal === "completed";
+	if (!state.promptCommandId)
+		return (
+			state.lifecycle !== "submitted" &&
+			(event.kind === "rpc_agent_completed" || event.evidence?.signal === "completed")
+		);
 	return (
 		(state.lifecycle === "finalizing" || state.lifecycle === "completed") &&
 		event.kind === "rpc_agent_completed" &&
@@ -455,7 +459,7 @@ async function buildOwnerExitEvidence(root: string, state: SessionState): Promis
 			: null;
 	const lastEvent = events.at(-1) ?? null;
 	let lastSignal: string | null = null;
-	let promptAcceptedSeen = !!state.promptCommandId;
+	let promptAcceptedSeen = !!state.promptCommandId || state.lifecycle === "submitted";
 	let completedSeen = false;
 	let lastRpcActivityAt: string | null = null;
 	for (const event of events) {

@@ -209,6 +209,7 @@ export class RuntimeOwner {
 	#lifecycleMutation: Promise<void> = Promise.resolve();
 	#activeRetirementSensitiveWork = new Set<Promise<void>>();
 	#promptOperationActive = false;
+	#recoveryFence?: "prompt-identity-unknown" | "prompt-replay-gap" | "prompt-terminal-pending";
 	#activeValidationWork = new Set<{
 		controller: AbortController;
 		done: Promise<void>;
@@ -329,12 +330,17 @@ export class RuntimeOwner {
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await this.#framePersistence.writeSessionState(root, state);
 		}
+		const previous = await readSessionState(root, sessionId);
+		const resumeCommand = previous ? pendingCommand(previous) : undefined;
+		// A legacy submitted record has no identity to reconcile. For a known
+		// command, neither an idle host nor an empty replay proves termination.
+		const replay = this.#opts.transport.initialReplay;
+		if (previous?.lifecycle === "submitted" && !previous.promptCommandId)
+			this.#recoveryFence = "prompt-identity-unknown";
+		else if (resumeCommand && replay)
+			this.#recoveryFence = replay === "gap" ? "prompt-replay-gap" : "prompt-terminal-pending";
 		if (this.#opts.transport.onEventFrame) {
-			const previous = await readSessionState(root, sessionId);
-			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(
-				frame => this.#handleFrame(frame),
-				previous ? pendingCommand(previous) : undefined,
-			);
+			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(frame => this.#handleFrame(frame), resumeCommand);
 			await this.#drainOperateFrames();
 		}
 		await this.#server.listen();
@@ -505,6 +511,7 @@ export class RuntimeOwner {
 				return true;
 			});
 			if (!applicable || this.#framePumpFailure !== null) return;
+			this.#recoveryFence = undefined;
 			if (failed) return this.#emit("critical", "rpc_agent_failed", { signal: "error", commandId }, true, eventId);
 		}
 		await this.#emit(
@@ -608,7 +615,7 @@ export class RuntimeOwner {
 				? "rpc-not-idle"
 				: null
 			: "rpc-not-live";
-		return submitUnavailableReason(state.lifecycle, true, rpcReason);
+		return this.#recoveryFence ?? submitUnavailableReason(state.lifecycle, true, rpcReason);
 	}
 
 	async #withReceiptSpoolFromInput<T>(input: Record<string, unknown>, fn: () => Promise<T>): Promise<T> {
@@ -760,6 +767,17 @@ export class RuntimeOwner {
 				req.verb === "operate")
 		) {
 			return { ok: false, error: this.#retiring ? "owner_retiring" : "owner_stopping" };
+		}
+		if (this.#recoveryFence && req.verb !== "ping" && req.verb !== "observe" && req.verb !== "retire") {
+			await this.#drainOperateFrames();
+			const reason = this.#recoveryFence;
+			if (reason)
+				return this.#response(
+					await this.#loadState(),
+					{ reason, accepted: false, submitted: false },
+					false,
+					reason,
+				);
 		}
 		switch (req.verb) {
 			case "ping":

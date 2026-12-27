@@ -139,6 +139,90 @@ describe("SDK harness prompt acceptance", () => {
 		payload: { type: "agent_start", sessionId: "session", commandId: "command-id", turnId: "turn-id" },
 	});
 
+	for (const scenario of ["legacy submitted", "generation_reset", "sequence_gap", "empty replay"]) {
+		it(`fences an unresolved prior command on idle restore: ${scenario}`, async () => {
+			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const sessionId = "session";
+			const legacy = scenario === "legacy submitted";
+			const now = new Date().toISOString();
+			let owner: RuntimeOwner | undefined;
+			try {
+				await writeSessionState(root, {
+					schemaVersion: SESSION_SCHEMA_VERSION,
+					sessionId,
+					...(legacy
+						? { lifecycle: "submitted" as const }
+						: { lifecycle: "observing" as const, promptCommandId: "previous" }),
+					harness: "gajae-code",
+					handle: { sessionId, harness: "gajae-code", workspace: root, branch: "feat/test" } as SessionHandle,
+					retries: {},
+					blockers: [],
+					createdAt: now,
+					updatedAt: now,
+				});
+				responses = validResponses();
+				if (scenario === "generation_reset" || scenario === "sequence_gap") {
+					const gap =
+						scenario === "generation_reset"
+							? { kind: scenario, fromGeneration: 0, toGeneration: 1 }
+							: { kind: scenario, fromSeq: 1, toSeq: 5 };
+					responses.replay = {
+						type: "event_replay_result",
+						id: "replay-id",
+						ok: true,
+						generation: scenario === "generation_reset" ? 1 : 0,
+						lastSeq: 6,
+						gap: { ...gap, resyncQueries: [] },
+						events: [promptStart()],
+					};
+				}
+				let sends = 0;
+				let emit!: (frame: Record<string, unknown>) => void;
+				const sdk = await transport({
+					...client,
+					onFrame: listener => {
+						emit = listener;
+					},
+					control: async () => {
+						sends++;
+						return responses.control;
+					},
+				});
+				owner = new RuntimeOwner({ root, sessionId, transport: sdk, acceptanceTimeoutMs: 5 });
+				const { socketPath } = await owner.start();
+				const reason = legacy
+					? "prompt-identity-unknown"
+					: scenario === "empty replay"
+						? "prompt-terminal-pending"
+						: "prompt-replay-gap";
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({
+					evidence: { observation: { readyForSubmit: false, submitUnavailableReason: reason } },
+				});
+				for (const verb of ["operate", "submit", "validate", "finalize", "recover"]) {
+					const result = await callEndpoint(socketPath, {
+						verb,
+						input: { goal: "finish", prompt: "finish", maxIterations: 0 },
+					});
+					expect(sends).toBe(0);
+					expect(result).toMatchObject({ ok: false, evidence: { reason } });
+				}
+				emit({ type: "event", payload: { type: "agent_end", commandId: "previous" } });
+				await callEndpoint(socketPath, { verb: "observe", input: {} });
+				const state = await readSessionState(root, sessionId);
+				expect(state?.lifecycle).toBe(legacy ? "submitted" : "finalizing");
+				expect((await readEvents(root, sessionId, 0)).filter(e => e.kind === "rpc_agent_completed")).toHaveLength(
+					legacy ? 0 : 1,
+				);
+			} finally {
+				try {
+					await owner?.stop();
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			}
+		});
+	}
+
 	for (const scenario of [
 		"replayed completion",
 		"replayed failure",
