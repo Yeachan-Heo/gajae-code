@@ -283,7 +283,7 @@ impl NoReplacePrimitive {
 enum FileNoReplaceError {
 	PreMutation(std::io::Error),
 	PostMutation(std::io::Error),
-	DestinationSync(std::io::Error),
+	LinkSync { failures: Vec<RecoveryFsPublishSyncFailure>, retirement: Option<std::io::Error> },
 	TerminalIdentity,
 }
 
@@ -291,9 +291,8 @@ enum FileNoReplaceError {
 impl FileNoReplaceError {
 	fn raw_os_error(&self) -> Option<i32> {
 		match self {
-			Self::PreMutation(error) | Self::PostMutation(error) | Self::DestinationSync(error) => {
-				error.raw_os_error()
-			},
+			Self::PreMutation(error) | Self::PostMutation(error) => error.raw_os_error(),
+			Self::LinkSync { failures, .. } => failures.first().and_then(|failure| failure.os_code),
 			Self::TerminalIdentity => Some(libc::ESTALE),
 		}
 	}
@@ -353,9 +352,13 @@ fn linkat_no_replace(
 	if linked != 0 {
 		return Err(FileNoReplaceError::PreMutation(std::io::Error::last_os_error()));
 	}
-	let verify_pair = |parent: &File, name: &CString| -> std::io::Result<()> {
+	let verify_pair = |parent: &File,
+	                   name: &CString,
+	                   peer_parent: &File,
+	                   peer_name: &CString|
+	 -> std::io::Result<()> {
 		let alias = statat(parent, name).map_err(|_| stale())?;
-		let published = statat(destination_parent, destination_name).map_err(|_| stale())?;
+		let published = statat(peer_parent, peer_name).map_err(|_| stale())?;
 		// Both link and rename may change ctime. Compare it across the two
 		// names within each observation, not against the pre-link timestamp.
 		for stat in [&alias, &published] {
@@ -374,7 +377,8 @@ fn linkat_no_replace(
 		}
 		Ok(())
 	};
-	verify_pair(source_parent, source_name).map_err(FileNoReplaceError::PostMutation)?;
+	verify_pair(source_parent, source_name, destination_parent, destination_name)
+		.map_err(FileNoReplaceError::PostMutation)?;
 	drop(source);
 	release_source_authority();
 	#[cfg(test)]
@@ -384,17 +388,54 @@ fn linkat_no_replace(
 	// The link is already committed. Try to persist it first, but a sync failure
 	// must not strand a second link that permanently disqualifies managed reads.
 	// Report that failure even if the verified retirement later syncs the parent.
-	let destination_sync = sync_parent(destination_parent);
+	let mut failures = Vec::new();
+	let compensate = if let Err(error) = sync_parent(destination_parent) {
+		failures.push(sync_failure("destination_parent_sync", "destination", &error));
+		// Across directories, persisting the disappearance of the source before the
+		// destination is durable risks losing both names. Keep the original name and
+		// retire only the verified new link. The publication was still observable.
+		let shared = source_parent.metadata().and_then(|src| {
+			destination_parent
+				.metadata()
+				.map(|dst| src.dev() == dst.dev() && src.ino() == dst.ino())
+		});
+		!matches!(shared, Ok(true))
+	} else {
+		false
+	};
+	let (alias_parent, alias, survivor_parent, survivor) = if compensate {
+		(destination_parent, destination_name, source_parent, source_name)
+	} else {
+		(source_parent, source_name, destination_parent, destination_name)
+	};
 	let private = format!(
 		".gjc-link-alias-{}-{}",
 		std::process::id(),
 		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed)
 	);
-	let retirement = retire_private_file(source_parent, source_name, &private, verify_pair);
-	destination_sync.map_err(FileNoReplaceError::DestinationSync)?;
+	let retirement = retire_private_file(
+		alias_parent,
+		alias,
+		&private,
+		|parent, name| verify_pair(parent, name, survivor_parent, survivor),
+		|directory| {
+			if let Err(error) = sync_parent(directory)
+				&& failures.len() < 4
+			{
+				failures.push(if compensate {
+					sync_failure("destination_parent_sync", "destination", &error)
+				} else {
+					sync_failure("source_parent_sync", "source", &error)
+				});
+			}
+		},
+	);
+	if !failures.is_empty() {
+		return Err(FileNoReplaceError::LinkSync { failures, retirement: retirement.err() });
+	}
 	retirement.map_err(FileNoReplaceError::PostMutation)?;
-	let terminal = statat(destination_parent, destination_name)
-		.map_err(|_| FileNoReplaceError::TerminalIdentity)?;
+	let terminal =
+		statat(survivor_parent, survivor).map_err(|_| FileNoReplaceError::TerminalIdentity)?;
 	if !stat_matches_regular_identity_after_rename(&terminal, &pinned) {
 		return Err(FileNoReplaceError::TerminalIdentity);
 	}
@@ -407,6 +448,7 @@ fn retire_private_file(
 	name: &CString,
 	private: &str,
 	verify: impl Fn(&File, &CString) -> std::io::Result<()>,
+	mut record_sync: impl FnMut(&File),
 ) -> std::io::Result<()> {
 	let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
 	let directory = CString::new(private)?;
@@ -440,14 +482,15 @@ fn retire_private_file(
 	}
 	// A second failure on the same mount must not stop us between detach and
 	// unlink either. Identity failures, unlike sync failures, still stop here.
-	let detach_sync = sync_parent(&isolated).and(sync_parent(parent));
+	record_sync(&isolated);
+	record_sync(parent);
 	verify(&isolated, &alias)?;
 	// SAFETY: only the proven alias inside the retained private directory is
 	// removed.
 	if unsafe { libc::unlinkat(isolated.as_raw_fd(), alias.as_ptr(), 0) } != 0 {
 		return Err(std::io::Error::last_os_error());
 	}
-	isolated.sync_all()?;
+	record_sync(&isolated);
 	let named = statat(parent, &directory).map_err(|_| stale())?;
 	if named.st_dev != metadata.dev() || named.st_ino != metadata.ino() {
 		return Err(stale());
@@ -456,7 +499,8 @@ fn retire_private_file(
 	if unsafe { libc::unlinkat(parent.as_raw_fd(), directory.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
 		return Err(std::io::Error::last_os_error());
 	}
-	detach_sync.and(parent.sync_all())
+	record_sync(parent);
+	Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1172,7 +1216,7 @@ impl RecoveryFsResult {
 
 /// Bounded, path-free diagnostic evidence for one retained publication.
 #[napi(object)]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RecoveryFsPublishSyncFailure {
 	pub phase:       String,
 	pub parent_role: String,
@@ -1193,11 +1237,9 @@ enum RetainedPublishError {
 		code:      &'static str,
 		primitive: NoReplacePrimitive,
 	},
-	PostMutationIo {
-		code:      &'static str,
-		phase:     &'static str,
-		primitive: NoReplacePrimitive,
-		os_code:   Option<i32>,
+	LinkRetirement {
+		os_code:  Option<i32>,
+		failures: Vec<RecoveryFsPublishSyncFailure>,
 	},
 	SyncFailures(Vec<RecoveryFsPublishSyncFailure>),
 	PostMutationSyncFailures {
@@ -1215,9 +1257,12 @@ impl From<&'static str> for RetainedPublishError {
 
 #[cfg(target_os = "linux")]
 fn retained_file_publish_error(error: FileNoReplaceError) -> RetainedPublishError {
-	if let FileNoReplaceError::DestinationSync(failure) = &error {
+	if let FileNoReplaceError::LinkSync { failures, retirement } = error {
+		if let Some(failure) = retirement {
+			return RetainedPublishError::LinkRetirement { os_code: failure.raw_os_error(), failures };
+		}
 		return RetainedPublishError::PostMutationSyncFailures {
-			failures:  vec![sync_failure("destination_parent_sync", "destination", failure)],
+			failures,
 			primitive: NoReplacePrimitive::Linkat,
 		};
 	}
@@ -1228,11 +1273,9 @@ fn retained_file_publish_error(error: FileNoReplaceError) -> RetainedPublishErro
 		};
 	}
 	if error.committed() {
-		return RetainedPublishError::PostMutationIo {
-			code:      "io_error",
-			phase:     "source_unlink",
-			primitive: NoReplacePrimitive::Linkat,
-			os_code:   error.raw_os_error(),
+		return RetainedPublishError::LinkRetirement {
+			os_code:  error.raw_os_error(),
+			failures: Vec::new(),
 		};
 	}
 	match error.raw_os_error() {
@@ -1407,6 +1450,24 @@ fn finish_retained_publish(success: RetainedPublishSuccess) -> RecoveryFsPublish
 		},
 		|identity| RecoveryFsPublishResult::success(identity, success.primitive),
 	)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_link_retirement_failure(
+	os_code: Option<i32>,
+	failures: Vec<RecoveryFsPublishSyncFailure>,
+) -> RecoveryFsPublishResult {
+	let mut result = publish_post_mutation_failure_with_primitive(
+		"io_error",
+		"source_unlink",
+		NoReplacePrimitive::Linkat,
+		os_code,
+	);
+	if !failures.is_empty() {
+		"partial".clone_into(&mut result.diagnostic.collection_state);
+		result.diagnostic.sync_failures = Some(failures);
+	}
+	result
 }
 
 #[cfg(target_os = "linux")]
@@ -4215,8 +4276,8 @@ fn rename_managed_file_no_replace(
 		Err(RetainedPublishError::PostMutationCode { code, primitive }) => {
 			publish_post_mutation_failure_with_primitive(code, "terminal_identity", primitive, None)
 		},
-		Err(RetainedPublishError::PostMutationIo { code, phase, primitive, os_code }) => {
-			publish_post_mutation_failure_with_primitive(code, phase, primitive, os_code)
+		Err(RetainedPublishError::LinkRetirement { os_code, failures }) => {
+			publish_link_retirement_failure(os_code, failures)
 		},
 		Err(RetainedPublishError::Code(code)) => publish_unknown_failure(code, "terminal_identity"),
 	}
@@ -4928,8 +4989,8 @@ fn install(root: &File, source: &str, destination: &str) -> RecoveryFsPublishRes
 		Err(RetainedPublishError::PostMutationCode { code, primitive }) => {
 			publish_post_mutation_failure_with_primitive(code, "terminal_identity", primitive, None)
 		},
-		Err(RetainedPublishError::PostMutationIo { code, phase, primitive, os_code }) => {
-			publish_post_mutation_failure_with_primitive(code, phase, primitive, os_code)
+		Err(RetainedPublishError::LinkRetirement { os_code, failures }) => {
+			publish_link_retirement_failure(os_code, failures)
 		},
 		Err(RetainedPublishError::Code(code)) => publish_unknown_failure(code, "terminal_identity"),
 	}
@@ -5399,8 +5460,8 @@ fn publish_managed_tree(
 		Err(RetainedPublishError::PostMutationCode { code, primitive }) => {
 			publish_post_mutation_failure_with_primitive(code, "terminal_identity", primitive, None)
 		},
-		Err(RetainedPublishError::PostMutationIo { code, phase, primitive, os_code }) => {
-			publish_post_mutation_failure_with_primitive(code, phase, primitive, os_code)
+		Err(RetainedPublishError::LinkRetirement { os_code, failures }) => {
+			publish_link_retirement_failure(os_code, failures)
 		},
 		Err(RetainedPublishError::Code(code)) => publish_unknown_failure(code, "terminal_identity"),
 	}
@@ -6769,7 +6830,7 @@ mod tests {
 	}
 
 	#[test]
-	fn linkat_sync_failure_keeps_the_committed_destination_readable() {
+	fn linkat_sync_failure_keeps_one_readable_name_without_losing_a_cross_parent_source() {
 		for cross_parent in [false, true] {
 			let temporary = TempDir::new();
 			let root = temporary.root();
@@ -6802,19 +6863,52 @@ mod tests {
 			} else {
 				install(&root, "source", destination)
 			};
-			assert_unsynced(&result, "destination", 1);
+			assert_unsynced(&result, "destination", if cross_parent { 3 } else { 1 });
 			assert_eq!(result.primitive, "linkat_noreplace");
 			assert_eq!(result.phase, "destination_parent_sync");
 			assert_eq!(result.diagnostic.os_code, Some(libc::EIO));
 			assert!(result.identity.is_none());
-			assert!(!temporary.0.join("source").exists());
-			let file = open_existing(&root, destination, false).expect("reopen committed file");
-			let current = regular_identity(&file).expect("single-link destination");
+			let survivor = if cross_parent {
+				assert_eq!(fs::read_dir(temporary.0.join("nested")).unwrap().count(), 0);
+				assert_eq!(result.diagnostic.sync_failures.unwrap()[1].os_code, Some(libc::ENOSPC));
+				"source"
+			} else {
+				assert!(!temporary.0.join("source").exists());
+				destination
+			};
+			let file = open_existing(&root, survivor, false).expect("reopen surviving file");
+			let current = regular_identity(&file).expect("single-link survivor");
 			assert_eq!(current.ino, original.ino);
 			assert_eq!(current.nlink, "1");
 			assert_eq!(digest_hex(&file).expect("read committed bytes"), file_digest(contents));
-			assert_eq!(fs::read_dir(&temporary.0).expect("parent").count(), 1);
+			assert_eq!(
+				fs::read_dir(&temporary.0).expect("parent").count(),
+				if cross_parent { 2 } else { 1 }
+			);
 		}
+	}
+
+	#[test]
+	fn linkat_detach_sync_failure_is_not_an_unlink_failure() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		managed_file(&root, "source", b"payload");
+		set_retained_publish_faults([
+			RetainedPublishFault::Rename(libc::EINVAL),
+			RetainedPublishFault::Sync(None),
+			RetainedPublishFault::Sync(Some(libc::ENOSPC)),
+		]);
+		let result = install(&root, "source", "destination");
+		assert_unsynced(&result, "source", 1);
+		assert_eq!(result.phase, "source_parent_sync");
+		assert_eq!(result.diagnostic.os_code, Some(libc::ENOSPC));
+		assert!(!temporary.0.join("source").exists());
+		assert_eq!(
+			fs::metadata(temporary.0.join("destination"))
+				.unwrap()
+				.nlink(),
+			1
+		);
 	}
 
 	#[test]
@@ -6982,7 +7076,16 @@ mod tests {
 			linkat_no_replace(&parent, &source, &parent, &destination, Some(&original), || {
 				fs::rename(temporary.0.join("replacement"), temporary.0.join("source")).unwrap();
 			});
-		assert!(matches!(result, Err(FileNoReplaceError::DestinationSync(_))));
+		let error = result.expect_err("reject the substituted source");
+		let RetainedPublishError::LinkRetirement { os_code, failures } =
+			retained_file_publish_error(error)
+		else {
+			panic!("missing retirement error");
+		};
+		let outcome = publish_link_retirement_failure(os_code, failures);
+		assert_eq!(outcome.phase, "source_unlink");
+		assert_eq!(outcome.diagnostic.os_code, Some(libc::ESTALE));
+		assert_eq!(outcome.diagnostic.sync_failures.unwrap()[0].os_code, Some(libc::EIO));
 		assert!(stat_matches_regular_identity_after_rename(
 			&statat(&parent, &source).unwrap(),
 			&successor
@@ -7003,14 +7106,20 @@ mod tests {
 		fs::hard_link(dir.join("source"), dir.join("destination")).expect("publish A");
 		fs::write(dir.join("replacement"), b"B").expect("seed replacement");
 		let original = statat(&parent, &source).expect("initial pair");
-		let result = retire_private_file(&parent, &source, "private", |directory, name| {
-			let named = statat(directory, name).expect("observe current alias");
-			if named.st_ino != original.st_ino || named.st_nlink != 2 {
-				return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
-			}
-			// Replace A just after observing the public pair, before renameat.
-			fs::rename(dir.join("replacement"), dir.join("source"))
-		});
+		let result = retire_private_file(
+			&parent,
+			&source,
+			"private",
+			|directory, name| {
+				let named = statat(directory, name).expect("observe current alias");
+				if named.st_ino != original.st_ino || named.st_nlink != 2 {
+					return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+				}
+				// Replace A just after observing the public pair, before renameat.
+				fs::rename(dir.join("replacement"), dir.join("source"))
+			},
+			|directory| directory.sync_all().unwrap(),
+		);
 		assert_eq!(result.expect_err("reject isolated B").raw_os_error(), Some(libc::ESTALE));
 		assert_eq!(fs::read(dir.join("private/alias")).expect("preserved evidence"), b"B");
 		assert_eq!(fs::read(dir.join("destination")).expect("published file"), b"A");
@@ -7026,8 +7135,14 @@ mod tests {
 		fs::hard_link(dir.join("source"), dir.join("destination")).expect("publish A");
 		fs::create_dir(dir.join("occupied")).expect("claim directory");
 		fs::write(dir.join("occupied/alias"), b"B").expect("seed collision");
-		let error = retire_private_file(&parent, &source, "occupied", |_, _| Ok(()))
-			.expect_err("refuse to enter occupied directory");
+		let error = retire_private_file(
+			&parent,
+			&source,
+			"occupied",
+			|_, _| Ok(()),
+			|directory| directory.sync_all().unwrap(),
+		)
+		.expect_err("refuse to enter occupied directory");
 		assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
 		assert_eq!(fs::read(dir.join("occupied/alias")).expect("read collision"), b"B");
 		assert_eq!(statat(&parent, &source).expect("untouched source").st_nlink, 2);
