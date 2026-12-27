@@ -3,6 +3,8 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ArtifactManager } from "../src/session/artifacts";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 
 type Event = {
@@ -32,6 +34,51 @@ async function bounded<T>(promise: Promise<T>, label: string, ms = 8_000): Promi
 		clearTimeout(timer);
 	}
 }
+
+it.skipIf(process.platform === "win32")(
+	"refreshes again when another process claims the next 63 IDs after the first refresh",
+	async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-claim-refresh-"));
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), path.join(root, "artifacts"));
+		try {
+			const manager = new ArtifactManager(store);
+			expect((await manager.allocatePath("bash")).id).toBe("0");
+			for (const id of [1, 400]) await store.publishNoReplace(`.artifact-id-${id}`, new Uint8Array());
+			const publish = store.publishNoReplace.bind(store);
+			const claims: string[] = [];
+			store.publishNoReplace = async (name, bytes) => {
+				if (name.startsWith(".artifact-id-")) claims.push(name);
+				// The jump from 1 to 401 proves the first scan has completed. Hold that
+				// candidate until the peer has consumed the entire remaining retry budget.
+				if (name === ".artifact-id-401") {
+					const peer = Bun.spawnSync(
+						[
+							process.execPath,
+							"--no-env-file",
+							"-e",
+							`import * as fs from "node:fs/promises";
+							for (let id = 401; id <= 463; id++) {
+								await fs.writeFile(".artifact-id-" + id, "", { flag: "wx", mode: 0o600 });
+							}`,
+						],
+						{ cwd: store.dir, timeout: 8_000 },
+					);
+					if (!peer.success) throw new Error(`Claim peer failed: ${peer.exitCode}: ${peer.stderr.toString()}`);
+				}
+				return publish(name, bytes);
+			};
+			const id = await manager.save("after peer", "bash");
+			expect(claims.slice(0, 2)).toEqual([".artifact-id-1", ".artifact-id-401"]);
+			expect(claims.length).toBeLessThanOrEqual(64);
+			expect(id).toBe("464");
+			expect(await manager.readRange(id)).toBe("after peer");
+		} finally {
+			store.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	15_000,
+);
 
 // POSIX retained directory authority; not production activation or canonical GC coverage.
 it.skipIf(process.platform === "win32")(

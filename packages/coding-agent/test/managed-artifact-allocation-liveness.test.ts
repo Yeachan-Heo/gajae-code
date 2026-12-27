@@ -59,16 +59,22 @@ it.skipIf(process.platform === "win32")(
 			await store.publishNoReplace(name, new Uint8Array());
 			await fs.truncate(path.join(store.dir, name), 103 * 1024 * 1024);
 		}
+		await seedClaims(256);
+		const publish = vi.spyOn(store, "publishNoReplace");
+		const outputs = Array.from({ length: 5 }, (_, i) => `concurrent bash output ${i}\n`);
+		const ids = await Promise.all(outputs.map(output => manager.save(output, "bash")));
+		expect([...ids].sort()).toEqual(["256", "257", "258", "259", "260"]);
+		expect(publish.mock.calls.filter(([name]) => name.startsWith(".artifact-id-"))).toHaveLength(5);
+		expect(await Promise.all(ids.map(id => manager.readRange(id)))).toEqual(outputs);
+		publish.mockRestore();
 		await store.publishNoReplace(".artifact-id-39692", new Uint8Array());
-		await expectLiveBashOutput(manager, "39693");
+		await expectLiveBashOutput(new ArtifactManager(store), "39693");
 	},
 	30_000,
 );
 
-it("publishes and reads Bash output beyond the snapshot entry cap", async () => {
-	const manager = await fixture();
+async function seedClaims(count: number): Promise<void> {
 	store.ensureDirectory();
-	const count = 50_001;
 	const batchSize = 32;
 	for (let start = 0; start < count; start += batchSize) {
 		const writes: Promise<void>[] = [];
@@ -80,6 +86,12 @@ it("publishes and reads Bash output beyond the snapshot entry cap", async () => 
 			if (result.status === "rejected") throw result.reason;
 		}
 	}
+}
+
+it("publishes and reads Bash output beyond the snapshot entry cap", async () => {
+	const manager = await fixture();
+	const count = 50_001;
+	await seedClaims(count);
 	await expectLiveBashOutput(manager, String(count));
 }, 120_000);
 
@@ -165,4 +177,44 @@ it("bounds both claim paths under continuous contention without rewinding the co
 	expect(attempts).toBe(64);
 	expect(() => manager.allocateId()).toThrow("artifact_id_claim_limit_exceeded");
 	expect(attempts).toBe(128);
+	vi.restoreAllMocks();
+	const id = await manager.save("recovered", "bash");
+	expect(id).toBe("128");
+	expect(await manager.readRange(id)).toBe("recovered");
+});
+
+it("recovers on the very next save after exhausting 64 asynchronous claims", async () => {
+	const manager = await fixture();
+	let attempts = 0;
+	const publish = vi.spyOn(store, "publishNoReplace").mockImplementation(async () => {
+		if (++attempts > 64) throw new Error("unexpected claim");
+		throw new Error("destination_conflict");
+	});
+	await expect(manager.save("failed", "bash")).rejects.toThrow("artifact_id_claim_limit_exceeded");
+	expect(publish).toHaveBeenCalledTimes(64);
+	publish.mockRestore();
+	const id = await manager.save("retry", "bash");
+	expect(id).toBe("64");
+	expect(await manager.readRange(id)).toBe("retry");
+});
+
+it("saves on the final allowed claim and rejects the next ID beyond MAX_SAFE_INTEGER", async () => {
+	const manager = await fixture();
+	const max = Number.MAX_SAFE_INTEGER;
+	await store.publishNoReplace(`.artifact-id-${max - 64}`, new Uint8Array());
+	const publish = store.publishNoReplace.bind(store);
+	const claims: string[] = [];
+	vi.spyOn(store, "publishNoReplace").mockImplementation(async (name, bytes) => {
+		if (name.startsWith(".artifact-id-")) {
+			claims.push(name);
+			if (claims.length < 64) throw new Error("destination_conflict");
+		}
+		return publish(name, bytes);
+	});
+	const id = await manager.save("last", "bash");
+	expect(id).toBe(String(max));
+	expect(await manager.readRange(id)).toBe("last");
+	await expect(manager.save("overflow", "bash")).rejects.toThrow("artifact_id_out_of_range");
+	expect(() => manager.allocateId()).toThrow("artifact_id_out_of_range");
+	expect(claims).toEqual(Array.from({ length: 64 }, (_, i) => `.artifact-id-${max - 63 + i}`));
 });

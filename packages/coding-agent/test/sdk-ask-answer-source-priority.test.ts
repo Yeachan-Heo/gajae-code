@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { getAskAnswerSource, registerAskAnswerSource } from "@gajae-code/coding-agent/tools/ask-answer-registry";
+import {
+	getAskAnswerSource,
+	getInteractiveAskAnswerSource,
+	registerAskAnswerSource,
+} from "@gajae-code/coding-agent/tools/ask-answer-registry";
+import { attestHostAskAnswerSource } from "../src/session/internal/ask-source-attestation";
 
 describe("ask answer source priority", () => {
 	it("selects the protocol source when it registers after an interactive source", () => {
@@ -82,5 +87,34 @@ describe("ask answer source priority", () => {
 
 	it("returns undefined when no source is registered", () => {
 		expect(getAskAnswerSource("priority-empty")).toBeUndefined();
+		expect(getInteractiveAskAnswerSource("priority-empty")).toBeUndefined();
+	});
+
+	it("selects the interactive source independently of a protocol-priority winner", () => {
+		const sessionId = "priority-interactive-mixed";
+		const interactive = attestHostAskAnswerSource({ awaitAnswer: async () => undefined });
+		const protocol = { awaitAnswer: async () => undefined };
+		const disposeInteractive = registerAskAnswerSource(sessionId, interactive, "interactive");
+		const disposeProtocol = registerAskAnswerSource(sessionId, protocol, "protocol");
+
+		try {
+			expect(getAskAnswerSource(sessionId)).toBe(protocol);
+			expect(getInteractiveAskAnswerSource(sessionId)).toBe(interactive);
+		} finally {
+			disposeProtocol();
+			disposeInteractive();
+		}
+	});
+
+	it("does not expose a protocol source as interactive", () => {
+		const sessionId = "priority-protocol-only";
+		const protocol = { awaitAnswer: async () => undefined };
+		const disposeProtocol = registerAskAnswerSource(sessionId, protocol, "protocol");
+
+		try {
+			expect(getInteractiveAskAnswerSource(sessionId)).toBeUndefined();
+		} finally {
+			disposeProtocol();
+		}
 	});
 });

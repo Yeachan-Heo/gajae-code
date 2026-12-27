@@ -1766,10 +1766,11 @@ describe("autorouting boundary red-team generation 2 delta re-attacks", () => {
 			publishedText.includes('"decimal":"0.5"') &&
 			publishedText.includes(`"id":"${first}"`) &&
 			rolledBack.final === null &&
-			JSON.stringify(rolledBack.parentTree) === JSON.stringify([".artifact-id-0", "0.tool.log"]) &&
+			JSON.stringify(rolledBack.parentTree) ===
+				JSON.stringify([".artifact-id-0", ".artifact-id-1", ".artifact-id-2", "0.tool.log"]) &&
 			rolledBack.stagingTree.length === 0 &&
 			hookError === "before-publish-injected" &&
-			JSON.stringify(hookParentBefore) === JSON.stringify(hookAfter) &&
+			JSON.stringify([...hookParentBefore, ".artifact-id-1"].sort()) === JSON.stringify(hookAfter) &&
 			bytes(beforeFinalize.final) === bytes(afterFinalize.final) &&
 			JSON.stringify(beforeFinalize.tree) === JSON.stringify(afterFinalize.tree);
 		record(
@@ -3154,6 +3155,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		let publishCalls = 0;
 		const realPublish = parentStore.publishNoReplace.bind(parentStore);
 		const publishSpy = vi.spyOn(parentStore, "publishNoReplace").mockImplementation(async (filename, bytes) => {
+			if (filename.startsWith(".artifact-id-")) return realPublish(filename, bytes);
 			publishCalls++;
 			if (publishCalls === 2) throw publicationError;
 			await realPublish(filename, bytes);
@@ -3237,7 +3239,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 		await rm(root, { recursive: true, force: true });
 	});
 
-	it("CLEAN rollbackLastAttemptCommit retires failed removals while a successful rollback still rewinds the tail", async () => {
+	it("CLEAN rollbackLastAttemptCommit keeps IDs claimed after both failed and successful removals", async () => {
 		const root = await fs.realpath(await mkdtemp(path.join(tmpdir(), "autorouting-gen8-rollback-retire-")));
 		const parentDir = path.join(root, "parent");
 		const parent = new ArtifactManager(new ManagedSessionDescendantStore(managedDirectoryRoot(root), parentDir));
@@ -3308,7 +3310,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			expect(successNativeResults[0]).toMatchObject({ ok: false, code: "cleanup_pending" });
 		}
 		await successParent.rollbackLastAttemptCommit("gen8-rollback-success");
-		const rewoundId = successParent.allocateId();
+		const afterRollbackId = successParent.allocateId();
 		const successPublishedId = successMapping.get("0") ?? "missing";
 		const observed = {
 			mapping: [...mapping.entries()],
@@ -3323,7 +3325,7 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			},
 			nextIds,
 			successMapping: [...successMapping.entries()],
-			rewoundId,
+			afterRollbackId,
 			successPublishedId,
 			successPublishedStillExists: await successParent.exists(successPublishedId),
 		};
@@ -3336,15 +3338,15 @@ describe("autorouting boundary red-team generation 8 delta re-attacks", () => {
 			observed.leakedIds.two &&
 			JSON.stringify(nextIds) === JSON.stringify([3, 4]) &&
 			successMapping.get("0") === "1" &&
-			rewoundId === 1 &&
+			afterRollbackId === 2 &&
 			!observed.successPublishedStillExists;
 		record(
-			"gen8-rollback-last-attempt-retirement-and-tail-rewind",
+			"gen8-rollback-last-attempt-permanent-claims",
 			"AC13",
 			rootCommand,
 			observed,
 			pass,
-			"rollbackLastAttemptCommit failed to retire the reserved block, reused leaked IDs, or stopped rewinding a fully successful tail rollback.",
+			"rollbackLastAttemptCommit failed to report leaked files or reused IDs after rollback.",
 		);
 		expect(pass).toBe(true);
 		await rm(root, { recursive: true, force: true });

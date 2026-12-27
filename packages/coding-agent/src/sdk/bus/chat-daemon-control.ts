@@ -150,11 +150,16 @@ export type ChatDaemonAction = "stop" | "reload";
  * capabilities on Router session attachments, so a pre-upgrade owner cannot retain the
  * earlier attachment contract.
  * Discord generation 97 / Slack generation 104 pass those negotiated attachment
- * capabilities to custom router clients as well as the default SDK client.
+ * capabilities to custom router clients as well as the default SDK client, and
+ * negotiate the provider human-reply capability so human-blocked asks only accept
+ * provider-verified chat replies.
+ * Discord generation 98 / Slack generation 105 replace the client-advertised
+ * capability with a connection-bound provider credential attestation verified by
+ * the session server.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 98,
-	slack: 105,
+	discord: 100,
+	slack: 107,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

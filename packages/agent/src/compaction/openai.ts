@@ -15,14 +15,22 @@
  *   with `{ summary, shortSummary? }`.
  */
 
+import { scheduler } from "node:timers/promises";
+import { clampThinkingLevelForModel, Effort, requireSupportedEffort } from "@gajae-code/ai/model-thinking";
 import {
 	CODEX_BASE_URL,
 	getCodexAccountId,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@gajae-code/ai/providers/openai-codex/constants";
-import { moveCodexInstructionsToInput } from "@gajae-code/ai/providers/openai-codex/request-transformer";
-import { buildTransformedCodexRequestBody } from "@gajae-code/ai/providers/openai-codex-responses";
+import {
+	moveCodexInstructionsToInput,
+	transformRequestBody,
+} from "@gajae-code/ai/providers/openai-codex/request-transformer";
+import {
+	buildTransformedCodexRequestBody,
+	classifyCodexFailureEventRetryable,
+} from "@gajae-code/ai/providers/openai-codex-responses";
 import { parseTextSignature } from "@gajae-code/ai/providers/openai-responses-shared";
 import { transformMessages } from "@gajae-code/ai/providers/transform-messages";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@gajae-code/ai/types";
@@ -38,10 +46,12 @@ import {
 	getStreamFirstEventTimeoutMs,
 	iterateWithIdleTimeout,
 } from "@gajae-code/ai/utils/idle-iterator";
+import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "@gajae-code/ai/utils/retry-after";
 import {
 	assertEndpointConfiguration,
 	type EndpointConfiguration,
 	isDefaultOpenAIBaseUrl,
+	isRetryableError,
 	logger,
 	readEndpointConfiguration,
 	readSseJson,
@@ -544,6 +554,8 @@ export interface OpenAiRemoteCompactionOptions {
 	previousReplacementHistoryEntryIds?: Array<string | null>;
 	/** Session outbound payload policy applied to the serialized compaction request. */
 	onPayload?: SimpleStreamOptions["onPayload"];
+	/** Reasoning level of the session's ordinary turns; undefined inside the wrapper means thinking is off. */
+	turnReasoning?: { level: Effort | undefined };
 }
 
 export async function requestOpenAiRemoteCompaction(
@@ -925,6 +937,23 @@ async function resolveCodexRetainedCandidates(
 }
 
 /**
+ * Resolve the Codex reasoning effort the ordinary turn in this session sends.
+ * Matches `resolveOpenAiReasoningEffort` in the stream mapper: off/unset and
+ * non-reasoning models omit `reasoning`; a supported level (including
+ * persistent) is sent as-is; an unsupported level throws like a turn would.
+ * Without session turn reasoning the maintenance level applies, as on Anthropic.
+ */
+function resolveCodexCompactionReasoning(
+	model: Model,
+	turnReasoning: OpenAiRemoteCompactionOptions["turnReasoning"],
+): Effort | undefined {
+	if (!turnReasoning) return clampThinkingLevelForModel(model, Effort.High);
+	const level = turnReasoning.level;
+	if (level === undefined || !model.reasoning) return undefined;
+	return requireSupportedEffort(model, level);
+}
+
+/**
  * Compact on the ChatGPT Codex backend using a live provider context serialized through the same
  * request path as a normal turn, so the checkpoint sees the agent's real system prompt and tools.
  */
@@ -937,7 +966,11 @@ async function requestCodexInlineCompactionWithContext(
 	signal: AbortSignal | undefined,
 ): Promise<OpenAiRemoteCompactionResponse> {
 	const codexModel = model as Model<"openai-codex-responses">;
-	const serializerOptions = options.sessionId ? { sessionId: options.sessionId } : undefined;
+	const reasoning = resolveCodexCompactionReasoning(model, options.turnReasoning);
+	const serializerOptions = {
+		...(options.sessionId ? { sessionId: options.sessionId } : {}),
+		...(reasoning !== undefined ? { reasoning } : {}),
+	};
 	const transformedBody = await buildTransformedCodexRequestBody(codexModel, providerContext, serializerOptions);
 	const toolChars = transformedBody.tools ? JSON.stringify(transformedBody.tools).length : 0;
 	const input = trimOpenAiCompactInput(
@@ -969,12 +1002,22 @@ async function requestCodexInlineCompaction(
 	options?: OpenAiRemoteCompactionOptions,
 ): Promise<OpenAiRemoteCompactionResponse> {
 	const retainedCandidates = await resolveCodexRetainedCandidates(model, request.input, options);
-	const body = {
+	const codexModel = model as Model<"openai-codex-responses">;
+	const reasoning = resolveCodexCompactionReasoning(model, options?.turnReasoning);
+	// Reuse the request transformer only as the reasoning-config source; the history items keep
+	// their existing signature metadata instead of being re-filtered through the live-turn path.
+	const reasoningProbe = await transformRequestBody({ model: request.model, input: [] }, codexModel, {
+		reasoningEffort: reasoning,
+		reasoningSummary: "auto",
+	});
+	const body: Record<string, unknown> = {
 		...request,
 		input: [...request.input, { type: "compaction_trigger" }],
 		stream: true,
 		store: false,
 	};
+	if (reasoningProbe.reasoning !== undefined) body.reasoning = reasoningProbe.reasoning;
+	if (reasoningProbe.tools !== undefined) body.tools = reasoningProbe.tools;
 	return streamCodexInlineCompaction(model, endpoint, headers, body, signal, retainedCandidates, options?.onPayload);
 }
 
@@ -1003,6 +1046,179 @@ function validateCodexCompactionRequestBody(payload: unknown): Record<string, un
 	return body;
 }
 
+const CODEX_COMPACTION_MAX_RETRIES = 2;
+const CODEX_COMPACTION_RETRY_BASE_DELAY_MS = 500;
+const CODEX_COMPACTION_RETRY_MAX_DELAY_MS = 5_000;
+const CODEX_CONTEXT_OVERFLOW_CODES = new Set([
+	"context_length_exceeded",
+	"request_too_large",
+	"context_window_exceeded",
+]);
+
+type CodexCompactionAttemptFailure = Error & {
+	status?: number;
+	codexCompactionRetryable?: boolean;
+	codexCompactionRetryAfterMs?: number;
+};
+
+function codexCompactionFailure(
+	message: string,
+	retryable?: boolean,
+	retryAfterMs?: number,
+): CodexCompactionAttemptFailure {
+	const error = new Error(message) as CodexCompactionAttemptFailure;
+	if (retryable !== undefined) error.codexCompactionRetryable = retryable;
+	if (retryAfterMs !== undefined) error.codexCompactionRetryAfterMs = retryAfterMs;
+	return error;
+}
+
+function isCodexCompactionContextOverflowEvent(event: Record<string, unknown>): boolean {
+	const response = event.response as { error?: { code?: unknown; type?: unknown } } | undefined;
+	const error = (event.error as { code?: unknown; type?: unknown } | undefined) ?? response?.error;
+	const rawCode =
+		typeof error?.code === "string"
+			? error.code
+			: typeof error?.type === "string"
+				? error.type
+				: typeof event.code === "string"
+					? event.code
+					: "";
+	return CODEX_CONTEXT_OVERFLOW_CODES.has(rawCode.toLowerCase());
+}
+
+function isCodexCompactionEventRetryable(event: Record<string, unknown>): boolean {
+	if (isCodexCompactionContextOverflowEvent(event)) return false;
+	return classifyCodexFailureEventRetryable(event);
+}
+
+function isCodexCompactionCallerCancellation(error: unknown, signal: AbortSignal | undefined): boolean {
+	if (signal?.aborted) return true;
+	return error instanceof Error && error.name === "AbortError";
+}
+
+function isRetryableCodexCompactionFailure(error: unknown, signal: AbortSignal | undefined): boolean {
+	if (isCodexCompactionCallerCancellation(error, signal)) return false;
+	const failure = error as CodexCompactionAttemptFailure;
+	if (failure?.codexCompactionRetryable !== undefined) return failure.codexCompactionRetryable;
+	return isRetryableError(error);
+}
+
+async function waitForCodexCompactionRetry(delayMs: number, signal: AbortSignal | undefined): Promise<void> {
+	if (delayMs <= 0) {
+		if (signal?.aborted) throw signal.reason ?? new DOMException("Compaction cancelled", "AbortError");
+		return;
+	}
+	try {
+		if (signal) await scheduler.wait(delayMs, { signal });
+		else await scheduler.wait(delayMs);
+	} catch (error) {
+		throw signal?.aborted ? (signal.reason ?? error) : error;
+	}
+}
+
+async function runCodexInlineCompactionAttempt(
+	model: Model,
+	endpoint: string,
+	headers: Record<string, string>,
+	outboundBody: Record<string, unknown>,
+	signal: AbortSignal | undefined,
+	finalRetainedCandidates: CodexRetainedCandidate[],
+): Promise<OpenAiRemoteCompactionResponse> {
+	const requestAbortController = new AbortController();
+	const requestSignal = signal
+		? AbortSignal.any([signal, requestAbortController.signal])
+		: requestAbortController.signal;
+	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
+	try {
+		const response = await fetch(endpoint, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(outboundBody),
+			signal: requestSignal,
+		});
+		if (!response.ok) {
+			const retryAfterMs = getRetryAfterMsFromHeaders(response.headers);
+			const shouldRetryHeader = getShouldRetryFromHeaders(response.headers);
+			const failure = codexCompactionFailure(`Remote compaction failed (${response.status} ${response.statusText})`);
+			failure.status = response.status;
+			failure.codexCompactionRetryable = shouldRetryHeader === false ? false : isRetryableError(failure);
+			if (retryAfterMs !== undefined) failure.codexCompactionRetryAfterMs = retryAfterMs;
+			void response.body?.cancel().catch(() => undefined);
+			throw failure;
+		}
+		if (!response.body) throw codexCompactionFailure("Remote compaction response has no body", false);
+
+		const outputTypes: string[] = [];
+		let compactionItem: OpenAiRemoteCompactionItem | undefined;
+		let completed = false;
+		const events = iterateWithIdleTimeout(readSseJson<CodexCompactionStreamEvent>(response.body, requestSignal), {
+			idleTimeoutMs,
+			firstItemTimeoutMs: getStreamFirstEventTimeoutMs(idleTimeoutMs),
+			firstItemErrorMessage: "Remote compaction stream timed out while waiting for the first event",
+			errorMessage: "Remote compaction stream stalled while waiting for the next event",
+			onIdle: () => requestAbortController.abort(),
+			onFirstItemTimeout: () => requestAbortController.abort(),
+			// A caller cancellation surfaces as its abort reason, not as a stream that ended early.
+			abortSignal: signal,
+		});
+		for await (const event of events) {
+			if (event.type === "response.output_item.done" && event.item) {
+				const type = typeof event.item.type === "string" ? event.item.type : typeof event.item.type;
+				outputTypes.push(type);
+				if (type === "compaction" && typeof event.item.encrypted_content === "string") {
+					compactionItem = event.item as OpenAiRemoteCompactionItem;
+				}
+			} else if (event.type === "response.completed" || event.type === "response.done") {
+				// The Codex transport treats both as the terminal success event, but the envelope can still
+				// report an unsuccessful status; that checkpoint must not replace the kept messages.
+				const status = event.response?.status;
+				if (status === "failed" || status === "cancelled" || status === "incomplete") {
+					const error = event.response?.error;
+					throw codexCompactionFailure(
+						`Remote compaction failed (${error?.code ?? status}: ${error?.message ?? event.type})`,
+						isCodexCompactionEventRetryable(event as unknown as Record<string, unknown>),
+					);
+				}
+				completed = true;
+				break;
+			} else if (
+				event.type === "response.failed" ||
+				event.type === "response.incomplete" ||
+				event.type === "error"
+			) {
+				const error = event.response?.error ?? event.error;
+				const detail = error?.message ?? event.message ?? event.type;
+				throw codexCompactionFailure(
+					`Remote compaction failed (${error?.code ?? event.type}: ${detail})`,
+					isCodexCompactionEventRetryable(event as unknown as Record<string, unknown>),
+				);
+			}
+		}
+		if (!completed) {
+			throw codexCompactionFailure("Remote compaction stream ended before response.completed", true);
+		}
+		if (!compactionItem) {
+			throw codexCompactionFailure(
+				`Remote compaction response missing compaction item (rawOutputLength=${outputTypes.length}, outputTypes=${outputTypes.join(",")}, replacementHistoryLength=0)`,
+				false,
+			);
+		}
+		const retained = retainCodexCompactionUserMessages(finalRetainedCandidates);
+		const retainedUserEntryIds = retained.entryIds.some(entryId => entryId !== null)
+			? [...retained.entryIds, null]
+			: undefined;
+		return {
+			provider: model.provider,
+			replacementHistory: [...retained.history, compactionItem],
+			compactionItem,
+			...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
+		};
+	} catch (error) {
+		requestAbortController.abort();
+		throw error;
+	}
+}
+
 async function streamCodexInlineCompaction(
 	model: Model,
 	endpoint: string,
@@ -1014,11 +1230,6 @@ async function streamCodexInlineCompaction(
 ): Promise<OpenAiRemoteCompactionResponse> {
 	// The stream is bounded by the same first-event and idle windows as the Codex transport, so a
 	// stalled body fails into the local-summary fallback instead of holding compaction open.
-	const requestAbortController = new AbortController();
-	const requestSignal = signal
-		? AbortSignal.any([signal, requestAbortController.signal])
-		: requestAbortController.signal;
-	const idleTimeoutMs = getOpenAIStreamIdleTimeoutMs(model.provider, model.id);
 	// Snapshot the original input before invoking the payload hook. Legacy handlers may mutate
 	// the body in place, so reconciling against the mutated body would lose the pre-hook
 	// candidates and persist content the final outbound request no longer contains.
@@ -1031,69 +1242,32 @@ async function streamCodexInlineCompaction(
 		item => item.type !== "compaction_trigger",
 	);
 	const finalRetainedCandidates = resolveFinalCodexRetainedCandidates(preInput, finalInput, retainedCandidates);
-	const response = await fetch(endpoint, {
-		method: "POST",
-		headers: { ...headers, accept: "text/event-stream" },
-		body: JSON.stringify(outboundBody),
-		signal: requestSignal,
-	});
-	if (!response.ok) {
-		throw new Error(`Remote compaction failed (${response.status} ${response.statusText})`);
-	}
-	if (!response.body) throw new Error("Remote compaction response has no body");
+	const requestHeaders = { ...headers, accept: "text/event-stream" };
 
-	const outputTypes: string[] = [];
-	let compactionItem: OpenAiRemoteCompactionItem | undefined;
-	let completed = false;
-	const events = iterateWithIdleTimeout(readSseJson<CodexCompactionStreamEvent>(response.body, requestSignal), {
-		idleTimeoutMs,
-		firstItemTimeoutMs: getStreamFirstEventTimeoutMs(idleTimeoutMs),
-		firstItemErrorMessage: "Remote compaction stream timed out while waiting for the first event",
-		errorMessage: "Remote compaction stream stalled while waiting for the next event",
-		onIdle: () => requestAbortController.abort(),
-		onFirstItemTimeout: () => requestAbortController.abort(),
-		// A caller cancellation surfaces as its abort reason, not as a stream that ended early.
-		abortSignal: signal,
-	});
-	for await (const event of events) {
-		if (event.type === "response.output_item.done" && event.item) {
-			const type = typeof event.item.type === "string" ? event.item.type : typeof event.item.type;
-			outputTypes.push(type);
-			if (type === "compaction" && typeof event.item.encrypted_content === "string") {
-				compactionItem = event.item as OpenAiRemoteCompactionItem;
+	let attempt = 0;
+	while (true) {
+		try {
+			return await runCodexInlineCompactionAttempt(
+				model,
+				endpoint,
+				requestHeaders,
+				outboundBody,
+				signal,
+				finalRetainedCandidates,
+			);
+		} catch (error) {
+			if (attempt >= CODEX_COMPACTION_MAX_RETRIES || !isRetryableCodexCompactionFailure(error, signal)) {
+				throw error;
 			}
-		} else if (event.type === "response.completed" || event.type === "response.done") {
-			// The Codex transport treats both as the terminal success event, but the envelope can still
-			// report an unsuccessful status; that checkpoint must not replace the kept messages.
-			const status = event.response?.status;
-			if (status === "failed" || status === "cancelled" || status === "incomplete") {
-				const error = event.response?.error;
-				throw new Error(`Remote compaction failed (${error?.code ?? status}: ${error?.message ?? event.type})`);
-			}
-			completed = true;
-			break;
-		} else if (event.type === "response.failed" || event.type === "response.incomplete" || event.type === "error") {
-			const error = event.response?.error ?? event.error;
-			const detail = error?.message ?? event.message ?? event.type;
-			throw new Error(`Remote compaction failed (${error?.code ?? event.type}: ${detail})`);
+			const retryAfterMs = (error as CodexCompactionAttemptFailure).codexCompactionRetryAfterMs;
+			const delayMs =
+				retryAfterMs !== undefined && Number.isFinite(retryAfterMs)
+					? Math.min(Math.max(0, retryAfterMs), CODEX_COMPACTION_RETRY_MAX_DELAY_MS)
+					: CODEX_COMPACTION_RETRY_BASE_DELAY_MS * (attempt + 1);
+			await waitForCodexCompactionRetry(delayMs, signal);
+			attempt += 1;
 		}
 	}
-	if (!completed) throw new Error("Remote compaction stream ended before response.completed");
-	if (!compactionItem) {
-		throw new Error(
-			`Remote compaction response missing compaction item (rawOutputLength=${outputTypes.length}, outputTypes=${outputTypes.join(",")}, replacementHistoryLength=0)`,
-		);
-	}
-	const retained = retainCodexCompactionUserMessages(finalRetainedCandidates);
-	const retainedUserEntryIds = retained.entryIds.some(entryId => entryId !== null)
-		? [...retained.entryIds, null]
-		: undefined;
-	return {
-		provider: model.provider,
-		replacementHistory: [...retained.history, compactionItem],
-		compactionItem,
-		...(retainedUserEntryIds ? { retainedUserEntryIds } : {}),
-	};
 }
 
 export async function requestRemoteCompaction(
