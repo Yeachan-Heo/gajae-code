@@ -79,27 +79,31 @@ it("keeps only the collision error when the unpublished staging name is already 
 	expect(await payload()).toBeUndefined();
 });
 
-it("retires the recorded move source without recapturing its staging name after a managed collision", async () => {
+it("uses the recorded move source rather than a later policy read for managed collision cleanup", async () => {
 	const { manager, store, final, payload } = await candidate(true);
 	const staged = manager.getSessionFile();
 	if (!store || !staged) throw new Error("Missing managed staging");
 	await writeFile(final, "other", { mode: 0o600, flag: "wx" });
 	const move = store.moveFileNoReplace.bind(store);
 	let collision: unknown;
-	using reads = spyOn(ManagedSessionDescendantStore.prototype, "readExpected");
-	using _move = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+	using removals = spyOn(ManagedSessionDescendantStore.prototype, "removeExpected");
+	using publication = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
 		try {
 			return await move(...args);
 		} catch (error) {
 			collision = error;
-			reads.mockClear();
 			throw error;
 		}
 	});
 	const failure = await manager.commitStaged(deferred).catch((error: unknown) => error);
 	expect(collision).toBeInstanceOf(Error);
 	expect(failure).toBe(collision);
-	expect(reads.mock.calls.map(([name]) => name)).not.toContain(path.basename(staged));
+	// Discard reads the transcript around writer shutdown for policy checks.
+	// Neither read can replace the snapshot supplied to the failed move.
+	const source = publication.mock.calls[0]![2];
+	const retired = removals.mock.calls.filter(([name]) => name === path.basename(staged));
+	expect(retired).toHaveLength(1);
+	expect(retired[0]![1]).toBe(source);
 	await expect(readFile(staged)).rejects.toMatchObject({ code: "ENOENT" });
 	expect(await readFile(final, "utf8")).toBe("other");
 	expect(await payload()).toBeUndefined();
