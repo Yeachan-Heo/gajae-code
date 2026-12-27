@@ -3340,8 +3340,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				automaticRefresh: false,
 				commitReloadWaitTimeoutMs: 40,
 			});
-			const writeBounded = (host: string) => {
-				fs.writeFileSync(
+			const writeBounded = async (host: string) => {
+				await Bun.write(
 					boundedModelsPath,
 					JSON.stringify({
 						providers: {
@@ -3356,7 +3356,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				);
 			};
 			try {
-				writeBounded(OLD);
+				await writeBounded(OLD);
 				await bounded.refresh("offline");
 				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
 
@@ -3364,7 +3364,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				try {
 					const written = Promise.withResolvers<void>();
 					const reload = bounded.refresh("offline", commitScope, written.promise);
-					writeBounded(NEW);
+					await writeBounded(NEW);
 					written.resolve();
 					await expect(reload).rejects.toThrow(/timed out after 40ms.*not published to the model catalog/);
 					expect(bounded.hasPendingSavedModelCommit()).toBe(false);
@@ -3392,8 +3392,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				automaticRefresh: false,
 				commitReloadWaitTimeoutMs: 40,
 			});
-			const writeBounded = (host: string) => {
-				fs.writeFileSync(
+			const writeBounded = async (host: string) => {
+				await Bun.write(
 					boundedModelsPath,
 					JSON.stringify({
 						providers: {
@@ -3408,14 +3408,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				);
 			};
 			try {
-				writeBounded(OLD);
+				await writeBounded(OLD);
 				await bounded.refresh("offline");
 				const releaseDispatch = bounded.reserveModelDispatch();
 				expect(releaseDispatch).toBeDefined();
 				try {
 					const written = Promise.withResolvers<void>();
 					const reload = bounded.refresh("offline", commitScope, written.promise);
-					writeBounded(NEW);
+					await writeBounded(NEW);
 					written.resolve();
 					await expect(reload).rejects.toThrow(/timed out after 40ms/);
 					expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
@@ -3436,8 +3436,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				automaticRefresh: false,
 				commitReloadWaitTimeoutMs: 5_000,
 			});
-			const writeBounded = (host: string) => {
-				fs.writeFileSync(
+			const writeBounded = async (host: string) => {
+				await Bun.write(
 					boundedModelsPath,
 					JSON.stringify({
 						providers: {
@@ -3452,14 +3452,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				);
 			};
 			try {
-				writeBounded(OLD);
+				await writeBounded(OLD);
 				await bounded.refresh("offline");
 				const releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
 				try {
 					const controller = new AbortController();
 					const written = Promise.withResolvers<void>();
 					const reload = bounded.refresh("offline", commitScope, written.promise, controller.signal);
-					writeBounded(NEW);
+					await writeBounded(NEW);
 					written.resolve();
 					controller.abort();
 					await expect(reload).rejects.toThrow(/cancelled.*not published to the model catalog/);
@@ -3480,8 +3480,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				automaticRefresh: false,
 				commitReloadWaitTimeoutMs: 40,
 			});
-			const writeBounded = (host: string) => {
-				fs.writeFileSync(
+			const writeBounded = async (host: string) => {
+				await Bun.write(
 					boundedModelsPath,
 					JSON.stringify({
 						providers: {
@@ -3500,13 +3500,13 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			let releaseHolder: (() => void) | undefined;
 			try {
 				using _fetch = hookFetch(() => Response.json({ data: [] }));
-				writeBounded(OLD);
+				await writeBounded(OLD);
 				await bounded.refresh("offline");
 				held = bounded.refresh("online", undefined, blocker.promise);
 				releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
 				const written = Promise.withResolvers<void>();
 				const reload = bounded.refresh("offline", commitScope, written.promise);
-				writeBounded(NEW);
+				await writeBounded(NEW);
 				written.resolve();
 				const started = Date.now();
 				await expect(reload).rejects.toThrow(/timed out after 40ms/);
@@ -3517,7 +3517,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				releaseHolder();
 				releaseHolder = undefined;
 				// Releasing the earlier queue entry cannot let the cancelled commit publish later.
-				writeBounded(OLD);
+				await writeBounded(OLD);
 				blocker.resolve();
 				await held;
 				await Bun.sleep(20);

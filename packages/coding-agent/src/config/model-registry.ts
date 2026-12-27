@@ -4174,42 +4174,39 @@ export class ModelRegistry {
 			"Provider configuration reload was cancelled while waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.";
 		if (signal?.aborted) return Promise.reject(new Error(cancelledMessage));
 		const disposeWaiters = this.#disposeWaiters;
-		return new Promise((resolve, reject) => {
-			let finished = false;
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			const cleanup = () => {
-				if (timer !== undefined) clearTimeout(timer);
-				disposeWaiters.delete(onDisposed);
-				signal?.removeEventListener("abort", onAborted);
-			};
-			const finish = (error?: Error) => {
-				if (finished) return;
-				finished = true;
-				cleanup();
-				if (error) reject(error);
-				else resolve();
-			};
-			const onDisposed = () => finish();
-			const onAborted = () => finish(new Error(cancelledMessage));
-			disposeWaiters.add(onDisposed);
-			signal?.addEventListener("abort", onAborted, { once: true });
-			const timeoutMs = this.#commitReloadWaitTimeoutMs;
-			if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-				timer = setTimeout(
-					() =>
-						finish(
-							new Error(
-								`Provider configuration reload timed out after ${timeoutMs}ms waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.`,
-							),
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		let finished = false;
+		let timer: NodeJS.Timeout | undefined;
+		const onDisposed = () => finish();
+		const onAborted = () => finish(new Error(cancelledMessage));
+		function finish(error?: Error): void {
+			if (finished) return;
+			finished = true;
+			if (timer !== undefined) clearTimeout(timer);
+			disposeWaiters.delete(onDisposed);
+			signal?.removeEventListener("abort", onAborted);
+			if (error) reject(error);
+			else resolve();
+		}
+		disposeWaiters.add(onDisposed);
+		signal?.addEventListener("abort", onAborted, { once: true });
+		const timeoutMs = this.#commitReloadWaitTimeoutMs;
+		if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+			timer = setTimeout(
+				() =>
+					finish(
+						new Error(
+							`Provider configuration reload timed out after ${timeoutMs}ms waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.`,
 						),
-					timeoutMs,
-				);
-			}
-			settled.then(
-				() => finish(),
-				() => finish(),
+					),
+				timeoutMs,
 			);
-		});
+		}
+		settled.then(
+			() => finish(),
+			() => finish(),
+		);
+		return promise;
 	}
 
 	/** Settles once `promise` settles or the registry is disposed, without retaining a dispose registration. */
