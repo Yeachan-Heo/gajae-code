@@ -26,6 +26,7 @@ describe("native history after following a manual viewport", () => {
 		"empty host follow",
 		"stream",
 		"stream queued",
+		"unbacked preview",
 	])("orders host scrolling and recovery on %s", async action => {
 		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
 		const pending = Promise.withResolvers<number | undefined>();
@@ -53,6 +54,32 @@ describe("native history after following a manual viewport", () => {
 			expect(tui.scrollViewportPages(-1)).toBe(true);
 			expect(tui.manualViewportActive).toBe(true);
 			expect(term.getWriteLog()).toHaveLength(writes);
+			if (action === "unbacked preview") {
+				pending.resolve(9);
+				await Bun.sleep(0);
+				const card = new OutputCard(rows("preview", 12).join("\n"), 0, 0);
+				body.addChild(card);
+				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+				await term.waitForRender();
+				const archived = () =>
+					term
+						.getScrollBuffer()
+						.slice(0, -term.rows)
+						.map(line => line.trimEnd());
+				expect(archived()).toEqual(text.slice(0, 50));
+				tui.scrollViewportBy(-1);
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 10]);
+				card.settled = true;
+				card.setText(rows("result", 12).join("\n"));
+				tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+				await term.waitForRender();
+				expect(archived()).toEqual([...text, "result-0", "result-1"]);
+				tui.scrollViewportBy(1);
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 10, 21]);
+				return;
+			}
 			if (action === "clamp" || action === "lost return") {
 				pending.resolve(4);
 				await Bun.sleep(0);

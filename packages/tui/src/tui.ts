@@ -2133,7 +2133,7 @@ export class TUI extends Container {
 	// A native pager owns only the scroll position. Keep rendering the live
 	// transcript behind it so a resize can never archive an old page again.
 	#moveHostHistory(offset: number): void {
-		this.#hostHistoryTop = offset ? Math.max(0, this.#viewportTopRow - offset) : undefined;
+		this.#hostHistoryTop = offset ? Math.max(0, this.#nativeScrollbackViewportTop - offset) : undefined;
 		this.#pendingHostOffset = offset;
 		if (this.#inFlightHostOffset === undefined) void this.#drainHostScroll();
 	}
@@ -2176,8 +2176,9 @@ export class TUI extends Container {
 					continue;
 				}
 				if (actual !== undefined && (offset !== 0 || actual === 0)) {
-					// Streaming may have moved the live edge since the request.
-					this.#hostHistoryTop = actual ? Math.max(0, this.#viewportTopRow - actual) : undefined;
+					// Rebase at acknowledgment. A preview can move the live screen
+					// without adding any rows to the host's scrollback.
+					this.#hostHistoryTop = actual ? Math.max(0, this.#nativeScrollbackViewportTop - actual) : undefined;
 					this.#hostScrollNeedsReset = false;
 					continue;
 				}
@@ -2243,11 +2244,10 @@ export class TUI extends Container {
 		) {
 			// Pending navigation is relative to the request, not to any rows
 			// streamed in the meantime. After acknowledgment the page stays put.
+			const frontier = this.#nativeScrollbackViewportTop;
 			const current =
-				this.#pendingHostOffset ??
-				this.#inFlightHostOffset ??
-				this.#viewportTopRow - (this.#hostHistoryTop ?? this.#viewportTopRow);
-			this.#moveHostHistory(Math.max(0, Math.min(this.#viewportTopRow, current - delta)));
+				this.#pendingHostOffset ?? this.#inFlightHostOffset ?? frontier - (this.#hostHistoryTop ?? frontier);
+			this.#moveHostHistory(Math.max(0, Math.min(frontier, current - delta)));
 			return true;
 		}
 		return this.#scrollLocalViewportBy(delta, options?.pin);
