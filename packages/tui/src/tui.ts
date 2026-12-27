@@ -14,7 +14,7 @@ import {
 } from "@gajae-code/utils";
 import { LRUCache } from "lru-cache/raw";
 import { getKeybindings } from "./keybindings";
-import { isKeyRelease } from "./keys";
+import { isKeyRelease, matchesKey } from "./keys";
 import { renderMetrics } from "./metrics";
 import type { Terminal } from "./terminal";
 import {
@@ -1517,6 +1517,7 @@ export class TUI extends Container {
 	#manualOutputNotice = false;
 	#hostHistoryTop: number | undefined;
 	#pendingHostOffset: number | undefined;
+	#hostInput: string[] = [];
 	#movingHostHistory = false;
 	#hostScrollUnavailable = false;
 	#hostScrollNeedsReset = false;
@@ -1823,7 +1824,10 @@ export class TUI extends Container {
 
 	setFocus(component: Component | null): void {
 		// A new prompt or overlay must not take input behind native history.
-		if (component && component !== this.#focusedComponent) this.#followHostHistory();
+		if (component !== this.#focusedComponent) {
+			this.#hostInput = [];
+			if (component) this.#followHostHistory();
+		}
 		// Clear focused flag on old component
 		if (isFocusable(this.#focusedComponent)) {
 			this.#focusedComponent.focused = false;
@@ -1948,6 +1952,7 @@ export class TUI extends Container {
 		if (identityReset || this.#manualViewportTop === undefined) this.#manualOutputNotice = false;
 		this.#viewportOutputSource = source;
 		if (identityReset) {
+			this.#hostInput = [];
 			this.#followHostHistory();
 			this.#viewportAnchorRenderCache = undefined;
 		}
@@ -1977,6 +1982,7 @@ export class TUI extends Container {
 
 	/** Clear manual viewport ownership and durable history before replacing the transcript identity. */
 	resetViewportAnchorIntent(): void {
+		this.#hostInput = [];
 		this.#followHostHistory();
 		this.#manualViewportTop = undefined;
 		this.#manualViewportAnchor = null;
@@ -2133,7 +2139,16 @@ export class TUI extends Container {
 				this.#pendingHostOffset = undefined;
 				const liveTop = this.#viewportTopRow;
 				const actual = await this.#sendHostOffset(offset);
-				if (this.#pendingHostOffset !== undefined) continue;
+				if (this.#pendingHostOffset !== undefined) {
+					// Preserve a queued wheel delta, not a guessed absolute offset.
+					// Zero is an explicit return to live and always wins.
+					if (this.#pendingHostOffset && actual !== undefined && actual !== offset) {
+						const corrected = Math.max(0, this.#pendingHostOffset + actual - offset);
+						this.#pendingHostOffset = corrected;
+						this.#hostHistoryTop = corrected ? Math.max(0, this.#viewportTopRow - corrected) : undefined;
+					}
+					continue;
+				}
 				if (actual !== undefined && (offset !== 0 || actual === 0)) {
 					// The panel may retain less history than the application.
 					this.#hostHistoryTop = actual ? Math.max(0, liveTop - actual) : undefined;
@@ -2151,6 +2166,15 @@ export class TUI extends Container {
 			}
 		} finally {
 			this.#movingHostHistory = false;
+			// Release input only after acknowledgment or a bounded reset and
+			// handoff to local paging. An offline host cannot freeze the editor.
+			const queued = this.#hostInput;
+			this.#hostInput = [];
+			const owner = this.#focusedComponent;
+			for (const data of queued) {
+				if (this.#stopped || owner !== this.#focusedComponent) break;
+				this.#handleInput(data);
+			}
 		}
 	}
 
@@ -2164,7 +2188,7 @@ export class TUI extends Container {
 
 	#followHostHistory(): boolean {
 		const active = this.#hostHistoryTop !== undefined;
-		if (active || this.#hostScrollNeedsReset) this.#moveHostHistory(undefined);
+		if (active) this.#moveHostHistory(undefined);
 		return active;
 	}
 
@@ -3404,7 +3428,8 @@ export class TUI extends Container {
 	}
 
 	#stop(temporary: boolean): void {
-		this.#followHostHistory();
+		this.#hostInput = [];
+		if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) this.#moveHostHistory(undefined);
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after
@@ -3958,6 +3983,21 @@ export class TUI extends Container {
 	}
 
 	#handleInput(data: string): void {
+		// Do this before key listeners: a listener may submit or dispatch a
+		// command itself. Further input stays ordered behind that same return.
+		if (
+			this.#hostInput.length ||
+			((this.#hostHistoryTop !== undefined || this.#movingHostHistory) &&
+				!data.startsWith("\x1b[<") &&
+				!DEVICE_REPORT_PATTERN.test(data) &&
+				!isKeyRelease(data) &&
+				!matchesKey(data, "pageUp") &&
+				!matchesKey(data, "pageDown"))
+		) {
+			this.#hostInput.push(data);
+			if (this.#hostInput.length === 1) this.#followHostHistory();
+			return;
+		}
 		if (this.#inputListeners.size > 0) {
 			let current = data;
 			for (const listener of this.#inputListeners) {

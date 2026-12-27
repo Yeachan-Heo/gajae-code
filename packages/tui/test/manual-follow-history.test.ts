@@ -91,6 +91,74 @@ describe("native history after following a manual viewport", () => {
 		}
 	});
 
+	it.each([
+		"resume",
+		"stop",
+		"disconnect",
+		"replace",
+	])("rebases wheel input on the host clamp and gates focused input on %s", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const page = Promise.withResolvers<number>();
+		const live = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		const received: string[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offsets.length === 1) return page.promise;
+				if (action === "disconnect" && offset === 0 && offsets.length === 3) return undefined;
+				return offset === 0 ? live.promise : offset;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = Object.assign(new Text("status\neditor", 0, 0), {
+			handleInput(data: string) {
+				received.push(data);
+			},
+		});
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		tui.setFocus(footer);
+		tui.addInputListener(data => {
+			if (data === "\x1b[5~") return { consume: tui.scrollViewportPages(-1) };
+			return undefined;
+		});
+		try {
+			tui.start();
+			await term.waitForRender();
+			term.sendInput("\x1b[5~");
+			term.sendInput("\x1b[<65;1;1M"); // Wheel down three rows before PageUp settles.
+			expect(offsets).toEqual([9]);
+			page.resolve(4);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 1]);
+
+			const input = ["x", "\x1b[200~pasted text\x1b[201~", "\r"];
+			for (const data of input) term.sendInput(data);
+			await Bun.sleep(0);
+			expect(offsets).toEqual(action === "disconnect" ? [9, 1, 0, 0] : [9, 1, 0]);
+			expect(received).toEqual([]);
+			if (action === "stop") tui.stop();
+			if (action === "replace") tui.setViewportOutputSource({ identity: "other", revision: 0n });
+			if (action === "disconnect") live.reject(new Error("offline"));
+			else live.resolve(0);
+			await Bun.sleep(0);
+			expect(received).toEqual(action === "stop" || action === "replace" ? [] : input);
+			if (action === "disconnect") {
+				term.sendInput("y");
+				expect(received).toEqual([...input, "y"]);
+			}
+		} finally {
+			page.resolve(4);
+			live.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
 	it("maps a pending tool's settled prefix while reading history across a width change", async () => {
 		const term = new VirtualTerminal(36, 12, { isProcessTerminal: true });
 		const tui = new TUI(term, undefined, { widthSettleMs: 10 });
