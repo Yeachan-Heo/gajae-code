@@ -4899,7 +4899,7 @@ fn discard_unsupported_control_candidate(
 		std::process::id(),
 		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed)
 	);
-	let _ = retire_private_file(parent, name, &private, |directory, leaf| {
+	let verify = |directory: &File, leaf: &CString| {
 		let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
 		crate::path_identity::platform::verify_retained_owner_only_directory(directory)
 			.map_err(|_| stale())?;
@@ -4917,6 +4917,11 @@ fn discard_unsupported_control_candidate(
 			return Err(stale());
 		}
 		Ok(())
+	};
+	// Cleanup is best effort, but still sync every transition. The original
+	// unsupported-primitive error remains authoritative for this candidate.
+	let _ = retire_private_file(parent, name, &private, verify, |directory| {
+		let _ = directory.sync_all();
 	});
 }
 
