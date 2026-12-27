@@ -454,7 +454,10 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		},
 		60_000,
 	);
-	it("restores submit after observing an owner death before the first prompt", async () => {
+	it.each([
+		false,
+		true,
+	])("restores submit after observing an owner death before the first prompt (legacy: %s)", async legacy => {
 		gitInit(workspace);
 		const started = await runHarness([
 			"start",
@@ -462,6 +465,12 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
 		]);
 		expect(started.code).toBe(0);
+		if (legacy) {
+			const state = await readSessionState(root, SID);
+			if (!state) throw new Error("Missing started session");
+			delete state.promptCommandId;
+			await writeSessionState(root, state);
+		}
 		const { lease } = await acquireLease(root, SID, {
 			ownerId: "owner-dead",
 			pid: 2_147_483_646,
@@ -491,7 +500,7 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		expect(controlRequests).toBe(1);
 	}, 60_000);
 
-	for (const history of ["accepted", "missing acceptance", "accepted over idle marker"]) {
+	for (const history of ["accepted", "missing acceptance", "accepted over idle marker", "legacy startup blocker"]) {
 		it(`fences legacy observing after owner loss: ${history}`, async () => {
 			gitInit(workspace);
 			const started = await runHarness([
@@ -502,7 +511,9 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			expect(started.code).toBe(0);
 			const state = await readSessionState(root, SID);
 			if (!state) throw new Error("Missing started session");
-			state.lifecycle = "observing";
+			const legacyBlock = history === "legacy startup blocker";
+			state.lifecycle = legacyBlock ? "blocked" : "observing";
+			if (legacyBlock) state.blockers = ["owner-died-before-first-prompt"];
 			if (history !== "accepted over idle marker") delete state.promptCommandId;
 			await writeSessionState(root, state);
 			const { lease } = await acquireLease(root, SID, {
@@ -517,13 +528,13 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 				cursor: 1,
 				createdAt: new Date().toISOString(),
 				severity: "info",
-				kind: history === "missing acceptance" ? "owner_started" : "prompt_accepted",
+				kind: legacyBlock || history === "missing acceptance" ? "owner_started" : "prompt_accepted",
 				state: { sessionId: SID, lifecycle: "observing", harness: "gajae-code", ownerLive: true, blockers: [] },
 				evidence: {},
 				nextAllowedActions: [],
 				writer: { ownerId: lease.ownerId, leaseEpoch: lease.leaseEpoch },
 			});
-			await runHarness(["observe", "--session", SID]);
+			if (!legacyBlock) await runHarness(["observe", "--session", SID]);
 			const recovered = await runHarness(["recover", "--session", SID]);
 			expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
 			for (const verb of ["submit", "validate", "finalize", "recover"]) {
@@ -542,6 +553,12 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			]);
 			expect(attempt.code).toBe(1);
 			expect(attempt.json?.evidence).toMatchObject({ reason: "prompt-identity-unknown" });
+			const submit = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "again" })]);
+			expect(submit.json?.evidence).toMatchObject({
+				accepted: false,
+				submitted: false,
+				reason: "prompt-identity-unknown",
+			});
 			expect(controlRequests).toBe(0);
 		}, 60_000);
 	}

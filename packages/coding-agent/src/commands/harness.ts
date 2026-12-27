@@ -578,6 +578,8 @@ async function reconcileLifecycle(
 	startupBlocked = false,
 	ownerLossEstablished = true,
 ): Promise<SessionState> {
+	// Preserve pre-prompt evidence before changing a legacy started record to blocked.
+	if (startupBlocked && state.lifecycle === "started") state.promptCommandId ??= null;
 	return reconcileOwnerLifecycle({
 		state,
 		observation,

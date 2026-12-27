@@ -160,15 +160,14 @@ const FAILED_PROMPT = "prompt-terminal-failed";
 function missingPromptIdentity(state: SessionState, events: EventEnvelope[]): boolean {
 	if (state.promptCommandId || isTerminal(state.lifecycle)) return false;
 	if (state.lifecycle === "submitted" || state.promptStartPending || state.completionEventId) return true;
+	// Legacy review-only sessions can finalize an already finished review without dispatch.
+	if (state.lifecycle === "finalizing") return false;
 	// A legacy writer can preserve a newer owner's explicit idle marker. An
 	// acceptance event outweighs it, but a missing event does not prove idle.
 	if (events.some(event => event.kind === "prompt_accepted" || event.evidence?.signal === "prompt-accepted"))
 		return true;
 	if (state.promptCommandId === null || state.lifecycle === "started" || state.lifecycle === "new") return false;
-	return (
-		state.lifecycle !== "blocked" ||
-		!state.blockers.some(blocker => isStartupLivenessBlocker(blocker) || blocker === OWNER_STARTUP_BLOCKER)
-	);
+	return state.lifecycle !== "blocked" || !state.blockers.some(isStartupLivenessBlocker);
 }
 
 function pendingCommand(state: SessionState): string | undefined {
@@ -342,9 +341,9 @@ export class RuntimeOwner {
 			state.handle.ownerHandle.endpoint = this.#socketPath;
 			state.handle.ownerHandle.heartbeatAt = lease.heartbeatAt;
 			state.handle.viewportHandle.tmuxSessionName = restore.tmuxSessionName;
-			// Record positive evidence of a pre-prompt owner before removing its startup blocker.
-			if (state.lifecycle === "started" || state.blockers.includes(OWNER_STARTUP_BLOCKER))
-				state.promptCommandId ??= null;
+			// Old observers inferred OWNER_STARTUP_BLOCKER even after an accepted
+			// prompt. Only an actual started state proves this owner was pre-prompt.
+			if (state.lifecycle === "started") state.promptCommandId ??= null;
 			state.blockers = state.blockers.filter(
 				blocker => !isOwnerLivenessBlocker(blocker) && blocker !== OWNER_STARTUP_BLOCKER,
 			);
