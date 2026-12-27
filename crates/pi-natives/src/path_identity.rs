@@ -7719,10 +7719,12 @@ pub(crate) mod platform {
 			}
 			Some(())
 		};
-		finish().ok_or(if published.is_some() {
-			"destination_identity_changed"
-		} else {
-			"retirement_unproven"
+		finish().ok_or_else(|| {
+			if published.is_some() {
+				"destination_identity_changed"
+			} else {
+				"retirement_unproven"
+			}
 		})?;
 		let Some(published) = published else {
 			parent
