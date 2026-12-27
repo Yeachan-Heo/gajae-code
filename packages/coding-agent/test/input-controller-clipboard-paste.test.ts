@@ -109,6 +109,48 @@ describe("InputController Ctrl+V smart paste", () => {
 		expect(inserted).toEqual([`${formatPastedImageReference("[image 1]", "/Users/me/Pictures/a b.png")} `]);
 	});
 
+	it("commits Finder images and audio mentions together without reading the icon or clipboard text", async () => {
+		const image = "/workspace/scene.png";
+		const paste = createController({ fileUrls: ["/workspace/voice note.wav", image, "/workspace/b.mp3"] });
+		Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
+		expect(await paste.controller.handleImagePaste()).toBe(true);
+		expect(paste.ctx.pendingImages).toHaveLength(1);
+		expect(paste.inserted).toEqual([`${formatPastedImageReference("[image 1]", image)} @"voice note.wav" @b.mp3 `]);
+		expect(paste.showHookSelector).not.toHaveBeenCalled();
+		expect(paste.readImage).not.toHaveBeenCalled();
+		expect(paste.readText).not.toHaveBeenCalled();
+	});
+
+	it("keeps valid Finder mentions without inserting out-of-workspace paths", async () => {
+		const image = "/workspace/scene.png";
+		const paste = createController({ fileUrls: [image, "/workspace/voice.wav", "/other/secret.wav"] });
+		Object.assign(paste.ctx, { session: { canReadAudio: () => true } });
+		expect(await paste.controller.handleImagePaste()).toBe(true);
+		expect(paste.inserted).toEqual([`${formatPastedImageReference("[image 1]", image)} @voice.wav `]);
+		expect(paste.showStatus).toHaveBeenCalledWith(expect.stringContaining("Audio not attached: 1"), { dim: false });
+	});
+
+	it("does not attach audio after eligibility changes during Finder image loading", async () => {
+		const image = "/workspace/scene.png";
+		const paste = createController({ fileUrls: [image, "/workspace/voice.wav"] });
+		let enabled = true;
+		Object.assign(paste.ctx, { session: { canReadAudio: () => enabled } });
+		paste.loadPastedImageBatch.mockImplementationOnce(async () => {
+			enabled = false;
+			return {
+				images: [{ type: "image", data: "x", mimeType: "image/png" }],
+				loadedInputs: [],
+				sourcePaths: [image],
+			};
+		});
+		expect(await paste.controller.handleImagePaste()).toBe(true);
+		expect(paste.inserted).toEqual([`${formatPastedImageReference("[image 1]", image)} `]);
+		expect(paste.showStatus).toHaveBeenCalledWith(
+			expect.stringContaining("Audio not attached: 1"),
+			expect.anything(),
+		);
+	});
+
 	it("falls through to clipboard text when the pasteboard files are not images", async () => {
 		const { controller, inserted, loadPastedImageBatch } = createController({
 			fileUrls: ["/Users/me/Documents/notes.txt"],

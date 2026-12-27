@@ -2734,7 +2734,10 @@ export class InputController {
 		imagePaths: readonly string[],
 		access: "clipboard-temp" | "confirm" | "user-selected",
 		context: PasteTextContext,
+		finderAudio: readonly string[] = [],
 	): Promise<boolean> {
+		const audioCwd =
+			finderAudio.length && this.#canAttachPastedAudio() ? this.ctx.sessionManager.getCwd() : undefined;
 		const signal = context.signal;
 		const editor = this.ctx.editor;
 		const editorText = editor.getText();
@@ -2772,6 +2775,16 @@ export class InputController {
 				const references = loaded.sourcePaths.map((sourcePath, index) =>
 					formatPastedImageReference(`[image ${firstImageNumber + index}]`, sourcePath),
 				);
+				// Commit both subsets together, rechecking the workspace and model after image decoding.
+				let attachedAudio = 0;
+				if (audioCwd && audioCwd === this.ctx.sessionManager.getCwd() && this.#canAttachPastedAudio()) {
+					for (const file of finderAudio) {
+						const mention = formatPastedAudioMention(file, { cwd: audioCwd });
+						if (!mention) continue;
+						references.push(mention);
+						attachedAudio++;
+					}
+				}
 				try {
 					editor.insertText(`${references.join(" ")} `);
 					this.ctx.pendingImages = [...pendingImages, ...loaded.images];
@@ -2787,12 +2800,14 @@ export class InputController {
 				}
 
 				try {
-					this.ctx.showStatus(
+					const imageStatus =
 						loaded.images.length === 1
 							? `Attached image: ${path.basename(loaded.sourcePaths[0] ?? "")}`
-							: `Attached ${loaded.images.length} images`,
-						{ dim: true },
-					);
+							: `Attached ${loaded.images.length} images`;
+					const omitted = finderAudio.length - attachedAudio;
+					const audioStatus = attachedAudio ? ` · Attached audio: ${attachedAudio}` : "";
+					const warning = omitted ? ` · Audio not attached: ${omitted}` : "";
+					this.ctx.showStatus(imageStatus + audioStatus + warning, { dim: !omitted });
 					this.ctx.ui.requestRender();
 				} catch (error) {
 					logger.warn("Pasted images attached but status rendering failed", { error: String(error) });
@@ -3220,9 +3235,14 @@ export class InputController {
 		try {
 			const fileUrls = await this.#clipboard.readMacFileUrls();
 			const filePaths = imageFilePathsFromList(fileUrls);
-			if (filePaths.length > 0)
-				return await this.#attachPastedImagePaths(filePaths, "user-selected", this.#unguardedPasteContext());
 			const audioFilePaths = audioFilePathsFromList(fileUrls);
+			if (filePaths.length > 0)
+				return await this.#attachPastedImagePaths(
+					filePaths,
+					"user-selected",
+					this.#unguardedPasteContext(),
+					audioFilePaths,
+				);
 			if (audioFilePaths.length > 0) return this.#insertFinderAudioPaths(audioFilePaths);
 
 			// Start the text bridge alongside the image bridge: either can shell out, so serial awaits
