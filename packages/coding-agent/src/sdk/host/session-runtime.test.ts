@@ -15690,7 +15690,7 @@ test("SDK-only host propagates admitted:false for a cancelled preflight control 
 		sendUserMessage: (_content: unknown, options: PreflightHooks | undefined) => {
 			promptStarted = true;
 			preflightSignal = options?.preflightSignal;
-			return new Promise<void>(() => {});
+			return Promise.withResolvers<void>().promise;
 		},
 	} as unknown as ExtensionAPI;
 	const transport = memoryTransport();

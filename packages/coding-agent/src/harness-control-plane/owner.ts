@@ -500,9 +500,13 @@ export class RuntimeOwner {
 	}
 
 	async #clearDispatchIntent(clientRef: string): Promise<SessionState> {
+		this.#admissionReconcileActive = false;
+		this.#clearAdmissionRetryTimer();
 		return await this.#persistPendingDispatch(clientRef, state => {
 			delete state.pendingDispatch;
 			state.blockers = removeDispatchBlockers(state.blockers);
+			if (state.blockers.length === 0 && (state.lifecycle === "blocked" || state.lifecycle === "submitted"))
+				state.lifecycle = "observing";
 		});
 	}
 
@@ -1822,6 +1826,7 @@ export class RuntimeOwner {
 		await this.#stopActiveValidationWork();
 		await this.#joinRetirementSensitiveWork();
 		this.#clearAdmissionRetryTimer();
+		await this.#reconcileChain;
 		const unsubscribe = this.#unsubscribeFrames;
 		if (unsubscribe) {
 			try {

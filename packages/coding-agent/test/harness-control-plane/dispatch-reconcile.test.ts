@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import type { FinalizeChecks } from "../../src/harness-control-plane/finalize";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
+import { releaseLease } from "../../src/harness-control-plane/session-lease";
 import type {
 	HarnessSessionTransport,
 	PromptDispatchAck,
@@ -1096,6 +1097,98 @@ describe("durable harness dispatch reconciliation", () => {
 		})) as Record<string, unknown>;
 		expect(retry.ok).toBe(true);
 		expect(transport.sendCalls).toBe(1);
+	});
+
+	it("restores a submit-ready lifecycle when a live preflight refusal follows admitted reconciliation", async () => {
+		const transport = new DurableHostTransport();
+		const refusal = Object.assign(new Error("busy"), { admitted: false, code: "busy" });
+		transport.onSend = async clientRef => {
+			transport.records.set(clientRef, {
+				status: "admitted",
+				commandId: "sdk-command-live-refusal",
+				turnId: "turn-live-refusal",
+			});
+			transport.triggerReconnect();
+			await waitFor(async () => (await readSessionState(root, SID))?.lifecycle === "submitted");
+			throw refusal;
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			admissionReconcileMs: 10_000,
+		});
+		const info = await owner.start();
+
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "refused after admission observation" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({ reason: "prompt-not-admitted" });
+		const state = await readSessionState(root, SID);
+		expect(state?.pendingDispatch).toBeUndefined();
+		expect(state?.lifecycle).toBe("observing");
+		expect(state?.blockers).toEqual([]);
+
+		transport.onSend = null;
+		const retry = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry after live refusal" },
+		})) as Record<string, unknown>;
+		expect(retry.ok).toBe(true);
+	});
+
+	it("joins an in-progress reconciliation before releasing the owner lease", async () => {
+		const transport = new DurableHostTransport();
+		const reconcileStarted = Promise.withResolvers<void>();
+		const releaseReconcile = Promise.withResolvers<void>();
+		let releaseCalls = 0;
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			leaseRelease: async (releaseRoot, releaseSession, releaseOwnerId) => {
+				releaseCalls += 1;
+				return releaseLease(releaseRoot, releaseSession, releaseOwnerId);
+			},
+		});
+		await owner.start();
+		await writeSessionState(root, {
+			...seedState(root),
+			pendingDispatch: pendingIntent("client-ref-stop-join"),
+		});
+		transport.records.set("client-ref-stop-join", {
+			status: "in_flight",
+			commandId: "sdk-command-stop-join",
+			turnId: "turn-stop-join",
+		});
+		transport.reconcilePrompt = async () => {
+			reconcileStarted.resolve();
+			await releaseReconcile.promise;
+			return {
+				status: "in_flight",
+				commandId: "sdk-command-stop-join",
+				turnId: "turn-stop-join",
+			};
+		};
+		transport.triggerReconnect();
+		await reconcileStarted.promise;
+
+		const stopPromise = owner.stop();
+		try {
+			await Bun.sleep(25);
+			expect(releaseCalls).toBe(0);
+		} finally {
+			releaseReconcile.resolve();
+		}
+		await stopPromise;
+		owner = null;
+		expect(releaseCalls).toBe(1);
+		const state = await readSessionState(root, SID);
+		expect(state?.pendingDispatch?.phase).toBe("acknowledged");
 	});
 
 	it("refuses operate dispatch after terminal reconciliation sets lifecycle finalizing", async () => {
