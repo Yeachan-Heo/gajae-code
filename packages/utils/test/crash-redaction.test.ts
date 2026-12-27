@@ -478,6 +478,24 @@ describe("redactCrashSecrets precheck boundaries and parity", () => {
 		}
 	});
 
+	it("masks the remaining lines when the folded scan work budget runs out", () => {
+		const headers = 12;
+		const input = [
+			...Array.from({ length: headers }, () => ["password:", "  ["]).flat(),
+			...Array.from({ length: headers }, () => "  ]"),
+			"Note: tailCanary",
+			"Error: keep",
+		].join("\n");
+		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
+			const redacted = redact(input);
+			expect(redacted).not.toContain("tailCanary");
+			expect(redacted).not.toContain("Error: keep");
+			if (redact === redactCrashSecretsPreservingLines) {
+				expect(redacted.split("\n")).toHaveLength(input.split("\n").length);
+			}
+		}
+	});
+
 	it("masks folded cookie values even when the input has no colon", () => {
 		for (const redact of [redactCrashSecrets, redactCrashSecretsPreservingLines]) {
 			expect(redact("Cookie=\nsid=private-value")).toBe("Cookie=«redacted»\n«redacted»");
