@@ -22,7 +22,16 @@ for (const [name, descriptor] of Object.entries(LAUNCH_PARSE_FLAGS)) {
 	if (descriptor.char) ROOT_FLAG_TOKENS.add(`-${descriptor.char}`);
 }
 
-const INTERNAL_ROOT_FLAG_TOKENS = new Set(["--help", "-h", "--version", "-v", "--session", "--provider-session-id"]);
+const INTERNAL_ROOT_FLAG_TOKENS = new Set([
+	"--help",
+	"-h",
+	"--version",
+	"-v",
+	"--session",
+	"--provider-session-id",
+	// Hidden until production subsession bootstrap is wired.
+	"--allow-persisted-children",
+]);
 
 function isExternallyParsedRootFlagToken(arg: string): boolean {
 	return (
@@ -67,6 +76,8 @@ export interface Args {
 	version?: boolean;
 	mode?: Mode;
 	noSession?: boolean;
+	/** Trusted invocation-only consent; never loaded from environment or settings. */
+	allowPersistedChildren?: boolean;
 	/**
 	 * Confine this session to its cwd and descendants, and keep its transcript in a
 	 * separate store that ordinary --continue/--resume cannot open.
@@ -305,6 +316,9 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 			result.providerSessionId = takeFlagValue(args, i++, "--provider-session-id");
 		} else if (arg === "--no-session") {
 			result.noSession = true;
+		} else if (arg === "--allow-persisted-children") {
+			if (hasInlineValue) throw new CliParseError("--allow-persisted-children does not accept a value");
+			result.allowPersistedChildren = true;
 		} else if (arg === "--confine") {
 			if (hasInlineValue) throw new CliParseError("--confine takes no value");
 			result.confine = true;

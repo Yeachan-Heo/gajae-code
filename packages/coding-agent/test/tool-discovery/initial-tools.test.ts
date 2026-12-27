@@ -15,6 +15,7 @@ import {
 	createTools,
 	DEFAULT_ESSENTIAL_TOOL_NAMES,
 } from "../../src/tools/index";
+import { SubsessionTool } from "../../src/tools/subsession";
 
 const allToolsSettings = Settings.isolated({
 	"astGrep.enabled": true,
@@ -101,6 +102,7 @@ async function getToolMetadata(): Promise<Map<string, { loadMode?: string; summa
 		new RecipeTool(toolSession, []),
 		new IrcTool(toolSession),
 		new TelegramSendTool(toolSession),
+		new SubsessionTool(() => undefined),
 	]) {
 		metadata.set(tool.name, { loadMode: tool.loadMode, summary: tool.summary });
 	}
