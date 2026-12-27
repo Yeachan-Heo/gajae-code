@@ -6363,7 +6363,17 @@ export class TUI extends Container {
 				if (renderScope === "layout") TUI.#renderCounters.layoutAssemblyRows += 1;
 			}
 		}
-		const liveTailPresent = unsettledLiveTailStart !== null;
+		const anchorRenderFailed = viewportAnchorRenderFailureCount !== anchorRenderFailureCountBefore;
+		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
+		// A failed renderer can precede settled siblings, so even a valid tail
+		// preview cannot prove which rows are safe to admit. Retry the whole
+		// transcript on recovery, including children with unchanged revisions.
+		const failedAdmission = anchorRenderFailed && (initialRender || this.#liveTailActive);
+		if (failedAdmission) {
+			this.#viewportAnchorRenderCache = undefined;
+			preview = undefined;
+		}
+		const liveTailPresent = unsettledLiveTailStart !== null || failedAdmission;
 		this.#latestHasLiveTail = liveTailPresent;
 		const wasLiveTailActive = this.#liveTailActive;
 		const settlingLiveTail = wasLiveTailActive && !liveTailPresent;
@@ -6373,7 +6383,6 @@ export class TUI extends Container {
 					.slice(0, pinnedChildIndex)
 					.reduce((count, child) => count + this.#pinnedChildLines(child, renderedChildren).length, 0)
 			: frameLineCount;
-		const anchorRenderFailed = viewportAnchorRenderFailureCount !== anchorRenderFailureCountBefore;
 		this.#viewportAnchorFrame = anchorFrame;
 		if (renderMetrics.enabled) renderMetrics.recordHelper("renderTree", renderMetrics.now() - renderTreeStart);
 		let suffixRowCount = 0;
@@ -6410,7 +6419,6 @@ export class TUI extends Container {
 			height > frontierPreviousHeight &&
 			prevViewportTop > 0 &&
 			this.#hardwareCursorRow - prevViewportTop === frontierPreviousHeight - 1;
-		const initialRender = this.#previousLines.length === 0 && this.#maxLinesRendered === 0;
 		let coalescedWidthAppend = false;
 		const VIEWPORT_NORMALIZE_OVERSCAN = TUI.#viewportNormalizeOverscan;
 		let newLines = renderedLines;
@@ -6743,6 +6751,20 @@ export class TUI extends Container {
 						this.#nativeScrollbackViewportTop += delta;
 						if (this.#partialLaneRow) this.#partialLaneRow.row += delta;
 					}
+				}
+			}
+			// The first full paint scrolls every offscreen row into native history.
+			// Paint just the visible page so settlement starts at row zero.
+			if (initialRender && anchorRenderFailed && newLines.length > height) {
+				const hidden = newLines.length - height;
+				newLines = newLines.slice(hidden);
+				sourceTranscriptLineCount -= hidden;
+				if (anchorFrame) {
+					anchorFrame = {
+						startRow: Math.max(0, anchorFrame.startRow - hidden),
+						anchors: anchorFrame.anchors.slice(Math.max(0, hidden - anchorFrame.startRow)),
+					};
+					this.#viewportAnchorFrame = anchorFrame;
 				}
 			}
 			// Manual history also caches the next live frame. Apply short-card
