@@ -4740,7 +4740,27 @@ function existingCleanupReceiptPath(
 	return candidates.find(candidate => fs.existsSync(candidate)) ?? candidates[0]!;
 }
 
+function anchorCleanupReceiptIdentity(
+	identity: SessionStorageFileIdentity,
+	target: RetiredTarget,
+): SessionStorageFileIdentity {
+	const dev = target.persistedDev;
+	if (dev === undefined || dev === target.identity.dev || identity.dev !== target.identity.dev) return identity;
+	return { ...identity, dev };
+}
+
+function anchorCleanupReceiptTree(
+	tree: NativeDirectoryTreeSnapshot,
+	target: RetiredTarget,
+	platform: NodeJS.Platform,
+): NativeDirectoryTreeSnapshot {
+	const dev = target.persistedDev;
+	if (dev === undefined || dev === target.identity.dev) return tree;
+	return rebindArtifactTreeDevices(tree, target.identity.dev, dev, platform);
+}
+
 function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: CleanupReceipt): Record<string, unknown> {
+	const platform = managedScopePlatform(scope);
 	return {
 		schemaVersion: 2,
 		state: "cleanup_pending",
@@ -4751,11 +4771,22 @@ function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: Cleanup
 			path: receipt.target.path,
 			sessionId: receipt.target.sessionId,
 			cwd: receipt.target.cwd,
-			identity: receipt.target.identity,
+			identity: anchorCleanupReceiptIdentity(receipt.target.identity, receipt.target),
 		},
 		...(receipt.taskArtifactOwnerTranscriptDeleted ? { taskArtifactOwnerTranscriptDeleted: true } : {}),
-		...(receipt.expectedArtifactsIdentity ? { expectedArtifactsIdentity: receipt.expectedArtifactsIdentity } : {}),
-		...(receipt.expectedArtifactsTree ? { expectedArtifactsTree: receipt.expectedArtifactsTree } : {}),
+		...(receipt.expectedArtifactsIdentity
+			? {
+					expectedArtifactsIdentity: anchorCleanupReceiptIdentity(
+						receipt.expectedArtifactsIdentity,
+						receipt.target,
+					),
+				}
+			: {}),
+		...(receipt.expectedArtifactsTree
+			? {
+					expectedArtifactsTree: anchorCleanupReceiptTree(receipt.expectedArtifactsTree, receipt.target, platform),
+				}
+			: {}),
 		...(receipt.artifactsPayloadDurable === true ? { artifactsPayloadDurable: true } : {}),
 		...(receipt.artifactsRemovedAttempt !== undefined
 			? { artifactsRemovedAttempt: receipt.artifactsRemovedAttempt }
@@ -4941,12 +4972,19 @@ async function publishCleanupArtifactsRemoved(
 	lock: ManagedStorageLock,
 ): Promise<void> {
 	const retainedArtifactsRoot = retainedArtifactsRootReceipt(receipt);
+	const persistedRetainedArtifactsRoot = retainedArtifactsRoot
+		? {
+				...retainedArtifactsRoot,
+				identity: anchorCleanupReceiptIdentity(retainedArtifactsRoot.identity, receipt.target),
+				tree: anchorCleanupReceiptTree(retainedArtifactsRoot.tree, receipt.target, managedScopePlatform(scope)),
+			}
+		: undefined;
 	await publishManagedTombstone(
 		cleanupReceiptPath(tombstone, receipt.target, "artifacts_removed", receipt.attempt),
 		{
 			...cleanupReceipt(scope, tombstone, receipt),
 			state: "artifacts_removed",
-			...(retainedArtifactsRoot ? { retainedArtifactsRoot } : {}),
+			...(persistedRetainedArtifactsRoot ? { retainedArtifactsRoot: persistedRetainedArtifactsRoot } : {}),
 		},
 		lock.assertOwned,
 	).catch(error => {
@@ -5930,7 +5968,12 @@ async function publishCleanupCompleted(
 				scope: scopeDigest(scope.platform, scope.canonicalCwd),
 				tombstone,
 				attempt: 1,
-				target: { path: target.path, sessionId: target.sessionId, cwd: target.cwd, identity: target.identity },
+				target: {
+					path: target.path,
+					sessionId: target.sessionId,
+					cwd: target.cwd,
+					identity: anchorCleanupReceiptIdentity(target.identity, target),
+				},
 				...(ownerReceipt && ownerOutcome
 					? {
 							taskArtifactOwnerDeletionEvidence: ownerReceipt.taskArtifactOwnerDeletionEvidence,

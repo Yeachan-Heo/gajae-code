@@ -28,10 +28,12 @@ import {
 import {
 	artifactTreeReplayCompatible,
 	canonicalBindingOpenFlags,
+	deleteManagedSessionCandidate,
 	detachArtifactRootForMigration,
 	fsyncCanonicalBinding,
 	matchesMigrationArtifactRoot,
 	openManagedCandidateForWrite,
+	prepareManagedSessionScopeForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	rebindArtifactTreeDevices,
 	restorePreparedArtifactRoot,
@@ -252,6 +254,261 @@ describe("managed session Windows durability", () => {
 			dev: liveDev.toString(),
 			quarantineDev: namingDev.toString(),
 		});
+	});
+
+	it("anchors cleanup receipt devices to original authorization across successive serial changes", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const source = path.join(legacy, "successive-cleanup-serial.jsonl");
+		const artifacts = source.slice(0, -6);
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(artifacts, { recursive: true });
+		await fs.writeFile(path.join(artifacts, "payload.txt"), "payload");
+		await fs.writeFile(source, transcript("successive-cleanup-serial", cwd));
+		const listed = listManagedCandidates(scope);
+		if (listed.kind !== "complete" || !listed.owned[0]) throw new Error("Missing legacy candidate");
+		const candidate = listed.owned[0];
+		const originalDev = syncFs.lstatSync(path.dirname(source), { bigint: true }).dev;
+		const persistedDev = originalDev === 7n ? 8n : 7n;
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "artifact-finalization") throw new Error("test_crash");
+		};
+		try {
+			await expect(deleteManagedSessionCandidate(scope, candidate)).resolves.toMatchObject({
+				kind: "error",
+				message: "test_crash",
+			});
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		const tombstones = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
+		const tombstoneNames = await fs.readdir(tombstones);
+		const tombstoneName = tombstoneNames.find(name => name.endsWith(".json") && !name.includes(".cleanup-"));
+		if (!tombstoneName) throw new Error("Missing tombstone");
+		const tombstonePath = path.join(tombstones, tombstoneName);
+		const tombstone = JSON.parse(await fs.readFile(tombstonePath, "utf8")) as {
+			targets: Array<{
+				path: string;
+				sessionId: string;
+				cwd: string;
+				provenance: "legacy" | "v2";
+				identity: {
+					canonicalPath: string;
+					dev: string;
+					ino: string;
+					nlink: string;
+					size: number;
+					mtimeMs: number;
+					mtimeNs: string;
+					sha256: string;
+					sessionId: string;
+				};
+			}>;
+		};
+		const firstTarget = tombstone.targets[0];
+		if (!firstTarget) throw new Error("Missing tombstone target");
+		const originalTargetDev = firstTarget.identity.dev;
+		firstTarget.identity.dev = persistedDev.toString();
+		await fs.writeFile(tombstonePath, `${JSON.stringify(tombstone)}\n`);
+		const receiptNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-"));
+		const operationCandidate = (dev: string) =>
+			({
+				path: firstTarget.path,
+				sessionId: firstTarget.sessionId,
+				cwd: firstTarget.cwd,
+				provenance: firstTarget.provenance,
+				identity: {
+					canonicalPath: firstTarget.identity.canonicalPath,
+					sessionId: firstTarget.identity.sessionId,
+					dev: BigInt(dev),
+					ino: BigInt(firstTarget.identity.ino),
+					nlink: BigInt(firstTarget.identity.nlink),
+					size: firstTarget.identity.size,
+					mtimeMs: firstTarget.identity.mtimeMs,
+					mtimeNs: BigInt(firstTarget.identity.mtimeNs),
+					sha256: firstTarget.identity.sha256,
+				},
+			}) as unknown as Parameters<typeof stableOperationName>[0];
+		const operation = stableOperationName(operationCandidate(originalTargetDev));
+		const anchoredOperation = stableOperationName(operationCandidate(persistedDev.toString()));
+		let latestPending:
+			| {
+					attempt: number;
+					plannedArtifactsPath: string;
+					plannedTranscriptPath: string;
+					detachedArtifactsPath?: string;
+					target: { identity: { dev: string } };
+					expectedArtifactsIdentity?: { dev: string };
+					expectedArtifactsTree?: { rootDev: string; entries: Array<{ dev: string }> };
+			  }
+			| undefined;
+		for (const name of receiptNames) {
+			const receiptPath = path.join(tombstones, name);
+			const parsed = JSON.parse(await fs.readFile(receiptPath, "utf8")) as NonNullable<typeof latestPending>;
+			if (parsed.target?.identity?.dev !== undefined) parsed.target.identity.dev = persistedDev.toString();
+			if (parsed.expectedArtifactsIdentity) parsed.expectedArtifactsIdentity.dev = persistedDev.toString();
+			if (parsed.expectedArtifactsTree) {
+				parsed.expectedArtifactsTree.rootDev = persistedDev.toString();
+				for (const entry of parsed.expectedArtifactsTree.entries) entry.dev = persistedDev.toString();
+			}
+			const anchoredName = name.replace(
+				`${path.basename(tombstoneName, ".json")}.${operation}.`,
+				`${path.basename(tombstoneName, ".json")}.${anchoredOperation}.`,
+			);
+			await fs.writeFile(path.join(tombstones, anchoredName), `${JSON.stringify(parsed)}\n`);
+			if (anchoredName !== name) await fs.rm(receiptPath);
+			if (anchoredName.includes(".cleanup-pending-") && (!latestPending || parsed.attempt > latestPending.attempt)) {
+				latestPending = parsed;
+			}
+		}
+		if (!latestPending?.detachedArtifactsPath) throw new Error("Missing cleanup-pending receipt");
+		await fs.rename(latestPending.detachedArtifactsPath, latestPending.plannedArtifactsPath);
+
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "reconcile" && event.stage === "initial") throw new Error("test_crash");
+		};
+		try {
+			await expect(prepareManagedSessionScopeForWrite(scope)).resolves.toMatchObject({ kind: "error" });
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		const locksDirectory = path.join(managedInternalDirectory(scope), "locks");
+		const pendingNames = (await fs.readdir(tombstones)).filter(name => name.includes(".cleanup-pending-"));
+		const pendingRecords = await Promise.all(
+			pendingNames.map(
+				async name =>
+					JSON.parse(await fs.readFile(path.join(tombstones, name), "utf8")) as {
+						attempt: number;
+						target: { identity: { dev: string } };
+					},
+			),
+		);
+		const pending = pendingRecords.sort((left, right) => right.attempt - left.attempt)[0];
+		if (!pending) throw new Error("Missing cleanup-pending receipt");
+		expect(pending.attempt).toBe(latestPending.attempt + 1);
+		expect(pending.target.identity.dev).toBe(persistedDev.toString());
+
+		const newDev = originalDev + 1n;
+		const lockRoot = path.resolve(locksDirectory);
+		const underShiftedPath = (target: unknown): boolean => {
+			const resolved = path.resolve(String(target));
+			if (resolved === lockRoot || resolved.startsWith(`${lockRoot}${path.sep}`)) return false;
+			return (
+				resolved === path.resolve(scope.directoryPath) ||
+				resolved.startsWith(`${path.resolve(scope.directoryPath)}${path.sep}`) ||
+				resolved === path.resolve(legacy) ||
+				resolved.startsWith(`${path.resolve(legacy)}${path.sep}`)
+			);
+		};
+		const shifted = (stat: syncFs.BigIntStats): syncFs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: newDev }) as syncFs.BigIntStats;
+		const openSync = syncFs.openSync.bind(syncFs);
+		const descriptors = new Map<number, string>();
+		const open = vi.spyOn(syncFs, "openSync").mockImplementation(((
+			target: syncFs.PathLike,
+			flags: syncFs.OpenMode,
+			mode?: syncFs.Mode,
+		) => {
+			const fd = openSync(target, flags, mode);
+			descriptors.set(fd, path.resolve(String(target)));
+			return fd;
+		}) as typeof syncFs.openSync);
+		const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+			target: syncFs.PathLike,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as syncFs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(target) ? shifted(stat) : stat;
+		}) as typeof syncFs.lstatSync);
+		const rawFstat = syncFs.fstatSync.bind(syncFs);
+		const fstat = vi.spyOn(syncFs, "fstatSync").mockImplementation(((
+			fd: number,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(fd, options) as syncFs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(fd) ?? "") ? shifted(stat) : stat;
+		}) as typeof syncFs.fstatSync);
+		const snapshotDirectoryTree = native.snapshotDirectoryTree;
+		const snapshot = vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(pathname => {
+			const observed = snapshotDirectoryTree(pathname);
+			if (!observed.ok || !observed.snapshot || !underShiftedPath(pathname)) return observed;
+			return {
+				ok: true,
+				snapshot: {
+					...observed.snapshot,
+					rootDev: newDev.toString(),
+					entries: observed.snapshot.entries.map(entry => ({ ...entry, dev: newDev.toString() })),
+				},
+			};
+		});
+		const exactUnlink = native.exactUnlink;
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+			if (!underShiftedPath(pathname)) return exactUnlink(pathname, identity);
+			const adjusted = {
+				...identity,
+				...(identity.dev === newDev ? { dev: originalDev } : {}),
+				...("parentDev" in identity && identity.parentDev === newDev ? { parentDev: originalDev } : {}),
+			};
+			return exactUnlink(pathname, adjusted as typeof identity);
+		});
+		const exactRemoveDirectoryTree = native.exactRemoveDirectoryTree;
+		const removeTree = vi
+			.spyOn(native, "exactRemoveDirectoryTree")
+			.mockImplementation((pathname, snapshot, parentIdentity) => {
+				if (!underShiftedPath(pathname)) return exactRemoveDirectoryTree(pathname, snapshot, parentIdentity);
+				if (!parentIdentity) throw new Error("Missing parent identity");
+				const adjustedSnapshot = {
+					...snapshot,
+					rootDev: snapshot.rootDev === newDev.toString() ? originalDev.toString() : snapshot.rootDev,
+					entries: snapshot.entries.map(entry => ({
+						...entry,
+						dev: entry.dev === newDev.toString() ? originalDev.toString() : entry.dev,
+					})),
+				};
+				const adjustedParent = {
+					...parentIdentity,
+					...(parentIdentity.dev === newDev ? { dev: originalDev } : {}),
+				};
+				return exactRemoveDirectoryTree(pathname, adjustedSnapshot, adjustedParent);
+			});
+		try {
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = lstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: `${volume}\\sessions`,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
+			expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+			await expect(prepareManagedSessionScopeForWrite(scope)).resolves.toMatchObject({ kind: "resolved" });
+			expect(await fs.stat(source).catch(() => undefined)).toBeUndefined();
+			expect(await fs.stat(latestPending.plannedArtifactsPath).catch(() => undefined)).toBeUndefined();
+		} finally {
+			open.mockRestore();
+			lstat.mockRestore();
+			fstat.mockRestore();
+			snapshot.mockRestore();
+			unlink.mockRestore();
+			removeTree.mockRestore();
+		}
 	});
 
 	it("lists an unchanged candidate when Windows exposes a signed device id", async () => {
