@@ -7760,8 +7760,12 @@ pub(crate) mod platform {
 
 	#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 	thread_local! {
+		pub(super) static BEFORE_PUBLICATION_LOCK: std::cell::Cell<
+			Option<Box<dyn FnOnce(&mut libc::stat)>>,
+		> = const { std::cell::Cell::new(None) };
 		pub(super) static BEFORE_PUBLICATION_DETACH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 		pub(super) static EXIT_AFTER_PUBLICATION_DETACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+		pub(super) static EXIT_AFTER_RETIREMENT_SCRUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 	}
 
 	/// With no destination this is compensation, not publication. In either
@@ -7814,6 +7818,14 @@ pub(crate) mod platform {
 		}
 		let fd = parent.file.as_raw_fd();
 		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns)?;
+		#[cfg(test)]
+		let original = {
+			let mut original = original;
+			if let Some(hook) = BEFORE_PUBLICATION_LOCK.take() {
+				hook(&mut original);
+			}
+			original
+		};
 		// Serialize with exact replacement and managed append until the public
 		// name is detached. Check the locked inode, not only the path opened
 		// before flock waited. Release it before unlink (NFS silly rename).
@@ -7867,7 +7879,11 @@ pub(crate) mod platform {
 		// A process can die immediately after rename. No durable receipt permits
 		// a later reaper to scrub an arbitrary file in a private slot. Empty the
 		// locked single-link generation first, never a live publication alias.
-		// Interruption before detach may leave an empty file at the public name.
+		// Accepted interruption residue: before detach a kill can leave an empty
+		// file at the public name or an empty private slot directory such as
+		// `.gjc-remove-*`; after detach it can leave an empty file inside that
+		// slot. No payload remains, and there is no restart sweep because a
+		// private name alone does not grant cleanup authority.
 		let scrubbed;
 		let (original, expected) = if published.is_none() {
 			let scrub = || -> Result<libc::stat, &'static str> {
@@ -7905,6 +7921,10 @@ pub(crate) mod platform {
 		} else {
 			(original, expected)
 		};
+		#[cfg(test)]
+		if published.is_none() && EXIT_AFTER_RETIREMENT_SCRUB.get() {
+			std::process::exit(75);
+		}
 		let links = if published.is_some() { 2 } else { 1 };
 		// Link and rename each advance ctime. Check against the original
 		// before detach, or against the other live name when there are two.
@@ -20840,6 +20860,58 @@ mod exact_replace_path_tests {
 				.path();
 			assert!(!root.join("stage").try_exists().unwrap());
 			assert!(fs::read(root.join(".private/stage")).unwrap().is_empty());
+		}
+
+		#[test]
+		fn linked_retirement_rechecks_content_between_first_check_and_lock() {
+			let (root, source, _, expected) = fixture();
+			let name = source.clone();
+			platform::BEFORE_PUBLICATION_LOCK.set(Some(Box::new(move |original| {
+				fs::write(&name, b"swapped").unwrap();
+				// Simulate a same-size write whose timestamps stayed at the captured
+				// coarse value so the stat rechecks cannot mask the digest comparison.
+				use std::os::fd::AsRawFd;
+				let file = fs::File::open(&name).unwrap();
+				let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+				assert_eq!(unsafe { libc::fstat(file.as_raw_fd(), &mut stat) }, 0);
+				*original = stat;
+			})));
+			assert_eq!(platform::retire_publication(&source, &expected), Err("identity_mismatch"));
+			assert_eq!(fs::read(&source).unwrap(), b"swapped");
+			assert!(!root.0.join(".private").try_exists().unwrap());
+		}
+
+		#[test]
+		fn linked_retirement_interrupted_after_scrub_leaves_only_empty_entries() {
+			const CHILD: &str = "GJC_TEST_INTERRUPTED_RETIREMENT_SCRUB";
+			if std::env::var_os(CHILD).is_some() {
+				let (_root, source, _, expected) = fixture();
+				platform::EXIT_AFTER_RETIREMENT_SCRUB.set(true);
+				platform::retire_publication(&source, &expected).unwrap();
+				panic!("did not stop after scrub");
+			}
+			let parent = TempDir::new();
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.arg("--exact")
+				.arg(concat!(
+					"path_identity::exact_replace_path_tests::linked_receipts::",
+					"linked_retirement_interrupted_after_scrub_leaves_only_empty_entries"
+				))
+				.env(CHILD, "1")
+				.env("TMPDIR", &parent.0)
+				.status()
+				.unwrap();
+			assert_eq!(status.code(), Some(75));
+			let root = fs::read_dir(&parent.0)
+				.unwrap()
+				.next()
+				.unwrap()
+				.unwrap()
+				.path();
+			assert_eq!(fs::read(root.join("stage")).unwrap(), b"");
+			let private = root.join(".private");
+			assert!(private.is_dir());
+			assert_eq!(fs::read_dir(private).unwrap().count(), 0);
 		}
 
 		#[test]
