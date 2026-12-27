@@ -20,7 +20,14 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { type AuthCredential, credentialSecrets, exposesCredential, type OAuthCredential } from "@gajae-code/ai/core";
+import {
+	type AuthCredential,
+	bindCredentialToOrigin,
+	credentialSecrets,
+	exposesCredential,
+	type OAuthCredential,
+} from "@gajae-code/ai/core";
+import { kiroOAuthBaseUrl, kiroOAuthRegion } from "@gajae-code/ai/providers/kiro-api-key";
 import { $credentialEnv, isEnoent } from "@gajae-code/utils";
 import { redactSecret } from "./provider-onboarding";
 
@@ -107,6 +114,12 @@ export interface DiscoveryOptions {
 	readClaudeKeychain?: (signal?: AbortSignal) => Promise<string | null>;
 	/** Absolute Kiro CLI data.sqlite3 override, primarily for tests and embedders. */
 	kiroCliDatabasePath?: string;
+	/**
+	 * Effective Anthropic credential destination (for example from models.yml precedence).
+	 * When supplied, Claude OAuth credentials bind to this endpoint instead of the
+	 * environment-derived URL or the default Anthropic origin.
+	 */
+	anthropicCredentialBaseUrl?: string;
 	/** Stops discovery, including a pending keychain read; discovery then rejects with the abort reason. */
 	signal?: AbortSignal;
 }
@@ -225,10 +238,80 @@ function unreadableReason(err: unknown): string {
 
 // ─── Claude Code discovery ───────────────────────────────────────────────────
 
+const DEFAULT_CLAUDE_CREDENTIAL_BASE_URL = "https://api.anthropic.com";
+export const ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON =
+	"Anthropic credential endpoint is unavailable or ambiguous";
+export const ANTHROPIC_CREDENTIAL_ORIGIN_MISMATCH_REASON =
+	"Claude credential origin mismatch with the configured Anthropic endpoint";
+
+function normalizeCredentialBaseUrl(configured: string | undefined): string | undefined {
+	const trimmed = configured?.trim();
+	if (!trimmed) return undefined;
+	try {
+		const url = new URL(trimmed);
+		if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.hash) {
+			return undefined;
+		}
+		return url.toString();
+	} catch {
+		return undefined;
+	}
+}
+
+function resolveClaudeCredentialBaseUrl(
+	env: Record<string, string | undefined> | undefined,
+	anthropicCredentialBaseUrl?: string,
+): string | undefined {
+	if (anthropicCredentialBaseUrl !== undefined) return normalizeCredentialBaseUrl(anthropicCredentialBaseUrl);
+	return (
+		normalizeCredentialBaseUrl(env ? env.ANTHROPIC_BASE_URL : $credentialEnv("ANTHROPIC_BASE_URL")) ??
+		DEFAULT_CLAUDE_CREDENTIAL_BASE_URL
+	);
+}
+
+/**
+ * Align one discovered Anthropic credential with the effective configured endpoint.
+ * Unbound rows are bound to that endpoint, matching rows keep their canonical origin, and
+ * rows bound to another origin are refused with an explicit mismatch reason.
+ */
+export function alignAnthropicImportCredential(
+	credential: ImportableCredential,
+	destinationBaseUrl: string | undefined,
+): ImportableCredential | SkippedCredential {
+	if (credential.provider !== "anthropic") return credential;
+	if (!destinationBaseUrl) {
+		return {
+			origin: credential.origin,
+			source: credential.source,
+			reason: ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON,
+		};
+	}
+	let bound: AuthCredential & { origin: string };
+	try {
+		bound = bindCredentialToOrigin(credential.credential, destinationBaseUrl);
+	} catch {
+		return {
+			origin: credential.origin,
+			source: credential.source,
+			reason: ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON,
+		};
+	}
+	const existingOrigin = credential.credential.origin;
+	if (existingOrigin !== undefined && existingOrigin !== bound.origin) {
+		return {
+			origin: credential.origin,
+			source: credential.source,
+			reason: `${ANTHROPIC_CREDENTIAL_ORIGIN_MISMATCH_REASON} (credential ${existingOrigin}, endpoint ${bound.origin})`,
+		};
+	}
+	return { ...credential, credential: bound };
+}
+
 function parseClaudeCredentials(
 	raw: string,
 	origin: CredentialOrigin,
 	source: string,
+	credentialBaseUrl: string | undefined,
 ): ImportableCredential | SkippedCredential {
 	let parsed: unknown;
 	try {
@@ -251,12 +334,18 @@ function parseClaudeCredentials(
 	}
 	const expiresAt =
 		typeof oauth.expiresAt === "number" && Number.isFinite(oauth.expiresAt) ? oauth.expiresAt : undefined;
-	const credential: OAuthCredential = {
-		type: "oauth",
-		access,
-		refresh,
-		expires: expiresAt ?? Date.now(),
-	};
+	if (!credentialBaseUrl) {
+		return { origin, source, reason: ANTHROPIC_CREDENTIAL_ENDPOINT_UNAVAILABLE_REASON };
+	}
+	const credential = bindCredentialToOrigin<OAuthCredential>(
+		{
+			type: "oauth",
+			access,
+			refresh,
+			expires: expiresAt ?? Date.now(),
+		},
+		credentialBaseUrl,
+	);
 	return {
 		provider: "anthropic",
 		origin,
@@ -281,7 +370,10 @@ interface ResolvedExternalDir {
 
 async function discoverClaudeCode(
 	opts: Required<Pick<DiscoveryOptions, "platform">> &
-		Pick<DiscoveryOptions, "readClaudeKeychain" | "signal"> & { configDir: ResolvedExternalDir },
+		Pick<DiscoveryOptions, "readClaudeKeychain" | "signal"> & {
+			configDir: ResolvedExternalDir;
+			credentialBaseUrl: string | undefined;
+		},
 	result: CredentialDiscoveryResult,
 ): Promise<void> {
 	const filePath = path.join(opts.configDir.dir, ".credentials.json");
@@ -300,7 +392,12 @@ async function discoverClaudeCode(
 		}
 	}
 	if (fileRaw !== null) {
-		const outcome = parseClaudeCredentials(fileRaw, "claude-code-file", `Claude Code (${displayPath})`);
+		const outcome = parseClaudeCredentials(
+			fileRaw,
+			"claude-code-file",
+			`Claude Code (${displayPath})`,
+			opts.credentialBaseUrl,
+		);
 		pushOutcome(result, outcome);
 	} else if (opts.platform === "darwin") {
 		const reader = opts.readClaudeKeychain ?? defaultClaudeKeychainReader;
@@ -316,7 +413,12 @@ async function discoverClaudeCode(
 			});
 		}
 		if (keychainRaw !== null && keychainRaw.trim().length > 0) {
-			const outcome = parseClaudeCredentials(keychainRaw, "claude-code-keychain", "Claude Code (macOS Keychain)");
+			const outcome = parseClaudeCredentials(
+				keychainRaw,
+				"claude-code-keychain",
+				"Claude Code (macOS Keychain)",
+				opts.credentialBaseUrl,
+			);
 			pushOutcome(result, outcome);
 		}
 	}
@@ -367,15 +469,18 @@ function parseCodexAuth(raw: string, source: string): ImportableCredential | Ski
 			nonEmptyString(idPayload?.email)?.toLowerCase();
 		const expSeconds = typeof accessPayload?.exp === "number" ? accessPayload.exp : undefined;
 		const expiresAt = expSeconds !== undefined ? expSeconds * 1000 : undefined;
-		const credential: OAuthCredential = {
-			type: "oauth",
-			access,
-			refresh,
-			expires: expiresAt ?? Date.now(),
-			// The ChatGPT workspace id is also the credential's organization: one login holds a row per workspace.
-			...(accountId ? { accountId, organizationId: accountId } : {}),
-			...(email ? { email } : {}),
-		};
+		const credential = bindCredentialToOrigin<OAuthCredential>(
+			{
+				type: "oauth",
+				access,
+				refresh,
+				expires: expiresAt ?? Date.now(),
+				// The ChatGPT workspace id is also the credential's organization: one login holds a row per workspace.
+				...(accountId ? { accountId, organizationId: accountId } : {}),
+				...(email ? { email } : {}),
+			},
+			"https://chatgpt.com/backend-api",
+		);
 		const identity =
 			accountId || email ? { ...(email ? { email } : {}), ...(accountId ? { accountId } : {}) } : undefined;
 		return {
@@ -404,7 +509,7 @@ function parseCodexAuth(raw: string, source: string): ImportableCredential | Ski
 			source,
 			kind: "api_key",
 			redactedToken: redactSecret(apiKey),
-			credential: { type: "api_key", key: apiKey },
+			credential: bindCredentialToOrigin({ type: "api_key", key: apiKey }, "https://chatgpt.com/backend-api"),
 		};
 	}
 	return { origin: "codex-file", source, reason: "no OAuth tokens or OPENAI_API_KEY present (unsupported shape)" };
@@ -474,13 +579,16 @@ function parseKiroCliSocialToken(raw: string, source: string): ImportableCredent
 		return { origin: "kiro-cli-social", source, reason: "incomplete Kiro social OAuth token metadata" };
 	}
 	const expiresAt = parseKiroCliExpiry(token.expires_at);
-	const credential: OAuthCredential = {
-		type: "oauth",
-		access,
-		refresh,
-		expires: expiresAt ?? Date.now(),
-		profileArn,
-	};
+	const credential = bindCredentialToOrigin<OAuthCredential>(
+		{
+			type: "oauth",
+			access,
+			refresh,
+			expires: expiresAt ?? Date.now(),
+			profileArn,
+		},
+		kiroOAuthBaseUrl(kiroOAuthRegion()),
+	);
 	return {
 		provider: "kiro",
 		origin: "kiro-cli-social",
@@ -671,7 +779,13 @@ export async function discoverExternalCredentials(options: DiscoveryOptions = {}
 	const signal = options.signal;
 	signal?.throwIfAborted();
 	await discoverClaudeCode(
-		{ configDir: claudeConfigDir, platform, readClaudeKeychain: options.readClaudeKeychain, signal },
+		{
+			configDir: claudeConfigDir,
+			platform,
+			readClaudeKeychain: options.readClaudeKeychain,
+			credentialBaseUrl: resolveClaudeCredentialBaseUrl(options.env, options.anthropicCredentialBaseUrl),
+			signal,
+		},
 		result,
 	);
 	signal?.throwIfAborted();

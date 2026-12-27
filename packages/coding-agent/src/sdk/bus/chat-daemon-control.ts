@@ -159,10 +159,13 @@ export type ChatDaemonAction = "stop" | "reload";
  * Secure Local authority.
  * Discord generation 99 / Slack generation 106 keep attached-session Router
  * clients aligned with the current capability contract.
+ * Discord generation 101 treats typed connection-failure codes as definite
+ * pre-send SDK failures so an unreachable owner endpoint is not misclassified as
+ * ambiguous delivery.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 101,
-	slack: 108,
+	discord: 102,
+	slack: 109,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
