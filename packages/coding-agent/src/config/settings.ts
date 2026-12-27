@@ -896,7 +896,7 @@ export class Settings implements NotificationSettingsReader {
 	#nextGeneration = 0;
 	/** Runtime intent is separate from durable-path CAS ownership. */
 	#runtimeGeneration = 0;
-	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol; replacement: symbol }>();
+	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol; replacement: symbol | undefined }>();
 	#overrideEntryRevisions = new Map<SettingPath, Map<string, symbol>>();
 	#pathRevisions = new Map<string, number>();
 	#pendingDurableReservations = new Map<string, DurableBatchRevision>();
@@ -2087,6 +2087,7 @@ export class Settings implements NotificationSettingsReader {
 		},
 	): {
 		revision: symbol;
+		previousReplacement: symbol | undefined;
 		value: SettingValue<P>;
 		entryRevisions: ReadonlyMap<string, symbol>;
 	} {
@@ -2106,15 +2107,14 @@ export class Settings implements NotificationSettingsReader {
 			}
 		}
 		this.#overrideEntryRevisions.set(path, nextEntries);
-		const replacement =
-			claimed === undefined || options?.claimOmissions
-				? revision
-				: (this.#overrideRevisions.get(path)?.replacement ?? revision);
+		const previousReplacement = this.#overrideRevisions.get(path)?.replacement;
+		const replacement = claimed === undefined || options?.claimOmissions ? revision : previousReplacement;
 		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision, replacement });
 		setByPath(this.#overrides, path.split("."), clonedValue);
 		this.#rebuildMerged();
 		const publication = {
 			revision,
+			previousReplacement,
 			value: structuredClone(clonedValue),
 			entryRevisions: new Map(nextEntries),
 		};
@@ -2135,6 +2135,17 @@ export class Settings implements NotificationSettingsReader {
 	/** Omitted keys have no entry token. Only a map replacement or clear takes ownership of them. */
 	getOverrideReplacementRevision(path: SettingPath): symbol | undefined {
 		return this.#overrideRevisions.get(path)?.replacement;
+	}
+
+	/** Return ownership even when the restored map needs no write. Never retain a chain of publications. */
+	rollbackOverrideReplacement(
+		path: SettingPath,
+		publication: { revision: symbol; previousReplacement: symbol | undefined } | undefined,
+	): boolean {
+		const current = this.#overrideRevisions.get(path);
+		if (!current || !publication || current.replacement !== publication.revision) return false;
+		this.#overrideRevisions.set(path, { ...current, replacement: publication.previousReplacement });
+		return true;
 	}
 
 	/** Runtime ownership token, including newer writes to an ancestor or descendant. */
@@ -2169,12 +2180,13 @@ export class Settings implements NotificationSettingsReader {
 	/**
 	 * Clear a runtime override.
 	 */
-	clearOverride(path: SettingPath): void {
+	clearOverride(path: SettingPath, options?: { preserveReplacement?: boolean }): void {
 		const previous = this.get(path);
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
 		const token = Symbol();
-		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token, replacement: token });
+		const replacement = options?.preserveReplacement ? this.getOverrideReplacementRevision(path) : token;
+		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token, replacement });
 		this.#overrideEntryRevisions.delete(path);
 		if (!this.hasOverride(path)) return;
 		deleteByPath(this.#overrides, path.split("."));
