@@ -668,4 +668,45 @@ describe("suspend and pane resize history handoff", () => {
 			tui.stop();
 		}
 	});
+
+	it("remaps the pending manual handoff frontier before following a live tail", async () => {
+		const { term, tui, body, textRows } = createAnchoredTui(80, 24);
+		let liveRows: string[] = [];
+		let settled = true;
+		body.addChild({
+			render: (width: number) => wrapRows(liveRows, width),
+			isTranscriptSettled: () => settled,
+			invalidate() {},
+		});
+		const liveMarker = /^L\d{2}:/;
+		try {
+			await startAnchored(term, tui);
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			tui.suspend();
+			await term.flush();
+			term.resize(40, 22);
+			settled = false;
+			liveRows = Array.from({ length: 8 }, (_, index) => `L${String(index).padStart(2, "0")}:`.padEnd(80, "z"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.start();
+			await settleRender(term);
+
+			expect(tui.followLiveViewport()).toBe(true);
+			await settleRender(term);
+			const history = term
+				.getScrollBuffer()
+				.slice(0, -term.rows)
+				.map(line => line.trimEnd());
+			expect(history.some(line => liveMarker.test(line))).toBe(false);
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.join(""),
+			).toBe(["prior-shell", ...textRows, ...liveRows, ...FOOTER].join(""));
+		} finally {
+			tui.stop();
+		}
+	});
 });

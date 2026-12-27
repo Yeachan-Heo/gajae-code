@@ -2463,7 +2463,7 @@ export class TUI extends Container {
 		if (this.#manualAnchoredResume && !this.#latestHasLiveTail) {
 			this.#appendManualAnchoredResumeTail(liveLines, height);
 		} else {
-			if (this.#manualAnchoredResume) this.#manualAnchoredResume = undefined;
+			if (this.#manualAnchoredResume) this.#remapManualAnchoredResumeFrontier(liveLines);
 			// Manual paging paints in place. The rows that left the *live* viewport
 			// while we were reading have not actually scrolled through the terminal.
 			const frontier = this.#nativeScrollbackViewportTop;
@@ -5818,6 +5818,19 @@ export class TUI extends Container {
 			this.#scrollbackResumeViewportTop = undefined;
 			this.#suffixContractionFrontier = false;
 		}
+	}
+
+	#remapManualAnchoredResumeFrontier(liveLines: string[]): void {
+		const pending = this.#manualAnchoredResume;
+		this.#manualAnchoredResume = undefined;
+		if (!pending) return;
+		let mapping = this.#findAnchoredHandoffResumeStart(pending.frameLines.slice(0, pending.frontier), liveLines);
+		if (mapping === null) {
+			mapping = this.#recoverAnchoredHandoffTailStart(pending.frameLines.slice(pending.frontier), liveLines);
+		}
+		if (mapping === null) return;
+		this.#nativeScrollbackViewportTop = mapping.start;
+		this.#liveTailBaselineViewportTop = Math.max(this.#liveTailBaselineViewportTop, mapping.start);
 	}
 
 	#anchoredHandoffRowText(line: string): string {
