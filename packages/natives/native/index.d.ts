@@ -2467,6 +2467,11 @@ export interface NativeDirectoryTreeEntry {
   relativePath: string
   kind: string
   dev: string
+  /**
+   * Original device identifier used for existing quarantine names after a
+   * verified serial rebind.
+   */
+  quarantineDev?: string
   ino: string
   nlink: string
   size: string

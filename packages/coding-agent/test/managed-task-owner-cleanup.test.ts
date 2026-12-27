@@ -257,22 +257,20 @@ function installWindowsOwnerHooks(): void {
 	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
 }
 
-function serialRenumberedFixture(mode: "missing" | "prepared" | "legacy"): Fixture {
+async function serialRenumberedFixture(mode: "missing" | "prepared" | "legacy"): Promise<Fixture> {
 	installWindowsOwnerHooks();
 	const fixture = makeFixture();
 	const liveDev = BigInt(fixture.locator.directoryDev);
 	let oldDev = (liveDev + 1n) & 0xffffffffn;
 	if (oldDev === liveDev) oldDev = (liveDev + 2n) & 0xffffffffn;
 	const oldLocator: TaskArtifactOwnerLocator = { ...fixture.locator, directoryDev: oldDev.toString() };
-	fs.writeFileSync(
+	await Bun.write(
 		path.join(fixture.ownerPath, OWNER_MANIFEST),
 		`${JSON.stringify({ ...oldLocator, sessionId: fixture.sessionId, directoryVolumeGuid: WINDOWS_VOLUME_GUID })}\n`,
-		"utf8",
 	);
-	fs.writeFileSync(
+	await Bun.write(
 		fixture.transcriptPath,
 		`${JSON.stringify({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 4, taskArtifactOwner: oldLocator })}\n`,
-		"utf8",
 	);
 	const liveEvidence = captureTaskArtifactOwnerDeletionEvidence(
 		taskArtifactOwnerStorageContextForScope(fixture.scope),
@@ -287,13 +285,23 @@ function serialRenumberedFixture(mode: "missing" | "prepared" | "legacy"): Fixtu
 		"win32",
 		WINDOWS_VOLUME_GUID,
 	);
+	oldEvidence = parseTaskArtifactOwnerDeletionEvidence({
+		...oldEvidence,
+		treeSnapshot: {
+			...oldEvidence.treeSnapshot,
+			entries: oldEvidence.treeSnapshot.entries.map(entry => {
+				const { quarantineDev: _quarantineDev, ...rest } = entry;
+				return rest;
+			}),
+		},
+	});
 	if (mode === "legacy") {
 		const { volumeGuid: _volumeGuid, ...legacyFields } = oldEvidence;
 		oldEvidence = parseTaskArtifactOwnerDeletionEvidence(legacyFields);
 	}
 	if (mode !== "missing") {
 		const stat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
-		const bytes = fs.readFileSync(fixture.transcriptPath);
+		const bytes = Buffer.from(await Bun.file(fixture.transcriptPath).arrayBuffer());
 		const record = {
 			schemaVersion: 1,
 			state: "prepared",
@@ -315,15 +323,13 @@ function serialRenumberedFixture(mode: "missing" | "prepared" | "legacy"): Fixtu
 			.createHash("sha256")
 			.update(path.resolve(fixture.transcriptPath), "utf8")
 			.digest("hex");
-		fs.writeFileSync(
-			path.join(
-				managedInternalDirectory(fixture.scope),
-				MANAGED_RECEIPTS_DIRECTORY,
-				`gc-retirement-${transcriptKey}-prepared.json`,
-			),
-			`${JSON.stringify(record)}\n`,
-			{ mode: 0o600 },
+		const recordPath = path.join(
+			managedInternalDirectory(fixture.scope),
+			MANAGED_RECEIPTS_DIRECTORY,
+			`gc-retirement-${transcriptKey}-prepared.json`,
 		);
+		await Bun.write(recordPath, `${JSON.stringify(record)}\n`);
+		fs.chmodSync(recordPath, 0o600);
 	}
 	return fixture;
 }
@@ -333,7 +339,7 @@ describe("managed task-artifact owner cleanup", () => {
 		"missing",
 		"prepared",
 	] as const)("retires a Windows owner after verified serial renumbering (receipt=%s)", async mode => {
-		const fixture = serialRenumberedFixture(mode);
+		const fixture = await serialRenumberedFixture(mode);
 		const result = await deleteManagedSessionCandidate(
 			fixture.scope,
 			candidateFor(fixture.scope, fixture.transcriptPath),
@@ -349,7 +355,7 @@ describe("managed task-artifact owner cleanup", () => {
 	});
 
 	it("refuses a legacy Windows receipt without volume provenance across a serial renumber", async () => {
-		const fixture = serialRenumberedFixture("legacy");
+		const fixture = await serialRenumberedFixture("legacy");
 		const result = await deleteManagedSessionCandidate(
 			fixture.scope,
 			candidateFor(fixture.scope, fixture.transcriptPath),

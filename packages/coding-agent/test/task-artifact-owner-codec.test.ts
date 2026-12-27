@@ -14,6 +14,7 @@ import {
 	parseTaskArtifactOwnerLocator,
 	parseTaskArtifactOwnerRetirementContinuation,
 	parseTaskArtifactOwnerRetirementOutcome,
+	rebindTaskArtifactOwnerDeletionEvidence,
 	retainedTreeDoesNotExpandAuthority,
 	sameOwnerParentIdentity,
 	sameTaskArtifactOwnerDeletionEvidence,
@@ -328,6 +329,58 @@ describe("task artifact owner codec", () => {
 				),
 			).toThrow("task_artifact_owner_continuation_invalid");
 		}
+	});
+
+	it("preserves quarantine naming provenance across a Windows serial rebind", () => {
+		const guid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const serialTree = {
+			rootDev: "11",
+			rootIno: "12",
+			entries: [
+				{ ...treeSnapshot.entries[0], dev: "11" },
+				directoryEntry("outer", "11", "31"),
+				directoryEntry("outer/inner", "11", "33"),
+				{ ...treeSnapshot.entries[1], dev: "11", relativePath: "outer/inner/payload.bin" },
+			],
+		};
+		const serialEvidence = parseTaskArtifactOwnerDeletionEvidence({
+			schemaVersion: OWNER_DELETION_SCHEMA_VERSION,
+			sessionId,
+			locator,
+			parentIdentity: { dev: "11", ino: "21" },
+			treeSnapshot: serialTree,
+			volumeGuid: guid,
+		});
+		const retainedTree = {
+			...serialTree,
+			entries: [
+				serialTree.entries[0],
+				{ ...serialTree.entries[1], relativePath: quarantineName("outer", "11", "31") },
+				{
+					...serialTree.entries[2],
+					relativePath: `${quarantineName("outer", "11", "31")}/${quarantineName("outer/inner", "11", "33")}`,
+				},
+				{
+					...serialTree.entries[3],
+					relativePath: `${quarantineName("outer", "11", "31")}/${quarantineName("outer/inner", "11", "33")}/${quarantineName("outer/inner/payload.bin", "11", "14")}`,
+				},
+			],
+		};
+		expect(retainedTreeDoesNotExpandAuthority(serialEvidence.treeSnapshot, retainedTree)).toBe(true);
+		const reboundEvidence = rebindTaskArtifactOwnerDeletionEvidence(serialEvidence, 11n, 22n, "win32", guid);
+		expect(reboundEvidence.treeSnapshot.entries.every(entry => entry.quarantineDev === "11")).toBe(true);
+		const reboundRetained = {
+			...retainedTree,
+			rootDev: "22",
+			entries: retainedTree.entries.map(entry => ({ ...entry, dev: "22" })),
+		};
+		expect(retainedTreeDoesNotExpandAuthority(reboundEvidence.treeSnapshot, reboundRetained)).toBe(true);
+		expect(
+			parseTaskArtifactOwnerRetirementContinuation(context, reboundEvidence, {
+				...continuation(reboundRetained, { retainedRootPath: `${ownerPath}.removing` }),
+				parentIdentity: reboundEvidence.parentIdentity,
+			}).retainedTreeSnapshot.entries,
+		).toHaveLength(4);
 	});
 
 	it("rejects continuation parent changes, owner-path escape, and changed payload hashes", () => {

@@ -824,15 +824,18 @@ mod no_replace_access_denied_tests {
 #[derive(Clone, Debug, PartialEq, Eq)]
 
 pub struct NativeDirectoryTreeEntry {
-	pub relative_path: String,
-	pub kind:          String,
-	pub dev:           String,
-	pub ino:           String,
-	pub nlink:         String,
-	pub size:          String,
-	pub mtime_ns:      String,
-	pub ctime_ns:      String,
-	pub sha256:        Option<String>,
+	pub relative_path:  String,
+	pub kind:           String,
+	pub dev:            String,
+	/// Original device identifier used for existing quarantine names after a
+	/// verified serial rebind.
+	pub quarantine_dev: Option<String>,
+	pub ino:            String,
+	pub nlink:          String,
+	pub size:           String,
+	pub mtime_ns:       String,
+	pub ctime_ns:       String,
+	pub sha256:         Option<String>,
 }
 
 /// Stable evidence returned by `snapshot_directory_tree` and consumed verbatim
@@ -8728,6 +8731,7 @@ pub(crate) mod platform {
 			relative_path,
 			kind: kind.to_owned(),
 			dev: stat.st_dev.to_string(),
+			quarantine_dev: None,
 			ino: stat.st_ino.to_string(),
 			nlink: stat.st_nlink.to_string(),
 			size: (stat.st_size as u64).to_string(),
@@ -9205,7 +9209,13 @@ pub(crate) mod platform {
 	fn tree_quarantine_name(expected: &NativeDirectoryTreeEntry) -> CString {
 		let mut material = expected.relative_path.as_bytes().to_vec();
 		material.push(0);
-		material.extend_from_slice(expected.dev.as_bytes());
+		material.extend_from_slice(
+			expected
+				.quarantine_dev
+				.as_deref()
+				.unwrap_or(&expected.dev)
+				.as_bytes(),
+		);
 		material.push(0);
 		material.extend_from_slice(expected.ino.as_bytes());
 		CString::new(format!(".pi-tree-detached-{}", hex_digest(sha256(&material))))
@@ -15918,6 +15928,7 @@ mod platform {
 			relative_path,
 			kind: kind.to_owned(),
 			dev: u64::from(information.dwVolumeSerialNumber).to_string(),
+			quarantine_dev: None,
 			ino: ino.to_string(),
 			nlink: information.nNumberOfLinks.to_string(),
 			size: size.to_string(),
@@ -16110,7 +16121,13 @@ mod platform {
 	fn tree_quarantine_name(expected: &NativeDirectoryTreeEntry) -> String {
 		let mut material = expected.relative_path.as_bytes().to_vec();
 		material.push(0);
-		material.extend_from_slice(expected.dev.as_bytes());
+		material.extend_from_slice(
+			expected
+				.quarantine_dev
+				.as_deref()
+				.unwrap_or(&expected.dev)
+				.as_bytes(),
+		);
 		material.push(0);
 		material.extend_from_slice(expected.ino.as_bytes());
 		format!(".pi-tree-detached-{}", hex_digest(sha256(&material)))

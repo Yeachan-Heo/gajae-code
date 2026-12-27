@@ -19,6 +19,7 @@ const TREE_ENTRY_KEYS = new Set([
 	"relativePath",
 	"kind",
 	"dev",
+	"quarantineDev",
 	"ino",
 	"nlink",
 	"size",
@@ -181,10 +182,11 @@ function parseTreeSnapshot(value: unknown): NativeDirectoryTreeSnapshot {
 		if (
 			!isRecord(rawEntry) ||
 			Object.keys(rawEntry).length < 8 ||
-			Object.keys(rawEntry).length > 9 ||
+			Object.keys(rawEntry).length > 10 ||
 			typeof rawEntry.relativePath !== "string" ||
 			(rawEntry.kind !== "directory" && rawEntry.kind !== "file") ||
 			!isCanonicalNativeId(rawEntry.dev) ||
+			(rawEntry.quarantineDev !== undefined && !isCanonicalNativeId(rawEntry.quarantineDev)) ||
 			!isCanonicalNativeId(rawEntry.ino) ||
 			!isCanonicalNativeId(rawEntry.nlink) ||
 			!isCanonicalNativeId(rawEntry.size) ||
@@ -208,6 +210,7 @@ function parseTreeSnapshot(value: unknown): NativeDirectoryTreeSnapshot {
 			relativePath: rawEntry.relativePath,
 			kind: rawEntry.kind,
 			dev: rawEntry.dev,
+			...(typeof rawEntry.quarantineDev === "string" ? { quarantineDev: rawEntry.quarantineDev } : {}),
 			ino: rawEntry.ino,
 			nlink: rawEntry.nlink,
 			size: rawEntry.size,
@@ -238,7 +241,7 @@ export function freezeTreeSnapshot(snapshot: NativeDirectoryTreeSnapshot): Nativ
 
 /** Windows native tree removal hashes original path and inode identity for child quarantine names. */
 function treeQuarantineName(entry: NativeDirectoryTreeEntry): string {
-	const material = `${entry.relativePath}\0${entry.dev}\0${entry.ino}`;
+	const material = `${entry.relativePath}\0${entry.quarantineDev ?? entry.dev}\0${entry.ino}`;
 	return `.pi-tree-detached-${crypto.createHash("sha256").update(material, "utf8").digest("hex")}`;
 }
 
@@ -293,11 +296,19 @@ export function normalizeRetainedTreeSnapshot(
 		const originalPath = originalPathFor(entry.relativePath);
 		if (originalPath === undefined || seenOriginalPaths.has(originalPath)) return false;
 		seenOriginalPaths.add(originalPath);
-		entries.push({ ...entry, relativePath: originalPath });
-		if (originalPath === "") return entry.kind === "directory";
 		const authorized = expectedEntries.get(originalPath);
 		if (
 			authorized === undefined ||
+			(entry.quarantineDev !== undefined && entry.quarantineDev !== authorized.quarantineDev)
+		)
+			return false;
+		entries.push({
+			...entry,
+			relativePath: originalPath,
+			...(authorized.quarantineDev === undefined ? {} : { quarantineDev: authorized.quarantineDev }),
+		});
+		if (originalPath === "") return entry.kind === "directory";
+		if (
 			authorized.kind !== entry.kind ||
 			authorized.dev !== entry.dev ||
 			authorized.ino !== entry.ino ||
@@ -421,7 +432,13 @@ export function rebindTaskArtifactOwnerDeletionEvidence(
 		...evidence.treeSnapshot,
 		rootDev: rebind(evidence.treeSnapshot.rootDev),
 		entries: Object.freeze(
-			evidence.treeSnapshot.entries.map(entry => Object.freeze({ ...entry, dev: rebind(entry.dev) })),
+			evidence.treeSnapshot.entries.map(entry =>
+				Object.freeze({
+					...entry,
+					dev: rebind(entry.dev),
+					quarantineDev: entry.quarantineDev ?? entry.dev,
+				}),
+			),
 		) as unknown as NativeDirectoryTreeSnapshot["entries"],
 	});
 	return Object.freeze({
@@ -432,16 +449,46 @@ export function rebindTaskArtifactOwnerDeletionEvidence(
 	});
 }
 
-/** Compare deletion evidence while accepting legacy evidence without the additive Windows volume GUID. */
+/** Compare deletion evidence while accepting additive Windows provenance fields. */
 export function sameTaskArtifactOwnerDeletionEvidence(
 	left: TaskArtifactOwnerDeletionEvidence,
 	right: TaskArtifactOwnerDeletionEvidence,
 ): boolean {
 	if (util.isDeepStrictEqual(left, right)) return true;
-	if ((left.volumeGuid === undefined) === (right.volumeGuid === undefined)) return false;
-	const { volumeGuid: _leftVolumeGuid, ...leftFields } = left;
-	const { volumeGuid: _rightVolumeGuid, ...rightFields } = right;
-	return util.isDeepStrictEqual(leftFields, rightFields);
+	if (left.volumeGuid !== undefined && right.volumeGuid !== undefined && left.volumeGuid !== right.volumeGuid)
+		return false;
+	if (left.treeSnapshot.entries.length === right.treeSnapshot.entries.length) {
+		for (let index = 0; index < left.treeSnapshot.entries.length; index++) {
+			const leftEntry = left.treeSnapshot.entries[index]!;
+			const rightEntry = right.treeSnapshot.entries[index]!;
+			if (
+				leftEntry.quarantineDev !== undefined &&
+				rightEntry.quarantineDev !== undefined &&
+				leftEntry.quarantineDev !== rightEntry.quarantineDev
+			)
+				return false;
+		}
+	}
+	const stripVolumeGuid = (left.volumeGuid === undefined) !== (right.volumeGuid === undefined);
+	const comparable = (value: TaskArtifactOwnerDeletionEvidence): Record<string, unknown> => {
+		const base: Record<string, unknown> = stripVolumeGuid
+			? (() => {
+					const { volumeGuid: _volumeGuid, ...rest } = value;
+					return rest;
+				})()
+			: { ...value };
+		return {
+			...base,
+			treeSnapshot: {
+				...value.treeSnapshot,
+				entries: value.treeSnapshot.entries.map(entry => {
+					const { quarantineDev: _quarantineDev, ...rest } = entry;
+					return rest;
+				}),
+			},
+		};
+	};
+	return util.isDeepStrictEqual(comparable(left), comparable(right));
 }
 
 /** Parse a persisted locator. Missing metadata returns undefined; malformed metadata fails closed. */

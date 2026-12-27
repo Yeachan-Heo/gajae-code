@@ -864,6 +864,7 @@ type NativeDirectoryTreeEntry = {
 	relativePath: string;
 	kind: string;
 	dev: string;
+	quarantineDev?: string;
 	ino: string;
 	nlink: string;
 	size: string;
