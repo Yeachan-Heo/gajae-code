@@ -24,7 +24,7 @@ export interface ArtifactTranscriptInventory {
 
 function observeId(value: string | number, inventory: ArtifactTranscriptInventory): void {
 	const id = Number(value);
-	if (!Number.isSafeInteger(id) || id < 0 || String(id) !== String(value)) throw new Error("invalid_artifact_id");
+	if (!Number.isSafeInteger(id) || id < 0) throw new Error("invalid_artifact_id");
 	inventory.mentionCount++;
 	inventory.highestMentionedId = Math.max(inventory.highestMentionedId ?? -1, id);
 }

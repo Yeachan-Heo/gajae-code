@@ -370,6 +370,16 @@ function isNotificationSettingsPath(path: string): boolean {
 	);
 }
 
+const LEGACY_FALLBACK_TAILS_SETTING_PATH = "legacyFallbackTails";
+
+function assertPublicSettingPathWritable(path: string): void {
+	if (path !== LEGACY_FALLBACK_TAILS_SETTING_PATH && !path.startsWith(`${LEGACY_FALLBACK_TAILS_SETTING_PATH}.`))
+		return;
+	throw new Error(
+		`Setting ${path} is internal to settings migration and cannot be modified through the public Settings API.`,
+	);
+}
+
 function isAtomicSettingsPath(path: string): boolean {
 	return (
 		typeof path === "string" &&
@@ -403,6 +413,7 @@ function stageAtomicSettingsPatches(patches: readonly SettingsAtomicPatch[]): Se
 		} catch {
 			throw new TypeError("Could not read settings atomic patch.");
 		}
+		if (typeof path === "string") assertPublicSettingPathWritable(path);
 		if (!isAtomicSettingsPath(path)) {
 			throw new Error(
 				typeof path === "string"
@@ -731,24 +742,186 @@ function legacyFallbackChains(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+function legacyFallbackTailsRecord(value: unknown): Record<string, string[]> {
+	const record = rawSettingsRecord(value);
+	if (!record) return {};
+	const tails: Record<string, string[]> = {};
+	for (const [role, entry] of Object.entries(record)) {
+		const selectors = selectorChain(entry);
+		if (selectors.length > 0) tails[role] = [...new Set(selectors)];
+	}
+	return tails;
+}
+
+function rawLegacyFallbackTailsEqual(raw: unknown, expected: Record<string, string[]>): boolean {
+	const rawRecord = rawSettingsRecord(raw);
+	const expectedKeys = Object.keys(expected);
+	if (!rawRecord) return expectedKeys.length === 0;
+	if (Object.keys(rawRecord).length !== expectedKeys.length) return false;
+	return expectedKeys.every(
+		role => Object.hasOwn(rawRecord, role) && util.isDeepStrictEqual(rawRecord[role], expected[role]),
+	);
+}
+
+function activeRoleDependsOnLegacyTail(
+	activeModelRoles: Readonly<Record<string, unknown>>,
+	...legacyTails: ReadonlyMap<string, readonly string[]>[]
+): boolean {
+	for (const tailsByRole of legacyTails) {
+		for (const [role, tails] of tailsByRole) {
+			if (tails.length === 0) continue;
+			const active = selectorChain(activeModelRoles[role]);
+			if (tails.some(tail => active.includes(tail))) return true;
+		}
+	}
+	return false;
+}
+
+function mergeLegacyTailSelectors(target: Map<string, string[]>, role: string, selectors: readonly string[]): void {
+	if (selectors.length === 0) return;
+	const existing = target.get(role) ?? [];
+	target.set(role, [...new Set([...existing, ...selectors])]);
+}
+
 // A project override can leave a global tail pending migration. A replacement
 // chain owns its entire value, even after that override disappears.
-function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch[]): void {
-	const roles = patches.find(patch => patch.path === "modelRoles");
-	if (roles?.op !== "set") return;
-	const tails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
+function reconcileLegacyRoleTails(
+	current: RawSettings,
+	patches: AtomicYamlPatch[],
+	projectModelRoles: Readonly<Record<string, unknown>>,
+	overrideModelRoles: Readonly<Record<string, unknown>>,
+	migratedLegacyTails: ReadonlyMap<string, readonly string[]>,
+): void {
+	const rolePatches = patches.filter(patch => patch.path === "modelRoles" || patch.path.startsWith("modelRoles."));
+	if (rolePatches.length === 0) return;
 	const before = rawSettingsRecord(current.modelRoles);
-	const after = rawSettingsRecord(roles.value);
-	if (!after) return;
-	const changed = Object.keys(tails).filter(name => !util.isDeepStrictEqual(before?.[name], after[name]));
-	if (!changed.length) return;
-	const remaining = { ...tails };
-	for (const name of changed) delete remaining[name];
-	patches.push(
-		Object.keys(remaining).length
-			? { path: "retry.fallbackChains", op: "set", value: remaining }
-			: { path: "retry.fallbackChains", op: "unset" },
+	let after: Record<string, unknown> = { ...(before ?? {}) };
+	for (const patch of rolePatches) {
+		if (patch.path === "modelRoles") {
+			after = patch.op === "set" ? { ...(rawSettingsRecord(patch.value) ?? {}) } : {};
+			continue;
+		}
+		const role = patch.path.slice("modelRoles.".length);
+		const next = { ...after };
+		if (patch.op === "set") {
+			Object.defineProperty(next, role, {
+				value: patch.value,
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
+		} else {
+			delete next[role];
+		}
+		after = next;
+	}
+	const changed = [...new Set([...Object.keys(before ?? {}), ...Object.keys(after)])].filter(
+		name => !util.isDeepStrictEqual(before?.[name], after[name]),
 	);
+	if (!changed.length) return;
+
+	const requestedPaths = new Set(patches.map(patch => patch.path));
+	const rawTails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
+	const persistedLegacyTails = legacyFallbackTailsRecord(getByPath(current, ["legacyFallbackTails"]));
+	const resultingActiveModelRoles: Record<string, unknown> = {
+		...after,
+		...projectModelRoles,
+		...overrideModelRoles,
+	};
+	const remainingRawTails = { ...rawTails };
+	const removedTails = new Map<string, string[]>();
+	let touchedLegacyTail = false;
+	let removedRawTail = false;
+	for (const role of changed) {
+		const hasRawTail = Object.hasOwn(rawTails, role);
+		const rawTailSelectors = selectorChain(rawTails[role]);
+		const trackedTails = migratedLegacyTails.get(role) ?? [];
+		const overrideRole = selectorChain(overrideModelRoles[role]);
+		const effectiveProjectRole = overrideRole.length > 0 ? overrideRole : selectorChain(projectModelRoles[role]);
+		// Project and runtime override chains are not persisted by Settings. Keep
+		// the raw global tail while it is the only durable source for an
+		// effective non-global role chain.
+		const keepRawTail = hasRawTail && rawTailSelectors.some(selector => effectiveProjectRole.includes(selector));
+		if (hasRawTail || trackedTails.length > 0) touchedLegacyTail = true;
+		if (hasRawTail && !keepRawTail) removedRawTail = true;
+		mergeLegacyTailSelectors(removedTails, role, rawTailSelectors);
+		mergeLegacyTailSelectors(removedTails, role, trackedTails);
+		if (!keepRawTail) delete remainingRawTails[role];
+	}
+	if (!touchedLegacyTail) return;
+
+	const retry = rawSettingsRecord(getByPath(current, ["retry"])) ?? {};
+	const retryKeys = Object.keys(retry);
+	const hasPolicy = getByPath(current, ["retry", "fallbackRevertPolicy"]) !== undefined;
+	const policyTails = new Map<string, string[]>();
+	for (const [role, selectors] of Object.entries(persistedLegacyTails))
+		mergeLegacyTailSelectors(policyTails, role, selectors);
+	for (const [role, selectors] of migratedLegacyTails) mergeLegacyTailSelectors(policyTails, role, selectors);
+	for (const [role, tail] of Object.entries(rawTails)) {
+		mergeLegacyTailSelectors(policyTails, role, selectorChain(tail));
+	}
+	for (const [role, selectors] of removedTails) mergeLegacyTailSelectors(policyTails, role, selectors);
+	const hasActiveDefaultFallback = new Set(selectorChain(resultingActiveModelRoles.default)).size > 1;
+	const preservePolicy =
+		hasPolicy && (activeRoleDependsOnLegacyTail(resultingActiveModelRoles, policyTails) || hasActiveDefaultFallback);
+	const clearPolicy = hasPolicy && !preservePolicy;
+	const requestedRetryPaths = [...requestedPaths].filter(path => path === "retry" || path.startsWith("retry."));
+	const pushCleanupPatch = (patch: AtomicYamlPatch): void => {
+		if (requestedPaths.has(patch.path)) return;
+		patches.push(patch);
+	};
+	const syncLegacyTailMarker = (keep: boolean): void => {
+		const next: Record<string, string[]> = {};
+		if (keep) {
+			const provenance = new Map<string, string[]>();
+			for (const [role, selectors] of Object.entries(persistedLegacyTails)) {
+				mergeLegacyTailSelectors(provenance, role, selectors);
+			}
+			for (const [role, selectors] of migratedLegacyTails) mergeLegacyTailSelectors(provenance, role, selectors);
+			for (const [role, tail] of Object.entries(rawTails)) {
+				mergeLegacyTailSelectors(provenance, role, selectorChain(tail));
+			}
+			for (const [role, selectors] of provenance) {
+				const active = selectorChain(resultingActiveModelRoles[role]);
+				const activeTails = selectors.filter(selector => active.includes(selector));
+				if (activeTails.length > 0) next[role] = activeTails;
+			}
+		}
+		const rawMarker = getByPath(current, ["legacyFallbackTails"]);
+		if (Object.keys(next).length === 0) {
+			if (rawMarker !== undefined) pushCleanupPatch({ path: "legacyFallbackTails", op: "unset" });
+			return;
+		}
+		if (!rawLegacyFallbackTailsEqual(rawMarker, next)) {
+			pushCleanupPatch({ path: "legacyFallbackTails", op: "set", value: next });
+		}
+	};
+
+	if (Object.keys(remainingRawTails).length > 0) {
+		if (removedRawTail && !requestedPaths.has("retry.fallbackChains")) {
+			patches.push({ path: "retry.fallbackChains", op: "set", value: remainingRawTails });
+		}
+		syncLegacyTailMarker(hasPolicy);
+		return;
+	}
+
+	// The last legacy tail is gone, so retry.fallbackChains has no remaining
+	// owner. Drop retry.fallbackRevertPolicy too unless a resulting effective role
+	// chain still depends on a migrated tail. Tracked migrated tails cover the
+	// startup migration that already removed persisted retry.fallbackChains.
+	const canUnsetRetryParent =
+		retryKeys.length > 0 &&
+		retryKeys.every(key => key === "fallbackChains" || key === "fallbackRevertPolicy") &&
+		(!hasPolicy || clearPolicy) &&
+		requestedRetryPaths.length === 0;
+	if (canUnsetRetryParent) {
+		patches.push({ path: "retry", op: "unset" });
+		syncLegacyTailMarker(hasPolicy && preservePolicy);
+		return;
+	}
+	if (removedRawTail) pushCleanupPatch({ path: "retry.fallbackChains", op: "unset" });
+	if (clearPolicy) pushCleanupPatch({ path: "retry.fallbackRevertPolicy", op: "unset" });
+	syncLegacyTailMarker(hasPolicy && preservePolicy);
 }
 
 function hasOwnModelRole(source: RawSettings, role: string): boolean {
@@ -862,6 +1035,43 @@ function applySettingsPatch(raw: RawSettings, patch: SettingsPatch): void {
 	setByPath(raw, patch.path.split("."), patch.value);
 }
 
+/** Build requested patches for reconciling ordinary (queued) role writes. */
+function ordinaryRoleReconcilePatches(
+	current: RawSettings,
+	captured: readonly SettingsPatch[],
+): AtomicYamlPatch[] | undefined {
+	const hasUserRoleChange = captured.some(
+		patch =>
+			!patch.legacyFallbackMigration &&
+			(patch.modelRole !== undefined || patch.path === "modelRoles" || patch.path.startsWith("modelRoles.")),
+	);
+	if (!hasUserRoleChange) return undefined;
+	const after = structuredClone(current);
+	for (const patch of captured) {
+		if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+		applySettingsPatch(after, { ...patch, value: structuredClone(patch.value) });
+	}
+	const requested: AtomicYamlPatch[] = [];
+	const afterModelRoles = getByPath(after, ["modelRoles"]);
+	requested.push(
+		afterModelRoles === undefined
+			? { path: "modelRoles", op: "unset" }
+			: { path: "modelRoles", op: "set", value: afterModelRoles },
+	);
+	for (const patch of captured) {
+		if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+		if (patch.legacyFallbackMigration) continue;
+		if (patch.modelRole !== undefined || patch.path === "modelRoles" || patch.path.startsWith("modelRoles."))
+			continue;
+		requested.push(
+			patch.value === undefined
+				? { path: patch.path, op: "unset" }
+				: { path: patch.path, op: "set", value: structuredClone(patch.value) },
+		);
+	}
+	return requested;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Settings Class
 // ═══════════════════════════════════════════════════════════════════════════
@@ -918,6 +1128,8 @@ export class Settings implements NotificationSettingsReader {
 	/** Legacy fallback migration warnings emitted once per settings instance. */
 	#legacyFallbackMigrationWarnings = 0;
 	#legacyFallbackMigrationGlobalFingerprint: string | undefined;
+	/** Legacy fallback tails folded into migrated role chains for this instance. */
+	#migratedLegacyTails = new Map<string, string[]>();
 	/** Legacy custom-image migration error emitted once per settings instance. */
 	#legacyCustomImageProviderDiagnosticLogged = false;
 
@@ -956,6 +1168,7 @@ export class Settings implements NotificationSettingsReader {
 
 		if (options.overrides) {
 			for (const [key, value] of Object.entries(options.overrides)) {
+				assertPublicSettingPathWritable(key);
 				if (isNotificationSettingsPath(key)) throw new NotificationSettingsOverrideError(key as SettingPath);
 				setByPath(this.#overrides, key.split("."), structuredClone(value));
 			}
@@ -1053,6 +1266,7 @@ export class Settings implements NotificationSettingsReader {
 	): Settings {
 		const instance = new Settings({ inMemory: true, overrides: options.overrides });
 		for (const [key, value] of Object.entries(globalSettings)) {
+			assertPublicSettingPathWritable(key);
 			setByPath(instance.#global, key.split("."), structuredClone(value));
 		}
 		normalizeSessionDirectoryMigration(instance.#global);
@@ -1629,6 +1843,7 @@ export class Settings implements NotificationSettingsReader {
 	 * returning, so later durable batches cannot overtake this mutation.
 	 */
 	set<P extends SettingPath>(path: P, value: SettingValue<P> | undefined): void {
+		assertPublicSettingPathWritable(path);
 		if (value === undefined) {
 			this.unset(path);
 			return;
@@ -1749,6 +1964,7 @@ export class Settings implements NotificationSettingsReader {
 	 * `undefined` value. Defaults/project settings become visible immediately.
 	 */
 	unset<P extends SettingPath>(path: P): void {
+		assertPublicSettingPathWritable(path);
 		this.#assertDurableConfigWritable();
 		const prev = this.get(path);
 		const previousGlobalValue = getByPath(this.#global, path.split("."));
@@ -2037,7 +2253,13 @@ export class Settings implements NotificationSettingsReader {
 				)
 					throw changedWhilePreparing();
 				const durablePatches: AtomicYamlPatch[] = this.#appendRoleWriteGenerationPatches(current, patches);
-				reconcileLegacyRoleTails(current, durablePatches);
+				reconcileLegacyRoleTails(
+					current,
+					durablePatches,
+					shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"])),
+					shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"])),
+					this.#migratedLegacyTails,
+				);
 				assertNonOverlappingAtomicYamlPatches(durablePatches);
 				revisions = this.#reserveDurableBatch(durablePatches);
 				return durablePatches;
@@ -2091,6 +2313,7 @@ export class Settings implements NotificationSettingsReader {
 		value: SettingValue<P>;
 		entryRevisions: ReadonlyMap<string, symbol>;
 	} {
+		assertPublicSettingPathWritable(path);
 		if (isNotificationSettingsPath(path)) throw new NotificationSettingsOverrideError(path);
 		const previous = this.get(path);
 		const clonedValue = structuredClone(value);
@@ -2181,6 +2404,7 @@ export class Settings implements NotificationSettingsReader {
 	 * Clear a runtime override.
 	 */
 	clearOverride(path: SettingPath, options?: { preserveReplacement?: boolean }): void {
+		assertPublicSettingPathWritable(path);
 		const previous = this.get(path);
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
@@ -2979,7 +3203,27 @@ export class Settings implements NotificationSettingsReader {
 			...Object.keys(projectChains),
 			...Object.keys(overrideChains),
 		]);
+		const storedLegacyTailsRaw = getByPath(this.#global, ["legacyFallbackTails"]);
+		const storedLegacyTails = legacyFallbackTailsRecord(storedLegacyTailsRaw);
+		const persistedGlobalRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
+		const persistedProjectRoles = shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"]));
+		const persistedOverrideRoles = shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"]));
+		const restoredLegacyTails = new Map<string, string[]>();
+		for (const [role, tails] of Object.entries(storedLegacyTails)) {
+			const candidates = new Set([
+				...selectorChain(persistedGlobalRoles[role]),
+				...selectorChain(persistedProjectRoles[role]),
+				...selectorChain(persistedOverrideRoles[role]),
+				...selectorChain(globalChains[role]),
+				...selectorChain(projectChains[role]),
+				...selectorChain(overrideChains[role]),
+			]);
+			const activeTails = tails.filter(selector => candidates.has(selector));
+			if (activeTails.length > 0) restoredLegacyTails.set(role, activeTails);
+		}
+		this.#rememberMigratedLegacyTails(restoredLegacyTails);
 		const retainedGlobalChains: Record<string, unknown> = {};
+		const migratedTails = new Map<string, string[]>();
 		const effectiveRoles = shallowModelSelectorRecord(getByPath(this.#merged, ["modelRoles"]));
 		for (const role of roles) {
 			const source = Object.hasOwn(overrideChains, role)
@@ -3010,6 +3254,7 @@ export class Settings implements NotificationSettingsReader {
 						: this.#global;
 			const targetRoles = shallowModelSelectorRecord(getByPath(target, ["modelRoles"]));
 			setByPath(target, ["modelRoles"], { ...targetRoles, [role]: chain });
+			migratedTails.set(role, tail);
 			if (target === this.#global) {
 				this.#recordLegacyFallbackMigrationPatch("modelRoles", getByPath(this.#global, ["modelRoles"]));
 			}
@@ -3021,9 +3266,33 @@ export class Settings implements NotificationSettingsReader {
 				);
 			}
 		}
+		const retainedGlobalChainRoles = Object.keys(retainedGlobalChains);
+		const hadGlobalPolicy = getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined;
+		if (storedLegacyTailsRaw === undefined && hadGlobalPolicy && retainedGlobalChainRoles.length > 0) {
+			// A base-version partial migration folded a global legacy tail into a
+			// multi-selector global role without persisted provenance while
+			// retaining raw tails for project/override-owned roles. Recover those
+			// folded tails so replacing the folded role can still retire the
+			// policy preserved alongside the retained chains.
+			const globalRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
+			for (const [role, value] of Object.entries(globalRoles)) {
+				if (roles.has(role)) continue;
+				if (hasOwnModelRole(this.#project, role) || hasOwnModelRole(this.#overrides, role)) continue;
+				const chain = selectorChain(value);
+				if (chain.length < 2) continue;
+				mergeLegacyTailSelectors(migratedTails, role, chain.slice(1));
+			}
+		}
+		this.#rememberMigratedLegacyTails(migratedTails);
+		this.#rebuildMerged();
+		const activeModelRoles = shallowModelSelectorRecord(getByPath(this.#merged, ["modelRoles"]));
+		const hadStoredLegacyTails = Object.keys(storedLegacyTails).length > 0;
+		const shouldRetirePolicy =
+			(roles.size > 0 || hadStoredLegacyTails) &&
+			!activeRoleDependsOnLegacyTail(activeModelRoles, this.#migratedLegacyTails);
 		for (const source of [this.#project, this.#overrides]) {
 			deleteByPath(source, ["retry", "fallbackChains"]);
-			deleteByPath(source, ["retry", "fallbackRevertPolicy"]);
+			if (shouldRetirePolicy) deleteByPath(source, ["retry", "fallbackRevertPolicy"]);
 		}
 		if (Object.keys(retainedGlobalChains).length > 0) {
 			setByPath(this.#global, ["retry", "fallbackChains"], retainedGlobalChains);
@@ -3033,6 +3302,7 @@ export class Settings implements NotificationSettingsReader {
 			this.#recordLegacyFallbackMigrationPatch("retry.fallbackChains", undefined);
 		}
 		if (
+			shouldRetirePolicy &&
 			Object.keys(retainedGlobalChains).length === 0 &&
 			getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined
 		) {
@@ -3047,7 +3317,43 @@ export class Settings implements NotificationSettingsReader {
 			delete this.#global.retry;
 			this.#recordLegacyFallbackMigrationPatch("retry", undefined);
 		}
+		// Persist only genuinely migrated legacy tails so a restart can still
+		// clear fallbackRevertPolicy when those tails are replaced without
+		// mistaking user-authored multi-selector chains for migration output.
+		const hasGlobalPolicy = getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined;
+		const nextLegacyTails: Record<string, string[]> = {};
+		if (hasGlobalPolicy) {
+			const provenance = new Map<string, string[]>();
+			for (const [role, selectors] of restoredLegacyTails) {
+				mergeLegacyTailSelectors(provenance, role, selectors);
+			}
+			for (const [role, selectors] of migratedTails) {
+				mergeLegacyTailSelectors(provenance, role, selectors);
+			}
+			for (const [role, selectors] of provenance) {
+				const active = selectorChain(activeModelRoles[role]);
+				const activeTails = selectors.filter(selector => active.includes(selector));
+				if (activeTails.length > 0) nextLegacyTails[role] = activeTails;
+			}
+		}
+		if (Object.keys(nextLegacyTails).length > 0) {
+			if (!rawLegacyFallbackTailsEqual(storedLegacyTailsRaw, nextLegacyTails)) {
+				setByPath(this.#global, ["legacyFallbackTails"], nextLegacyTails);
+				this.#recordLegacyFallbackMigrationPatch("legacyFallbackTails", nextLegacyTails);
+			}
+		} else if (storedLegacyTailsRaw !== undefined) {
+			deleteByPath(this.#global, ["legacyFallbackTails"]);
+			this.#recordLegacyFallbackMigrationPatch("legacyFallbackTails", undefined);
+		}
 		this.#rebuildMerged();
+	}
+
+	#rememberMigratedLegacyTails(tails: ReadonlyMap<string, readonly string[]>): void {
+		for (const [role, selectors] of tails) {
+			if (selectors.length === 0) continue;
+			const existing = this.#migratedLegacyTails.get(role) ?? [];
+			this.#migratedLegacyTails.set(role, [...new Set([...existing, ...selectors])]);
+		}
 	}
 
 	#recordLegacyFallbackMigrationPatch(path: string, value: unknown): void {
@@ -6988,6 +7294,19 @@ export class Settings implements NotificationSettingsReader {
 							}
 						}
 						this.#fenceNotificationValidationForExternalDurableDelta(current, captured);
+						const requestedRolePatches = ordinaryRoleReconcilePatches(current, captured);
+						let roleCleanupPatches: AtomicYamlPatch[] = [];
+						if (requestedRolePatches) {
+							const requestedCount = requestedRolePatches.length;
+							reconcileLegacyRoleTails(
+								current,
+								requestedRolePatches,
+								shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"])),
+								shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"])),
+								this.#migratedLegacyTails,
+							);
+							roleCleanupPatches = requestedRolePatches.slice(requestedCount);
+						}
 						durableBeforeWrite = structuredClone(current);
 						const roleWritePatchEntry = captured.find(
 							patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
@@ -7000,6 +7319,10 @@ export class Settings implements NotificationSettingsReader {
 							if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
 							applySettingsPatch(current, patch);
 						}
+						for (const patch of roleCleanupPatches) {
+							if (patch.op === "unset") deleteByPath(current, patch.path.split("."));
+							else setByPath(current, patch.path.split("."), structuredClone(patch.value));
+						}
 						if (hasRoleWritePatch && pendingRoleWriteRoles.length > 0) {
 							const rebased = buildDurableModelProfileRoleWritePatch(current, pendingRoleWriteRoles);
 							if (rebased?.op === "set") {
@@ -7010,7 +7333,7 @@ export class Settings implements NotificationSettingsReader {
 								);
 							}
 						}
-						return { shouldWrite: captured.length > 0 };
+						return { shouldWrite: captured.length > 0 || roleCleanupPatches.length > 0 };
 					},
 					shouldWrite: result => result.shouldWrite,
 					mutationPaths: () => captured.map(settingsPatchKey),

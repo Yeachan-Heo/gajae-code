@@ -14,6 +14,24 @@ const BACKTICK_QUOTED_KEY_CREDENTIAL = "`password`=`backtick-key horse battery s
 const ESCAPED_BACKTICK_QUOTED_KEY_CREDENTIAL = "\\`password\\`=\\`escaped-backtick-key horse battery staple\\`";
 const ORDINARY_SENTENCE = "The harbor ferry leaves at noon.";
 const QUOTED_SENTENCE = 'he said "hello" and walked on';
+const VIDEO_SOURCE_PATH = "/private/attachments/hidden-video.mp4";
+const VIDEO_SOURCE_IDENTITY = "2049:41001:987654:1700000000000000000:1700000000000000001";
+const MENTION_VIDEO_SOURCE_PATH = "/private/attachments/mentioned-video.mov";
+const MENTION_VIDEO_SOURCE_IDENTITY = "2049:41002:123456:1700000000000000002:1700000000000000003";
+const VIDEO_FRAME_URL = "data:image/jpeg;base64,VklERU8tRlJBTUUtREFUQQ==";
+const VIDEO_AUDIO_URL = "data:audio/wav;base64,VklERU8tQVVESU8tREFUQQ==";
+const RAW_VIDEO_FRAME_URL = "data:image/png;base64,UkFXLVZJREVPLUZSQU1F";
+const RAW_VIDEO_AUDIO_URL = "data:audio/mp4;base64,UkFXLVZJREVPLUFVRElP";
+const COMPACT_VIDEO_FRAME_URL = "data:image/jpeg;base64,Q09NUEFDVC1WSURFTy1GUkFNRQ==";
+const COMPACT_VIDEO_AUDIO_URL = "data:audio/wav;base64,Q09NUEFDVC1WSURFTy1BVURJTw==";
+const CODEX_PREVIEW_FRAME_URL = "data:image/jpeg;base64,Q09ERVgtUFJFVklFVy1GUkFNRQ==";
+const CODEX_PREVIEW_LAST_FRAME_URL = "data:image/jpeg;base64,Q09ERVgtUFJFVklFVy1MQVNU";
+const CODEX_MENTION_PREVIEW_FRAME_URL = "data:image/jpeg;base64,Q09ERVgtTUVOVElPTi1GUkFNRQ==";
+const CODEX_RESULT_FRAME_URL = "data:image/jpeg;base64,Q09ERVgtUkVTVUxULUZSQU1F";
+const CODEX_PREVIEW_FALLBACK = "Codex preview unavailable for this clip";
+const VISIBLE_IMAGE_DATA = "dmlzaWJsZS1pbWFnZS1kYXRh";
+const RAW_VISIBLE_IMAGE_URL = "data:image/png;base64,dmlzaWJsZS1yYXctaW1hZ2U=";
+const COMPACT_VISIBLE_IMAGE_URL = "data:image/png;base64,dmlzaWJsZS1jb21wYWN0LWltYWdl";
 
 function embeddedSessionText(html: string): string {
 	const match = html.match(/<script id="session-data" type="application\/json">([^<]+)<\/script>/);
@@ -26,6 +44,118 @@ function stateWith(systemPrompt: string, toolDescription: string): AgentState {
 		systemPrompt: [systemPrompt],
 		tools: [{ name: "echo", description: toolDescription }],
 	} as unknown as AgentState;
+}
+
+type ExportedSessionEntry = {
+	type?: string;
+	summary?: string;
+	preserveData?: { openaiRemoteCompaction?: { replacementHistory?: Array<Record<string, unknown>> } };
+	message?: {
+		role?: string;
+		toolCallId?: string;
+		content?: unknown;
+		videoReferences?: Array<Record<string, unknown>>;
+		files?: Array<{
+			path?: string;
+			content?: string;
+			video?: Record<string, unknown>;
+			image?: Record<string, unknown>;
+		}>;
+		providerMetadata?: {
+			type?: string;
+			execution?: string;
+			codex?: boolean;
+			output?: Record<string, unknown>;
+		};
+		providerPayload?: { type?: string; items?: Array<Record<string, unknown>> };
+		details?: Record<string, unknown>;
+	};
+};
+
+function expectVideoExportRedacted(embedded: string): void {
+	for (const secret of [
+		VIDEO_SOURCE_PATH,
+		VIDEO_SOURCE_IDENTITY,
+		MENTION_VIDEO_SOURCE_PATH,
+		MENTION_VIDEO_SOURCE_IDENTITY,
+		VIDEO_FRAME_URL,
+		VIDEO_AUDIO_URL,
+		RAW_VIDEO_FRAME_URL,
+		RAW_VIDEO_AUDIO_URL,
+		COMPACT_VIDEO_FRAME_URL,
+		COMPACT_VIDEO_AUDIO_URL,
+		CODEX_PREVIEW_FRAME_URL,
+		CODEX_PREVIEW_LAST_FRAME_URL,
+		CODEX_MENTION_PREVIEW_FRAME_URL,
+		CODEX_RESULT_FRAME_URL,
+		CODEX_PREVIEW_FALLBACK,
+	]) {
+		expect(embedded).not.toContain(secret);
+	}
+	const parsed = JSON.parse(embedded) as { entries: ExportedSessionEntry[] };
+	const entries = parsed.entries;
+	const user = entries.find(entry => entry.message?.role === "user")?.message;
+	if (!user) throw new Error("Expected exported user message");
+	expect(user.videoReferences).toEqual([
+		{ type: "video", videoId: "video-1", mimeType: "video/mp4" },
+		{ type: "video", videoId: "video-2", mimeType: "video/mp4" },
+	]);
+	const reference = user.videoReferences?.[0];
+	if (!reference) throw new Error("Expected exported video reference");
+	for (const video of user.videoReferences ?? []) {
+		expect(Object.hasOwn(video, "sourcePath")).toBe(false);
+		expect(Object.hasOwn(video, "sourceIdentity")).toBe(false);
+		expect(Object.hasOwn(video, "codexPreview")).toBe(false);
+	}
+	expect(user.content).toContainEqual({ type: "image", data: VISIBLE_IMAGE_DATA, mimeType: "image/png" });
+	expect(user.content).toContainEqual({ type: "text", text: "describe the video" });
+	const rawItems = user.providerPayload?.items ?? [];
+	expect(rawItems.some(item => item.type === "video_read_call_output")).toBe(false);
+	expect(rawItems).toContainEqual({ type: "input_image", image_url: RAW_VISIBLE_IMAGE_URL });
+
+	const mention = entries.find(entry => entry.message?.role === "fileMention")?.message;
+	if (!mention) throw new Error("Expected exported file mention");
+	expect(mention.files?.[0]).toMatchObject({ path: "notes.txt", content: "visible notes" });
+	const mentionVideo = mention.files?.[1]?.video;
+	expect(mentionVideo).toEqual({
+		type: "video",
+		videoId: "video-mention",
+		mimeType: "video/quicktime",
+	});
+	if (!mentionVideo) throw new Error("Expected exported mentioned video");
+	expect(Object.hasOwn(mentionVideo, "sourcePath")).toBe(false);
+	expect(Object.hasOwn(mentionVideo, "sourceIdentity")).toBe(false);
+	expect(Object.hasOwn(mentionVideo, "codexPreview")).toBe(false);
+	expect(mention.files?.[2]?.image).toEqual({ type: "image", data: VISIBLE_IMAGE_DATA, mimeType: "image/png" });
+
+	const toolResult = entries.find(
+		entry => entry.message?.role === "toolResult" && entry.message.toolCallId === "call-video",
+	)?.message;
+	if (!toolResult) throw new Error("Expected exported tool result");
+	expect(toolResult.content).toEqual([{ type: "text", text: "2 frames + audio slice" }]);
+	expect(toolResult.details).toEqual({ action: "read", videoId: "video-1", frameCount: 2, hasAudio: true });
+	expect(toolResult.providerMetadata).toEqual({ type: "video_read", execution: "client", output: {} });
+
+	const codexToolResult = entries.find(
+		entry => entry.message?.role === "toolResult" && entry.message.toolCallId === "call-codex-video",
+	)?.message;
+	if (!codexToolResult) throw new Error("Expected exported codex tool result");
+	expect(codexToolResult.content).toEqual([{ type: "text", text: "1 frame" }]);
+	expect(codexToolResult.details).toEqual({
+		action: "read",
+		videoId: "video-mention",
+		frameCount: 1,
+		hasAudio: false,
+	});
+	expect(codexToolResult.providerMetadata?.type).toBe("video_read");
+	expect(codexToolResult.providerMetadata?.execution).toBe("client");
+	expect(codexToolResult.providerMetadata?.output).toEqual({});
+
+	const compaction = entries.find(entry => entry.type === "compaction");
+	expect(compaction?.summary).toBe("visible compaction summary");
+	expect(compaction?.preserveData?.openaiRemoteCompaction?.replacementHistory).toEqual([
+		{ type: "input_image", image_url: COMPACT_VISIBLE_IMAGE_URL },
+	]);
 }
 
 describe("session HTML export embed", () => {
@@ -967,6 +1097,178 @@ describe("session HTML export embed", () => {
 				header?: Record<string, unknown>;
 			};
 			expect(JSON.stringify(parsed.header)).toContain(protoField);
+		} finally {
+			await session?.close();
+			await fs.rm(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	it("omits hidden video paths, identities, media and raw video outputs from both exports without mutating the session", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-html-export-video-"));
+		let session: SessionManager | undefined;
+		try {
+			session = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+			const anchorId = session.appendMessage({
+				role: "user",
+				content: [
+					{ type: "text", text: "describe the video" },
+					{ type: "image", data: VISIBLE_IMAGE_DATA, mimeType: "image/png" },
+				],
+				videoReferences: [
+					{
+						type: "video",
+						videoId: "video-1",
+						mimeType: "video/mp4",
+						sourcePath: VIDEO_SOURCE_PATH,
+						sourceIdentity: VIDEO_SOURCE_IDENTITY,
+						codexPreview: {
+							durationSeconds: 12.5,
+							width: 1280,
+							height: 720,
+							frames: [
+								{ timestamp_seconds: 0, image_url: CODEX_PREVIEW_FRAME_URL },
+								{ timestamp_seconds: 5, image_url: CODEX_PREVIEW_LAST_FRAME_URL },
+							],
+						},
+					},
+					{
+						type: "video",
+						videoId: "video-2",
+						mimeType: "video/mp4",
+						sourcePath: MENTION_VIDEO_SOURCE_PATH,
+						sourceIdentity: MENTION_VIDEO_SOURCE_IDENTITY,
+						codexPreview: CODEX_PREVIEW_FALLBACK,
+					},
+				],
+				providerPayload: {
+					type: "openaiResponsesHistory",
+					provider: "openai",
+					items: [
+						{ type: "input_image", image_url: RAW_VISIBLE_IMAGE_URL },
+						{
+							type: "video_read_call_output",
+							call_id: "call-video",
+							execution: "client",
+							status: "completed",
+							output: {
+								frames: [{ timestamp_seconds: 0, image_url: RAW_VIDEO_FRAME_URL }],
+								audio: { start_seconds: 0, audio_url: RAW_VIDEO_AUDIO_URL },
+							},
+						},
+					],
+				},
+				timestamp: 1,
+			});
+			session.appendMessage({
+				role: "fileMention",
+				files: [
+					{ path: "notes.txt", content: "visible notes" },
+					{
+						path: "clip.mp4",
+						content: "(video, video/mp4, 1 MB)",
+						video: {
+							type: "video",
+							videoId: "video-mention",
+							mimeType: "video/quicktime",
+							sourcePath: MENTION_VIDEO_SOURCE_PATH,
+							sourceIdentity: MENTION_VIDEO_SOURCE_IDENTITY,
+							codexPreview: {
+								durationSeconds: 4.25,
+								width: 640,
+								height: 360,
+								frames: [{ timestamp_seconds: 2, image_url: CODEX_MENTION_PREVIEW_FRAME_URL }],
+							},
+						},
+					},
+					{
+						path: "diagram.png",
+						content: "(image)",
+						image: { type: "image", data: VISIBLE_IMAGE_DATA, mimeType: "image/png" },
+					},
+				],
+				timestamp: 2,
+			});
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-video",
+				toolName: "video_read",
+				content: [{ type: "text", text: "2 frames + audio slice" }],
+				details: { action: "read", videoId: "video-1", frameCount: 2, hasAudio: true },
+				providerMetadata: {
+					type: "video_read",
+					execution: "client",
+					output: {
+						frames: [
+							{ timestamp_seconds: 0, image_url: VIDEO_FRAME_URL },
+							{ timestamp_seconds: 1, image_url: VIDEO_FRAME_URL },
+						],
+						audio: { start_seconds: 0, audio_url: VIDEO_AUDIO_URL },
+					},
+				},
+				isError: false,
+				timestamp: 3,
+			});
+			session.appendMessage({
+				role: "toolResult",
+				toolCallId: "call-codex-video",
+				toolName: "video_read",
+				content: [{ type: "text", text: "1 frame" }],
+				details: { action: "read", videoId: "video-mention", frameCount: 1, hasAudio: false },
+				providerMetadata: {
+					type: "video_read",
+					execution: "client",
+					codex: true,
+					output: {
+						frames: [{ timestamp_seconds: 0, image_url: CODEX_RESULT_FRAME_URL }],
+					},
+				},
+				isError: false,
+				timestamp: 4,
+			});
+			session.appendCompaction("visible compaction summary", "visible short", anchorId, 42, undefined, undefined, {
+				openaiRemoteCompaction: {
+					provider: "openai",
+					replacementHistory: [
+						{
+							type: "video_read_call_output",
+							call_id: "call-compacted",
+							execution: "client",
+							status: "completed",
+							output: {
+								frames: [{ timestamp_seconds: 0, image_url: COMPACT_VIDEO_FRAME_URL }],
+								audio: { start_seconds: 0, audio_url: COMPACT_VIDEO_AUDIO_URL },
+							},
+						},
+						{ type: "input_image", image_url: COMPACT_VISIBLE_IMAGE_URL },
+					],
+				},
+			});
+			const entriesBefore = JSON.stringify(session.getEntries());
+			expect(entriesBefore).toContain(VIDEO_SOURCE_PATH);
+			expect(entriesBefore).toContain(VIDEO_FRAME_URL);
+			expect(entriesBefore).toContain(CODEX_PREVIEW_FRAME_URL);
+			expect(entriesBefore).toContain(CODEX_PREVIEW_FALLBACK);
+			expect(entriesBefore).toContain(CODEX_RESULT_FRAME_URL);
+
+			const sessionOutput = path.join(tempDir, "session-export.html");
+			await exportSessionToHtml(session, undefined, { outputPath: sessionOutput });
+			expect(JSON.stringify(session.getEntries())).toBe(entriesBefore);
+			expectVideoExportRedacted(embeddedSessionText(await Bun.file(sessionOutput).text()));
+
+			await session.ensureOnDisk();
+			await session.flush();
+			const sessionFile = session.getSessionFile();
+			if (!sessionFile) throw new Error("session file missing");
+			const sourceBefore = await Bun.file(sessionFile).text();
+			await session.close();
+			session = undefined;
+			expect(sourceBefore).toContain(VIDEO_SOURCE_PATH);
+			expect(sourceBefore).toContain("video_read_call_output");
+
+			const fileOutput = path.join(tempDir, "file-export.html");
+			await exportFromFile(sessionFile, { outputPath: fileOutput });
+			expect(await Bun.file(sessionFile).text()).toBe(sourceBefore);
+			expectVideoExportRedacted(embeddedSessionText(await Bun.file(fileOutput).text()));
 		} finally {
 			await session?.close();
 			await fs.rm(tempDir, { recursive: true, force: true });
