@@ -2752,33 +2752,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 		}
-		if (options.credentialSelector?.provider) {
-			applyCredentialSelector(
-				credentialSessionId,
-				options.credentialSelector.provider,
-				options.credentialSelector.selector,
-			);
-		} else if (startupPinSelectsOAuth && startupPinTarget) {
-			// An unqualified OAuth pin takes the explicit model's provider. Install it
-			// before any startup discovery below so no other account answers first.
-			applyCredentialSelector(credentialSessionId, startupPinTarget.provider, startupPinTarget.selector);
-		}
-		if (options.embeddedModelSelectors && options.credentialSelector) {
-			// Never discover through a runtime account while an unqualified pin is still unresolved.
-			const provider =
-				options.credentialSelector.provider ??
-				options.model?.provider ??
-				(startupPinSelectsOAuth ? startupPinTarget?.provider : undefined);
-			if (provider) {
-				const selectors = options.embeddedModelSelectors.filter(
-					selector => parseModelString(selector)?.provider.toLowerCase() === provider.toLowerCase(),
-				);
-				try {
-					await refreshMissingQualifiedModelProviders(selectors, modelRegistry, credentialSessionId);
-				} catch {
-					// Resolution below remains authoritative; never retry through a different account.
-					logger.debug("Pinned workspace model discovery failed", { provider: sanitizeProviderForLog(provider) });
-				}
+		// Replay may have overwritten the explicit selection, including an unqualified
+		// pin whose provider comes from a concrete model. Restore it before discovery.
+		const pinProvider =
+			options.credentialSelector?.provider ??
+			options.model?.provider ??
+			(startupPinSelectsOAuth ? startupPinTarget?.provider : undefined);
+		if (options.credentialSelector && pinProvider)
+			applyCredentialSelector(credentialSessionId, pinProvider, options.credentialSelector.selector);
+		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
+			await modelRegistry.refresh("offline", credentialSessionId);
+			// Do not ask another provider to interpret an unresolved explicit selector.
+			const selectors = options.credentialSelector
+				? options.embeddedModelSelectors.filter(
+						selector => parseModelString(selector)?.provider.toLowerCase() === pinProvider?.toLowerCase(),
+					)
+				: options.embeddedModelSelectors;
+			try {
+				await refreshMissingQualifiedModelProviders(selectors, modelRegistry, credentialSessionId);
+			} catch {
+				// Resolution below remains authoritative; never retry through a different account.
+				logger.debug("Workspace model discovery failed");
 			}
 		}
 		if (!options.modelRegistry && !attemptedStartupCacheAdmission) {

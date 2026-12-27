@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { getBundledModel } from "@gajae-code/ai";
 import { FileLockAcquireStatus, FileLockProbeState, probeFileLock, tryAcquireFileLock } from "@gajae-code/natives";
 import { getTerminalSessionsDir, resetAgentDirFromEnvironment, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -990,7 +991,7 @@ test("confined file-backed sessions disable project selectors and provider disco
 	expect(error).toBe(stopped);
 	expect(sessionConfined).toBe(true);
 	expect(modelRoles ?? {}).toEqual({});
-	expect(refreshSpy.mock.calls).toEqual([["offline"]]);
+	expect(refreshSpy).not.toHaveBeenCalled();
 	expect(refreshProviderSpy).not.toHaveBeenCalled();
 });
 
@@ -1102,7 +1103,7 @@ test("settings-load failure closes an already-open supplied manager and keeps cl
 	expect(closeCalls()).toBe(2);
 });
 
-test("embedded discovery uses only the explicit account and releases its scope even when selection fails", async () => {
+async function embeddedAccountWorkspace() {
 	const { root, agentDir, cwd } = await workspace();
 	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
 	await Bun.write(
@@ -1121,7 +1122,9 @@ test("embedded discovery uses only the explicit account and releases its scope e
 			email: `${account}@example.test`,
 		})),
 	);
-	const [runtime, pinned] = (await authStorage.exportSnapshot()).credentials;
+	const accounts = (await authStorage.exportSnapshot()).credentials;
+	const runtime = accounts.find(row => row.credential.type === "oauth" && row.credential.email === "a@example.test");
+	const pinned = accounts.find(row => row.credential.type === "oauth" && row.credential.email === "b@example.test");
 	if (!runtime || !pinned) throw new Error("Expected two stored accounts");
 	authStorage.setRuntimeCredentialSelector("google", { kind: "id", value: String(runtime.id) });
 	const scope = "embedded-credential-scope";
@@ -1132,14 +1135,19 @@ test("embedded discovery uses only the explicit account and releases its scope e
 			rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
 		});
 	cleanups.push(async () => discovery.mockRestore());
-	const open = (id: number) =>
+	return { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery };
+}
+
+test("embedded discovery uses only the explicit account and releases its scope even when selection fails", async () => {
+	const { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery } = await embeddedAccountWorkspace();
+	const open = (id: number, credentialSessionId = scope) =>
 		createEmbeddedAgentSession({
 			cwd,
 			agentDir,
 			storage: { persist: false },
 			authStorage,
 			providerSessionId: "transport",
-			credentialSessionId: scope,
+			credentialSessionId,
 			credentialSelector: {
 				provider: "google",
 				selector: { kind: "id", value: String(id) },
@@ -1160,6 +1168,8 @@ test("embedded discovery uses only the explicit account and releases its scope e
 		});
 		expect(authStorage.getSelectedOAuthCredentialRowId("google", scope)).toBe(runtime.id);
 	};
+	await expect(open(pinned.id, ` ${scope} `)).rejects.toThrow(/credential scope/i);
+	await expect(open(pinned.id, "")).rejects.toThrow(/credential scope/i);
 	await expect(open(999999)).rejects.toThrow(/credential/i);
 	expect(rows).toEqual([]);
 	assertReleased();
@@ -1175,6 +1185,72 @@ test("embedded discovery uses only the explicit account and releases its scope e
 	assertReleased();
 });
 
+for (const inferProvider of [false, true]) {
+	const scenario = inferProvider
+		? "an explicit account inferred from the model overrides the saved pin before discovery"
+		: "a saved pin overrides the runtime account before embedded discovery";
+	test(scenario, async () => {
+		const { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery } = await embeddedAccountWorkspace();
+		const model = getBundledModel("google", "gemini-1.5-flash");
+		if (!model) throw new Error("Expected bundled Google model");
+		await Bun.write(
+			path.join(agentDir, "models.yml"),
+			JSON.stringify({
+				providers: {
+					google: {
+						baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+						api: "google-generative-ai",
+						discovery: { type: "openai-models-list" },
+					},
+				},
+			}),
+		);
+		// Configured providers can refresh OAuth even during an offline catalog reload.
+		const preflight: Array<number | undefined> = [];
+		const key = vi.spyOn(authStorage, "getApiKey").mockImplementation(async (provider, id) => {
+			if (provider === "google") preflight.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
+			return undefined;
+		});
+		cleanups.push(async () => key.mockRestore());
+		const manager = SessionManager.inMemory(cwd);
+		manager.appendMessage({ role: "user", content: "resume", timestamp: Date.now() });
+		manager.appendCustomEntry("auth-credential-pin", {
+			v: 1,
+			provider: "google",
+			scopeId: scope,
+			pin: { kind: "email", value: inferProvider ? "a@example.test" : "b@example.test" },
+		});
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { manager },
+			authStorage,
+			credentialSessionId: scope,
+			model: inferProvider ? model : undefined,
+			credentialSelector: inferProvider
+				? { selector: { kind: "id", value: String(pinned.id) }, raw: `id:${pinned.id}` }
+				: undefined,
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		try {
+			expect(discovery).toHaveBeenCalledWith("google", "online-if-uncached", scope);
+			expect(rows).toEqual([pinned.id]);
+			expect(preflight.length).toBeGreaterThan(0);
+			expect(new Set(preflight)).toEqual(new Set([pinned.id]));
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+		expect(authStorage.hasCredentialScopeLease(scope)).toBe(false);
+		expect(authStorage.getSelectedOAuthCredentialRowId("google", scope)).toBe(runtime.id);
+	});
+}
+
 test("workspace model selectors refresh only their provider in the session credential scope", async () => {
 	const { root, agentDir, cwd } = await workspace();
 	const target = "google/gemini-3.8-flash-tiered";
@@ -1182,33 +1258,35 @@ test("workspace model selectors refresh only their provider in the session crede
 	await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles: { default: target } }));
 	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 	cleanups.push(async () => authStorage.close());
-	const refreshSpy = vi.spyOn(ModelRegistry.prototype, "refresh").mockResolvedValue(undefined);
-	const refreshProviderSpy = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockResolvedValue(undefined);
-	cleanups.push(async () => {
-		refreshSpy.mockRestore();
-		refreshProviderSpy.mockRestore();
+	const leases: boolean[] = [];
+	const discovery = vi
+		.spyOn(ModelRegistry.prototype, "refreshProvider")
+		.mockImplementation(async (_, _strategy, id) => {
+			leases.push(id !== undefined && authStorage.hasCredentialScopeLease(id));
+		});
+	cleanups.push(async () => discovery.mockRestore());
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		storage: { persist: false },
+		authStorage,
+		systemPrompt: ["Trusted prompt"],
+		trustedPromptOnly: true,
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		slashCommands: [],
 	});
-	let credentialSessionId: string | undefined;
-	let modelRoles: unknown;
-	const error = await failureOf(
-		createEmbeddedAgentSession({
-			cwd,
-			agentDir,
-			storage: { persist: false },
-			authStorage,
-			createSession: async (options: CreateAgentSessionOptions) => {
-				credentialSessionId = options.sessionManager?.getSessionId();
-				modelRoles = options.settings?.get("modelRoles");
-				throw stopped;
-			},
-		}),
-	);
-	expect(error).toBe(stopped);
-	expect(modelRoles).toEqual({ default: target });
-	expect(credentialSessionId).toBeString();
-	expect(refreshSpy.mock.calls).toEqual([["offline"]]);
-	expect(refreshProviderSpy).toHaveBeenCalledTimes(1);
-	expect(refreshProviderSpy).toHaveBeenCalledWith("google", "online-if-uncached", credentialSessionId);
+	const scope = embedded.session.credentialSessionId;
+	try {
+		expect(scope).toBe(embedded.session.sessionId);
+		expect(discovery.mock.calls).toEqual([["google", "online-if-uncached", scope]]);
+		expect(leases).toEqual([true]);
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+	expect(authStorage.hasCredentialScopeLease(scope)).toBe(false);
 });
 
 test("releaseResources joins an in-flight extension initialization before releasing scoped settings", async () => {

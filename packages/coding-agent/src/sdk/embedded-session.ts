@@ -2,7 +2,6 @@ import * as path from "node:path";
 import { pathIdentityKey } from "@gajae-code/utils";
 import { releaseSettingsScope } from "../capability";
 import { ModelRegistry } from "../config/model-registry";
-import { refreshMissingQualifiedModelProviders } from "../config/model-resolver";
 import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { Settings } from "../config/settings";
 import { loadSlashCommands } from "../extensibility/slash-commands";
@@ -90,6 +89,10 @@ export async function createEmbeddedAgentSession(
 		// failure still closes the transferred writer.
 		const suppliedManager = "manager" in storage ? storage.manager : undefined;
 		if (suppliedManager) preflightManager = suppliedManager;
+		// AuthStorage trims lease keys, but credential lookups use the original ID.
+		const scope = sessionOptions.credentialSessionId ?? sessionOptions.providerSessionId;
+		if (scope !== undefined && (!scope || scope.trim() !== scope))
+			throw new Error("Embedded credential scope must be non-empty and have no surrounding whitespace");
 		// A confined root or transcript is model-writable, so its settings layer must not configure
 		// the host (task-isolation guidance, plugins, MCP); match createAgentSession's
 		// supplied-manager safeguard. File-backed confinement is persisted in the transcript header,
@@ -289,25 +292,16 @@ export async function createEmbeddedAgentSession(
 			registry = new ModelRegistry(authStorage, path.join(sessionOptions.agentDir, "models.yml"), settings, {
 				agentDir: sessionOptions.agentDir,
 			});
-			await registry.refresh("offline");
+			// Even offline discovery can refresh expired OAuth tokens. Load only static
+			// definitions until createAgentSession has established the credential scope.
+			await registry.refreshStatic();
 			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
-			const selectors = [
+			// Online discovery belongs to the factory after it has replayed the session's pins.
+			embeddedModelSelectors = [
 				...Object.values(profile?.modelMapping ?? {}),
 				...Object.values(settings.get("modelRoles") ?? {}),
 				...Object.values(settings.get("task.agentModelOverrides") ?? {}),
 			].flatMap(normalizeModelSelectorValue);
-			if (sessionOptions.credentialSelector) {
-				// Only the factory can bind the pin under its credential scope lease.
-				embeddedModelSelectors = selectors;
-			} else {
-				const credentialSessionId =
-					sessionOptions.credentialSessionId ?? sessionOptions.providerSessionId ?? manager.getSessionId();
-				try {
-					await refreshMissingQualifiedModelProviders(selectors, registry, credentialSessionId);
-				} catch {
-					/* Construction reports unresolved selectors. */
-				}
-			}
 		}
 		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
