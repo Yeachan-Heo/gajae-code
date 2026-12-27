@@ -898,6 +898,70 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(settled?.pendingDispatch).toBeUndefined();
 	});
 
+	it("restores a submit-ready lifecycle after an admitted preflight settles as a refusal", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			pendingDispatch: pendingIntent("client-ref-refused"),
+		});
+		const transport = new DurableHostTransport();
+		transport.records.set("client-ref-refused", {
+			status: "admitted",
+			commandId: "sdk-command-refused",
+			turnId: "turn-refused",
+		});
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			admissionReconcileMs: 20,
+		});
+		const info = await owner.start();
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("submitted");
+
+		transport.records.set("client-ref-refused", {
+			status: "failed",
+			commandId: "sdk-command-refused",
+			turnId: "turn-refused",
+			errorCode: "busy",
+			refusalNotAdmitted: true,
+		});
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("observing");
+		expect(state?.blockers).toEqual([]);
+
+		const retry = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry after refusal" },
+		})) as Record<string, unknown>;
+		expect(retry.ok).toBe(true);
+		expect(transport.sendCalls).toBe(1);
+	});
+
+	it("clears a dispatch intent when operate receives an explicit non-admission refusal", async () => {
+		const transport = new DurableHostTransport();
+		transport.nonAdmissionError = Object.assign(new Error("busy"), { admitted: false, code: "busy" });
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const operated = (await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "work", maxIterations: 1 },
+		})) as Record<string, unknown>;
+		expect(operated.ok).toBe(false);
+		const state = await readSessionState(root, SID);
+		expect(state?.pendingDispatch).toBeUndefined();
+		expect(state?.lifecycle).toBe("started");
+		expect(state?.blockers).toEqual([]);
+
+		const retry = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry after refusal" },
+		})) as Record<string, unknown>;
+		expect(retry.ok).toBe(true);
+	});
+
 	it("terminates a live owner after host execution but before ACK persistence and refuses duplicate dispatch", async () => {
 		const markerDir = await fs.mkdtemp(path.join(os.tmpdir(), "m"));
 		const fixture = path.join(import.meta.dir, "fixtures", "dispatch-crash-owner.ts");

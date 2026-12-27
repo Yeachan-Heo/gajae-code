@@ -648,7 +648,8 @@ export class RuntimeOwner {
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				delete current.pendingDispatch;
 				current.blockers = removeDispatchBlockers(current.blockers);
-				if (current.lifecycle === "blocked" && current.blockers.length === 0) current.lifecycle = "observing";
+				if (current.blockers.length === 0 && (current.lifecycle === "blocked" || current.lifecycle === "submitted"))
+					current.lifecycle = "observing";
 			});
 			return {
 				severity: "info",
@@ -1427,40 +1428,52 @@ export class RuntimeOwner {
 		timeoutMs: number,
 		onIntent?: (clientRef: string) => void,
 	): Promise<AcceptanceResult> {
-		return await singleFlightAccept(transport, prompt, timeoutMs, {
-			beforeDispatch: async ({ clientRef, promptDigest }) => {
-				await this.#withLifecycleMutation(async () => {
-					const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-					if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
-					if (this.#finalizationInProgress) throw new DispatchGateError(FINALIZE_IN_PROGRESS_REASON);
-					const fence = this.#recoveryFence(state);
-					if (fence) throw new DispatchGateError(fence);
-					if (isTerminal(state.lifecycle)) throw new DispatchGateError(`lifecycle-terminal:${state.lifecycle}`);
-					const now = this.#nowIso();
-					state.pendingDispatch = {
-						clientRef,
-						targetSessionId: this.#opts.sessionId,
-						promptDigest,
-						phase: "intent",
-						createdAt: now,
-						updatedAt: now,
-					};
-					state.schemaVersion = SESSION_SCHEMA_VERSION;
-					await this.#framePersistence.writeSessionState(this.#opts.root, state);
-				});
-				onIntent?.(clientRef);
-			},
-			onAcknowledged: async ({ clientRef, commandId, turnId }) => {
-				await this.#persistPendingDispatch(clientRef, (state, pending) => {
-					pending.phase = "acknowledged";
-					pending.commandId = commandId;
-					if (turnId !== undefined) pending.turnId = turnId;
-					pending.updatedAt = this.#nowIso();
-					if (state.lifecycle === "started" || state.lifecycle === "new") state.lifecycle = "submitted";
-				});
-				await this.#drainBufferedTerminalFrames(commandId);
-			},
-		});
+		let dispatchedClientRef: string | null = null;
+		try {
+			return await singleFlightAccept(transport, prompt, timeoutMs, {
+				beforeDispatch: async ({ clientRef, promptDigest }) => {
+					await this.#withLifecycleMutation(async () => {
+						const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+						if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+						if (this.#finalizationInProgress) throw new DispatchGateError(FINALIZE_IN_PROGRESS_REASON);
+						const fence = this.#recoveryFence(state);
+						if (fence) throw new DispatchGateError(fence);
+						if (isTerminal(state.lifecycle)) throw new DispatchGateError(`lifecycle-terminal:${state.lifecycle}`);
+						const now = this.#nowIso();
+						state.pendingDispatch = {
+							clientRef,
+							targetSessionId: this.#opts.sessionId,
+							promptDigest,
+							phase: "intent",
+							createdAt: now,
+							updatedAt: now,
+						};
+						state.schemaVersion = SESSION_SCHEMA_VERSION;
+						await this.#framePersistence.writeSessionState(this.#opts.root, state);
+					});
+					dispatchedClientRef = clientRef;
+					onIntent?.(clientRef);
+				},
+				onAcknowledged: async ({ clientRef, commandId, turnId }) => {
+					await this.#persistPendingDispatch(clientRef, (state, pending) => {
+						pending.phase = "acknowledged";
+						pending.commandId = commandId;
+						if (turnId !== undefined) pending.turnId = turnId;
+						pending.updatedAt = this.#nowIso();
+						if (state.lifecycle === "started" || state.lifecycle === "new") state.lifecycle = "submitted";
+					});
+					await this.#drainBufferedTerminalFrames(commandId);
+				},
+			});
+		} catch (error) {
+			if (dispatchedClientRef !== null && isExplicitNonAdmission(error)) {
+				const current = await readSessionState(this.#opts.root, this.#opts.sessionId).catch(() => null);
+				if (current?.pendingDispatch?.clientRef === dispatchedClientRef) {
+					await this.#clearDispatchIntent(dispatchedClientRef).catch(() => undefined);
+				}
+			}
+			throw error;
+		}
 	}
 
 	async #submit(input: Record<string, unknown>): Promise<PrimitiveResponse> {
@@ -1517,30 +1530,33 @@ export class RuntimeOwner {
 			});
 		} catch (error) {
 			const latest = await this.#loadState();
+			if (isExplicitNonAdmission(error) && captured.clientRef !== null) {
+				state =
+					latest.pendingDispatch?.clientRef === captured.clientRef
+						? await this.#clearDispatchIntent(captured.clientRef)
+						: latest;
+				const errorCode = errorCodeOf(error);
+				await this.#emit("warn", "prompt_not_accepted", {
+					reason: "prompt-not-admitted",
+					...(errorCode === undefined ? {} : { errorCode }),
+				});
+				return this.#response(
+					state,
+					{
+						accepted: false,
+						submitted: false,
+						reason: "prompt-not-admitted",
+						...(errorCode === undefined ? {} : { errorCode }),
+					},
+					false,
+					null,
+				);
+			}
 			if (
 				latest.pendingDispatch &&
 				captured.clientRef !== null &&
 				latest.pendingDispatch.clientRef === captured.clientRef
 			) {
-				if (isExplicitNonAdmission(error)) {
-					state = await this.#clearDispatchIntent(captured.clientRef);
-					const errorCode = errorCodeOf(error);
-					await this.#emit("warn", "prompt_not_accepted", {
-						reason: "prompt-not-admitted",
-						...(errorCode === undefined ? {} : { errorCode }),
-					});
-					return this.#response(
-						state,
-						{
-							accepted: false,
-							submitted: false,
-							reason: "prompt-not-admitted",
-							...(errorCode === undefined ? {} : { errorCode }),
-						},
-						false,
-						null,
-					);
-				}
 				await this.#markDispatchUnresolved(captured.clientRef);
 				state = await this.#loadState();
 				await this.#emit("critical", "dispatch_reconcile_unresolved", {
