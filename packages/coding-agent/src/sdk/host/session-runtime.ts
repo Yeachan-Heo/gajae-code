@@ -1070,7 +1070,13 @@ const EMPTY_PROMPT_FAILURE = { code: "prompt_failed", message: "Prompt submissio
  * classifier so a failed terminal can never be quarantined on reload.
  */
 function canonicalFailedOutcome(
-	failure?: { code?: unknown; message?: unknown; providerCode?: unknown; providerDiagnostic?: unknown },
+	failure?: {
+		code?: unknown;
+		message?: unknown;
+		providerCode?: unknown;
+		providerDiagnostic?: unknown;
+		admitted?: unknown;
+	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
 	evidence: PromptFailureEvidence = {},
 	providerCode?: string,
@@ -1079,7 +1085,7 @@ function canonicalFailedOutcome(
 	const deadline = provenance === "deadline" || failure?.code === "prompt_deadline_exceeded";
 	const known = typeof failure?.code === "string" ? failure.code : undefined;
 	const explicit = providerCode ?? (typeof failure?.providerCode === "string" ? failure.providerCode : undefined);
-	return failedPromptOutcome({
+	const outcome = failedPromptOutcome({
 		code: deadline ? "prompt_deadline_exceeded" : "prompt_failed",
 		provenance: deadline ? "deadline" : "agent_failed",
 		...(explicit !== undefined
@@ -1090,6 +1096,7 @@ function canonicalFailedOutcome(
 		evidence,
 		...providerDiagnosticField(providerDiagnostic ?? failure?.providerDiagnostic),
 	});
+	return failure?.admitted === false ? { ...outcome, admitted: false } : outcome;
 }
 
 function canonicalTerminalOutcome(
@@ -3535,7 +3542,7 @@ function createControlSurface(
 			});
 		};
 		const publishFailure = (error: unknown): void => {
-			const failure = sanitizePromptFailure(error);
+			const failure = sanitizePromptFailureRecord(error);
 			publishLifecycleFrame?.({
 				type: "agent_failed",
 				sessionId: ctx.sessionManager.getSessionId(),

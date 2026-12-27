@@ -15830,6 +15830,13 @@ test("SDK-only host preserves admitted:false on an accepted preflight cancellati
 			ok: true,
 			result: { status: "failed", error: { code: "busy", admitted: false } },
 		});
+		await waitFor(() => transport.broadcasts.some(frame => frame.kind === "agent_end"), "agent_end broadcast");
+		expect(transport.broadcasts.find(frame => frame.kind === "agent_failed")).toMatchObject({
+			payload: { error: { code: "busy", admitted: false } },
+		});
+		expect(transport.broadcasts.find(frame => frame.kind === "agent_end")).toMatchObject({
+			payload: { outcome: { kind: "failed", admitted: false } },
+		});
 		const durable = (await Bun.file(
 			reconciliationStorePath(path.join(cwd, "session.json"), transport.sessionId),
 		).json()) as ReconciliationStoreDocument;

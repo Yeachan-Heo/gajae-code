@@ -789,13 +789,21 @@ export class RuntimeOwner {
 				// agent_failed is a diagnostic; the invocation remains active until agent_end.
 				if (mapped.kind === "rpc_agent_completed") {
 					const failedOutcome = mapped.evidence.outcomeKind === "failed";
+					const refusedNotAdmitted = failedOutcome && mapped.evidence.outcomeAdmitted === false;
 					await this.#withLifecycleMutation(async () => {
 						const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
 						if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
 						delete current.pendingDispatch;
 						this.#admissionReconcileActive = false;
 						this.#clearAdmissionRetryTimer();
-						if (failedOutcome) {
+						if (failedOutcome && refusedNotAdmitted) {
+							current.blockers = removeDispatchBlockers(current.blockers);
+							if (
+								current.blockers.length === 0 &&
+								(current.lifecycle === "blocked" || current.lifecycle === "submitted")
+							)
+								current.lifecycle = "observing";
+						} else if (failedOutcome) {
 							current.blockers = addBlockers(removeDispatchBlockers(current.blockers), [PROMPT_FAILED_BLOCKER]);
 							if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
 						} else {

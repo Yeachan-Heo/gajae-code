@@ -114,6 +114,8 @@ export type SdkPromptTerminalOutcome =
 			category: SdkPromptFailureCategory;
 			/** Bounded safe provider/transport classifier when the provider supplied one. */
 			providerCode?: string;
+			/** Present as false only when the failure proved the submission was never admitted. */
+			admitted?: false;
 			/**
 			 * Bounded provider failure family, present only when the provider adapter
 			 * classified the failure from its own structured metadata. Purely

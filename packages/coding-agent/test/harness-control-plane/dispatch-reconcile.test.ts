@@ -847,6 +847,23 @@ describe("durable harness dispatch reconciliation", () => {
 		});
 	});
 
+	it("clears an admitted:false terminal outcome without recording a failure fence", async () => {
+		const transport = new DurableHostTransport();
+		transport.terminalOutcomeBeforeAck = { kind: "failed", admitted: false };
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "cancelled preflight" },
+		})) as Record<string, unknown>;
+		expect(submitted.ok).toBe(true);
+		const state = await readSessionState(root, SID);
+		expect(state?.pendingDispatch).toBeUndefined();
+		expect(state?.blockers).not.toContain("prompt-failed");
+		expect(state?.lifecycle).toBe("observing");
+	});
+
 	it("blocks operate finalization when its prompt ends with a failed outcome", async () => {
 		const transport = new DurableHostTransport();
 		transport.terminalOutcomeBeforeAck = { kind: "failed", code: "prompt_failed", message: "provider failed" };
