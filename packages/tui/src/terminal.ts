@@ -4,7 +4,7 @@ import type { reassertRawTty as reassertRawTtyFn } from "@gajae-code/natives";
 import { $env, $flag, $pickenv } from "@gajae-code/utils";
 import { setKittyProtocolActive } from "./keys";
 import { StdinBuffer } from "./stdin-buffer";
-import { detectTerminalId, isPaseoEmbedder } from "./terminal-capabilities";
+import { detectTerminalId, isPaseoEmbedder, isUnderTerminalMultiplexer } from "./terminal-capabilities";
 import { flushTerminalOutput, terminalWriterIsDead, writeTerminalOutput } from "./terminal-writer";
 
 type NativeReassertRawTty = typeof reassertRawTtyFn;
@@ -320,7 +320,7 @@ type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 
 function detectResizeReflow(): Terminal["resizeReflow"] {
 	// A multiplexer, not the enclosing terminal, owns the pane's history.
-	if ($env.TMUX || $env.STY) return "none";
+	if (isUnderTerminalMultiplexer()) return "none";
 	if (isAppleTerminal() || $env.TERM_PROGRAM === "herdr") return "all";
 	const id = detectTerminalId();
 	if (isPaseoEmbedder() || id === "vscode") return "except-cursor";

@@ -4,14 +4,17 @@ import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
 
-function appleTerminalReflow() {
+function appleTerminalReflow(disabledMarkers = false) {
 	const saved = new Map(
 		[
 			"TERM_PROGRAM",
 			"TERM",
 			"COLORTERM",
 			"TMUX",
+			"TMUX_PANE",
+			"GJC_TMUX_LAUNCHED",
 			"STY",
+			"ZELLIJ",
 			"KITTY_WINDOW_ID",
 			"GHOSTTY_RESOURCES_DIR",
 			"WEZTERM_PANE",
@@ -25,6 +28,10 @@ function appleTerminalReflow() {
 		for (const key of saved.keys()) delete Bun.env[key];
 		Bun.env.TERM_PROGRAM = "Apple_Terminal";
 		Bun.env.TERM = "xterm-256color";
+		if (disabledMarkers) {
+			Bun.env.TMUX = "0";
+			Bun.env.STY = "off";
+		}
 		return new ProcessTerminal().resizeReflow;
 	} finally {
 		for (const [key, value] of saved) {
@@ -190,13 +197,13 @@ describe("anchored conversation during normal CLI interaction", () => {
 		[120, 60],
 		[40, 17],
 	]) {
-		for (const mode of ["live", "manual", "Apple Terminal"]) {
+		for (const mode of ["live", "manual", "Apple Terminal", "Apple Terminal with disabled markers"]) {
 			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (${mode})`, async () => {
 				const manual = mode === "manual";
 				class AppleProfileTerminal extends VirtualTerminal {
-					override readonly resizeReflow = appleTerminalReflow();
+					override readonly resizeReflow = appleTerminalReflow(mode.endsWith("disabled markers"));
 				}
-				const Host = mode === "Apple Terminal" ? AppleProfileTerminal : VirtualTerminal;
+				const Host = mode.startsWith("Apple Terminal") ? AppleProfileTerminal : VirtualTerminal;
 				const term = new Host(wide, 24, { isProcessTerminal: true });
 				const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 				const body = new Container();
