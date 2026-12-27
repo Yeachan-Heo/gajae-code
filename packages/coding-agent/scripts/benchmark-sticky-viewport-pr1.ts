@@ -2,11 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Container, renderMetrics, Text, TUI } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
-import {
-	__ircSidebarPerfCounters,
-	type IrcSidebarTheme,
-	IrcSplitViewComponent,
-} from "../src/modes/components/irc-sidebar";
+import { __ircHistoryPerfCounters, getIrcHistorySemanticProjection } from "../src/modes/components/irc-history";
 import { __ircLedgerPerfCounters, IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 
 const SCHEMA_VERSION = 1;
@@ -35,12 +31,6 @@ function assertStickySuffixMatrix(): void {
 	if (JSON.stringify(names) !== JSON.stringify(STICKY_SUFFIX_WORKLOAD_NAMES))
 		throw new Error("sticky suffix workload matrix changed");
 }
-
-const sidebarTheme = {
-	fg: (_color: "dim" | "accent", text: string) => text,
-	bold: (text: string) => text,
-	boxSharp: { vertical: "|" },
-} satisfies IrcSidebarTheme;
 
 type HardCounters = Readonly<Record<string, number | boolean>>;
 type WorkloadResult = Readonly<{ name: string; hard: HardCounters; advisory: Record<string, number> }>;
@@ -147,44 +137,42 @@ async function equalOutputSourceWorkload(): Promise<WorkloadResult> {
 }
 
 function addObservation(ledger: IrcObservationLedger, id: string): void {
-	ledger.observe(
-		{ observationId: id, kind: "incoming", from: "peer", to: "you", text: `observation ${id}`, timestamp: 0 },
-		false,
-	);
+	ledger.observe({
+		observationId: id,
+		kind: "incoming",
+		from: "peer",
+		to: "you",
+		text: `observation ${id}`,
+		timestamp: 0,
+	});
 }
 
-function sidebarCacheWorkload(): WorkloadResult {
-	__ircSidebarPerfCounters.reset();
-	__ircSidebarPerfCounters.enable();
+function historyCacheWorkload(): WorkloadResult {
+	__ircHistoryPerfCounters.reset();
+	__ircHistoryPerfCounters.enable();
 	__ircLedgerPerfCounters.reset();
 	__ircLedgerPerfCounters.enable();
 	const ledger = new IrcObservationLedger();
 	for (let index = 0; index < 9_999; index++) addObservation(ledger, `history-${index}`);
-	const split = new IrcSplitViewComponent(new Text("left pane", 0, 0), ledger, sidebarTheme);
-	split.setVisible(true);
-	for (let index = 0; index < 100; index++) split.render(WIDTH);
-	const stable = __ircSidebarPerfCounters.snapshot();
+	for (let index = 0; index < 100; index++) getIrcHistorySemanticProjection(ledger, WIDTH);
+	const stable = __ircHistoryPerfCounters.snapshot();
 	addObservation(ledger, "mutation");
-	split.render(WIDTH);
-	const final = __ircSidebarPerfCounters.snapshot();
+	getIrcHistorySemanticProjection(ledger, WIDTH);
+	const final = __ircHistoryPerfCounters.snapshot();
 	const ledgerCounters = __ircLedgerPerfCounters.snapshot();
-	if (stable.projectionMemoMisses !== 1 || stable.styledCacheMisses !== 1 || stable.wrapCalls === 0)
-		throw new Error("unchanged sidebar did not reuse caches");
-	if (stable.projectionMemoHits !== 99 || stable.styledCacheHits !== 99)
-		throw new Error("unchanged sidebar cache counts changed");
-	if (final.wrapCalls <= stable.wrapCalls || final.projectionMemoMisses !== 2 || final.styledCacheMisses !== 2)
-		throw new Error("sidebar mutation did not reproject once");
+	if (stable.projectionMemoMisses !== 1 || stable.wrapCalls === 0)
+		throw new Error("unchanged history did not reuse projection cache");
+	if (stable.projectionMemoHits !== 99) throw new Error("unchanged history cache counts changed");
+	if (final.wrapCalls <= stable.wrapCalls || final.projectionMemoMisses !== 2)
+		throw new Error("history mutation did not reproject once");
 	return {
-		name: "irc-sidebar-near-cap-cache",
+		name: "irc-history-near-cap-cache",
 		hard: {
 			ledgerEpochAdvances: ledgerCounters.epochAdvances,
 			unchangedProjectionMisses: stable.projectionMemoMisses,
 			unchangedProjectionHits: stable.projectionMemoHits,
-			unchangedStyledMisses: stable.styledCacheMisses,
-			unchangedStyledHits: stable.styledCacheHits,
 			unchangedWrapCalls: stable.wrapCalls,
 			mutationProjectionMisses: final.projectionMemoMisses,
-			mutationStyledMisses: final.styledCacheMisses,
 			mutationWrapCalls: final.wrapCalls,
 		},
 		advisory: {},
@@ -201,7 +189,7 @@ export async function runStickyViewportPr1Benchmark(): Promise<StickyViewportPr1
 		const workloads: WorkloadResult[] = [];
 		for (const workload of stickySuffixMatrix)
 			workloads.push(await stickySuffixWorkload(workload.transcriptRows, workload.height));
-		workloads.push(await equalOutputSourceWorkload(), sidebarCacheWorkload());
+		workloads.push(await equalOutputSourceWorkload(), historyCacheWorkload());
 		const usage = process.cpuUsage(cpu);
 		return {
 			schemaVersion: SCHEMA_VERSION,
@@ -216,7 +204,7 @@ export async function runStickyViewportPr1Benchmark(): Promise<StickyViewportPr1
 		};
 	} finally {
 		renderMetrics.reset();
-		__ircSidebarPerfCounters.disable();
+		__ircHistoryPerfCounters.disable();
 		__ircLedgerPerfCounters.disable();
 		if (!wasEnabled) renderMetrics.disable();
 	}
