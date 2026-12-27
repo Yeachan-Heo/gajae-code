@@ -36,9 +36,9 @@ export interface AuthorityBase {
 
 export const GREEN_DEV_RUNS_PER_PAGE = 100;
 // GitHub caps filtered Actions run searches (branch/event/status/...) at 1,000
-// results, so pages beyond this limit cannot yield evidence.
+// results. Once that window is exhausted, selection queries candidate commits
+// directly by head_sha so an older reachable green push is still found.
 export const GREEN_DEV_RUNS_SEARCH_LIMIT = 1000;
-const GREEN_DEV_RUNS_MAX_PAGES = Math.ceil(GREEN_DEV_RUNS_SEARCH_LIMIT / GREEN_DEV_RUNS_PER_PAGE);
 
 export interface VirtualIntegrationEvidence {
 	readonly schemaVersion: 2;
@@ -127,22 +127,61 @@ export function selectAuthorityBase(greenRuns: readonly GreenDevRun[], ancestors
 	return authorityBaseFromRun(run);
 }
 
+export interface CommitRunLookup {
+	readonly candidateCommits: () => Promise<readonly string[]>;
+	readonly fetchCommitRuns: (headSha: string) => Promise<unknown>;
+}
+
+/**
+ * Resolve the newest terminal-green dev run by querying candidate commits
+ * directly with the workflow-runs `head_sha` filter. Candidate commits must be
+ * ordered newest-first (for example, the first-parent history of dev filtered
+ * to the candidate head's ancestors).
+ */
+export async function selectAuthorityBaseByCommit(
+	fetchCommitRuns: (headSha: string) => Promise<unknown>,
+	candidateCommits: readonly string[],
+	ancestorsOfHead: ReadonlySet<string>,
+): Promise<AuthorityBase> {
+	const requested = new Set<string>();
+	for (const headSha of candidateCommits) {
+		if (!SOURCE_SHA.test(headSha) || !ancestorsOfHead.has(headSha) || requested.has(headSha)) continue;
+		requested.add(headSha);
+		const runs = parseGreenDevRuns(await fetchCommitRuns(headSha)).filter(run => run.headSha === headSha);
+		const run = firstReachableGreenRun(runs, ancestorsOfHead);
+		if (run) return authorityBaseFromRun(run);
+	}
+	throw virtualIntegrationError("no reachable terminal-green dev push for the candidate head");
+}
+
 /**
  * Page through newest-first filtered dev run pages until a reachable terminal
  * green push appears. The first page is enough on the normal path; later pages
  * are requested only when no candidate has been found yet. A short or empty
- * page ends the search, and the filtered Actions search limit bounds the
- * maximum number of pages that can supply evidence.
+ * page ends the search. When GitHub's 1,000-run filtered search window is
+ * exhausted and a commit lookup is supplied, selection continues by querying
+ * candidate commits directly so older reachable green pushes remain usable.
  */
 export async function selectAuthorityBasePaged(
 	fetchPage: (page: number) => Promise<unknown>,
 	ancestorsOfHead: ReadonlySet<string>,
+	commitLookup?: CommitRunLookup,
 ): Promise<AuthorityBase> {
-	for (let page = 1; page <= GREEN_DEV_RUNS_MAX_PAGES; page++) {
+	let scanned = 0;
+	for (let page = 1; ; page++) {
 		const runs = parseGreenDevRuns(await fetchPage(page));
 		const run = firstReachableGreenRun(runs, ancestorsOfHead);
 		if (run) return authorityBaseFromRun(run);
-		if (runs.length < GREEN_DEV_RUNS_PER_PAGE) break;
+		scanned += runs.length;
+		if (runs.length < GREEN_DEV_RUNS_PER_PAGE) {
+			if (commitLookup && runs.length === 0 && scanned >= GREEN_DEV_RUNS_SEARCH_LIMIT) {
+				return selectAuthorityBaseByCommit(commitLookup.fetchCommitRuns, await commitLookup.candidateCommits(), ancestorsOfHead);
+			}
+			break;
+		}
+		if (commitLookup && scanned >= GREEN_DEV_RUNS_SEARCH_LIMIT) {
+			return selectAuthorityBaseByCommit(commitLookup.fetchCommitRuns, await commitLookup.candidateCommits(), ancestorsOfHead);
+		}
 	}
 	throw virtualIntegrationError("no reachable terminal-green dev push for the candidate head");
 }
@@ -433,6 +472,28 @@ export async function runCanaries(options: {
 	}
 }
 
+async function devFirstParentCommits(ancestorsOfHead: ReadonlySet<string>): Promise<string[]> {
+	let stdout: string | undefined;
+	for (const ref of ["refs/remotes/origin/dev", "refs/heads/dev"]) {
+		const listed = await $`git rev-list --first-parent ${ref}`.cwd(repoRoot).quiet().nothrow();
+		if (listed.exitCode === 0) {
+			stdout = listed.stdout.toString();
+			break;
+		}
+	}
+	if (stdout === undefined) {
+		const fetched = await $`git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev`.cwd(repoRoot).quiet().nothrow();
+		if (fetched.exitCode !== 0) throw virtualIntegrationError("dev history unavailable");
+		const listed = await $`git rev-list --first-parent refs/remotes/origin/dev`.cwd(repoRoot).quiet().nothrow();
+		if (listed.exitCode !== 0) throw virtualIntegrationError("dev history unavailable");
+		stdout = listed.stdout.toString();
+	}
+	return stdout
+		.split(/\r?\n/)
+		.map(sha => sha.trim())
+		.filter(sha => SOURCE_SHA.test(sha) && ancestorsOfHead.has(sha));
+}
+
 async function selectAuthorityBaseFromEnv(): Promise<AuthorityBase> {
 	const headSha = requiredEnv("CI_VI_HEAD_SHA");
 	const repository = requiredEnv("GITHUB_REPOSITORY");
@@ -449,8 +510,8 @@ async function selectAuthorityBaseFromEnv(): Promise<AuthorityBase> {
 			.map(sha => sha.trim())
 			.filter(Boolean),
 	);
-	const authority = await selectAuthorityBasePaged(async page => {
-		const url = `repos/${repository}/actions/workflows/dev-ci.yml/runs?branch=dev&event=push&status=success&per_page=${GREEN_DEV_RUNS_PER_PAGE}&page=${page}`;
+	const fetchRunList = async (query: string): Promise<unknown> => {
+		const url = `repos/${repository}/actions/workflows/dev-ci.yml/runs?${query}`;
 		const listResult = await $`gh api --method GET ${url}`.cwd(repoRoot).quiet().nothrow();
 		if (listResult.exitCode !== 0) throw virtualIntegrationError("green dev run list unavailable");
 		try {
@@ -458,7 +519,17 @@ async function selectAuthorityBaseFromEnv(): Promise<AuthorityBase> {
 		} catch {
 			throw virtualIntegrationError("green dev run list malformed");
 		}
-	}, ancestorsOfHead);
+	};
+	const authority = await selectAuthorityBasePaged(
+		page =>
+			fetchRunList(`branch=dev&event=push&status=success&per_page=${GREEN_DEV_RUNS_PER_PAGE}&page=${page}`),
+		ancestorsOfHead,
+		{
+			candidateCommits: () => devFirstParentCommits(ancestorsOfHead),
+			fetchCommitRuns: headSha =>
+				fetchRunList(`head_sha=${headSha}&branch=dev&event=push&status=success&per_page=${GREEN_DEV_RUNS_PER_PAGE}&page=1`),
+		},
+	);
 	console.log(`authority_base_sha=${authority.baseSha}`);
 	console.log(`authority_base_run_id=${authority.baseRunId}`);
 	console.log(`authority_base_conclusion=${authority.baseConclusion}`);
