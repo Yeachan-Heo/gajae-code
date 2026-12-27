@@ -28,7 +28,11 @@ import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
-import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatchAdmission,
+	markLocalDispatchRefusal,
+} from "../utils/provider-dispatch";
 import { normalizeSchemaForCCA, normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { GeminiHeaderRunawayError, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
 import {
@@ -985,13 +989,14 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			};
 			options?.onStreamCreated?.();
 			const serializedBody = JSON.stringify(wireBody);
-			await invokeProviderDispatch(options?.onProviderDispatch, {
+			const finalizeDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 				api: model.api,
 				url: plan.url,
 				method: "POST",
 				headers: new Headers(requestHeaders),
 				body: serializedBody,
 			});
+			finalizeProviderDispatch(finalizeDispatch);
 			// Redirects follow inside fetch without a second dispatch approval; fail them
 			// instead of replaying the conversation body to an unobserved destination.
 			const redirectPolicy = options?.onProviderDispatch ? ({ redirect: "error" } as const) : {};
@@ -1043,13 +1048,14 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					wireBody = paramsToWireBody(params);
 					options?.onStreamCreated?.();
 					const retryBody = JSON.stringify(wireBody);
-					await invokeProviderDispatch(options?.onProviderDispatch, {
+					const finalizeRetryDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 						api: model.api,
 						url: plan.url,
 						method: "POST",
 						headers: new Headers(requestHeaders),
 						body: retryBody,
 					});
+					finalizeProviderDispatch(finalizeRetryDispatch);
 					response = await fetchImpl(plan.url, {
 						method: "POST",
 						headers: requestHeaders,

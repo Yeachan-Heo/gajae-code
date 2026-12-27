@@ -3,6 +3,7 @@ import { streamBedrock } from "../src/providers/amazon-bedrock";
 import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses";
 import { streamGoogle } from "../src/providers/google";
 import { streamGoogleVertex } from "../src/providers/google-vertex";
+import { streamKiroCodeWhisperer } from "../src/providers/kiro-codewhisperer";
 import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
 import { streamOpenAIResponses } from "../src/providers/openai-responses";
 import { streamPiNative } from "../src/providers/pi-native-client";
@@ -19,6 +20,7 @@ import {
 	invokeProviderDispatch,
 	isLocalDispatchRefusalError,
 	isLocalDispatchRefusalMessage,
+	wrapFetchForProviderDispatch,
 } from "../src/utils/provider-dispatch";
 
 function createSseResponse(): Response {
@@ -132,6 +134,20 @@ async function withBedrockFetch<T>(fetchImpl: typeof globalThis.fetch, run: () =
 		else process.env.AWS_BEDROCK_SKIP_AUTH = originalSkipAuth;
 	}
 }
+
+const kiroModel: Model<"kiro-codewhisperer-stream"> = {
+	id: "test-model",
+	name: "Test Model",
+	api: "kiro-codewhisperer-stream",
+	provider: "kiro",
+	baseUrl: "",
+	reasoning: false,
+	input: ["text"],
+	output: ["text"],
+	contextWindow: 128_000,
+	maxTokens: 4_096,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+};
 
 const piNativeModel: Model<"anthropic-messages"> = {
 	id: "claude-sonnet-4-5",
@@ -487,6 +503,81 @@ describe("provider send dispatch fence", () => {
 		expect(inits).toHaveLength(2);
 		expect(inits[0]?.redirect).toBe("error");
 		expect(inits[1]?.redirect).toBeUndefined();
+	});
+
+	it("refuses Kiro OAuth and API-key sends before fetch and marks local refusals", async () => {
+		for (const apiKey of ["oauth-token", "ksk_test-secret"]) {
+			const fetchImpl = vi.fn(async () => new Response("unexpected", { status: 200 }));
+			const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {
+				throw refusalError();
+			});
+			const message = await streamKiroCodeWhisperer(kiroModel, context, {
+				apiKey,
+				fetch: fetchImpl as unknown as FetchImpl,
+				onProviderDispatch: dispatch,
+			}).result();
+
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(dispatch).toHaveBeenCalledTimes(1);
+			expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+				api: "kiro-codewhisperer-stream",
+				method: "POST",
+			});
+			expect(message.stopReason).toBe("error");
+			expect(message.errorKind).toBe("local_dispatch_refusal");
+			expect(message.errorCode).toBe("model_unavailable");
+			expect(isLocalDispatchRefusalMessage(message)).toBe(true);
+		}
+	});
+
+	it("disables pi-native redirects and refuses before fetch when dispatch is rejected", async () => {
+		const inits: RequestInit[] = [];
+		const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+			inits.push(init ?? {});
+			return piNativeDone();
+		});
+		const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {});
+		await streamPiNative(piNativeModel, context, {
+			apiKey: "gw-bearer",
+			fetch: fetchImpl as unknown as FetchImpl,
+			onProviderDispatch: dispatch,
+		}).result();
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(inits[0]?.redirect).toBe("error");
+
+		const refusedFetch = vi.fn(async () => piNativeDone());
+		const refused = await streamPiNative(piNativeModel, context, {
+			apiKey: "gw-bearer",
+			fetch: refusedFetch as unknown as FetchImpl,
+			onProviderDispatch: async () => {
+				throw refusalError();
+			},
+		}).result();
+		expect(refusedFetch).not.toHaveBeenCalled();
+		expect(refused.stopReason).toBe("error");
+		expect(refused.errorKind).toBe("local_dispatch_refusal");
+		expect(refused.errorCode).toBe("model_unavailable");
+	});
+
+	it("runs the synchronous dispatch finalizer before fetch to close the commit window", async () => {
+		let commitQueued = false;
+		const fetchImpl = vi.fn(async () => createSseResponse());
+		const rejection = refusalError();
+		const wrapped = wrapFetchForProviderDispatch(fetchImpl as unknown as FetchImpl, "openai-responses", async () => {
+			queueMicrotask(() => {
+				commitQueued = true;
+			});
+			return () => {
+				if (commitQueued) throw rejection;
+			};
+		});
+		const error = await wrapped("https://example.test/v1/responses", { method: "POST", body: "{}" }).then(
+			() => undefined,
+			caught => caught,
+		);
+		expect(fetchImpl).not.toHaveBeenCalled();
+		expect(error).toBe(rejection);
+		expect(isLocalDispatchRefusalError(error)).toBe(true);
 	});
 
 	it("disables automatic redirects for dispatch-gated generic fetch wrappers", async () => {

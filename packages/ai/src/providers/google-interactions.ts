@@ -20,7 +20,11 @@ import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
-import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatchAdmission,
+	markLocalDispatchRefusal,
+} from "../utils/provider-dispatch";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { toolWireSchema } from "../utils/schema";
 import { classifyGoogleInteractionsError } from "./google-interactions-errors";
@@ -160,13 +164,14 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 					let res: Response;
 					try {
 						options?.onStreamCreated?.();
-						await invokeProviderDispatch(options?.onProviderDispatch, {
+						const finalizeDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 							api: model.api,
 							url,
 							method: "POST",
 							headers: new Headers(headers),
 							body,
 						});
+						finalizeProviderDispatch(finalizeDispatch);
 						res = await (options?.fetch ?? globalThis.fetch)(url, {
 							method: "POST",
 							headers,

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Api, Model, ProviderDispatch, StreamOptions } from "@gajae-code/ai/core";
+import type { ProviderDispatchFinalizer } from "@gajae-code/ai/utils/provider-dispatch";
 import type { ModelRegistry } from "../config/model-registry";
 import { ModelUnavailableError } from "../setup/model-onboarding-guidance";
 
@@ -20,6 +21,26 @@ export function captureProviderSendCredentialSnapshot(
 	model: Pick<Model<Api>, "provider">,
 ): Required<ProviderSendCredentialSnapshot> {
 	return { generation: currentCredentialGeneration(registry, model.provider) };
+}
+
+/**
+ * Resolve a provider credential while pinning the credential configuration generation observed
+ * before resolution. A generation change during resolution retries once with a fresh capture;
+ * a later change leaves the returned snapshot stale so the send guard refuses dispatch.
+ */
+export async function resolveProviderSendCredential<T>(
+	registry: ModelRegistry,
+	model: Model<Api>,
+	resolve: () => Promise<T>,
+): Promise<{ value: T; credentialSnapshot?: Required<ProviderSendCredentialSnapshot> }> {
+	if (registry.isCatalogModel?.(model) !== true) return { value: await resolve() };
+	let snapshot = captureProviderSendCredentialSnapshot(registry, model);
+	let value = await resolve();
+	if (captureProviderSendCredentialSnapshot(registry, model).generation !== snapshot.generation) {
+		snapshot = captureProviderSendCredentialSnapshot(registry, model);
+		value = await resolve();
+	}
+	return { value, credentialSnapshot: snapshot };
 }
 
 /**
@@ -72,7 +93,7 @@ export function createProviderSendFreshness(
 		return undefined;
 	};
 
-	return async (dispatch: ProviderDispatch) => {
+	return async (dispatch: ProviderDispatch): Promise<ProviderDispatchFinalizer> => {
 		void dispatch;
 		// Up to three waits or retries; the verdict after the last is final.
 		for (let wait = decide(), attempt = 0; wait; attempt++) {
@@ -80,6 +101,11 @@ export function createProviderSendFreshness(
 			await wait;
 			wait = decide();
 		}
+		// Re-check synchronously at transport handoff so a commit queued after the async
+		// check above cannot send the old request while its reload is pending.
+		return () => {
+			if (decide() !== undefined) throw new ModelUnavailableError(model);
+		};
 	};
 }
 
@@ -90,7 +116,16 @@ export function composeProviderDispatchCallbacks(
 	const active = callbacks.filter((callback): callback is ProviderSendFreshness => callback !== undefined);
 	if (active.length === 0) return undefined;
 	if (active.length === 1) return active[0];
-	return async dispatch => {
-		for (const callback of active) await callback(dispatch);
+	return async (dispatch: ProviderDispatch): Promise<ProviderDispatchFinalizer | undefined> => {
+		const finalizers: ProviderDispatchFinalizer[] = [];
+		for (const callback of active) {
+			const result = await callback(dispatch);
+			if (typeof result === "function") finalizers.push(result as ProviderDispatchFinalizer);
+		}
+		if (finalizers.length === 0) return undefined;
+		if (finalizers.length === 1) return finalizers[0];
+		return () => {
+			for (const finalizer of finalizers) finalizer();
+		};
 	};
 }

@@ -11,6 +11,7 @@ import { AuthStorage } from "../src/session/auth-storage";
 import {
 	captureProviderSendCredentialSnapshot,
 	createProviderSendFreshness,
+	resolveProviderSendCredential,
 } from "../src/session/provider-send-freshness";
 import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE, ModelUnavailableError } from "../src/setup/model-onboarding-guidance";
 
@@ -238,6 +239,47 @@ describe("provider send freshness fence", () => {
 			registry.getCurrentModelRow("github-copilot", "gpt-6-nova", scope, { allowMissingCredential: true }),
 		).toBeUndefined();
 		await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+	});
+
+	test("revalidates synchronously at final dispatch handoff after async approval", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+		const finalize = (await freshness(dispatch)) as (() => void) | undefined;
+		expect(typeof finalize).toBe("function");
+
+		const gate = Promise.withResolvers<void>();
+		const commit = registry.refresh("offline", undefined, gate.promise);
+		expect(registry.hasPendingSavedModelCommit()).toBe(true);
+		expect(() => finalize!()).toThrow(ModelUnavailableError);
+		gate.resolve();
+		await commit;
+	});
+
+	test("retries credential resolution on a generation change and keeps the stale snapshot on repeated changes", async () => {
+		const { registry, authStorage } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		await authStorage.set(provider, { type: "api_key", key: "first-key" });
+		let calls = 0;
+		const stable = await resolveProviderSendCredential(registry, model, async () => {
+			calls++;
+			if (calls === 1) await authStorage.set(provider, { type: "api_key", key: "second-key" });
+			return calls === 1 ? "first-key" : "second-key";
+		});
+		expect(calls).toBe(2);
+		expect(stable.value).toBe("second-key");
+		const guard = createProviderSendFreshness(registry, model, undefined, stable.credentialSnapshot)!;
+		await expect(Promise.resolve(guard(dispatch))).resolves.toBeDefined();
+
+		let rotatingCalls = 0;
+		const unstable = await resolveProviderSendCredential(registry, model, async () => {
+			rotatingCalls++;
+			await authStorage.set(provider, { type: "api_key", key: `rotating-${rotatingCalls}` });
+			return `rotating-${rotatingCalls}`;
+		});
+		expect(rotatingCalls).toBe(2);
+		const staleGuard = createProviderSendFreshness(registry, model, undefined, unstable.credentialSnapshot)!;
+		await expect(Promise.resolve(staleGuard(dispatch))).rejects.toBeInstanceOf(ModelUnavailableError);
 	});
 
 	test("leaves models this registry never published untouched", async () => {

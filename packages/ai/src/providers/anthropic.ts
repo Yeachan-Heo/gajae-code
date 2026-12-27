@@ -114,7 +114,7 @@ import {
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { GLM_ZCODE_ANTHROPIC_BASE_URL } from "../utils/oauth/glm-zcode";
 import {
-	invokeProviderDispatch,
+	invokeProviderDispatchAdmission,
 	markLocalDispatchRefusal,
 	wrapFetchForProviderDispatch,
 } from "../utils/provider-dispatch";
@@ -2584,7 +2584,18 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					onProviderDispatch: dispatchObserver
 						? async dispatch => {
 								try {
-									await invokeProviderDispatch(dispatchObserver, dispatch);
+									const finalize = await invokeProviderDispatchAdmission(dispatchObserver, dispatch);
+									if (!finalize) return undefined;
+									return () => {
+										try {
+											finalize();
+										} catch (error) {
+											activeAbortTracker.abortLocally(
+												error instanceof Error ? error : new Error(String(error)),
+											);
+											throw error;
+										}
+									};
 								} catch (error) {
 									// A rejected dispatch is terminal: aborting the request signal stops
 									// the SDK's own connection-error retry, and the local abort reason

@@ -82,6 +82,44 @@ export function localDispatchRefusalErrorFromMessage(message: {
 	return error;
 }
 
+/** Synchronous final admission check run immediately before transport I/O. */
+export type ProviderDispatchFinalizer = () => void;
+
+function markProviderDispatchRefusal(thrown: unknown): Error {
+	const error = thrown instanceof Error ? thrown : new Error(String(thrown));
+	dispatchRefusalErrors.add(error);
+	return error;
+}
+
+/**
+ * Invokes the neutral per-send dispatch hook and returns its optional final
+ * admission check. The finalizer must run synchronously in the same turn as
+ * the network handoff so a saved-model commit cannot start after the async
+ * check and before the request leaves.
+ */
+export async function invokeProviderDispatchAdmission(
+	onProviderDispatch: ProviderDispatchCallback | undefined,
+	dispatch: ProviderDispatch,
+): Promise<ProviderDispatchFinalizer | undefined> {
+	if (!onProviderDispatch) return undefined;
+	try {
+		const admission = await onProviderDispatch(dispatch);
+		return typeof admission === "function" ? (admission as ProviderDispatchFinalizer) : undefined;
+	} catch (thrown) {
+		throw markProviderDispatchRefusal(thrown);
+	}
+}
+
+/** Runs a final dispatch admission check synchronously before transport handoff. */
+export function finalizeProviderDispatch(finalizer: ProviderDispatchFinalizer | undefined): void {
+	if (!finalizer) return;
+	try {
+		finalizer();
+	} catch (thrown) {
+		throw markProviderDispatchRefusal(thrown);
+	}
+}
+
 /**
  * Invokes the neutral per-send dispatch hook. Any thrown or rejected error is
  * normalized to an Error and marked so provider adapters can surface it as a
@@ -92,14 +130,7 @@ export async function invokeProviderDispatch(
 	onProviderDispatch: ProviderDispatchCallback | undefined,
 	dispatch: ProviderDispatch,
 ): Promise<void> {
-	if (!onProviderDispatch) return;
-	try {
-		await onProviderDispatch(dispatch);
-	} catch (thrown) {
-		const error = thrown instanceof Error ? thrown : new Error(String(thrown));
-		dispatchRefusalErrors.add(error);
-		throw error;
-	}
+	await invokeProviderDispatchAdmission(onProviderDispatch, dispatch);
 }
 
 /**
@@ -120,15 +151,18 @@ export function wrapFetchForProviderDispatch(
 			// Fetch semantics: `init.headers` replaces the Request's headers instead of merging with them.
 			const headers = new Headers(init?.headers ?? request?.headers);
 			try {
-				await invokeProviderDispatch(onProviderDispatch, {
+				const finalize = await invokeProviderDispatchAdmission(onProviderDispatch, {
 					api,
 					url: request ? request.url : String(input),
 					method: (init?.method ?? request?.method ?? "GET").toUpperCase(),
 					headers,
 					body: detachedBody(init?.body),
 				});
+				// Revalidate synchronously right before fetch: an intervening microtask can
+				// queue a saved-model commit after the async admission already resolved.
+				finalizeProviderDispatch(finalize);
 			} catch (thrown) {
-				const error = thrown instanceof Error ? thrown : new Error(String(thrown));
+				const error = markProviderDispatchRefusal(thrown);
 				onReject?.(error);
 				throw error;
 			}

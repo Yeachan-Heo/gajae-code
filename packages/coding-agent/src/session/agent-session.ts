@@ -201,9 +201,10 @@ import {
 import { type BtwMainObservation, type BtwPrefixCandidate, BtwPrefixLedger } from "./btw-prefix-ledger";
 import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projection";
 import {
-	captureProviderSendCredentialSnapshot,
 	composeProviderDispatchCallbacks,
 	createProviderSendFreshness,
+	type ProviderSendCredentialSnapshot,
+	resolveProviderSendCredential,
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
@@ -31994,12 +31995,21 @@ export class AgentSession {
 			if (!model) {
 				throw new Error("No model selected for handoff");
 			}
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const { value: apiKey, credentialSnapshot: handoffCredentialSnapshot } = await resolveProviderSendCredential(
+				this.#modelRegistry,
+				model,
+				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
 
-			const handoffFreshness = createProviderSendFreshness(this.#modelRegistry, model, this.credentialSessionId);
+			const handoffFreshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				model,
+				this.credentialSessionId,
+				handoffCredentialSnapshot,
+			);
 			const handoffText = await generateHandoff(
 				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
 				model,
@@ -33914,7 +33924,10 @@ export class AgentSession {
 		retryAfterMs: number | undefined,
 		failedRowIds: Set<number>,
 		signal: AbortSignal,
-	): Promise<{ apiKey: string; credentialRowId: number } | undefined> {
+	): Promise<
+		| { apiKey: string; credentialRowId: number; credentialSnapshot?: Required<ProviderSendCredentialSnapshot> }
+		| undefined
+	> {
 		if (candidate.provider !== this.model?.provider) return undefined;
 		if (this.#hasManagedFallbackCredentialPin(candidate.provider)) return undefined;
 		const authStorage = this.#modelRegistry.authStorage;
@@ -33959,10 +33972,15 @@ export class AgentSession {
 				continue;
 			}
 			let resolved: { apiKey: string | undefined; credentialRowId: number | undefined };
+			let credentialSnapshot: Required<ProviderSendCredentialSnapshot> | undefined;
 			try {
-				resolved = await this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
-					credentialSelector: { kind: "id", value: String(peer.id) },
-				});
+				const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+					this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
+						credentialSelector: { kind: "id", value: String(peer.id) },
+					}),
+				);
+				resolved = resolution.value;
+				credentialSnapshot = resolution.credentialSnapshot;
 			} catch (error) {
 				logger.warn("Failed to resolve stored credential while rotating auto-compaction", {
 					provider: candidate.provider,
@@ -33985,18 +34003,14 @@ export class AgentSession {
 				continue;
 			}
 			if (authStorage.isCredentialAvailable(candidate.provider, peer.id, candidate.id)) {
-				return { apiKey: resolved.apiKey, credentialRowId: peer.id };
+				return { apiKey: resolved.apiKey, credentialRowId: peer.id, credentialSnapshot };
 			}
 		}
 		return undefined;
 	}
 
-	async #resolveCompactionCandidate(
+	async #resolveCompactionCandidateCredential(
 		candidate: Model,
-		previousCandidate: Model | undefined,
-		previousFailure: unknown,
-		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
-		previousCredentials: readonly string[] = [],
 		signal?: AbortSignal,
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
@@ -34083,6 +34097,30 @@ export class AgentSession {
 		const apiKey = resolved.apiKey;
 		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
 		signal?.throwIfAborted();
+		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+	}
+
+	async #resolveCompactionCandidate(
+		candidate: Model,
+		previousCandidate: Model | undefined,
+		previousFailure: unknown,
+		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
+		previousCredentials: readonly string[] = [],
+		signal?: AbortSignal,
+	): Promise<
+		| {
+				apiKey: string;
+				credentialRowId: number | undefined;
+				authError?: undefined;
+				credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
+		  }
+		| { apiKey: undefined; authError: Error }
+	> {
+		const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+			this.#resolveCompactionCandidateCredential(candidate, signal),
+		);
+		if (resolution.value.apiKey === undefined) return resolution.value;
+		signal?.throwIfAborted();
 		if (previousCandidate) {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
@@ -34090,7 +34128,7 @@ export class AgentSession {
 				this.#compactionFailureReason(previousFailure, previousCredentials),
 			);
 		}
-		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+		return { ...resolution.value, credentialSnapshot: resolution.credentialSnapshot };
 	}
 	#isCompactionAuthFailure(error: unknown): boolean {
 		if (!(error instanceof Error)) return false;
@@ -34411,7 +34449,7 @@ export class AgentSession {
 
 		for (const candidate of candidates) {
 			signal.throwIfAborted();
-			const { apiKey, authError } = await this.#resolveCompactionCandidate(
+			const resolved = await this.#resolveCompactionCandidate(
 				candidate,
 				previousCandidate,
 				previousFailure,
@@ -34435,14 +34473,20 @@ export class AgentSession {
 				throw error;
 			});
 			signal.throwIfAborted();
-			if (apiKey === undefined) {
+			if (resolved.apiKey === undefined) {
 				previousCandidate = candidate;
-				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
+				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, resolved.authError);
 				continue;
 			}
+			const apiKey = resolved.apiKey;
 
 			attemptedCredentials.push(apiKey);
-			const freshness = createProviderSendFreshness(this.#modelRegistry, candidate, this.credentialSessionId);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				candidate,
+				this.credentialSessionId,
+				resolved.credentialSnapshot,
+			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
 				const liveProviderContext =
@@ -35025,6 +35069,7 @@ export class AgentSession {
 					}
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
+					let credentialSnapshot = resolved.credentialSnapshot;
 					// Every key this candidate was called with, withheld by value from its displayed failure.
 					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
@@ -35041,6 +35086,7 @@ export class AgentSession {
 								this.#modelRegistry,
 								candidate,
 								this.credentialSessionId,
+								credentialSnapshot,
 							);
 							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
 							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
@@ -35102,6 +35148,7 @@ export class AgentSession {
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
 									credentialRowId = rotatedCredential.credentialRowId;
+									credentialSnapshot = rotatedCredential.credentialSnapshot;
 									triedApiKeys.push(apiKey);
 									logger.warn("Auto-compaction hit a usage limit, retrying on another credential", {
 										error: message,
@@ -39044,7 +39091,8 @@ export class AgentSession {
 				const callerCopy = existing ? copyProviderDispatch(dispatch) : undefined;
 				// The observation never throws; the caller's hook may, and that veto must propagate.
 				observation.onProviderDispatch(dispatch);
-				if (existing && callerCopy) await existing(callerCopy);
+				if (existing && callerCopy) return await existing(callerCopy);
+				return undefined;
 			},
 		};
 		let stream: AssistantMessageEventStream;
@@ -39138,14 +39186,14 @@ export class AgentSession {
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+				this.#modelRegistry,
+				model,
+				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
-			const credentialSnapshot =
-				this.#modelRegistry.isCatalogModel?.(model) === true
-					? captureProviderSendCredentialSnapshot(this.#modelRegistry, model)
-					: undefined;
 			sideAttempt = this.agent.mintSideAttemptScope();
 			const sideScope = sideAttempt.scope;
 			this.#attemptRecordStore.register(sideScope);
@@ -39337,13 +39385,13 @@ export class AgentSession {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
 		// Retain the real lookup, not an abort race that loses its settlement owner.
-		const apiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
+		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+			this.#modelRegistry,
+			model,
+			() => this.#modelRegistry.getApiKey(model, credentialSessionId),
+		);
 		args.signal?.throwIfAborted();
 		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
-		const credentialSnapshot =
-			this.#modelRegistry.isCatalogModel?.(model) === true
-				? captureProviderSendCredentialSnapshot(this.#modelRegistry, model)
-				: undefined;
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -41418,12 +41466,21 @@ export class AgentSession {
 			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
-				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+				const { value: apiKey, credentialSnapshot: branchCredentialSnapshot } = await resolveProviderSendCredential(
+					this.#modelRegistry,
+					model,
+					() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+				);
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
-				const branchFreshness = createProviderSendFreshness(this.#modelRegistry, model, this.credentialSessionId);
+				const branchFreshness = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					this.credentialSessionId,
+					branchCredentialSnapshot,
+				);
 				const result = await generateBranchSummary(entriesToSummarize, {
 					...this.#maintenanceProviderTransport(),
 					...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),

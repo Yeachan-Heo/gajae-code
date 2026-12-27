@@ -28,7 +28,8 @@ import type {
 import { stripCredentialIds } from "../utils/credential-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
-	invokeProviderDispatch,
+	finalizeProviderDispatch,
+	invokeProviderDispatchAdmission,
 	isLocalDispatchRefusalError,
 	localDispatchRefusalMessage,
 	markLocalDispatchRefusal,
@@ -216,13 +217,14 @@ export function streamPiNative<TApi extends Api>(
 			options?.onPayloadObserved?.(requestBody, model as Model<Api>, options.attemptScope, signal);
 			const body = JSON.stringify(requestBody);
 			try {
-				await invokeProviderDispatch(options?.onProviderDispatch, {
+				const finalizeDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 					api: model.api,
 					url,
 					method: "POST",
 					headers: new Headers(headers),
 					body,
 				});
+				finalizeProviderDispatch(finalizeDispatch);
 			} catch (dispatchError) {
 				if (isLocalDispatchRefusalError(dispatchError)) {
 					const output = makeSyntheticAssistant(model as Model<Api>);
@@ -236,7 +238,13 @@ export function streamPiNative<TApi extends Api>(
 				throw dispatchError;
 			}
 
-			response = await fetchImpl(url, { method: "POST", headers, body, signal });
+			response = await fetchImpl(url, {
+				method: "POST",
+				headers,
+				body,
+				signal,
+				...(options?.onProviderDispatch ? { redirect: "error" as const } : {}),
+			});
 			if (!response.ok) {
 				stream.fail(await decodeGatewayError(response));
 				return;
