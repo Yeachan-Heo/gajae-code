@@ -19,12 +19,9 @@ import { Settings } from "../config/settings";
 import { isUpdateChannel, UPDATE_CHANNELS, type UpdateChannel } from "../config/update-channel";
 import { installDefaultGjcDefinitions } from "../defaults/gjc-defaults";
 import { theme } from "../modes/theme/theme";
-import { SessionIndex } from "../sdk/broker/session-index";
-import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
-import { daemonPaths } from "../sdk/bus/daemon-paths";
+import type { NotificationProvider } from "../sdk/bus/config";
 import type { TelemetryDetails, TelemetryEventName } from "../telemetry";
 import { recordTelemetryEvent } from "../telemetry";
-import { runDaemonCommand } from "./daemon-cli";
 import {
 	fetchGithubChannelRelease,
 	GITHUB_RELEASE_DOWNLOAD_ORIGIN,
@@ -51,7 +48,25 @@ import {
 	toNativeIdentity,
 	updateActivationRecordFile,
 } from "./install-activation";
-import { runNotifyCommand } from "./notify-cli";
+import {
+	clearDaemonRecoveryIntent,
+	type LegacyNotificationHost,
+	managedNotifyDaemonKinds,
+	writeDaemonRecoveryIntent,
+} from "./managed-notify-recovery";
+
+export {
+	clearDaemonRecoveryIntent,
+	daemonRecoveryIntentPath,
+	formatLiveLegacyNotificationHostWarning,
+	hasDaemonRecoveryIntent,
+	hasManagedNotifySetup,
+	inspectLiveLegacyNotificationHosts,
+	type LegacyNotificationHost,
+	recoverPendingDaemonRetirement,
+	runManagedNotifyRecovery,
+	writeDaemonRecoveryIntent,
+} from "./managed-notify-recovery";
 
 const PACKAGE = "@gajae-code/coding-agent";
 const NPM_WRAPPER_PACKAGE = "gajae-code";
@@ -1984,93 +1999,12 @@ export interface UpdateCommandDependencies {
 export type PostUpdateRecoverySpawn = (argv: string[]) => Promise<number>;
 export type PostUpdateRecoverySupportCheck = (runtimePath: string) => Promise<boolean>;
 export type LegacyRecoveryDaemonKinds = () => Promise<NotificationProvider[]>;
-export interface LegacyNotificationHost {
-	sessionId: string;
-	pid: number;
-}
 export interface PostUpdateRecoveryCommandResult {
 	exitCode: number;
 	stdout: string;
 	stderr: string;
 }
 export type PreReplaceRetirementSpawn = (argv: string[]) => Promise<number | PostUpdateRecoveryCommandResult>;
-
-/**
- * A complete, non-quarantined provider with provider-level desired intent is a
- * durable managed-notify setup. The global switch is deliberately excluded:
- * disabling delivery must not leave credential-backed daemon locks unrecovered.
- */
-export function hasManagedNotifySetup(settings: Settings): boolean {
-	return managedNotifyDaemonKinds(settings).length > 0;
-}
-
-function managedNotifyDaemonKinds(settings: Settings): NotificationProvider[] {
-	const config = getNotificationConfig(settings);
-	return (["telegram", "discord", "slack"] as const).filter(provider => {
-		const resolution = resolveNotificationProvider(config, provider);
-		return resolution.configured && !resolution.quarantined && resolution.desiredEnabled;
-	});
-}
-
-async function stopManagedDaemon(settings: Settings): Promise<void> {
-	// Retire every daemon using its persisted owner identity, independent of the
-	// current provider configuration: a live owner started before credentials
-	// were removed must still exit before the binary is replaced.
-	let failed = false;
-	await runDaemonCommand(
-		{ action: "stop", kinds: [], all: true, json: false, force: true },
-		{
-			settings,
-			setExitCode: code => {
-				if (code !== 0) failed = true;
-			},
-		},
-	);
-	if (failed) throw new Error("daemon stop reported failure");
-}
-
-async function restartManagedDaemon(settings: Settings): Promise<void> {
-	const kinds = managedNotifyDaemonKinds(settings);
-	if (kinds.length === 0) return;
-	let failed = false;
-	await runDaemonCommand(
-		{ action: "restart", kinds, all: false, json: false, force: false, allowDisabledNoop: true },
-		{
-			settings,
-			setExitCode: code => {
-				if (code !== 0) failed = true;
-			},
-		},
-	);
-	if (failed) throw new Error("daemon restart reported failure");
-}
-
-async function recoverManagedNotifications(settings: Settings): Promise<void> {
-	await runNotifyCommand({ action: "recovery", rawArgs: [], forceDaemonLock: false }, { settings });
-}
-
-/**
- * Live session hosts registered by an older build have no persisted
- * notificationsOptOut value. Notification routers fail closed on that unknown
- * consent, so those sessions stay excluded until their host restarts under the
- * installed build; make that consequence visible in the upgrade flow.
- */
-export async function inspectLiveLegacyNotificationHosts(settings: Settings): Promise<LegacyNotificationHost[]> {
-	try {
-		return await new SessionIndex(settings.getAgentDir()).listLiveLegacyNotificationHosts();
-	} catch (error) {
-		logger.warn("Post-update legacy notification host inspection failed", {
-			error: error instanceof Error ? error.message : String(error),
-		});
-		return [];
-	}
-}
-
-export function formatLiveLegacyNotificationHostWarning(hosts: readonly LegacyNotificationHost[]): string | undefined {
-	if (hosts.length === 0) return undefined;
-	const listed = hosts.map(host => `${host.sessionId} (pid ${host.pid})`).join(", ");
-	return `Warning: ${hosts.length} running session host(s) were started by an older GJC version without persisted notification consent, so notification delivery remains withheld for them: ${listed}. Restart those session hosts under the installed version to refresh consent and restore notifications for eligible sessions.\n`;
-}
 
 async function spawnPostUpdateRecovery(argv: string[]): Promise<number> {
 	const child = Bun.spawn(argv, { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
@@ -2230,134 +2164,6 @@ function isVerifiedLegacyStopRetirement(stdout: string): boolean {
 
 async function runPreReplaceRetirement(runtimePath: string): Promise<void> {
 	await runPreReplaceRetirementForTest(runtimePath);
-}
-
-const DAEMON_RECOVERY_INTENT_SCHEMA = "gjc.notification-recovery-intent.v1";
-
-export function daemonRecoveryIntentPath(settings: Pick<Settings, "getAgentDir">): string {
-	return daemonPaths(settings.getAgentDir()).recoveryIntent;
-}
-
-export async function hasDaemonRecoveryIntent(settings: Pick<Settings, "getAgentDir">): Promise<boolean> {
-	try {
-		await fs.promises.access(daemonRecoveryIntentPath(settings));
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/**
- * Persist the crash-recovery intent before retirement stops any daemon. The
- * marker is idempotent: a normal installed-runtime start or full update
- * recovery consumes it after the stopping runtime has been replaced or proved
- * current, and retire-only never consumes it because that would start daemons
- * from a staged candidate.
- */
-export async function writeDaemonRecoveryIntent(settings: Pick<Settings, "getAgentDir">): Promise<void> {
-	const intentPath = daemonRecoveryIntentPath(settings);
-	const dir = path.dirname(intentPath);
-	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
-	const tempPath = `${intentPath}.tmp-${randomUUID()}`;
-	try {
-		const handle = await fs.promises.open(tempPath, "wx", 0o600);
-		try {
-			await handle.writeFile(
-				JSON.stringify({
-					schema: DAEMON_RECOVERY_INTENT_SCHEMA,
-					version: VERSION,
-					createdAt: new Date().toISOString(),
-				}),
-				"utf8",
-			);
-			await handle.sync();
-		} finally {
-			await handle.close();
-		}
-		await fs.promises.rename(tempPath, intentPath);
-		try {
-			const dirHandle = await fs.promises.open(dir, "r");
-			try {
-				await dirHandle.sync();
-			} finally {
-				await dirHandle.close();
-			}
-		} catch {
-			// Directory fsync is best-effort; the file itself is already synced.
-		}
-	} catch (error) {
-		await fs.promises.rm(tempPath, { force: true }).catch(() => undefined);
-		throw error;
-	}
-}
-
-export async function clearDaemonRecoveryIntent(settings: Pick<Settings, "getAgentDir">): Promise<void> {
-	await fs.promises.rm(daemonRecoveryIntentPath(settings), { force: true });
-}
-
-/**
- * Consume a durable daemon-retirement intent from normal startup or recovery.
- * Returns true only when a full recovery completed and cleared the intent;
- * failures keep the marker so the next start retries idempotently.
- */
-export async function recoverPendingDaemonRetirement(
-	settings: Settings,
-	deps: Pick<
-		UpdateCommandDependencies,
-		| "stopDaemon"
-		| "restartDaemon"
-		| "recoverNotifications"
-		| "inspectLegacyNotificationHosts"
-		| "writeRecoveryWarning"
-	> = {},
-): Promise<boolean> {
-	if (!(await hasDaemonRecoveryIntent(settings))) return false;
-	try {
-		await runManagedNotifyRecovery({ ...deps, settings: async () => settings });
-		return true;
-	} catch (error) {
-		logger.warn("Pending post-update notification recovery failed; will retry on next start", {
-			error: error instanceof Error ? error.message : String(error),
-		});
-		return false;
-	}
-}
-
-export async function runManagedNotifyRecovery(
-	deps: Pick<
-		UpdateCommandDependencies,
-		| "settings"
-		| "stopDaemon"
-		| "restartDaemon"
-		| "recoverNotifications"
-		| "inspectLegacyNotificationHosts"
-		| "writeRecoveryWarning"
-	>,
-	options: { retireOnly?: boolean } = {},
-): Promise<void> {
-	const settings = await (deps.settings ?? (() => Settings.init()))();
-	if (options.retireOnly) await writeDaemonRecoveryIntent(settings);
-	if (!options.retireOnly) {
-		const legacyHosts = await (deps.inspectLegacyNotificationHosts ?? inspectLiveLegacyNotificationHosts)(settings);
-		const warning = formatLiveLegacyNotificationHostWarning(legacyHosts);
-		if (warning) (deps.writeRecoveryWarning ?? (message => void process.stderr.write(message)))(warning);
-	}
-	// Always retire stale daemons and recover dead locks; only restart daemons
-	// that still have a complete, unquarantined managed setup.
-	const restartManaged = !options.retireOnly && hasManagedNotifySetup(settings);
-	const stages: [string, (settings: Settings) => Promise<void>][] = [
-		["daemon stop --force", deps.stopDaemon ?? stopManagedDaemon],
-	];
-	if (restartManaged) stages.push(["daemon restart", deps.restartDaemon ?? restartManagedDaemon]);
-	if (!options.retireOnly) stages.push(["notify recovery", deps.recoverNotifications ?? recoverManagedNotifications]);
-	for (const [name, run] of stages) {
-		try {
-			await run(settings);
-		} catch (error) {
-			throw new Error(`Post-update ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
-	if (!options.retireOnly) await clearDaemonRecoveryIntent(settings);
 }
 
 async function performUpdate(

@@ -191,7 +191,7 @@ async function recoverPendingNotificationDaemonRetirement(settingsInstance: Sett
 	const intentPath = daemonPaths(settingsInstance.getAgentDir()).recoveryIntent;
 	if (!(await Bun.file(intentPath).exists())) return;
 	try {
-		const { recoverPendingDaemonRetirement } = await import("./cli/update-cli");
+		const { recoverPendingDaemonRetirement } = await import("./cli/managed-notify-recovery");
 		await recoverPendingDaemonRetirement(settingsInstance);
 	} catch (error) {
 		logger.warn("Pending post-update notification recovery unavailable", {
