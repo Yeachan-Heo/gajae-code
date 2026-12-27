@@ -1170,6 +1170,7 @@ test("settings-load failure closes an already-open supplied manager and keeps cl
 async function embeddedAccountWorkspace({
 	publishModel = false,
 	publishGoogle = true,
+	retainGoogleModelId = "",
 	withRole = true,
 	runtimePin = true,
 } = {}) {
@@ -1207,6 +1208,8 @@ async function embeddedAccountWorkspace({
 		rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
 		if (!publishModel || (provider !== "google" && provider !== "anthropic")) return;
 		if (provider === "google" && !publishGoogle) return;
+		// registerProvider replaces the catalog; keep the starting role available for cycling.
+		const retained = provider === "google" && retainGoogleModelId && this.find(provider, retainGoogleModelId, id);
 		this.registerProvider(provider, {
 			baseUrl: provider === "google" ? "https://google.example.test/v1beta" : "https://anthropic.example.test/v1",
 			api: provider === "google" ? "google-generative-ai" : "anthropic-messages",
@@ -1224,6 +1227,7 @@ async function embeddedAccountWorkspace({
 						},
 					}),
 			models: [
+				...(retained ? [retained] : []),
 				{
 					id: "cold-model",
 					name: "Cold model",
@@ -1282,6 +1286,55 @@ for (const [modelPattern, pin] of [
 		}
 	});
 }
+
+test("cycling to a cold role on the startup provider discovers only the explicitly pinned account", async () => {
+	const startupId = "gemini-1.5-flash";
+	const modelPattern = `google/${startupId}`;
+	const { cwd, agentDir, authStorage, pinned, scope, rows, discovery } = await embeddedAccountWorkspace({
+		publishModel: true,
+		retainGoogleModelId: startupId,
+	});
+	await Bun.write(
+		path.join(cwd, ".gjc", "settings.json"),
+		JSON.stringify({ modelRoles: { default: modelPattern, smol: "google/cold-model" } }),
+	);
+	const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		credentialSessionId: scope,
+		modelPattern,
+		credentialSelector: {
+			provider: "google",
+			selector: { kind: "id", value: String(pinned.id) },
+			raw: `google/id:${pinned.id}`,
+		},
+		storage: { persist: false },
+		systemPrompt: ["Trusted prompt"],
+		trustedPromptOnly: true,
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		slashCommands: [],
+	});
+	try {
+		const { session } = embedded;
+		expect(session.model).toMatchObject({ provider: "google", id: startupId });
+		expect(session.modelRegistry.find("google", "cold-model", scope)).toBeUndefined();
+		expect(rows).toEqual([]);
+		const result = await session.cycleRoleModels(["default", "smol"]);
+		expect(result?.role).toBe("smol");
+		expect(session.model).toMatchObject({ provider: "google", id: "cold-model" });
+		expect(discovery).toHaveBeenCalledWith("google", "online-if-uncached", scope);
+		expect(rows).toEqual([pinned.id]);
+		expect(authStorage.getSelectedOAuthCredentialRowId("google", scope)).toBe(pinned.id);
+		expect(key.mock.calls.map(([provider]) => provider)).not.toContain("anthropic");
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+});
 
 for (const choice of ["concrete model", "preferred account"] as const) {
 	test(`embedded discovery limits both refresh phases to the ${choice}`, async () => {

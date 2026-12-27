@@ -2629,9 +2629,17 @@ async function createRegisteredSession(
 			// A literal selector must pass stored-cache admission, not trigger a fetch.
 			let selectors = options.embeddedModelSelectors;
 			if (!options.model && options.modelPattern && options.credentialSelector) {
-				selectors = selectors.filter(
-					selector => parseModelString(selector)?.provider.toLowerCase() !== target?.toLowerCase(),
-				);
+				selectors = selectors.filter(selector => {
+					const provider = parseModelString(selector)?.provider.toLowerCase();
+					if (!provider || provider !== target?.toLowerCase()) return true;
+					// A cached startup model says nothing about other roles on that account.
+					// Keep the provider eligible for scoped lookup when a role is actually used.
+					if (startupPinSelectsOAuth) {
+						deferredModelProviders ??= new Set();
+						deferredModelProviders.add(provider);
+					}
+					return false;
+				});
 			} else if (!options.model && options.modelPattern && startupModelReference) {
 				selectors = [options.modelPattern, ...selectors];
 			}
