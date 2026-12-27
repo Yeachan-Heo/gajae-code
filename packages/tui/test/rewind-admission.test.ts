@@ -209,9 +209,17 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
-	for (const manual of [false, true]) {
-		it(`resumes without replaying the first visible row after reflow (manual: ${manual})`, async () => {
-			const term = new VirtualTerminal(40, 8, { isProcessTerminal: true });
+	for (const [manual, resize, reflowCursorLine] of [
+		[false, false, false],
+		[true, false, false],
+		[false, true, false],
+		[true, true, true],
+	] as const) {
+		it(`preserves history on resume (paged: ${manual}, resize during suspend: ${resize}, full reflow: ${reflowCursorLine})`, async () => {
+			class Host extends VirtualTerminal {
+				override readonly resizeReflow = reflowCursorLine ? "all" : "except-cursor";
+			}
+			const term = new Host(40, 8, { isProcessTerminal: true, reflowCursorLine });
 			const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 			const body = new Container();
 			const text = rows("row", 24).map(line => `${line.padEnd(38, "x")}가`);
@@ -251,6 +259,11 @@ describe("anchored conversation during normal CLI interaction", () => {
 				check();
 				for (const revision of [2n, 3n]) {
 					tui.suspend();
+					await term.flush();
+					if (resize) {
+						if (revision === 2n) term.resize(20, 6);
+						else term.resize(40, 8);
+					}
 					if (revision === 3n) text.push("while suspended");
 					tui.setViewportOutputSource({ identity: "chat", revision });
 					tui.start();

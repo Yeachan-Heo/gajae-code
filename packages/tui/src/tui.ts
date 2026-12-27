@@ -3513,8 +3513,10 @@ export class TUI extends Container {
 			) {
 				this.#writeTerminal("\x1b[H\x1b[0J");
 			}
-			this.#writeTerminal(`\x1b[${bottomRow};1H\x1b[1L`);
-			this.#hardwareCursorRow = bottomRow - 1;
+			// Inserting a line breaks the soft-wrap chain of a cursor page.
+			const clearRow = pinnedHandoff && this.#needsCursorPage() ? `\x1b[${this.terminal.columns}X` : "\x1b[1L";
+			this.#writeTerminal(`\x1b[${bottomRow};1H${clearRow}`);
+			this.#hardwareCursorRow = this.#viewportTopRow + bottomRow - 1;
 		} else if (displayedFrameLines > 0) {
 			// The latest logical frame can differ from the last painted frame when a
 			// semantic viewport retains its previous image.
@@ -3537,6 +3539,20 @@ export class TUI extends Container {
 			this.terminal.stop();
 		} catch {
 			this.#markTerminalUnavailable();
+		}
+		// A full, settled conversation is still on the primary screen. Keep
+		// its physical frame so a resize during handoff uses the same reflow
+		// and history mapping as one observed while the TUI was running.
+		if (
+			pinnedHandoff &&
+			this.#viewportOutputSource &&
+			!this.#liveTailActive &&
+			this.#manualViewportTop === undefined &&
+			!this.overlayStack.length &&
+			!this.#clearOnShrinkReplays()
+		) {
+			this.#handoffHeight = this.terminal.rows;
+			return;
 		}
 		// Teardown normally releases the retained rendered transcript. A temporary
 		// non-manual restart keeps only the durable baseline until its first render:
@@ -3845,6 +3861,7 @@ export class TUI extends Container {
 			this.#renderGenerationInProgress = requestedGeneration;
 			try {
 				this.#doRender();
+				if (this.#lastRenderWriteSucceeded && !this.#restartViewportRepaintPending) this.#handoffHeight = 0;
 			} finally {
 				this.#finishScrollbackFrame();
 			}
@@ -5469,6 +5486,8 @@ export class TUI extends Container {
 		const end = Math.min(lines.length, top + oldHeight);
 		for (let row = top; row < end; row++) {
 			physical.push({ row, column: 0 });
+			// The pinned bottom row was cleared for the foreground command.
+			if (this.#handoffHeight && row === top + this.#handoffHeight - 1) continue;
 			if (row < this.#liveOverlapEnd || TERMINAL.isImageLine(lines[row])) continue;
 			if (this.terminal.resizeReflow !== "all" && row === this.#hardwareCursorRow) continue;
 			// A previous split may have already admitted the start of this row.
@@ -5734,7 +5753,7 @@ export class TUI extends Container {
 		if (this.#handoffHeight > 0 && height > this.#handoffHeight) {
 			// The shell controls the cursor during handoff. Move down relative to
 			// its position (clamped by the terminal), not the reset TUI cursor.
-			if (this.#handoffHeight > 1) buffer += `\x1b[${this.#handoffHeight - 1}B`;
+			if (this.#handoffHeight > 1 && !this.#previousLines.length) buffer += `\x1b[${this.#handoffHeight - 1}B`;
 			buffer += "\n".repeat(height - this.#handoffHeight);
 		} else if (this.#previousHeight > 0 && height > this.#previousHeight && height > this.#ownedTerminalRows) {
 			const cursorScreenRow = this.#hardwareCursorRow - this.#viewportTopRow;
@@ -5753,7 +5772,7 @@ export class TUI extends Container {
 			this.#bottomPinnedComponent &&
 			!placementsToPaint.length &&
 			this.#mayClipOnResize() &&
-			width < this.#previousWidth
+			width < (this.#previousWidth < 0 ? this.#forcedRenderPreviousWidth : this.#previousWidth)
 		) {
 			buffer += `\x1b[${height}M`;
 		}
@@ -6404,6 +6423,7 @@ export class TUI extends Container {
 				anchoredBody &&
 				!reviewingHistory &&
 				!initialRender &&
+				!this.#handoffHeight &&
 				frontierPreviousHeight > 0 &&
 				height > frontierPreviousHeight &&
 				hardwareCursorRow === prevViewportTop + frontierPreviousHeight - 1
@@ -7394,11 +7414,13 @@ export class TUI extends Container {
 		// The header and body can change by opposite amounts, leaving the
 		// physical top unchanged even though new body rows have scrolled off.
 		// Use the remapped frontier, not a frame-length delta, for this rebuild.
-		// Resuming an anchored frame at the same width preserves its native
-		// frontier, even though the previous screen cache was released. Apply
-		// the overlap and admit any new body rows before the first repaint.
+		// With a retained frame the resize path has already mapped the
+		// frontier. A durable baseline alone is only valid at its old width.
 		const resumeAnchored =
-			restartViewportRepaintPending && anchoredBody && !liveTailPresent && this.#restartDurableWidth === width;
+			this.#handoffHeight > 0 &&
+			anchoredBody &&
+			!liveTailPresent &&
+			(!initialRender || this.#restartDurableWidth === width);
 		const rebuiltViewport =
 			!wasLiveTailActive &&
 			(!initialRender || resumeAnchored) &&
@@ -7408,7 +7430,8 @@ export class TUI extends Container {
 				(bodyStart !== oldBodyStart || frontierPreviousHeight !== height)) ||
 				(anchoredBody &&
 					!liveTailPresent &&
-					(reflow ||
+					(resumeAnchored ||
+						reflow ||
 						this.#needsCursorPage() ||
 						frontierPreviousHeight !== height ||
 						mappedBody ||
