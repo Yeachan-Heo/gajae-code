@@ -644,6 +644,9 @@ test("SdkClient isolates reconnect observers from transport settlement", async (
 		client.onReconnect(() => {
 			notifications.push("reconnected");
 		});
+		client.onFrame(frame => {
+			if (frame.type === "event") notifications.push("live");
+		});
 
 		first.readyState = FakeWebSocket.CLOSED;
 		first.emit("close");
@@ -654,12 +657,13 @@ test("SdkClient isolates reconnect observers from transport settlement", async (
 		const replacement = FakeWebSocket.instances[1];
 		replacement.open();
 		replacement.message({ type: "hello", connectionId: "second" });
+		replacement.message({ type: "event", seq: 3 });
 		for (let index = 0; index < 4; index++) await flush();
 		const frame = sent(replacement);
 		replacement.message({ type: "control_response", id: frame.id, ok: true });
 
 		await expect(request).resolves.toMatchObject({ ok: true });
-		expect(notifications).toEqual(["reconnected"]);
+		expect(notifications).toEqual(["reconnected", "live"]);
 		await client.close();
 	});
 });
