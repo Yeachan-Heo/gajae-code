@@ -1063,8 +1063,9 @@ describe("remote compaction setting", () => {
 		const serialized = JSON.stringify(remote?.replacementHistory);
 		expect(serialized).toContain("[redacted]");
 		expect(serialized).not.toContain("raw secret");
-		// A context transform that supplies no entry ids gets no guessed positional provenance.
-		expect(remote?.retainedUserEntryIds).toBeUndefined();
+		// A context transform that supplies no entry ids gets explicit unknown ids instead of
+		// guessed positional provenance.
+		expect(remote?.retainedUserEntryIds).toEqual([null, null]);
 	});
 
 	it("never persists raw retained turns when a custom context builder redacts and omits retained users", async () => {

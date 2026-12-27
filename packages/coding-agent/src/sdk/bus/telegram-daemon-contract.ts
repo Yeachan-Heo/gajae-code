@@ -333,8 +333,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * asks only accept provider-verified chat replies.
  * Generation 248 attests provider credential provenance bound to the exact
  * connection, replacing owners that only declare a client capability.
+ * Generation 253 keeps Telegram notification subscriptions attached across slow
+ * frames and lets an idle host re-attach without displacing a live attachment.
+ * Generation 254 reports model admission refusals separately from provider failures.
  */
-export const DAEMON_GENERATION = 253;
+export const DAEMON_GENERATION = 254;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
