@@ -4764,6 +4764,31 @@ function anchorCleanupReceiptTree(
 	return rebindArtifactTreeDevices(tree, target.identity.dev, dev, platform);
 }
 
+function anchorCleanupReceiptTaskArtifactOwnerEvidence(
+	evidence: TaskArtifactOwnerDeletionEvidence,
+	target: RetiredTarget,
+	platform: NodeJS.Platform,
+): TaskArtifactOwnerDeletionEvidence {
+	const persistedDev = target.persistedDev;
+	if (platform !== "win32" || persistedDev === undefined || persistedDev === target.identity.dev) return evidence;
+	if (target.volumeGuid === undefined) throw new Error("durability_failed");
+	let evidenceDev: bigint;
+	try {
+		evidenceDev = canonicalPersistedDeviceId(BigInt(evidence.locator.directoryDev), platform);
+	} catch (cause) {
+		throw new Error("durability_failed", { cause });
+	}
+	const persisted = canonicalPersistedDeviceId(persistedDev, platform);
+	if (evidenceDev === persisted) return evidence;
+	const live = canonicalPersistedDeviceId(target.identity.dev, platform);
+	if (evidenceDev !== live) throw new Error("durability_failed");
+	try {
+		return rebindTaskArtifactOwnerDeletionEvidence(evidence, live, persisted, platform, target.volumeGuid);
+	} catch (cause) {
+		throw new Error("durability_failed", { cause });
+	}
+}
+
 function cleanupReceipt(scope: ManagedScope, tombstone: string, receipt: CleanupReceipt): Record<string, unknown> {
 	const platform = managedScopePlatform(scope);
 	return {
@@ -5989,6 +6014,18 @@ async function publishCleanupCompleted(
 			!pendingCleanupReceipt(scope, tombstone, target)?.taskArtifactOwnerTranscriptDeleted)
 	)
 		throw new Error("durability_failed");
+	const anchoredOwnerEvidence =
+		ownerReceipt && ownerOutcome?.kind === "completed"
+			? anchorCleanupReceiptTaskArtifactOwnerEvidence(
+					ownerReceipt.taskArtifactOwnerDeletionEvidence,
+					target,
+					managedScopePlatform(scope),
+				)
+			: undefined;
+	const anchoredOwnerOutcome =
+		anchoredOwnerEvidence && ownerOutcome?.kind === "completed"
+			? { ...ownerOutcome, evidence: anchoredOwnerEvidence }
+			: undefined;
 	try {
 		await publishManagedTombstone(
 			cleanupReceiptPath(tombstone, target, "completed", 1),
@@ -6004,10 +6041,10 @@ async function publishCleanupCompleted(
 					cwd: target.cwd,
 					identity: anchorCleanupReceiptIdentity(target.identity, target),
 				},
-				...(ownerReceipt && ownerOutcome
+				...(anchoredOwnerEvidence && anchoredOwnerOutcome
 					? {
-							taskArtifactOwnerDeletionEvidence: ownerReceipt.taskArtifactOwnerDeletionEvidence,
-							taskArtifactOwnerRetirementOutcome: ownerOutcome,
+							taskArtifactOwnerDeletionEvidence: anchoredOwnerEvidence,
+							taskArtifactOwnerRetirementOutcome: anchoredOwnerOutcome,
 							taskArtifactOwnerRetired: true,
 							taskArtifactOwnerTranscriptDeleted: true,
 						}

@@ -28,6 +28,7 @@ import {
 	type ManagedDeleteCandidateResult,
 	managedDirectoryIdentityForScope,
 	managedGcProtocolScopeInspectorForScope,
+	prepareManagedSessionScopeForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceipt,
@@ -475,6 +476,180 @@ describe("managed task-artifact owner cleanup", () => {
 			open.mockRestore();
 			verifyPath.mockRestore();
 			verifyExpected.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
+	it("anchors completed cleanup owner evidence across successive verified Windows serial renumbers", async () => {
+		const fixture = await serialRenumberedFixture("prepared");
+		const receiptsDirectory = path.join(
+			managedInternalDirectory(fixture.scope),
+			MANAGED_RECEIPTS_DIRECTORY,
+			MANAGED_SESSION_BINDING_FILE,
+		);
+		const preparedName = fs
+			.readdirSync(receiptsDirectory)
+			.find(name => name.startsWith("gc-retirement-") && name.endsWith("-prepared.json"));
+		if (!preparedName) throw new Error("Missing prepared owner receipt");
+		const preparedRecord = JSON.parse(fs.readFileSync(path.join(receiptsDirectory, preparedName), "utf8")) as {
+			taskArtifactOwnerDeletionEvidence: { volumeGuid?: string; locator: { directoryDev: string } };
+		};
+		const evidence = preparedRecord.taskArtifactOwnerDeletionEvidence;
+		const preparedPath = path.join(managedInternalDirectory(fixture.scope), MANAGED_RECEIPTS_DIRECTORY, preparedName);
+		fs.writeFileSync(preparedPath, `${JSON.stringify(preparedRecord)}\n`, { mode: 0o600 });
+		fs.rmSync(receiptsDirectory, { recursive: true, force: true });
+		const originalRemove = native.exactRemoveDirectoryTree;
+		const removeTree = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (pathname === fixture.ownerPath || pathname === `${fixture.ownerPath}.removing`) {
+				fs.rmSync(String(pathname), { recursive: true, force: true });
+				return { ok: true } as NativeExactUnlinkResult;
+			}
+			return originalRemove(pathname, tree, options);
+		});
+		const candidate = candidateFor(fixture.scope, fixture.transcriptPath);
+		const oldDev = BigInt(fixture.oldLocator.directoryDev);
+		const liveDev = BigInt(fixture.locator.directoryDev);
+		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		expect(liveDev).not.toBe(oldDev);
+		const tombstoneName = `${crypto.createHash("sha256").update("windows-old-authorization").digest("hex")}.json`;
+		const tombstonePath = path.join(managedInternalDirectory(fixture.scope), "tombstones", tombstoneName);
+		fs.writeFileSync(
+			tombstonePath,
+			`${JSON.stringify({
+				schemaVersion: 2,
+				state: "retired",
+				scope: scopeDigest(fixture.scope.platform, fixture.scope.canonicalCwd),
+				targets: [
+					{
+						path: fixture.transcriptPath,
+						sessionId: fixture.sessionId,
+						cwd: fixture.cwd,
+						provenance: "v2",
+						...(evidence.volumeGuid === undefined ? {} : { volumeGuid: evidence.volumeGuid }),
+						identity: {
+							canonicalPath: candidate.identity.canonicalPath,
+							sessionId: candidate.identity.sessionId,
+							dev: oldDev.toString(),
+							ino: candidate.identity.ino.toString(),
+							nlink: transcriptStat.nlink.toString(),
+							size: candidate.identity.size,
+							mtimeMs: candidate.identity.mtimeMs,
+							mtimeNs: candidate.identity.mtimeNs.toString(),
+							sha256: candidate.identity.sha256,
+						},
+						taskArtifactOwnerDeletionEvidence: evidence,
+					},
+				],
+			})}\n`,
+			{ mode: 0o600 },
+		);
+		await expect(prepareManagedSessionScopeForWrite(fixture.scope)).resolves.toMatchObject({ kind: "resolved" });
+		const tombstones = path.join(managedInternalDirectory(fixture.scope), "tombstones");
+		const completedName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-completed-"));
+		if (!completedName) throw new Error("Missing completed cleanup receipt");
+		const completed = JSON.parse(fs.readFileSync(path.join(tombstones, completedName), "utf8")) as {
+			target: { identity: { dev: string } };
+			taskArtifactOwnerDeletionEvidence: { locator: { directoryDev: string } };
+			taskArtifactOwnerRetirementOutcome: { evidence: { locator: { directoryDev: string } } };
+		};
+		expect(completed.target.identity.dev).toBe(oldDev.toString());
+		expect(completed.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(oldDev.toString());
+		expect(completed.taskArtifactOwnerRetirementOutcome.evidence.locator.directoryDev).toBe(oldDev.toString());
+		const receipt = await ownerReceipt(fixture);
+		expect(receipt?.state).toBe("owner_retired");
+		expect(receipt?.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(liveDev.toString());
+
+		// A second serial renumber after completion must still validate the anchored receipt.
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const verifyExpected = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const verifyPath = vi
+			.spyOn(native, "verifyOwnerOnlyPathSecurity")
+			.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const sessionsRoot = path.resolve(fixture.sessionsRoot);
+		const underShiftedPath = (target: unknown): boolean => {
+			const resolved = path.resolve(String(target));
+			return resolved === sessionsRoot || resolved.startsWith(`${sessionsRoot}${path.sep}`);
+		};
+		const shiftedStat = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: liveDev + 2n });
+		const open = vi.spyOn(fs, "openSync").mockImplementation(((
+			target: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(target) ? shiftedStat(stat) : stat;
+		}) as typeof fs.lstatSync);
+		const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(descriptor) ?? "")
+				? shiftedStat(stat)
+				: stat;
+		}) as typeof fs.fstatSync);
+		try {
+			const bindingPath = path.join(fixture.scope.directoryPath, MANAGED_SESSION_BINDING_FILE);
+			const protocolPath = managedInternalDirectory(fixture.scope);
+			const binding = captureManagedFileNoFollow(bindingPath);
+			const bindingStat = fs.lstatSync(bindingPath, { bigint: true });
+			const scopeStat = fs.lstatSync(fixture.scope.directoryPath, { bigint: true });
+			const protocolStat = fs.lstatSync(protocolPath, { bigint: true });
+			await expect(
+				managedGcProtocolScopeInspectorForScope(fixture.scope)([
+					{
+						scopePath: fixture.scope.directoryPath,
+						scopeIdentity: {
+							path: fixture.scope.directoryPath,
+							dev: scopeStat.dev.toString(),
+							ino: scopeStat.ino.toString(),
+						},
+						bindingIdentity: {
+							name: MANAGED_SESSION_BINDING_FILE,
+							dev: binding.identity.dev.toString(),
+							ino: binding.identity.ino.toString(),
+							nlink: binding.identity.nlink.toString(),
+							size: binding.identity.size,
+							mtimeNs: binding.identity.mtimeNs.toString(),
+							ctimeNs: binding.identity.ctimeNs.toString(),
+							mode: Number(bindingStat.mode & 0o777n),
+							sha256: binding.identity.sha256,
+						},
+						protocolIdentity: {
+							path: protocolPath,
+							dev: protocolStat.dev.toString(),
+							ino: protocolStat.ino.toString(),
+							mtimeNs: protocolStat.mtimeNs.toString(),
+							ctimeNs: protocolStat.ctimeNs.toString(),
+							mode: Number(protocolStat.mode & 0o777n),
+						},
+					},
+				]),
+			).resolves.toHaveLength(1);
+		} finally {
+			fstat.mockRestore();
+			lstat.mockRestore();
+			open.mockRestore();
+			verifyPath.mockRestore();
+			verifyExpected.mockRestore();
+			removeTree.mockRestore();
 			if (platform) Object.defineProperty(process, "platform", platform);
 		}
 	});
