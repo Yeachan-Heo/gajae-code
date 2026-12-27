@@ -2930,6 +2930,51 @@ it("stages and promotes default model selection without hydrating retired histor
 	}
 });
 
+it("promotes a default model selection on storage without exact replacement", async () => {
+	const storage = new MemorySessionStorage();
+	// replaceExactSync is optional on SessionStorage; custom adapters may leave it out.
+	Object.defineProperty(storage, "replaceExactSync", { value: undefined });
+	const sessionFile = "/sessions/selection-without-exact-replacement.jsonl";
+	const records = [
+		{ type: "session", version: 5, id: "selection-no-exact", timestamp: "0", cwd: "/cwd" },
+		{ type: "custom", id: "cold", parentId: null, timestamp: "0", customType: "x", data: {} },
+		{ type: "custom", id: "kept", parentId: "cold", timestamp: "0", customType: "x", data: {} },
+		{
+			type: "compaction",
+			id: "compact",
+			parentId: "kept",
+			timestamp: "0",
+			summary: "summary",
+			firstKeptEntryId: "kept",
+			tokensBefore: 10,
+		},
+	];
+	storage.writeTextSync(sessionFile, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const open = () =>
+		SessionManager.open(
+			sessionFile,
+			SessionManager.explicitDestination("/sessions"),
+			storage,
+			"copy-retain",
+			"enabled",
+		);
+	const manager = await open();
+	try {
+		expect(manager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		const stage = await manager.stageDefaultModelSelection("provider/model", "high", { appendThinkingLevel: true });
+		expect(manager.promoteDefaultModelSelection(stage)).toEqual({ kind: "promoted" });
+	} finally {
+		await manager.close();
+	}
+	const reopened = await open();
+	try {
+		expect(reopened.getLastModelChangeRole()).toBe("default");
+		expect(reopened.getEntry("cold")).toMatchObject({ id: "cold" });
+	} finally {
+		await reopened.close();
+	}
+});
+
 it("recovers eagerly when staged selection publication outlives marker publication", async () => {
 	class MarkerFailureStorage extends MemorySessionStorage {
 		failMarkers = false;

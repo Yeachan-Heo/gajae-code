@@ -19302,7 +19302,8 @@ export class SessionManager {
 		const boundedExplicit =
 			this.destination.kind !== "managed" &&
 			typeof this.#storage.openStagedWriter === "function" &&
-			typeof this.#storage.readRangeSync === "function";
+			typeof this.#storage.readRangeSync === "function" &&
+			typeof this.#storage.replaceExactSync === "function";
 		const boundedCold =
 			persistsToExistingFile &&
 			this.#coldSidecarActive() &&
