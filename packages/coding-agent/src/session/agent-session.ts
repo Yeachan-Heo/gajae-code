@@ -28421,6 +28421,12 @@ export class AgentSession {
 		}
 	}
 
+	#assertSummarySaveNotPending(): void {
+		if (this.#modelRegistry.hasPendingSavedModelCommit()) {
+			throw new Error("Provider configuration is being saved. Retry navigation after the active request finishes.");
+		}
+	}
+
 	/** Synchronous active-model admission at the root provider-dispatch boundary. */
 	#assertActiveModelCurrent(): void {
 		const model = this.model;
@@ -28462,11 +28468,7 @@ export class AgentSession {
 			const commitGeneration = registry.savedModelCommitGeneration;
 			let candidate = this.#catalogBinding(current);
 			// A queued provider-setup commit publishes first, then the verdict is taken again.
-			if (options.streamingSummary && registry.hasPendingSavedModelCommit()) {
-				throw new Error(
-					"Provider configuration is being saved. Retry navigation after the active request finishes.",
-				);
-			}
+			if (options.streamingSummary) this.#assertSummarySaveNotPending();
 			const pending = this.#unsettledCatalog(current);
 			if (pending) {
 				retry();
@@ -41655,6 +41657,13 @@ export class AgentSession {
 				// A branch summary is a new request on the active model: admitted before any teardown,
 				// so a refusal leaves an in-flight prompt untouched. Its dispatch may itself block a save.
 				if (await revalidateSummaryBinding(this.isStreaming)) return { cancelled: true, aborted: true };
+				// A save can queue between the async verdict and this continuation. Do not
+				// abort a live request just to unblock a save that invalidates navigation.
+				if (summarySignal.aborted) return { cancelled: true, aborted: true };
+				if (this.isStreaming && this.model && this.#modelRegistry.isCatalogModel?.(this.model)) {
+					this.#assertSummarySaveNotPending();
+					this.#assertCapturedModelCurrent(this.model);
+				}
 			}
 
 			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();

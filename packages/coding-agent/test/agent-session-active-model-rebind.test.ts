@@ -334,7 +334,11 @@ describe("AgentSession active model rebind after a provider configuration change
 		};
 	}
 
-	for (const timing of ["before navigation", "during endpoint evidence lookup"] as const)
+	for (const timing of [
+		"before navigation",
+		"during endpoint evidence lookup",
+		"after the admission verdict",
+	] as const)
 		it(`refuses summarized navigation when a held request blocks a save ${timing}`, async () => {
 			const started = Promise.withResolvers<void>();
 			const releaseStream = Promise.withResolvers<void>();
@@ -393,6 +397,15 @@ describe("AgentSession active model rebind after a provider configuration change
 					save();
 					await Bun.sleep(0);
 					expect(registry.find(provider, modelId)?.baseUrl).toBe(endpointA);
+				} else if (timing === "after the admission verdict") {
+					// The first synchronous verdict is valid. Queue a save before its caller
+					// resumes from the await and starts tearing down the running prompt.
+					const lookup = registry.getCurrentModelRow.bind(registry);
+					vi.spyOn(registry, "getCurrentModelRow").mockImplementationOnce((...args) => {
+						const row = lookup(...args);
+						queueMicrotask(save);
+						return row;
+					});
 				} else {
 					await registry.refresh("offline");
 					evidence.mockImplementationOnce(async () => {
