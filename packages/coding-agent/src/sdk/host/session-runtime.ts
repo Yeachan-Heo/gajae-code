@@ -10,7 +10,7 @@ import {
 } from "@gajae-code/agent-core";
 import type { AttemptScope } from "@gajae-code/agent-core/attempt-scope";
 import type { Api, ImageContent, Model, ProviderDiagnostic } from "@gajae-code/ai/core";
-import { logger } from "@gajae-code/utils";
+import { isLocalModelRefusal, logger } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../async";
 import {
 	getProxyRoutableProviders,
@@ -49,6 +49,7 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
 import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
@@ -1103,7 +1104,13 @@ const EMPTY_PROMPT_FAILURE = { code: "prompt_failed", message: "Prompt submissio
  * classifier so a failed terminal can never be quarantined on reload.
  */
 function canonicalFailedOutcome(
-	failure?: { code?: unknown; message?: unknown; providerCode?: unknown; providerDiagnostic?: unknown },
+	failure?: {
+		code?: unknown;
+		message?: unknown;
+		providerCode?: unknown;
+		providerDiagnostic?: unknown;
+		localRefusal?: unknown;
+	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
 	evidence: PromptFailureEvidence = {},
 	providerCode?: string,
@@ -1121,6 +1128,7 @@ function canonicalFailedOutcome(
 				? { providerCode: known }
 				: {}),
 		evidence,
+		...(failure?.localRefusal === true ? { localRefusal: true } : {}),
 		...providerDiagnosticField(providerDiagnostic ?? failure?.providerDiagnostic),
 	});
 }
@@ -1147,7 +1155,11 @@ function canonicalTerminalOutcome(
 		}
 		if (candidate.kind === "failed")
 			return canonicalFailedOutcome(
-				{ code: candidate.code, message: (outcome as { message?: unknown }).message },
+				{
+					code: candidate.code,
+					message: (outcome as { message?: unknown }).message,
+					localRefusal: (outcome as { localRefusal?: unknown }).localRefusal,
+				},
 				candidate.provenance === "deadline" ? "deadline" : "agent_failed",
 				evidence,
 				typeof candidate.providerCode === "string" ? candidate.providerCode : undefined,
@@ -3072,9 +3084,15 @@ function rejectionRecoveryIntent(error: unknown): {
  * after retry/fallback policy has settled, so this is the safe boundary at which
  * to publish the additive failure diagnostic before terminal reconciliation.
  */
-export function providerFailureFromAgentEnd(
-	event: unknown,
-): { code: string; message: string; providerCode?: string; providerDiagnostic?: ProviderDiagnostic } | undefined {
+export function providerFailureFromAgentEnd(event: unknown):
+	| {
+			code: string;
+			message: string;
+			providerCode?: string;
+			providerDiagnostic?: ProviderDiagnostic;
+			localRefusal?: true;
+	  }
+	| undefined {
 	try {
 		if (!event || typeof event !== "object") return undefined;
 		const messages = (event as { messages?: unknown }).messages;
@@ -3100,6 +3118,12 @@ export function providerFailureFromAgentEnd(
 			return undefined;
 		}
 		if (stopReason !== "error") return undefined;
+		if (isLocalModelRefusal(assistant))
+			return {
+				code: "model_unavailable",
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+				localRefusal: true,
+			};
 		let errorKind: unknown;
 		try {
 			errorKind = assistant.errorKind;

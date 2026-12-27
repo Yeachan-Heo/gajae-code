@@ -37,6 +37,26 @@ function recover(publish: (snapshot: Readonly<Record<string, unknown>>, enabledM
 	return withAtomicYamlConfigTransaction(globalPath, global => settings.withRecoveryModelPolicy(global, publish));
 }
 
+for (const scope of [{ projectSettings: false }, { skipProjectSettings: true }]) {
+	test(`keeps project settings out of profile recovery with ${Object.keys(scope)[0]}`, async () => {
+		await settings.close();
+		await Bun.write(projectPath, JSON.stringify(policy));
+		settings = await Settings.loadForScope({
+			cwd: path.dirname(path.dirname(projectPath)),
+			agentDir: path.dirname(globalPath),
+			...scope,
+		});
+		const locks: string[] = [];
+		FileLockTestHooks.afterParentMkdir = candidate => {
+			locks.push(candidate);
+		};
+		const published: string[][] = [];
+		await recover((_, models) => published.push(models));
+		expect(published).toEqual([[]]);
+		expect(locks).toEqual([`${globalPath}.lock`]);
+	});
+}
+
 test("requires an exact canonical Windows project boundary during recovery", () => {
 	const root = "C:\\Work\\Repo";
 	const contains = (target: string) => isRecoveryProjectPath(root, target, path.win32.sep);

@@ -238,6 +238,12 @@ import {
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm, wrapUntrustedContent } from "../session/messages";
 import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
+import {
+	captureProviderSendCredentialSnapshot,
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+	type ProviderSendCredentialSnapshot,
+} from "../session/provider-send-freshness";
 import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
@@ -706,6 +712,8 @@ export interface CreateAgentSessionOptions {
 	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
+	/** Require global opt-in for project MCP. Without it, supplied managers must enforce excludeProjectScope. */
+	requireProjectMcpOptIn?: boolean;
 	/**
 	 * Defer connecting an exact MCP config until the interactive UI is ready.
 	 * @internal CLI-only startup optimization; SDK callers retain synchronous loading by default.
@@ -1716,19 +1724,27 @@ function modelMatchesSavedSelector(
  *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
  *  skips the user's own MCP file too, since no native file is a grant named for this
  *  launch and either server would run, and its tools be called, outside the sandbox.
+ *  With no global value, a host can require opt-in for non-stdio transports too.
+ *  A requiring host that is not opted in excludes the project scope strictly:
+ *  project registrations cannot shadow user ones and project `disabledServers`
+ *  is ignored.
  */
 function nativeProjectMcpAutoload(
 	settings: Settings,
 	confined: boolean,
+	requireOptIn = false,
 ): {
 	enableProjectConfig: boolean;
+	excludeProjectScope: boolean;
 	allowProjectStdio: boolean;
 } {
-	if (confined) return { enableProjectConfig: false, allowProjectStdio: false };
+	if (confined) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
-	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
-	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
-	return { enableProjectConfig: true, allowProjectStdio: false };
+	if (configured === true) return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: true };
+	if (requireOptIn) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
+	if (configured === false)
+		return { enableProjectConfig: false, excludeProjectScope: false, allowProjectStdio: false };
+	return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: false };
 }
 
 function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model<Api>[]): ChainResolutionRegistry {
@@ -1771,6 +1787,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			masterModeContext: undefined,
 		};
 	}
+	// Pin authority before startup yields; callers can reuse the options object.
+	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager } = options;
+	const requireProjectMcpOptIn =
+		options.requireProjectMcpOptIn === true || options.inheritedContext?.requireProjectMcpOptIn === true;
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -1797,25 +1817,25 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	if (isCanonicalSubSession && options.mcpConfigPath !== undefined) {
 		throw new Error(MCP_CONFIG_PATH_SUBSESSION_ERROR);
 	}
-	if (options.mcpConfigPath !== undefined && options.mcpManager !== undefined) {
+	if (options.mcpConfigPath !== undefined && suppliedMcpManager !== undefined) {
 		throw new Error(MCP_CONFIG_PATH_AND_MANAGER_ERROR);
 	}
 	if (options.mcpConfigPath !== undefined && !path.isAbsolute(options.mcpConfigPath)) {
 		throw new Error(MCP_CONFIG_PATH_ABSOLUTE_ERROR);
 	}
-	if (isCanonicalSubSession && options.mcpManager?.isToolsOnly()) {
+	if (isCanonicalSubSession && suppliedMcpManager?.isToolsOnly()) {
 		throw new Error(MCP_TOOLS_ONLY_MANAGER_SUBSESSION_ERROR);
 	}
-	if (isCanonicalSubSession && options.inheritedMcpManager?.isToolsOnly()) {
+	if (isCanonicalSubSession && parentMcpManager?.isToolsOnly()) {
 		throw new Error(MCP_TOOLS_ONLY_MANAGER_SUBSESSION_ERROR);
 	}
 	const cwd = options.cwd ?? getProjectDir();
-	const explicitMcpConfigPath = !isCanonicalSubSession && !options.mcpManager ? options.mcpConfigPath : undefined;
+	const explicitMcpConfigPath = !isCanonicalSubSession && !suppliedMcpManager ? options.mcpConfigPath : undefined;
 	const lifecycleMcpOrigin = options.lifecycleMcpOrigin === true && explicitMcpConfigPath !== undefined;
 	const mcpCatalogSourceAvailable = hasMcpCatalogSource({
 		enableMcpAutoload: options.enableMcpAutoload,
 		hasSuppliedMcpManager:
-			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+			suppliedMcpManager !== undefined || (isCanonicalSubSession && parentMcpManager !== undefined),
 		// Inline bridge tools are deferred behind discovery like a manager's catalog; an
 		// ordinary custom tool that merely uses an `mcp__` name is not a catalog.
 		hasInlineMcpBridgeTools: options.customTools?.some(isMCPBridgeTool) ?? false,
@@ -2030,6 +2050,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const startupAuthConfig = startupAuthConfigResult.value;
 	let modelRegistry: ModelRegistry;
 	try {
+		// A snapshot of connected servers cannot cover a late registration or a child catalog update.
+		if (
+			requireProjectMcpOptIn &&
+			nativeProjectMcpAutoload(settings, suppliedSessionManager?.isFilesystemConfined() === true, true)
+				.excludeProjectScope &&
+			[suppliedMcpManager, parentMcpManager].some(manager => manager && !manager.excludesProjectScope())
+		) {
+			throw new Error("Supplied MCP managers must exclude project scope without global project MCP consent");
+		}
 		modelRegistry =
 			options.modelRegistry ??
 			new ModelRegistry(authStorage, path.join(agentDir, "models.yml"), settings, { agentDir });
@@ -3357,7 +3386,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (model) return formatModelString(model);
 			return undefined;
 		};
-		let mcpManager: MCPManager | undefined = options.mcpManager;
+		let mcpManager: MCPManager | undefined = suppliedMcpManager;
 		let ownsMcpManager = false;
 		let ownedMcpToolCache: MCPToolCache | null | undefined;
 		const getOwnedMcpToolCache = async (): Promise<MCPToolCache | null> => {
@@ -3429,7 +3458,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 		const rebindCwdCapturingAuthority = async (to: string): Promise<void> => {
 			if (!session) return;
-			if (options.mcpManager && !ownsMcpManager) {
+			if (suppliedMcpManager && !ownsMcpManager) {
 				throw new Error(
 					"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 				);
@@ -3465,7 +3494,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					});
 				}
 			}
-			if (!options.mcpManager && explicitMcpConfigPath === undefined) {
+			if (!suppliedMcpManager && explicitMcpConfigPath === undefined) {
 				const previousManager = mcpManager;
 				if (previousManager) await previousManager.disconnectAll().catch(() => {});
 				pluginMcpToolNames.length = 0;
@@ -3477,7 +3506,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
 				const confinedMcp = session.sessionManager.isFilesystemConfined();
-				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
+				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 				try {
 					// `--no-mcp` covers the whole session: a rescope must not autoload the
 					// target's conventional configs after startup skipped them.
@@ -3487,6 +3516,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							: await loadAllMCPConfigs(to, {
 									agentDir,
 									enableProjectConfig: projectMcp.enableProjectConfig,
+									excludeProjectScope: projectMcp.excludeProjectScope,
 									autoloadOnly: true,
 									nativeOnly: true,
 									settings,
@@ -3494,7 +3524,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					const { configs: pluginConfigs } = loadInstalledPlugins
-						? await buildPluginMcpConfigs({ cwd: to, includeProject: includeProjectPlugins })
+						? await buildPluginMcpConfigs({
+								cwd: to,
+								includeProject: includeProjectPlugins,
+								excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+							})
 						: { configs: {} };
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
@@ -3503,7 +3537,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...Object.fromEntries(
 							Object.keys(pluginConfigs).map(name => [
 								name,
-								{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+								{
+									provider: "gjc-plugins",
+									providerName: "GJC plugin bundle",
+									level: projectMcp.excludeProjectScope ? "user" : "project",
+								},
 							]),
 						),
 					};
@@ -3523,6 +3561,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 								toolCacheServerNames: conventionalCacheServerNames,
 								allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+								enableProjectConfig: projectMcp.enableProjectConfig,
+								excludeProjectScope: projectMcp.excludeProjectScope,
 								confined: confinedMcp,
 							},
 						);
@@ -3757,7 +3797,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			...(!isCanonicalSubSession &&
 			!options.bashRestrictionProfile &&
 			(options.bashAllowedPrefixes ?? []).length === 0 &&
-			!options.mcpManager &&
+			!suppliedMcpManager &&
 			explicitMcpConfigPath === undefined &&
 			options.workspaceTree === undefined &&
 			// SessionManager.moveTo refuses a confined session (CONFINED_SESSION_MOVE_ERROR).
@@ -3771,7 +3811,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 										"This session has already been rescoped; only one agent-invoked move is allowed per session.",
 									);
 								}
-								if (options.mcpManager && !ownsMcpManager) {
+								if (suppliedMcpManager && !ownsMcpManager) {
 									throw new Error(
 										"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 									);
@@ -4074,7 +4114,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				Promise.resolve(session?.requestForegroundBashBackground(reason, adapter) ?? false),
 
 			getCredentialSessionId: () => session?.credentialSessionId ?? credentialSessionId,
-			getMcpManager: () => mcpManager ?? options.inheritedMcpManager,
+			getMcpManager: () => mcpManager ?? parentMcpManager,
 			isManagedSessionDestination: () => sessionManager.isManagedDestination(),
 			getActiveSkillState: () => session?.getActiveSkillState(),
 			getActiveSkillPhase: () => session?.getActiveSkillPhase(),
@@ -4597,10 +4637,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return result;
 		};
+		// Deferred discovery and the manager enforcing it must use the same consent snapshot.
+		const confinedMcp = sessionManager.isFilesystemConfined();
+		const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 		const discoverHostedChildMcp = async (gate: InheritedContextGate) => {
 			const identities = gate.authorizedMcpToolIdentities();
 			if (!identities) throw new Error("Inherited MCP authority is not installed.");
-			const projectMcp = nativeProjectMcpAutoload(settings, sessionManager.isFilesystemConfined());
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (enableMcpAutoload) {
@@ -4608,6 +4650,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const loaded = await loadAllMCPConfigs(cwd, {
 						agentDir,
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
+						confined: confinedMcp,
 						autoloadOnly: true,
 						nativeOnly: true,
 						settings,
@@ -4628,7 +4672,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			let pluginConfigs: Record<string, MCPServerConfig> = {};
 			let pluginMcpProvenance: ReadonlyMap<string, GjcPluginMcpServerProvenance> = new Map();
 			try {
-				const pluginResult = await buildPluginMcpConfigs({ cwd });
+				const pluginResult = loadInstalledPlugins
+					? await buildPluginMcpConfigs({
+							cwd,
+							includeProject: includeProjectPlugins,
+							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+						})
+					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				pluginConfigs = pluginResult.configs;
 				pluginMcpProvenance = pluginResult.serverProvenance;
 				for (const q of pluginResult.quarantine) {
@@ -4661,7 +4711,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				...Object.fromEntries(
 					Object.keys(pluginConfigs).map(name => [
 						name,
-						{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+						{
+							provider: "gjc-plugins",
+							providerName: "GJC plugin bundle",
+							level: projectMcp.excludeProjectScope ? "user" : "project",
+						},
 					]),
 				),
 			} as Record<string, SourceMeta>;
@@ -4738,6 +4792,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// signed inherited context installs the parent-authorized identities.
 			const owned = new MCPManager(cwd, null, {
 				sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
+				allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+				enableProjectConfig: projectMcp.enableProjectConfig,
+				excludeProjectScope: projectMcp.excludeProjectScope,
+				confined: confinedMcp,
 			});
 			owned.setAuthStorage(authStorage);
 			const cleanupOwned = registerOwnedMcpManagerCleanup(owned);
@@ -4764,8 +4822,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const confinedMcp = sessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (enableMcpAutoload) {
@@ -4775,10 +4831,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `gjc mcp add` (user scope) writes; an SDK embedder that runs on
 						// its own agent directory autoloads its own registrations.
 						agentDir,
-						// Non-stdio project MCP stays on unless the user/global layer
-						// sets `mcp.enableProjectConfig` to false. Project files cannot
-						// set that flag. Project stdio also needs it explicitly true.
+						// Project files cannot grant consent. Hosts may require the same
+						// explicit user opt-in for network transports as for stdio.
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
 						autoloadOnly: true,
 						// Runtime authority is GJC's native `.gjc` config in both scopes;
 						// Claude Code/Codex MCP files are explicit import sources into
@@ -4806,7 +4862,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Always-on GJC plugin-bundle MCP servers, merged over conventional
 			// servers on name collisions. Top-level sessions own a manager and
 			// connect the validated servers; subagents inherit the parent's manager
-			// via options.mcpManager and never spawn their own (prevents duplicate
+			// via suppliedMcpManager and never spawn their own (prevents duplicate
 			// processes and leaks). Per the plugin product contract, connected MCP
 			// tools are surfaced as always-on tools rather than gated behind MCP
 			// selection.
@@ -4816,7 +4872,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					quarantine,
 					serverProvenance: pluginMcpProvenance,
 				} = loadInstalledPlugins
-					? await buildPluginMcpConfigs({ cwd, includeProject: includeProjectPlugins })
+					? await buildPluginMcpConfigs({
+							cwd,
+							includeProject: includeProjectPlugins,
+							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				for (const q of quarantine) {
 					gjcFindings.add({
@@ -4834,7 +4894,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					isIssuedSessionMcpControlGrant(options.sessionMcpControlGrant) &&
 					options.deferMcpConfigStartup === true &&
 					enableMcpAutoload &&
-					options.mcpManager === undefined &&
+					suppliedMcpManager === undefined &&
 					explicitMcpConfigPath === undefined &&
 					!isCanonicalSubSession &&
 					pluginNames.size === 0;
@@ -4845,7 +4905,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					...Object.fromEntries(
 						Object.keys(configs).map(name => [
 							name,
-							{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+							{
+								provider: "gjc-plugins",
+								providerName: "GJC plugin bundle",
+								level: projectMcp.excludeProjectScope ? "user" : "project",
+							},
 						]),
 					),
 				};
@@ -4870,6 +4934,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 							toolCacheServerNames: conventionalCacheServerNames,
 							allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+							enableProjectConfig: projectMcp.enableProjectConfig,
+							excludeProjectScope: projectMcp.excludeProjectScope,
 							confined: confinedMcp,
 							...(maxPluginMcpStartupWaitMs === undefined
 								? {}
@@ -4947,7 +5013,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// They subscribe to catalog changes but never connect or dispose it; the
 			// facade is carried explicitly by the parent scope. A strict allowlist
 			// without any MCP tool name never subscribes at all.
-			const inherited = mcpManager ?? options.inheritedMcpManager;
+			const inherited = mcpManager ?? parentMcpManager;
 			const allowlistPermitsMcp =
 				strictToolAllowlist === undefined || [...strictToolAllowlist].some(name => isMCPToolName(name));
 			if (inherited && allowlistPermitsMcp) {
@@ -5171,6 +5237,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
 						credentialRowId,
 						enableMcpAutoload,
+						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
 						modelId: `${session.model.provider}/${session.model.id}`,
 						tools: activeToolNames,
 						mcpTools: Object.fromEntries(mcpToolEntries),
@@ -6733,8 +6800,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				guardToolForUltragoalAsk(
 					tool,
 					() => sessionManager.getCwd(),
-					() => ({ sessionId: sessionManager.getSessionId?.() ?? null }),
-					() => session?.getSessionAgentDir(),
+					// AgentSession reuses this proxy rather than installing a second ask guard.
+					() => ({
+						sessionId: sessionManager.getSessionId?.() ?? null,
+						skipProjectSettings: sessionManager.isFilesystemConfined() || settings.skipsProjectSettings,
+					}),
+					toolSession.getSessionAgentDir,
 				),
 			);
 
@@ -6848,18 +6919,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const hasExplicitScopePolicy =
 				modelRegistry.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
 				modelRegistry.authStorage.hasSessionCredentialAuto(provider, credentialSessionId);
-			const resolution = await lookupSessionApiKey(
-				modelRegistry,
-				provider,
-				credentialSessionId,
-				liveModel,
-				!hasExplicitScopePolicy,
-				signal,
-			);
-			resolvedCredentialScopes.set(provider, resolution.credentialSessionId);
-			return resolution.credentialRowId === undefined
-				? { apiKey: resolution.apiKey }
-				: { apiKey: resolution.apiKey, credentialId: resolution.credentialRowId };
+			const resolveOnce = async () => {
+				modelRegistry.synchronizeProviderCredential(provider);
+				const snapshot = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				const resolution = await lookupSessionApiKey(
+					modelRegistry,
+					provider,
+					credentialSessionId,
+					liveModel,
+					!hasExplicitScopePolicy,
+					signal,
+				);
+				const current = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				return { resolution, generation: snapshot.generation, stable: current.generation === snapshot.generation };
+			};
+			let resolved = await resolveOnce();
+			if (!resolved.stable) resolved = await resolveOnce();
+			resolvedCredentialScopes.set(provider, resolved.resolution.credentialSessionId);
+			return {
+				apiKey: resolved.resolution.apiKey,
+				credentialGeneration: resolved.generation,
+				...(resolved.resolution.credentialRowId === undefined
+					? {}
+					: { credentialId: resolved.resolution.credentialRowId }),
+			};
 		};
 		const resolvedCredentialType = (provider: string): "api_key" | "oauth" | undefined => {
 			const scope = resolvedCredentialScopes.has(provider)
@@ -6977,9 +7060,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									};
 								})()
 							: {};
+					const credentialScope = resolvedCredentialScopes.has(streamModel.provider)
+						? resolvedCredentialScopes.get(streamModel.provider)
+						: credentialSessionId;
+					const credentialSnapshot: ProviderSendCredentialSnapshot = {
+						...(providerOptions.credentialGeneration === undefined
+							? {}
+							: { generation: providerOptions.credentialGeneration }),
+					};
+					const freshness = createProviderSendFreshness(
+						modelRegistry,
+						streamModel,
+						credentialScope,
+						credentialSnapshot,
+						providerOptions.signal ?? streamOptions?.signal,
+					);
+					const onProviderDispatch = composeProviderDispatchCallbacks(
+						providerOptions.onProviderDispatch,
+						freshness,
+					);
 					return streamSimple(providerModel, context, {
 						...scopedOptions,
 						...antigravityAcpOptions,
+						...(onProviderDispatch ? { onProviderDispatch } : {}),
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
 								? resolvedCredentialScopes.get(provider)
@@ -7004,6 +7107,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								)
 							) {
 								return undefined;
+							}
+							// The replacement credential is the one the retried dispatch will send; refresh
+							// the freshness capture so its own deliberate rotation passes this attempt.
+							if (replacement.credentialGeneration !== undefined) {
+								credentialSnapshot.generation = replacement.credentialGeneration;
 							}
 							// The retry re-dispatches this same model object, so its generated header must
 							// follow the replacement row. streamSimple permits one auth replacement on
@@ -7118,10 +7226,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
 			const currentSessionManager = session?.sessionManager ?? sessionManager;
 			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp);
+			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp, requireProjectMcpOptIn);
 			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
+				excludeProjectScope: projectMcp.excludeProjectScope,
 				autoloadOnly: false,
 				includeDisabled: true,
 				nativeOnly: true,
@@ -8054,7 +8163,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// registered once in the session-owned catalog. A pending conventional
 		// deferral wires its own callbacks from the starter after it connects, so
 		// nothing is wired here yet.
-		if (mcpManager && !options.mcpManager && explicitMcpConfigPath === undefined && !deferredConventionalMcp) {
+		if (mcpManager && !suppliedMcpManager && explicitMcpConfigPath === undefined && !deferredConventionalMcp) {
 			if (publishOwnedMcpTools) {
 				wireOwnedMcpToolSync();
 			} else if (!ownsMcpManager) {
