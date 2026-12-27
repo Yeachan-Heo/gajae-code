@@ -6,6 +6,7 @@ import type {
 	VideoReferenceContent,
 } from "../types";
 import { VIDEO_LIMIT_DIAGNOSTIC, VideoMediaBudget } from "../video-limits";
+import { filterResponsesAudio } from "./openai-responses-audio";
 
 type Item = Record<string, unknown>;
 
@@ -33,7 +34,10 @@ export function videoCallItem(meta: ToolCallProviderMetadata, callId: string): I
 	};
 }
 
-export function videoResultItem(meta: ToolResultProviderMetadata, callId: string): Item {
+export function videoResultItem(
+	meta: Exclude<ToolResultProviderMetadata, { type: "audio_read" }>,
+	callId: string,
+): Item {
 	return {
 		type: `${meta.type}_call_output`,
 		call_id: callId,
@@ -115,8 +119,13 @@ function adaptPart(part: Item, budget: VideoMediaBudget, enabled: boolean): Item
  * prior calls and change the budget. Both Responses and remote compaction use this pass.
  * T bridges the installed SDK union (which predates video) and native history records.
  */
-export function finalizeVideoInput<T>(items: T[], enabled: boolean, sampledFrames = false): T[] {
-	if (!enabled && !sampledFrames && !hasResponsesVideoItems(items)) return items;
+export function finalizeVideoInput<T>(
+	items: T[],
+	enabled: boolean,
+	options?: { sampledFrames?: boolean; audio?: boolean },
+): T[] {
+	const filtered = filterResponsesAudio(items, options?.audio === true);
+	if (!enabled && !options?.sampledFrames && filtered === items && !hasResponsesVideoItems(items)) return items;
 	const budget = new VideoMediaBudget();
 	const calls = new Map<string, string>();
 	const degraded = new Set<string>();
@@ -130,7 +139,7 @@ export function finalizeVideoInput<T>(items: T[], enabled: boolean, sampledFrame
 			summaries = [];
 		}
 	};
-	for (const value of items) {
+	for (const value of filtered) {
 		const item = value as Item;
 		const id = typeof item.call_id === "string" ? item.call_id : "";
 		if (isVideoCall(item.type)) {

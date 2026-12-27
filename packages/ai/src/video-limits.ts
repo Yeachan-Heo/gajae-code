@@ -1,5 +1,7 @@
-import type { ImageContent, Message, VideoReadMediaWireOutput } from "./types";
+import type { AudioAttachment, ImageContent, Message, VideoReadMediaWireOutput } from "./types";
 
+export const MAX_AUDIO_DURATION_SECONDS = 20 * 60;
+export const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 export const MAX_VIDEO_INLINE_BYTES = 512 * 1024 * 1024 - 1;
 export const MAX_VIDEO_FRAMES = 16_384;
 export const MAX_VIDEO_MEDIA_BYTES = 50 * 1024 * 1024;
@@ -8,7 +10,7 @@ export const VIDEO_LIMIT_DIAGNOSTIC = "Inline media limit exceeded. Try a shorte
 // The aggregate limit includes URL prefixes and base64 padding, unlike the decoded image limit.
 export class VideoMediaBudget {
 	#remaining = MAX_VIDEO_INLINE_BYTES;
-	#remainingAudio = 64 * 1024 * 1024;
+	#remainingAudio = MAX_AUDIO_BYTES;
 
 	get remainingInlineBytes(): number {
 		return this.#remaining;
@@ -52,7 +54,10 @@ export class VideoMediaBudget {
 
 /** Count the active branch only. Never charge a session for a prior session's reads. */
 export function getVideoMediaBudget(
-	messages: readonly (Message | { role: string; files?: { image?: ImageContent }[]; providerPayload?: unknown })[],
+	messages: readonly (
+		| Message
+		| { role: string; files?: { image?: ImageContent; audio?: AudioAttachment }[]; providerPayload?: unknown }
+	)[],
 ): VideoMediaBudget {
 	let budget = new VideoMediaBudget();
 	for (const message of messages) {
@@ -77,6 +82,12 @@ export function getVideoMediaBudget(
 			}
 			continue;
 		}
+		if ("audioAttachments" in message) {
+			for (const audio of message.audioAttachments ?? []) budget.consume(audio.audio_url, true);
+		}
+		if ("providerMetadata" in message && message.providerMetadata?.type === "audio_read") {
+			budget.consume(message.providerMetadata.output.audio_url, true);
+		}
 		if ("providerMetadata" in message && message.providerMetadata?.type === "video_read") {
 			const { output } = message.providerMetadata;
 			if (typeof output !== "string") budget.consumeRead(output);
@@ -88,6 +99,7 @@ export function getVideoMediaBudget(
 		}
 		if (message.role === "fileMention" && "files" in message) {
 			for (const file of message.files ?? []) {
+				if (file.audio) budget.consume(file.audio.audio_url, true);
 				if (file.image) budget.consume(`data:${file.image.mimeType};base64,${file.image.data}`);
 			}
 		}
