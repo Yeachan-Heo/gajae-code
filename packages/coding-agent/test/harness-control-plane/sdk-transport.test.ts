@@ -182,7 +182,42 @@ describe("SDK harness prompt acceptance", () => {
 		payload: { type: "agent_start", sessionId: "session", commandId: "command-id", turnId: "turn-id" },
 	});
 
-	for (const scenario of ["live ACK", "restored ACK", "failed turn after ACK"]) {
+	it("does not reopen a terminal already observed before the SDK ACK", async () => {
+		responses = validResponses();
+		let reconnect!: () => void;
+		let emit!: (frame: Record<string, unknown>) => void;
+		let requests = 0;
+		const sdk = await transport({
+			...client,
+			onReconnect: listener => {
+				reconnect = listener;
+				return () => {};
+			},
+			onFrame: listener => {
+				emit = listener;
+			},
+			request: async () => {
+				requests++;
+				return responses.replay;
+			},
+			control: async () => {
+				emit(promptStart());
+				emit({ type: "event", payload: { type: "agent_end", commandId: "command-id" } });
+				return responses.control;
+			},
+		});
+		try {
+			expect(await sdk.sendPrompt("first")).toMatchObject({ ack: true });
+			reconnect();
+			expect(requests).toBe(1);
+		} finally {
+			await sdk.close?.();
+		}
+		reconnect();
+		expect(sdk.isLive?.()).toBe(false);
+	});
+
+	for (const scenario of ["live ACK", "restored ACK", "failed turn after ACK", "exhausted reconnect"]) {
 		it(`settles only the acknowledged command on successful SDK reconnect: ${scenario}`, async () => {
 			const root = await mkdtemp(path.join(tmpdir(), "h"));
 			const sessionId = "session";
@@ -209,10 +244,14 @@ describe("SDK harness prompt acceptance", () => {
 				responses = validResponses();
 				let sends = 0;
 				let requests = 0;
+				let exhausted!: () => void;
 				let reconnect!: () => void;
 				let emit!: (frame: Record<string, unknown>) => void;
 				const sdk = await transport({
 					...client,
+					onReconnectFailed: listener => {
+						exhausted = listener;
+					},
 					onReconnect: listener => {
 						reconnect = listener;
 						return () => {};
@@ -272,7 +311,12 @@ describe("SDK harness prompt acceptance", () => {
 					type: "event",
 					payload: { type: "agent_end", sessionId, commandId, ...(failed ? { outcome: { kind: "failed" } } : {}) },
 				};
+				if (scenario === "exhausted reconnect") {
+					exhausted();
+					expect(sdk.isLive?.()).toBe(false);
+				}
 				await replay([foreign, end, end]);
+				expect(sdk.isLive?.()).toBe(true);
 				const settled = await ends();
 				expect(settled).toHaveLength(1);
 				expect(settled[0]).toMatchObject({

@@ -239,6 +239,7 @@ export async function createSdkSessionTransport(
 	let cursor = 0;
 	// Only the outstanding control request needs to collect a batch of starts.
 	let earlyStarts: Map<string, number> | undefined;
+	let earlyEnds: Set<string> | undefined;
 	let awaitingCommand: string | undefined;
 	// Unlike start evidence, a terminal is still needed after the start wait ends.
 	let pendingTerminal: string | undefined;
@@ -246,6 +247,7 @@ export async function createSdkSessionTransport(
 	let lastLiveStart: { cursor: number; commandId: string | undefined } | undefined;
 	let lastFrameAt: string | null = null;
 	let live = true;
+	let closed = false;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
 	// Initial replay and live traffic can both precede owner attachment. Retain
 	// only the terminal fields needed to settle a persisted command, never text.
@@ -255,7 +257,10 @@ export async function createSdkSessionTransport(
 			const event = frame.payload as Record<string, unknown>;
 			const id = event.commandId;
 			const terminal = (event.type ?? event.kind) === "agent_end" && typeof id === "string";
-			if (terminal && id === pendingTerminal) pendingTerminal = undefined;
+			if (terminal) {
+				earlyEnds?.add(id);
+				if (id === pendingTerminal) pendingTerminal = undefined;
+			}
 			if (terminal && missedEnds && !missedEnds.has(id)) {
 				const outcome = event.outcome as { kind?: unknown; reason?: unknown } | undefined;
 				missedEnds.set(id, {
@@ -333,8 +338,10 @@ export async function createSdkSessionTransport(
 		}
 	}
 	const unsubscribeReconnect = client.onReconnect(() => {
+		if (closed) return;
+		live = true;
 		reconnectEpoch++;
-		if (live && pendingTerminal) void recoverTerminal(pendingTerminal);
+		if (pendingTerminal) void recoverTerminal(pendingTerminal);
 	});
 	// The SDK normally reconnects on the next request. A pending command can
 	// block every such request, so start its bounded reconnect without sending a turn.
@@ -384,6 +391,7 @@ export async function createSdkSessionTransport(
 		async sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }> {
 			const sentEpoch = reconnectEpoch;
 			earlyStarts = new Map();
+			earlyEnds = new Set();
 			awaitingCommand = undefined;
 			lastLiveStart = undefined;
 			try {
@@ -396,8 +404,8 @@ export async function createSdkSessionTransport(
 					),
 				);
 				awaitingCommand = commandId;
-				pendingTerminal = commandId;
-				if (sentEpoch !== reconnectEpoch) void recoverTerminal(commandId);
+				pendingTerminal = earlyEnds.has(commandId) ? undefined : commandId;
+				if (pendingTerminal && sentEpoch !== reconnectEpoch) void recoverTerminal(pendingTerminal);
 				const start = earlyStarts.get(commandId);
 				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
 				return { commandId, ack: true };
@@ -410,6 +418,7 @@ export async function createSdkSessionTransport(
 				throw error;
 			} finally {
 				earlyStarts = undefined;
+				earlyEnds = undefined;
 			}
 		},
 		eventCursor: () => cursor,
@@ -459,6 +468,7 @@ export async function createSdkSessionTransport(
 		},
 		async close(): Promise<void> {
 			missedEnds = undefined;
+			closed = true;
 			live = false;
 			unsubscribeDisconnect();
 			unsubscribeReconnect();
