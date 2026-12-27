@@ -270,6 +270,8 @@ interface DefaultAssignmentRollbackSnapshot {
 	durableOwnership: DurableModelProfileOwnership;
 	modelRolesOverride: SettingValue<"modelRoles"> | undefined;
 	agentOverridesOverride: SettingValue<"task.agentModelOverrides"> | undefined;
+	modelRoleEntryRevisions: ReadonlyMap<string, symbol>;
+	agentModelOverrideEntryRevisions: ReadonlyMap<string, symbol>;
 	profileOverride: SettingValue<"modelProfile.default"> | undefined;
 	chain:
 		| {
@@ -326,6 +328,8 @@ export class SelectorController {
 			durableOwnership: readDurableModelProfileOwnership(this.ctx.settings),
 			modelRolesOverride: this.ctx.settings.getOverride("modelRoles"),
 			agentOverridesOverride: this.ctx.settings.getOverride("task.agentModelOverrides"),
+			modelRoleEntryRevisions: this.ctx.settings.getOverrideEntryRevisions("modelRoles"),
+			agentModelOverrideEntryRevisions: this.ctx.settings.getOverrideEntryRevisions("task.agentModelOverrides"),
 			profileOverride: this.ctx.settings.getOverride("modelProfile.default"),
 			chain: this.ctx.session.getConfiguredModelChainState("default"),
 			activeProfile: this.ctx.session.getActiveModelProfile?.(),
@@ -390,16 +394,28 @@ export class SelectorController {
 				rollbackErrors.push(rollbackError);
 			}
 		};
-		restore(() =>
-			snapshot.modelRolesOverride === undefined
-				? this.ctx.settings.clearOverride("modelRoles")
-				: this.ctx.settings.override("modelRoles", snapshot.modelRolesOverride),
-		);
-		restore(() =>
-			snapshot.agentOverridesOverride === undefined
-				? this.ctx.settings.clearOverride("task.agentModelOverrides")
-				: this.ctx.settings.override("task.agentModelOverrides", snapshot.agentOverridesOverride),
-		);
+		restore(() => {
+			if (snapshot.modelRolesOverride === undefined) {
+				this.ctx.settings.clearOverride("modelRoles", { preserveReplacement: true });
+				return;
+			}
+			this.ctx.settings.override("modelRoles", snapshot.modelRolesOverride, undefined, {
+				claimedKeys: Object.keys(snapshot.modelRolesOverride),
+				...(snapshot.modelRoleEntryRevisions.size > 0 ? { entryRevisions: snapshot.modelRoleEntryRevisions } : {}),
+			});
+		});
+		restore(() => {
+			if (snapshot.agentOverridesOverride === undefined) {
+				this.ctx.settings.clearOverride("task.agentModelOverrides", { preserveReplacement: true });
+				return;
+			}
+			this.ctx.settings.override("task.agentModelOverrides", snapshot.agentOverridesOverride, undefined, {
+				claimedKeys: Object.keys(snapshot.agentOverridesOverride),
+				...(snapshot.agentModelOverrideEntryRevisions.size > 0
+					? { entryRevisions: snapshot.agentModelOverrideEntryRevisions }
+					: {}),
+			});
+		});
 		restore(() =>
 			snapshot.profileOverride === undefined
 				? this.ctx.settings.clearOverride("modelProfile.default")

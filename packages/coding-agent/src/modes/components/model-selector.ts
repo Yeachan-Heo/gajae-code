@@ -72,7 +72,12 @@ import { type ModelSelectorValue, normalizeModelSelectorValue, selectorHead } fr
 import type { ModelProfileConfig } from "../../config/models-config-schema";
 import { getProviderAuthHealth } from "../../config/provider-auth-health";
 import { compareRankedProviders, type ProviderAuthState } from "../../config/provider-ranking";
-import type { RawSettings, Settings, SettingsAtomicPatch } from "../../config/settings";
+import {
+	publishRoleOverrideMap,
+	type RawSettings,
+	type Settings,
+	type SettingsAtomicPatch,
+} from "../../config/settings";
 import { type ThemeColor, theme } from "../../modes/theme/theme";
 import type { RoutingSettingsPreview } from "../../sdk/routing-settings";
 import { formatModelOnboardingInlineHint } from "../../setup/model-onboarding-guidance";
@@ -2200,7 +2205,7 @@ export class ModelSelectorComponent extends Container {
 		const next: Record<string, ModelSelectorValue> = { ...(overrides as Record<string, ModelSelectorValue>) };
 		if (value !== undefined) next[role.name] = value;
 		else delete next[role.name];
-		this.#settings.override(role.path, next, Symbol(), { claimedKeys: [role.name] });
+		publishRoleOverrideMap(this.#settings, role.path, next, [role.name]);
 	}
 
 	#commitRoleChain(

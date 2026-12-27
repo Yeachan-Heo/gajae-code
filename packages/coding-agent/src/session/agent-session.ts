@@ -386,7 +386,7 @@ import type {
 	SettingsGlobalConfigCandidate,
 	SkillsSettings,
 } from "../config/settings";
-import { onAppendOnlyModeChanged } from "../config/settings";
+import { onAppendOnlyModeChanged, publishRoleOverrideMap } from "../config/settings";
 import { getDefault, SETTINGS_SCHEMA, type SettingPath } from "../config/settings-schema";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
@@ -28147,10 +28147,8 @@ export class AgentSession {
 			? resolveModelProfileName(currentConfiguredProfileName, profileDefinitions)
 			: undefined;
 		if (this.#activeModelProfile && this.#activeModelProfile !== currentConfiguredProfileIdentity) {
-			if (!restoreOwnershipChanged) {
-				this.settings.clearOverride("modelRoles");
-				this.settings.clearOverride("task.agentModelOverrides");
-			}
+			if (!restoreOwnershipChanged)
+				this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
 			this.#releaseSessionModelProfileCache();
 		}
 		const explicitLevel = resolveThinkingLevelForModel(this.model, restoredExplicitThinkingLevel);
@@ -30521,13 +30519,22 @@ export class AgentSession {
 				const overrides = this.settings.getOverride(path);
 				if (!overrides) return;
 				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
-				for (const role of installedRoles) delete remaining[role];
-				if (clearDefault) delete remaining.default;
-				for (const [role, value] of Object.entries(remaining)) {
-					if (this.#runtimeRoleMatchesDurable(path, role, value)) delete remaining[role];
+				const claimedKeys: string[] = [];
+				for (const role of installedRoles) {
+					if (!Object.hasOwn(remaining, role)) continue;
+					delete remaining[role];
+					claimedKeys.push(role);
 				}
-				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
-				else this.settings.clearOverride(path);
+				if (clearDefault && Object.hasOwn(remaining, "default")) {
+					delete remaining.default;
+					claimedKeys.push("default");
+				}
+				for (const [role, value] of Object.entries(remaining)) {
+					if (!this.#runtimeRoleMatchesDurable(path, role, value)) continue;
+					delete remaining[role];
+					claimedKeys.push(role);
+				}
+				publishRoleOverrideMap(this.settings, path, remaining, claimedKeys);
 			};
 			consumeRuntimeRoles(
 				"modelRoles",
@@ -31814,12 +31821,15 @@ export class AgentSession {
 		const roleOverrides = this.settings.getOverride("modelRoles");
 		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
 			const published: Record<string, ModelSelectorValue> = {};
+			const claimedKeys: string[] = [];
 			for (const [role, value] of Object.entries(roleOverrides)) {
-				published[role] =
+				const next =
 					role === "default"
 						? (this.settings.getGlobal("modelRoles")?.default ??
 							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
 						: value;
+				published[role] = next;
+				if (role === "default" || !util.isDeepStrictEqual(next, value)) claimedKeys.push(role);
 			}
 			if (canonicalizeRoleOverrides) {
 				const finalRoles: Record<string, ModelSelectorValue> = { ...this.settings.getModelRoles() };
@@ -31827,11 +31837,12 @@ export class AgentSession {
 				for (const [role, value] of Object.entries(roleOverrides)) {
 					if (role === "default") continue;
 					const canonical = this.#canonicalizeRuntimeRoleSelectors(role, value, finalRoles);
+					if (!util.isDeepStrictEqual(canonical, value)) claimedKeys.push(role);
 					published[role] = canonical;
 					finalRoles[role] = canonical;
 				}
 			}
-			this.settings.override("modelRoles", published);
+			publishRoleOverrideMap(this.settings, "modelRoles", published, claimedKeys);
 		}
 		this.markUserModelSelection();
 		this.#unavailableModelProfile = undefined;
@@ -32262,10 +32273,12 @@ export class AgentSession {
 								for (const [role, selector] of requestedAssignments) {
 									if (role === "default") continue;
 									const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
-									this.settings.override(target.settingsPath, {
-										...(this.settings.getOverride(target.settingsPath) ?? {}),
-										[role]: selector,
-									});
+									publishRoleOverrideMap(
+										this.settings,
+										target.settingsPath,
+										{ ...(this.settings.getOverride(target.settingsPath) ?? {}), [role]: selector },
+										[role],
+									);
 									this.markProfileRoleOverrideManual(target.settingsPath, role);
 								}
 								break;

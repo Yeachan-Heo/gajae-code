@@ -309,4 +309,21 @@ describe("ModelBindingsApplier", () => {
 		);
 		expect(restored.override).toEqual({ default: "cfg/default" });
 	});
+
+	test("clearing the last configured role preserves the active replacement owner and claims its removal", () => {
+		const settings = Settings.isolated();
+		const profilePublication = settings.override("modelRoles", {}, Symbol("profile"), {
+			claimedKeys: [],
+			claimOmissions: true,
+		});
+		const applier = new ModelBindingsApplier();
+		applier.setBindings({ modelRoles: { default: "cfg/default" } });
+		applier.applyTo(settings);
+		applier.setBindings(undefined);
+		applier.apply();
+		expect(settings.getOverride("modelRoles")).toBeUndefined();
+		const ownership = settings.rollbackOverrideReplacement("modelRoles", profilePublication);
+		expect(ownership.ownsOmissions).toBe(true);
+		expect(ownership.removedKeys?.has("default")).toBe(true);
+	});
 });

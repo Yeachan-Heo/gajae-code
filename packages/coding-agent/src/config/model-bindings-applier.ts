@@ -1,5 +1,5 @@
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
-import type { Settings } from "./settings";
+import { publishRoleOverrideMap, type Settings } from "./settings";
 
 export interface ConfiguredModelBindings {
 	modelRoles?: Record<string, ModelSelectorValue>;
@@ -76,23 +76,23 @@ export class ModelBindingsApplier {
 		for (const role of Object.keys(bindings?.modelRoles ?? {})) this.#manualRoles.delete(role);
 		for (const role of Object.keys(bindings?.agentModelOverrides ?? {})) this.#manualAgentOverrides.delete(role);
 		const modelRoles = { ...(targetSettings.get("modelRoles") ?? {}) };
-		this.#forceSync(
+		const claimedModelRoles = this.#forceSync(
 			modelRoles,
 			bindings?.modelRoles ?? {},
 			this.#appliedRoles,
 			this.#roleBaselines,
 			this.#lastAppliedRoles,
 		);
-		targetSettings.override("modelRoles", modelRoles);
+		publishRoleOverrideMap(targetSettings, "modelRoles", modelRoles, claimedModelRoles);
 		const agentOverrides = { ...(targetSettings.get("task.agentModelOverrides") ?? {}) };
-		this.#forceSync(
+		const claimedAgentOverrides = this.#forceSync(
 			agentOverrides,
 			bindings?.agentModelOverrides ?? {},
 			this.#appliedAgentOverrides,
 			this.#agentBaselines,
 			this.#lastAppliedAgentOverrides,
 		);
-		targetSettings.override("task.agentModelOverrides", agentOverrides);
+		publishRoleOverrideMap(targetSettings, "task.agentModelOverrides", agentOverrides, claimedAgentOverrides);
 	}
 
 	#forceSync(
@@ -101,21 +101,25 @@ export class ModelBindingsApplier {
 		applied: Set<string>,
 		baselines: Map<string, ModelSelectorValue | undefined>,
 		lastApplied: Map<string, ModelSelectorValue>,
-	): void {
+	): string[] {
+		const claimedKeys = new Set<string>();
 		const configuredKeys = new Set(Object.keys(configured));
 		for (const key of applied) {
 			if (configuredKeys.has(key)) continue;
+			claimedKeys.add(key);
 			const baseline = baselines.get(key);
 			if (baseline === undefined) delete target[key];
 			else target[key] = this.#clone(baseline)!;
 		}
 		for (const [key, value] of Object.entries(configured)) {
+			claimedKeys.add(key);
 			if (!baselines.has(key)) baselines.set(key, this.#clone(target[key]));
 			target[key] = this.#clone(value)!;
 			lastApplied.set(key, this.#clone(value)!);
 		}
 		applied.clear();
 		for (const key of Object.keys(configured)) applied.add(key);
+		return [...claimedKeys];
 	}
 
 	apply(): void {
@@ -233,8 +237,7 @@ export class ModelBindingsApplier {
 		for (const key of Object.keys(nextOverrides)) {
 			if (!Object.hasOwn(runtime, key) || !this.#equal(runtime[key], nextOverrides[key])) claimedKeys.push(key);
 		}
-		if (Object.keys(nextOverrides).length === 0) targetSettings.clearOverride(settingPath);
-		else targetSettings.override(settingPath, nextOverrides, undefined, { claimedKeys });
+		publishRoleOverrideMap(targetSettings, settingPath, nextOverrides, claimedKeys);
 	}
 
 	#cloneBindings(

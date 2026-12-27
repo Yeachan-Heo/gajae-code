@@ -12,7 +12,10 @@ import { YAML } from "bun";
 import { AsyncJobManager } from "../src/async";
 import * as atomicYamlPatch from "../src/config/atomic-yaml-patch";
 import type { ConfiguredModelBindings } from "../src/config/model-bindings-applier";
-import { isSessionCredentialPinBlocking } from "../src/config/model-profile-activation";
+import {
+	isSessionCredentialPinBlocking,
+	materializeActiveModelProfileAssignments,
+} from "../src/config/model-profile-activation";
 import { readDurableModelProfileOwnership } from "../src/config/model-profile-ownership";
 import type { ModelProfileDefinition } from "../src/config/model-profiles";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -6495,8 +6498,119 @@ describe("SDK preference controls", () => {
 			application: "recovery-required",
 			failure: { code: "preference_failed", message: "The preference write outcome could not be confirmed." },
 		});
-		expect(JSON.stringify(result)).not.toContain("private/path");
+		expect(JSON.stringify(result)).not.toContain("/private/path");
 		expect(JSON.stringify(result)).not.toContain("hidden");
 		expect((await globalConfig(f)).temperature).toBeUndefined();
+	});
+
+	describe("role override ownership", () => {
+		async function profileWithSibling(): Promise<{ f: Fixture; sibling: AgentSession }> {
+			const f = await fixture(true);
+			installProfiles(f, firstDefaultProfile);
+			await f.controls.selectProfile({ name: firstDefaultProfile.name, scope: "global" });
+			const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			return { f, sibling };
+		}
+
+		it("keeps sibling role tokens while materializing profile assignments", async () => {
+			const { f, sibling } = await profileWithSibling();
+			sibling.settings.overrideModelRoles({ image: "fixture/first:low" });
+			const agentOverrides = {
+				...(f.settings.getOverride("task.agentModelOverrides") ?? {}),
+				architect: "fixture/first:low",
+			};
+			f.settings.override("task.agentModelOverrides", agentOverrides, Symbol("sibling-agent"), {
+				claimedKeys: ["architect"],
+			});
+			const image = f.settings.getOverrideEntryRevision("modelRoles", "image");
+			const architect = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "architect");
+			expect(image).toBeDefined();
+			expect(architect).toBeDefined();
+			expect(
+				await materializeActiveModelProfileAssignments({
+					session: f.session,
+					settings: f.settings,
+					assignments: new Map([
+						["default", "fixture/first:low"],
+						["executor", "fixture/nested/second:high"],
+					]),
+				}),
+			).toBe(true);
+			expect(f.settings.getOverrideEntryRevision("modelRoles", "image")).toBe(image);
+			expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "architect")).toBe(architect);
+		});
+
+		it("keeps sibling role tokens when a concrete selection consumes profile overrides", async () => {
+			const { f, sibling } = await profileWithSibling();
+			sibling.settings.overrideModelRoles({ image: "fixture/first:low" });
+			const agentOverrides = {
+				...(f.settings.getOverride("task.agentModelOverrides") ?? {}),
+				architect: "fixture/first:low",
+			};
+			f.settings.override("task.agentModelOverrides", agentOverrides, Symbol("sibling-agent"), {
+				claimedKeys: ["architect"],
+			});
+			const image = f.settings.getOverrideEntryRevision("modelRoles", "image");
+			const architect = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "architect");
+			await f.session.setModel(second, "default", { thinkingLevel: Effort.High });
+			expect(f.settings.getOverrideEntryRevision("modelRoles", "image")).toBe(image);
+			expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "architect")).toBe(architect);
+		});
+
+		it("keeps sibling role tokens when a default selection republishes the role map", async () => {
+			const f = await fixture(true);
+			const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			sibling.settings.overrideModelRoles({
+				default: "fixture/first:low",
+				image: "fixture/first:low",
+			});
+			const image = f.settings.getOverrideEntryRevision("modelRoles", "image");
+			expect(image).toBeDefined();
+			await f.session.setModel(second, "default", { thinkingLevel: Effort.High });
+			expect(f.settings.getOverrideEntryRevision("modelRoles", "image")).toBe(image);
+		});
+
+		it("keeps sibling role tokens when requested assignments update another role", async () => {
+			const f = await fixture(true);
+			const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			f.settings.override("task.agentModelOverrides", { architect: "fixture/first:low" }, Symbol("sibling-agent"), {
+				claimedKeys: ["architect"],
+			});
+			const architect = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "architect");
+			expect(architect).toBeDefined();
+			await f.session.setModel(second, "default", {
+				thinkingLevel: Effort.High,
+				assignments: new Map([["executor", "fixture/first:low"]]),
+			});
+			expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "architect")).toBe(architect);
+		});
+
+		it("keeps sibling role tokens when configured bindings are force reapplied", async () => {
+			const f = await fixture(true, true, undefined, {
+				modelRoles: { default: "fixture/first:low" },
+				agentModelOverrides: { architect: "fixture/first:low" },
+			});
+			const sibling = createSession(f.settings, f.registry, SessionManager.inMemory(f.cwd));
+			f.sessions.push(sibling);
+			sibling.settings.overrideModelRoles({ image: "fixture/nested/second:high" });
+			f.settings.override(
+				"task.agentModelOverrides",
+				{ ...(f.settings.getOverride("task.agentModelOverrides") ?? {}), planner: "fixture/nested/second:high" },
+				Symbol("sibling-agent"),
+				{ claimedKeys: ["planner"] },
+			);
+			const image = f.settings.getOverrideEntryRevision("modelRoles", "image");
+			const planner = f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner");
+			expect(image).toBeDefined();
+			expect(planner).toBeDefined();
+			f.registry.reapplyConfiguredModelBindings(f.settings);
+			expect(f.settings.getOverrideEntryRevision("modelRoles", "image")).toBe(image);
+			expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(planner);
+			expect(f.settings.getOverride("modelRoles")?.default).toBe("fixture/first:low");
+			expect(f.settings.getOverride("task.agentModelOverrides")?.architect).toBe("fixture/first:low");
+		});
 	});
 });

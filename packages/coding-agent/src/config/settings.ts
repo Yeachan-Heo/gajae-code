@@ -2639,24 +2639,38 @@ export class Settings implements NotificationSettingsReader {
 	/**
 	 * Clear a runtime override.
 	 */
-	clearOverride(path: SettingPath, options?: { preserveReplacement?: boolean }): void {
+	clearOverride(
+		path: SettingPath,
+		options?: {
+			preserveReplacement?: boolean;
+			/** Keys whose removal this partial writer owns while preserving a prior replacement owner. */
+			claimedKeys?: readonly string[];
+		},
+	): symbol {
 		assertPublicSettingPathWritable(path);
 		const previous = this.get(path);
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
 		const token = Symbol();
 		const prior = options?.preserveReplacement ? this.#overrideRevisions.get(path) : undefined;
+		let removedKeys = options?.preserveReplacement ? prior?.removedKeys : undefined;
+		if (prior && options?.claimedKeys && removedKeys) {
+			const updated = new Set(removedKeys);
+			for (const key of options.claimedKeys) updated.add(key);
+			removedKeys = updated;
+		}
 		this.#overrideRevisions.set(path, {
 			generation: ++this.#runtimeGeneration,
 			token,
 			replacement: options?.preserveReplacement ? prior?.replacement : token,
-			removedKeys: prior?.removedKeys,
+			removedKeys,
 		});
 		this.#overrideEntryRevisions.delete(path);
-		if (!this.hasOverride(path)) return;
+		if (!this.hasOverride(path)) return token;
 		deleteByPath(this.#overrides, path.split("."));
 		this.#rebuildMerged();
 		this.#publishSettingsChanges(new Map([[path, previous]]));
+		return token;
 	}
 
 	/**
@@ -8237,6 +8251,22 @@ const SETTING_HOOKS: Partial<Record<SettingPath, SettingHook>> = {
 };
 /** Callbacks invoked when `provider.appendOnlyContext` changes at runtime. */
 const appendOnlyModeCallbacks = new Set<(value: string) => void>();
+
+/**
+ * Publish a partial role-map edit. Only `claimedKeys` receive new ownership;
+ * unclaimed entries keep their tokens and the current replacement owner.
+ * Returns the runtime revision token of this publication.
+ */
+export function publishRoleOverrideMap(
+	settings: Pick<Settings, "override" | "clearOverride">,
+	path: "modelRoles" | "task.agentModelOverrides",
+	value: Readonly<Record<string, ModelSelectorValue>>,
+	claimedKeys: readonly string[],
+): symbol {
+	if (Object.keys(value).length === 0) return settings.clearOverride(path, { preserveReplacement: true, claimedKeys });
+	const publication = settings.override(path, value, Symbol(), { claimedKeys });
+	return publication?.revision ?? Symbol();
+}
 
 /**
  * Subscribe to append-only mode setting changes.

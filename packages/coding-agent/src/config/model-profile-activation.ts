@@ -67,7 +67,7 @@ import {
 	splitSelectorThinkingSuffix,
 } from "./model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
-import type { Settings, SettingsAtomicPatch } from "./settings";
+import { publishRoleOverrideMap, type Settings, type SettingsAtomicPatch } from "./settings";
 
 type UserCanonicalVariantSelection = {
 	revision: number;
@@ -1044,15 +1044,17 @@ async function commitMaterializedProfileAssignments(
 			}
 			const current = options.settings.getOverride(path);
 			if (!current) return;
+			const owned = installedKeys(path);
+			const claimedKeys = new Set(owned);
 			const remaining: Record<string, ModelSelectorValue> = { ...current };
-			for (const role of installedKeys(path)) delete remaining[role];
+			for (const role of owned) delete remaining[role];
 			for (const role of assigned) {
 				if (!Object.hasOwn(remaining, role)) continue;
+				claimedKeys.add(role);
 				if (Object.hasOwn(nextDurable, role)) remaining[role] = nextDurable[role];
 				else delete remaining[role];
 			}
-			if (Object.keys(remaining).length > 0) options.settings.override(path, remaining);
-			else options.settings.clearOverride(path);
+			publishRoleOverrideMap(options.settings, path, remaining, [...claimedKeys]);
 		};
 		publishRuntimeRoles("modelRoles", committedModelRoles, assignedRoles.modelRoles);
 		publishRuntimeRoles("task.agentModelOverrides", committedAgentModelOverrides, assignedRoles.agentModelOverrides);
