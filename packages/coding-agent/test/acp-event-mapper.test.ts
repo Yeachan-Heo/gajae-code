@@ -66,6 +66,7 @@ describe("ACP event mapper", () => {
 				gjcAgentFailedMessage: "Agent run failed.",
 			},
 		});
+		expect((updates[0]?.update as { _meta?: Record<string, unknown> })._meta?.gjcTurnFailed).toBeUndefined();
 	});
 
 	it("attaches a stable messageId to live assistant chunks", () => {
