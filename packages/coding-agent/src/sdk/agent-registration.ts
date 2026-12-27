@@ -8,6 +8,17 @@ const starting = new WeakMap<AgentRegistry, Map<string, { shared: boolean; count
 const sharedRefs = new WeakSet<AgentRef>();
 const handoffs = new WeakMap<CreateAgentSessionOptions, AgentRegistration>();
 
+// Task counters are local to a root, but IRC addresses share a flat registry.
+// Call immediately before createAgentSession reserves the chosen address.
+export function availableTaskAgentId(registry: AgentRegistry, taskId: string): string {
+	const pending = starting.get(registry);
+	let candidate = taskId;
+	for (let suffix = 2; pending?.has(candidate) || registry.get(candidate); suffix++) {
+		candidate = `${taskId}-${suffix}`;
+	}
+	return candidate;
+}
+
 export class AgentRegistration {
 	readonly registry: AgentRegistry;
 	readonly id: string;

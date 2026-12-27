@@ -2,12 +2,18 @@ import { expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { registerCustomApi, unregisterCustomApis } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
+import { TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
-import { AgentRegistry } from "../src/registry/agent-registry";
+import { type AgentRef, AgentRegistry } from "../src/registry/agent-registry";
 import { createAgentSession, createEmbeddedAgentSession } from "../src/sdk";
+import type { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import { runSubprocess } from "../src/task/executor";
+import type { SingleResult } from "../src/task/types";
 
 test.each([
 	"explicit",
@@ -152,3 +158,128 @@ test.each([
 		await fs.rm(cwd, { recursive: true, force: true });
 	}
 });
+
+test("ordinary roots sharing a registry can run overlapping 0-Review tasks at distinct IRC addresses", async () => {
+	using temp = TempDir.createSync("gjc-shared-task-registry-");
+	const cwd = path.join(temp.path(), "workspace");
+	const agentDir = path.join(temp.path(), "profile");
+	await fs.mkdir(cwd);
+	await fs.mkdir(agentDir);
+	const agentRegistry = new AgentRegistry();
+	const authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
+	const settings = Settings.isolated({ "startup.networkPrewarm": false, "retry.enabled": false });
+	const modelRegistry = new ModelRegistry(authStorage, path.join(agentDir, "models.yml"), settings, { agentDir });
+	const shared = { cwd, agentDir, agentRegistry, authStorage, settings, modelRegistry, enableLsp: false };
+	const gates = ["First", "Second"].map(agentId => ({
+		agentId,
+		entered: Promise.withResolvers<void>(),
+		finish: Promise.withResolvers<void>(),
+	}));
+	const provider = "shared-task-registry-fixture";
+	const mock = createMockModel({
+		provider,
+		id: "review",
+		responses: gates.map(({ entered, finish, agentId }) => async () => {
+			entered.resolve();
+			await finish.promise;
+			return {
+				content: [{ type: "toolCall" as const, name: "yield", arguments: { result: { data: { agentId } } } }],
+			};
+		}),
+	});
+	const roots: AgentSession[] = [];
+	const tasks: Promise<SingleResult>[] = [];
+	try {
+		registerCustomApi(provider, mock.stream, provider);
+		modelRegistry.registerProvider(provider, {
+			api: provider,
+			apiKey: "test-only-key",
+			baseUrl: `https://${provider}.invalid/v1`,
+			models: [
+				{
+					id: mock.id,
+					name: mock.name,
+					reasoning: mock.reasoning,
+					input: mock.input,
+					cost: mock.cost,
+					contextWindow: mock.contextWindow,
+					maxTokens: mock.maxTokens,
+				},
+			],
+		});
+		const model = modelRegistry.find(provider, mock.id);
+		if (!model) throw new Error("Fixture model was not registered");
+		for (const { agentId } of gates) {
+			const { session } = await createAgentSession({
+				...shared,
+				agentId,
+				model,
+				sessionManager: SessionManager.inMemory(cwd),
+				deferOptionalModelRefresh: true,
+				skipPythonPreflight: true,
+				disableExtensionDiscovery: true,
+				enableMCP: false,
+				toolNames: ["irc"],
+				slashCommands: [],
+			});
+			roots.push(session);
+		}
+		const children: AgentRef[] = [];
+		for (const [index, { agentId, entered }] of gates.entries()) {
+			const task = runSubprocess({
+				...shared,
+				profileAuthority: "custom",
+				parentSessionId: roots[index].sessionId,
+				agent: {
+					name: "review",
+					description: "Review",
+					source: "bundled",
+					systemPrompt: "Review.",
+					tools: ["irc", "yield"],
+				},
+				task: `Review for ${agentId}`,
+				index: 0,
+				id: "0-Review",
+				modelOverride: `${provider}/${mock.id}`,
+				ircAvailable: true,
+				sessionFile: null,
+				persistArtifacts: false,
+				skills: [],
+				contextFiles: [],
+			});
+			tasks.push(task);
+			const early = await Promise.race([entered.promise, task]);
+			if (early)
+				throw new Error(
+					`Task ${index} exited before reaching the provider: ${early.error ?? early.stderr ?? early.output}`,
+				);
+			const live = agentRegistry.list().filter(ref => ref.kind === "sub");
+			expect(live).toHaveLength(index + 1);
+			const child = live.find(ref => !children.includes(ref));
+			if (!child?.session) throw new Error("Missing live child session");
+			children.push(child);
+			expect(mock.calls[index].context.systemPrompt?.join("\n")).toContain(`Your id is \`${child.id}\``);
+		}
+		expect(mock.calls).toHaveLength(2);
+		expect(children[0].id).not.toBe(children[1].id);
+		expect(children[0].session).not.toBe(children[1].session);
+		for (const child of children) expect(agentRegistry.get(child.id)).toBe(child);
+		gates[0].finish.resolve();
+		expect((await tasks[0]).exitCode).toBe(0);
+		expect(agentRegistry.get(children[0].id)).toBeUndefined();
+		expect(agentRegistry.get(children[1].id)).toBe(children[1]);
+		gates[1].finish.resolve();
+		expect((await tasks[1]).exitCode).toBe(0);
+		expect(agentRegistry.get(children[1].id)).toBeUndefined();
+		for (const [index, { agentId }] of gates.entries())
+			expect(agentRegistry.get(agentId)?.session).toBe(roots[index]);
+	} finally {
+		for (const gate of gates) gate.finish.resolve();
+		await Promise.allSettled(tasks);
+		for (const root of roots) await root.dispose();
+		unregisterCustomApis(provider);
+		await modelRegistry.dispose();
+		await settings.close();
+		await authStorage.close();
+	}
+}, 30_000);

@@ -59,6 +59,7 @@ import subagentUserPromptTemplate from "../prompts/system/subagent-user-prompt.m
 import submitReminderTemplate from "../prompts/system/subagent-yield-reminder.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
 import { discoverAuthStorage } from "../sdk";
+import { availableTaskAgentId } from "../sdk/agent-registration";
 import type { AgentSession, AgentSessionEvent, ForkContextSeed } from "../session/agent-session";
 import type { ArtifactManager } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
@@ -2336,6 +2337,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				parentPrefixes: options.parentBashAllowedPrefixes,
 				childPrefixes: agent.bashAllowedPrefixes,
 			});
+			// Keep the task/artifact ID stable; only its live registry address can collide.
+			const agentId = availableTaskAgentId(agentRegistry, id);
 			const { session } = await awaitAbortable(
 				canonicalSdk.createAgentSession({
 					cwd: worktree ?? cwd,
@@ -2385,8 +2388,8 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 							worktree: worktree ?? "",
 							outputSchema: normalizedOutputSchema,
 							contextFile: contextFileForPrompt,
-							ircPeers: ircEnabled ? renderIrcPeerRoster(agentRegistry, id) : "",
-							ircSelfId: ircEnabled ? id : "",
+							ircPeers: ircEnabled ? renderIrcPeerRoster(agentRegistry, agentId) : "",
+							ircSelfId: ircEnabled ? agentId : "",
 							forkContext: forkContextNotice,
 						});
 						// Order: base agent prompt -> agent appendix -> Tier-1 advertisement -> Tier-2 body.
@@ -2418,7 +2421,7 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 					inheritedAsyncJobManager: options.asyncJobManager,
 					inheritedMcpManager: options.parentMcpManager,
 					enableMcpAutoload: options.parentEnableMcpAutoload,
-					agentId: id,
+					agentId,
 					agentDisplayName: agent.name,
 					agentRosterLabel: options.description,
 					bashAllowedPrefixes: childBash.bashAllowedPrefixes,
