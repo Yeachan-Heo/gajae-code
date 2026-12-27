@@ -209,6 +209,64 @@ describe("anchored conversation during normal CLI interaction", () => {
 		}
 	});
 
+	for (const manual of [false, true]) {
+		it(`resumes without replaying the first visible row after reflow (manual: ${manual})`, async () => {
+			const term = new VirtualTerminal(40, 8, { isProcessTerminal: true });
+			const tui = new TUI(term, undefined, { widthSettleMs: 10 });
+			const body = new Container();
+			const text = rows("row", 24).map(line => `${line.padEnd(38, "x")}가`);
+			body.addChild({
+				render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+				invalidate() {},
+			});
+			const footer = { render: () => ["status", "editor"], invalidate() {} };
+			tui.addChild(body);
+			tui.addChild(footer);
+			tui.setViewportAnchorComponent(body);
+			tui.setBottomPinnedComponent(footer);
+			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			const check = () =>
+				expect(
+					term
+						.getScrollBuffer()
+						.map(line => line.trimEnd())
+						.join(""),
+				).toBe(["prior-shell", ...text, "status", "editor"].join(""));
+			try {
+				term.write("prior-shell\r\n");
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				if (manual) {
+					expect(tui.scrollViewportPages(-1)).toBe(true);
+					await term.flush();
+				}
+				for (const width of [17, 40]) {
+					term.resize(width, 8);
+					await term.waitForRender();
+					await Bun.sleep(40);
+				}
+				if (manual) expect(tui.followLiveViewport()).toBe(true);
+				await term.flush();
+				check();
+				for (const revision of [2n, 3n]) {
+					tui.suspend();
+					if (revision === 3n) text.push("while suspended");
+					tui.setViewportOutputSource({ identity: "chat", revision });
+					tui.start();
+					await term.waitForRender();
+					check();
+				}
+				text.push("after resume");
+				tui.setViewportOutputSource({ identity: "chat", revision: 4n });
+				await term.waitForRender();
+				check();
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+
 	for (const [wide, narrow] of [
 		[80, 79],
 		[80, 40],

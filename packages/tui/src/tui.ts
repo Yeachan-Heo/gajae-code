@@ -3486,7 +3486,15 @@ export class TUI extends Container {
 			this.#manualResumeViewportTop = undefined;
 		}
 		const displayedFrameLines = this.#previousLines.length || this.#latestRenderedLines.length;
-		if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive)) {
+		// A CRLF at the bottom would archive the first visible conversation
+		// row without moving its admission boundary. Hand off the pinned row
+		// instead; it will be repainted when the foreground command returns.
+		const pinnedHandoff =
+			temporary &&
+			this.#viewportAnchorComponent &&
+			this.#bottomPinnedComponent &&
+			displayedFrameLines >= this.terminal.rows;
+		if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive || pinnedHandoff)) {
 			// The manual viewport's logical row is not a physical screen coordinate, and
 			// a live tail's unsettled rows must never scroll into native scrollback.
 			// Insert a blank bottom handoff row and discard the pinned row rather than
@@ -7386,9 +7394,14 @@ export class TUI extends Container {
 		// The header and body can change by opposite amounts, leaving the
 		// physical top unchanged even though new body rows have scrolled off.
 		// Use the remapped frontier, not a frame-length delta, for this rebuild.
+		// Resuming an anchored frame at the same width preserves its native
+		// frontier, even though the previous screen cache was released. Apply
+		// the overlap and admit any new body rows before the first repaint.
+		const resumeAnchored =
+			restartViewportRepaintPending && anchoredBody && !liveTailPresent && this.#restartDurableWidth === width;
 		const rebuiltViewport =
 			!wasLiveTailActive &&
-			!initialRender &&
+			(!initialRender || resumeAnchored) &&
 			!this.overlayStack.length &&
 			((transcriptRebuildPending &&
 				sameWidth &&

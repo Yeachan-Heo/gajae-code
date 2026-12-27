@@ -214,7 +214,7 @@ Escape exits inactive mode by clearing editor text and restoring border color; w
 `InputController.handleCtrlZ()`:
 
 1. Registers one-shot `SIGCONT` handler to restart TUI and force render.
-2. Stops TUI before suspend.
+2. Suspends the TUI without tearing down its history. A full anchored conversation hands off the pinned bottom row rather than scrolling the first visible row into history. On same-width resume the first repaint uses the retained history boundary, including output added while suspended.
 3. Sends `SIGTSTP` to process group.
 
 ### Background mode (`/background` or `/bg`)
