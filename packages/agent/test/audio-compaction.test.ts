@@ -335,6 +335,20 @@ describe("audio remote compaction", () => {
 									audio: { start_seconds: 0, audio_url: videoAudioUrl },
 								},
 							},
+							{
+								type: "function_call",
+								call_id: "call-raw-output",
+								name: "read",
+								arguments: JSON.stringify({ audio_url: "keep-raw-arg" }),
+							},
+							{
+								type: "function_call_output",
+								call_id: "call-raw-output",
+								output: [
+									{ type: "input_text", text: "keep raw output text" },
+									{ type: "input_audio", audio_url: rawInputAudio },
+								],
+							},
 						],
 					},
 					timestamp: 2,
@@ -391,6 +405,8 @@ describe("audio remote compaction", () => {
 		const requestSerialized = JSON.stringify(requestBody);
 		expect(requestSerialized).toContain("Inspect the recording");
 		expect(requestSerialized).toContain("raw history text");
+		expect(requestSerialized).toContain("keep raw output text");
+		expect(requestSerialized).toContain("keep-raw-arg");
 		expect(requestSerialized).toContain("audio result text");
 		expect(requestSerialized).toContain("[Audio omitted");
 		expect(requestSerialized).not.toContain("audioAttachments");

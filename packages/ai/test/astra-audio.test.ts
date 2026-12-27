@@ -4,7 +4,9 @@ import { buildTransformedCodexRequestBody, streamOpenAICodexResponses } from "..
 import { buildParams } from "../src/providers/openai-responses";
 import { transformMessages } from "../src/providers/transform-messages";
 import type { AudioAttachment, Context, Model, ToolResultMessage, UserMessage } from "../src/types";
+import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "../src/utils";
 import { filterResponsesAudio } from "../src/utils/openai-responses-audio";
+import { clearToolChoiceIncapabilityRegistryForTests } from "../src/utils/tool-choice-capability";
 import { getVideoMediaBudget, MAX_AUDIO_BYTES } from "../src/video-limits";
 
 const codex = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
@@ -133,6 +135,125 @@ describe("Astra inline audio", () => {
 		expect(result[0].content[0].type).toBe("input_text");
 		expect(result[1].content[0].audio_url === audio_url).toBe(true);
 		expect(item.content[0].type).toBe("input_audio");
+	});
+	test("sanitizes structured tool-output audio before replay stringification and preserves nonaudio data", () => {
+		const args = JSON.stringify({ audio_url: "keep-argument" });
+		const items = sanitizeOpenAIResponsesHistoryItemsForReplay([
+			{ type: "function_call", call_id: "call_output", name: "read", arguments: args },
+			{
+				type: "function_call_output",
+				call_id: "call_output",
+				output: [
+					{ type: "input_text", text: "keep output part" },
+					{ type: "input_audio", audio_url: wav, format: pcm.format },
+				],
+			},
+			{
+				type: "custom_tool_call_output",
+				call_id: "call_custom",
+				output: [
+					{ type: "input_audio", audio_url: wav },
+					{ type: "input_image", image_url: "https://example.com/frame.jpg", detail: "high" },
+				],
+			},
+			{ type: "function_call_output", call_id: "call_plain", output: "plain output" },
+		]) as unknown as Array<Record<string, unknown>>;
+		const serialized = JSON.stringify(items);
+		expect(serialized).not.toContain(wav);
+		expect(serialized).not.toContain("base64");
+		expect(serialized).not.toContain("input_audio");
+		expect(serialized).toContain("[Audio omitted");
+		expect(items.find(item => item.type === "function_call")?.arguments).toBe(args);
+		expect(serialized).toContain("keep output part");
+		expect(serialized).toContain("https://example.com/frame.jpg");
+		expect(items.find(item => item.call_id === "call_plain")?.output).toBe("plain output");
+	});
+	test("strips raw openaiResponsesHistory tool-output audio for unsupported Codex", async () => {
+		const historyContext: Context = {
+			messages: [
+				{
+					role: "user",
+					content: "raw history",
+					timestamp: 2,
+					providerPayload: {
+						type: "openaiResponsesHistory",
+						provider: "openai-codex",
+						items: [
+							{
+								type: "function_call",
+								call_id: "call_raw",
+								name: "read",
+								arguments: JSON.stringify({ audio_url: "keep-arg" }),
+							},
+							{
+								type: "function_call_output",
+								call_id: "call_raw",
+								output: [
+									{ type: "input_text", text: "keep raw output" },
+									{ type: "input_audio", audio_url: wav },
+								],
+							},
+						],
+					},
+				},
+			],
+		};
+		const body = await buildTransformedCodexRequestBody({ ...codex, id: "gpt-6.2-astra" }, historyContext, undefined);
+		const serialized = JSON.stringify(body.input);
+		expect(serialized).not.toContain(wav);
+		expect(serialized).not.toContain("base64");
+		expect(serialized).not.toContain("input_audio");
+		expect(serialized).toContain("raw history");
+		expect(serialized).toContain("keep raw output");
+		expect(serialized).toContain("keep-arg");
+	});
+	test("keeps audio out of saved 400 dumps through forced tool-choice and provider retries", async () => {
+		clearToolChoiceIncapabilityRegistryForTests();
+		try {
+			const bodies: Array<Record<string, unknown>> = [];
+			const audioContext: Context = {
+				...context,
+				tools: [{ name: "audio_tool", description: "Audio tool", parameters: { type: "object", properties: {} } }],
+			};
+			const responses = [
+				Response.json(
+					{ error: { message: "Tool choice 'audio_tool' not found in 'tools' parameter." } },
+					{ status: 400 },
+				),
+				new Response(
+					`data: ${JSON.stringify({ type: "error", code: "server_error", message: "temporary failure" })}\n\n`,
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				),
+				Response.json({ error: { message: "final bad request" } }, { status: 400 }),
+			];
+			const result = await streamOpenAICodexResponses(codex, audioContext, {
+				apiKey: "test-key",
+				preferWebsockets: false,
+				toolChoice: { type: "function", function: { name: "audio_tool" } },
+				streamMaxRetries: 1,
+				fetch: (async (_url: unknown, init?: RequestInit) => {
+					bodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+					const next = responses[bodies.length - 1];
+					if (!next) throw new Error("unexpected request");
+					return next;
+				}) as typeof fetch,
+			}).result();
+			expect(result.stopReason).toBe("error");
+			expect(bodies).toHaveLength(3);
+			expect(bodies[0]?.tool_choice).toEqual({ type: "function", name: "audio_tool" });
+			expect(bodies[1]?.tool_choice).toBeUndefined();
+			expect(bodies[2]?.tool_choice).toBeUndefined();
+			expect(JSON.stringify(bodies[2])).toContain(wav);
+			const rawPath = /raw-http-request=(.+)$/m.exec(result.errorMessage ?? "")?.[1];
+			if (!rawPath) throw new Error("Expected a saved HTTP 400 request");
+			const saved = await Bun.file(rawPath).text();
+			expect(saved).not.toContain(wav);
+			expect(saved).not.toContain("base64");
+			expect(saved).not.toContain("input_audio");
+			expect(saved).toContain("[Audio input omitted]");
+		} finally {
+			clearToolChoiceIncapabilityRegistryForTests();
+		}
 	});
 	test("checks the actual Codex model after a hook and protects the outgoing body from observers", async () => {
 		for (const redirected of [false, true]) {

@@ -599,7 +599,7 @@ interface CodexRequestContext {
 	websocketState?: CodexWebSocketSessionState;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
-	omitVideoInput?: boolean;
+	omitMediaInput?: boolean;
 }
 
 async function retryCodexInitialTransportWithoutToolChoice(
@@ -637,7 +637,7 @@ async function retryCodexInitialTransportWithoutToolChoice(
 		options,
 		requestContext.websocketState,
 	);
-	if (!requestContext.omitVideoInput)
+	if (!requestContext.omitMediaInput)
 		requestContext.rawRequestDump = { ...requestContext.rawRequestDump, body: next.requestBodyForState };
 	return { ...next, toolChoiceFallbackApplied: true };
 }
@@ -1164,7 +1164,7 @@ async function buildCodexRequestContext(
 		providerSessionState,
 		websocketState,
 		transformedBody,
-		omitVideoInput: withVideo,
+		omitMediaInput: withVideo || withAudio,
 		rawRequestDump,
 	};
 }
@@ -2874,7 +2874,7 @@ async function tryRetryWithoutForcedToolChoice(
 	if (websocketState) {
 		websocketState.lastTransport = next.transport;
 	}
-	if (!context.requestContext.omitVideoInput)
+	if (!context.requestContext.omitMediaInput)
 		context.requestContext.rawRequestDump = {
 			...context.requestContext.rawRequestDump,
 			body: next.requestBodyForState,

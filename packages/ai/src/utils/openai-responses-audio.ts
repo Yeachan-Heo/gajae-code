@@ -18,14 +18,27 @@ export function audioInputPart(audio: AudioAttachment): ResponseInputContent {
 	} as unknown as ResponseInputContent;
 }
 
+function isResponsesAudioPart(value: unknown): boolean {
+	const part = value as Item;
+	return part?.type === "input_audio" || part?.audio_url !== undefined;
+}
+
 export function hasResponsesAudio(input: readonly unknown[]): boolean {
 	return input.some(value => {
 		const item = value as Item;
-		return [item?.content, item?.output].some(
-			parts =>
-				Array.isArray(parts) && parts.some(part => part?.type === "input_audio" || part?.audio_url !== undefined),
-		);
+		return [item?.content, item?.output].some(parts => Array.isArray(parts) && parts.some(isResponsesAudioPart));
 	});
+}
+
+/** Replace audio content parts before a structured field is flattened for replay. */
+export function omitResponsesAudioParts<T>(parts: T[]): T[] {
+	let updated: T[] | undefined;
+	for (let i = 0; i < parts.length; i++) {
+		if (!isResponsesAudioPart(parts[i])) continue;
+		updated ??= parts.slice();
+		updated[i] = { ...OMITTED } as T;
+	}
+	return updated ?? parts;
 }
 
 function validatedAudio(part: Item): Item | undefined {
@@ -73,7 +86,7 @@ export function filterResponsesAudio<T>(items: T[], allowed: boolean): T[] {
 			let updated: Item[] | undefined;
 			for (let j = parts.length - 1; j >= 0; j--) {
 				const part = parts[j];
-				if (part?.type !== "input_audio" && part?.audio_url === undefined) continue;
+				if (!isResponsesAudioPart(part)) continue;
 				const audio =
 					allowed && item.role === "user" && key === "content" && part.type === "input_audio"
 						? validatedAudio(part)
