@@ -3114,6 +3114,12 @@ export interface PtyStartOptions {
 export declare function ptyTimeoutCount(): bigint
 
 /**
+ * Synchronous variant for publication paths that must complete before
+ * returning.
+ */
+export declare function publishLinkedFileNoReplace(sourcePath: string, destinationPath: string, expected: NativeExactFileIdentity): NativeNoReplaceResult
+
+/**
  * Publish closed staging and return authority for the final single-link
  * generation. The caller remains responsible for syncing the parent directory.
  */

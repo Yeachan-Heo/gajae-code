@@ -52,8 +52,7 @@ type NativeManagedSessionStorage = Pick<
 	| "exactUnlink"
 	| "exactUnlinkDirect"
 	| "exactUnlinkOpenFile"
-	| "linkNoReplacePath"
-	| "linkNoReplacePathAsync"
+	| "publishLinkedFileNoReplace"
 	| "openRecoveryFsRoot"
 	| "publishLinkedFileNoReplaceAsync"
 	| "renameNoReplacePath"
@@ -3251,7 +3250,7 @@ export class ManagedSessionDescendantStore {
 		const created = this.#authority.createManaged(temporary, bytes);
 		if (!created.ok) throw new Error(created.code ?? "managed_publish_failed");
 		if (!created.identity) throw new Error("managed_publish_identity_unavailable");
-		let captured: ReturnType<RecoveryFsRoot["readManaged"]> | undefined;
+		let captured: RecoveryFsResult | undefined;
 		let outcome: NativePublishOutcome | undefined;
 		let renameAttempted = false;
 		try {
@@ -3303,26 +3302,21 @@ export class ManagedSessionDescendantStore {
 			if (capturePublished && renameAttempted && outcome?.mutationState !== "not_committed")
 				throw new UnreceiptedPublicationError(path.basename(relative), outcome?.mutationState ?? "unknown", error);
 			if (captured?.ok && captured.identity && captured.data && outcome && mayCleanCurrentStaging(outcome)) {
-				const staged = this.#authority.readManaged(temporary);
-				if (
-					staged.ok &&
-					staged.identity &&
-					staged.data &&
-					staged.identity.dev === captured.identity.dev &&
-					staged.identity.ino === captured.identity.ino
-				) {
-					const removed = this.#authority.removeManaged(
-						temporary,
-						staged.identity.dev,
-						staged.identity.ino,
-						staged.identity.size,
-						staged.identity.mtimeNs,
-						staged.identity.ctimeNs,
-						staged.identity.sha256 ?? createHash("sha256").update(staged.data).digest("hex"),
+				const original = captured.identity;
+				const removed = this.#authority.removeManaged(
+					temporary,
+					original.dev,
+					original.ino,
+					original.size,
+					original.mtimeNs,
+					original.ctimeNs,
+					original.sha256 ?? createHash("sha256").update(captured.data).digest("hex"),
+				);
+				if (!removed.ok && removed.code !== "cleanup_pending")
+					throw new AggregateError(
+						[error, new Error(removed.code ?? "managed_publish_reconcile_failed")],
+						"managed_publish_reconcile_failed",
 					);
-					if (!removed.ok && removed.code !== "cleanup_pending")
-						throw new Error(removed.code ?? "managed_publish_reconcile_failed");
-				}
 			}
 			throw error;
 		}
@@ -4650,6 +4644,25 @@ export function removePublishedFileExpected(pathname: string, expected: ManagedF
 		throw new Error(removed.code ?? "managed_remove_failed");
 }
 
+function linkedPublicationExpectation(
+	parent: ManagedDirectoryRoot,
+	staged: fs.BigIntStats,
+	sha256: string,
+): NativeExactFileIdentity {
+	return {
+		dev: canonicalFileId(staged.dev),
+		ino: canonicalFileId(staged.ino),
+		nlink: staged.nlink,
+		size: staged.size,
+		mtimeNs: staged.mtimeNs,
+		ctimeNs: staged.ctimeNs,
+		parentDev: parent.dev,
+		parentIno: parent.ino,
+		sha256,
+		quarantineName: `.gjc-remove-${process.pid}-${randomUUID()}`,
+	};
+}
+
 /** Atomically publishes bytes without replacing an existing destination. */
 export async function publishManagedFileNoReplace(
 	destination: string,
@@ -4663,15 +4676,14 @@ export async function publishManagedFileNoReplace(
 	const parent = path.dirname(destination);
 	ensureManagedDirectory(parent, root, policy);
 	const staging = path.join(parent, `.${path.basename(destination)}.${randomUUID()}.staging`);
-	const receiptParent = onPublished ? managedDirectoryRoot(parent) : undefined;
-	const expectedDigest = onPublished ? createHash("sha256").update(bytes).digest("hex") : undefined;
+	const receiptParent = managedDirectoryRoot(parent);
+	let expectedDigest = onPublished ? createHash("sha256").update(bytes).digest("hex") : undefined;
 	let handle: fsp.FileHandle | undefined;
 	let stagingIdentity: fs.BigIntStats | undefined;
 	let failure: unknown;
 	let outcome: NativePublishOutcome | undefined;
 	let renameAttempted = false;
 	let receiptDelivered = false;
-	let linkPublished = false;
 
 	try {
 		assertOwned?.();
@@ -4699,51 +4711,34 @@ export async function publishManagedFileNoReplace(
 		stagingIdentity = await handle.stat({ bigint: true });
 		assertOwned?.();
 		if (root) assertManagedDirectoryRoot(root);
-		if (receiptParent) assertManagedDirectoryRoot(receiptParent);
+		assertManagedDirectoryRoot(receiptParent);
 
 		renameAttempted = true;
 		outcome = classifyNativePublishOutcome(
 			await nativeSessionStorage().renameNoReplacePathAsync(staging, destination, !!onPublished),
 		);
 		if (renameFlagsUnsupported(outcome)) {
-			if (receiptParent && expectedDigest) {
-				// not_found also maps to invalid_request, but is not an unsupported flag.
-				if (outcome.code !== outcome.reason) throw publishFailure(outcome);
-				// NFS can retain a silly-rename alias if any staging fd is still open.
-				// Only native code sees the terminal ctime after removing that alias.
-				await handle.close();
-				handle = undefined;
-				assertOwned?.();
-				if (root) assertManagedDirectoryRoot(root);
-				assertManagedDirectoryRoot(receiptParent);
-				// A rejected second call must never inherit the first call's non-commit proof.
-				outcome = undefined;
-				outcome = classifyNativePublishOutcome(
-					await nativeSessionStorage().publishLinkedFileNoReplaceAsync(staging, destination, {
-						dev: canonicalFileId(stagingIdentity.dev),
-						ino: canonicalFileId(stagingIdentity.ino),
-						nlink: stagingIdentity.nlink,
-						size: stagingIdentity.size,
-						mtimeNs: stagingIdentity.mtimeNs,
-						ctimeNs: stagingIdentity.ctimeNs,
-						parentDev: receiptParent.dev,
-						parentIno: receiptParent.ino,
-						sha256: expectedDigest,
-						quarantineName: `.gjc-remove-${process.pid}-${randomUUID()}`,
-					}),
-				);
-				if (outcome.ok && (outcome.primitive !== "linkat_noreplace" || outcome.identity?.sha256 !== expectedDigest))
-					throw new Error("managed_publish_identity_unavailable");
-			} else {
-				// Ordinary publication retains the caller's handle across the link.
-				assertOwned?.();
-				if (root) assertManagedDirectoryRoot(root);
-				outcome = undefined;
-				outcome = classifyNativePublishOutcome(
-					await nativeSessionStorage().linkNoReplacePathAsync(staging, destination),
-				);
-				linkPublished = outcome.ok;
-			}
+			expectedDigest ??= createHash("sha256").update(bytes).digest("hex");
+			// not_found also maps to invalid_request, but is not an unsupported flag.
+			if (outcome.code !== outcome.reason) throw publishFailure(outcome);
+			// NFS can retain a silly-rename alias if any staging fd is still open.
+			// Only native code sees the terminal ctime after removing that alias.
+			await handle.close();
+			handle = undefined;
+			assertOwned?.();
+			if (root) assertManagedDirectoryRoot(root);
+			assertManagedDirectoryRoot(receiptParent);
+			// A rejected second call must never inherit the first call's non-commit proof.
+			outcome = undefined;
+			outcome = classifyNativePublishOutcome(
+				await nativeSessionStorage().publishLinkedFileNoReplaceAsync(
+					staging,
+					destination,
+					linkedPublicationExpectation(receiptParent, stagingIdentity, expectedDigest),
+				),
+			);
+			if (outcome.ok && (outcome.primitive !== "linkat_noreplace" || outcome.identity?.sha256 !== expectedDigest))
+				throw new Error("managed_publish_identity_unavailable");
 		}
 
 		if (!outcome.ok) throw publishFailure(outcome);
@@ -4771,7 +4766,7 @@ export async function publishManagedFileNoReplace(
 			await handle.close();
 			handle = undefined;
 		}
-		if (receiptParent) assertManagedDirectoryRoot(receiptParent);
+		assertManagedDirectoryRoot(receiptParent);
 		await fsyncDirectoryAsync(parent);
 	} catch (error) {
 		failure =
@@ -4787,21 +4782,11 @@ export async function publishManagedFileNoReplace(
 			}
 		}
 
-		if (stagingIdentity && (linkPublished || !renameAttempted || (outcome && mayCleanCurrentStaging(outcome)))) {
+		if (stagingIdentity && (!renameAttempted || (outcome && mayCleanCurrentStaging(outcome)))) {
 			try {
-				if (receiptParent && expectedDigest) {
-					assertManagedDirectoryRoot(receiptParent);
-					removePublishedFileExpected(staging, identity(stagingIdentity, expectedDigest));
-				} else {
-					const stat = await fsp.lstat(staging, { bigint: true });
-					if (stat.dev !== stagingIdentity.dev || stat.ino !== stagingIdentity.ino) {
-						failure ??= new Error("staging_identity_changed");
-					} else {
-						await fsp.unlink(staging);
-						// Sync the ordinary fallback's staging unlink to prevent nlink=2 after a crash.
-						if (linkPublished && failure === undefined) await fsyncDirectoryAsync(parent);
-					}
-				}
+				assertManagedDirectoryRoot(receiptParent);
+				expectedDigest ??= createHash("sha256").update(bytes).digest("hex");
+				removePublishedFileExpected(staging, identity(stagingIdentity, expectedDigest));
 			} catch (error) {
 				if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
 			}
@@ -4832,11 +4817,10 @@ function publishManagedFileOrReceiptSync(
 	const basename = typeof target === "string" ? path.basename(target) : ".gjc-replace-receipt-pending";
 	const staging = path.join(parent, `.${basename}.${randomUUID()}.staging`);
 	let fd: number | undefined;
-	let stagingIdentity: { dev: bigint; ino: bigint } | undefined;
+	const receiptParent = managedDirectoryRoot(parent);
 	let publishedIdentity: ManagedFileSnapshot["identity"] | undefined;
 	let failure: unknown;
 	let outcome: NativePublishOutcome | undefined;
-	let linkPublished = false;
 
 	try {
 		fd = fs.openSync(
@@ -4867,7 +4851,6 @@ function publishManagedFileOrReceiptSync(
 		fs.fsyncSync(fd);
 		secureFileDescriptor(staging, fd, "verify");
 		const staged = fs.fstatSync(fd, { bigint: true });
-		stagingIdentity = { dev: staged.dev, ino: staged.ino };
 		publishedIdentity = identity(staged, createHash("sha256").update(bytes).digest("hex"));
 
 		// A reader can lose the entire payload to a concurrent scrub before its
@@ -4882,10 +4865,20 @@ function publishManagedFileOrReceiptSync(
 		if (renameFlagsUnsupported(outcome)) {
 			if (root) assertManagedDirectoryRoot(root);
 			if (subtree) assertManagedDirectoryRoot(subtree);
-			// See publishManagedFileNoReplace: the staging link outlives this publication
-			// and is removed only after the secured descriptor is closed.
-			outcome = classifyNativePublishOutcome(nativeSessionStorage().linkNoReplacePath(staging, destination));
-			linkPublished = outcome.ok;
+			if (outcome.code !== outcome.reason) throw publishFailure(outcome);
+			assertManagedDirectoryRoot(receiptParent);
+			fs.closeSync(fd);
+			fd = undefined;
+			const expected = linkedPublicationExpectation(receiptParent, staged, publishedIdentity.sha256);
+			outcome = undefined;
+			outcome = classifyNativePublishOutcome(
+				nativeSessionStorage().publishLinkedFileNoReplace(staging, destination, expected),
+			);
+			if (outcome.ok) {
+				if (outcome.primitive !== "linkat_noreplace" || outcome.identity?.sha256 !== publishedIdentity.sha256)
+					throw new Error("managed_publish_identity_unavailable");
+				publishedIdentity = publicationIdentity(outcome, publishedIdentity, publishedIdentity.sha256);
+			}
 		}
 		if (!outcome.ok) throw publishFailure(outcome);
 
@@ -4893,24 +4886,23 @@ function publishManagedFileOrReceiptSync(
 		if (!named.isFile() || named.isSymbolicLink() || named.dev !== staged.dev || named.ino !== staged.ino) {
 			throw new Error("destination_identity_changed");
 		}
-		secureFileDescriptor(destination, fd, "verify");
-		fs.closeSync(fd);
-		fd = undefined;
+		if (fd !== undefined) {
+			secureFileDescriptor(destination, fd, "verify");
+			fs.closeSync(fd);
+			fd = undefined;
+		} else if (!sameIdentity(publishedIdentity, identity(named)))
+			throw new Error("managed_publish_identity_mismatch");
+		assertManagedDirectoryRoot(receiptParent);
 		fsyncDirectory(parent);
 	} catch (error) {
 		failure = error;
 	} finally {
 		if (fd !== undefined) fs.closeSync(fd);
 	}
-	if (stagingIdentity && (linkPublished || (outcome && mayCleanCurrentStaging(outcome)))) {
+	if (publishedIdentity && outcome && mayCleanCurrentStaging(outcome)) {
 		try {
-			const named = fs.lstatSync(staging, { bigint: true });
-			if (named.dev !== stagingIdentity.dev || named.ino !== stagingIdentity.ino) {
-				throw new Error("staging_identity_changed");
-			}
-			fs.unlinkSync(staging);
-			// See publishManagedFileNoReplace: the fallback is durable only after this.
-			if (linkPublished && failure === undefined) fsyncDirectory(parent);
+			assertManagedDirectoryRoot(receiptParent);
+			removePublishedFileExpected(staging, publishedIdentity);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
 		}

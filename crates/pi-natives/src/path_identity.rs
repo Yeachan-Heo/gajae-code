@@ -2690,22 +2690,33 @@ pub fn publish_linked_file_no_replace_async(
 	expected: NativeExactFileIdentity,
 ) -> task::Promise<NativeNoReplaceResult> {
 	task::blocking("publish_linked_file_no_replace", (), move |_| {
-		let result = match exact_file_identity(&expected) {
-			#[cfg(any(target_os = "linux", target_os = "macos"))]
-			Some(identity) => platform::publish_linked_file(
-				Path::new(&source_path),
-				Path::new(&destination_path),
-				&identity,
-			),
-			#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-			Some(_) => {
-				let _ = (source_path, destination_path);
-				Err("atomic_unavailable")
-			},
-			None => Err("identity_mismatch"),
-		};
-		Ok(linked_file_receipt(result))
+		Ok(publish_linked_file_no_replace(source_path, destination_path, expected))
 	})
+}
+
+/// Synchronous variant for publication paths that must complete before
+/// returning.
+#[napi]
+pub fn publish_linked_file_no_replace(
+	source_path: String,
+	destination_path: String,
+	expected: NativeExactFileIdentity,
+) -> NativeNoReplaceResult {
+	let result = match exact_file_identity(&expected) {
+		#[cfg(any(target_os = "linux", target_os = "macos"))]
+		Some(identity) => platform::publish_linked_file(
+			Path::new(&source_path),
+			Path::new(&destination_path),
+			&identity,
+		),
+		#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+		Some(_) => {
+			let _ = (source_path, destination_path);
+			Err("atomic_unavailable")
+		},
+		None => Err("identity_mismatch"),
+	};
+	linked_file_receipt(result)
 }
 
 fn linked_file_receipt(result: Result<RecoveryFsIdentity, &'static str>) -> NativeNoReplaceResult {
@@ -7642,6 +7653,10 @@ pub(crate) mod platform {
 		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns)?;
 		if let Some(target) = &published {
 			link_no_replace(fd, &staging, fd, target)?;
+			parent
+				.file
+				.sync_all()
+				.map_err(|_| "destination_identity_changed")?;
 		}
 		let links = if published.is_some() { 2 } else { 1 };
 		// Link and rename each advance ctime. Check against the original

@@ -51,6 +51,7 @@ const requiredAddonExports = [
 	"currentExecutablePath",
 	"readOwnerOnlyFile",
 	"__piNativesConfinedFsV1",
+	"publishLinkedFileNoReplace",
 	"publishLinkedFileNoReplaceAsync",
 ] as const;
 
