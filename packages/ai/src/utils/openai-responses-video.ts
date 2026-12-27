@@ -1,11 +1,14 @@
 // Client wire shapes adapted from oh-my-pi (MIT), 180c1f056c8d. Never serialize sourcePath.
 import type {
+	Message,
 	ToolCallProviderMetadata,
 	ToolResultProviderMetadata,
 	VideoReadMediaWireOutput,
 	VideoReferenceContent,
 } from "../types";
 import { VIDEO_LIMIT_DIAGNOSTIC, VideoMediaBudget } from "../video-limits";
+import { clampDecodedAudio } from "./decoded-audio-budget";
+import { filterResponsesAudio, hasResponsesAudio } from "./openai-responses-audio";
 
 type Item = Record<string, unknown>;
 
@@ -33,7 +36,10 @@ export function videoCallItem(meta: ToolCallProviderMetadata, callId: string): I
 	};
 }
 
-export function videoResultItem(meta: ToolResultProviderMetadata, callId: string): Item {
+export function videoResultItem(
+	meta: Exclude<ToolResultProviderMetadata, { type: "audio_read" }>,
+	callId: string,
+): Item {
 	return {
 		type: `${meta.type}_call_output`,
 		call_id: callId,
@@ -101,11 +107,9 @@ function adaptPart(part: Item, budget: VideoMediaBudget, enabled: boolean): Item
 			return { type: part.type, execution: "client", video_id: part.video_id };
 		return { type: "input_text", text: "[Video attachment omitted]" };
 	}
-	for (const key of ["image_url", "audio_url"] as const) {
-		const url = part[key];
-		if (typeof url === "string" && url.startsWith("data:") && !budget.consume(url, key === "audio_url")) {
-			return { type: "input_text", text: "[Media omitted: inline media limit exceeded]" };
-		}
+	const url = part.image_url;
+	if (typeof url === "string" && url.startsWith("data:") && !budget.consume(url)) {
+		return { type: "input_text", text: "[Media omitted: inline media limit exceeded]" };
 	}
 	return part;
 }
@@ -115,8 +119,12 @@ function adaptPart(part: Item, budget: VideoMediaBudget, enabled: boolean): Item
  * prior calls and change the budget. Both Responses and remote compaction use this pass.
  * T bridges the installed SDK union (which predates video) and native history records.
  */
-export function finalizeVideoInput<T>(items: T[], enabled: boolean, sampledFrames = false): T[] {
-	if (!enabled && !sampledFrames && !hasResponsesVideoItems(items)) return items;
+export function finalizeVideoInput<T>(
+	items: T[],
+	enabled: boolean,
+	options?: { sampledFrames?: boolean; audio?: boolean; messages?: readonly Message[] },
+): T[] {
+	if (!enabled && !options?.sampledFrames && !hasResponsesAudio(items) && !hasResponsesVideoItems(items)) return items;
 	const budget = new VideoMediaBudget();
 	const calls = new Map<string, string>();
 	const degraded = new Set<string>();
@@ -188,5 +196,8 @@ export function finalizeVideoInput<T>(items: T[], enabled: boolean, sampledFrame
 		result.push(adapted);
 	}
 	flushSummaries();
-	return result as T[];
+	// Reserve images and paired native reads first. Only then can newest-first selection
+	// decide which standalone recordings fit, without charging their URLs twice.
+	const filtered = filterResponsesAudio(result as T[], options?.audio === true, budget);
+	return clampDecodedAudio(filtered, options?.messages);
 }
