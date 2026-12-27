@@ -2208,7 +2208,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
 	let releaseExtensionResources: (() => Promise<void>) | undefined;
 	let processCwdClaimed = false;
-	let hasRegistered = false;
+	let unregisterAgent: (() => void) | undefined;
 	let asyncJobManager: AsyncJobManager | undefined;
 	let asyncJobManagerOwned = false;
 	let asyncJobManagerAdmitted = false;
@@ -6680,7 +6680,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// so that subagents launched in the same parallel batch can see each other in
 		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
 		// The session reference is attached after construction below.
-		agentRegistry.register({
+		const registration = agentRegistry.register({
 			id: resolvedAgentId,
 			displayName: resolvedAgentDisplayName,
 			rosterLabel: resolvedAgentRosterLabel,
@@ -6690,7 +6690,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running",
 		});
-		hasRegistered = true;
+		// Another startup can claim the same ID before attachment or teardown.
+		const ownsRegistration = () => agentRegistry.get(resolvedAgentId) === registration;
+		unregisterAgent = () => {
+			if (ownsRegistration()) agentRegistry.unregister(resolvedAgentId);
+		};
 
 		const { systemPrompt } = await logger.time(
 			"buildSystemPrompt",
@@ -7440,7 +7444,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const cleanup = (async () => {
 					const failures: unknown[] = [];
 					try {
-						agentRegistry.unregister(resolvedAgentId);
+						unregisterAgent?.();
 						releaseCredentialDisabledSubscription();
 						releaseLocalProtocolOverride();
 					} catch (error) {
@@ -7493,7 +7497,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const targetSessionId = sessionManager.getSessionId();
 				let recoveryValidated = false;
 				let recoveryFailure = "unavailable";
-				await withMaterializationEvidence(settings, (durableSnapshot, enabledPatterns) => {
+				await withMaterializationEvidence(settings, (durableSnapshot, enabledPatterns, disabledProviders) => {
 					if (sessionManager.getSessionId() !== targetSessionId) return;
 					// Startup awaits can outlive a newer durable default write, chain append,
 					// or enabledModels narrowing. Re-read the receipt, persisted target chain,
@@ -7515,6 +7519,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (!recoveryStillCurrent) {
 						recoveryFailure = "stale";
 						return;
+					}
+					if (disabledProviders.includes(recoveredModel.provider)) {
+						throw new Error(
+							"Recovered session model is prohibited by the durable disabledProviders policy before session publication.",
+						);
 					}
 					if (
 						!isModelAllowedByEnabledPatternsSync(
@@ -7740,7 +7749,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Attach the live session to the pre-registered ref so peers can route IRC
 		// messages here. Refresh sessionFile in case it was unavailable at pre-register
 		// time. The terminal cleanup registered on construction unregisters on teardown.
-		agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null);
+		if (ownsRegistration()) {
+			agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null);
+		}
 
 		if (model?.api === "openai-codex-responses") {
 			const codexModel = model;
@@ -8409,10 +8420,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			await attemptCleanup(() => startupPythonCleanup);
 		} else {
-			if (hasRegistered)
-				await attemptCleanup(() => {
-					agentRegistry.unregister(resolvedAgentId);
-				});
+			if (unregisterAgent) await attemptCleanup(unregisterAgent);
 			// Admission happens before session construction. Any later startup failure
 			// must release this manager's endpoint mapping; a failed restoration cannot
 			// prevent disposal of the owned manager or other startup resources.

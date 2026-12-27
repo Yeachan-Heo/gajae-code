@@ -40208,59 +40208,67 @@ export class AgentSession {
 					let recoveryValidated = false;
 					let recoveryFailure = "unavailable";
 					pendingRecoveredDefaultChain = undefined;
-					await withMaterializationEvidence(this.settings, (durableSnapshot, enabledPatterns) => {
-						assertStagedAuditSource();
-						if (
-							this.sessionManager.getSessionId() !== targetSessionId ||
-							this.#recoveryPublicationBlocked() ||
-							this.sessionManager.isReadOnlySnapshot()
-						)
-							return;
-						// Recovery resolution awaits can outlive a newer durable default write,
-						// chain append, or enabledModels narrowing. Re-read the receipt, persisted
-						// target chain, and current durable enabledModels policy before publishing.
-						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
-						if (currentDefaultEntries.length !== entries.length) {
-							recoveryFailure = "stale";
-							return;
-						}
-						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
-							recoveryFailure = "stale";
-							return;
-						}
-						if (
-							!isCurrentInterruptedModelProfileMaterialization({
-								durableSnapshot,
-								settings: this.settings,
-								sessionId: this.sessionManager.getSessionId(),
-								transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
-									this.sessionManager.getSessionFile(),
-								),
-								legacyTranscriptIdentity:
-									this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
-								persistedChain: this.getConfiguredModelChainState("default"),
-								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
-								currentDefaultEntries,
-							})
-						) {
-							recoveryFailure = "stale";
-							return;
-						}
-						if (
-							!isModelAllowedByEnabledPatternsSync(
-								recoveredModel,
-								enabledPatterns,
-								this.#modelRegistry,
-								{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
-								this.credentialSessionId,
+					await withMaterializationEvidence(
+						this.settings,
+						(durableSnapshot, enabledPatterns, disabledProviders) => {
+							assertStagedAuditSource();
+							if (
+								this.sessionManager.getSessionId() !== targetSessionId ||
+								this.#recoveryPublicationBlocked() ||
+								this.sessionManager.isReadOnlySnapshot()
 							)
-						) {
-							recoveryFailure = "policy";
-							return;
-						}
-						this.setConfiguredModelChain("default", entries, "modelRoles");
-						recoveryValidated = true;
-					});
+								return;
+							// Recovery resolution awaits can outlive a newer durable default write,
+							// chain append, or enabledModels narrowing. Re-read the receipt, persisted
+							// target chain, and current durable enabledModels policy before publishing.
+							const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+							if (currentDefaultEntries.length !== entries.length) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (
+								!isCurrentInterruptedModelProfileMaterialization({
+									durableSnapshot,
+									settings: this.settings,
+									sessionId: this.sessionManager.getSessionId(),
+									transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+										this.sessionManager.getSessionFile(),
+									),
+									legacyTranscriptIdentity:
+										this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+									persistedChain: this.getConfiguredModelChainState("default"),
+									persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+									currentDefaultEntries,
+								})
+							) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (disabledProviders.includes(recoveredModel.provider)) {
+								throw new Error(
+									"Recovered session model is prohibited by the durable disabledProviders policy before session switch publication.",
+								);
+							}
+							if (
+								!isModelAllowedByEnabledPatternsSync(
+									recoveredModel,
+									enabledPatterns,
+									this.#modelRegistry,
+									{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+									this.credentialSessionId,
+								)
+							) {
+								recoveryFailure = "policy";
+								return;
+							}
+							this.setConfiguredModelChain("default", entries, "modelRoles");
+							recoveryValidated = true;
+						},
+					);
 					if (!recoveryValidated) {
 						if (recoveryFailure === "policy") {
 							throw new Error(

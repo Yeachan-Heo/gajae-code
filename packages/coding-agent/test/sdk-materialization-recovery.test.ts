@@ -13,7 +13,7 @@ import { acquireFileLock, FileLockTestHooks } from "@gajae-code/coding-agent/con
 import { materializeActiveModelProfileAssignments } from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
+import { type AgentRef, AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -498,6 +498,18 @@ describe("SDK model-profile materialization recovery", () => {
 				target: target.target,
 				transcriptIdentity: legacyTranscriptIdentity,
 			});
+
+			// The base receipt stored no spelling. Reopening without the exact alias
+			// cannot infer it, even though the file itself is the original.
+			const before = await Bun.file(target.file).text();
+			const otherSpelling = await createSdkColdSession(target.file, settings);
+			try {
+				expect(otherSpelling.getConfiguredModelChain("default")).toEqual(oldChain);
+				expect(otherSpelling.model?.id).toBe(oldHead.id);
+			} finally {
+				await otherSpelling.dispose();
+			}
+			expect(await Bun.file(target.file).text()).toBe(before);
 
 			const copiedFile = path.join(tempDir.path(), `copied-legacy-${path.basename(target.file)}`);
 			fs.copyFileSync(target.file, copiedFile);
@@ -1827,6 +1839,46 @@ describe("SDK model-profile materialization recovery", () => {
 		expect(await Bun.file(target.file).text()).toBe(targetBefore);
 	});
 
+	for (const failStartup of [true, false]) {
+		it(`preserves a same-ID replacement through ${failStartup ? "failed recovery" : "attachment and disposal"}`, async () => {
+			const oldHead = model("old-head");
+			const settings = recoverySettings();
+			const target = await createInterruptedTarget({
+				settings,
+				oldModel: oldHead,
+				oldChain: [selector(oldHead)],
+				newChain: [selector(model("new-head"))],
+			});
+			const agentRegistry = new AgentRegistry();
+			const agentId = `replacement-${crypto.randomUUID()}`;
+			let replacement: AgentRef | undefined;
+			const unsubscribe = agentRegistry.onChange(event => {
+				if (event.type !== "registered" || event.ref.id !== agentId) return;
+				unsubscribe();
+				replacement = agentRegistry.register({ ...event.ref, displayName: "replacement" });
+			});
+			const startup = createSdkSessionWithManager(await SessionManager.open(target.file), settings, {
+				agentRegistry,
+				agentId,
+				extensions: [
+					async () => {
+						if (failStartup) await settings.setGlobalModelRoleAndFlush("default", selector(oldHead));
+					},
+				],
+			});
+			if (failStartup) {
+				await expect(startup).rejects.toThrow("invalidated by a newer durable default write");
+			} else {
+				const session = await startup;
+				await session.dispose();
+				await session.awaitDisposeCompletion();
+			}
+			expect(replacement).toBeDefined();
+			expect(agentRegistry.get(agentId)).toBe(replacement);
+			expect(replacement?.session).toBeNull();
+		});
+	}
+
 	it("keeps a newer async job manager installed while a failed startup disposes", async () => {
 		const oldHead = model("old-head");
 		const oldFallback = model("old-fallback");
@@ -2327,13 +2379,15 @@ describe("SDK model-profile materialization recovery", () => {
 		for (const write of [
 			"in-process",
 			"external",
+			"provider-disabled",
 			"project-only",
 			"legacy-project",
 			"project-native-reenabled",
 			"global-during-project-lock",
 			"clear-overrides-during-project-lock",
 		] as const) {
-			it(`fails closed when enabledModels is narrowed during ${surface} recovery (${write} write)`, async () => {
+			const policy = write === "provider-disabled" ? "a provider is disabled" : "enabledModels is narrowed";
+			it(`fails closed when ${policy} during ${surface} recovery (${write} write)`, async () => {
 				const oldHead = model("old-head");
 				const newHead = model("new-head");
 				const oldChain = [selector(oldHead)];
@@ -2344,9 +2398,12 @@ describe("SDK model-profile materialization recovery", () => {
 				const directWrite = write === "global-during-project-lock";
 				const clearOverrides = write === "clear-overrides-during-project-lock";
 				const duringProjectLock = directWrite || clearOverrides;
-				const rejection = duringProjectLock
-					? /could not be validated|enabledModels policy/
-					: /enabledModels policy/;
+				const rejection =
+					write === "provider-disabled"
+						? /disabledProviders policy/
+						: duringProjectLock
+							? /could not be validated|enabledModels policy/
+							: /enabledModels policy/;
 				const projectPath = path.join(
 					tempDir.path(),
 					".gjc",
@@ -2381,6 +2438,11 @@ describe("SDK model-profile materialization recovery", () => {
 					let raced = false;
 					let projectLockReached = false;
 					const narrowEnabledModels = async (): Promise<void> => {
+						if (write === "provider-disabled") {
+							const global = YAML.parse(configBefore) as Record<string, unknown>;
+							await Bun.write(configPath, YAML.stringify({ ...global, disabledProviders: [PROVIDER] }, null, 2));
+							return;
+						}
 						if (duringProjectLock) {
 							const projectLock = durableConfigLockPath(projectPath);
 							FileLockTestHooks.afterParentMkdir = async candidate => {
@@ -2467,6 +2529,12 @@ describe("SDK model-profile materialization recovery", () => {
 					}
 					expect(raced).toBe(true);
 					expect(await Bun.file(target.file).text()).toBe(targetBefore);
+					if (write === "provider-disabled") {
+						expect(settings.get("disabledProviders")).not.toContain(PROVIDER);
+						expect(YAML.parse(await Bun.file(configPath).text())).toMatchObject({
+							disabledProviders: [PROVIDER],
+						});
+					}
 					if (duringProjectLock) expect(projectLockReached).toBe(true);
 					if (clearOverrides) {
 						expect(settings.get("enabledModels")).toEqual(oldChain);

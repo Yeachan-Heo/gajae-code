@@ -11,17 +11,21 @@ export function modelProfileMaterializationTranscriptIdentity(sessionFile: strin
 /** Serialize the final check and synchronous transcript append with durable settings writers. */
 export async function withMaterializationEvidence(
 	settings: Settings,
-	publish: (snapshot: Readonly<Record<string, unknown>> | undefined, enabledModels: string[]) => void,
+	publish: (
+		snapshot: Readonly<Record<string, unknown>> | undefined,
+		enabledModels: string[],
+		disabledProviders: string[],
+	) => void,
 ): Promise<void> {
 	const path = settings.getGlobalConfigPath();
-	if (path === null) return publish(undefined, settings.get("enabledModels"));
+	if (path === null) return publish(undefined, settings.get("enabledModels"), settings.get("disabledProviders"));
 	let entered = false;
 	let completed = false;
 	try {
 		await withAtomicYamlConfigTransaction(path, global =>
-			settings.withRecoveryModelPolicy(global, (snapshot, enabledModels) => {
+			settings.withRecoveryModelPolicy(global, (snapshot, enabledModels, disabledProviders) => {
 				entered = true;
-				publish(snapshot, enabledModels);
+				publish(snapshot, enabledModels, disabledProviders);
 				completed = true;
 			}),
 		);

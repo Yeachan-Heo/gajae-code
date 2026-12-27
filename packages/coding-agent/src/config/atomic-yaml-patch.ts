@@ -191,7 +191,7 @@ const WINDOWS_SHARING_VIOLATION_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 /** Asks that outlast the moment a save keeps a second name on the file it publishes. */
 const REALPATH_CONFIRMATION_BUDGET = 128;
 
-function canonicalConfigPath(configPath: string): string {
+export function canonicalConfigPath(configPath: string): string {
 	const resolved = path.normalize(path.resolve(configPath));
 	// Follow a symlinked config (e.g. `.gjc/config.yml` -> `../shared/config.yml`)
 	// so read, identity capture, and the native exact exchange all operate on the
@@ -605,14 +605,22 @@ type YamlReadResult = YamlFileState & {
 
 async function readYamlFileState(configPath: string): Promise<YamlFileState> {
 	try {
-		return { exists: true, raw: await Bun.file(configPath).text() };
+		// A pathname probe alone cannot exclude a FIFO swapped in before open.
+		const flags = fsSync.constants.O_RDONLY | (process.platform === "win32" ? 0 : fsSync.constants.O_NONBLOCK);
+		const handle = await fs.open(configPath, flags);
+		try {
+			if (!(await handle.stat()).isFile()) throw new Error(`Expected a regular YAML file: ${configPath}`);
+			return { exists: true, raw: await handle.readFile("utf8") };
+		} finally {
+			await handle.close();
+		}
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { exists: false, raw: "" };
 		throw error;
 	}
 }
 
-async function readYaml(configPath: string): Promise<YamlReadResult> {
+export async function readYaml(configPath: string): Promise<YamlReadResult> {
 	const file = await readYamlFileState(configPath);
 	const root = file.exists ? YAML.parse(file.raw) : undefined;
 	return { ...file, current: record(root) ?? {}, root };

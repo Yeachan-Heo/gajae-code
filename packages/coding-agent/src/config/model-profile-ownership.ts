@@ -419,9 +419,9 @@ export function isInterruptedModelProfileMaterialization(input: {
 	// prefix.
 	if (matchesDigest("v2", input.transcriptIdentity)) return true;
 	// Legacy v1 receipts bound the caller-spelled transcript path because the old
-	// producer did not resolve the final basename. Accept that original spelling
-	// and the canonical identity, but only when both resolve to this same file so
-	// a copied transcript cannot reuse the receipt.
+	// producer did not resolve the final basename. We only know the canonical
+	// name and the current caller's spelling. A different historical spelling
+	// is not stored; never guess it or relax the binding for a copied file.
 	const v1TranscriptIdentities = new Set<string>([input.transcriptIdentity]);
 	if (
 		typeof input.legacyTranscriptIdentity === "string" &&
