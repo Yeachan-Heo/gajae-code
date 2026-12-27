@@ -356,13 +356,19 @@ export class RuntimeOwner {
 		this.#cursor = existing.reduce((max, e) => Math.max(max, e.cursor), 0);
 		const previous = await readSessionState(root, sessionId);
 		if (
-			previous?.lifecycle === "finalizing" &&
-			previous.promptCommandId &&
+			previous?.promptCommandId &&
+			!isTerminal(previous.lifecycle) &&
+			!previous.blockers.includes(FAILED_PROMPT) &&
 			previous.completionEventId &&
 			!previous.promptDispatchPending &&
 			!existing.some(event => event.eventId === previous.completionEventId)
 		) {
 			this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
+			// Older validation writes could displace finalizing before its event append.
+			if (previous.lifecycle !== "finalizing") {
+				previous.lifecycle = "finalizing";
+				await this.#framePersistence.writeSessionState(root, previous);
+			}
 		}
 		const resumeCommand = this.#missingCompletion?.commandId ?? (previous ? pendingCommand(previous) : undefined);
 		const replay = this.#opts.transport.initialReplay;
@@ -787,6 +793,11 @@ export class RuntimeOwner {
 				state.promptDispatchPending ||
 				state.blockers.includes(FAILED_PROMPT) ||
 				(state.promptStartPending && lifecycle !== "submitted")
+			)
+				return { state, persisted: false };
+			if (
+				state.completionEventId &&
+				!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
 			)
 				return { state, persisted: false };
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {

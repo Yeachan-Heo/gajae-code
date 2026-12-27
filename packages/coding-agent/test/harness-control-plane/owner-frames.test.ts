@@ -1086,6 +1086,11 @@ describe("owner frame -> observability", () => {
 			const result = await callEndpoint(info.socketPath, { verb: "operate", input: { goal: "quick" } });
 			expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
 			expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("operate_finalized");
+			const interrupted = await readSessionState(root, SID);
+			if (!interrupted) throw new Error("Missing interrupted state");
+			interrupted.handle.mode = "review";
+			await writeSessionState(root, interrupted);
+			expect(await callEndpoint(info.socketPath, { verb: "validate", input: {} })).toMatchObject({ ok: false });
 			await expect(owner.stop()).rejects.toThrow("terminal append failed");
 			expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
 			const restarted = new FrameTransport();

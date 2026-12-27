@@ -124,7 +124,10 @@ async function startSdkFixture(): Promise<void> {
 	);
 }
 
-async function createFakeTmuxBin(rootDir: string, options: { skipOwnerLaunch?: boolean } = {}): Promise<string> {
+async function createFakeTmuxBin(
+	rootDir: string,
+	options: { skipOwnerLaunch?: boolean; deferLaunchFailure?: boolean } = {},
+): Promise<string> {
 	const binDir = path.join(rootDir, ".test-bin");
 	const tmuxPath = path.join(binDir, "tmux");
 	const logPath = path.join(rootDir, "tmux.log");
@@ -136,6 +139,15 @@ async function createFakeTmuxBin(rootDir: string, options: { skipOwnerLaunch?: b
 		tmuxPath,
 		`#!/usr/bin/env bash
 	echo "$@" >> ${JSON.stringify(logPath)}
+	${
+		options.deferLaunchFailure
+			? `for ((i=0; i<300; i++)); do
+		[ -f ${JSON.stringify(path.join(rootDir, "release-start"))} ] && break
+		sleep 0.05
+	done
+	exit 1`
+			: ""
+	}
 	[ "${"$"}{1:-}" = "-u" ] || exit 9
 	shift
 	[ "${"$"}{1:-}" = "-L" ] || exit 9
@@ -484,15 +496,29 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		expect(controlRequests).toBe(expectedRequests);
 	}
 
-	for (const retained of [true, false]) {
-		it(`does not repeat a control effect after owner death before ACK (retained: ${retained})`, async () => {
+	for (const scenario of ["retained", "empty", "pending launcher"]) {
+		it(`does not repeat a control effect after owner death before ACK (${scenario})`, async () => {
 			gitInit(workspace);
-			const started = await runHarness([
+			const pending = scenario === "pending launcher";
+			if (pending) {
+				tmuxCommand = await createFakeTmuxBin(root, { deferLaunchFailure: true });
+				disableSdkHost = true;
+			}
+			const launch = runHarness([
 				"start",
 				"--input",
-				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID, detach: pending }),
 			]);
-			expect(started.code).toBe(0);
+			disableSdkHost = false;
+			if (pending) {
+				const ready = async () =>
+					(await Bun.file(path.join(root, "tmux.log")).exists()) && !!(await readSessionState(root, SID));
+				for (let i = 0; i < 100 && !(await ready()); i++) await Bun.sleep(50);
+				if (!(await ready())) {
+					await Bun.write(path.join(root, "release-start"), "abort");
+					throw new Error(`Launcher did not enter tmux: ${JSON.stringify(await launch)}`);
+				}
+			} else expect((await launch).code).toBe(0);
 			const child = Bun.spawn(["bun", cliEntry, "harness", "__owner", "--session", SID], {
 				cwd: workspace,
 				env: { ...cliEnv.env, GJC_HARNESS_STATE_ROOT: root },
@@ -518,7 +544,15 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 				await child.exited;
 				await attempt;
 			}
-			if (retained)
+			if (pending) {
+				await Bun.write(path.join(root, "release-start"), "go");
+				const result = await launch;
+				expect(result.code).toBe(1);
+				expect((await readSessionState(root, SID))?.promptDispatchPending).toBe(true);
+				expect(result.json?.evidence).toMatchObject({ reason: "tmux-owner-isolation-failed" });
+				tmuxCommand = await createFakeTmuxBin(root);
+			}
+			if (scenario === "retained")
 				replayEvents = [
 					{ type: "event", payload: { type: "agent_end", sessionId: SID, commandId: "fixture-command" } },
 				];

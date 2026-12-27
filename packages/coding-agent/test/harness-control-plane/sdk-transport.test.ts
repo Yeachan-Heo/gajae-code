@@ -232,7 +232,7 @@ describe("SDK harness prompt acceptance", () => {
 		});
 	}
 
-	for (const scenario of ["matching", "empty", "foreign", "failed"]) {
+	for (const scenario of ["matching", "displaced by validation", "empty", "foreign", "failed"]) {
 		it(`restores finalizing without its durable completion event: ${scenario} replay`, async () => {
 			const root = await mkdtemp(path.join(tmpdir(), "h"));
 			const sessionId = "session";
@@ -277,7 +277,7 @@ describe("SDK harness prompt acceptance", () => {
 				await writeSessionState(root, {
 					schemaVersion: SESSION_SCHEMA_VERSION,
 					sessionId,
-					lifecycle: "finalizing",
+					lifecycle: scenario === "displaced by validation" ? "validating" : "finalizing",
 					promptCommandId: commandId,
 					completionEventId,
 					harness: "gajae-code",
