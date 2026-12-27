@@ -329,13 +329,16 @@ describe("private inherited context", () => {
 		).not.toBe(baseline);
 	});
 
-	it("partitions inherited stdio MCP identity by the effective spawn environment", () => {
+	it("partitions inherited stdio MCP identity by the effective spawn environment", async () => {
 		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
 		const originalPath = process.env[pathKey];
 		const originalPathExt = process.env.PATHEXT;
 		const originalProfile = process.env.AWS_PROFILE;
-		const cwd = "/tmp/gjc-mcp-identity";
-		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-mcp-identity-"));
+		const command = path.join(cwd, "fixture-mcp");
+		await Bun.write(command, "#!/bin/sh\nexit 0\n");
+		await fs.chmod(command, 0o755);
+		const base = { type: "stdio" as const, command, cwd };
 		const explicitPath = { ...base, env: { PATH: "/fixed/bin", PATHEXT: ".EXE;.CMD" } };
 		const explicitProfile = { ...base, env: { AWS_PROFILE: "fixed-profile" } };
 		try {
@@ -364,9 +367,12 @@ describe("private inherited context", () => {
 		}
 	});
 
-	it("ignores per-child lifecycle metadata while retaining server-relevant stdio MCP environment", () => {
-		const cwd = "/tmp/gjc-mcp-identity-lifecycle";
-		const base = { type: "stdio" as const, command: "fixture-mcp", cwd };
+	it("ignores per-child lifecycle metadata while retaining server-relevant stdio MCP environment", async () => {
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-mcp-identity-lifecycle-"));
+		const command = path.join(cwd, "fixture-mcp");
+		await Bun.write(command, "#!/bin/sh\nexit 0\n");
+		await fs.chmod(command, 0o755);
+		const base = { type: "stdio" as const, command, cwd };
 		const baseline = computeMCPImplementationIdentity("stdio", base);
 		const lifecycle: Record<string, string> = {
 			GJC_AGENT_DIR: "/tmp/agent",
@@ -413,7 +419,24 @@ describe("private inherited context", () => {
 		const pathKey = Object.keys(process.env).find(name => name.toUpperCase() === "PATH") ?? "PATH";
 		const originalPath = process.env[pathKey];
 		const originalProfile = process.env.AWS_PROFILE;
-		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-stdio-"));
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-stdio-"));
+		const cwd = path.join(root, "workspace");
+		await fs.mkdir(cwd, { recursive: true });
+		const firstBin = path.join(root, "bin-first");
+		const secondBin = path.join(root, "bin-second");
+		await fs.mkdir(firstBin, { recursive: true });
+		await fs.mkdir(secondBin, { recursive: true });
+		for (const [bin, label] of [
+			[firstBin, "first"],
+			[secondBin, "second"],
+		] as const) {
+			const executable = path.join(bin, "fixture-mcp");
+			await Bun.write(executable, `#!/bin/sh\n# ${label}\nexit 0\n`);
+			await fs.chmod(executable, 0o755);
+		}
+		const withBin = (bin: string) => `${bin}${originalPath ? `${path.delimiter}${originalPath}` : ""}`;
+		const firstPath = withBin(firstBin);
+		process.env[pathKey] = firstPath;
 		const serverDefinition: MCPToolDefinition = { name: "read", inputSchema: { type: "object", properties: {} } };
 		const config = { type: "stdio" as const, command: "fixture-mcp", cwd };
 		const connection = {
@@ -458,12 +481,12 @@ describe("private inherited context", () => {
 					}),
 				),
 			).toBe(true);
-			process.env[pathKey] = `${originalPath ?? ""}${originalPath ? path.delimiter : ""}${cwd}`;
+			process.env[pathKey] = withBin(secondBin);
 			expect(() => session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined)).toThrow(
 				"inherited parent restrictions",
 			);
 			expect(callTool).not.toHaveBeenCalled();
-			process.env[pathKey] = originalPath ?? "";
+			process.env[pathKey] = firstPath;
 			await session.getToolForExecution(toolName)!.execute("child", {}, undefined, undefined);
 			expect(callTool).toHaveBeenCalledTimes(1);
 			process.env.AWS_PROFILE = "different-ambient-profile";
@@ -479,6 +502,30 @@ describe("private inherited context", () => {
 			else process.env.AWS_PROFILE = originalProfile;
 			await session.dispose();
 		}
+	});
+
+	it("binds stdio MCP identity to launch artifact contents and fails closed when unavailable", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-artifact-"));
+		const command = path.join(root, "server.sh");
+		const script = path.join(root, "server.js");
+		await Bun.write(command, "#!/bin/sh\nexit 0\n");
+		await Bun.write(script, "console.log('first');\n");
+		const config = { type: "stdio" as const, command, args: [script], cwd: root };
+		const first = computeMCPImplementationIdentity("artifact", config);
+		await Bun.write(script, "console.log('second');\n");
+		const second = computeMCPImplementationIdentity("artifact", config);
+		expect(second).not.toBe(first);
+		await Bun.write(script, "console.log('first');\n");
+		expect(computeMCPImplementationIdentity("artifact", config)).toBe(first);
+		await Bun.write(command, "#!/bin/sh\necho changed\n");
+		expect(computeMCPImplementationIdentity("artifact", config)).not.toBe(first);
+		expect(() =>
+			computeMCPImplementationIdentity("artifact", {
+				type: "stdio",
+				command: path.join(root, "missing-mcp"),
+				cwd: root,
+			}),
+		).toThrow("cannot be resolved");
 	});
 
 	it("blocks a replacement MCP endpoint before dispatching the child tool", async () => {
@@ -742,12 +789,40 @@ describe("private inherited context", () => {
 			configPath,
 			"auth:\n  broker:\n    url: http://127.0.0.1:1\n    token: broker-config-bearer-secret\n",
 		);
-		const boundary = createHostedChildCredentialBoundary(agentDir);
+		const parentStateRoot = path.join(root, "parent-state");
+		const parentEndpoint = path.join(parentStateRoot, "sdk", "parent-session.json");
+		await fs.mkdir(path.dirname(parentEndpoint), { recursive: true });
+		await Bun.write(
+			parentEndpoint,
+			JSON.stringify({ sessionId: "parent-session", token: "parent-sdk-endpoint-bearer-secret" }),
+		);
+		const previousSessionId = process.env.GJC_SPAWNED_BY_SESSION;
+		const previousParentEndpoint = process.env.GJC_PARENT_SDK_ENDPOINT;
+		process.env.GJC_SPAWNED_BY_SESSION = "parent-session";
+		process.env.GJC_PARENT_SDK_ENDPOINT = parentEndpoint;
+		let boundary: ReturnType<typeof createHostedChildCredentialBoundary>;
+		try {
+			boundary = createHostedChildCredentialBoundary(agentDir, { cwd: root });
+		} finally {
+			if (previousSessionId === undefined) delete process.env.GJC_SPAWNED_BY_SESSION;
+			else process.env.GJC_SPAWNED_BY_SESSION = previousSessionId;
+			if (previousParentEndpoint === undefined) delete process.env.GJC_PARENT_SDK_ENDPOINT;
+			else process.env.GJC_PARENT_SDK_ENDPOINT = previousParentEndpoint;
+		}
 		expect(boundary.isProtectedLexically(getAuthBrokerTokenFilePath())).toBe(true);
+		expect(boundary.isProtectedLexically(parentEndpoint)).toBe(true);
 		const credentialLink = path.join(root, "credential-link.db");
 		if (process.platform !== "win32") await fs.symlink(dbPath, credentialLink);
 		const configLink = path.join(root, "config-link.yml");
 		if (process.platform !== "win32") await fs.symlink(configPath, configLink);
+		const endpointLink = path.join(root, "sdk-endpoint-link.json");
+		const endpointHardlink = path.join(root, "sdk-endpoint-hardlink.json");
+		if (process.platform !== "win32") {
+			await fs.symlink(parentEndpoint, endpointLink);
+			await fs.link(parentEndpoint, endpointHardlink);
+			expect(await boundary.isProtected(endpointLink)).toBe(true);
+			expect(await boundary.isProtected(endpointHardlink)).toBe(true);
+		}
 		const session = {
 			cwd: root,
 			hasUI: false,
@@ -762,14 +837,20 @@ describe("private inherited context", () => {
 		);
 		await expect(read.execute("read", { path: dbPath })).rejects.toThrow("shared credential database");
 		await expect(read.execute("read", { path: configPath })).rejects.toThrow("shared credential database");
+		await expect(read.execute("read", { path: parentEndpoint })).rejects.toThrow("shared credential database");
 		if (process.platform !== "win32") {
 			await expect(read.execute("read", { path: credentialLink })).rejects.toThrow("shared credential database");
 			await expect(read.execute("read", { path: configLink })).rejects.toThrow("shared credential database");
+			await expect(read.execute("read", { path: endpointLink })).rejects.toThrow("shared credential database");
+			await expect(read.execute("read", { path: endpointHardlink })).rejects.toThrow("shared credential database");
 		}
 		await expect(new FindTool(session).execute("find", { paths: [dbPath] })).rejects.toThrow(
 			"shared credential database",
 		);
 		await expect(new FindTool(session).execute("find", { paths: [configPath] })).rejects.toThrow(
+			"shared credential database",
+		);
+		await expect(new FindTool(session).execute("find", { paths: [parentEndpoint] })).rejects.toThrow(
 			"shared credential database",
 		);
 		const configSearch = await new SearchTool(session).execute("search", {
@@ -788,6 +869,16 @@ describe("private inherited context", () => {
 			.join("\n");
 		expect(configFindText).not.toContain("config.yml");
 		expect(configFindText).not.toContain("config-link.yml");
+		expect(configFindText).not.toContain("parent-session.json");
+		const endpointSearch = await new SearchTool(session).execute("search", {
+			pattern: "parent-sdk-endpoint-bearer-secret",
+			paths: [root],
+		});
+		const endpointSearchText = endpointSearch.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+			.map(block => block.text)
+			.join("\n");
+		expect(endpointSearchText).not.toContain("parent-sdk-endpoint-bearer-secret");
 		await expect(
 			new SearchTool(session).execute("search", {
 				pattern: "other-secret-do-not-expose",

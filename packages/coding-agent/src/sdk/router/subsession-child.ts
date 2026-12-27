@@ -334,7 +334,7 @@ class RouterSubsessionChild implements SubsessionChild {
 		);
 		const status = String(response.status);
 		if (status === "unknown") return undefined;
-		if (!["accepted", "in_flight", "terminal_ok", "failed"].includes(status))
+		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
 			throw new SubsessionError("unavailable", "Invalid child prompt reconciliation status.");
 		if (response.clientRef !== undefined && string(response.clientRef) !== wireRef)
 			throw new SubsessionError("unavailable", "Child prompt reconciliation correlation mismatch.");

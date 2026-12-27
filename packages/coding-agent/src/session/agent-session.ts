@@ -17935,7 +17935,9 @@ export class AgentSession {
 	}
 
 	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
-		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir());
+		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir(), {
+			cwd: this.sessionManager.getCwd(),
+		});
 		return this.#inheritedCredentialBoundary;
 	}
 
