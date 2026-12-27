@@ -400,7 +400,9 @@ export class SdkClient {
 	#disconnectHandlers = new Set<() => void>();
 	#closePromise: Promise<void> | undefined;
 	#deferredSettlements: Array<() => void> = [];
+	#deferredFrameEvents: Array<{ correlated: boolean; settle?: () => void; observe?: () => void }> = [];
 	#settlementFlushScheduled = false;
+	#frameObserverFlushScheduled = false;
 
 	#closed = false;
 	connectionId?: string;
@@ -1227,6 +1229,7 @@ export class SdkClient {
 			typeof frame.id === "string" ? frame.id : typeof frame.requestId === "string" ? frame.requestId : undefined;
 		let sensitive = false;
 		let correlated = false;
+		let deferredResponseSettlement: (() => void) | undefined;
 		if (id) {
 			const pending = this.#pending.get(id);
 			if (pending?.incarnation === incarnation) {
@@ -1238,12 +1241,23 @@ export class SdkClient {
 					frame.ok === false || frame.status === "error" ? errorFrom(frame) : frame,
 					false,
 					true,
-					true,
+					run => {
+						deferredResponseSettlement = run;
+					},
 				);
 			}
 		}
-		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
-		this.#notifyFrameHandlers(frame);
+		if (correlated) {
+			const observe = sensitive ? undefined : () => this.#notifyFrameHandlers(frame);
+			this.#enqueueDeferredFrameEvent({
+				correlated: true,
+				settle: deferredResponseSettlement,
+				observe,
+			});
+			return;
+		}
+		if (sensitive || frame.type === "control_response" || frame.type === "query_response") return;
+		this.#enqueueDeferredFrameEvent({ correlated: false, observe: () => this.#notifyFrameHandlers(frame) });
 	}
 
 	/**
@@ -1259,6 +1273,42 @@ export class SdkClient {
 		void Bun.sleep(0).then(() => {
 			this.#settlementFlushScheduled = false;
 			for (const run of this.#deferredSettlements.splice(0)) run();
+			this.#scheduleDeferredFrameEvents();
+		});
+	}
+
+	#enqueueDeferredFrameEvent(event: { correlated: boolean; settle?: () => void; observe?: () => void }): void {
+		const deferred =
+			this.#settlementFlushScheduled ||
+			this.#deferredSettlements.length > 0 ||
+			this.#frameObserverFlushScheduled ||
+			this.#deferredFrameEvents.length > 0;
+		if (deferred || event.correlated) {
+			this.#deferredFrameEvents.push(event);
+			this.#scheduleDeferredFrameEvents();
+			return;
+		}
+		event.observe?.();
+	}
+
+	#scheduleDeferredFrameEvents(): void {
+		if (this.#frameObserverFlushScheduled || this.#deferredFrameEvents.length === 0) return;
+		this.#frameObserverFlushScheduled = true;
+		void Bun.sleep(0).then(() => {
+			this.#frameObserverFlushScheduled = false;
+			if (this.#settlementFlushScheduled) return;
+			// Process one FIFO slice: ordinary frames flush together, while each correlated
+			// response settles and notifies in its own macrotask so its promise continuations
+			// run after the response observer but before later frame observers.
+			while (this.#deferredFrameEvents.length > 0) {
+				const event = this.#deferredFrameEvents.shift()!;
+				event.settle?.();
+				event.observe?.();
+				if (event.correlated) {
+					this.#scheduleDeferredFrameEvents();
+					return;
+				}
+			}
 		});
 	}
 
@@ -1345,7 +1395,7 @@ export class SdkClient {
 		result: unknown,
 		transportFailure = false,
 		responseReceived = false,
-		deferSettlement = false,
+		deferSettlement: boolean | ((run: () => void) => void) = false,
 	): void {
 		if (this.#pending.get(id) !== pending) return;
 		this.#pending.delete(id);
@@ -1353,7 +1403,8 @@ export class SdkClient {
 		clearTimeout(pending.timer);
 		if (responseReceived) pending.onResponse?.();
 		const settle = (run: () => void): void => {
-			if (deferSettlement) this.#deferMessageSettlement(run);
+			if (typeof deferSettlement === "function") deferSettlement(run);
+			else if (deferSettlement) this.#deferMessageSettlement(run);
 			else run();
 		};
 		if (result instanceof Error) {

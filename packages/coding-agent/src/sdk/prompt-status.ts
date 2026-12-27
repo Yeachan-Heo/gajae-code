@@ -116,6 +116,8 @@ export type SdkPromptTerminalOutcome =
 			providerCode?: string;
 			/** Present as false only when the failure proved the submission was never admitted. */
 			admitted?: false;
+			/** Authenticated local model_unavailable refusal carried from the live terminal boundary. */
+			localRefusal?: true;
 			/**
 			 * Bounded provider failure family, present only when the provider adapter
 			 * classified the failure from its own structured metadata. Purely
