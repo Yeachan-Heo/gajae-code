@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
+import { logger } from "@gajae-code/utils";
 import { readSdkSessionEndpoint, SdkClient } from "../sdk/client";
 import { SdkClientError, SdkPreparedDispatchError } from "../sdk/client/client";
 import { classifyEndpoint } from "../sdk/client/liveness";
@@ -239,6 +240,9 @@ export async function createSdkSessionTransport(
 	// Only the outstanding control request needs to collect a batch of starts.
 	let earlyStarts: Map<string, number> | undefined;
 	let awaitingCommand: string | undefined;
+	// Unlike start evidence, a terminal is still needed after the start wait ends.
+	let pendingTerminal: string | undefined;
+	let reconnectEpoch = 0;
 	let lastLiveStart: { cursor: number; commandId: string | undefined } | undefined;
 	let lastFrameAt: string | null = null;
 	let live = true;
@@ -247,10 +251,12 @@ export async function createSdkSessionTransport(
 	// only the terminal fields needed to settle a persisted command, never text.
 	let missedEnds: Map<string, Record<string, unknown>> | undefined = new Map();
 	function deliver(frame: Record<string, unknown>, normalized: Record<string, unknown>): void {
-		if (missedEnds && frame.type === "event" && frame.payload && typeof frame.payload === "object") {
+		if (frame.type === "event" && frame.payload && typeof frame.payload === "object") {
 			const event = frame.payload as Record<string, unknown>;
 			const id = event.commandId;
-			if ((event.type ?? event.kind) === "agent_end" && typeof id === "string" && !missedEnds.has(id)) {
+			const terminal = (event.type ?? event.kind) === "agent_end" && typeof id === "string";
+			if (terminal && id === pendingTerminal) pendingTerminal = undefined;
+			if (terminal && missedEnds && !missedEnds.has(id)) {
 				const outcome = event.outcome as { kind?: unknown; reason?: unknown } | undefined;
 				missedEnds.set(id, {
 					type: "agent_end",
@@ -294,15 +300,56 @@ export async function createSdkSessionTransport(
 		live = false;
 	});
 
-	let initialReplay: "complete" | "gap";
-	try {
+	async function readReplay() {
 		const response = await client.request({
 			type: "event_replay",
 			id: randomUUID(),
 			sinceGeneration: 0,
 			sinceSeq: 0,
 		});
-		const { events, gap } = replayEvents(response);
+		return replayEvents(response);
+	}
+
+	// Never replay historical starts or unrelated activity into a live owner.
+	// A gap, a failed read or a late response cannot release the pending command.
+	async function recoverTerminal(commandId: string): Promise<void> {
+		try {
+			const { events } = await readReplay();
+			if (!live || pendingTerminal !== commandId) return;
+			for (const event of events) {
+				if (event.type !== "event" || !event.payload || typeof event.payload !== "object") continue;
+				const payload = event.payload as Record<string, unknown>;
+				if ((payload.type ?? payload.kind) !== "agent_end" || payload.commandId !== commandId) continue;
+				cursor += 1;
+				lastFrameAt = new Date().toISOString();
+				deliver(event, sdkEventToAgentWire(event));
+				return;
+			}
+		} catch (error) {
+			if (live && pendingTerminal === commandId)
+				logger.warn("Harness SDK terminal replay failed; command remains pending", {
+					error: error instanceof Error ? error.name : "unknown",
+				});
+		}
+	}
+	const unsubscribeReconnect = client.onReconnect(() => {
+		reconnectEpoch++;
+		if (live && pendingTerminal) void recoverTerminal(pendingTerminal);
+	});
+	// The SDK normally reconnects on the next request. A pending command can
+	// block every such request, so start its bounded reconnect without sending a turn.
+	const unsubscribeDisconnect = client.onDisconnect(() => {
+		if (!live || (!pendingTerminal && !earlyStarts && !missedEnds)) return;
+		void client.connect().catch(error => {
+			if (live)
+				logger.warn("Harness SDK reconnect did not complete", {
+					error: error instanceof Error ? error.name : "unknown",
+				});
+		});
+	});
+	let initialReplay: "complete" | "gap";
+	try {
+		const { events, gap } = await readReplay();
 		initialReplay = gap ? "gap" : "complete";
 		for (const event of events) {
 			cursor += 1;
@@ -310,6 +357,8 @@ export async function createSdkSessionTransport(
 			deliver(event, sdkEventToAgentWire(event));
 		}
 	} catch (error) {
+		unsubscribeDisconnect();
+		unsubscribeReconnect();
 		const failures: unknown[] = [error];
 		try {
 			await client.close();
@@ -333,6 +382,7 @@ export async function createSdkSessionTransport(
 			return contextItem(context);
 		},
 		async sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }> {
+			const sentEpoch = reconnectEpoch;
 			earlyStarts = new Map();
 			awaitingCommand = undefined;
 			lastLiveStart = undefined;
@@ -346,6 +396,8 @@ export async function createSdkSessionTransport(
 					),
 				);
 				awaitingCommand = commandId;
+				pendingTerminal = commandId;
+				if (sentEpoch !== reconnectEpoch) void recoverTerminal(commandId);
 				const start = earlyStarts.get(commandId);
 				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
 				return { commandId, ack: true };
@@ -393,6 +445,10 @@ export async function createSdkSessionTransport(
 			missedEnds = undefined;
 			if (missed) listener(sdkEventToAgentWire({ type: "event", payload: missed }));
 			frames.add(listener);
+			if (resumeCommandId && !missed) {
+				pendingTerminal = resumeCommandId;
+				if (reconnectEpoch > 0) void recoverTerminal(resumeCommandId);
+			}
 			return () => frames.delete(listener);
 		},
 		isLive: () => live,
@@ -404,6 +460,9 @@ export async function createSdkSessionTransport(
 		async close(): Promise<void> {
 			missedEnds = undefined;
 			live = false;
+			unsubscribeDisconnect();
+			unsubscribeReconnect();
+			pendingTerminal = undefined;
 			const failures: unknown[] = [];
 			try {
 				await client.close();

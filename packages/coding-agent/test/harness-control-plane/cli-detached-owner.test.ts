@@ -45,8 +45,10 @@ let holdAck: (() => void) | undefined;
 let replayEvents: Record<string, unknown>[] = [];
 let controlRequests = 0;
 let completeTurn: (() => void) | undefined;
+let disconnectTurn: (() => void) | undefined;
 
 async function startSdkFixture(): Promise<void> {
+	let connection = 0;
 	sdkServer = Bun.serve<{ token: string }>({
 		port: 0,
 		fetch(req, server) {
@@ -55,7 +57,7 @@ async function startSdkFixture(): Promise<void> {
 		},
 		websocket: {
 			open(ws) {
-				ws.send(JSON.stringify({ type: "hello", connectionId: "fixture" }));
+				ws.send(JSON.stringify({ type: "hello", connectionId: `fixture-${++connection}` }));
 			},
 			message(ws, message) {
 				const frame = JSON.parse(String(message)) as Record<string, unknown>;
@@ -112,6 +114,7 @@ async function startSdkFixture(): Promise<void> {
 						emit("agent_start");
 						emit("tool_execution_start");
 						completeTurn = () => emit("agent_end");
+						disconnectTurn = () => ws.terminate();
 					}
 				}
 			},
@@ -277,6 +280,7 @@ beforeEach(async () => {
 	disableSdkHost = false;
 	completeBeforeAck = false;
 	completeTurn = undefined;
+	disconnectTurn = undefined;
 	replayEvents = [];
 	controlRequests = 0;
 	await startSdkFixture();
@@ -749,6 +753,36 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			expect(controlRequests).toBe(0);
 		}, 60_000);
 	}
+	it("recovers a legacy manual start and settles its first submit across a real SDK reconnect", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const legacy = await readSessionState(root, SID);
+		if (!legacy) throw new Error("Missing manual session");
+		delete legacy.promptCommandId;
+		await writeSessionState(root, legacy);
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.json?.evidence).toMatchObject({ bootstrappedOwner: true });
+		expect((await readSessionState(root, SID))?.promptCommandId).toBeNull();
+		const submitted = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "first" })]);
+		expect(submitted.json?.evidence).toMatchObject({ accepted: true });
+		const owner = await resolveOwner(root, SID);
+		if (!owner.live || !disconnectTurn) throw new Error("No live owner connection");
+		disconnectTurn();
+		replayEvents = [{ type: "event", payload: { type: "agent_end", commandId: "fixture-command" } }];
+		const ends = async () => (await readEvents(root, SID, 0)).filter(event => event.kind === "rpc_agent_completed");
+		const deadline = Date.now() + 10_000;
+		while ((await ends()).length === 0 && Date.now() < deadline) await Bun.sleep(25);
+		expect(await ends()).toMatchObject([{ evidence: { commandId: "fixture-command" } }]);
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+		expect((await resolveOwner(root, SID)).lease?.ownerId).toBe(owner.lease?.ownerId);
+		expect(controlRequests).toBe(1);
+	}, 60_000);
+
 	it("recover bootstraps an owner for a started session whose owner was never spawned (#421)", async () => {
 		gitInit(workspace);
 		// start WITHOUT --detach persists a `started` session with no owner lease/endpoint.
