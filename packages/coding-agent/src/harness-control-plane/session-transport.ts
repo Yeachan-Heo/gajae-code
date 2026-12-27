@@ -23,14 +23,24 @@ export class PromptNotAdmittedError extends Error {
 	}
 }
 
+/** Result of waiting for a live agent start. */
+export interface AgentStartResult {
+	cursor: number;
+	/** The host started a run without a commandId, so it cannot be bound to the acknowledged prompt. */
+	commandIdMissing?: true;
+}
+
 /** SDK-backed transport contract for a live harness session. */
 export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
 	/** Throws PromptNotAdmittedError only with proof that the prompt did not run; any other error leaves it unknown. */
 	sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }>;
 	eventCursor(): number;
-	/** Require a live start strictly after the cursor and, when supplied, an exact command ID match. */
-	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<{ cursor: number } | null>;
+	/**
+	 * Require a live start strictly after the cursor and, when supplied, an exact command ID match.
+	 * A live start without a commandId resolves `{ commandIdMissing: true }` instead of waiting for timeout.
+	 */
+	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<AgentStartResult | null>;
 	/**
 	 * Await every transport-owned cleanup step. close() MUST NOT call public
 	 * RuntimeOwner.stop(), which would circularly await this close and hang. A transport
@@ -100,10 +110,10 @@ export async function singleFlightAccept(
 		// The SDK owns this command even when provider preflight never starts a turn.
 		if (onAcknowledged) await onAcknowledged(commandId, preSubmitCursor);
 		const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs, commandId);
-		if (!started) {
+		if (!started || started.commandIdMissing) {
 			return {
 				accepted: false,
-				reason: "no-agent-start-within-timeout",
+				reason: started ? "agent-start-without-command-id" : "no-agent-start-within-timeout",
 				commandId,
 				preSubmitCursor,
 				agentStartCursor: null,
