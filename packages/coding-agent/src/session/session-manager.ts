@@ -7637,7 +7637,13 @@ class NdjsonFileWriter {
 	writeSync(entry: FileEntry | SessionPatchRecord): void {
 		if (this.#closed || this.#closing) throw new Error("Writer closed");
 		if (this.#error) throw this.#error;
-		const line = `${JSON.stringify(entry)}\n`;
+		this.writeSerializedSync(`${JSON.stringify(entry)}\n`);
+	}
+
+	/** {@link writeSync} for a line the caller already serialized, including its newline. */
+	writeSerializedSync(line: string): void {
+		if (this.#closed || this.#closing) throw new Error("Writer closed");
+		if (this.#error) throw this.#error;
 		try {
 			this.#writer.writeLineSync(line);
 		} catch (err) {
@@ -8973,6 +8979,8 @@ export class SessionManager {
 	#persistWriterPath: string | undefined;
 	#persistChain: Promise<void> = Promise.resolve();
 	#persistError: Error | undefined;
+	/** The last failure raised while preparing an append, before any transcript byte was written. */
+	#preWriteFailure: Error | undefined;
 	#closeRetryOriginError: Error | undefined;
 	#persistErrorReported = false;
 	/** Observer for persistence errors; returning false declines the error so the notice latch stays open. */
@@ -14466,6 +14474,24 @@ export class SessionManager {
 	getLatchedPersistenceFailure(): Error | undefined {
 		if (!this.persist || !this.#sessionFile) return undefined;
 		return this.#persistError;
+	}
+
+	/** True when the latched failure happened before the transcript could have changed. @internal */
+	isLatchedFailureBeforeWrite(): boolean {
+		return this.#persistError !== undefined && this.#persistError === this.#preWriteFailure;
+	}
+
+	/**
+	 * Run one step that precedes the transcript write of an append and remember its failure.
+	 * With an unfinished rewrite pending, earlier entries may be uncertain, so nothing is claimed.
+	 */
+	#beforeTranscriptWrite<T>(prepare: () => T): T {
+		try {
+			return prepare();
+		} catch (error) {
+			if (this.#flushed && !this.#needsFullRewriteOnNextPersist) this.#preWriteFailure = toError(error);
+			throw error;
+		}
 	}
 
 	/** Ownership loss remains observable even when an agent event listener aborts the turn. */
@@ -21787,7 +21813,9 @@ export class SessionManager {
 			const sessionFile = this.#sessionFile!;
 			const store = this.#managedTranscriptStore(sessionFile);
 			const relativePath = path.basename(sessionFile);
-			const bytes = Buffer.from(`${records.map(record => JSON.stringify(record)).join("\n")}\n`, "utf8");
+			const bytes = this.#beforeTranscriptWrite(() =>
+				Buffer.from(`${records.map(record => JSON.stringify(record)).join("\n")}\n`, "utf8"),
+			);
 			let receipt: ManagedAppendReceipt;
 			try {
 				if (this.#managedPersistExpectedIdentity) {
@@ -21945,7 +21973,7 @@ export class SessionManager {
 		if (this.#strictClosePending) throw new Error("Session manager is closing.");
 		if (this.#persistError) throw this.#persistError;
 		try {
-			this.#refreshManagedTranscriptRelocation();
+			this.#beforeTranscriptWrite(() => this.#refreshManagedTranscriptRelocation());
 		} catch (error) {
 			this.#recordPersistError(error);
 			throw this.#persistError ?? toError(error);
@@ -21992,12 +22020,12 @@ export class SessionManager {
 		try {
 			this.#withSessionPersistenceFenceSync(() => {
 				if (this.destination.kind === "managed") {
-					const materializedEntry = materializeResidentEntryForPersistenceSync(
-						entry,
-						this.#residentBlobStores(),
-						new Map(),
+					const persistedEntry = this.#beforeTranscriptWrite(() =>
+						prepareEntryForPersistenceSync(
+							materializeResidentEntryForPersistenceSync(entry, this.#residentBlobStores(), new Map()),
+							this.#blobStore,
+						),
 					);
-					const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
 					this.#appendManagedRecordsSync([persistedEntry]);
 					persisted = true;
 					return;
@@ -22011,13 +22039,15 @@ export class SessionManager {
 					this.#flushed = false;
 					return;
 				}
-				const materializedEntry = materializeResidentEntryForPersistenceSync(
-					entry,
-					this.#residentBlobStores(),
-					new Map(),
-				);
-				const persistedEntry = prepareEntryForPersistenceSync(materializedEntry, this.#blobStore);
-				writer.writeSync(persistedEntry);
+				const line = this.#beforeTranscriptWrite(() => {
+					const materializedEntry = materializeResidentEntryForPersistenceSync(
+						entry,
+						this.#residentBlobStores(),
+						new Map(),
+					);
+					return `${JSON.stringify(prepareEntryForPersistenceSync(materializedEntry, this.#blobStore))}\n`;
+				});
+				writer.writeSerializedSync(line);
 				if (this.#sessionFile) this.#rememberPlainTranscriptAfterAppend(this.#sessionFile, writer);
 				persisted = true;
 			});

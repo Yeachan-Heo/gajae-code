@@ -135,6 +135,39 @@ test.each([
 	}
 });
 
+test.each([
+	"managed",
+	"explicit",
+] as const)("does not call an entry that cannot be serialized an uncertain write on %s storage", async kind => {
+	const { cwd, directory, destination } = await store();
+	const target =
+		kind === "managed" ? destination : SessionManager.explicitDestination(path.join(directory, "sessions"));
+	const sessionManager = SessionManager.create(cwd, target);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile()!;
+	const before = await Bun.file(file).text();
+	expect(() =>
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "tool",
+			content: [{ type: "text", text: "result" }],
+			details: { size: 1n },
+			isError: false,
+			timestamp: 2,
+		}),
+	).toThrow();
+	const latched = sessionManager.getLatchedPersistenceFailure();
+	expect(latched).toBeInstanceOf(TypeError);
+	expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	expect(isEmbeddedAppendRefused(session)).toBe(false);
+	expect(await Bun.file(file).text()).toBe(before);
+	await expect(sessionManager.close()).rejects.toBe(latched!);
+});
+
 test("treats a repair-unavailable committed append as an uncertain write", async () => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);

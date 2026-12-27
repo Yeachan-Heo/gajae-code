@@ -173,7 +173,8 @@ export const STRICT_SESSION_MAX_RECORDS = 256 * 1024;
  * Parse a complete JSONL string line by line, refusing any non-empty line that is not valid JSON
  * and rejecting excessive empty-line or record counts, then apply the same append-only record
  * normalization as {@link parseStoredSessionEntries}. Readers that promise a trustworthy transcript
- * use this so a torn or corrupt line cannot silently truncate it.
+ * use this so a torn or corrupt line cannot silently truncate it. A malformed patch record is
+ * refused too: normalization would skip it and leave the unpatched content in place.
  */
 export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = StoredSessionRecord>(
 	content: string,
@@ -194,7 +195,14 @@ export function parseStoredSessionEntriesStrict<T extends StoredSessionRecord = 
 			if (records.length >= STRICT_SESSION_MAX_RECORDS) {
 				throw new RangeError("Session transcript exceeds the maximum number of records.");
 			}
-			records.push(JSON.parse(content.slice(lineStart, end)) as T | StoredSessionPatchRecord);
+			const record = JSON.parse(content.slice(lineStart, end)) as T | StoredSessionPatchRecord;
+			if (
+				(record.type === "header_patch" && !isHeaderPatchRecord(record)) ||
+				(record.type === "entry_patch" && !isEntryPatchRecord(record))
+			) {
+				throw new Error(`Session transcript has a malformed ${record.type} record.`);
+			}
+			records.push(record);
 		}
 		if (newline === -1) break;
 		lineStart = newline + 1;
