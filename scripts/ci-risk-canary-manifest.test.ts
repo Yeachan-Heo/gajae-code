@@ -8,6 +8,7 @@ const representativePaths: readonly (readonly [RiskClassId, string])[] = [
 	["session-sdk-notifications", "packages/coding-agent/src/session/session-manager.ts"],
 	["test-fixture-helper", "packages/coding-agent/src/test-helpers.ts"],
 	["ci-planner-manifest", "scripts/ci-dev-affected.ts"],
+	["critic-compaction-isolation", "packages/agent/src/compaction/compaction.ts"],
 ];
 
 describe("risk canary manifest", () => {
@@ -47,10 +48,48 @@ describe("risk canary manifest", () => {
 		expect(selectCanaryTests(["scripts/ci-virtual-integration.ts"])).toEqual(["scripts/ci-virtual-integration.test.ts"]);
 	});
 
-	test("keeps selected canaries within the bounded cost", () => {
+	test("promotes critic isolation for split-turn compaction and child model pinning", () => {
+		const riskClass = RISK_CLASSES.find(riskClass => riskClass.id === "critic-compaction-isolation");
+		expect(riskClass?.promotedFrom).toBe("dev-ci run 52072795153");
+		for (const path of [
+			"packages/agent/src/compaction/compaction.ts",
+			"packages/agent/src/compaction/openai.ts",
+			"packages/coding-agent/src/fresh-audit/audit.ts",
+			"packages/coding-agent/src/sdk/session.ts",
+			"packages/coding-agent/src/session/agent-session.ts",
+			"packages/coding-agent/src/task/executor.ts",
+		]) {
+			expect(selectCanaryTests([path])).toContain("packages/coding-agent/test/fresh-audit/critic-isolation.test.ts");
+		}
+	});
+
+	test("does not promote critic isolation for adjacent modules", () => {
+		const selected = selectCanaryTests([
+			"packages/agent/src/compaction-helper.ts",
+			"packages/coding-agent/src/sdk/session-reconnect.ts",
+			"packages/coding-agent/src/session/session-manager.ts",
+			"packages/coding-agent/src/task/types.ts",
+		]);
+		expect(selected).toEqual([
+			"packages/coding-agent/test/notifications-live-stream.test.ts",
+			"packages/coding-agent/test/session-manager-resident-cache.test.ts",
+		]);
+	});
+
+	test("keeps all risk classes in manifest order within the eight-test budget", () => {
 		const selected = selectCanaryTests(representativePaths.map(([, changedPath]) => changedPath));
 		const declared = new Set(RISK_CLASSES.flatMap(riskClass => riskClass.canaries));
-		expect(selected.length).toBeLessThanOrEqual(MAX_CANARY_TESTS);
+		expect(selected).toEqual([
+			"packages/coding-agent/test/sdk-broker-restart.test.ts",
+			"packages/coding-agent/test/gc-runtime.test.ts",
+			"packages/coding-agent/test/config-cli.test.ts",
+			"packages/coding-agent/test/notifications-live-stream.test.ts",
+			"packages/coding-agent/test/session-manager-resident-cache.test.ts",
+			"packages/coding-agent/test/fixture-broker-cleanup.test.ts",
+			"scripts/ci-virtual-integration.test.ts",
+			"packages/coding-agent/test/fresh-audit/critic-isolation.test.ts",
+		]);
+		expect(MAX_CANARY_TESTS).toBe(8);
 		expect(declared.size).toBeLessThanOrEqual(MAX_CANARY_TESTS);
 	});
 

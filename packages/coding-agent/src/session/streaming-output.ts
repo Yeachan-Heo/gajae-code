@@ -4,8 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 
-import { sanitizeText } from "@gajae-code/utils";
-import { formatBytes } from "../tools/render-utils";
+import { formatBytes, sanitizeText } from "@gajae-code/utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {

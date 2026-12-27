@@ -25,6 +25,7 @@ import {
 	hasAdjacentPrivateThinkingBlocks,
 	markThinkingPrefixInvalidated,
 } from "@gajae-code/ai/core";
+import { MAX_VIDEO_MEDIA_BYTES } from "@gajae-code/ai/video-limits";
 import type * as native from "@gajae-code/natives";
 
 function nativeSessionManager(): typeof import("@gajae-code/natives") {
@@ -225,7 +226,6 @@ import {
 	type ManagedBoundedAppendExpectation,
 	ManagedCommittedMutationError,
 	type ManagedDirectoryRoot,
-	ManagedReplaceError,
 	ManagedSessionDescendantStore,
 	type ManagedSessionSecurityPolicy,
 	ManagedTreeRemovalError,
@@ -344,6 +344,7 @@ import {
 	stripInternalDetailsFields,
 	wrapUntrustedContent,
 } from "./messages";
+import { isRetryableTranscriptRefusal } from "./passing-refusal";
 import {
 	CurrentSessionRecapWalker,
 	classifyRecapRecord,
@@ -397,7 +398,6 @@ import {
 	MemorySessionStorage,
 	replaceSessionCommitMarkerCheckedSync,
 	SessionDeleteVerificationError,
-	SessionStorageExactReplacementBusyError,
 	SessionStorageExactReplacementCommittedError,
 } from "./session-storage";
 import { parseFirstJsonlLine } from "./session-transcript-header";
@@ -1250,6 +1250,16 @@ export type SessionEntry =
 	| ModeChangeEntry
 	| ConfiguredModelChainEntry;
 
+/** @internal Payload-free topology used by prompt revision navigation. */
+export type SessionRevisionNode = Pick<SessionEntry, "id" | "parentId" | "type" | "timestamp"> & {
+	role?: AgentMessage["role"];
+};
+
+function revisionNode(entry: SessionEntry): SessionRevisionNode {
+	const { id, parentId, type, timestamp } = entry;
+	return { id, parentId, type, timestamp, ...(type === "message" ? { role: entry.message.role } : {}) };
+}
+
 type EntryPatchRecord = StoredEntryPatchRecord<AgentMessage>;
 
 export type SessionPatchRecord = HeaderPatchRecord | EntryPatchRecord;
@@ -2070,38 +2080,6 @@ function isPreWriteIdentityRefusal(error: unknown): boolean {
 }
 
 /**
- * The native write gave up waiting for another writer's hold on the transcript, before writing
- * anything: `transcript_busy` from the Linux in-place write, or the exact replacement's
- * `destination_busy` elsewhere. Windows can also deny sharing before the first rename.
- * A detached or retained path means we cannot assume nothing changed.
- */
-function isTranscriptBusy(error: unknown): boolean {
-	if (error instanceof SessionStorageExactReplacementBusyError) return true;
-	if (error instanceof ManagedReplaceError) {
-		// Only a refusal from the replacement itself can prove nothing was published. A receipt
-		// cleanup failure happens after the new transcript is durable, so the manager must latch it
-		// rather than retry later with its old expected identity.
-		if (error.stage !== "replacement") return false;
-		if (error.code === "sharing_violation") {
-			return (
-				error.detachedPath === undefined &&
-				error.retainedSuccessorPath === undefined &&
-				error.retainedPlaceholderPath === undefined &&
-				error.retainedUnknownPath === undefined
-			);
-		}
-	}
-	return (
-		error instanceof Error &&
-		(error.message === "transcript_busy" ||
-			error.message === "managed_replace_failed:destination_busy" ||
-			// A refused pre-rename attempt whose staging copy could not be reclaimed yet: the next
-			// write retries that cleanup first, and no replacement was attempted.
-			error.message === "managed_replace_receipt_cleanup_pending:io_error")
-	);
-}
-
-/**
  * Whether `observed` is the transcript a manager last wrote or bound (`expected`): the same file
  * object with the same bytes. Metadata-only drift (a touch) is not a change.
  */
@@ -2367,22 +2345,30 @@ const MEMORY_GUARD_CHECKPOINT_FILE_MAX_BYTES = 128 * 1024 * 1024;
 const MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES = 4096;
 const MEMORY_GUARD_CHECKPOINT_BLOB_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
 
-function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set(), key?: string): Set<string> {
-	const addRef = (candidate: unknown): void => {
-		if (typeof candidate === "string" && parseBlobRef(candidate)) refs.add(candidate);
+const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
+// The frame limit is decoded JPEG bytes; persistence stores the complete data URL.
+const FORK_VIDEO_FRAME_MAX_BYTES = "data:image/jpeg;base64,".length + 4 * Math.ceil(MAX_VIDEO_MEDIA_BYTES / 3);
+
+function collectCheckpointBlobRefs(
+	value: unknown,
+	refs = new Map<string, number>(),
+	key?: string,
+): Map<string, number> {
+	const addRef = (candidate: unknown, limit = FORK_BLOB_VERIFY_MAX_BYTES): void => {
+		if (typeof candidate !== "string" || !parseBlobRef(candidate)) return;
+		// A shared reference must satisfy every use, including non-audio fields.
+		refs.set(candidate, Math.min(refs.get(candidate) ?? limit, limit));
 	};
 	if (Array.isArray(value)) {
 		for (const item of value) collectCheckpointBlobRefs(item, refs, key);
 		return refs;
 	}
 	if (!value || typeof value !== "object") return refs;
-	if (isRecord(value) && value.kind === "cold_spill" && typeof value.ref === "string" && parseBlobRef(value.ref))
-		refs.add(value.ref);
+	if (isRecord(value) && value.kind === "cold_spill") addRef(value.ref);
 	if (isImageBlock(value) && key === TEXT_CONTENT_KEY) addRef(value.data);
-	if (hasImageUrl(value)) {
-		if (typeof value.image_url === "string") addRef(value.image_url);
-		else addRef(value.image_url.url);
-	}
+	const videoFrame = key === "frames" && isRecord(value) && Number.isFinite(value.timestamp_seconds);
+	addRef(mediaUrlFieldValue(value, "image_url"), videoFrame ? FORK_VIDEO_FRAME_MAX_BYTES : FORK_BLOB_VERIFY_MAX_BYTES);
+	addRef(mediaUrlFieldValue(value, "audio_url"), MAX_VIDEO_MEDIA_BYTES);
 	for (const [childKey, item] of Object.entries(value as Record<string, unknown>)) {
 		if (childKey === "data" && key !== TEXT_CONTENT_KEY) addRef(item);
 		collectCheckpointBlobRefs(item, refs, childKey);
@@ -2390,10 +2376,8 @@ function collectCheckpointBlobRefs(value: unknown, refs: Set<string> = new Set()
 	return refs;
 }
 
-const FORK_BLOB_VERIFY_MAX_BYTES = 16 * 1024 * 1024;
-
 function verifyForkBlobRefsBounded(value: unknown): boolean {
-	for (const ref of collectCheckpointBlobRefs(value)) {
+	for (const [ref, limit] of collectCheckpointBlobRefs(value)) {
 		const hash = parseBlobRef(ref);
 		if (!hash) return false;
 		const blobPath = path.join(getBlobsDir(), hash);
@@ -2401,7 +2385,7 @@ function verifyForkBlobRefsBounded(value: unknown): boolean {
 		try {
 			fd = fs.openSync(blobPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
 			const stat = fs.fstatSync(fd);
-			if (!stat.isFile() || stat.size > FORK_BLOB_VERIFY_MAX_BYTES) return false;
+			if (!stat.isFile() || stat.size > limit) return false;
 			const digest = crypto.createHash("sha256");
 			const chunk = Buffer.allocUnsafe(64 * 1024);
 			let offset = 0;
@@ -3835,12 +3819,13 @@ function projectSessionContext(
 			if (entry.type === "message") return entry.message.role === "user";
 			return entry.type === "custom_message";
 		};
-		const userContentSignature = (content: unknown): string | undefined => {
-			if (typeof content === "string") {
-				return JSON.stringify([{ type: "input_text", text: content }]);
-			}
+		const normalizeUserContentBlocks = (
+			content: unknown,
+		): Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> | undefined => {
+			if (typeof content === "string") return [{ type: "input_text", text: content }];
 			if (!Array.isArray(content)) return undefined;
-			const normalized: Array<Record<string, unknown>> = [];
+			const normalized: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> =
+				[];
 			for (const block of content) {
 				if (!block || typeof block !== "object") return undefined;
 				const record = block as Record<string, unknown>;
@@ -3858,7 +3843,11 @@ function projectSessionContext(
 					return undefined;
 				}
 			}
-			return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
+			return normalized.length > 0 ? normalized : undefined;
+		};
+		const userContentSignature = (content: unknown): string | undefined => {
+			const blocks = normalizeUserContentBlocks(content);
+			return blocks ? JSON.stringify(blocks) : undefined;
 		};
 		const toolResultImageKey = (content: unknown): string | undefined => {
 			if (!Array.isArray(content)) return undefined;
@@ -3897,8 +3886,16 @@ function projectSessionContext(
 				candidate && typeof candidate === "object"
 					? (candidate as { retainedUserEntryIds?: unknown }).retainedUserEntryIds
 					: undefined;
+			const rawTruncated =
+				candidate && typeof candidate === "object"
+					? (candidate as { truncatedRetainedUserEntryIds?: unknown }).truncatedRetainedUserEntryIds
+					: undefined;
 			const rawEntryIds = Array.isArray(raw) && raw.length === remoteReplacementHistory.length ? raw : undefined;
+			const truncatedEntryIds = new Set(
+				Array.isArray(rawTruncated) ? rawTruncated.filter((id): id is string => typeof id === "string") : [],
+			);
 			const entryIds = new Set<string>();
+			const truncatedReplacementIndicesByEntryId = new Map<string, number[]>();
 			const unmatchedContentCounts = new Map<string, number>();
 			const legacyToolImageIndicesByKey = new Map<string, number[]>();
 			for (let index = 0; index < remoteReplacementHistory.length; index++) {
@@ -3908,11 +3905,22 @@ function projectSessionContext(
 				if ((record.type !== undefined && record.type !== "message") || record.role !== "user") continue;
 				const entryId = rawEntryIds?.[index];
 				if (typeof entryId === "string") {
-					entryIds.add(entryId);
+					if (truncatedEntryIds.has(entryId)) {
+						const indices = truncatedReplacementIndicesByEntryId.get(entryId);
+						if (indices) indices.push(index);
+						else truncatedReplacementIndicesByEntryId.set(entryId, [index]);
+					} else {
+						entryIds.add(entryId);
+					}
 					continue;
 				}
+				// A provenance vector produced by current compaction marks unknown turn identity
+				// explicitly. Replay must not infer ownership or suppress a kept turn by content
+				// for those entries; legacy content matching is only for metadata-less records.
+				if (rawEntryIds !== undefined) continue;
 				// Legacy ID-less items have no turn identity; only an exact content correspondence
-				// establishes that a kept entry is already present in replacement history.
+				// establishes that a kept entry is already present in replacement history. A marker
+				// suffix alone is user-controlled and cannot establish truncation provenance.
 				const imageKey = legacyToolResultImageKey(record.content);
 				if (imageKey) {
 					const indices = legacyToolImageIndicesByKey.get(imageKey);
@@ -3923,9 +3931,15 @@ function projectSessionContext(
 				const signature = userContentSignature(record.content);
 				if (signature) unmatchedContentCounts.set(signature, (unmatchedContentCounts.get(signature) ?? 0) + 1);
 			}
-			return { entryIds, unmatchedContentCounts, legacyToolImageIndicesByKey };
+			return {
+				entryIds,
+				truncatedReplacementIndicesByEntryId,
+				unmatchedContentCounts,
+				legacyToolImageIndicesByKey,
+			};
 		})();
 		const suppressedKeptEntryIds = new Set<string>();
+		const droppedRemoteReplacementIndices = new Set<number>();
 		if (codexRetained) {
 			const keptWireUserEntries: SessionEntry[] = [];
 			let collectingKept = false;
@@ -3937,16 +3951,24 @@ function projectSessionContext(
 			for (let index = keptWireUserEntries.length - 1; index >= 0; index--) {
 				const entry = keptWireUserEntries[index];
 				if (!entry) continue;
-				if (codexRetained.entryIds.has(entry.id)) {
-					suppressedKeptEntryIds.add(entry.id);
-					continue;
-				}
 				const content =
 					entry.type === "message"
 						? (entry.message as { content?: unknown }).content
 						: entry.type === "custom_message"
 							? entry.content
 							: undefined;
+				const truncatedIndices = codexRetained.truncatedReplacementIndicesByEntryId.get(entry.id);
+				if (truncatedIndices) {
+					// The kept entry replays the full turn, so drop the shortened replacement copy
+					// instead of suppressing the full kept message.
+					for (const truncatedIndex of truncatedIndices) {
+						droppedRemoteReplacementIndices.add(truncatedIndex);
+					}
+				}
+				if (codexRetained.entryIds.has(entry.id)) {
+					suppressedKeptEntryIds.add(entry.id);
+					continue;
+				}
 				const signature = codexRetained.unmatchedContentCounts.size > 0 ? userContentSignature(content) : undefined;
 				const remaining = signature ? (codexRetained.unmatchedContentCounts.get(signature) ?? 0) : 0;
 				if (signature && remaining > 0) {
@@ -3960,7 +3982,6 @@ function projectSessionContext(
 		// tool-result entry; drop that old copy from provider history so replaying the kept
 		// tool result does not serialize the same image twice.
 		if (codexRetained && codexRetained.legacyToolImageIndicesByKey.size > 0) {
-			const legacyImageIndicesToDrop = new Set<number>();
 			let firstKeptIndex = -1;
 			for (let i = 0; i < compactionIdx; i++) {
 				if (path[i]?.id === compaction.firstKeptEntryId) {
@@ -3976,15 +3997,15 @@ function projectSessionContext(
 					if (!key) continue;
 					const indices = codexRetained.legacyToolImageIndicesByKey.get(key);
 					const matched = indices?.pop();
-					if (matched !== undefined) legacyImageIndicesToDrop.add(matched);
+					if (matched !== undefined) droppedRemoteReplacementIndices.add(matched);
 				}
 			}
-			if (legacyImageIndicesToDrop.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
-				providerPayload = {
-					...providerPayload,
-					items: providerPayload.items.filter((_, index) => !legacyImageIndicesToDrop.has(index)),
-				};
-			}
+		}
+		if (droppedRemoteReplacementIndices.size > 0 && providerPayload?.type === "openaiResponsesHistory") {
+			providerPayload = {
+				...providerPayload,
+				items: providerPayload.items.filter((_, index) => !droppedRemoteReplacementIndices.has(index)),
+			};
 		}
 
 		// Emit summary first
@@ -5335,6 +5356,7 @@ function publishForkTranscriptStreaming(
 	destination: SessionDestination,
 	entries: readonly FileEntry[],
 	persist: (entry: FileEntry) => FileEntry,
+	onPublicationStarted?: () => void,
 ): string {
 	if (typeof storage.openStagedWriter !== "function") throw new Error("fork_publication_storage_unsupported");
 	const staged: StagedStreamingWriter = storage.openStagedWriter(sessionFile, {
@@ -5351,6 +5373,7 @@ function publishForkTranscriptStreaming(
 		}
 		staged.fsync();
 		staged.closeSync();
+		onPublicationStarted?.();
 		staged.publishNoReplace();
 	} catch (error) {
 		try {
@@ -5465,15 +5488,35 @@ function revalidateResumeSessionIdentity(
 	return sameResumeIdentity(expected, observed) ? { kind: "valid" } : { kind: "error", reason: "identity-mismatch" };
 }
 
+const MEDIA_URL_FIELDS = ["image_url", "audio_url"] as const;
+type MediaUrlField = (typeof MEDIA_URL_FIELDS)[number];
+
+/** Identify provider transport audio data URLs so persistence can externalize and restore them losslessly. */
+function isAudioDataUrl(data: string): boolean {
+	return data.startsWith("data:audio/") && data.includes(";base64,");
+}
+
+function isExternalizableMediaDataUrl(key: string | undefined, value: string): boolean {
+	if (key === "image_url" || key === "image_url.url") return isImageDataUrl(value);
+	if (key === "audio_url" || key === "audio_url.url") return isAudioDataUrl(value);
+	return false;
+}
+
+function mediaUrlFieldValue(value: unknown, field: MediaUrlField): string | undefined {
+	if (typeof value !== "object" || value === null || !(field in value)) return undefined;
+	const raw = (value as Record<string, unknown>)[field];
+	if (typeof raw === "string") return raw;
+	if (typeof raw === "object" && raw !== null && typeof (raw as { url?: unknown }).url === "string") {
+		return (raw as { url: string }).url;
+	}
+	return undefined;
+}
+
 /**
  * Convert legacy persisted blob references in loaded entries into resident sentinels.
  * Images then materialize lazily at provider/display/export chokepoints instead of
  * pinning every historical base64 string for the lifetime of a resumed session.
  */
-function hasImageUrl(value: unknown): value is { image_url: string | { url?: string } } {
-	return typeof value === "object" && value !== null && "image_url" in value;
-}
-
 function residentizePersistedBlobRefs(value: unknown, key?: string): void {
 	if (Array.isArray(value)) {
 		for (const item of value) residentizePersistedBlobRefs(item, key);
@@ -5486,16 +5529,22 @@ function residentizePersistedBlobRefs(value: unknown, key?: string): void {
 		value.data = residentBlobSentinel("imageData", value.data) as unknown as string;
 	}
 
-	if (hasImageUrl(value)) {
-		if (typeof value.image_url === "string" && isBlobRef(value.image_url)) {
-			value.image_url = residentBlobSentinel("imageUrl", value.image_url) as unknown as string;
+	const record = value as Record<string, unknown>;
+	for (const field of MEDIA_URL_FIELDS) {
+		if (!(field in record)) continue;
+		const raw = record[field];
+		if (typeof raw === "string" && isBlobRef(raw)) {
+			record[field] = residentBlobSentinel("imageUrl", raw) as unknown as string;
 		} else if (
-			typeof value.image_url === "object" &&
-			value.image_url !== null &&
-			typeof value.image_url.url === "string" &&
-			isBlobRef(value.image_url.url)
+			typeof raw === "object" &&
+			raw !== null &&
+			typeof (raw as { url?: unknown }).url === "string" &&
+			isBlobRef((raw as { url: string }).url)
 		) {
-			value.image_url.url = residentBlobSentinel("imageUrl", value.image_url.url) as unknown as string;
+			(raw as { url: string }).url = residentBlobSentinel(
+				"imageUrl",
+				(raw as { url: string }).url,
+			) as unknown as string;
 		}
 	}
 
@@ -6361,10 +6410,10 @@ function residentBlobMissingPlaceholder(error: ResidentBlobMissingError): string
 
 function externalizeResidentValueSync(obj: unknown, stores: ResidentBlobStores, key?: string): unknown {
 	if (typeof obj !== "object" || obj === null) {
-		if (typeof obj === "string" && obj.length >= BLOB_EXTERNALIZE_THRESHOLD) {
-			if (key === "image_url" && isImageDataUrl(obj))
+		if (typeof obj === "string") {
+			if (isExternalizableMediaDataUrl(key, obj))
 				return residentBlobSentinel("imageUrl", externalizeImageDataUrlSync(stores.imageStore, obj));
-			if (shouldExternalizeResidentString(key))
+			if (obj.length >= BLOB_EXTERNALIZE_THRESHOLD && shouldExternalizeResidentString(key))
 				return residentBlobSentinel("text", stores.textStore.putOwnedSync(Buffer.from(obj, "utf8")).ref);
 		}
 		return obj;
@@ -7280,7 +7329,7 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 	if (obj === null || obj === undefined) return obj;
 
 	if (typeof obj === "string") {
-		if ((key === "image_url" || key === "image_url.url") && isImageDataUrl(obj)) {
+		if (isExternalizableMediaDataUrl(key, obj)) {
 			return externalizeImageDataUrl(blobStore, obj);
 		}
 
@@ -7334,27 +7383,27 @@ async function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: 
 				return [
 					(async () => {
 						if (
-							childKey === "image_url" &&
+							MEDIA_URL_FIELDS.includes(childKey as MediaUrlField) &&
 							typeof value === "object" &&
 							value !== null &&
 							typeof (value as { url?: unknown }).url === "string"
 						) {
-							let imageUrlChanged = false;
-							const imageUrlEntries = await Promise.all(
-								Object.entries(value).map(async ([imageUrlKey, imageUrlValue]) => {
-									const persistenceKey = imageUrlKey === "url" ? "image_url.url" : imageUrlKey;
-									const newImageUrlValue = await truncateForPersistence(
-										imageUrlValue,
+							let mediaUrlChanged = false;
+							const mediaUrlEntries = await Promise.all(
+								Object.entries(value).map(async ([mediaUrlKey, mediaUrlValue]) => {
+									const persistenceKey = mediaUrlKey === "url" ? `${childKey}.url` : mediaUrlKey;
+									const newMediaUrlValue = await truncateForPersistence(
+										mediaUrlValue,
 										blobStore,
 										persistenceKey,
 									);
-									if (newImageUrlValue !== imageUrlValue) imageUrlChanged = true;
-									return [imageUrlKey, newImageUrlValue] as const;
+									if (newMediaUrlValue !== mediaUrlValue) mediaUrlChanged = true;
+									return [mediaUrlKey, newMediaUrlValue] as const;
 								}),
 							);
-							if (imageUrlChanged) {
+							if (mediaUrlChanged) {
 								changed = true;
-								return [childKey, Object.fromEntries(imageUrlEntries)] as const;
+								return [childKey, Object.fromEntries(mediaUrlEntries)] as const;
 							}
 						}
 						const newValue = await truncateForPersistence(value, blobStore, childKey);
@@ -7409,7 +7458,7 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 	if (obj === null || obj === undefined) return obj;
 
 	if (typeof obj === "string") {
-		if ((key === "image_url" || key === "image_url.url") && isImageDataUrl(obj)) {
+		if (isExternalizableMediaDataUrl(key, obj)) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
@@ -7451,21 +7500,21 @@ function truncateForPersistenceSync(obj: unknown, blobStore: BlobStore, key?: st
 				continue;
 			}
 			if (
-				childKey === "image_url" &&
+				MEDIA_URL_FIELDS.includes(childKey as MediaUrlField) &&
 				typeof value === "object" &&
 				value !== null &&
 				typeof (value as { url?: unknown }).url === "string"
 			) {
-				let imageUrlChanged = false;
-				const imageUrlEntries = Object.entries(value).map(([imageUrlKey, imageUrlValue]) => {
-					const persistenceKey = imageUrlKey === "url" ? "image_url.url" : imageUrlKey;
-					const newImageUrlValue = truncateForPersistenceSync(imageUrlValue, blobStore, persistenceKey);
-					if (newImageUrlValue !== imageUrlValue) imageUrlChanged = true;
-					return [imageUrlKey, newImageUrlValue] as const;
+				let mediaUrlChanged = false;
+				const mediaUrlEntries = Object.entries(value).map(([mediaUrlKey, mediaUrlValue]) => {
+					const persistenceKey = mediaUrlKey === "url" ? `${childKey}.url` : mediaUrlKey;
+					const newMediaUrlValue = truncateForPersistenceSync(mediaUrlValue, blobStore, persistenceKey);
+					if (newMediaUrlValue !== mediaUrlValue) mediaUrlChanged = true;
+					return [mediaUrlKey, newMediaUrlValue] as const;
 				});
-				if (imageUrlChanged) {
+				if (mediaUrlChanged) {
 					changed = true;
-					entries.push([childKey, Object.fromEntries(imageUrlEntries)]);
+					entries.push([childKey, Object.fromEntries(mediaUrlEntries)]);
 					continue;
 				}
 			}
@@ -9350,6 +9399,7 @@ export class SessionManager {
 	#restartSeedAgentDir: string | undefined;
 	#restartSeedMask: SecretObfuscator | undefined;
 	#entryRevision = 0;
+	#coldBranchRebindings = 0;
 	#leafRevision = 0;
 	/** See {@link getBranchGeneration}. */
 	#branchGeneration = 0;
@@ -14810,8 +14860,8 @@ export class SessionManager {
 		const normalized = toError(err);
 		// Neither ownership nor deletion gate refusals wrote anything. The next write checks again.
 		if (isWriteGateRefusal(normalized)) return normalized;
-		// So is a bounded wait for another writer that ran out: nothing was written.
-		if (isTranscriptBusy(normalized)) return normalized;
+		// Neither contention nor pending cleanup of an unpublished copy changed the transcript.
+		if (isRetryableTranscriptRefusal(normalized)) return normalized;
 		// A managed full-disk append that left no validated predecessor identity cannot be
 		// repaired automatically: the torn file no longer matches the caller's stale expected
 		// identity. Surface repair as unavailable instead of arming a rewrite that must fail.
@@ -17358,7 +17408,11 @@ export class SessionManager {
 	 * from the transcript. Any malformed/corrupt/missing/stale evidence returns
 	 * undefined so the caller falls back to the authoritative cold scan.
 	 */
-	#readParentChildrenFromArtifact(parentId: string, indexStat: SessionStorageStat): SessionEntry[] | undefined {
+	#readParentChildrenFromArtifact<T>(
+		parentId: string,
+		indexStat: SessionStorageStat,
+		project: (entry: SessionEntry) => T,
+	): T[] | undefined {
 		const runtime = this.#sidecarRuntime;
 		const artifact = runtime?.parentArtifact;
 		if (!artifact) return undefined;
@@ -17429,13 +17483,11 @@ export class SessionManager {
 			if (!runtime.coldEntries.has(record.childId) && runtime.blockCache.tryAllocate(record.residentBytes))
 				runtime.coldEntries.set(record.childId, record.index);
 		}
-		const cache = new Map<string, string>();
-		const stores = this.#residentBlobStores();
-		const children: SessionEntry[] = [];
+		const children: T[] = [];
 		for (const record of records) {
 			const entry = this.#resolveColdChild(record.childId, record.index, parentId);
 			if (!entry) return fail();
-			children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
+			children.push(project(entry));
 		}
 		const cacheBytes =
 			residentStringBytes(parentId) +
@@ -18086,7 +18138,18 @@ export class SessionManager {
 		return undefined;
 	}
 
-	#activateColdBranch(leafId: string): boolean {
+	/** @internal Entry fence excluding only the cache invalidation for a cold branch swap. */
+	getRevisionTopologyVersion(): number {
+		return this.#entryRevision - this.#coldBranchRebindings;
+	}
+
+	/** @internal Cold navigation must use the same bounded activation as native branch selection. */
+	canSelectRevisionLeaf(leafId: string): boolean {
+		if (leafId === this.#leafId || !this.#coldSidecarActive()) return true;
+		return this.#activateColdBranch(leafId, true);
+	}
+
+	#activateColdBranch(leafId: string, validateOnly = false): boolean {
 		const runtime = this.#sidecarRuntime;
 		if (
 			!this.#coldSidecarActive() ||
@@ -18157,6 +18220,7 @@ export class SessionManager {
 			1024 * 1024;
 		const targetAccountedBytes = fixedReservedBytes + retainedAccountedBytes;
 		if (targetAccountedBytes > runtime.accountant.snapshot().budgetBytes) return false;
+		if (validateOnly) return true;
 		const nextEntries: FileEntry[] = [header, ...retainedLeafToBoundary.reverse()];
 		let transition: PreparedResidentStoreTransition;
 		try {
@@ -18190,6 +18254,8 @@ export class SessionManager {
 			nextEntries.filter((entry): entry is SessionEntry => entry.type !== "session").map(entry => [entry.id, entry]),
 		);
 		this.#commitResidentTextStoreTransition(transition, false);
+		// The store swap invalidates resident caches, but does not edit transcript entries.
+		this.#coldBranchRebindings++;
 		this.#usageStatistics = aggregateUsageStatistics;
 		this.#moveLeaf(leafId);
 		runtime.reducer = reducer;
@@ -20805,7 +20871,7 @@ export class SessionManager {
 		const transcriptRelativePath = memoryGuardParticipantRelativePath(sessionId, "transcript.jsonl");
 		const blobRootRelativePath = memoryGuardParticipantRelativePath(sessionId, "blobs");
 		const blobManifestRelativePath = memoryGuardParticipantRelativePath(sessionId, "blob-manifest.json");
-		const refs = [...collectCheckpointBlobRefs(entries)].sort();
+		const refs = [...collectCheckpointBlobRefs(entries).keys()].sort();
 		if (refs.length > MEMORY_GUARD_CHECKPOINT_BLOB_MAX_ENTRIES)
 			throw new Error("memory_guard_checkpoint_blob_count_exceeded");
 		const blobManifestEntries: MemoryGuardCheckpointBlobManifestEntryV1[] = [];
@@ -22481,7 +22547,7 @@ export class SessionManager {
 			// can rebuild the resident store before it is refused). Any other failure is
 			// reported as a change. Caches built while the entry was resident go either way.
 			const refusedBeforeWrite =
-				isPreWriteIdentityRefusal(error) || isWriteGateRefusal(error) || isTranscriptBusy(error);
+				isPreWriteIdentityRefusal(error) || isWriteGateRefusal(error) || isRetryableTranscriptRefusal(error);
 			const onlyThisAppendMoved =
 				this.#entryRevision === previousRevisions.entry + 1 &&
 				this.#leafRevision === previousRevisions.leaf + 1 &&
@@ -22506,8 +22572,8 @@ export class SessionManager {
 			}
 			// Preserve typed ownership and deletion refusals after rollback.
 			if (isWriteGateRefusal(error)) throw error;
-			// A busy transcript wrote nothing either; the next write tries again.
-			if (isTranscriptBusy(error)) throw error;
+			// A retryable refusal wrote nothing either; the next write tries again.
+			if (isRetryableTranscriptRefusal(error)) throw error;
 			throw new SessionAppendPersistenceError(
 				priorPersistenceError ? "prior_failure" : "current_append",
 				residentEntry.id,
@@ -23570,7 +23636,8 @@ export class SessionManager {
 				const committedId = snapshot?.ircObservationEntryId;
 				if (committedId && this.#resolveEntry(committedId)) return committedId;
 
-				const refusedBeforeWrite = isTranscriptBusy(error) || classifyAppendFailure(error).kind === "not_committed";
+				const refusedBeforeWrite =
+					isRetryableTranscriptRefusal(error) || classifyAppendFailure(error).kind === "not_committed";
 				// Only a known refusal can retry behind a newer physical tail. An uncertain
 				// append still needs the committed transcript to end at its parent.
 				const expectedTailId = refusedBeforeWrite ? physicalTailId : parentId;
@@ -24231,7 +24298,7 @@ export class SessionManager {
 			: undefined;
 	}
 
-	#readColdChildren(parentId: string): SessionEntry[] | undefined {
+	#readColdChildren<T>(parentId: string | null, project: (entry: SessionEntry) => T): T[] | undefined {
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled || !runtime.indexPath || typeof this.#storage.readRangeSync !== "function")
 			return undefined;
@@ -24242,7 +24309,7 @@ export class SessionManager {
 			return undefined;
 		}
 		const size = indexStat.size;
-		const cached = runtime.parentChildrenCache.get(parentId);
+		const cached = parentId === null ? undefined : runtime.parentChildrenCache.get(parentId);
 		if (
 			cached &&
 			runtime.validatedIndexDescriptor &&
@@ -24251,31 +24318,30 @@ export class SessionManager {
 			(cached.bucketDescriptor === undefined ||
 				this.#parentBucketDescriptorMatches(cached.bucketDescriptor, cached.bucketIndex))
 		) {
-			const cache = new Map<string, string>();
-			const stores = this.#residentBlobStores();
-			const children: SessionEntry[] = [];
+			const children: T[] = [];
 			for (const id of cached.ids) {
-				const entry = this.#resolveEntry(id);
+				const entry = this.#resolveEntry(id, false);
 				if (!entry || entry.parentId !== parentId) return undefined;
-				children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
+				children.push(project(entry));
 			}
 			return children;
 		}
-		if (cached) {
+		if (cached && parentId !== null) {
 			runtime.parentChildrenCache.delete(parentId);
 			runtime.blockCache.release(cached.bytes);
 		}
 		// Persistent artifact fast path: one bounded bucket read, never a complete
 		// `.spill.idx` digest+scan. The artifact is disposable derived proof bound
 		// to the exact index digest; any miss falls through to the authoritative
-		// cold scan below.
+		// cold scan below. Roots have no parent bucket.
 		if (
+			parentId !== null &&
 			runtime.parentArtifact &&
 			runtime.parentArtifact.indexDigest === runtime.indexDigest &&
 			runtime.validatedIndexDescriptor &&
 			sameDescriptor(runtime.validatedIndexDescriptor, indexStat)
 		) {
-			const artifactChildren = this.#readParentChildrenFromArtifact(parentId, indexStat);
+			const artifactChildren = this.#readParentChildrenFromArtifact(parentId, indexStat, project);
 			if (artifactChildren) return artifactChildren;
 		}
 		if (!this.#coldIndexDigestValid()) return undefined;
@@ -24303,7 +24369,10 @@ export class SessionManager {
 				}
 				if (value.parentId === parentId) {
 					collectNeighboringParents = true;
-					if (childIds.length >= PARENT_CHILDREN_MAX_CHILDREN_PER_PARENT) return false;
+					if (childIds.length >= PARENT_CHILDREN_MAX_CHILDREN_PER_PARENT) {
+						malformed = true;
+						return false;
+					}
 					childIds.push(value.id);
 				} else if (collectNeighboringParents && value.parentId !== null) {
 					if (!neighboringParents.add(value.parentId, value.id)) {
@@ -24337,14 +24406,13 @@ export class SessionManager {
 			}
 		});
 		if (failure || malformed) return undefined;
-		const cache = new Map<string, string>();
-		const stores = this.#residentBlobStores();
-		const children: SessionEntry[] = [];
+		const children: T[] = [];
 		for (const id of childIds) {
-			const entry = this.#resolveEntry(id);
+			const entry = this.#resolveEntry(id, false);
 			if (!entry || entry.parentId !== parentId) return undefined;
-			children.push(cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)));
+			children.push(project(entry));
 		}
+		if (parentId === null) return children;
 		const cacheBytes =
 			residentStringBytes(parentId) + 48 + childIds.reduce((total, id) => total + residentStringBytes(id) + 8, 0);
 		if (runtime.blockCache.tryAllocate(cacheBytes)) {
@@ -24372,16 +24440,32 @@ export class SessionManager {
 		return children;
 	}
 
-	/**
-	 * Get all direct children of an entry.
-	 */
-	getChildren(parentId: string): SessionEntry[] {
-		if (this.#coldSidecarActive()) {
-			const coldChildren = this.#readColdChildren(parentId);
-			if (coldChildren) return coldChildren;
+	/** @internal Read a revision node without materializing its message payload. */
+	getRevisionNode(id: string): SessionRevisionNode | undefined {
+		const entry = this.#resolveEntry(id, false);
+		return entry && revisionNode(entry);
+	}
+
+	/** @internal A missing cold index is not permission to materialize the whole transcript. */
+	getRevisionChildren(parentId: string | null): SessionRevisionNode[] | undefined {
+		if (this.#coldSidecarActive()) return this.#readColdChildren(parentId, revisionNode);
+		const children: SessionRevisionNode[] = [];
+		for (const entry of this.#byId.values()) {
+			if (entry.parentId === parentId) children.push(revisionNode(entry));
 		}
+		return children;
+	}
+
+	/** Get all direct children of an entry. */
+	getChildren(parentId: string): SessionEntry[] {
 		const cache = new Map<string, string>();
 		const stores = this.#residentBlobStores();
+		if (this.#coldSidecarActive()) {
+			const coldChildren = this.#readColdChildren(parentId, entry =>
+				cloneSessionEntry(materializeResidentEntryForReadSync(entry, stores, cache)),
+			);
+			if (coldChildren) return coldChildren;
+		}
 		this.#ensureFullHotView();
 		const children: SessionEntry[] = [];
 		for (const entry of this.#byId.values()) {
@@ -25035,12 +25119,14 @@ export class SessionManager {
 	 * will create a child of that entry, forming a new branch. Existing entries
 	 * are not modified or deleted.
 	 */
-	branch(branchFromId: string): void {
+	branch(branchFromId: string, options?: { boundedOnly?: boolean }): void {
 		this.#assertRecoveryHydrationWritable();
 		if (this.#activateColdBranch(branchFromId)) {
 			this.#leafRevision++;
 			return;
 		}
+		if (options?.boundedOnly && this.#coldSidecarActive())
+			throw Object.assign(new Error("Bounded cold branch activation is unavailable."), { code: "invalid_input" });
 		this.#deactivateColdForBranchMutation();
 		if (!this.#resolveEntry(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#moveLeaf(branchFromId);
@@ -25734,6 +25820,7 @@ export class SessionManager {
 
 	async #tryForkFromCapturedBounded(
 		snapshot: CapturedSessionTranscriptSnapshot,
+		onPublicationStarted?: () => void,
 	): Promise<StrictSessionForkResult | undefined> {
 		if (
 			this.#effectiveSessionMemoryMode(snapshot.identity.size) !== "enabled" ||
@@ -25873,6 +25960,7 @@ export class SessionManager {
 			staged.fsync();
 			staged.closeSync();
 			if (this.destination.kind === "managed") this.#managedTranscriptStore(fresh.sessionFile).assertBound();
+			onPublicationStarted?.();
 			staged.publishNoReplace();
 			published = true;
 			if (this.destination.kind === "managed") {
@@ -27900,6 +27988,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		sourceEntryId?: string | null,
 		ownership?: SessionOwnershipDecision,
+		onPublicationStarted?: () => void,
 	): Promise<StrictSessionForkResult> {
 		const owner = resolveSessionOwnership(ownership);
 		if (
@@ -27965,7 +28054,7 @@ export class SessionManager {
 			}
 			let bounded: StrictSessionForkResult | undefined;
 			try {
-				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot);
+				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot, onPublicationStarted);
 			} catch (error) {
 				boundedManager.#clearBoundedManagedSource();
 				await boundedManager.close().catch(() => {});
@@ -28111,6 +28200,7 @@ export class SessionManager {
 						materializeResidentEntryForPersistenceSync(entry, activeManager.#residentBlobStores(), new Map()),
 						activeManager.#blobStore,
 					),
+				privateStagingDir ? undefined : onPublicationStarted,
 			);
 			if (privateStagingDir) {
 				const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
@@ -28160,6 +28250,7 @@ export class SessionManager {
 						throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
 					privateStagingSnapshot = capturedStaging.snapshot;
 					fsyncManagedArtifactTree(privateStagingDir);
+					onPublicationStarted?.();
 					const outcome = classifyNativePublishOutcome(
 						nativeSessionManager().renameNoReplacePath(privateStagingDir, dir),
 					);
@@ -28342,7 +28433,7 @@ export class SessionManager {
 			if (memoryGuardSha256Hex(blobData) !== entry.sha256) return { kind: "blocked", reason: "blob-hash-mismatch" };
 			checkpointBlobs.set(entry.sha256, Buffer.from(blobData));
 		}
-		for (const ref of collectCheckpointBlobRefs(transcriptEntries)) {
+		for (const ref of collectCheckpointBlobRefs(transcriptEntries).keys()) {
 			const hash = parseBlobRef(ref);
 			if (!hash || !checkpointBlobs.has(hash)) return { kind: "blocked", reason: "blob-manifest-mismatch" };
 		}

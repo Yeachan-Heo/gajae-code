@@ -1319,6 +1319,11 @@ export async function runSessionHost(
 					agentDir,
 					ephemeral: request.ephemeral,
 					sessionManager: opened?.sessionManager,
+					// Either the parent or Desktop can require opt-in; neither can relax the other.
+					...(inheritedContext?.requireProjectMcpOptIn ||
+					process.env.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN === "1"
+						? { requireProjectMcpOptIn: true }
+						: {}),
 					...(mcpConfigPath ? { mcpConfigPath, lifecycleMcpOrigin: true } : {}),
 					...(mcpStartupTimeoutMs !== undefined ? { mcpStartupTimeoutMs } : {}),
 					...(request.readiness ? { readiness: request.readiness } : {}),

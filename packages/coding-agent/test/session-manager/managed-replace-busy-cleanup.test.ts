@@ -14,6 +14,7 @@ import { captureManagedFileNoFollow } from "../../src/sdk/session-readonly/inspe
 import {
 	ManagedSessionDescendantStore,
 	managedDirectoryRoot,
+	RefusedReplacementCleanupPendingError,
 	refusedReplacementCopyAttemptsForTests,
 	replaceManagedFileSync,
 } from "../../src/session/internal/managed-session-storage";
@@ -275,8 +276,10 @@ describe.skipIf(process.platform === "linux")("a busy managed replacement", () =
 		const inode = fs.statSync(staging, { bigint: true }).ino;
 		fs.appendFileSync(staging, "changed after the refusal\n");
 		expect(fs.statSync(staging, { bigint: true }).ino).toBe(inode);
-		manager.appendMessage(makeAssistantMessage());
-		await manager.flush();
+		const before = await Bun.file(manager.getSessionFile()!).text();
+		expect(() => manager.appendMessage(makeAssistantMessage())).toThrow(RefusedReplacementCleanupPendingError);
+		expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+		expect(await Bun.file(manager.getSessionFile()!).text()).toBe(before);
 		expect(fs.readFileSync(staging, "utf8").endsWith("changed after the refusal\n")).toBe(true);
 		expect(receipts()).toHaveLength(1);
 		await manager.close();
@@ -294,8 +297,10 @@ describe.skipIf(process.platform === "linux")("a busy managed replacement", () =
 			fs.renameSync(staging, detached);
 			return { ok: false, code: "cleanup_pending", detachedPath: detached };
 		});
-		manager.appendMessage(makeAssistantMessage());
-		await manager.flush();
+		const before = await Bun.file(manager.getSessionFile()!).text();
+		expect(() => manager.appendMessage(makeAssistantMessage())).toThrow(RefusedReplacementCleanupPendingError);
+		expect(manager.getLatchedPersistenceFailure()).toBeUndefined();
+		expect(await Bun.file(manager.getSessionFile()!).text()).toBe(before);
 		expect(detached).toBeDefined();
 		expect(fs.existsSync(staging)).toBe(false);
 		expect(fs.existsSync(detached!)).toBe(true);
@@ -304,6 +309,7 @@ describe.skipIf(process.platform === "linux")("a busy managed replacement", () =
 		unlink.mockRestore();
 		manager.appendMessage(makeAssistantMessage());
 		await manager.flush();
+		expect(await Bun.file(manager.getSessionFile()!).text()).not.toBe(before);
 		expect(fs.existsSync(detached!)).toBe(false);
 		expect(fs.existsSync(staging)).toBe(false);
 		expect(receipts()).toEqual([]);

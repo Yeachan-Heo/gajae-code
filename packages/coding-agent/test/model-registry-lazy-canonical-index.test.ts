@@ -275,7 +275,8 @@ describe("ModelRegistry lazy canonical index", () => {
 				["providers:", "  commandcode-goat:", "    baseUrl: https://api.commandcode.ai/provider", ""].join("\n"),
 			);
 			const auth = await AuthStorage.create(path.join(dir, "auth.db"));
-			await auth.set("commandcode-goat", { type: "api_key", key: "cmd-key-1" });
+			const origin = "https://api.commandcode.ai";
+			await auth.set("commandcode-goat", { type: "api_key", key: "cmd-key-1", origin });
 			const registry = new ModelRegistry(auth, modelsPath, undefined, { automaticRefresh: false });
 			registries.push(registry);
 
@@ -286,7 +287,7 @@ describe("ModelRegistry lazy canonical index", () => {
 
 			// Rotate credential so the next online refresh triggers context-change removal
 			// inside a suspended rebuild window before the replacement fetch resolves.
-			await auth.set("commandcode-goat", { type: "api_key", key: "cmd-key-2" });
+			await auth.set("commandcode-goat", { type: "api_key", key: "cmd-key-2", origin });
 			const refreshPromise = registry.refreshProvider("commandcode-goat", "online");
 			await secondFetchStarted.promise;
 
