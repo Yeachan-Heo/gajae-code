@@ -11,7 +11,7 @@ import {
 } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { SESSION_STAGING_DIRNAME } from "../src/session/session-staging-paths";
-import { MemorySessionStorage, type SessionStorage } from "../src/session/session-storage";
+import { MemorySessionStorage } from "../src/session/session-storage";
 import { expectedDirectoryRoot } from "./helpers/managed-directory-root";
 
 const roots: string[] = [];
@@ -49,7 +49,7 @@ async function fixture(managed: boolean) {
 }
 
 for (const managed of [false, true]) {
-	async function openCandidate(parent: ArtifactManager, root: string, attemptId: string, storage?: SessionStorage) {
+	async function openCandidate(parent: ArtifactManager, root: string, attemptId: string) {
 		const final = path.join(root, "final.jsonl");
 		const store = parent.getManagedStore();
 		return store
@@ -57,23 +57,29 @@ for (const managed of [false, true]) {
 					final,
 					SessionManager.nestedManagedDestination(store, root),
 					store,
-					storage,
+					undefined,
 					attemptId,
 					undefined,
 					root,
 					parent,
 				)
-			: SessionManager.openStaged(final, storage, attemptId, undefined, root, parent);
+			: SessionManager.openStaged(final, undefined, attemptId, undefined, root, parent);
 	}
 
 	it(`rejects memory storage before creating staging files (managed=${managed})`, async () => {
 		const { parent, root, attemptId } = await fixture(managed);
 		const storage = new MemorySessionStorage();
+		const final = path.join(root, "final.jsonl");
+		const store = parent.getManagedStore();
+		// Retaining the managed destination can initialize its recovery directory on Linux.
+		const destination = store && SessionManager.nestedManagedDestination(store, root);
+		const open = (id: string) =>
+			store && destination
+				? SessionManager.openStagedNestedManaged(final, destination, store, storage, id)
+				: SessionManager.openStaged(final, storage, id);
 		const before = await fs.readdir(root);
-		await expect(openCandidate(parent, root, "../unsafe", storage)).rejects.toThrow("Unsafe artifact attempt id");
-		await expect(openCandidate(parent, root, attemptId, storage)).rejects.toThrow(
-			"Staged sessions require FileSessionStorage",
-		);
+		await expect(open("../unsafe")).rejects.toThrow("Unsafe artifact attempt id");
+		await expect(open(attemptId)).rejects.toThrow("Staged sessions require FileSessionStorage");
 		expect(await fs.readdir(root)).toEqual(before);
 	});
 
