@@ -4,6 +4,7 @@ import type { AssistantMessage, ImageContent, Message, UsageReport } from "@gaja
 import type { Component, EditorTheme, SlashCommand } from "@gajae-code/tui";
 import {
 	Container,
+	clearGajaePetGifCache,
 	clearRenderCache,
 	getRenderCacheRetainedBytes,
 	isUnderTerminalMultiplexer,
@@ -66,6 +67,7 @@ import { getRecentSessions, getSessionMessageEntryId } from "../session/session-
 import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
 import type { LspStartupServerInfo } from "../tools";
+import { registerMemoryPressureCacheClearer } from "../tools/resource-gc";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
@@ -1217,6 +1219,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(
 			this.session.subscribe(event => {
 				void this.#handleGoalSessionEvent(event);
+			}),
+		);
+		// Shed re-computable TUI caches when the memory guard triggers GC under RSS pressure.
+		this.#stopListeners.add(
+			registerMemoryPressureCacheClearer(() => {
+				if (this.#stopped) return;
+				clearRenderCache();
+				clearGajaePetGifCache();
 			}),
 		);
 		// Set up theme file watcher

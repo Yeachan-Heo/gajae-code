@@ -13,23 +13,10 @@ import type { KeybindingsManager } from "../../config/keybindings";
 import { clearClaudePluginRootsCache } from "../../discovery/helpers";
 import { loadCustomShare } from "../../export/custom-share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
-import {
-	FRESH_AUDIT_SHARED_MESSAGE_TYPE,
-	type FreshAuditResult,
-	isFreshAuditRunning,
-	parseFreshAuditArgs,
-	renderFreshAuditMarkdown,
-	runFreshAudit,
-} from "../../fresh-audit/audit";
-import { endsAuditReply } from "../../fresh-audit/compaction";
-import { continueWithAudit, renderAuditShare } from "../../fresh-audit/continue";
-import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
-import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
-import {
-	captureFreshAuditTransitionIdentity,
-	type FreshAuditTransitionIdentity,
-	matchesFreshAuditTransitionIdentity,
-} from "../../fresh-audit/seed-transition";
+import type { FreshAuditResult } from "../../fresh-audit/audit";
+import type { FreshAuditEntryData } from "../../fresh-audit/evidence";
+import type { RestartFromAuditResult } from "../../fresh-audit/restart";
+import type { FreshAuditTransitionIdentity } from "../../fresh-audit/seed-transition";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -1754,6 +1741,25 @@ export class CommandController {
 		args: string,
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
+		const [
+			{
+				FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+				isFreshAuditRunning,
+				parseFreshAuditArgs,
+				renderFreshAuditMarkdown,
+				runFreshAudit,
+			},
+			{ endsAuditReply },
+			{ continueWithAudit, renderAuditShare },
+			{ FRESH_AUDIT_ENTRY_TYPE },
+			{ captureFreshAuditTransitionIdentity, matchesFreshAuditTransitionIdentity },
+		] = await Promise.all([
+			import("../../fresh-audit/audit"),
+			import("../../fresh-audit/compaction"),
+			import("../../fresh-audit/continue"),
+			import("../../fresh-audit/evidence"),
+			import("../../fresh-audit/seed-transition"),
+		]);
 		const parsed = parseFreshAuditArgs(args);
 		if (parsed.kind === "error") {
 			this.ctx.showError(parsed.message);
@@ -1924,6 +1930,8 @@ export class CommandController {
 		sourceIdentity: FreshAuditTransitionIdentity,
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
+		const [{ renderRestartReport, restartFromAuditWithOwner }, { matchesFreshAuditTransitionIdentity }] =
+			await Promise.all([import("../../fresh-audit/restart"), import("../../fresh-audit/seed-transition")]);
 		const manager = session.sessionManager;
 		const isCurrent = (identity: FreshAuditTransitionIdentity) =>
 			this.ctx.session === session &&
