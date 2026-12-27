@@ -51,6 +51,7 @@ const requiredAddonExports = [
 	"currentExecutablePath",
 	"readOwnerOnlyFile",
 	"__piNativesConfinedFsV1",
+	"publishLinkedFileNoReplaceAsync",
 ] as const;
 
 export function missingRequiredAddonExports(bindings: Record<string, unknown>): string[] {

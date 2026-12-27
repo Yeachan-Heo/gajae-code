@@ -2669,6 +2669,45 @@ pub fn link_no_replace_path_async(
 	})
 }
 
+/// Publish closed staging and return authority for the final single-link
+/// generation. The caller remains responsible for syncing the parent directory.
+#[napi]
+pub fn publish_linked_file_no_replace_async(
+	source_path: String,
+	destination_path: String,
+	expected: NativeExactFileIdentity,
+) -> task::Promise<NativeNoReplaceResult> {
+	task::blocking("publish_linked_file_no_replace", (), move |_| {
+		let result = match exact_file_identity(&expected) {
+			#[cfg(any(target_os = "linux", target_os = "macos"))]
+			Some(identity) => platform::publish_linked_file(
+				Path::new(&source_path),
+				Path::new(&destination_path),
+				&identity,
+			),
+			#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+			Some(_) => {
+				let _ = (source_path, destination_path);
+				Err("atomic_unavailable")
+			},
+			None => Err("identity_mismatch"),
+		};
+		Ok(linked_file_receipt(result))
+	})
+}
+
+fn linked_file_receipt(result: Result<RecoveryFsIdentity, &'static str>) -> NativeNoReplaceResult {
+	let mut receipt = NativeNoReplaceResult::from_exact_with_primitive(
+		match &result {
+			Ok(_) => NativeExactUnlinkResult::success(),
+			Err(code) => NativeExactUnlinkResult::failure(code),
+		},
+		Some("linkat_noreplace"),
+	);
+	receipt.identity = result.ok();
+	receipt
+}
+
 /// Capture a deterministic, descriptor-relative snapshot of a regular-file and
 /// directory-only tree. Symlinks, special files, non-UTF-8 names, and topology
 /// changes are rejected rather than followed.
@@ -7491,6 +7530,154 @@ pub(crate) mod platform {
 			libc::close(destination_parent);
 		}
 		outcome
+	}
+
+	/// Hash only the authorized length and recheck the name after reading. Never
+	/// return a payload descriptor: an open descriptor at unlink can cause NFS
+	/// to retain the staging link under a .nfs name.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	fn linked_generation(
+		parent: libc::c_int,
+		name: &CString,
+		expected: &ExactFileIdentity,
+		links: libc::nlink_t,
+		ctime: Option<i64>,
+	) -> Result<libc::stat, &'static str> {
+		let (fd, opened) = open_publication_source(parent, name)?;
+		// SAFETY: the successful open transfers its sole owned descriptor here.
+		let file = unsafe { File::from_raw_fd(fd) };
+		if i128::from(opened.st_dev) != i128::from(expected.dev)
+			|| opened.st_ino != expected.ino
+			|| opened.st_nlink != links
+			|| opened.st_size as u64 != expected.size
+			|| stat_mtime_ns(&opened) != i128::from(expected.mtime_ns)
+			|| ctime.is_some_and(|ns| stat_ctime_ns(&opened) != i128::from(ns))
+			|| !verify_file_security(&file, &opened, "file").ok
+			|| Some(digest_exact_file(&file, expected.size)?) != expected.sha256
+		{
+			return Err("identity_mismatch");
+		}
+		published_source_stat(parent, name, &opened)
+			.filter(|stat| read_stat_unchanged(&opened, stat))
+			.ok_or("identity_mismatch")
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) fn publish_linked_file(
+		source: &Path,
+		destination: &Path,
+		expected: &ExactFileIdentity,
+	) -> Result<super::RecoveryFsIdentity, &'static str> {
+		let parent_path = source.parent().ok_or("invalid_request")?;
+		if destination.parent() != Some(parent_path)
+			|| source == destination
+			|| expected.directory
+			|| expected.detach_only
+			|| expected.allow_hard_link
+			|| expected.require_hard_link
+			|| expected.nlink != Some(1)
+			|| expected.ctime_ns.is_none()
+		{
+			return Err("invalid_request");
+		}
+		let component = |path: &Path| {
+			let name = path.file_name().ok_or("invalid_request")?.as_bytes();
+			if !path.as_os_str().as_bytes().ends_with(name) {
+				return Err("invalid_request");
+			}
+			CString::new(name).map_err(|_| "invalid_request")
+		};
+		let staging = component(source)?;
+		let published = component(destination)?;
+		let private = expected
+			.quarantine_name
+			.as_deref()
+			.ok_or("invalid_request")?;
+		let quarantine = component(Path::new(private))?;
+		if quarantine == staging
+			|| quarantine == published
+			|| quarantine.as_bytes() != private.as_bytes()
+		{
+			return Err("invalid_request");
+		}
+		let parent = checked_file(parent_path, "directory").map_err(|_| "identity_mismatch")?;
+		if Some(i128::from(parent.initial.st_dev)) != expected.parent_dev.map(i128::from)
+			|| Some(parent.initial.st_ino) != expected.parent_ino
+			|| !verify_authority(&parent, "directory").ok
+		{
+			return Err("identity_mismatch");
+		}
+		let fd = parent.file.as_raw_fd();
+		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns)?;
+		link_no_replace(fd, &staging, fd, &published)?;
+
+		// From this point no failure may authorize another publication or cleanup
+		// by the caller. Both names must agree even though link and rename can
+		// each advance ctime.
+		let finish = || -> Option<super::RecoveryFsIdentity> {
+			let pair_matches = |other_fd, other: &CString| {
+				let published_stat = published_source_stat(fd, &published, &original)?;
+				let other_stat = published_source_stat(other_fd, other, &original)?;
+				(published_stat.st_nlink == 2 && read_stat_unchanged(&published_stat, &other_stat))
+					.then_some(other_stat)
+			};
+			pair_matches(fd, &staging)?;
+			// A private directory lets us detach without rename flags on NFS. A
+			// substituted staging generation is retained, never unlinked in place.
+			let claimed = create_exchange_placeholder(fd, &quarantine, true).ok()?;
+			let detached = checked_file(&parent_path.join(private), "directory").ok()?;
+			if !stat_same_object(&parent.initial, &detached.parent_initial)
+				|| i128::from(detached.initial.st_dev) != i128::from(claimed.dev)
+				|| detached.initial.st_ino != claimed.ino
+				|| !verify_authority(&detached, "directory").ok
+				|| !verify_authority(&parent, "directory").ok
+			{
+				return None;
+			}
+			let dir = detached.file.as_raw_fd();
+			if !matches!(
+				statat(&detached.file, &staging),
+				Err(e) if e.code.as_deref() == Some("not_found")
+			) {
+				return None;
+			}
+			pair_matches(fd, &staging)?;
+			// SAFETY: both directories are retained and the component is live.
+			if unsafe { libc::renameat(fd, staging.as_ptr(), dir, staging.as_ptr()) } != 0 {
+				return None;
+			}
+			let hashed = linked_generation(dir, &staging, expected, 2, None).ok()?;
+			if !read_stat_unchanged(&hashed, &pair_matches(dir, &staging)?) {
+				return None;
+			}
+			// SAFETY: dir retains the private directory and staging is NUL-terminated.
+			if unsafe { libc::unlinkat(dir, staging.as_ptr(), 0) } != 0 {
+				return None;
+			}
+			detached.file.sync_all().ok()?;
+			revalidate_authority(&detached).ok()?;
+			drop(detached);
+			// SAFETY: fd retains the parent and quarantine is a single component.
+			if unsafe { libc::unlinkat(fd, quarantine.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+				return None;
+			}
+			let stat = linked_generation(fd, &published, expected, 1, None).ok()?;
+			if !verify_authority(&parent, "directory").ok
+				|| !read_stat_unchanged(&stat, &published_source_stat(fd, &published, &original)?)
+			{
+				return None;
+			}
+			Some(super::RecoveryFsIdentity {
+				dev:      stat.st_dev.to_string(),
+				ino:      stat.st_ino.to_string(),
+				nlink:    stat.st_nlink.to_string(),
+				size:     stat.st_size.to_string(),
+				mtime_ns: stat_mtime_ns(&stat).to_string(),
+				ctime_ns: stat_ctime_ns(&stat).to_string(),
+				sha256:   Some(hex_digest(expected.sha256?)),
+			})
+		};
+		finish().ok_or("destination_identity_changed")
 	}
 
 	fn link_no_replace(
@@ -20029,6 +20216,121 @@ mod exact_replace_path_tests {
 			sha256:            Some(sha256(bytes)),
 			allow_hard_link:   false,
 			require_hard_link: false,
+		}
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	mod linked_receipts {
+		use std::os::unix::fs::PermissionsExt;
+
+		use super::{ExactFileIdentity, MetadataExt, PathBuf, TempDir, fs, identity, platform};
+		use crate::path_identity::linked_file_receipt;
+
+		fn fixture() -> (TempDir, PathBuf, PathBuf, ExactFileIdentity) {
+			let root = TempDir::new();
+			fs::set_permissions(&root.0, fs::Permissions::from_mode(0o700)).unwrap();
+			let source = root.0.join("stage");
+			let destination = root.0.join("published");
+			fs::write(&source, b"payload").unwrap();
+			fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+			let mut expected = identity(&source, &root.0, b"payload");
+			let stat = fs::metadata(&source).unwrap();
+			expected.ctime_ns = Some(stat.ctime() * 1_000_000_000 + stat.ctime_nsec());
+			expected.quarantine_name = Some(".private".to_owned());
+			(root, source, destination, expected)
+		}
+
+		#[test]
+		fn linked_receipt_returns_final_generation() {
+			let (root, source, destination, expected) = fixture();
+			let result =
+				linked_file_receipt(platform::publish_linked_file(&source, &destination, &expected));
+			assert!(result.ok, "{:?}", result.code);
+			assert_eq!(result.primitive, "linkat_noreplace");
+			assert_eq!(result.mutation_state, "committed");
+			assert_eq!(result.durability_state, "not_attempted");
+			assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+			assert_eq!(fs::read(&destination).unwrap(), b"payload");
+			let stat = fs::metadata(destination).unwrap();
+			let receipt = result.identity.unwrap();
+			assert_eq!(receipt.ino, expected.ino.to_string());
+			assert_eq!(stat.nlink(), 1);
+			assert_eq!(receipt.nlink, "1");
+			assert_eq!(
+				receipt.ctime_ns,
+				(stat.ctime() * 1_000_000_000 + stat.ctime_nsec()).to_string()
+			);
+			assert_eq!(
+				receipt.sha256.as_deref(),
+				Some("239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5")
+			);
+		}
+
+		#[test]
+		fn linked_receipt_preserves_existing_destination() {
+			let (_root, source, destination, expected) = fixture();
+			fs::write(&destination, b"winner").unwrap();
+			let result =
+				linked_file_receipt(platform::publish_linked_file(&source, &destination, &expected));
+			assert_eq!(result.reason, "destination_exists");
+			assert_eq!(result.mutation_state, "not_committed");
+			assert_eq!(fs::read(destination).unwrap(), b"winner");
+			assert_eq!(fs::metadata(source).unwrap().nlink(), 1);
+		}
+
+		#[test]
+		fn linked_receipt_rejects_substituted_staging() {
+			let (root, source, destination, expected) = fixture();
+			fs::rename(&source, root.0.join("previous")).unwrap();
+			fs::write(&source, b"payload").unwrap();
+			fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+			let result = platform::publish_linked_file(&source, &destination, &expected);
+			assert!(matches!(result, Err("identity_mismatch")));
+			assert!(!destination.exists());
+			assert_eq!(fs::read(source).unwrap(), b"payload");
+		}
+
+		#[test]
+		fn linked_receipt_rejects_additional_link() {
+			let (root, source, destination, mut expected) = fixture();
+			fs::hard_link(&source, root.0.join("extra")).unwrap();
+			let stat = fs::metadata(&source).unwrap();
+			expected.ctime_ns = Some(stat.ctime() * 1_000_000_000 + stat.ctime_nsec());
+			let result = platform::publish_linked_file(&source, &destination, &expected);
+			assert!(matches!(result, Err("identity_mismatch")));
+			assert!(!destination.exists());
+			assert_eq!(fs::metadata(source).unwrap().nlink(), 2);
+		}
+
+		#[test]
+		fn linked_receipt_rejects_unproven_generation() {
+			let (_root, source, destination, expected) = fixture();
+			for field in ["parent", "ctime", "digest"] {
+				let mut wrong = expected.clone();
+				match field {
+					"parent" => wrong.parent_ino = None,
+					"ctime" => wrong.ctime_ns = Some(0),
+					_ => wrong.sha256 = Some([0; 32]),
+				}
+				let result = platform::publish_linked_file(&source, &destination, &wrong);
+				assert!(matches!(result, Err("identity_mismatch")), "{field}");
+				assert!(!destination.exists());
+			}
+		}
+
+		#[test]
+		fn linked_receipt_quarantine_collision_is_terminal() {
+			let (root, source, destination, expected) = fixture();
+			let private = root.0.join(".private");
+			fs::write(&private, b"unrelated").unwrap();
+			let result =
+				linked_file_receipt(platform::publish_linked_file(&source, &destination, &expected));
+			assert_eq!(result.code.as_deref(), Some("destination_identity_changed"));
+			assert_eq!(result.mutation_state, "committed");
+			assert_eq!(result.durability_state, "not_provable");
+			assert!(result.identity.is_none());
+			assert_eq!(fs::read(private).unwrap(), b"unrelated");
+			assert_eq!(fs::metadata(destination).unwrap().nlink(), 2);
 		}
 	}
 
