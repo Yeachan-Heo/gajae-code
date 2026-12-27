@@ -27,6 +27,13 @@ import {
 	ValidationObservationUncertainError,
 	type ValidationRun,
 } from "./finalize";
+import {
+	applyLegacyAmbiguousDispatchFence,
+	DISPATCH_TARGET_BLOCKER,
+	DISPATCH_UNKNOWN_BLOCKER,
+	isLegacyAmbiguousDispatchState,
+	PROMPT_FAILED_BLOCKER,
+} from "./lifecycle-reconciliation";
 import { type OperateResult, operate } from "./operate";
 import { preserveDirtyWorktree } from "./preserve";
 import { RECEIPT_SPOOL_DIR_ENV, withReceiptSpoolDir } from "./receipt-spool";
@@ -92,14 +99,16 @@ function isOwnerVanishedBlocker(blocker: string): boolean {
 }
 
 function reconcileLiveOwnerState(state: SessionState): { state: SessionState; reconciled: boolean } {
-	const blockers = state.blockers.filter(blocker => !isStartupLivenessBlocker(blocker));
-	const hadLivenessBlocker = blockers.length !== state.blockers.length;
+	const next: SessionState = { ...state, blockers: [...state.blockers] };
+	const fenced = applyLegacyAmbiguousDispatchFence(next);
+	const blockers = next.blockers.filter(blocker => !isStartupLivenessBlocker(blocker));
+	const hadLivenessBlocker = blockers.length !== next.blockers.length;
 	const lifecycle =
-		hadLivenessBlocker && state.lifecycle === "blocked" && blockers.length === 0 ? "observing" : state.lifecycle;
-	if (!hadLivenessBlocker && lifecycle === state.lifecycle) return { state, reconciled: false };
+		hadLivenessBlocker && next.lifecycle === "blocked" && blockers.length === 0 ? "observing" : next.lifecycle;
+	if (!fenced && !hadLivenessBlocker && lifecycle === state.lifecycle) return { state, reconciled: false };
 	return {
 		state: {
-			...state,
+			...next,
 			lifecycle,
 			blockers,
 			updatedAt: new Date().toISOString(),
@@ -165,9 +174,6 @@ const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 const DEFAULT_CLEANUP_RETRY_MS = 500;
 const DEFAULT_ADMISSION_RECONCILE_MS = 250;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
-const DISPATCH_UNKNOWN_BLOCKER = "dispatch-outcome-unknown";
-const DISPATCH_TARGET_BLOCKER = "dispatch-target-mismatch";
-const PROMPT_FAILED_BLOCKER = "prompt-failed";
 const DISPATCH_UNSUPPORTED_REASON = "unsupported-host:turn-prompt-correlation";
 const PROMPT_TERMINAL_PENDING_REASON = "prompt-terminal-pending";
 const FINALIZE_IN_PROGRESS_REASON = "finalize-in-progress";
@@ -178,10 +184,6 @@ class DispatchGateError extends Error {
 		super(reason);
 		this.name = "DispatchGateError";
 	}
-}
-
-function isSubmitReadyLifecycle(lifecycle: SessionState["lifecycle"]): boolean {
-	return lifecycle === "started" || lifecycle === "observing";
 }
 
 function addBlockers(blockers: string[], additions: readonly string[]): string[] {
@@ -469,17 +471,6 @@ export class RuntimeOwner {
 		this.#admissionRetryTimer = null;
 	}
 
-	#isLegacyAmbiguousDispatchState(state: SessionState): boolean {
-		if (state.schemaVersion >= SESSION_SCHEMA_VERSION) return false;
-		if (state.pendingDispatch) return false;
-		if (!isSubmitReadyLifecycle(state.lifecycle) && state.lifecycle !== "submitted") return false;
-		return (
-			!state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER) &&
-			!state.blockers.includes(DISPATCH_TARGET_BLOCKER) &&
-			!state.blockers.includes(PROMPT_FAILED_BLOCKER)
-		);
-	}
-
 	async #persistPendingDispatch(
 		clientRef: string,
 		mutate: (state: SessionState, pending: DispatchIntent) => boolean | undefined,
@@ -542,14 +533,12 @@ export class RuntimeOwner {
 		if (!state) return null;
 		if (!state.pendingDispatch) {
 			this.#admissionReconcileActive = false;
-			if (!this.#isLegacyAmbiguousDispatchState(state)) return null;
+			if (!isLegacyAmbiguousDispatchState(state)) return null;
 			let fenced = false;
 			await this.#withLifecycleMutation(async () => {
 				const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
-				if (!current || !this.#isLegacyAmbiguousDispatchState(current)) return;
-				current.schemaVersion = SESSION_SCHEMA_VERSION;
-				if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
-				current.blockers = addBlockers(removeDispatchBlockers(current.blockers), [DISPATCH_UNKNOWN_BLOCKER]);
+				if (!current || !isLegacyAmbiguousDispatchState(current)) return;
+				applyLegacyAmbiguousDispatchFence(current);
 				current.updatedAt = this.#nowIso();
 				await this.#framePersistence.writeSessionState(this.#opts.root, current);
 				fenced = true;
@@ -1329,6 +1318,7 @@ export class RuntimeOwner {
 			vanishReceiptId = receipt.receiptId;
 		}
 		if (vanishReceiptId) {
+			applyLegacyAmbiguousDispatchFence(state);
 			state.blockers = state.blockers.filter(blocker => !isOwnerVanishedBlocker(blocker));
 			state.lifecycle = state.blockers.length === 0 ? "observing" : state.lifecycle;
 			state.schemaVersion = SESSION_SCHEMA_VERSION;

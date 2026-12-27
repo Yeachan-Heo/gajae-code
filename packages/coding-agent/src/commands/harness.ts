@@ -48,6 +48,7 @@ import {
 import { classifyRecovery } from "../harness-control-plane/classifier";
 import { callEndpoint, EndpointUnreachableError } from "../harness-control-plane/control-endpoint";
 import {
+	applyLegacyAmbiguousDispatchFence,
 	type CompletedTerminalEvent,
 	isOwnerLivenessBlocker,
 	needsVanishedOwnerBlock,
@@ -545,6 +546,7 @@ async function writeVanishReceiptForDecision(
 }
 
 function updateStateWithRestoredOwner(state: SessionState, leasePath: string, resolved: ResolvedOwner): void {
+	applyLegacyAmbiguousDispatchFence(state);
 	state.blockers = state.blockers.filter(blocker => !isOwnerLivenessBlocker(blocker));
 	if (state.lifecycle === "started" || (state.lifecycle === "blocked" && state.blockers.length === 0))
 		state.lifecycle = "observing";

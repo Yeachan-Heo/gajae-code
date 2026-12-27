@@ -1,6 +1,9 @@
-import type { Observation, SessionState } from "./types";
+import { type Observation, SESSION_SCHEMA_VERSION, type SessionState } from "./types";
 
 export const OWNER_STARTUP_BLOCKER = "owner-died-before-first-prompt";
+export const DISPATCH_UNKNOWN_BLOCKER = "dispatch-outcome-unknown";
+export const DISPATCH_TARGET_BLOCKER = "dispatch-target-mismatch";
+export const PROMPT_FAILED_BLOCKER = "prompt-failed";
 
 export interface CompletedTerminalEvent {
 	cursor: number;
@@ -10,6 +13,40 @@ export interface CompletedTerminalEvent {
 
 export function isOwnerLivenessBlocker(blocker: string): boolean {
 	return blocker === "detached-owner-not-live" || blocker.startsWith("owner-vanished:");
+}
+
+export function isLegacyAmbiguousDispatchState(state: SessionState): boolean {
+	if (state.schemaVersion >= SESSION_SCHEMA_VERSION) return false;
+	if (state.pendingDispatch) return false;
+	if (
+		state.lifecycle !== "started" &&
+		state.lifecycle !== "observing" &&
+		state.lifecycle !== "submitted" &&
+		state.lifecycle !== "blocked"
+	)
+		return false;
+	if (state.lifecycle === "blocked" && state.blockers.some(blocker => !isOwnerLivenessBlocker(blocker))) return false;
+	return (
+		!state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER) &&
+		!state.blockers.includes(DISPATCH_TARGET_BLOCKER) &&
+		!state.blockers.includes(PROMPT_FAILED_BLOCKER)
+	);
+}
+
+/** Preserves the fence when owner-vanished recovery makes a legacy state submit-ready. */
+export function applyLegacyAmbiguousDispatchFence(state: SessionState): boolean {
+	if (!isLegacyAmbiguousDispatchState(state)) return false;
+	state.schemaVersion = SESSION_SCHEMA_VERSION;
+	if (state.lifecycle !== "completed" && state.lifecycle !== "retired") state.lifecycle = "blocked";
+	state.blockers = [
+		...new Set([
+			...state.blockers.filter(
+				blocker => blocker !== DISPATCH_UNKNOWN_BLOCKER && blocker !== DISPATCH_TARGET_BLOCKER,
+			),
+			DISPATCH_UNKNOWN_BLOCKER,
+		]),
+	];
+	return true;
 }
 
 export function needsVanishedOwnerBlock(
