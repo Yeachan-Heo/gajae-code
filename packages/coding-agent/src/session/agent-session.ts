@@ -799,6 +799,9 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
 
+/** Internal capability for joining startup work before extension and registry resources are released; browser leases keep their independent expiry policy. */
+export const disposalJoinCapability: unique symbol = Symbol.for("gajae-code.agent-session.disposal-join.v1");
+
 /** Internal capability for releasing session-owned resources only after every tool session cleanup settles. */
 export const postToolSessionCleanupCapability: unique symbol = Symbol.for(
 	"gajae-code.agent-session.post-tool-session-cleanup.v1",
@@ -5448,6 +5451,8 @@ export class AgentSession {
 	#disposeDeadlineExpired: PromiseWithResolvers<void> | undefined;
 	#disposeTimeoutMs = SIGNAL_TEARDOWN_TIMEOUT_MS;
 	#disposeActiveStepLabel: string | undefined;
+	readonly #disposalJoins = new Set<() => Promise<void> | void>();
+	#disposalJoinDrain: Promise<void> | undefined;
 	readonly #toolSessionCleanups: ToolSessionCleanupSet = new Set();
 	readonly #toolSessionTransitionCleanups: ToolSessionCleanupSet = new Set();
 	readonly #postToolSessionCleanups: ToolSessionCleanupSet = new Set();
@@ -9992,6 +9997,26 @@ export class AgentSession {
 		return this.#isDisposed;
 	}
 
+	/** Join work disposal must finish before releasing extension and registry resources; internal lifecycle seam. */
+	[disposalJoinCapability](join: () => Promise<void> | void): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register a disposal join after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register a disposal join after signal teardown has started.");
+		this.#disposalJoins.add(join);
+		return () => this.#disposalJoins.delete(join);
+	}
+
+	#drainDisposalJoins(): Promise<void> | undefined {
+		if (this.#disposalJoins.size === 0) return this.#disposalJoinDrain;
+		const joins = Array.from(this.#disposalJoins);
+		this.#disposalJoins.clear();
+		this.#disposalJoinDrain = Promise.allSettled(joins.map(join => Promise.resolve().then(join))).then(results => {
+			const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+			if (failures.length > 0) throw new AggregateError(failures, "Session disposal joins failed.");
+		});
+		return this.#disposalJoinDrain;
+	}
+
 	registerToolSessionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
 		if (this.#toolCleanupRegistrationClosed)
@@ -10110,6 +10135,16 @@ export class AgentSession {
 						this.#toolSessionCleanups.clear();
 					}
 					try {
+						// Signal teardown can bypass #dispose. Keep owned resources alive for
+						// startup handlers without delaying the signal's tool cleanup attempts.
+						if (owner === "signal") {
+							const drain = this.#drainDisposalJoins();
+							if (drain) {
+								await drain.catch(error => {
+									failures.push({ label: "pending disposal joins", error });
+								});
+							}
+						}
 						const postToolRun = this.#startFullRunCleanupSet(
 							attempts,
 							this.#postToolSessionCleanups,
@@ -15746,7 +15781,11 @@ export class AgentSession {
 		return boundedTeardown;
 	}
 
-	/** Join the retained teardown owner without allocating another public deadline. */
+	/**
+	 * Join the retained teardown owner without allocating another public deadline.
+	 * After the public dispose deadline rejects with SessionDisposalIncompleteError, callers
+	 * that borrowed resources must wait for this completion before releasing them.
+	 */
 	awaitDisposeCompletion(): Promise<void> {
 		if (!this.#disposeRunPromise) void this.dispose().catch(() => {});
 		return this.#disposeRunPromise!;
@@ -15800,9 +15839,6 @@ export class AgentSession {
 
 	async #dispose(): Promise<void> {
 		const disposeFailures: Array<{ label: string; error: unknown; critical: boolean }> = [];
-		this.#restoreManagedFallbackGetApiKey?.();
-		this.#restoreManagedFallbackGetApiKey = undefined;
-		this.#managedFallbackNextCredentialOverride = undefined;
 		const awaitDisposeStep = async <T>(
 			label: string,
 			operation: Promise<T>,
@@ -15819,6 +15855,11 @@ export class AgentSession {
 				if (this.#disposeActiveStepLabel === label) this.#disposeActiveStepLabel = undefined;
 			}
 		};
+		const disposalJoins = this.#drainDisposalJoins();
+		if (disposalJoins) await awaitDisposeStep("pending disposal joins", disposalJoins, true);
+		this.#restoreManagedFallbackGetApiKey?.();
+		this.#restoreManagedFallbackGetApiKey = undefined;
+		this.#managedFallbackNextCredentialOverride = undefined;
 		const drainCoordinatorEventHandlers = async (): Promise<void> => {
 			while (this.#coordinatorEventHandlers.size > 0) {
 				await Promise.allSettled([...this.#coordinatorEventHandlers]);
