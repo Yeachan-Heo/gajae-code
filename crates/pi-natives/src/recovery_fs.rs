@@ -543,7 +543,7 @@ fn claim_link_retirement<'a>(
 			continue;
 		}
 		match RetirementSlot::claim(parent, &private) {
-			Err(error) if error.raw_os_error() == Some(libc::EEXIST) => continue,
+			Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {},
 			result => return result,
 		}
 	}
