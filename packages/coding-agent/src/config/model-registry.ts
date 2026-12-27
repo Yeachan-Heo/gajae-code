@@ -3937,6 +3937,8 @@ export class ModelRegistry {
 		}
 		if (this.#disposed) return;
 		await this.#enqueueCatalogMutation(async () => {
+			const drain = this.#pendingCommitDispatchDrain();
+			if (drain) await drain;
 			if (this.#disposed) return;
 			this.#catalogRefreshGeneration++;
 			this.#suspendRebuild();
@@ -4122,6 +4124,8 @@ export class ModelRegistry {
 		let configFailed = false;
 		const run = this.#enqueueCatalogMutation(async () => {
 			await gate?.catch(() => undefined);
+			const drain = this.#pendingCommitDispatchDrain();
+			if (drain) await drain;
 			if (this.#disposed) {
 				// A commit reload that disposal skipped never applied the saved configuration.
 				configFailed = true;
@@ -4156,6 +4160,16 @@ export class ModelRegistry {
 		});
 		if (commitGate) this.#trackSavedModelCommit(run, () => configFailed);
 		await run;
+	}
+
+	/**
+	 * A reload ahead of a commit in the catalog queue can still read the newly renamed
+	 * file. Wait only for existing dispatches, never for the commit queued behind us.
+	 * Pending commits refuse new leases; disposal also releases every dispatch.
+	 */
+	#pendingCommitDispatchDrain(): Promise<void[]> | undefined {
+		if (!this.hasPendingSavedModelCommit() || !this.#modelDispatchLeases.size) return undefined;
+		return Promise.all([...this.#modelDispatchLeases].map(lease => lease.promise));
 	}
 
 	/**

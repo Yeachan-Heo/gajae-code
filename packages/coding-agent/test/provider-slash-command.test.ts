@@ -1649,6 +1649,13 @@ describe("provider slash command", () => {
 			await expectEndpoint(oldUrl);
 			const release = registry.reserveModelDispatch();
 			if (!release) throw new Error("Expected dispatch on the original endpoint");
+			// Queue a reload ahead of the replacement, but prevent it from reading until after rename.
+			const releaseFence = await registry.acquirePublicationFence();
+			let reloaded = false;
+			const queued = surface === "command" ? registry.refreshStatic({ force: true }) : registry.refresh("offline");
+			const earlierReload = queued.then(() => {
+				reloaded = true;
+			});
 			let settled = false;
 			const replacement = add(newUrl, true).finally(() => {
 				settled = true;
@@ -1665,10 +1672,20 @@ describe("provider slash command", () => {
 				extra?.();
 				expect(extra).toBeUndefined();
 				expect(catalogUrl()).toBe(oldUrl);
+
+				releaseFence();
+				// Drain the FIFO promise callbacks without awaiting a reload that needs our dispatch lease.
+				const turn = Promise.withResolvers<void>();
+				setImmediate(() => turn.resolve());
+				await turn.promise;
+				expect(catalogUrl()).toBe(oldUrl);
+				expect(registry.find(provider, "same-model")?.baseUrl).toBe(oldUrl);
+				expect(reloaded).toBe(false);
 				expect(settled).toBe(false);
 			} finally {
+				releaseFence();
 				release();
-				await replacement;
+				await Promise.all([earlierReload, replacement]);
 			}
 			await expectEndpoint(newUrl);
 			expect(outputs.join("\n")).not.toContain("Provider setup failed");
