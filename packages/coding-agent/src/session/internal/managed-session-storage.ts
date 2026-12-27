@@ -3012,7 +3012,9 @@ export class ManagedSessionDescendantStore {
 			);
 			return;
 		}
-		const replaced = (this.#authority as RecoveryFsRoot & RetainedManagedReplacer).replaceManaged(
+		const replace = control ? this.#authority.replaceManagedAtomicOwnerOnly : this.#authority.replaceManaged;
+		const replaced = replace.call(
+			this.#authority,
 			this.#relative(resolved),
 			bytes,
 			expected.identity.dev.toString(),
@@ -3022,6 +3024,10 @@ export class ManagedSessionDescendantStore {
 			expected.identity.ctimeNs.toString(),
 			expected.identity.sha256,
 		);
+		if (control && !replaced.ok) {
+			if (replaced.code === "atomic_unavailable") throw new Error("artifact_id_control_atomic_replace_unavailable");
+			if (replaced.code === "identity_mismatch") throw new Error("managed_replace_identity_mismatch");
+		}
 		if (!replaced.ok) throw new Error(replaced.code ?? "managed_replace_failed");
 		this.#assertBound();
 	}
@@ -3750,15 +3756,30 @@ export class ManagedSessionDescendantStore {
 		};
 	}
 
+	/** Require a dedicated counter root and an implementation that never falls back to an unlocked rename. */
+	assertArtifactCounterSupported(): void {
+		this.#assertWritable();
+		this.verifyRootSecurity();
+		if (
+			(process.platform !== "darwin" && process.platform !== "linux") ||
+			(this.#authority &&
+				(this.#authorityBaseDir !== this.#baseDir ||
+					typeof this.#authority.replaceManagedAtomicOwnerOnly !== "function"))
+		) {
+			throw new Error("artifact_id_control_atomic_replace_unavailable");
+		}
+	}
+
 	/**
 	 * An interrupted POSIX exchange can leave the published counter linked to
 	 * its staging name. A normal single-link read cannot reach reconciliation.
 	 * Only a bound receipt from a dead publisher authorizes removing that alias.
 	 */
-	recoverArtifactCounterAlias(recordBytes: number): void {
-		this.#assertWritable();
-		this.verifyRootSecurity();
-		if (this.#authority) throw new Error("artifact_id_control_atomic_replace_unavailable");
+	prepareArtifactCounterRead(recordBytes: number): void {
+		this.assertArtifactCounterSupported();
+		// Retained atomic exchange never creates an alias of the live counter. Do not
+		// interpret path-backed cleanup receipts under retained authority.
+		if (this.#authority) return;
 		const destination = this.#resolve("next-id");
 		const named = fs.lstatSync(destination, { bigint: true, throwIfNoEntry: false });
 		if (!named?.isFile() || named.nlink !== 2n || named.size !== BigInt(recordBytes)) return;
