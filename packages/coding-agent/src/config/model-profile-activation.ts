@@ -166,7 +166,7 @@ type ConfiguredModelChainState = {
 	preserveGlobalProfile?: true;
 };
 
-type PublishedOverrideSnapshot = {
+export type PublishedOverrideSnapshot = {
 	override: Readonly<Record<string, ModelSelectorValue>> | undefined;
 	revision: symbol;
 	previousReplacement: symbol | undefined;
@@ -2794,7 +2794,7 @@ function sameSerializedValue(left: unknown, right: unknown): boolean {
 	return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function snapshotOverridePublication(publication: {
+export function snapshotOverridePublication(publication: {
 	revision: symbol;
 	previousReplacement: symbol | undefined;
 	previousRemovedKeys?: ReadonlySet<string>;
@@ -2928,7 +2928,7 @@ type ProfileOverrideRollback = {
 // only while that predecessor's unique replacement token is reachable, never the session.
 const cancelledProfileOverrides = new WeakMap<symbol, ProfileOverrideRollback>();
 
-function rollbackProfilePublication(
+export function rollbackProfilePublication(
 	settings: Pick<Settings, "rollbackOverrideReplacement">,
 	path: "modelRoles" | "task.agentModelOverrides",
 	publication: PublishedOverrideSnapshot | undefined,

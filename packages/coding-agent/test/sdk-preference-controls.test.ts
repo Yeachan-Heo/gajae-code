@@ -6498,7 +6498,7 @@ describe("SDK preference controls", () => {
 			application: "recovery-required",
 			failure: { code: "preference_failed", message: "The preference write outcome could not be confirmed." },
 		});
-		expect(JSON.stringify(result)).not.toContain("/private/path");
+		expect(JSON.stringify(result)).not.toContain("private/path");
 		expect(JSON.stringify(result)).not.toContain("hidden");
 		expect((await globalConfig(f)).temperature).toBeUndefined();
 	});
@@ -6611,6 +6611,76 @@ describe("SDK preference controls", () => {
 			expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(planner);
 			expect(f.settings.getOverride("modelRoles")?.default).toBe("fixture/first:low");
 			expect(f.settings.getOverride("task.agentModelOverrides")?.architect).toBe("fixture/first:low");
+		});
+		it("does not resurrect an omitted configured agent binding over a sibling whole-map write during cancelled restore", async () => {
+			const f = await fixture(true, true, undefined, {
+				agentModelOverrides: { architect: "fixture/first:low" },
+			});
+			const direct: Model = { ...first, id: "grok-4.3", name: "Grok", provider: "xai" };
+			const proxied: Model = {
+				...direct,
+				id: "xai/grok-4.3",
+				name: "Proxied Grok",
+				provider: "litellm",
+			};
+			const proxyProfile: ModelProfileDefinition = {
+				name: "proxy-grok",
+				source: "builtin",
+				requiredProviders: ["xai"],
+				modelMapping: { default: "xai/grok-4.3:medium", executor: "xai/grok-4.3:high" },
+			};
+			installProfiles(f, proxyProfile);
+			vi.spyOn(f.registry, "getAvailable").mockReturnValue([first, second, direct, proxied]);
+			vi.spyOn(f.registry, "getAll").mockReturnValue([first, second, direct, proxied]);
+			await f.controls.selectProfile({ name: proxyProfile.name, scope: "global" });
+			f.registry.reapplyConfiguredModelBindings(f.settings);
+			expect(f.settings.getOverride("task.agentModelOverrides")?.architect).toBe("fixture/first:low");
+			await f.controls.selectModel({
+				provider: "fixture",
+				modelId: second.id,
+				scope: "session",
+				preserveGlobalProfile: true,
+			});
+			vi.spyOn(f.registry, "getConfiguredProviderIds").mockReturnValue(["litellm"]);
+			f.settings.set("modelProfile.proxyProvider", "litellm");
+			f.settings.set("modelProfile.proxyMode", "always");
+			await f.settings.flush();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const originalSync = f.session.syncEagerDelegation.bind(f.session);
+			let blocked = false;
+			vi.spyOn(f.session, "syncEagerDelegation").mockImplementation(async () => {
+				if (!blocked) {
+					blocked = true;
+					entered.resolve();
+					await release.promise;
+				}
+				await originalSync();
+			});
+			const transition = f.session.newSession();
+			const siblingOverride: Record<string, ModelSelectorValue> = {
+				planner: "fixture/nested/second:high",
+			};
+			const siblingRevision = Symbol("sibling-whole-map");
+			let siblingPlanner: symbol | undefined;
+			try {
+				await expect(Promise.race([entered.promise, transition])).resolves.toBeUndefined();
+				const temporary = structuredClone(f.settings.getOverride("task.agentModelOverrides")) ?? {};
+				expect(temporary).not.toHaveProperty("architect");
+				expect(temporary.executor).toBeDefined();
+				siblingPlanner = f.settings
+					.override("task.agentModelOverrides", siblingOverride, siblingRevision)
+					.entryRevisions.get("planner");
+				f.settings.set("modelProfile.proxyProvider", "missing-proxy");
+				await f.settings.flush();
+			} finally {
+				release.resolve();
+			}
+			await expect(transition).resolves.toBe(true);
+			expect(structuredClone(f.settings.getOverride("task.agentModelOverrides"))).toEqual(siblingOverride);
+			expect(f.settings.getOverrideRevision("task.agentModelOverrides")).toBe(siblingRevision);
+			expect(f.settings.getOverrideEntryRevision("task.agentModelOverrides", "planner")).toBe(siblingPlanner);
+			expect(f.settings.getOverride("task.agentModelOverrides")).not.toHaveProperty("architect");
 		});
 	});
 });
