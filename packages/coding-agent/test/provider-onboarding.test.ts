@@ -1610,7 +1610,11 @@ describe("provider onboarding setup core", () => {
 		expect(result.presetName).toBe("GMI Cloud");
 		expect(result.modelIds).toEqual([]);
 		expect(result.credentialSource).toBe("env");
-		expect(parsed.providers?.gmicloud).toEqual({
+		const provider = parsed.providers?.gmicloud as {
+			compat?: Record<string, unknown>;
+			modelOverrides?: Record<string, unknown>;
+		};
+		expect(provider).toMatchObject({
 			baseUrl: "https://api.gmi-serving.com/v1",
 			api: "openai-completions",
 			auth: "apiKey",
@@ -1619,13 +1623,19 @@ describe("provider onboarding setup core", () => {
 				type: "openai-models-list",
 				apiByModelPrefix: { claude: "openai-completions", "anthropic/claude": "openai-completions" },
 			},
-			compat: {
-				supportsStore: false,
-				supportsDeveloperRole: false,
-				supportsReasoningEffort: false,
-				maxTokensField: "max_tokens",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+			modelOverrides: {
+				"openai/gpt-5.5": { compat: { supportsDeveloperRole: true } },
+				"stepfun-ai/Step-5": {
+					reasoning: true,
+					compat: {
+						supportsReasoningEffort: true,
+						reasoningEffortMap: { low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
+					},
+				},
 			},
 		});
+		expect(provider.compat).toEqual({ supportsStore: false, maxTokensField: "max_tokens" });
 		expect(findProviderPreset("gmi")?.id).toBe("gmicloud");
 		expect(findProviderPreset("gmi-cloud")?.id).toBe("gmicloud");
 	});
@@ -1648,6 +1658,8 @@ describe("provider onboarding setup core", () => {
 						{ id: "deepseek-ai/DeepSeek-R1", object: "model" },
 						{ id: "meta-llama/Llama-3.3-70B-Instruct", object: "model" },
 						{ id: "anthropic/claude-sonnet-4.6", object: "model" },
+						{ id: "openai/gpt-5.5", object: "model" },
+						{ id: "stepfun-ai/Step-5", object: "model" },
 					],
 				});
 			}
@@ -1670,7 +1682,10 @@ describe("provider onboarding setup core", () => {
 			await registry.refreshProvider("gmicloud", "online");
 			const context = {
 				systemPrompt: ["Be brief."],
-				messages: [{ role: "user" as const, content: "Read a.txt", timestamp: Date.now() }],
+				messages: [
+					{ role: "developer" as const, content: "Follow the workspace rules.", timestamp: Date.now() },
+					{ role: "user" as const, content: "Read a.txt", timestamp: Date.now() },
+				],
 				tools: [
 					{
 						name: "read",
@@ -1685,6 +1700,8 @@ describe("provider onboarding setup core", () => {
 				"deepseek-ai/DeepSeek-R1",
 				"meta-llama/Llama-3.3-70B-Instruct",
 				"anthropic/claude-sonnet-4.6",
+				"openai/gpt-5.5",
+				"stepfun-ai/Step-5",
 			]) {
 				const model = registry.find("gmicloud", id) as Model<"openai-completions">;
 				expect(model.api).toBe("openai-completions");
@@ -1696,10 +1713,25 @@ describe("provider onboarding setup core", () => {
 				const body = requests.at(-1)!.body!;
 				expect(body).toMatchObject({ model: id, stream: true, max_tokens: 512 });
 				expect(body.tools).toMatchObject([{ type: "function", function: { name: "read" } }]);
-				expect((body.messages as { role: string }[])[0].role).toBe("system");
+				const messages = body.messages as { role: string; content: unknown }[];
 				expect(body).not.toHaveProperty("max_completion_tokens");
 				expect(body).not.toHaveProperty("store");
-				expect(body).not.toHaveProperty("reasoning_effort");
+				if (id === "openai/gpt-5.5") {
+					expect(messages[0]?.role).toBe("developer");
+					expect(messages).toContainEqual({
+						role: "developer",
+						content: "Follow the workspace rules.",
+					});
+					expect(body).not.toHaveProperty("reasoning_effort");
+				} else if (id === "stepfun-ai/Step-5") {
+					expect(messages[0]?.role).toBe("system");
+					expect(messages).toContainEqual({ role: "user", content: "Follow the workspace rules." });
+					expect(body.reasoning_effort).toBe("high");
+				} else {
+					expect(messages[0]?.role).toBe("system");
+					expect(messages).toContainEqual({ role: "user", content: "Follow the workspace rules." });
+					expect(body).not.toHaveProperty("reasoning_effort");
+				}
 			}
 
 			rejectChat = true;
