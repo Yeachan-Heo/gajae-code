@@ -21,10 +21,18 @@ export class HarnessSdkTransportError extends Error {
 		readonly code: "endpoint_unavailable" | "invalid_response" | "unsupported_host",
 		message: string,
 		readonly cause?: unknown,
+		readonly admitted?: false,
 	) {
 		super(message);
 		this.name = "HarnessSdkTransportError";
 	}
+}
+
+function preSendTransportError(
+	code: "invalid_response" | "unsupported_host",
+	message: string,
+): HarnessSdkTransportError {
+	return new HarnessSdkTransportError(code, message, undefined, false);
 }
 
 export interface SpawnedHarnessSession {
@@ -402,7 +410,7 @@ export async function createSdkSessionTransport(
 		},
 		async sendPrompt(prompt: string, options?: SendPromptOptions) {
 			if (!supportsPromptCorrelation()) {
-				throw new HarnessSdkTransportError(
+				throw preSendTransportError(
 					"unsupported_host",
 					`SDK host does not advertise ${TURN_PROMPT_CORRELATION_CAPABILITY}` +
 						(correlationUnsupportedReason === null ? "." : ` (${correlationUnsupportedReason}).`),
@@ -410,7 +418,7 @@ export async function createSdkSessionTransport(
 			}
 			const clientRef = options?.clientRef ?? randomUUID();
 			if (clientRef.length === 0 || clientRef.length > PROMPT_CLIENT_REF_MAX_LENGTH) {
-				throw new HarnessSdkTransportError(
+				throw preSendTransportError(
 					"invalid_response",
 					"Harness prompt clientRef must be a non-empty string of at most 128 characters.",
 				);

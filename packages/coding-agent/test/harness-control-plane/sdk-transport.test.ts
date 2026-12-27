@@ -194,9 +194,21 @@ describe("SDK harness transport response validation", () => {
 		await expect(sdkTransport.sendPrompt("hello", { clientRef: "client-ref" })).rejects.toMatchObject({
 			name: "HarnessSdkTransportError",
 			code: "unsupported_host",
+			admitted: false,
 		});
 		expect(controlCalls).toHaveLength(0);
 		await expect(sdkTransport.reconcilePrompt?.("client-ref")).resolves.toEqual({ status: "unsupported" });
+	});
+
+	it("marks capability loss before control dispatch as non-admitted", async () => {
+		const sdkTransport = await transport();
+		hostCapabilities = new Set();
+		await expect(sdkTransport.sendPrompt("hello", { clientRef: "client-ref" })).rejects.toMatchObject({
+			name: "HarnessSdkTransportError",
+			code: "unsupported_host",
+			admitted: false,
+		});
+		expect(controlCalls).toHaveLength(0);
 	});
 
 	it("requires the accepted commandId on a live agent_start and ignores unrelated turns", async () => {
