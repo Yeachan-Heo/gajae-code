@@ -2527,6 +2527,18 @@ test("tab-worker graph changes always include install-methods and are Darwin rel
 		expect(keys).toContain("release-publish-dry-run");
 	});
 
+	test("SDK client implementation changes add native chat reconnect coverage without widening it to siblings", async () => {
+		const reconnect = "packages/coding-agent/test/chat-daemon-session-reconnect.test.ts";
+		const tasks = await targeted(["packages/coding-agent/src/sdk/client/client.ts"]);
+		const matches = tasks.filter(task => task.key === `test:${reconnect}`);
+		expect(matches.map(task => task.command)).toEqual([["bun", "test", reconnect]]);
+		expect((await describeTasks(matches))[0]?.native).toBe(true);
+		expect(tasks.map(task => task.key)).toContain("cli-smoke");
+
+		const sibling = await targeted(["packages/coding-agent/src/sdk/client/discovery.ts"]);
+		expect(sibling.map(task => task.key)).not.toContain(`test:${reconnect}`);
+	});
+
 	test("internal SDK client changes retain package validation and packed-surface coverage", async () => {
 		const tasks = await targeted(["packages/coding-agent/src/sdk/client/client.ts"]);
 		const keys = tasks.map(task => task.key);
