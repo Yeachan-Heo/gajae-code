@@ -34,8 +34,10 @@ import { getAuthBrokerTokenFilePath } from "../src/session/startup-auth-config";
 import type { ToolSession } from "../src/tools";
 import { createHostedChildCredentialBoundary } from "../src/tools/credential-boundary";
 import { FindTool } from "../src/tools/find";
+import { runWithCredentialBoundary } from "../src/tools/path-utils";
 import { ReadTool } from "../src/tools/read";
 import { SearchTool } from "../src/tools/search";
+import { WriteTool } from "../src/tools/write";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
@@ -899,6 +901,18 @@ describe("private inherited context", () => {
 		if (process.platform !== "win32") await fs.symlink(dbPath, credentialLink);
 		const configLink = path.join(root, "config-link.yml");
 		if (process.platform !== "win32") await fs.symlink(configPath, configLink);
+		const agentDirLink = path.join(root, "agent-dir-link");
+		const missingSidecars: string[] = [];
+		if (process.platform !== "win32") {
+			await fs.symlink(agentDir, agentDirLink);
+			for (const suffix of ["-wal", "-shm"]) {
+				const sidecarName = `${path.basename(dbPath)}${suffix}`;
+				await fs.rm(path.join(agentDir, sidecarName), { force: true });
+				const sidecarViaLink = path.join(agentDirLink, sidecarName);
+				expect(await boundary.isProtected(sidecarViaLink)).toBe(true);
+				missingSidecars.push(sidecarViaLink);
+			}
+		}
 		const endpointLink = path.join(root, "sdk-endpoint-link.json");
 		const endpointHardlink = path.join(root, "sdk-endpoint-hardlink.json");
 		if (process.platform !== "win32") {
@@ -916,6 +930,15 @@ describe("private inherited context", () => {
 			credentialBoundary: boundary,
 		} as unknown as ToolSession;
 		const read = new ReadTool(session);
+		const write = new WriteTool(session);
+		for (const sidecarViaLink of missingSidecars) {
+			await expect(
+				runWithCredentialBoundary(boundary, () =>
+					write.execute("write", { path: sidecarViaLink, content: "child-controlled-wal-bytes" }),
+				),
+			).rejects.toThrow("shared credential database");
+			await expect(fs.stat(sidecarViaLink)).rejects.toThrow();
+		}
 		await expect(read.execute("read", { path: `${dbPath}:auth_credentials:2` })).rejects.toThrow(
 			"shared credential database",
 		);

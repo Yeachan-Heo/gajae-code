@@ -5364,12 +5364,12 @@ export class Broker {
 		}
 	}
 
-	async #reapSpawnOrphans(): Promise<void> {
-		if (this.#spawnReapInFlight || this.#stopping) return;
+	async #reapSpawnOrphans(): Promise<boolean> {
+		if (this.#spawnReapInFlight || this.#stopping) return false;
 		this.#spawnReapInFlight = true;
 		try {
 			const store = this.#spawnAuthority;
-			if (!store) return;
+			if (!store) return true;
 			const grace = this.settings.masterOrphanGraceMs;
 			let rows: readonly IndexedSession[] | undefined;
 			for (const claim of store.claims()) {
@@ -5418,7 +5418,7 @@ export class Broker {
 					try {
 						await this.index.refresh();
 					} catch {
-						return;
+						return false;
 					}
 					rows = this.index.listSessionIdentities();
 				}
@@ -5483,6 +5483,7 @@ export class Broker {
 					// One authority's reap failure never blocks the remaining scan.
 				}
 			}
+			return true;
 		} finally {
 			this.#spawnReapInFlight = false;
 		}
@@ -5885,7 +5886,10 @@ export class Broker {
 			// A hard restart loses every process-local parent lease. Fence and begin
 			// exact closure of persisted parent-owned accepted authorities before
 			// publishing this successor as healthy; the periodic reaper is too late.
-			await this.#reapSpawnOrphans();
+			if (!(await this.#reapSpawnOrphans()))
+				throw new Error(
+					"SDK broker could not refresh the session index to fence orphaned spawn authorities before publication.",
+				);
 			await this.#reconcileManagedNativeLifetimes();
 			const reconciledRoots = new Set<string>();
 			for (const ref of this.#managedAttempts.values()) {

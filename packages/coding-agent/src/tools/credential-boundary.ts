@@ -14,6 +14,39 @@ function matchesProtectedPath(normalized: string, protectedPath: string): boolea
 	return normalized.startsWith(prefix);
 }
 
+const MAX_SYMLINK_DEPTH = 40;
+
+/**
+ * Canonicalize a path even when its leaf (or a later component) does not exist yet.
+ * Resolution starts at the nearest existing ancestor and follows symlinked missing
+ * leaves so an in-workspace link cannot hide a protected destination.
+ */
+async function resolveBoundaryPath(target: string, depth = 0): Promise<string | undefined> {
+	const absolute = path.resolve(target);
+	let current = absolute;
+	const suffix: string[] = [];
+	for (;;) {
+		try {
+			const real = await fs.realpath(current);
+			return suffix.length > 0 ? path.resolve(real, ...suffix) : real;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") return undefined;
+			if (depth >= MAX_SYMLINK_DEPTH) return undefined;
+			const parent = path.dirname(current);
+			if (parent === current) return undefined;
+			const link = await fs.readlink(current).catch(() => undefined);
+			if (link !== undefined) {
+				const resolvedLink = path.resolve(path.dirname(current), link);
+				const remainder = suffix.length > 0 ? path.resolve(resolvedLink, ...suffix) : resolvedLink;
+				return resolveBoundaryPath(remainder, depth + 1);
+			}
+			suffix.unshift(path.basename(current));
+			current = parent;
+		}
+	}
+}
+
 /**
  * Filesystem boundary protecting the host's shared credential sources from a
  * hosted child's filesystem tools. A hosted child uses a row-scoped credential
@@ -45,8 +78,8 @@ export class CredentialBoundary {
 
 	async isProtected(target: string): Promise<boolean> {
 		if (this.isProtectedLexically(target)) return true;
-		const realTarget = await fs.realpath(target).catch(() => undefined);
-		if (!realTarget) return false;
+		const realTarget = await resolveBoundaryPath(target);
+		if (!realTarget) return true;
 		if (this.isProtectedLexically(realTarget)) return true;
 		const protectedIdentities = await this.#resolveProtectedIdentities();
 		const normalizedReal = normalizeBoundaryPath(realTarget);
@@ -71,7 +104,7 @@ export class CredentialBoundary {
 			const identities: ProtectedCredentialIdentity[] = [];
 			for (const protectedPath of this.#paths) {
 				const [real, stat] = await Promise.all([
-					fs.realpath(protectedPath).catch(() => undefined),
+					resolveBoundaryPath(protectedPath),
 					fs.stat(protectedPath, { bigint: true }).catch(() => undefined),
 				]);
 				const identity: ProtectedCredentialIdentity = {
@@ -85,7 +118,7 @@ export class CredentialBoundary {
 					if (!entry.isFile()) continue;
 					const childPath = path.join(protectedPath, entry.name);
 					const [childReal, childStat] = await Promise.all([
-						fs.realpath(childPath).catch(() => undefined),
+						resolveBoundaryPath(childPath),
 						fs.stat(childPath, { bigint: true }).catch(() => undefined),
 					]);
 					if (!childStat?.isFile()) continue;
