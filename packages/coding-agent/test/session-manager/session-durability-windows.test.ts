@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { createHash } from "node:crypto";
+import * as crypto from "node:crypto";
 import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -226,7 +226,7 @@ describe("managed session Windows durability", () => {
 		};
 		const quarantineName = (entry: NativeDirectoryTreeSnapshot["entries"][number]): string => {
 			const material = `${entry.relativePath}\0${entry.dev}\0${entry.ino}`;
-			return `.pi-tree-detached-${createHash("sha256").update(material, "utf8").digest("hex")}`;
+			return `.pi-tree-detached-${crypto.createHash("sha256").update(material, "utf8").digest("hex")}`;
 		};
 		const rebound = rebindArtifactTreeDevices(expected, namingDev, liveDev, "win32");
 		expect(rebound.rootDev).toBe(liveDev.toString());
