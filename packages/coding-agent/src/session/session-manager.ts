@@ -5354,6 +5354,7 @@ function publishForkTranscriptStreaming(
 	destination: SessionDestination,
 	entries: readonly FileEntry[],
 	persist: (entry: FileEntry) => FileEntry,
+	onPublicationStarted?: () => void,
 ): string {
 	if (typeof storage.openStagedWriter !== "function") throw new Error("fork_publication_storage_unsupported");
 	const staged: StagedStreamingWriter = storage.openStagedWriter(sessionFile, {
@@ -5370,6 +5371,7 @@ function publishForkTranscriptStreaming(
 		}
 		staged.fsync();
 		staged.closeSync();
+		onPublicationStarted?.();
 		staged.publishNoReplace();
 	} catch (error) {
 		try {
@@ -25534,6 +25536,7 @@ export class SessionManager {
 
 	async #tryForkFromCapturedBounded(
 		snapshot: CapturedSessionTranscriptSnapshot,
+		onPublicationStarted?: () => void,
 	): Promise<StrictSessionForkResult | undefined> {
 		if (
 			this.#effectiveSessionMemoryMode(snapshot.identity.size) !== "enabled" ||
@@ -25673,6 +25676,7 @@ export class SessionManager {
 			staged.fsync();
 			staged.closeSync();
 			if (this.destination.kind === "managed") this.#managedTranscriptStore(fresh.sessionFile).assertBound();
+			onPublicationStarted?.();
 			staged.publishNoReplace();
 			published = true;
 			if (this.destination.kind === "managed") {
@@ -27493,6 +27497,7 @@ export class SessionManager {
 		sessionMemoryMode: SessionMemoryMode = "shadow",
 		sourceEntryId?: string | null,
 		ownership?: SessionOwnershipDecision,
+		onPublicationStarted?: () => void,
 	): Promise<StrictSessionForkResult> {
 		const owner = resolveSessionOwnership(ownership);
 		if (
@@ -27558,7 +27563,7 @@ export class SessionManager {
 			}
 			let bounded: StrictSessionForkResult | undefined;
 			try {
-				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot);
+				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot, onPublicationStarted);
 			} catch (error) {
 				boundedManager.#clearBoundedManagedSource();
 				await boundedManager.close().catch(() => {});
@@ -27704,6 +27709,7 @@ export class SessionManager {
 						materializeResidentEntryForPersistenceSync(entry, activeManager.#residentBlobStores(), new Map()),
 						activeManager.#blobStore,
 					),
+				privateStagingDir ? undefined : onPublicationStarted,
 			);
 			if (privateStagingDir) {
 				const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
@@ -27753,6 +27759,7 @@ export class SessionManager {
 						throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
 					privateStagingSnapshot = capturedStaging.snapshot;
 					fsyncManagedArtifactTree(privateStagingDir);
+					onPublicationStarted?.();
 					const outcome = classifyNativePublishOutcome(
 						nativeSessionManager().renameNoReplacePath(privateStagingDir, dir),
 					);
