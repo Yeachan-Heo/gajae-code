@@ -4364,4 +4364,20 @@ describe("git apply mutation guard", () => {
 			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
 		}
 	});
+
+	it("exempts dry-run clean before rejecting worktree overrides", async () => {
+		const cwd = await makeTempRoot();
+		for (const command of [
+			"git -C . clean -nd",
+			"git -C . clean --dry-run -fdx",
+			"git -C . clean -nd -- .gjc/state/test.json",
+		]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: false });
+		}
+		for (const command of ["git -C . clean -fd", "git -C . clean -n --no-dry-run -f"]) {
+			const decision = await decideBash(cwd, command);
+			expect({ command, blocked: decision.blocked }).toEqual({ command, blocked: true });
+		}
+	});
 });
