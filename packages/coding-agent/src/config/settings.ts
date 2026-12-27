@@ -896,7 +896,7 @@ export class Settings implements NotificationSettingsReader {
 	#nextGeneration = 0;
 	/** Runtime intent is separate from durable-path CAS ownership. */
 	#runtimeGeneration = 0;
-	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol }>();
+	#overrideRevisions = new Map<SettingPath, { generation: number; token: symbol; replacement: symbol }>();
 	#overrideEntryRevisions = new Map<SettingPath, Map<string, symbol>>();
 	#pathRevisions = new Map<string, number>();
 	#pendingDurableReservations = new Map<string, DurableBatchRevision>();
@@ -2080,6 +2080,8 @@ export class Settings implements NotificationSettingsReader {
 		revision = Symbol(),
 		options?: {
 			claimedKeys?: readonly string[];
+			/** A profile replaces the map even when it inherits some present keys. */
+			claimOmissions?: boolean;
 			/** Explicit per-key ownership tokens restored with the value. */
 			entryRevisions?: ReadonlyMap<string, symbol>;
 		},
@@ -2104,7 +2106,11 @@ export class Settings implements NotificationSettingsReader {
 			}
 		}
 		this.#overrideEntryRevisions.set(path, nextEntries);
-		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision });
+		const replacement =
+			claimed === undefined || options?.claimOmissions
+				? revision
+				: (this.#overrideRevisions.get(path)?.replacement ?? revision);
+		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: revision, replacement });
 		setByPath(this.#overrides, path.split("."), clonedValue);
 		this.#rebuildMerged();
 		const publication = {
@@ -2124,6 +2130,11 @@ export class Settings implements NotificationSettingsReader {
 	/** Snapshot of per-key ownership tokens for an override record. */
 	getOverrideEntryRevisions(path: SettingPath): ReadonlyMap<string, symbol> {
 		return new Map(this.#overrideEntryRevisions.get(path) ?? []);
+	}
+
+	/** Omitted keys have no entry token. Only a map replacement or clear takes ownership of them. */
+	getOverrideReplacementRevision(path: SettingPath): symbol | undefined {
+		return this.#overrideRevisions.get(path)?.replacement;
 	}
 
 	/** Runtime ownership token, including newer writes to an ancestor or descendant. */
@@ -2162,7 +2173,8 @@ export class Settings implements NotificationSettingsReader {
 		const previous = this.get(path);
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
-		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token: Symbol() });
+		const token = Symbol();
+		this.#overrideRevisions.set(path, { generation: ++this.#runtimeGeneration, token, replacement: token });
 		this.#overrideEntryRevisions.delete(path);
 		if (!this.hasOverride(path)) return;
 		deleteByPath(this.#overrides, path.split("."));

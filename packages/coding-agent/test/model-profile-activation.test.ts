@@ -2617,6 +2617,76 @@ describe("model profile activation", () => {
 		expect(settings.getOverride(key)).toEqual({ planner: "provider-a/current", executor: "provider-c/newer" });
 	});
 
+	for (const change of ["sibling replacement", "unrelated role edit", "no edit"] as const) {
+		test(`preserved profile rollback respects ${change} during delegation sync`, async () => {
+			const settings = Settings.isolated();
+			const previousRoles = settings.override("modelRoles", { plan: "provider-a/plan" });
+			const previousAgents = settings.override("task.agentModelOverrides", { planner: "provider-a/planner" });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const session = Object.assign(fakeSession(), {
+				getProfileInstalledOverrideKeys: () => ({ modelRoles: ["plan"], agentModelOverrides: ["planner"] }),
+				async syncEagerDelegation() {
+					entered.resolve();
+					await release.promise;
+				},
+			});
+			const prepared = await prepareModelProfileActivation({
+				session,
+				settings,
+				modelRegistry: fakeRegistry() as never,
+				profileName: "profile-a",
+				preserveManualOverrides: true,
+			});
+			let current = true;
+			const activation = applyPreparedModelProfileActivation(prepared, {
+				preserveDefaultModelSelection: true,
+				isCurrent: () => current,
+			});
+			try {
+				await entered.promise;
+				expect(settings.getOverride("modelRoles")).not.toHaveProperty("plan");
+				expect(settings.getOverride("task.agentModelOverrides")).not.toHaveProperty("planner");
+				if (change === "sibling replacement") {
+					await activateModelProfile({
+						session: fakeSession(),
+						settings,
+						modelRegistry: fakeRegistry() as never,
+						profileName: "profile-a",
+					});
+				} else if (change === "unrelated role edit") {
+					settings.overrideModelRoles({ critic: "provider-c/critic" });
+					settings.setAgentModelOverride("critic", "provider-c/critic");
+				}
+				const roles = settings.getOverride("modelRoles");
+				const agents = settings.getOverride("task.agentModelOverrides");
+				const roleRevision = settings.getOverrideRevision("modelRoles");
+				const agentRevision = settings.getOverrideRevision("task.agentModelOverrides");
+				current = false;
+				release.resolve();
+				await activation;
+				if (change === "sibling replacement") {
+					expect(settings.getOverride("modelRoles")).toEqual(roles);
+					expect(settings.getOverride("task.agentModelOverrides")).toEqual(agents);
+					expect(settings.getOverrideRevision("modelRoles")).toBe(roleRevision);
+					expect(settings.getOverrideRevision("task.agentModelOverrides")).toBe(agentRevision);
+				} else {
+					const edits: Record<string, string> =
+						change === "unrelated role edit" ? { critic: "provider-c/critic" } : {};
+					expect(settings.getOverride("modelRoles")).toEqual({ ...previousRoles.value, ...edits });
+					expect(settings.getOverride("task.agentModelOverrides")).toEqual({ ...previousAgents.value, ...edits });
+					expect(settings.getOverrideEntryRevision("modelRoles", "plan")).toBe(
+						previousRoles.entryRevisions.get("plan"),
+					);
+				}
+			} finally {
+				release.resolve();
+				await activation;
+				await settings.close();
+			}
+		});
+	}
+
 	test("restores recovered runtime bindings when selection changes during delegation sync", async () => {
 		const session = fakeSession();
 		session.setActiveModelProfile("previous-profile");

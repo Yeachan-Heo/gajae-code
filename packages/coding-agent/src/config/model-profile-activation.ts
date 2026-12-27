@@ -265,6 +265,7 @@ export interface PreparedModelProfileActivation {
 		| "getGlobal"
 		| "getOverride"
 		| "getOverrideEntryRevisions"
+		| "getOverrideReplacementRevision"
 		| "getOverrideRevision"
 		| "override"
 		| "set"
@@ -2852,6 +2853,7 @@ export function restoreConcurrentProfileOverrides(
 	previousEntryRevisions: ReadonlyMap<string, symbol> = new Map(),
 	currentEntryRevisions: ReadonlyMap<string, symbol> = new Map(),
 	activatedEntryRevisions?: ReadonlyMap<string, symbol>,
+	ownsOmissions = true,
 ): {
 	override: Readonly<Record<string, ModelSelectorValue>> | undefined;
 	entryRevisions: ReadonlyMap<string, symbol> | undefined;
@@ -2886,12 +2888,13 @@ export function restoreConcurrentProfileOverrides(
 			entryRevisions.set(key, currentToken ?? Symbol());
 			continue;
 		}
-		if (!wasActivated && previous !== undefined && Object.hasOwn(previous, key)) {
+		if (ownsOmissions && !wasActivated && previous !== undefined && Object.hasOwn(previous, key)) {
 			restored[key] = previous[key]!;
 			entryRevisions.set(key, previousEntryRevisions.get(key) ?? Symbol());
 		}
 	}
-	const override = Object.keys(restored).length > 0 || previous !== undefined ? restored : undefined;
+	const baseline = ownsOmissions ? previous : current;
+	const override = Object.keys(restored).length > 0 || baseline !== undefined ? restored : undefined;
 	return { override, entryRevisions: override === undefined ? undefined : entryRevisions };
 }
 
@@ -3021,7 +3024,7 @@ export function publishPreparedModelProfileActivation(
 			...prepared.modelRoles,
 		},
 		Symbol(),
-		{ claimedKeys: Object.keys(prepared.modelRoles) },
+		{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
 	);
 	const agentModelOverridesPublication = prepared.settings.override(
 		"task.agentModelOverrides",
@@ -3030,7 +3033,7 @@ export function publishPreparedModelProfileActivation(
 			...prepared.agentModelOverrides,
 		},
 		Symbol(),
-		{ claimedKeys: Object.keys(prepared.agentModelOverrides) },
+		{ claimedKeys: Object.keys(prepared.agentModelOverrides), claimOmissions: true },
 	);
 	const publishedModelRoles = snapshotOverridePublication(modelRolesPublication);
 	const publishedAgentModelOverrides = snapshotOverridePublication(agentModelOverridesPublication);
@@ -3337,7 +3340,7 @@ export async function applyPreparedModelProfileActivation(
 					...prepared.modelRoles,
 				},
 				Symbol(),
-				{ claimedKeys: Object.keys(prepared.modelRoles) },
+				{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
 			);
 			activatedModelRolesPublication = snapshotOverridePublication(modelRolesPublication);
 			modelRolesChanged = true;
@@ -3349,7 +3352,7 @@ export async function applyPreparedModelProfileActivation(
 					...prepared.agentModelOverrides,
 				},
 				Symbol(),
-				{ claimedKeys: Object.keys(prepared.agentModelOverrides) },
+				{ claimedKeys: Object.keys(prepared.agentModelOverrides), claimOmissions: true },
 			);
 			activatedAgentModelOverridesPublication = snapshotOverridePublication(agentModelOverridesPublication);
 			overridesChanged = true;
@@ -3472,6 +3475,7 @@ export async function applyPreparedModelProfileActivation(
 				prepared.previousModelRoleEntryRevisions,
 				currentModelRoleEntryRevisions,
 				activatedModelRolesPublication?.entryRevisions,
+				prepared.settings.getOverrideReplacementRevision("modelRoles") === activatedModelRolesPublication?.revision,
 			);
 			if (
 				!overrideOwnershipMatches(
@@ -3511,6 +3515,8 @@ export async function applyPreparedModelProfileActivation(
 				prepared.previousAgentModelOverrideEntryRevisions,
 				currentAgentModelOverrideEntryRevisions,
 				activatedAgentModelOverridesPublication?.entryRevisions,
+				prepared.settings.getOverrideReplacementRevision("task.agentModelOverrides") ===
+					activatedAgentModelOverridesPublication?.revision,
 			);
 			if (
 				!overrideOwnershipMatches(
@@ -3713,6 +3719,8 @@ export async function rollbackPreparedModelProfileActivation(
 					prepared.previousModelRoleEntryRevisions,
 					currentModelRoleEntryRevisions,
 					publishedState.modelRoleEntryRevisions,
+					prepared.settings.getOverrideReplacementRevision("modelRoles") ===
+						publishedState.modelRolesOverrideRevision,
 				)
 			: publishedState === undefined && selectionIsCurrent()
 				? {
@@ -3760,6 +3768,8 @@ export async function rollbackPreparedModelProfileActivation(
 					prepared.previousAgentModelOverrideEntryRevisions,
 					currentAgentModelOverrideEntryRevisions,
 					publishedState.agentModelOverrideEntryRevisions,
+					prepared.settings.getOverrideReplacementRevision("task.agentModelOverrides") ===
+						publishedState.agentModelOverridesOverrideRevision,
 				)
 			: publishedState === undefined && selectionIsCurrent()
 				? {
@@ -4002,7 +4012,7 @@ export async function applyModelProfileRuntimeBindings(
 					...prepared.modelRoles,
 				},
 				Symbol(),
-				{ claimedKeys: Object.keys(prepared.modelRoles) },
+				{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
 			),
 		);
 		activatedAgentModelOverridesPublication = snapshotOverridePublication(
@@ -4013,7 +4023,7 @@ export async function applyModelProfileRuntimeBindings(
 					...prepared.agentModelOverrides,
 				},
 				Symbol(),
-				{ claimedKeys: Object.keys(prepared.agentModelOverrides) },
+				{ claimedKeys: Object.keys(prepared.agentModelOverrides), claimOmissions: true },
 			),
 		);
 		prepared.session.setActiveModelProfile?.(prepared.profileName, true, prepared.projectSourcedDefault);
@@ -4036,6 +4046,7 @@ export async function applyModelProfileRuntimeBindings(
 				previousModelRoleEntryRevisions,
 				currentModelRoleEntryRevisions,
 				activatedModelRolesPublication?.entryRevisions,
+				prepared.settings.getOverrideReplacementRevision("modelRoles") === activatedModelRolesPublication?.revision,
 			);
 			if (
 				!overrideOwnershipMatches(
@@ -4069,6 +4080,8 @@ export async function applyModelProfileRuntimeBindings(
 				previousAgentModelOverrideEntryRevisions,
 				currentAgentModelOverrideEntryRevisions,
 				activatedAgentModelOverridesPublication?.entryRevisions,
+				prepared.settings.getOverrideReplacementRevision("task.agentModelOverrides") ===
+					activatedAgentModelOverridesPublication?.revision,
 			);
 			if (
 				!overrideOwnershipMatches(
