@@ -9364,6 +9364,8 @@ export class ModelRegistry {
 		return (
 			(discoveryState?.status === "ok" || discoveryState?.status === "cached") &&
 			configuredEvidence?.authGeneration === this.#getProviderEvidenceGeneration(model.provider) &&
+			configuredEvidence.configurationGeneration ===
+				this.authStorage.getProviderConfigurationGeneration(model.provider, this.#authStorageConfigOwner) &&
 			configuredEvidence.endpoint ===
 				this.#normalizeDiscoveryEvidenceEndpoint(this.#getProviderBaseUrlForDiscovery(model.provider) ?? "") &&
 			configuredEvidence.modelIds.has(model.id)
@@ -9417,7 +9419,12 @@ export class ModelRegistry {
 					this.#discoveryManager.getState(model.provider)?.error !== undefined ||
 					(this.#optionalAuthProviders.has(model.provider) &&
 						(configuredEvidence === undefined ||
-							configuredEvidence.authGeneration !== this.#getProviderEvidenceGeneration(model.provider)))
+							configuredEvidence.authGeneration !== this.#getProviderEvidenceGeneration(model.provider) ||
+							configuredEvidence.configurationGeneration !==
+								this.authStorage.getProviderConfigurationGeneration(
+									model.provider,
+									this.#authStorageConfigOwner,
+								)))
 				)
 					return undefined;
 			}

@@ -10344,6 +10344,42 @@ describe("ModelRegistry", () => {
 			expect(state?.fetchedAt).toBe(row?.updatedAt);
 		});
 
+		test("invalidates configured discovery evidence when the provider configuration generation changes", async () => {
+			writeRawModelsJson({
+				"discovery-provider": {
+					baseUrl: "https://discovery.example.com/v1",
+					api: "openai-responses",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			authStorage.setRuntimeApiKey("discovery-provider", "credential-a");
+			using _hook = hookFetch(
+				() =>
+					new Response(JSON.stringify({ data: [{ id: "discovered-model" }] }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refreshProvider("discovery-provider", "online");
+			expect(activeRowsFor(registry, ["discovery-provider"])).toEqual([
+				{ provider: "discovery-provider", connectionKind: "credential" },
+			]);
+
+			const originalConfigurationGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
+			const configurationGenerationSpy = vi
+				.spyOn(authStorage, "getProviderConfigurationGeneration")
+				.mockImplementation(
+					(provider, owner) =>
+						originalConfigurationGeneration(provider, owner) + (provider === "discovery-provider" ? 1 : 0),
+				);
+			try {
+				expect(activeRowsFor(registry, ["discovery-provider"])).toEqual([]);
+			} finally {
+				configurationGenerationSpy.mockRestore();
+			}
+		});
+
 		test("restores non-secret provider transport headers on cached configured-discovery models after a reboot", async () => {
 			writeRawModelsJson({
 				"discovery-provider": {
