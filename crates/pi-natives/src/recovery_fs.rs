@@ -768,10 +768,10 @@ fn rename_replacement_candidate_no_replace(
 	release_source_authority: impl FnOnce(),
 ) -> Result<(), &'static str> {
 	#[cfg(test)]
-	if mode == ReplacementMode::AtomicControl {
-		if let Some(errno) = CONTROL_REFRESH_ERRNO.with(|fault| fault.take()) {
-			return Err(atomic_rename_error(Some(errno)));
-		}
+	if mode == ReplacementMode::AtomicControl
+		&& let Some(errno) = CONTROL_REFRESH_ERRNO.with(|fault| fault.take())
+	{
+		return Err(atomic_rename_error(Some(errno)));
 	}
 	#[cfg(test)]
 	let injected_unlink_error = take_replacement_candidate_unlink_fault();
@@ -4813,19 +4813,32 @@ fn discard_unsupported_control_candidate(
 	if let Some(hook) = BEFORE_CONTROL_CANDIDATE_DISCARD.with(|hook| hook.borrow_mut().take()) {
 		hook();
 	}
-	// AtomicControl's bounded digest also checks owner-only permissions and
-	// stable FD identity. Preserve the name on any uncertainty, even if its
-	// contents match. Linux has no compare-and-unlink: the final stat/unlink
-	// pair relies on cooperative writers respecting this private name.
-	if ReplacementMode::AtomicControl.digest(file).as_deref() == Ok(digest)
-		&& regular_identity(file).as_ref() == Ok(identity)
-		&& crate::path_identity::platform::verify_retained_owner_only_directory(parent).is_ok()
-		&& statat(parent, name).is_ok_and(|named| stat_matches_regular_identity(&named, identity))
-	{
-		discard_managed_candidate(parent, name);
-		// Cleanup is best effort; preserve the original rename failure.
-		let _ = sync_parent(parent);
-	}
+	// Both the first refresh and exchange can be unsupported. Retire only
+	// this candidate, preserving the original error on any cleanup failure.
+	let private = format!(
+		".gjc-control-retire-{}-{}",
+		std::process::id(),
+		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed)
+	);
+	let _ = retire_private_file(parent, name, &private, |directory, leaf| {
+		let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
+		crate::path_identity::platform::verify_retained_owner_only_directory(directory)
+			.map_err(|_| stale())?;
+		if ReplacementMode::AtomicControl.digest(file).as_deref() != Ok(digest) {
+			return Err(stale());
+		}
+		let current = regular_identity(file).map_err(|_| stale())?;
+		let named = statat(directory, leaf).map_err(|_| stale())?;
+		// Private rename advances ctime; the retained FD and the detached
+		// name must agree on the new generation as well as the original inode.
+		if !stat_matches_regular_identity(&named, &current)
+			|| !stat_matches_regular_identity_after_rename(&named, identity)
+			|| (directory.as_raw_fd() == parent.as_raw_fd() && &current != identity)
+		{
+			return Err(stale());
+		}
+		Ok(())
+	});
 }
 
 #[cfg(target_os = "linux")]
