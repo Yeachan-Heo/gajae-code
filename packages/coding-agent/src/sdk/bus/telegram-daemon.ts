@@ -5460,6 +5460,16 @@ export class TelegramNotificationDaemon {
 		};
 	}
 
+	/** @internal Test-only access to notification frame work and publication dispatch seams. */
+	notificationFrameHarnessForTest() {
+		return {
+			runWithControl: <T>(control: NotificationFrameWorkControl, work: () => Promise<T>): Promise<T> =>
+				this.#runWithNotificationFrameWork(control, work),
+			callPublicationBotApiClassified: (publicationId: string | undefined, method: string, body: unknown) =>
+				this.#callPublicationBotApiClassified(publicationId, method, body),
+		};
+	}
+
 	/** @internal Test-only access to attachment routing lifecycle transitions. */
 	attachmentRoutingHarnessForTest() {
 		return {
@@ -6597,48 +6607,50 @@ export class TelegramNotificationDaemon {
 		body: unknown,
 		callOpts?: { signal?: AbortSignal; noRetry?: boolean },
 	): Promise<BotApiCallResult> {
-		return await this.#withProviderWait(async () => {
-			const signal = callOpts?.signal
-				? AbortSignal.any([this.#deliveryAbort.signal, callOpts.signal])
-				: this.#deliveryAbort.signal;
-			const cooldownRemaining = (): number =>
-				method === "getUpdates" ? 0 : Math.max(0, this.botCooldownUntil - (this.opts.now?.() ?? Date.now()));
-			for (;;) {
-				let remaining = cooldownRemaining();
-				while (remaining > 0) {
-					if (signal.aborted)
-						return await this.#failPublicationPreSend(publicationId, "provider delivery aborted during cooldown");
-					if (this.effects.stopping)
-						return await this.#failPublicationPreSend(
-							publicationId,
-							"provider effects are stopping during cooldown",
-						);
-					await this.runtime.sleep(Math.min(remaining, 1_000));
-					remaining = cooldownRemaining();
-				}
-				if (this.#publicationTerminal(publicationId))
-					throw new Error("Telegram publication became terminal before provider dispatch.");
+		const signal = callOpts?.signal
+			? AbortSignal.any([this.#deliveryAbort.signal, callOpts.signal])
+			: this.#deliveryAbort.signal;
+		const cooldownRemaining = (): number =>
+			method === "getUpdates" ? 0 : Math.max(0, this.botCooldownUntil - (this.opts.now?.() ?? Date.now()));
+		for (;;) {
+			let remaining = cooldownRemaining();
+			while (remaining > 0) {
 				if (signal.aborted)
-					return await this.#failPublicationPreSend(publicationId, "provider delivery aborted before dispatch");
-				await this.#beginPublicationAttempt(publicationId);
-				if (cooldownRemaining() > 0) {
-					await this.#restorePublicationQueued(publicationId);
-					continue;
-				}
-				if (this.#publicationTerminal(publicationId))
-					throw new Error("Telegram publication became terminal during provider dispatch admission.");
-				if (signal.aborted) {
-					await this.#restorePublicationQueued(publicationId);
+					return await this.#failPublicationPreSend(publicationId, "provider delivery aborted during cooldown");
+				if (this.effects.stopping)
 					return await this.#failPublicationPreSend(
 						publicationId,
-						"provider delivery aborted during dispatch admission",
+						"provider effects are stopping during cooldown",
 					);
-				}
-				const result = await this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true });
-				if (publicationId) this.#publicationLastOutcomes.set(publicationId, result.outcome.kind);
-				return result;
+				await this.#withProviderWait(() => this.runtime.sleep(Math.min(remaining, 1_000)));
+				remaining = cooldownRemaining();
 			}
-		});
+			if (this.#publicationTerminal(publicationId))
+				throw new Error("Telegram publication became terminal before provider dispatch.");
+			if (signal.aborted)
+				return await this.#failPublicationPreSend(publicationId, "provider delivery aborted before dispatch");
+			// Receipt bookkeeping and its durable persistence are local work and must
+			// keep consuming the Router's local-work timeout.
+			await this.#beginPublicationAttempt(publicationId);
+			if (cooldownRemaining() > 0) {
+				await this.#restorePublicationQueued(publicationId);
+				continue;
+			}
+			if (this.#publicationTerminal(publicationId))
+				throw new Error("Telegram publication became terminal during provider dispatch admission.");
+			if (signal.aborted) {
+				await this.#restorePublicationQueued(publicationId);
+				return await this.#failPublicationPreSend(
+					publicationId,
+					"provider delivery aborted during dispatch admission",
+				);
+			}
+			const result = await this.#withProviderWait(() =>
+				this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true }),
+			);
+			if (publicationId) this.#publicationLastOutcomes.set(publicationId, result.outcome.kind);
+			return result;
+		}
 	}
 
 	async #failPublicationPreSend(publicationId: string | undefined, reason: string): Promise<never> {

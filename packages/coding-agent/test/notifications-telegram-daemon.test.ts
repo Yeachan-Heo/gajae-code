@@ -329,6 +329,59 @@ describe("Telegram provider supervisor ownership", () => {
 			fs.rmSync(agentDir, { recursive: true, force: true });
 		}
 	});
+	test("local publication-attempt persistence does not run inside the paused provider-wait scope", async () => {
+		const agentDir = tempAgentDir();
+		const events: Array<{ kind: string; pauseDepth: number }> = [];
+		let pauseDepth = 0;
+		const control = {
+			pauseTimeout: () => {
+				pauseDepth += 1;
+				let active = true;
+				return () => {
+					if (!active) return;
+					active = false;
+					pauseDepth -= 1;
+				};
+			},
+		};
+		const fsImpl = {
+			...fs.promises,
+			writeFile: async (file: string, data: string, options?: fs.WriteFileOptions): Promise<void> => {
+				if (file.includes("telegram-presentation-state.json.")) events.push({ kind: "persist", pauseDepth });
+				await fs.promises.writeFile(file, data, options);
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async () => {
+				events.push({ kind: "botApi", pauseDepth });
+				return { ok: true, result: { message_id: 1 } };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			const receipts = daemon.publicationReceiptHarnessForTest();
+			const frames = daemon.notificationFrameHarnessForTest();
+			await receipts.claimPublication("frame:pause:1");
+			events.length = 0;
+			const result = await frames.runWithControl(control, () =>
+				frames.callPublicationBotApiClassified("frame:pause:1", "sendMessage", { chat_id: "42", text: "x" }),
+			);
+			expect(result.outcome.kind).toBe("accepted");
+			expect(events.filter(event => event.kind === "persist").length).toBeGreaterThan(0);
+			expect(events.filter(event => event.kind === "persist").every(event => event.pauseDepth === 0)).toBe(true);
+			expect(events.filter(event => event.kind === "botApi")).toEqual([{ kind: "botApi", pauseDepth: 1 }]);
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("drops logical-session ownership when a router replacement retires its predecessor", async () => {
 		const agentDir = tempAgentDir();
 		try {
