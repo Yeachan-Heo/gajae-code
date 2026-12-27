@@ -122,6 +122,24 @@ for (const managed of [false, true]) {
 	);
 }
 
+it.skipIf(process.platform !== "linux")(
+	"does not require the path retirement journal for retained sessions",
+	async () => {
+		const { manager, store, final } = await candidate(true);
+		if (!store) throw new Error("Missing retained store");
+		const collision = path.join(store.profileAgentDir, "transcript-retirements");
+		await writeFile(collision, "reserved", { flag: "wx", mode: 0o600 });
+		await manager.discardStaged();
+		const next = await SessionManager.openStagedNestedManaged(
+			final,
+			SessionManager.nestedManagedDestination(store, store.dir),
+			store,
+		);
+		await next.discardStaged();
+		expect(await readFile(collision, "utf8")).toBe("reserved");
+	},
+);
+
 it("rejects a header changed immediately after no-replace publication", async () => {
 	const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-header-receipt-"));
 	const final = path.join(root, "final.jsonl");
