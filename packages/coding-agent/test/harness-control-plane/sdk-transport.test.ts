@@ -15,6 +15,7 @@ import {
 import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../../src/harness-control-plane/types";
 import type { SdkClient } from "../../src/sdk/client";
 import { SdkClientError, SdkPreparedDispatchError } from "../../src/sdk/client/client";
+import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../../src/setup/model-onboarding-guidance";
 
 type Responses = {
 	metadata: unknown;
@@ -135,15 +136,18 @@ describe("SDK harness transport response validation", () => {
 	it("reports a prompt as not admitted only when the SDK proves it did not run", async () => {
 		responses = validResponses();
 		let failure!: Error;
+		let controlCalls = 0;
 		let options: unknown;
 		const sdkTransport = await transport({
 			...client,
 			control: async (...args: unknown[]) => {
+				controlCalls++;
 				options = args[2];
 				throw failure;
 			},
 		});
 		for (const proven of [
+			new SdkClientError(MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE, { admitted: false }),
 			new SdkClientError("invalid_input", "refused", { admitted: false }),
 			new SdkPreparedDispatchError(new SdkClientError("connection_closed", "not sent")),
 		]) {
@@ -154,12 +158,15 @@ describe("SDK harness transport response validation", () => {
 		}
 		expect(options).toMatchObject({ connectedOnly: true });
 		for (const unproven of [
+			new SdkClientError(MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE, {}),
 			new SdkClientError("invalid_input", "refused without a marker", {}),
 			new SdkClientError("uncertain_after_send", "reply lost"),
 			new Error("socket failed"),
 		]) {
 			failure = unproven;
+			const before = controlCalls;
 			expect(await sdkTransport.sendPrompt("hello").catch(e => e)).toBe(unproven);
+			expect(controlCalls - before).toBe(1);
 		}
 	});
 

@@ -175,7 +175,10 @@ test("the SDK runtime refuses a no-model prompt and releases the clientRef admis
 	const harness = await startRuntimeHarness();
 
 	const first = await harness.control("turn.prompt", { text: "first attempt", clientRef: "runtime-ref" });
-	expect(first).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
+	expect(first).toMatchObject({
+		ok: false,
+		error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE, admitted: false },
+	});
 	// Pre-acceptance refusal: no result, so no commandId/turnId/clientRef is published.
 	expect(first.result).toBeUndefined();
 	expect(JSON.stringify(first)).not.toContain("commandId");
@@ -189,7 +192,10 @@ test("the SDK runtime refuses a no-model prompt and releases the clientRef admis
 	// released iff this reaches the live producer again and fails the same way
 	// instead of answering `client_ref_conflict`.
 	const second = await harness.control("turn.prompt", { text: "second attempt", clientRef: "runtime-ref" });
-	expect(second).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
+	expect(second).toMatchObject({
+		ok: false,
+		error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE, admitted: false },
+	});
 	expect(second.result).toBeUndefined();
 	expect(harness.produced()).toEqual(["first attempt", "second attempt"]);
 	expectNothingAdmitted(harness);
@@ -211,7 +217,10 @@ test("the SDK runtime classifies turn.abort_and_prompt identically after its rea
 	// The production input schema carries no clientRef for this operation, so the
 	// admission it reserves is anonymous and is not observable from the wire.
 	const response = await harness.control("turn.abort_and_prompt", { text: "abort then prompt" });
-	expect(response).toMatchObject({ ok: false, error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE } });
+	expect(response).toMatchObject({
+		ok: false,
+		error: { code: EXPECTED_CODE, message: EXPECTED_MESSAGE, admitted: false },
+	});
 	expect(response.result).toBeUndefined();
 	// The real abort prelude ran before the refused submission.
 	expect(harness.aborts()).toBe(1);
