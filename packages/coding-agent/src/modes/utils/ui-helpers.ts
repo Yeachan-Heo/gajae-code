@@ -370,6 +370,7 @@ export function trimChatChildren(ctx: InteractiveModeContext): void {
 }
 
 export class UiHelpers {
+	#liveCardsBeforeStatus = new WeakSet<Component>();
 	#compactionFlushRetryBatch: CompactionQueuedMessage[] | undefined;
 	#renderedIrcInlineComponents = new Map<string, readonly Component[]>();
 	#viewportAnchorOccurrences = new WeakMap<object, { base: string; epoch: number; id: string }>();
@@ -489,6 +490,15 @@ export class UiHelpers {
 		return textBlocks.map(block => block.text).join("");
 	}
 
+	#isLiveTailCard(child: Component): boolean {
+		try {
+			return !!child.moveToTranscriptTail && child.isTranscriptSettled?.() === false;
+		} catch {
+			// An unknown settlement state must not hide intervening output.
+			return false;
+		}
+	}
+
 	/**
 	 * Show a status message in the chat.
 	 *
@@ -500,8 +510,15 @@ export class UiHelpers {
 			return;
 		}
 		const children = this.ctx.chatContainer.children;
-		const last = children.length > 0 ? children[children.length - 1] : undefined;
-		const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
+		// prepareTranscriptTail can move existing live cards past the pair, but a new card breaks the run.
+		let end = children.length;
+		while (end > 2) {
+			const child = children[end - 1];
+			if (!this.#liveCardsBeforeStatus.has(child) || !this.#isLiveTailCard(child)) break;
+			end--;
+		}
+		const last = children[end - 1];
+		const secondLast = children[end - 2];
 		const useDim = options?.dim ?? true;
 		const rendered = useDim ? theme.fg("dim", message) : message;
 
@@ -511,6 +528,10 @@ export class UiHelpers {
 			return;
 		}
 
+		this.#liveCardsBeforeStatus = new WeakSet();
+		for (const child of children) {
+			if (this.#isLiveTailCard(child)) this.#liveCardsBeforeStatus.add(child);
+		}
 		const spacer = new Spacer(1);
 		const text = new Text(rendered, 1, 0);
 		addChatChild(this.ctx, spacer);
