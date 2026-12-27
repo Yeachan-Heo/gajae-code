@@ -4853,6 +4853,7 @@ export class ModelRegistry {
 	}
 
 	#mergeResolvedModels(baseModels: Model<Api>[], replacementModels: Model<Api>[]): Model<Api>[] {
+		if (replacementModels.length === 0) return baseModels;
 		const merged = [...baseModels];
 		const indexByKey = new Map<string, number>();
 		for (let i = 0; i < merged.length; i += 1) {
@@ -4886,6 +4887,7 @@ export class ModelRegistry {
 		registryModels: Model<Api>[],
 		providerOverrides: ReadonlyMap<string, ProviderOverride>,
 	): Model<Api>[] {
+		if (registryModels.length === 0) return baseModels;
 		const merged = [...baseModels];
 		const indexByKey = new Map(merged.map((model, index) => [`${model.provider}\u0000${model.id}`, index]));
 		for (const registryModel of registryModels) {
@@ -8389,9 +8391,11 @@ export class ModelRegistry {
 	#finalizeModels(models: Model<Api>[]): Model<Api>[] {
 		const declaredThinking = this.#buildDeclaredThinkingIndex();
 		const finalized = models.map(model => {
-			const restored = { ...this.#restoreDeclaredThinking(model, declaredThinking) };
+			let restored = this.#restoreDeclaredThinking(model, declaredThinking);
 			const sanitizedThinking = sanitizeThinkingConfigForModel(restored, restored.thinking);
-			if (sanitizedThinking !== restored.thinking) restored.thinking = sanitizedThinking;
+			if (sanitizedThinking !== restored.thinking) {
+				restored = { ...restored, thinking: sanitizedThinking };
+			}
 			// Preserve models with endpoint-provided reasoning effort maps to avoid overriding
 			// with inferred defaults. enrichModelThinking would infer wider ranges based on
 			// provider/API defaults rather than the endpoint's advertised values.
@@ -8470,12 +8474,16 @@ export class ModelRegistry {
 						GENERATED_AUTH_HEADER
 					];
 			}
-			const generated = this.#generatedAuthHeaders.get(models[index]!);
-			if (generated) this.#generatedAuthHeaders.set(result[index]!, generated);
-			// Register finalized clone as trusted if the original is trusted
-			// registerFinalizedModelClone builds a fresh trusted object from the original's snapshot
-			if (result[index]) {
-				const registeredClone = registerFinalizedModelClone(models[index]!, result[index]);
+			const original = models[index]!;
+			const finalizedModel = result[index];
+			const generated = this.#generatedAuthHeaders.get(original);
+			if (generated && finalizedModel && finalizedModel !== original) {
+				this.#generatedAuthHeaders.set(finalizedModel, generated);
+			}
+			// Register finalized clone as trusted if the original is trusted and was cloned.
+			// When finalizedModel === original, identity is unchanged and already registered if trusted.
+			if (finalizedModel && finalizedModel !== original) {
+				const registeredClone = registerFinalizedModelClone(original, finalizedModel);
 				if (registeredClone) {
 					result[index] = registeredClone;
 				}
@@ -8575,6 +8583,7 @@ export class ModelRegistry {
 		});
 	}
 	#applyHardcodedModelPolicies(models: Model<Api>[]): Model<Api>[] {
+		if (models.length === 0) return models;
 		return models.map(model => {
 			// `github-copilot` and `jetbrains-junie` both serve GPT-5.4 through their own
 			// gateway, which enforces a smaller prompt budget than the first-party 1M
