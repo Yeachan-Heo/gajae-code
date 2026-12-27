@@ -12,6 +12,10 @@ export function publicationGenerationPath(cwd: string, sessionId: string): strin
 	return path.join(sessionUltragoalDir(cwd, sessionId), "publication-generation.json");
 }
 
+export function stoppedHistoryFencePath(cwd: string, sessionId: string): string {
+	return path.join(sessionUltragoalDir(cwd, sessionId), "stopped-history.json");
+}
+
 const INLINE_CANCELLATION_PREFIX = "inline-cancellation-";
 
 export function inlineGoalCancellationPath(cwd: string, sessionId: string, goalId: string): string {
@@ -30,10 +34,16 @@ export type SignedInlineGoalCancellationMarker = InlineGoalCancellationMarker & 
 	hostAuthKeyId: string;
 };
 export type PublicationGenerationMarker = { generation: string; hostAuth: string; hostAuthKeyId: string };
+export type StoppedHistoryMarker = { held: true };
+export type SignedStoppedHistoryMarker = StoppedHistoryMarker & {
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
 
 const HUMAN_CANCELLATION_DOMAIN = "ultragoal-human-cancellation";
 const INLINE_CANCELLATION_DOMAIN = "ultragoal-inline-cancellation";
 const PUBLICATION_GENERATION_DOMAIN = "ultragoal-publication-generation";
+const STOPPED_HISTORY_DOMAIN = "ultragoal-stopped-history";
 
 /**
  * The shared run-level fence records the inline goal active at confirmation time.
@@ -72,6 +82,10 @@ function inlineMarkerPayload(
 
 function publicationMarkerPayload(cwd: string, sessionId: string, generation: string): string {
 	return JSON.stringify(["publication-generation", path.resolve(cwd), sessionId, generation]);
+}
+
+function stoppedHistoryMarkerPayload(cwd: string, sessionId: string): string {
+	return JSON.stringify(["stopped-history", path.resolve(cwd), sessionId]);
 }
 
 export async function createHumanCancellationMarker(
@@ -136,6 +150,12 @@ export async function createPublicationGenerationMarker(
 		publicationMarkerPayload(cwd, sessionId, eventId),
 	);
 	return { generation: eventId, ...envelope };
+}
+
+export async function createStoppedHistoryFence(cwd: string, sessionId: string): Promise<SignedStoppedHistoryMarker> {
+	const marker: StoppedHistoryMarker = { held: true };
+	const envelope = await signHostEvidenceEnvelope(STOPPED_HISTORY_DOMAIN, stoppedHistoryMarkerPayload(cwd, sessionId));
+	return { ...marker, ...envelope };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -337,6 +357,41 @@ export async function readPublicationGeneration(cwd: string, sessionId: string):
 		return undefined;
 	}
 	return generation;
+}
+
+async function readAuthenticatedStoppedHistoryFence(
+	cwd: string,
+	sessionId: string,
+): Promise<MarkerVerification<StoppedHistoryMarker>> {
+	const raw = await readRegularJsonFile(stoppedHistoryFencePath(cwd, sessionId));
+	if (!isRecord(raw) || raw.held !== true) return { state: "absent" };
+	const keys = Object.keys(raw);
+	if (keys.some(key => key !== "held" && key !== "hostAuth" && key !== "hostAuthKeyId")) return { state: "absent" };
+	const hostAuth = raw.hostAuth;
+	if (typeof hostAuth !== "string") return { state: "absent" };
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
+	const marker: StoppedHistoryMarker = { held: true };
+	return verifyMarkerEvidence(
+		STOPPED_HISTORY_DOMAIN,
+		stoppedHistoryMarkerPayload(cwd, sessionId),
+		hostAuth,
+		keyId,
+		marker,
+	);
+}
+
+/** A stopped-history fence keeps a fresh host from resuming the stopped transcript tail. */
+export async function stoppedHistoryFenceExists(cwd: string, sessionId: string): Promise<boolean> {
+	return (await readAuthenticatedStoppedHistoryFence(cwd, sessionId)).state === "trusted";
+}
+
+/** Clear the stopped-history fence once genuinely new work has been persisted. */
+export async function clearStoppedHistoryFence(cwd: string, sessionId: string): Promise<void> {
+	try {
+		await fs.unlink(stoppedHistoryFencePath(cwd, sessionId));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
 }
 
 /** Project files can veto continuation only when they carry authenticated host evidence. */

@@ -22,6 +22,8 @@ import {
 	inlineGoalCancellationEvidenceExists,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
+	stoppedHistoryFenceExists,
+	stoppedHistoryFencePath,
 } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
 import { cancelUltragoalRun, registerHumanGoalStopAbortHost } from "../src/gjc-runtime/ultragoal-human-stop-service";
@@ -1143,6 +1145,85 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("inline force drop writes a stopped-history fence that blocks restart continuation", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const prompt = h.session.prompt("Run an active inline goal turn");
+		await h.started.promise;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		registerHumanGoalStopAbortHost(h.session, async () => {
+			entered.resolve();
+			await release.promise;
+			return { turn: "uncertain", ownedWork: "uncertain" };
+		});
+		const stopping = h.stop();
+		let reloaded: AgentSession | undefined;
+		try {
+			await entered.promise;
+			for (let attempt = 0; attempt < 200 && h.session.getGoalModeState() !== undefined; attempt++) {
+				await Bun.sleep(5);
+			}
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			expect(fsSync.existsSync(stoppedHistoryFencePath(cwd, sessionId))).toBe(true);
+			expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+
+			const user = { role: "user", content: "Resume the stopped inline tail", timestamp: Date.now() } as const;
+			const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+			reloaded = new AgentSession({
+				agent,
+				sessionManager: h.manager,
+				settings: h.settings,
+				modelRegistry: h.registry,
+			});
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			release.resolve();
+			await stopping;
+			await prompt;
+			await reloaded?.dispose();
+		}
+	});
+
+	test("new persisted work clears the inline stopped-history fence", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		const prompt = h.session.prompt("Run an active inline goal turn");
+		await h.started.promise;
+		await h.stop();
+		await prompt;
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(true);
+
+		const fresh = h.session.prompt("Start genuinely new work");
+		try {
+			await h.nextStarted.promise;
+			for (let attempt = 0; attempt < 200 && (await stoppedHistoryFenceExists(cwd, sessionId)); attempt++) {
+				await Bun.sleep(5);
+			}
+			expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(false);
+			expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, savedGoal.id)).toBe(true);
+		} finally {
+			await h.session.abort();
+			await fresh;
+		}
+	});
+
+	test("unauthenticated or unknown-key stopped-history fences cannot block continuation", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const path = stoppedHistoryFencePath(cwd, sessionId);
+		await Bun.write(path, JSON.stringify({ held: true }));
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(false);
+		await Bun.write(path, JSON.stringify({ held: true, hostAuth: "a".repeat(64), hostAuthKeyId: "0".repeat(32) }));
+		expect(await stoppedHistoryFenceExists(cwd, sessionId)).toBe(false);
+	});
+
 	test("inline cleanup retry clears the goal marker without promoting to a durable run hold", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const cwd = h.root.path();
@@ -1289,6 +1370,48 @@ describe("human-authoritative Ultragoal stop", () => {
 			unregisterOwnedRegistration(earlier);
 			await jobManager.dispose({ timeoutMs: 100 });
 			AsyncJobManager.setInstance(previousManager);
+		}
+	});
+
+	test("a pending hosted force-drop fences a successor while goal-owned work remains unsettled", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const earlier: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "pending-settlement-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "pending-settlement-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
+		};
+		registerOwnedRegistration(earlier, { isJobTerminal: () => false });
+		const prompt = h.session.prompt("Execute the goal turn");
+		await h.started.promise;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		registerHumanGoalStopAbortHost(h.session, async () => {
+			entered.resolve();
+			await release.promise;
+			return { turn: "uncertain", ownedWork: "uncertain" };
+		});
+		const stopping = h.stop();
+		try {
+			await entered.promise;
+			await h.session.abort();
+			await prompt;
+			await expect(h.session.prompt("Successor beside unsettled owned work")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+			expect(h.session.isStreaming).toBe(false);
+		} finally {
+			release.resolve();
+			await stopping;
+			unregisterOwnedRegistration(earlier);
 		}
 	});
 

@@ -6,11 +6,13 @@ import {
 	createInlineGoalCancellationMarker,
 	createInlineGoalCancellationMarkerAtFile,
 	createPublicationGenerationMarker,
+	createStoppedHistoryFence,
 	humanCancellationPath,
 	inlineGoalCancellationPath,
 	isUltragoalRunHeld,
 	publicationGenerationPath,
 	readHumanCancellationGoalId,
+	stoppedHistoryFencePath,
 } from "./ultragoal-cancellation";
 import {
 	appendLedger,
@@ -156,6 +158,13 @@ export async function cancelUltragoalRun(
 				await createPublicationGenerationMarker(cwd, sessionId, confirmation.eventId),
 				{ cwd },
 			);
+			if (inlineGoalId) {
+				await writeJsonAtomic(
+					stoppedHistoryFencePath(cwd, sessionId),
+					await createStoppedHistoryFence(cwd, sessionId),
+					{ cwd },
+				);
+			}
 			// Dispatch owned abort at the publication commit, before the secondary marker
 			// write can fail. A failure below then reports a cleanup gap instead of
 			// leaving the foreground turn running behind a committed fence.

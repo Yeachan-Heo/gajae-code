@@ -502,8 +502,10 @@ import {
 	UNPROVEN_TOOL_LABEL,
 } from "../gjc-runtime/session-state-sidecar";
 import {
+	clearStoppedHistoryFence,
 	humanCancellationHoldsGoal,
 	inlineGoalCancellationEvidenceExists,
+	stoppedHistoryFenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
 import {
 	cancelUltragoalRun,
@@ -11419,6 +11421,9 @@ export class AgentSession {
 								this.#explicitUserSkillMessages.has(event.message),
 							);
 						}
+						if (event.message.role === "custom" && event.message.attribution === "user") {
+							await this.#clearStoppedHistoryFence();
+						}
 					} catch (error) {
 						this.#abortRunForPublicationFailure("custom message append", error);
 					}
@@ -11443,6 +11448,9 @@ export class AgentSession {
 						thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined,
 					);
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
+					if (event.message.role === "user" || event.message.role === "developer") {
+						await this.#clearStoppedHistoryFence();
+					}
 				} catch (error) {
 					canonicalAdmission?.fail(error);
 					// Typed near-limit append (#4566): the transcript hit the managed
@@ -12969,6 +12977,18 @@ export class AgentSession {
 
 	#isResumableAgentTail(): boolean {
 		return canContinuePersistedHistory(this.agent.state.messages, this.#isCleanupWarning);
+	}
+
+	async #stoppedHistoryHeld(): Promise<boolean> {
+		return stoppedHistoryFenceExists(this.sessionManager.getCwd(), this.sessionManager.getSessionId());
+	}
+
+	async #clearStoppedHistoryFence(): Promise<void> {
+		try {
+			await clearStoppedHistoryFence(this.sessionManager.getCwd(), this.sessionManager.getSessionId());
+		} catch (error) {
+			logger.warn("Failed to clear stopped-history fence", { error: String(error) });
+		}
 	}
 
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
@@ -19513,7 +19533,11 @@ export class AgentSession {
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 		// A persisted human stop survives restart; a stopped transcript tail must
 		// not resume the abandoned run on startup continuation or audit replay.
-		if ((await this.#goalSessionHeld()) || (await this.#goalContinuationHeld())) {
+		if (
+			(await this.#goalSessionHeld()) ||
+			(await this.#goalContinuationHeld()) ||
+			(await this.#stoppedHistoryHeld())
+		) {
 			throw new Error("This run is held. Confirm /goal drop --force interactively to abandon it.");
 		}
 		this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
@@ -20121,6 +20145,7 @@ export class AgentSession {
 
 	/** Allow maintenance recovery for an independently admitted post-stop turn without reopening a held goal. */
 	async #goalContinuationRecoveryHeld(): Promise<boolean> {
+		if (await this.#stoppedHistoryHeld()) return true;
 		if (this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
 			return goal !== undefined && (await this.#isGoalHeld(goal));
@@ -20329,6 +20354,9 @@ export class AgentSession {
 		const failures: unknown[] = [];
 		let abortResult: Promise<unknown> | undefined;
 		const dispatchAbort = (task: () => Promise<unknown>) => {
+			// Install the admission fence before abort can settle so a successor cannot
+			// run beside owned work while terminal settlement is still pending.
+			this.#unsettledHumanStopOwnedWork.set(sessionId, { identity, turnScope: stopTurnScope });
 			// Dispatch synchronously, but never await terminal settlement under the plan lock.
 			abortResult = task().catch(error => ({
 				turn: "uncertain",
@@ -38845,7 +38873,12 @@ export class AgentSession {
 		if (this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
 			if (goal && (await this.#isGoalHeld(goal))) return false;
-		} else if ((await this.#goalSessionHeld()) || (await this.#goalContinuationHeld())) return false;
+		} else if (
+			(await this.#goalSessionHeld()) ||
+			(await this.#goalContinuationHeld()) ||
+			(await this.#stoppedHistoryHeld())
+		)
+			return false;
 		if (!retryOwnershipUnchanged()) return false;
 
 		const messages = this.agent.state.messages;
