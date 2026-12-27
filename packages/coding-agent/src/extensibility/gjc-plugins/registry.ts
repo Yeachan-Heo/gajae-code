@@ -320,8 +320,20 @@ export interface GjcPluginRegistryReadOptions extends GjcPluginScopeOptions {
  * (GJC_DISABLE_PROJECT_PLUGINS=1) or a caller opts out of project scope. Host
  * policy takes precedence over an explicit includeProject.
  */
-export function isGjcPluginProjectScopeExcluded(options?: GjcPluginScopeOptions): boolean {
-	return process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" || isProjectScopeExcluded("project", options);
+export function captureEffectiveRegistryRead(cwd: string, options: GjcPluginRegistryReadOptions) {
+	// Pin the cache key and the subsequent registry read to the same host policy.
+	const excludeProjectScope =
+		process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" || isProjectScopeExcluded("project", options);
+	const readOptions = { ...options, excludeProjectScope };
+	return {
+		excludeProjectScope,
+		async load(): Promise<GjcPluginRegistryEntry[]> {
+			const user = await readRegistry("user", cwd, readOptions);
+			if (excludeProjectScope) return sortRegistryEntries(user.plugins);
+			const project = await readRegistry("project", cwd, readOptions);
+			return sortRegistryEntries([...user.plugins, ...project.plugins]);
+		},
+	};
 }
 
 function isProjectScopeExcluded(scope: GjcPluginScope, options: GjcPluginScopeOptions | undefined): boolean {
@@ -653,11 +665,7 @@ export async function loadEffectiveGjcPluginRegistry(
 	cwd: string,
 	options: GjcPluginRegistryReadOptions = {},
 ): Promise<GjcPluginRegistryEntry[]> {
-	const readOptions = options.migrate === undefined ? options : { ...options, migrate: options.migrate };
-	const user = await readRegistry("user", cwd, readOptions);
-	if (isGjcPluginProjectScopeExcluded(options)) return sortRegistryEntries(user.plugins);
-	const project = await readRegistry("project", cwd, readOptions);
-	return sortRegistryEntries([...user.plugins, ...project.plugins]);
+	return captureEffectiveRegistryRead(cwd, options).load();
 }
 
 export function registryEntryFingerprint(entry: GjcPluginRegistryEntry): string {

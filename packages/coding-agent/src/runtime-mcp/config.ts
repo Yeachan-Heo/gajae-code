@@ -35,7 +35,12 @@ export interface LoadMCPConfigsOptions {
 	 * are dropped before name deduplication, so they cannot shadow a user
 	 * registration, and the project `disabledServers` list is ignored. Implies
 	 * `enableProjectConfig: false`. Used for unapproved repositories under the
-	 * deny-by-default project MCP policy.
+	 * deny-by-default project MCP policy. Ignored when `configPath` is set: an
+	 * explicit config file is always loaded as given.
+	 *
+	 * Only GJC's native `.gjc` project files are skipped before reading/parsing.
+	 * Non-native providers may still discover and parse project files; their
+	 * project-level items are discarded after loading.
 	 */
 	excludeProjectScope?: boolean;
 	/** Whether to filter out Exa MCP servers (default: true) */
@@ -61,7 +66,10 @@ export interface LoadMCPConfigsOptions {
 	 * sources into `.gjc`, not implicit competing runtime authorities.
 	 */
 	nativeOnly?: boolean;
-	/** Load only this explicit MCP config file. */
+	/**
+	 * Load only this explicit MCP config file. Takes precedence over scope
+	 * discovery options such as `excludeProjectScope`.
+	 */
 	configPath?: string;
 	/** This exact file was written by the lifecycle host. Skips sensitive `${VAR}` expansion. */
 	lifecycleOrigin?: boolean;
@@ -197,6 +205,7 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 			excludeProjectScope,
 		});
 		warnings = result.warnings;
+		// Filter out project-level configs if disabled
 		servers = enableProjectConfig ? result.items : result.items.filter(server => server._source.level !== "project");
 		// The disabledServers denylist is honored from both native scopes so a
 		// name listed in either GJC config file stays out of runtime loading,
