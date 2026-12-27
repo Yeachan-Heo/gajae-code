@@ -1610,10 +1610,12 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 			if (expected) {
 				// The issued digest protects the first write. Keep the exact descriptor
 				// generation under lock for later appends without rehashing the entire prefix.
-				const next = identity(fs.fstatSync(this.#fd, { bigint: true }));
+				const terminal = fs.fstatSync(this.#fd, { bigint: true });
+				const next = identity(terminal);
 				if (next.nlink !== 1n || next.size !== expected.size + buffer.byteLength)
 					throw new Error("staged_session_identity_changed");
 				this.#expectedAppend = next;
+				this.#lastWriteStat = statFromNode(terminal);
 			}
 		});
 	}
@@ -1689,7 +1691,9 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				// Still under the lock: no serialized writer has appended since this operation, so
 				// this stat names only this process's own bytes and may become the known view.
 				try {
-					this.#lastWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+					// A staged append already pinned its terminal generation. A second
+					// observation could adopt a non-cooperating writer's later change.
+					this.#lastWriteStat ??= statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 				} catch {
 					this.#lastWriteStat = undefined;
 				}

@@ -219,7 +219,7 @@ import {
 	managedDirectoryRoot,
 	mayCleanManagedTreeStaging,
 	publicationIdentity,
-	publishManagedFileNoReplaceSync,
+	publishManagedFileNoReplace,
 	removePublishedFileExpected,
 	replaceManagedFileSync,
 	retainManagedDirectoryAuthority,
@@ -2000,6 +2000,7 @@ function scanTranscriptLinesBounded(
 }
 
 export type DefaultModelSelectionStage = {
+	readonly publicationSettled: boolean;
 	readonly entryRevision: number;
 	readonly leafRevision: number;
 	readonly headerExportRevision: number;
@@ -11658,11 +11659,15 @@ export class SessionManager {
 			);
 			this.#ownershipClaims.checkWrite("open create");
 			SessionManagerTestHooks.beforeStrictMissingCheck?.(resolvedSessionFile, this.#storage);
-			const created = store
-				? store.publishNewFileSync(name, bytes)
-				: publishManagedFileNoReplaceSync(resolvedSessionFile, bytes);
+			let created: ManagedFileSnapshot | null = null;
+			const onPublished = (identity: ManagedFileSnapshot["identity"]): void => {
+				created = { identity, bytes };
+			};
+			if (store) await store.publishNoReplace(name, bytes, onPublished);
+			else
+				await publishManagedFileNoReplace(resolvedSessionFile, bytes, undefined, undefined, "default", onPublished);
 			const published = store ? store.readExpected(name) : captureManagedFileNoFollow(resolvedSessionFile);
-			if (!published || !sameManagedTranscript(published.identity, created) || !published.bytes.equals(bytes))
+			if (!published || !managedFileSnapshotEquals(published, created))
 				throw new Error("staged_session_identity_changed");
 			if (store) this.#managedPersistExpectedIdentity = published.identity;
 			else
@@ -12488,7 +12493,7 @@ export class SessionManager {
 
 	/** Prepare a path-only branch successor without publishing it through public manager state. @internal */
 	async prepareBranchedSession(leafId: string): Promise<PreparedNewSession> {
-		this.#assertForkSourceSettled();
+		this.#assertPublicationSettled();
 		this.#assertRecoveryHydrationWritable();
 		await this.#retryPreparedNewSessionCleanups();
 		const sourceId = this.#sessionId;
@@ -12868,11 +12873,13 @@ export class SessionManager {
 		}
 	}
 
-	#assertForkSourceSettled(): void {
-		this.#assertStagedWritable();
+	#publicationSettled(): boolean {
 		const staged = this.#stagedPublication;
-		if (staged && (!staged.committed || staged.deferArtifactFinalize))
-			throw new Error("staged_session_write_refused");
+		return !staged || (staged.committed && !staged.deferArtifactFinalize && !this.#stagedAuthorityRevoked());
+	}
+
+	#assertPublicationSettled(): void {
+		if (!this.#publicationSettled()) throw new Error("staged_session_write_refused");
 	}
 
 	/**
@@ -12881,7 +12888,7 @@ export class SessionManager {
 	 * @returns { oldSessionFile, newSessionFile } or undefined if not persisting
 	 */
 	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
-		this.#assertForkSourceSettled();
+		this.#assertPublicationSettled();
 		using _rotation = this.#ownershipClaims.transition();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (!this.persist || !this.#sessionFile) return undefined;
@@ -13055,7 +13062,7 @@ export class SessionManager {
 		oldSessionFile: string,
 		newSessionFile: string,
 	): Promise<ForkArtifactPublication | undefined> {
-		this.#assertForkSourceSettled();
+		this.#assertPublicationSettled();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const sourceDir = oldSessionFile.slice(0, -6);
 		const finalDestinationDir = newSessionFile.slice(0, -6);
@@ -19217,7 +19224,10 @@ export class SessionManager {
 	): Promise<DefaultModelSelectionStage> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const sessionFile = this.#sessionFile;
-		const persistsToExistingFile = this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
+		// Do not create a replacement temporary file for a stage that cannot be promoted.
+		const publicationSettled = this.#publicationSettled();
+		const persistsToExistingFile =
+			publicationSettled && this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
 		const managedAppendExpectation =
 			persistsToExistingFile && this.#coldSidecarActive() && this.destination.kind === "managed"
 				? this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(path.basename(sessionFile))
@@ -19335,6 +19345,7 @@ export class SessionManager {
 			sessionFile,
 			entries,
 			tempPath,
+			publicationSettled,
 			persistsToExistingFile,
 			boundedCold,
 			appendEntries,
@@ -19347,9 +19358,8 @@ export class SessionManager {
 
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
 		if (
-			this.#stagedAuthorityRevoked() ||
-			(this.#stagedPublication &&
-				(!this.#stagedPublication.committed || this.#stagedPublication.deferArtifactFinalize)) ||
+			!stage.publicationSettled ||
+			!this.#publicationSettled() ||
 			stage.entryRevision !== this.#entryRevision ||
 			stage.leafRevision !== this.#leafRevision ||
 			stage.headerExportRevision !== this.#headerExportRevision ||
@@ -21403,6 +21413,7 @@ export class SessionManager {
 	}
 
 	async setSessionStarredForPicker(session: SessionInfo, starred: boolean): Promise<void> {
+		this.#assertPublicationSettled();
 		if (this.#sessionFile && canonicalizeTrustedPath(session.path) === canonicalizeTrustedPath(this.#sessionFile)) {
 			await this.#setLivePickerStar(session, starred);
 			return;
@@ -21443,6 +21454,7 @@ export class SessionManager {
 			if (this.#persistError) throw this.#persistError;
 			SessionManagerTestHooks.beforeLivePickerStarFence?.();
 			this.#withSessionPersistenceFenceSync(() => {
+				this.#assertPublicationSettled();
 				this.#assertRecoveryHydrationWritable();
 				this.#assertPickerSessionIsCurrent(session);
 				const sessionFile = this.#sessionFile!;
@@ -24917,7 +24929,7 @@ export class SessionManager {
 	 * Returns the new session file path, or undefined if not persisting.
 	 */
 	createBranchedSession(leafId: string): string | undefined {
-		this.#assertForkSourceSettled();
+		this.#assertPublicationSettled();
 		using _rotation = this.#ownershipClaims.transition();
 		this.#assertRecoveryHydrationWritable();
 		this.#ensureFullHotView();

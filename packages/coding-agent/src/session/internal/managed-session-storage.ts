@@ -2835,26 +2835,24 @@ export class ManagedSessionDescendantStore {
 			this.#assertBound();
 			return;
 		}
-		await publishManagedFileNoReplace(resolved, bytes, undefined, this.#root, this.#policy, onPublished);
+		await publishManagedFileNoReplace(
+			resolved,
+			bytes,
+			() => this.#assertBound(),
+			this.#root,
+			this.#policy,
+			onPublished,
+		);
+		this.#assertBound();
 	}
 
 	publishNoReplaceSync(relativePath: string, bytes: Uint8Array): void {
-		this.publishNewFileSync(relativePath, bytes);
-	}
-
-	/** The source descriptor identifies the created file, not its post-rename ctime. */
-	publishNewFileSync(relativePath: string, bytes: Uint8Array): ManagedFileIdentity {
 		this.#beforeMutation();
 		const resolved = this.#resolve(relativePath);
-		if (!this.#authority) {
-			const created = publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
-			this.#assertBound();
-			return created;
-		}
 		this.#assertBound();
-		const created = this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
+		if (this.#authority) this.#publishRetainedNoReplace(this.#relative(resolved), bytes);
+		else publishManagedFileOrReceiptSync(resolved, bytes, this.#root, this.#policy, this.#subtreeRoot);
 		this.#assertBound();
-		return created;
 	}
 	/**
 	 * Atomically publishes an already-written managed staging file without
@@ -4740,6 +4738,19 @@ export async function publishManagedFileNoReplace(
 			fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
 			0o600,
 		);
+		try {
+			assertOwned?.();
+			assertManagedDirectoryRoot(receiptParent);
+		} catch (error) {
+			const cleanup = nativeSessionStorage().exactUnlinkOpenFile(
+				staging,
+				handle.fd,
+				`.gjc-remove-${process.pid}-${randomUUID()}`,
+			);
+			if (!cleanup.ok && cleanup.code !== "not_found")
+				throw new AggregateError([error, cleanup], "Staging root changed and empty file cleanup failed");
+			throw error;
+		}
 		secureFileDescriptor(staging, handle.fd, "apply");
 		let offset = 0;
 		while (offset < bytes.byteLength) {

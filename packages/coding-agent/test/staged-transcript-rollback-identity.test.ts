@@ -57,6 +57,48 @@ async function replaceWithCopy(final: string) {
 	return bytes;
 }
 
+it("rejects a header changed immediately after no-replace publication", async () => {
+	const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-header-receipt-"));
+	const final = path.join(root, "final.jsonl");
+	const move = native.renameNoReplacePathAsync;
+	let survivor: string | undefined;
+	using _hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+		const result = await move(...args);
+		if (result.ok && args[1].endsWith(".jsonl")) {
+			survivor = args[1];
+			await Bun.sleep(10);
+			await chmod(survivor, 0o400);
+			await chmod(survivor, 0o600);
+		}
+		return result;
+	});
+	await expect(SessionManager.openStaged(final)).rejects.toThrow("managed_publish_identity_mismatch");
+	if (!survivor) throw new Error("Header publication was not observed");
+	expect(await readFile(survivor, "utf8")).toContain('"type":"session"');
+	await expect(stat(final)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("never adopts a foreign append after the locked writer took its terminal stat", async () => {
+	const { manager } = await candidate(false, false);
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("Missing staging path");
+	const before = await stat(file, { bigint: true });
+	const fstat = fs.fstatSync;
+	let changed = false;
+	using _hook = spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatOptions) => {
+		const observed = fstat(fd, options);
+		if (!changed && observed.ino === before.ino && observed.size > before.size) {
+			changed = true;
+			fs.appendFileSync(file, "foreign\n");
+		}
+		return observed;
+	}) as typeof fs.fstatSync);
+	manager.appendSessionInit(metadata);
+	expect(changed).toBe(true);
+	await expect(manager.discardStaged()).rejects.toThrow("Staged session cleanup failed");
+	expect(await readFile(file, "utf8")).toEndWith("foreign\n");
+});
+
 for (const change of ["replacement", "ctime"] as const) {
 	it(`checks the original staging generation inside the move worker after ${change}`, async () => {
 		const { manager, final } = await candidate(false);
@@ -237,12 +279,37 @@ for (const managed of [false, true]) {
 			});
 		}
 
+		for (const published of [false, true]) {
+			it(`blocks live picker writes before finalization (published=${published})`, async () => {
+				const { manager } = await candidate(managed);
+				if (published) await manager.commitStaged(deferred);
+				const file = manager.getSessionFile();
+				if (!file) throw new Error("Missing transcript");
+				const bytes = await readFile(file);
+				const row = {
+					path: file,
+					id: manager.getSessionId(),
+					cwd: manager.getCwd(),
+					starred: false,
+					created: new Date(),
+					modified: new Date(),
+					messageCount: 0,
+					size: bytes.length,
+					firstMessage: "",
+					allMessagesText: "",
+				};
+				await expect(manager.setSessionStarredForPicker(row, true)).rejects.toThrow("staged_session_write_refused");
+				expect(await readFile(file)).toEqual(bytes);
+			});
+		}
+
 		it("refuses pre-publication model promotion over a successor", async () => {
 			const { manager } = await candidate(managed, false);
 			const file = manager.getSessionFile();
 			if (!file) throw new Error("Missing staging path");
 			const selection = await manager.stageDefaultModelSelection("provider/model", "high");
 			try {
+				expect(selection.tempPath).toBeUndefined();
 				const bytes = await replaceWithCopy(file);
 				const successor = await stat(file, { bigint: true });
 				expect(manager.promoteDefaultModelSelection(selection).kind).toBe("not_promoted");
