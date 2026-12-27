@@ -34,6 +34,8 @@ class FakeTransport implements HarnessSessionTransport {
 	sendPromptImpl: (() => Promise<{ commandId: string; ack: boolean }>) | null = null;
 	closeImpl: ((call: number, context: HarnessSessionTransportCloseContext) => Promise<void>) | null = null;
 	unsubscribeImpl: (() => void) | null = null;
+	emitAgentEnd = false;
+	frameListeners = new Set<(frame: Record<string, unknown>) => void>();
 	async getState(): Promise<SessionStateSnapshot> {
 		if (this.getStateImpl) return this.getStateImpl();
 		return this.state;
@@ -47,14 +49,34 @@ class FakeTransport implements HarnessSessionTransport {
 			this.cursor += 1;
 			this.agentStarts.push(this.cursor);
 		}
-		return { commandId: "cmd-1", ack: this.ack };
+		const result = { commandId: "cmd-1", ack: this.ack };
+		if (this.emitAgentEnd) this.emitLifecycle("agent_end", result.commandId);
+		return result;
 	}
 	async waitForAgentStart(afterCursor: number): Promise<{ cursor: number } | null> {
 		const found = this.agentStarts.find(c => c > afterCursor);
 		return found === undefined ? null : { cursor: found };
 	}
-	onEventFrame(_listener: (frame: Record<string, unknown>) => void): () => void {
-		return () => this.unsubscribeImpl?.();
+	onEventFrame(listener: (frame: Record<string, unknown>) => void): () => void {
+		this.frameListeners.add(listener);
+		return () => {
+			this.frameListeners.delete(listener);
+			this.unsubscribeImpl?.();
+		};
+	}
+	emitLifecycle(
+		type: "agent_start" | "agent_failed" | "agent_end",
+		commandId?: string,
+		outcome?: Record<string, unknown>,
+	): void {
+		const event: Record<string, unknown> = {
+			type,
+			sessionId: SID,
+			...(commandId ? { commandId } : {}),
+			...(outcome ? { outcome } : {}),
+		};
+		const frame = { type: "event", payload: { event_type: type, event } };
+		for (const listener of [...this.frameListeners]) listener(frame);
 	}
 	async close(context?: HarnessSessionTransportCloseContext): Promise<void> {
 		this.closeCalls += 1;
@@ -132,6 +154,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 
 	it("routes operate through the owner lease-guarded event writer", async () => {
 		const transport = new FakeTransport();
+		transport.emitAgentEnd = true;
 		owner = new RuntimeOwner({
 			root,
 			sessionId: SID,
@@ -154,7 +177,6 @@ describe("RuntimeOwner (in-process integration)", () => {
 			validationCommands: [{ name: "test", command: "bun test" }],
 		});
 		const info = await owner.start();
-		await writeSessionState(root, { ...seedState(root), lifecycle: "finalizing" });
 
 		const res = (await callEndpoint(info.socketPath, {
 			verb: "operate",
@@ -777,6 +799,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 
 	it("operate terminal events and result writes preserve a concurrent retire", async () => {
 		const transport = new FakeTransport();
+		transport.emitAgentEnd = true;
 		const checkStarted = Promise.withResolvers<void>();
 		const releaseCheck = Promise.withResolvers<void>();
 		owner = new RuntimeOwner({
@@ -801,7 +824,6 @@ describe("RuntimeOwner (in-process integration)", () => {
 			},
 		});
 		const info = await owner.start();
-		await writeSessionState(root, { ...seedState(root), lifecycle: "finalizing" });
 		const operating = callEndpoint(info.socketPath, {
 			verb: "operate",
 			input: { goal: "finish", maxIterations: 1 },

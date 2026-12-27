@@ -320,6 +320,20 @@ export function sanitizePromptFailure(error: unknown): { code: string; message: 
 }
 
 /**
+ * Durable record projection of a failure cause: the bounded `code`/`message`
+ * plus the refusal marker when the failure explicitly proved the submission
+ * was never admitted.
+ */
+export function sanitizePromptFailureRecord(error: unknown): {
+	code: string;
+	message: string;
+	admitted?: false;
+} {
+	const failure = sanitizePromptFailure(error);
+	return refusalNotAdmitted(error) ? { ...failure, admitted: false } : failure;
+}
+
+/**
  * Publication/recovery projection of a failure cause: the existing bounded
  * `code`/`message` exactly as before, plus the validated optional diagnostic
  * when the cause carried one.

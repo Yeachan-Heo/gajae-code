@@ -101,6 +101,7 @@ import {
 	publishedPromptFailure,
 	rephaseFailedOutcome,
 	sanitizePromptFailure,
+	sanitizePromptFailureRecord,
 } from "../prompt-failure";
 import type { SdkPromptTerminalOutcome } from "../prompt-status";
 import { TOOL_CALL_BOUNDARY_GRACE_MS, waitForToolCallBoundary } from "../prompt-tool-boundary";
@@ -413,7 +414,7 @@ export interface SdkOnlyInvocationRecord extends InvocationCorrelation {
 	acceptedAt: number;
 	startedAt?: number;
 	terminalAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 	content?: TurnResultContent;
 	receiptState?: Exclude<ReceiptState, "absent">;
 	outcome?: unknown;
@@ -1132,7 +1133,7 @@ interface InvocationRecord extends InvocationCorrelation {
 	deadlineRecoveryPending?: boolean;
 	startedAt?: number;
 	terminalAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 	content?: TurnResultContent;
 	receiptState?: Exclude<ReceiptState, "absent">;
 	outcome?: unknown;
@@ -1520,7 +1521,7 @@ export function createInvocationReconciliation(
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				// Never re-hydrate a failure reason that could contain provider secrets
 				// into a fresh process (origin/dev sanitization preserved).
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				if (record.status === "failed") record.error = sanitizePromptFailureRecord(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
 			cleanup();
@@ -1559,7 +1560,7 @@ export function createInvocationReconciliation(
 					record.terminalAt = Date.now();
 					record.error = { code: "process_restart", message: "Reconciliation incomplete after process restart." };
 				}
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				if (record.status === "failed") record.error = sanitizePromptFailureRecord(record.error);
 				record.revision = typeof record.revision === "number" ? record.revision : ++mutationRevision;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				records.set(key(record.kind, record), canonicalizeHydratedDiagnostics({ ...record }));
@@ -1892,7 +1893,7 @@ export function createInvocationReconciliation(
 				// claimed the terminal. Enrich the settled record instead of dropping it;
 				// never resurrect (status/terminalAt untouched), and first reason wins.
 				if (frame.type === "agent_failed") {
-					const failure = sanitizePromptFailure(frame.error);
+					const failure = sanitizePromptFailureRecord(frame.error);
 					// Attribution first: a same-code late frame may fill a MISSING
 					// diagnostic on the settled terminal without touching status,
 					// terminalAt, receipt, owner or the primary classifier. A
@@ -1966,7 +1967,7 @@ export function createInvocationReconciliation(
 					turnId: correlation.turnId,
 					error: formatPromptFailureForLocalLog(frame.error),
 				});
-				const failure = sanitizePromptFailure(frame.error);
+				const failure = sanitizePromptFailureRecord(frame.error);
 				if (next.error === undefined || (next.error.code === "agent_failed" && failure.code !== "agent_failed"))
 					next.error = failure;
 			} else {
@@ -2021,7 +2022,12 @@ export function createInvocationReconciliation(
 					) as InvocationOutcome;
 					if (next.error === undefined)
 						next.error = { code: incomingOutcome.code, message: incomingOutcome.message };
-					else next.error = { code: next.error.code, message: incomingOutcome.message };
+					else
+						next.error = {
+							code: next.error.code,
+							message: incomingOutcome.message,
+							...(next.error.admitted === false ? { admitted: false as const } : {}),
+						};
 					next.status = "failed";
 				} else if (next.error !== undefined) {
 					next.outcome = canonicalFailedOutcome(
@@ -2049,7 +2055,11 @@ export function createInvocationReconciliation(
 					);
 				if ((next.outcome as SdkPromptTerminalOutcome | undefined)?.kind === "failed") {
 					const failed = next.outcome as Extract<SdkPromptTerminalOutcome, { kind: "failed" }>;
-					next.error = { code: next.error?.code ?? failed.code, message: failed.message };
+					next.error = {
+						code: next.error?.code ?? failed.code,
+						message: failed.message,
+						...(next.error?.admitted === false ? { admitted: false as const } : {}),
+					};
 				}
 				next.receiptState = reduceReceiptState(
 					next.receiptState,
@@ -2339,7 +2349,11 @@ export function createInvocationReconciliation(
 						: priorFailure !== undefined &&
 								(resolvedOutcome.code === "prompt_deadline_exceeded" ||
 									priorFailure.code !== "prompt_deadline_exceeded")
-							? { code: priorFailure.code, message: resolvedOutcome.message }
+							? {
+									code: priorFailure.code,
+									message: resolvedOutcome.message,
+									...(priorFailure.admitted === false ? { admitted: false as const } : {}),
+								}
 							: { code: resolvedOutcome.code, message: resolvedOutcome.message };
 			} else if (kind === "prompt") {
 				// Evidence-based empty predicate (exact-head review P1/P2): the same
@@ -3572,7 +3586,10 @@ function createControlSurface(
 			if (settled) return false; // Already settled and not accepted, didn't cancel
 			settled = true;
 			preflight.reject(
-				Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" }),
+				Object.assign(new Error("Prompt preflight was cancelled before execution."), {
+					code: "busy",
+					admitted: false as const,
+				}),
 			);
 			return true; // Successfully cancelled
 		};

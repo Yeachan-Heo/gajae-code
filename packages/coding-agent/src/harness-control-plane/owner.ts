@@ -255,6 +255,7 @@ export class RuntimeOwner {
 	#reconcileScheduled = false;
 	#reconcileChain: Promise<void> = Promise.resolve();
 	#admissionRetryTimer: NodeJS.Timeout | null = null;
+	#admissionReconcileActive = false;
 	#finalizationInProgress = false;
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
@@ -465,7 +466,7 @@ export class RuntimeOwner {
 	#isLegacyAmbiguousDispatchState(state: SessionState): boolean {
 		if (state.schemaVersion >= SESSION_SCHEMA_VERSION) return false;
 		if (state.pendingDispatch) return false;
-		if (!isSubmitReadyLifecycle(state.lifecycle)) return false;
+		if (!isSubmitReadyLifecycle(state.lifecycle) && state.lifecycle !== "submitted") return false;
 		return (
 			!state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER) &&
 			!state.blockers.includes(DISPATCH_TARGET_BLOCKER) &&
@@ -512,6 +513,7 @@ export class RuntimeOwner {
 			if (event) await this.#emit(event.severity, event.kind, event.evidence);
 		} catch {
 			// Keep the existing fence; a later reconnect or owner replacement can retry.
+			if (this.#admissionReconcileActive) this.#scheduleAdmissionReconcile();
 		}
 	}
 
@@ -523,6 +525,7 @@ export class RuntimeOwner {
 		const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 		if (!state) return null;
 		if (!state.pendingDispatch) {
+			this.#admissionReconcileActive = false;
 			if (!this.#isLegacyAmbiguousDispatchState(state)) return null;
 			let fenced = false;
 			await this.#withLifecycleMutation(async () => {
@@ -544,6 +547,8 @@ export class RuntimeOwner {
 		}
 		const pending = state.pendingDispatch;
 		const unresolved = async (reason: string, extra: Record<string, unknown> = {}) => {
+			this.#admissionReconcileActive = false;
+			this.#clearAdmissionRetryTimer();
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
 				current.blockers = addBlockers(current.blockers, [DISPATCH_UNKNOWN_BLOCKER]);
@@ -579,6 +584,10 @@ export class RuntimeOwner {
 		try {
 			reconciled = await this.#opts.transport.reconcilePrompt(pending.clientRef);
 		} catch (error) {
+			if (this.#admissionReconcileActive) {
+				this.#scheduleAdmissionReconcile();
+				return null;
+			}
 			return await unresolved("reconcile-query-failed", {
 				errorName: error instanceof Error ? error.name : "Error",
 			});
@@ -586,6 +595,8 @@ export class RuntimeOwner {
 		if (reconciled.status === "unsupported") return await unresolved("host-unsupported");
 		if (reconciled.status === "unknown") return await unresolved("host-outcome-unknown");
 		if (reconciled.status === "admitted" || reconciled.status === "accepted" || reconciled.status === "in_flight") {
+			this.#admissionReconcileActive = reconciled.status === "admitted";
+			if (reconciled.status !== "admitted") this.#clearAdmissionRetryTimer();
 			let changed = false;
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				const target = current.pendingDispatch;
@@ -628,6 +639,8 @@ export class RuntimeOwner {
 			};
 		}
 		if (reconciled.status === "terminal_ok") {
+			this.#admissionReconcileActive = false;
+			this.#clearAdmissionRetryTimer();
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				delete current.pendingDispatch;
 				current.blockers = removeDispatchBlockers(current.blockers);
@@ -645,6 +658,8 @@ export class RuntimeOwner {
 			};
 		}
 		if (reconciled.refusalNotAdmitted) {
+			this.#admissionReconcileActive = false;
+			this.#clearAdmissionRetryTimer();
 			await this.#persistPendingDispatch(pending.clientRef, current => {
 				delete current.pendingDispatch;
 				current.blockers = removeDispatchBlockers(current.blockers);
@@ -662,6 +677,8 @@ export class RuntimeOwner {
 				},
 			};
 		}
+		this.#admissionReconcileActive = false;
+		this.#clearAdmissionRetryTimer();
 		await this.#persistPendingDispatch(pending.clientRef, current => {
 			delete current.pendingDispatch;
 			current.blockers = addBlockers(removeDispatchBlockers(current.blockers), [PROMPT_FAILED_BLOCKER]);
@@ -766,6 +783,8 @@ export class RuntimeOwner {
 						const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
 						if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
 						delete current.pendingDispatch;
+						this.#admissionReconcileActive = false;
+						this.#clearAdmissionRetryTimer();
 						if (failedOutcome) {
 							current.blockers = addBlockers(removeDispatchBlockers(current.blockers), [PROMPT_FAILED_BLOCKER]);
 							if (!isTerminal(current.lifecycle)) current.lifecycle = "blocked";
@@ -989,11 +1008,7 @@ export class RuntimeOwner {
 				return { state, persisted: false };
 			}
 			if (state.lifecycle === "completed") return { state, persisted: lifecycle === "completed" };
-			if (
-				lifecycle === "completed" &&
-				this.#finalizationInProgress &&
-				(state.pendingDispatch || this.#recoveryFence(state) !== null)
-			) {
+			if (lifecycle === "completed" && (state.pendingDispatch || this.#recoveryFence(state) !== null)) {
 				return { state, persisted: false };
 			}
 			state.lifecycle = lifecycle;
@@ -1062,6 +1077,16 @@ export class RuntimeOwner {
 			const state = await this.#loadState();
 			const fence = this.#recoveryFence(state);
 			if (fence) return this.#response(state, { accepted: false, submitted: false, reason: fence }, false, fence);
+			if (req.verb === "operate") {
+				const lifecycleGate = submitUnavailableReason(state.lifecycle, true);
+				if (lifecycleGate)
+					return this.#response(
+						state,
+						{ accepted: false, submitted: false, reason: lifecycleGate },
+						false,
+						lifecycleGate,
+					);
+			}
 		}
 		switch (req.verb) {
 			case "ping":
@@ -1319,6 +1344,7 @@ export class RuntimeOwner {
 			transport: this.#opts.transport,
 			acceptPrompt: (transport, prompt, timeout) => this.#acceptPrompt(transport, prompt, timeout),
 			observe: () => this.#observeGit(),
+			finalizeBlocker: async () => this.#recoveryFence(await this.#loadState()),
 			finalizeChecks,
 			validationCommands: this.#validationCommands,
 			maxIterations: typeof input.maxIterations === "number" ? input.maxIterations : 5,
@@ -1438,7 +1464,8 @@ export class RuntimeOwner {
 						if (this.#finalizationInProgress) throw new DispatchGateError(FINALIZE_IN_PROGRESS_REASON);
 						const fence = this.#recoveryFence(state);
 						if (fence) throw new DispatchGateError(fence);
-						if (isTerminal(state.lifecycle)) throw new DispatchGateError(`lifecycle-terminal:${state.lifecycle}`);
+						const lifecycleGate = submitUnavailableReason(state.lifecycle, true);
+						if (lifecycleGate) throw new DispatchGateError(lifecycleGate);
 						const now = this.#nowIso();
 						state.pendingDispatch = {
 							clientRef,

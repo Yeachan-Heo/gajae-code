@@ -29,6 +29,7 @@ class DurableHostTransport implements HarnessSessionTransport {
 	capability = true;
 	startMode: "correlated" | "uncorrelated" = "correlated";
 	emitTerminalBeforeAck = false;
+	terminalOutcomeBeforeAck: Record<string, unknown> | undefined;
 	reconcileHook: ((clientRef: string) => Promise<void> | void) | null = null;
 	state: SessionStateSnapshot = { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
 	records = new Map<string, PromptReconciliationResult>();
@@ -62,8 +63,8 @@ class DurableHostTransport implements HarnessSessionTransport {
 		if (this.startMode === "correlated") {
 			this.cursor += 1;
 			this.starts.push({ cursor: this.cursor, commandId });
-			if (this.emitTerminalBeforeAck) {
-				this.emitLifecycle("agent_end", commandId);
+			if (this.emitTerminalBeforeAck || this.terminalOutcomeBeforeAck) {
+				this.emitLifecycle("agent_end", commandId, this.terminalOutcomeBeforeAck);
 				await Bun.sleep(10);
 			}
 		} else {
@@ -703,6 +704,40 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.sendCalls).toBe(0);
 	});
 
+	it("fences ambiguous legacy v1 submitted state before allowing another dispatch", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			schemaVersion: 1,
+			lifecycle: "submitted",
+		});
+		const transport = new DurableHostTransport();
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		expect(transport.sendCalls).toBe(0);
+		expect(transport.reconcileCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.blockers).toContain("dispatch-outcome-unknown");
+		const events = await readEvents(root, SID, 0);
+		expect(events.find(event => event.kind === "dispatch_reconcile_unresolved")).toMatchObject({
+			severity: "critical",
+			evidence: { reason: "legacy-dispatch-ambiguous", schemaVersion: 1 },
+		});
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "ambiguous legacy submitted retry" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "dispatch-outcome-unknown",
+		});
+		expect(transport.sendCalls).toBe(0);
+	});
+
 	it("fences ambiguous legacy v1 submit-ready state before allowing another dispatch", async () => {
 		await writeSessionState(root, {
 			...seedState(root),
@@ -809,6 +844,130 @@ describe("durable harness dispatch reconciliation", () => {
 			submitted: false,
 			reason: "prompt-failed",
 		});
+	});
+
+	it("blocks operate finalization when its prompt ends with a failed outcome", async () => {
+		const transport = new DurableHostTransport();
+		transport.terminalOutcomeBeforeAck = { kind: "failed", code: "prompt_failed", message: "provider failed" };
+		let finalizeChecksCalls = 0;
+		const finalizeChecks: FinalizeChecks = {
+			async runValidation(spec) {
+				finalizeChecksCalls += 1;
+				return { exactCommand: spec.command, cwd: ".", exitStatus: 0, pass: true };
+			},
+			async resolveCommit() {
+				finalizeChecksCalls += 1;
+				return "abc123";
+			},
+			async commitOnBranch() {
+				finalizeChecksCalls += 1;
+				return true;
+			},
+			async prOrIssue() {
+				finalizeChecksCalls += 1;
+				return { prUrl: "https://x/pr/1", issueArtifact: null };
+			},
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			finalizeChecks,
+			validationCommands: [{ name: "t", command: "true" }],
+		});
+		const info = await owner.start();
+
+		const operated = (await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "failing work", maxIterations: 2 },
+		})) as Record<string, unknown>;
+		expect(operated.ok).toBe(false);
+		expect((operated.evidence as Record<string, unknown>).operate).toMatchObject({
+			completed: false,
+			lifecycle: "blocked",
+			blockers: ["prompt-failed"],
+		});
+		expect(finalizeChecksCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.blockers).toContain("prompt-failed");
+	});
+
+	it("does not overwrite a failure fence that appears while operate finalization is running", async () => {
+		const transport = new DurableHostTransport();
+		transport.emitTerminalBeforeAck = true;
+		let injected = false;
+		const finalizeChecks: FinalizeChecks = {
+			...passingFinalizeChecks,
+			async runValidation(spec) {
+				if (!injected) {
+					injected = true;
+					const current = await readSessionState(root, SID);
+					if (current) {
+						current.lifecycle = "blocked";
+						current.blockers = [...current.blockers, "prompt-failed"];
+						await writeSessionState(root, current);
+					}
+				}
+				return { exactCommand: spec.command, cwd: ".", exitStatus: 0, pass: true };
+			},
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			finalizeChecks,
+			validationCommands: [{ name: "t", command: "true" }],
+		});
+		const info = await owner.start();
+
+		const operated = (await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "finish", maxIterations: 1 },
+		})) as Record<string, unknown>;
+		expect(injected).toBe(true);
+		expect(operated.ok).toBe(false);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("blocked");
+		expect(state?.blockers).toContain("prompt-failed");
+	});
+
+	it("continues admission polling after a transient reconciliation error", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			pendingDispatch: pendingIntent("client-ref-transient"),
+		});
+		const transport = new DurableHostTransport();
+		let queries = 0;
+		transport.reconcilePrompt = async () => {
+			queries += 1;
+			if (queries === 1) return { status: "admitted", commandId: "sdk-command-transient", turnId: "turn-transient" };
+			if (queries === 2) throw new Error("transient reconcile failure");
+			return {
+				status: "failed",
+				commandId: "sdk-command-transient",
+				turnId: "turn-transient",
+				errorCode: "busy",
+				refusalNotAdmitted: true,
+			};
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			admissionReconcileMs: 20,
+		});
+		await owner.start();
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("submitted");
+
+		await waitFor(async () => (await readSessionState(root, SID))?.pendingDispatch === undefined);
+		expect(queries).toBeGreaterThanOrEqual(3);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("observing");
+		expect(state?.blockers).toEqual([]);
 	});
 
 	it("continues reconciling an admitted preflight until definitive rejection", async () => {
@@ -937,6 +1096,38 @@ describe("durable harness dispatch reconciliation", () => {
 		})) as Record<string, unknown>;
 		expect(retry.ok).toBe(true);
 		expect(transport.sendCalls).toBe(1);
+	});
+
+	it("refuses operate dispatch after terminal reconciliation sets lifecycle finalizing", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			pendingDispatch: pendingIntent("client-ref-terminal-ok"),
+		});
+		const transport = new DurableHostTransport();
+		transport.records.set("client-ref-terminal-ok", {
+			status: "terminal_ok",
+			commandId: "sdk-command-terminal",
+			turnId: "turn-terminal",
+		});
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+		expect((await readSessionState(root, SID))?.pendingDispatch).toBeUndefined();
+
+		const operated = (await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "must not dispatch", maxIterations: 1 },
+		})) as Record<string, unknown>;
+		expect(operated.ok).toBe(false);
+		expect(operated.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "lifecycle-not-idle:finalizing",
+		});
+		expect(transport.sendCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("finalizing");
+		expect(state?.pendingDispatch).toBeUndefined();
 	});
 
 	it("clears a dispatch intent when operate receives an explicit non-admission refusal", async () => {

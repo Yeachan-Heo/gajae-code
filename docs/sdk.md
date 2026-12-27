@@ -702,8 +702,10 @@ The harness control plane requires the host capability `turn_prompt_correlation_
 `capabilities` list before dispatching a prompt. A compatible host must provide the minimum contract:
 
 - `turn.prompt` accepts `clientRef` and returns `{ accepted: true, commandId, turnId?, clientRef }`.
-  `clientRef` is the harness-chosen idempotency identity; `commandId` is host-assigned and is never
-  assumed equal to `clientRef`.
+  `clientRef` is the correlation identity for one logical prompt (`turn.result`); `turn.prompt` is
+  ordered and non-idempotent, so it is not an idempotency key. The host rejects a repeated `clientRef`
+  while the retained record still exists, and reusing the value after terminal-record eviction may
+  admit another prompt. `commandId` is host-assigned and is never assumed equal to `clientRef`.
 - Live `agent_start` (and terminal) lifecycle frames for that invocation carry the accepted
   `commandId`. An uncorrelated host-originated turn or a start frame without that exact `commandId`
   never counts as platform acceptance, including when the prompt ACK succeeded.

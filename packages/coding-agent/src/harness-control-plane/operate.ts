@@ -42,6 +42,8 @@ export interface OperateOptions {
 	acceptPrompt?: (transport: HarnessSessionTransport, prompt: string, timeoutMs: number) => Promise<AcceptanceResult>;
 	/** Bounded observation provider (scripted in tests; real = git + SDK session state). */
 	observe: () => Promise<Observation>;
+	/** Optional hard fence checked before autonomous finalization; non-null blocks with that reason. */
+	finalizeBlocker?: () => Promise<string | null> | string | null;
 	/** Real dirty-worktree preservation; injectable for tests. Defaults to git stash/diff capture. */
 	preserve?: (workspace: string) => PreserveResult;
 	finalizeChecks: FinalizeChecks;
@@ -199,6 +201,15 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		return { completed: false, lifecycle, iterations, classifications, vanishReceiptIds, blockers };
 	}
 
+	if (opts.finalizeBlocker) {
+		const finalizeBlocker = await opts.finalizeBlocker();
+		if (finalizeBlocker) {
+			lifecycle = "blocked";
+			if (!blockers.includes(finalizeBlocker)) blockers.push(finalizeBlocker);
+			await emit("critical", "operate_blocked", { blockers });
+			return { completed: false, lifecycle, iterations, classifications, vanishReceiptIds, blockers };
+		}
+	}
 	const finalize = await runFinalize({
 		root: opts.root,
 		sessionId: opts.sessionId,
