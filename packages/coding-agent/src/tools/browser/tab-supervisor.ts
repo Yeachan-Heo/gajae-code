@@ -12,6 +12,7 @@ import {
 	peekDeadTabRecovery,
 	registerDeadTabRecovery,
 } from "./dead-tab-recovery";
+import { registerBrowserTabOwnerCleanup } from "./owner-cleanup";
 import {
 	type BrowserHandle,
 	type BrowserKindTag,
@@ -1075,3 +1076,10 @@ export function initializeTabWorkerForTest(
 ): Promise<ReadyInfo> {
 	return initializeTabWorker(worker, payload, timeoutMs);
 }
+
+registerBrowserTabOwnerCleanup({
+	releaseTabsForOwner,
+	expireBrowserReleaseForOwner,
+	listTabsForGc,
+	releaseTabIfGcEligible,
+});

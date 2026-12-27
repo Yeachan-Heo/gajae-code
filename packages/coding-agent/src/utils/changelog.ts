@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { isEnoent, logger } from "@gajae-code/utils";
-import CHANGELOG_TEXT from "../../CHANGELOG.md" with { type: "text" };
+import changelogFilePath from "../../CHANGELOG.md" with { type: "file" };
 
 export interface ChangelogEntry {
 	major: number;
@@ -93,8 +94,21 @@ export async function parseChangelog(changelogPath: string): Promise<ChangelogEn
  */
 let displayChangelogEntriesCache: ChangelogEntry[] | undefined;
 
+function readEmbeddedChangelogText(): string {
+	const resource = changelogFilePath as unknown;
+	if (typeof resource === "string") {
+		try {
+			return readFileSync(resource, "utf8");
+		} catch (error) {
+			if (isEnoent(error)) return "";
+			throw error;
+		}
+	}
+	return "";
+}
+
 export function getDisplayChangelogEntries(): ChangelogEntry[] {
-	displayChangelogEntriesCache ??= parseChangelogContent(CHANGELOG_TEXT);
+	displayChangelogEntriesCache ??= parseChangelogContent(readEmbeddedChangelogText());
 	return displayChangelogEntriesCache;
 }
 

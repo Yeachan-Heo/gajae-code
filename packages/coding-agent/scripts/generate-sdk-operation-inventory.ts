@@ -29,6 +29,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal run-resource ledger domain lookup for exact consuming-run ownership; not a public SDK operation",
 	"agent_session:getTaskPool":
 		"internal session-wide task concurrency pool enforcement; not a user-facing SDK control seam",
+	"agent_session:abortInheritedSeed":
+		"internal inherited-run cancellation guard checked by the parent host when a delegated SDK run token is revoked; not a user-facing SDK control seam",
 	"agent_session:cancelPendingPreflightForTerminalAbort":
 		"internal terminal-abort bus seam, threaded via terminalAbortSeams; not a user-facing SDK control seam",
 	"agent_session:pendingToolExecutions":
@@ -51,6 +53,7 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal print-mode recoverable-patch cleanup barrier that settles owned jobs writing into captured workspace scopes; not a user-facing SDK control seam",
 	"slash_command:routing":
 		"visual/local-only autorouting settings toggle and smart-routing panel entry, not a user-facing SDK control seam",
+	"slash_command:hub": "local Agent Hub navigation only; opening a tab does not dispatch an SDK operation",
 	"slash_command:mcp":
 		"interactive exact-config MCP status and session control command; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:settings": "visual/local-only command, not a user-facing SDK control seam",
@@ -90,8 +93,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:tutorial": "visual/local-only onboarding selector, not a user-facing SDK control seam",
 	"slash_command:transcript": "visual/local-only transcript viewer, not a user-facing SDK control seam",
 	"slash_command:sessions": "visual/local-only sessions dashboard, not a user-facing SDK control seam",
-	"slash_command:modelpreset":
-		"interactive saved-profile selector; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:star":
 		"local transcript-discovery metadata command; no SDK operation counterpart or runtime/retention authority",
 	"slash_command:unstar":
@@ -533,6 +534,7 @@ const SEAM_TO_SDK: Readonly<Record<string, string>> = {
 	"agent_session:formatCompactContext": "context.get",
 	"slash_command:goal": "mode.goal.operate",
 	"slash_command:model": "model.set",
+	"slash_command:modelpreset": "model.profile.set",
 	"slash_command:effort": "thinking.set",
 	"slash_command:fast": "service_tier.set",
 	"slash_command:export": "session.export_html",

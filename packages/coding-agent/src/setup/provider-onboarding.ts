@@ -5,6 +5,7 @@ import * as path from "node:path";
 import {
 	type AuthStorage,
 	bindCredentialToOrigin,
+	type CredentialOriginTransition,
 	credentialMatchesOrigin,
 	getEnvApiKey,
 	isStoredApiKeyCredentialForProvider,
@@ -24,6 +25,8 @@ import { withFileLock } from "../config/file-lock";
 import { admitsDiscoveredEndpointTypes, fetchOpenAIModelsDiscovery } from "../config/internal/openai-models-discovery";
 import {
 	isValidProviderDisplayName,
+	type ModelOverride,
+	ModelOverrideSchema,
 	type ModelsConfig,
 	ModelsConfigSchema,
 	PROVIDER_CREDENTIAL_STORE,
@@ -46,6 +49,7 @@ interface ModelsConfigFileLike {
 interface ModelRegistryModule {
 	validateModelsConfig(config: ModelsConfig): void;
 	ModelsConfigFile: ModelsConfigFileLike;
+	resolveEffectiveAnthropicCredentialBaseUrl(modelsPath?: string): string | undefined;
 }
 
 interface ConfigValueResolverModule {
@@ -77,6 +81,15 @@ export function createRetryingModuleLoader<T>(load: () => Promise<T>): () => Pro
 const loadModelRegistryModule = createRetryingModuleLoader(
 	() => import("../config/model-registry") as Promise<ModelRegistryModule>,
 );
+
+/**
+ * Resolve the Anthropic credential import endpoint through the same lazy loader
+ * so unrelated `gjc setup <component>` flows keep model-registry out of their eager graph.
+ */
+export async function resolveAnthropicCredentialBaseUrlForSetup(modelsPath?: string): Promise<string | undefined> {
+	const { resolveEffectiveAnthropicCredentialBaseUrl } = await loadModelRegistryModule();
+	return resolveEffectiveAnthropicCredentialBaseUrl(modelsPath);
+}
 
 // Stored credential values may be `!<command>` or env-name references. The
 // runtime resolves them with this module's resolver, and setup must resolve
@@ -165,6 +178,12 @@ export interface ProviderSetupInput {
 	beforeCommit?: (current: ModelsConfig) => void | Promise<void>;
 	/** Performs the models.yml rename inside the caller's fence; see {@link ModelsConfigCommit}. */
 	commit?: ModelsConfigCommit;
+	/**
+	 * SDK setup resolves the effective prior endpoint from the locked models config (including a
+	 * registry or provider default when the replaced entry has no explicit baseUrl); the origin
+	 * transition uses that same value instead of only the replaced entry's field.
+	 */
+	resolveReplacementOriginBaseUrl?: () => string | undefined;
 }
 
 /**
@@ -224,6 +243,8 @@ type ProviderSetupCredentialStore = Pick<
 		Pick<
 			AuthStorage,
 			| "setApiKeyUnlessSignedIn"
+			| "bindUnboundCredentialsToOrigin"
+			| "beginCredentialOriginTransition"
 			| "underCredentialWriteLock"
 			| "listCredentialInventory"
 			| "snapshotBacked"
@@ -254,8 +275,14 @@ interface ProviderPreset {
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	/** Input modalities for seeded models that have no bundled reference (e.g. image-capable ids). */
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	/** Context windows for seeded models whose gateway limit differs from the bundled reference. */
+	modelContextWindow?: Readonly<Record<string, number>>;
+	/** Output-token caps for seeded models whose gateway limit differs from the bundled reference. */
+	modelMaxTokens?: Readonly<Record<string, number>>;
 	/** Fallback effort map for seeded models when live discovery is unavailable. */
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
+	/** Per-model overrides (including capability overrides) for discovered models. */
+	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
 	/**
@@ -564,6 +591,31 @@ async function resolveLiteralApiKeyForProbe(value: string): Promise<string | und
 	}
 }
 
+/**
+ * Before a provider moves to another origin, pin every legacy unbound stored credential to the
+ * origin it was already being sent to. A crash between the models.yml rename and the credential
+ * update then leaves old rows bound to the old origin, so the new endpoint cannot inherit them.
+ * Confirmations never strip or redirect a key; only rows with no binding are fixed here.
+ */
+async function beginCredentialOriginTransition(
+	store: ProviderSetupCredentialStore,
+	providerId: string,
+	baseUrl: string,
+): Promise<CredentialOriginTransition | undefined> {
+	if (store.beginCredentialOriginTransition) {
+		const transition = await store.beginCredentialOriginTransition(providerId, baseUrl);
+		try {
+			await transition.verify();
+		} catch (error) {
+			await transition.release();
+			throw error;
+		}
+		return transition;
+	}
+	if (store.bindUnboundCredentialsToOrigin) await store.bindUnboundCredentialsToOrigin(providerId, baseUrl);
+	return undefined;
+}
+
 function assertReplacementEnvResolves(providerId: string, envName: string): void {
 	if ($rotatingCredentialEnv(envName)?.trim()) return;
 	throw new Error(
@@ -586,7 +638,10 @@ function resolvePresetInput(input: ProviderSetupInput): {
 	models: readonly string[];
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelContextWindow?: Readonly<Record<string, number>>;
+	modelMaxTokens?: Readonly<Record<string, number>>;
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
+	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	api: ProviderSetupApi;
 	compat?: ProviderCompatConfig;
 	discovery?: ProviderDiscovery;
@@ -652,7 +707,10 @@ function resolvePresetInput(input: ProviderSetupInput): {
 		models: input.models && input.models.length > 0 ? input.models : (preset?.models ?? []),
 		modelApi: preset?.modelApi,
 		modelInput: preset?.modelInput,
+		modelContextWindow: preset?.modelContextWindow,
+		modelMaxTokens: preset?.modelMaxTokens,
 		modelReasoningEfforts: preset?.modelReasoningEfforts,
+		modelOverrides: preset?.modelOverrides,
 		api: preset?.api ?? input.api ?? apiForCompatibility(compatibility),
 		compat: preset?.compat,
 		discovery: preset?.discovery,
@@ -678,6 +736,44 @@ export function validateModelInput(
 		) {
 			throw new Error(
 				`Provider preset '${presetId}' declares invalid modelInput value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
+}
+
+export function validateModelContextWindow(
+	modelContextWindow: Readonly<Record<string, number>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelContextWindow) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelContextWindow)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelContextWindow for unknown model '${key}'.`);
+		}
+		if (!Number.isSafeInteger(value) || value <= 0) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelContextWindow value '${String(value)}' for model '${key}'.`,
+			);
+		}
+	}
+}
+
+export function validateModelMaxTokens(
+	modelMaxTokens: Readonly<Record<string, number>> | undefined,
+	models: readonly string[],
+	presetId: string,
+): void {
+	if (!modelMaxTokens) return;
+	const modelSet = new Set(models);
+	for (const [key, value] of Object.entries(modelMaxTokens)) {
+		if (!modelSet.has(key)) {
+			throw new Error(`Provider preset '${presetId}' declares modelMaxTokens for unknown model '${key}'.`);
+		}
+		if (!Number.isSafeInteger(value) || value <= 0) {
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelMaxTokens value '${String(value)}' for model '${key}'.`,
 			);
 		}
 	}
@@ -733,6 +829,25 @@ export function validateModelApi(
 	}
 }
 
+function validateModelOverrides(
+	modelOverrides: Readonly<Record<string, ModelOverride>> | undefined,
+	presetId: string,
+): void {
+	if (!modelOverrides) return;
+	for (const [key, value] of Object.entries(modelOverrides)) {
+		if (!key.trim()) {
+			throw new Error(`Provider preset '${presetId}' declares modelOverrides with an empty model id.`);
+		}
+		const parsed = ModelOverrideSchema.safeParse(value);
+		if (!parsed.success) {
+			const first = parsed.error.issues[0];
+			throw new Error(
+				`Provider preset '${presetId}' declares invalid modelOverrides for model '${key}': ${first?.message ?? "invalid value"}.`,
+			);
+		}
+	}
+}
+
 function validateSetupInput(input: ProviderSetupInput): {
 	providerId: string;
 	displayName?: string;
@@ -745,7 +860,10 @@ function validateSetupInput(input: ProviderSetupInput): {
 	compat?: ProviderCompatConfig;
 	modelApi?: Readonly<Record<string, ProviderSetupApi>>;
 	modelInput?: Readonly<Record<string, readonly ProviderSetupInputModality[]>>;
+	modelContextWindow?: Readonly<Record<string, number>>;
+	modelMaxTokens?: Readonly<Record<string, number>>;
 	modelReasoningEfforts?: Readonly<Record<string, ProviderSetupReasoningEffortMap>>;
+	modelOverrides?: Readonly<Record<string, ModelOverride>>;
 	discovery?: ProviderDiscovery;
 	preset?: ProviderPreset;
 } {
@@ -795,7 +913,10 @@ function validateSetupInput(input: ProviderSetupInput): {
 		throw new Error("At least one model id or model discovery is required. Use --model <id> or --discover.");
 	validateModelApi(resolved.modelApi, models, resolved.preset?.id ?? resolved.providerId);
 	validateModelInput(resolved.modelInput, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelContextWindow(resolved.modelContextWindow, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelMaxTokens(resolved.modelMaxTokens, models, resolved.preset?.id ?? resolved.providerId);
 	validateModelReasoningEfforts(resolved.modelReasoningEfforts, models, resolved.preset?.id ?? resolved.providerId);
+	validateModelOverrides(resolved.modelOverrides, resolved.preset?.id ?? resolved.providerId);
 
 	return {
 		providerId,
@@ -808,7 +929,10 @@ function validateSetupInput(input: ProviderSetupInput): {
 		api: resolved.api,
 		modelApi: resolved.modelApi,
 		modelInput: resolved.modelInput,
+		modelContextWindow: resolved.modelContextWindow,
+		modelMaxTokens: resolved.modelMaxTokens,
 		modelReasoningEfforts: resolved.modelReasoningEfforts,
+		modelOverrides: resolved.modelOverrides,
 		compat: resolved.compat,
 		discovery,
 		preset: resolved.preset,
@@ -949,23 +1073,46 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const provider = validated.providerId;
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		const carriesEnv = validated.preset !== undefined || entry.apiKeyEnv === validated.apiKey;
+		const brokerBacked = store.snapshotBacked !== false;
 		// A pasted key is not published until after rename. Even unresolved rows and
 		// sign-ins can therefore follow the provider. A broker snapshot cannot exclude a race.
+		const hasStoredCredentials =
+			Boolean(store.listCredentialInventory) &&
+			(store.listCredentialInventory?.(storageProvider).some(row => !row.disabled) ?? false);
+		const hasRuntimeCredential = Boolean(store.hasRuntimeApiKey) && (store.hasRuntimeApiKey?.(provider) ?? false);
+		const hasEnvCredential = Boolean(getEnvApiKey(storageProvider)?.trim());
+		const hasConfigCredential =
+			validated.credentialSource === "env" &&
+			(store.hasConfigApiKey?.(provider) !== false ||
+				(carriesEnv && Boolean($rotatingCredentialEnv(validated.apiKey)?.trim())));
 		if (
-			store.snapshotBacked !== false ||
+			brokerBacked ||
 			!store.underCredentialWriteLock ||
 			!store.listCredentialInventory ||
 			!store.hasRuntimeApiKey ||
-			store.hasRuntimeApiKey(provider) ||
-			store.listCredentialInventory(storageProvider).some(row => !row.disabled) ||
-			getEnvApiKey(storageProvider)?.trim() ||
-			(validated.credentialSource === "env" &&
-				(store.hasConfigApiKey?.(provider) !== false ||
-					(carriesEnv && $rotatingCredentialEnv(validated.apiKey)?.trim())))
+			hasRuntimeCredential ||
+			hasStoredCredentials ||
+			hasEnvCredential ||
+			hasConfigCredential
 		) {
-			throw new Error(
-				`Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address.`,
-			);
+			const recovery = brokerBacked
+				? `Cannot replace provider '${provider}' across origins while credentials come from a credential broker. Use a different provider id for the new address.`
+				: hasStoredCredentials && !hasRuntimeCredential && !hasEnvCredential && !hasConfigCredential
+					? `Cannot replace provider '${provider}' across origins while it may have credentials. Use a different provider id for the new address, or remove the old credentials first with \`gjc accounts logout ${provider} --all\`.`
+					: `Cannot replace provider '${provider}' across origins while credentials may come from ${[
+							hasRuntimeCredential ? "a runtime API key override" : undefined,
+							hasEnvCredential ? "the provider's environment key" : undefined,
+							hasConfigCredential ? "the provider's config key" : undefined,
+						]
+							.filter(Boolean)
+							.join(
+								", ",
+							)}. Use a different provider id for the new address, or unset/change that credential source first${
+							hasStoredCredentials
+								? `; stored credentials can be removed with \`gjc accounts logout ${provider} --all\``
+								: ""
+						}.`;
+			throw new Error(recovery);
 		}
 	};
 	// Cleanup only exists for a store-declared entry being switched to an env
@@ -1047,11 +1194,15 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 					models: validated.models.map(id => {
 						const api = validated.modelApi?.[id];
 						const modelInput = validated.modelInput?.[id];
+						const contextWindow = validated.modelContextWindow?.[id];
+						const maxTokens = validated.modelMaxTokens?.[id];
 						const reasoningEfforts = validated.modelReasoningEfforts?.[id];
 						return {
 							id,
 							...(api ? { api } : {}),
 							...(modelInput ? { input: [...modelInput] } : {}),
+							...(contextWindow ? { contextWindow } : {}),
+							...(maxTokens ? { maxTokens } : {}),
 							...(reasoningEfforts
 								? { reasoning: true, compat: { reasoningEffortMap: { ...reasoningEfforts } } }
 								: {}),
@@ -1061,6 +1212,7 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 			: {}),
 	};
 	if (validated.compat) provider.compat = validated.compat;
+	if (validated.modelOverrides) provider.modelOverrides = { ...validated.modelOverrides };
 	if (validated.discovery) provider.discovery = validated.discovery;
 	if (validated.credentialSource === "env") {
 		provider.apiKeyEnv = validated.apiKey;
@@ -1143,6 +1295,27 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 		const configExistedBeforeCommit = await Bun.file(modelsPath).exists();
 		let configCommitted = false;
 		try {
+			let originTransition: CredentialOriginTransition | undefined;
+			// The SDK may confirm a move while legacy stored rows have no origin binding. Pin
+			// them to the replaced endpoint before the rename, so a crash or a kept key cannot
+			// pair them with the new origin (#8202). CLI/wizard moves with credentials are refused
+			// by the fence below instead. A broker-backed store also holds its provider write
+			// guard across binding and the models.yml rename.
+			if (sdkFenced) {
+				const replacedBaseUrl = input.resolveReplacementOriginBaseUrl
+					? input.resolveReplacementOriginBaseUrl()
+					: replacedEntry?.baseUrl;
+				const replacedOrigin = endpointOrigin(replacedBaseUrl);
+				if (replacedOrigin !== undefined && replacedOrigin !== endpointOrigin(validated.baseUrl)) {
+					await withCredentialStore(async store => {
+						originTransition = await beginCredentialOriginTransition(
+							store,
+							validated.providerId,
+							replacedBaseUrl!,
+						);
+					});
+				}
+			}
 			const publish = async (commit?: ModelsConfigCommit): Promise<void> => {
 				await writeModelsConfig(
 					modelsPath,
@@ -1152,20 +1325,24 @@ export async function addApiCompatibleProvider(input: ProviderSetupInput): Promi
 				);
 				configCommitted = true;
 			};
-			if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
-				await withCredentialStore(async store => {
-					await publish(rename => {
-						const commit = (): void => {
-							if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
-							else assertBoundCredentials(store);
-							if (input.commit) input.commit(rename);
-							else rename();
-						};
-						if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
-						else commit();
+			try {
+				if (needsFence(replacedEntry) || (!replacedEntry && !sdkFenced)) {
+					await withCredentialStore(async store => {
+						await publish(rename => {
+							const commit = (): void => {
+								if (replacedEntry) assertNoInheritedCredential(store, replacedEntry);
+								else assertBoundCredentials(store);
+								if (input.commit) input.commit(rename);
+								else rename();
+							};
+							if (store.underCredentialWriteLock) store.underCredentialWriteLock(commit);
+							else commit();
+						});
 					});
-				});
-			} else await publish(input.commit);
+				} else await publish(input.commit);
+			} finally {
+				if (originTransition) await originTransition.release();
+			}
 			// Verify the just-written config through the loader before touching the
 			// credential authority: a disagreement rolls back cleanly with no
 			// credential change instead of stranding a committed config whose stored

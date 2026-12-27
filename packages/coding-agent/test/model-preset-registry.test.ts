@@ -1139,6 +1139,32 @@ describe("signed model preset registry", () => {
 		expect(accepted.profiles.has("registry-only")).toBe(true);
 	});
 
+	test("keeps official Astra audio with older signed presets but honors explicit input overrides", async () => {
+		const data = await fixture();
+		const id = "gpt-6.3-astra";
+		const preset = registryPreset(id);
+		const snapshot = signedRegistry(
+			data.privateKey,
+			1,
+			[],
+			[
+				{ ...preset, provider: "openai-codex", api: "openai-codex-responses", input: ["text", "image"] },
+				{ ...preset, provider: "openai", api: "openai-responses", input: ["text", "image", "audio"] },
+			],
+		);
+		await expect(accept(data, snapshot)).resolves.toMatchObject({ status: "updated" });
+		const file = path.join(data.agentDir, "models.yml");
+		await Bun.write(file, `providers:\n  openai:\n    modelOverrides:\n      ${id}:\n        input: [text, image]\n`);
+		const authStorage = await AuthStorage.create(path.join(data.agentDir, "auth.db"));
+		try {
+			const registry = data.run(() => new ModelRegistry(authStorage, file, undefined, { automaticRefresh: false }));
+			expect(registry.find("openai-codex", id)?.input).toEqual(["text", "image", "audio"]);
+			expect(registry.find("openai", id)?.input).toEqual(["text", "image"]);
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	test("preserves explicit OAuth shaping when registry metadata overlays an existing model", async () => {
 		const data = await fixture();
 		await expect(
