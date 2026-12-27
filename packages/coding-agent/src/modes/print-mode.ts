@@ -21,7 +21,12 @@ import {
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
-import { type AssistantMessage, type ImageContent, isContextOverflow } from "@gajae-code/ai/core";
+import {
+	type AssistantMessage,
+	type ImageContent,
+	isContextOverflow,
+	type VideoReferenceContent,
+} from "@gajae-code/ai/core";
 import { isKnownSinkPeerClosedError, logger, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { loadSlashCommands } from "../extensibility/slash-commands";
@@ -31,6 +36,7 @@ import { ManagedAppendIdentityMismatchError } from "../session/internal/managed-
 import { PromptPreflightCancelledError } from "../session/internal/prompt-ingress-refusal";
 import { isSilentAbort } from "../session/messages";
 import { operatorErrorMessage } from "../session/operator-error-message";
+import { omitPrivateMediaData } from "../session/private-media";
 import { resolveProviderSafetyStopHint } from "../session/provider-safety-stop-hint";
 import {
 	captureRecoverablePatchBaseline,
@@ -48,6 +54,7 @@ import {
 import { getSessionMessageEntryId } from "../session/session-manager";
 import { executeLocalHeadlessBuiltinSlashCommand } from "../slash-commands/builtin-registry";
 import { extractLeadingCdCwd } from "../tools/bash";
+import type { AudioFileReference } from "../utils/audio";
 import { initializeExtensions } from "./runtime-init";
 
 /**
@@ -62,6 +69,10 @@ export interface PrintModeOptions {
 	initialMessage?: string;
 	/** Images to attach to the initial message */
 	initialImages?: ImageContent[];
+	/** Video references to attach to the initial message */
+	initialVideos?: VideoReferenceContent[];
+	/** Audio references to attach to the initial message */
+	initialAudios?: AudioFileReference[];
 	/**
 	 * When true, a terminal assistant error/abort leaves process exit status
 	 * untouched so the caller can run its own finalization and status handling.
@@ -1037,7 +1048,7 @@ function isFilesystemToolTarget(value: string): boolean {
  * Sends prompts to the agent and outputs the result.
  */
 export async function runPrintMode(session: AgentSession, options: PrintModeOptions): Promise<void> {
-	const { mode, messages = [], initialMessage, initialImages } = options;
+	const { mode, messages = [], initialMessage, initialImages, initialVideos, initialAudios } = options;
 	// Capture the operator's destination provenance before any workspace activity.
 	const recoverableDestination = captureRecoveryDestination();
 	const stdout = createPrintStdoutOwner();
@@ -1222,10 +1233,15 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				) {
 					jsonFailureObserved = true;
 				}
-				stdout.write(`${JSON.stringify(event)}\n`);
+				stdout.write(`${JSON.stringify(event, omitPrivateMediaData)}\n`);
 			});
 		}
-		const submitInput = async (text: string, images?: ImageContent[]): Promise<void> => {
+		const submitInput = async (
+			text: string,
+			images?: ImageContent[],
+			videoReferences?: VideoReferenceContent[],
+			audioAttachments?: AudioFileReference[],
+		): Promise<void> => {
 			if (text.startsWith("/")) {
 				const command = await executeLocalHeadlessBuiltinSlashCommand(text, {
 					session,
@@ -1256,13 +1272,20 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 			// user changes never leak into a recovered patch (#8688). A committed cwd
 			// move enters a new workspace, so that scope gets its own baseline.
 			trackRecoverableBaseline();
-			await session.prompt(text, { ...(images ? { images } : {}), holdAwaitedJobs: true });
+			await session.prompt(text, {
+				...(images ? { images } : {}),
+				...(videoReferences ? { videoReferences } : {}),
+				...(audioAttachments ? { audioAttachments } : {}),
+				holdAwaitedJobs: true,
+			});
 		};
 
 		// Send the initial input and remaining inputs, dispatching only commands
 		// explicitly authorized for trusted local headless mode.
 		if (initialMessage !== undefined) {
-			await logger.time("print:prompt:initial", () => submitInput(initialMessage, initialImages));
+			await logger.time("print:prompt:initial", () =>
+				submitInput(initialMessage, initialImages, initialVideos, initialAudios),
+			);
 		}
 		for (const message of messages) {
 			await logger.time("print:prompt:next", () => submitInput(message));

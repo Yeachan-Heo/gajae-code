@@ -4,6 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
+import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
 
 let nativeLifecycleBindings: typeof import("@gajae-code/natives") | undefined;
 
@@ -88,7 +89,7 @@ import {
 } from "../../session/task-artifact-owner-retirement";
 import { spawnDetachedChild } from "../../utils/detached-spawn";
 import type { SessionLifecycleMcpServer } from "../acp/mcp";
-import { SdkClient, SdkClientError } from "../client/client";
+import { isTypedConnectionFailureCode, SdkClient, SdkClientError } from "../client/client";
 import { BROKER_RUNTIME_CLOSE_CAPABILITY_FIELD } from "../host/control/runtime-gate";
 import { SESSION_PREPARED_EVENT } from "../host/host";
 import {
@@ -726,6 +727,8 @@ export interface SessionLifecycleTranscriptIdentity {
  */
 export type SessionLifecycleReadiness = "immediate" | "deferred";
 export interface SessionLifecycleLaunchRequestBase {
+	/** Private binding and pre-discovery policy only; no credentials or tool list. */
+	inheritedContext?: InheritedLaunchBinding;
 	operation: "session.create" | "session.fork" | "session.resume";
 	sessionId: string;
 	cwd: string;
@@ -918,6 +921,14 @@ export function readSessionLifecycleLaunchRequest(
 	if ("body" in parsed && parsed.body !== undefined)
 		throw new Error("Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const request = parsed as Partial<SessionLifecycleLaunchRequest>;
+	if (
+		request.inheritedContext !== undefined &&
+		(!isInheritedLaunchBinding(request.inheritedContext) ||
+			request.inheritedContext.childId !== request.sessionId ||
+			request.operation !== "session.create" ||
+			typeof request.modelId !== "string")
+	)
+		throw new Error("Lifecycle inherited context binding is invalid.");
 	if (
 		(request.operation !== "session.create" &&
 			request.operation !== "session.fork" &&
@@ -1921,10 +1932,45 @@ export type SpawnChildHostLaunch = {
 	terminationStartDeadlineAt: number;
 };
 
+const hostedChildEnvironment = new Set([
+	"PATH",
+	"PATHEXT",
+	"COMSPEC",
+	"HOME",
+	// Windows native tilde expansion reads the profile selector, not HOME.
+	"USERPROFILE",
+	"HOMEPATH",
+	"TMPDIR",
+	"TMP",
+	"TEMP",
+	"SYSTEMROOT",
+	"WINDIR",
+	"LANG",
+	"LC_ALL",
+	"TERM",
+]);
+
+function allowHostedChildVariable(name: string): boolean {
+	const key = name.toUpperCase();
+	return (
+		hostedChildEnvironment.has(process.platform === "win32" ? key : name) ||
+		key === "LOCALAPPDATA" ||
+		key === "PROGRAMFILES" ||
+		key === "PROGRAMFILES(X86)"
+	);
+}
+
+/** Windows names ignore case, but a copied environment keeps the spelling it was set with. */
+function hasRestriction(env: Record<string, string | undefined>, name: string): boolean {
+	if (process.platform !== "win32") return env[name] === "1";
+	return Object.entries(env).some(([key, value]) => value === "1" && key.toUpperCase() === name);
+}
+
 export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
 		cwd: string;
+		inheritedContext?: Omit<InheritedLaunchBinding, "childId">;
 		modelId?: string;
 		modelPreset?: string;
 		childId?: string;
@@ -1939,6 +1985,7 @@ export function prepareSpawnChildHostLaunch(
 	const deadlines = deriveLifecycleDeadlines(input.receivedAt ?? Date.now(), DEFAULT_READINESS_TIMEOUT_MS);
 	const request: SessionLifecycleLaunchRequest = {
 		operation: "session.create",
+		...(input.inheritedContext ? { inheritedContext: { ...input.inheritedContext, childId } } : {}),
 		sessionId: childId,
 		cwd,
 		stateRoot,
@@ -1952,7 +1999,10 @@ export function prepareSpawnChildHostLaunch(
 	const inherited = sessionHostInheritedEnv(broker, cmd);
 	const inheritedEnv = Object.fromEntries(
 		Object.entries(inherited).filter(
-			(entry): entry is [string, string] => entry[0] !== "GJC_MASTER_CAPABILITY" && typeof entry[1] === "string",
+			(entry): entry is [string, string] =>
+				entry[0] !== "GJC_MASTER_CAPABILITY" &&
+				typeof entry[1] === "string" &&
+				(!input.inheritedContext || allowHostedChildVariable(entry[0])),
 		),
 	);
 	return {
@@ -1962,6 +2012,19 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
+			// Forward only restrictions from the filtered broker environment, never ambient opt-ins.
+			...(input.inheritedContext
+				? {
+						GJC_NOTIFY: "off",
+						GJC_NOTIFICATIONS: "0",
+						...(hasRestriction(inherited, "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN")
+							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
+							: {}),
+						...(hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
+							? { GJC_DISABLE_PROJECT_PLUGINS: "1" }
+							: {}),
+					}
+				: {}),
 			GJC_AGENT_DIR: broker.settings.agentDir,
 			GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 			GJC_SESSION_ID: childId,
@@ -7306,7 +7369,8 @@ async function revalidateCloseGeneration(
 function isTransportFailure(error: unknown): error is SdkClientError {
 	return (
 		error instanceof SdkClientError &&
-		["unavailable", "timeout", "connection_closed", "reconnect_exhausted"].includes(error.code)
+		(["unavailable", "timeout", "connection_closed", "reconnect_exhausted"].includes(error.code) ||
+			isTypedConnectionFailureCode(error.code))
 	);
 }
 
@@ -7345,8 +7409,7 @@ async function releaseIdleHost(
 		});
 	const check = (current: IndexedSession | undefined): BrokerResponse | undefined => {
 		if (
-			!current ||
-			!current.live ||
+			!current?.live ||
 			current.terminal ||
 			current.terminalUncertain ||
 			current.ephemeral ||

@@ -30,7 +30,9 @@ const HOOK_MARKER = "ISOLATION_CONTEXT_HOOK_MARKER";
 const MENTION_MARKER = "ISOLATION_MENTION_FILE_MARKER";
 const PLAN_MARKER = "isolation-parent-plan.md";
 const PRIMARY_SUMMARY = "PRIMARY_COMPACTION_SUMMARY";
-const FALLBACK_SUMMARY = "FALLBACK_COMPACTION_SUMMARY";
+const FALLBACK_HISTORY_SUMMARY = "FALLBACK_HISTORY_COMPACTION_SUMMARY";
+const FALLBACK_PREFIX_SUMMARY = "FALLBACK_PREFIX_COMPACTION_SUMMARY";
+const TURN_PREFIX_MARKER = "This is reminder 1 of 3.";
 const REMOTE_SUMMARY = "REMOTE_COMPACTION_SUMMARY";
 const WORKFLOW_SKILLS = ["deep-interview", "ralplan", "autoresearch", "ultragoal"];
 const VERDICT = {
@@ -97,11 +99,14 @@ async function runChild(
 	});
 	const assignment = renderPremiseAuditAssignment(bundle, bundleHash, focus);
 	const provider = "critic-isolation-fixture";
+	let fallbackSummaryCalls = 0;
 	const fallback = forcedCompaction
 		? createMockModel({
 				provider: "critic-isolation-fallback",
 				id: "fallback-model",
-				handler: { content: [FALLBACK_SUMMARY] },
+				handler: () => ({
+					content: [fallbackSummaryCalls++ === 0 ? FALLBACK_HISTORY_SUMMARY : FALLBACK_PREFIX_SUMMARY],
+				}),
 			})
 		: undefined;
 	const settings = Settings.isolated({
@@ -115,8 +120,8 @@ async function runChild(
 		...(fallback
 			? {
 					"compaction.enabled": false,
-					// Keep a short suffix of the current turn.
-					"compaction.keepRecentTokens": 64,
+					// Cut at the last assistant response, independently of the yield reminder's length.
+					"compaction.keepRecentTokens": 1,
 					"retry.enabled": false,
 					modelRoles: { default: `${fallback.provider}/${fallback.id}` },
 				}
@@ -324,10 +329,19 @@ describe("critic provider prompt isolation", () => {
 
 	it("does not dispatch to a fallback model when forced compaction fails on the pinned critic model", async () => {
 		const { primaryCalls, fallbackCalls } = await runChild(true, false, { pinned: true, failPrimary: true });
-		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([false, false, true, false]);
-		expect(fallbackCalls).toHaveLength(0);
+		// History and the split turn prefix are separate maintenance requests.
+		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([
+			false,
+			false,
+			true,
+			true,
+			false,
+		]);
 		expect(JSON.stringify(primaryCalls[2].context.messages)).toContain("Verify the export");
-		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain("Verify the export");
+		expect(JSON.stringify(primaryCalls[3].context.messages)).not.toContain("Verify the export");
+		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain(TURN_PREFIX_MARKER);
+		expect(fallbackCalls).toHaveLength(0);
+		expect(JSON.stringify(primaryCalls[4].context.messages)).toContain("Verify the export");
 	}, 30_000);
 
 	it("keeps forced compaction local for a pinned critic even with a remote endpoint configured", async () => {
@@ -366,8 +380,23 @@ describe("critic provider prompt isolation", () => {
 
 	it("falls back to the configured role model when forced compaction fails without a pin", async () => {
 		const { primaryCalls, fallbackCalls } = await runChild(true, false, { pinned: false, failPrimary: true });
-		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([false, false, true, false]);
-		expect(fallbackCalls.map(call => call.options?.maintenanceCall === true)).toEqual([true]);
-		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain(FALLBACK_SUMMARY);
+		// History and the split turn prefix are separate maintenance requests.
+		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([
+			false,
+			false,
+			true,
+			true,
+			false,
+		]);
+		expect(JSON.stringify(primaryCalls[2].context.messages)).toContain("Verify the export");
+		expect(JSON.stringify(primaryCalls[3].context.messages)).not.toContain("Verify the export");
+		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain(TURN_PREFIX_MARKER);
+		expect(fallbackCalls.map(call => call.options?.maintenanceCall === true)).toEqual([true, true]);
+		expect(JSON.stringify(fallbackCalls[0].context.messages)).toContain("Verify the export");
+		expect(JSON.stringify(fallbackCalls[1].context.messages)).not.toContain("Verify the export");
+		expect(JSON.stringify(fallbackCalls[1].context.messages)).toContain(TURN_PREFIX_MARKER);
+		const finalContext = JSON.stringify(primaryCalls[4].context.messages);
+		expect(finalContext).toContain(FALLBACK_HISTORY_SUMMARY);
+		expect(finalContext).toContain(FALLBACK_PREFIX_SUMMARY);
 	}, 30_000);
 });

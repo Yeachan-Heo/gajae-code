@@ -246,6 +246,7 @@ export type ResolvedOpenAICompat = Required<
 		| "supportsResponsesSessionAffinity"
 		| "supportsServiceTier"
 		| "supportsUltrafastTier"
+		| "supportsVideoRead"
 		| "reservedToolNames"
 	>
 > & {

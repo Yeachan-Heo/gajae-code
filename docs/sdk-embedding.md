@@ -7,6 +7,15 @@ Use it when you want direct access to agent state, event streaming, tool wiring,
 
 For process-isolated control, use a managed SDK-core adapter backed by `SessionRouter`; raw endpoint discovery and direct WebSocket clients are not public integration surfaces.
 
+## Local host utilities
+
+Import these helpers from `@gajae-code/coding-agent/sdk`:
+
+- `getEmbeddedAvailableModels(session)` filters the current local catalog by the session's credential pins. It does not refresh providers or change the selection.
+- `validateEmbeddedConfigPatch(patch)` returns path-specific validation issues without writing settings. Validation does not authorize a write.
+- `operatorErrorMessage(error, fallback)` formats local operator guidance. It is not a credential redactor; mask sensitive values before displaying or logging the result.
+- `registerEmbeddedProcessCleanup(name, cleanup)` registers a synchronous or asynchronous callback with the process-wide shutdown handler. Ordinary process exit does not wait for returned promises. Use a unique name and call the returned function to unregister. This is not a replacement for session disposal.
+
 ## Installation
 
 ```bash
@@ -121,6 +130,38 @@ cannot be overtaken. A caller that holds an active YAML lease cannot flush that 
 gets `Cannot flush Settings for busy atomic YAML file`; `flush()` resolves after a failed
 background save while `flushOrThrow()` rejects.
 
+### Project-isolated settings scope
+
+`skipProjectSettings: true` is a `SettingsOptions` flag.
+`Settings.loadForScope({ cwd, agentDir, skipProjectSettings: true })` loads the
+global profile (`config.yml`, agent DB initialization and agent-directory legacy
+migrations) but skips project-scope discovery and both the config-root and
+project workflow migrations. `settings.skipsProjectSettings` reports the scope,
+and `snapshot()`, `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` preserve it.
+
+```ts
+const settings = await Settings.loadForScope({
+  cwd,
+  agentDir,
+  skipProjectSettings: true,
+});
+await settings.close();
+```
+
+- Project settings discovery and project workflow migrations are skipped.
+  The selected agent profile is still read and its legacy settings may be migrated.
+- Config-root workflow migration is skipped because its collision check inspects
+  `<cwd>/.gjc/settings.json`; a config-root source that collides with the
+  workspace is left untouched.
+- `skipProjectSettings: true` rejects before opening the agent database or
+  reading either profile when `agentDir` resolves to `<cwd>/.gjc`, the project
+  settings directory. `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` enforce the
+  same boundary for their target `cwd`. The check compares resolved paths
+  without filesystem access. Callers must supply a distinct agent profile:
+  symlinks and case aliases can still point to the same physical files.
+- Omitting `skipProjectSettings` keeps normal project discovery and migration,
+  including when `agentDir` resolves to the project settings directory.
+
 ### Required vs optional inputs
 
 Typically you must provide only what you want to control:
@@ -230,6 +271,15 @@ Construct an interaction service for one session ID, admit a renderer with
 reportRuntimeError, onShutdown })` to initialize extension/function-hook context
 and emit `session_start`; it is not a repeatable UI setter.
 
+Pass `drainStartupOnDispose: true` to `initializeExtensions` to keep extension
+modules and the model registry alive until startup handlers settle, even when
+an event times out. This does not extend the public disposal deadline. Browser
+tabs and leases may be reclaimed at that deadline. If `session.dispose()` raises
+`SessionDisposalIncompleteError`, wait for `session.awaitDisposeCompletion()`
+before releasing resources the session borrowed from the host.
+The drain itself has no time limit: later cleanup does not start until every
+startup handler settles, so handlers must not wait forever.
+
 `subscribe()` and `snapshot()` expose bounded detached pending requests. Replies
 require matching session, connection and request IDs. Reconnect rotates responder
 authority while retaining pending requests. Unsupported terminal/dialog callbacks
@@ -278,6 +328,12 @@ publication of a later successful hook replacement. `isBashRunning` stays true
 until the actual hook/execution promise settles. Hooks are not forcibly stopped,
 their side effects are not undone, and hook errors still propagate after an abort;
 a cancellation request is not proof that extension work was cleaned up.
+
+## Project inventory and transcript forks
+
+`listEmbeddedProjectSessions({ cwd, agentDir, directory })` returns two independent read-only inventories. It rejects an empty `agentDir` or `directory` before listing either inventory; `agentDir` is never treated as an implicit default-profile alias. `managed` uses the project's resume picker policy, including project sessions. `local` lists the explicitly supplied session directory; callers must scope this directory themselves. Listing does not claim a writer or recover a session. Results can contain raw transcript text (including `firstMessage` and `allMessagesText`); redact it before display or logging.
+
+`forkEmbeddedSession({ file, cwd, directory })` copies the complete captured transcript, including inactive branches, to a new session. Use `{ file, cwd, managed: true, agentDir }` for a managed destination. The source is read without claiming it. The destination uses the caller's `owner.surface` or the current process surface. The caller must close the returned `SessionManager` or transfer it to a session that owns its lifetime. A failed capture rejects before destination setup. Destination setup, malformed schema, oversized input, and source identity revalidation failures before publication leave no destination transcript and are reported as ordinary retryable errors rather than `EmbeddedForkOutcomeUnknownError`. Even invalid entries can trigger managed scope setup or permission repair. In the same managed scope, a repair that changes the captured source identity invalidates the capture. `EmbeddedForkOutcomeUnknownError` means publication started and cannot be ruled out (including when a source identity check fails during or after publication): reconcile the destination files before retrying. `forkEmbeddedSession` uses `forkFromCaptured`'s default `shadow` session-memory mode, which skips the bounded fork path; transcripts above the 128 MiB eager hydration limit are rejected as `oversized` even though capture accepts larger transcripts. An empty inventory alone is not proof of absence, because reads can fail. The SDK does not roll back published evidence or automatically retry. A successful fork follows the session manager's normal terminal behavior, including a best-effort update of the `--continue` breadcrumb when a terminal ID exists.
 
 ## Session manager behavior (persistent vs in-memory)
 
@@ -344,7 +400,12 @@ try {
 
 - `owner: { surface }` names this process to others while it holds the session `createAgentSession` creates (default `sdk`). For a supplied manager, pass the same `{ surface }` as the factory's last argument; `{ surface }` is the only supported form of that argument.
 - `probeSessionOwners` never takes a claim and never creates files. A held session it reports as `self: true` is one this process holds; opening it again shares that claim.
+- `sessionOwnerHolderPhrase(error.holder)` names the holder for display, for example `the Gajae Code app (pid 4242)`; a malformed or unknown holder reads as `another gjc process`.
+- **Continue here** takes a session from a broker-launched host between turns. `resolveSessionOwnership({ surface })` names the caller's surface (or `"exempt"` for a manager that never claims). `checkSessionHandover(error, agentDir, options?)` returns `{ error, target }`: `error` is `undefined` when a wait or recheck finds the session free or held by this process, and `target` is present when the holder is a live broker-launched host the caller can close. `handOverSession(error, agentDir, ownership)` closes a discovered host between turns and then attempts to claim the session for the caller, returning `{ kind: "closed", claim }` or `{ kind: "refused", message }`; a host running a turn refuses with `SESSION_HANDOVER_BUSY_MESSAGE`. `closed` does not prove a host exited: the session may already have been free. `claim` can be absent on fail-open, under `"exempt"` or `off`, or when `observe` or a relaxed live mode permits proceeding despite a conflict or failed check. These modes do not prevent closing a discovered host. If present, the caller keeps `claim` until an open or switch under the same ownership takes its own claim, and releases it with `claim?.release()` in a `finally` on success, failure or cancellation.
+- Under `enforce`, a claim that cannot lock (Windows, a filesystem without locks, a stalled lock) fails open and raises one notice per process (once per install on an unsupported platform such as Windows). Without a registered sink it goes to stderr, so an embedding whose stderr nobody reads registers `setSessionOwnershipNoticeSink(message => …)` before its first session opens and shows the message itself; `observe` and `off` stay quiet. The sink is best-effort and non-blocking: the notice is delivered once without waiting for the sink, and a synchronous exception or a returned promise rejection is neither propagated nor logged, so existing `void` callbacks (including `async` functions) remain compatible. A session's own notices (a turn that runs without a claim, an automatic compaction that did not run) arrive as `notice` events on `subscribe`.
 - Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
+
+For a failed transcript write, `isTranscriptBusy(error)` identifies contention before the write, and `findSessionOwnershipError(error)` returns the `SessionOwnershipError` when the owners directory failed a check. Show the ownership error's `operatorMessage` and let the user retry after resolving the cause. These helpers follow wrappers that only re-raise a refusal. Do not treat a failed rollback, an aggregate of failures, or an uncertain write as permission to repeat the write.
 
 **A process that serves several sessions** (an application with one endpoint per session) must not be closed for one of them:
 - Initialize the session's extensions with an `onSessionClose` handler (`InitializeExtensionsOptions`) to answer a broker `session.close` of the session in place. Throw an error with `code: "busy"` to refuse an `ifIdle` close; otherwise resolve, and dispose the session once the SDK calls `onShutdown`. Only that session's endpoint registration carries the broker-private close marker, and it carries no process identity, so no broker, of any version, can verify the process to signal it. The broker closes such a session only through its endpoint, never signals the process, and answers `close_refused` when the owner cannot take the close.
@@ -675,8 +736,11 @@ Residuals (known, not handled by these controls):
   rename refuses the move, and a key committed after it is indistinguishable
   from one deliberately saved for the new address, so it is used there.
 - On a broker another client's write is not ordered with the commit; there every
-  origin change needs confirmation instead. Closing that would need credentials
-  bound to an origin, which these controls do not have.
+  origin change needs confirmation first. Confirmed endpoint moves bind legacy
+  unbound credentials to the prior origin and hold a broker-side provider
+  credential-write guard through the `models.yml` commit, so concurrent
+  originless uploads cannot land between binding and publication. A broker that
+  lacks the origin-binding routes is refused with an upgrade-required error.
 - On `custom.add` and a keyed `preset.add` such a key is replaced by the new
   key; on a keyless `preset.add` it outranks the preset's environment reference.
 - An add writes `models.yml` before storing its key (#8202, above).
@@ -824,11 +888,36 @@ input; it does not execute a local command handler.
 
 Both methods accept `onPreflightAcceptCommit?: () => void | Promise<void>`.
 The SDK awaits this callback before admitting the input. A rejected callback
-prevents admission and releases only that invocation's image reservation.
-Cancellation and controller ownership are rechecked after an awaited callback.
-Use this fence to persist an embedder-owned delivery record before execution
-can begin, not as proof that execution or transcript persistence has happened:
-subsequent cancellation or ingress checks can still prevent a run.
+prevents admission, skips `onRunAccepted` and the requested response run, and
+releases only that invocation's image reservation. Pre-prompt maintenance can
+already have run, including a provider call and transcript entry for compaction. Cancellation and controller ownership are
+rechecked after an awaited callback. Use this fence to persist an
+embedder-owned delivery record before execution can begin, not as proof that
+execution or transcript persistence has happened: subsequent cancellation or
+ingress checks can still prevent a run.
+
+Direct `prompt` also accepts `onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>`.
+It fires only after a run is accepted — after `onPreflightAcceptCommit` resolves
+and before `agent_start` and the response provider request — and may fire again for replacement
+handles of that same logical run. Errors from `onRunAccepted` are contained by
+`AgentSession` and do not fail the prompt.
+
+For a prompt edit, `reviseSession(session, input, runtime)` forwards these two
+callbacks from the host-owned `runtime`, never from request input. If a competing
+turn lands while the commit callback is pending, the revision refuses the edit
+without rolling back that turn. Selecting an existing answer starts no run and
+invokes neither callback.
+
+`getEmbeddedPromptRevision(session, entryId)` reads the prompt's zero-based
+`index`, sibling `count`, and optional `previous` and `next` entry IDs without
+moving the session. Only answered branches are navigation targets. An unanswered
+prompt at the current leaf can show navigation to earlier answers, but it is not
+a target from another prompt. The helper returns `undefined` for a single choice,
+a missing prompt, or a transitioning or disposed session. On an active cold
+transcript, branches that cannot use bounded cold activation are omitted,
+including branches that would require eager hydration; selecting one directly
+returns `invalid_input` without changing the leaf. Re-read it after a
+branch change; the result is display metadata, not permission to select a branch.
 
 Retain the original text and attachment payload independently of redacted
 presentation DTOs until a correlated outcome is known. `removed` and its

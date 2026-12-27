@@ -5,7 +5,7 @@
  * `InternalUrlRouter.instance()`. Handlers are stateless; per-session and
  * shared state lives in `./state.ts`.
  */
-import { getActiveWorkspaceConfinement } from "../tools/path-utils";
+import { getActiveWorkspaceConfinement } from "../tools/workspace-confine-context";
 import { AgentProtocolHandler } from "./agent-protocol";
 import { ArtifactProtocolHandler } from "./artifact-protocol";
 import { EmbeddedProtocolHandler } from "./embedded-protocol";
