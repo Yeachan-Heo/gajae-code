@@ -1400,6 +1400,62 @@ describe("TUI bottom-pinned layout", () => {
 				}
 			});
 
+			it.each([
+				0, 1,
+			])("admits anchored transcript rows once after working rows collapse into leading padding (%i inserted)", async inserted => {
+				const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+				const tui = new TUI(term);
+				const rows = Array.from({ length: 9 + inserted }, (_, index) => `transcript-${index}`);
+				const transcript = new MutableLinesComponent(rows.slice(0, 3));
+				const chatContainer = new Container();
+				chatContainer.addChild(transcript);
+				const working = new MutableLinesComponent(
+					Array.from({ length: inserted ? 12 : 5 }, (_, index) => `working-${index}`),
+				);
+				const status = new LinesComponent(["status"]);
+				tui.addChild(chatContainer);
+				tui.addChild(working);
+				tui.addChild(status);
+				tui.setViewportAnchorComponent(chatContainer);
+				tui.setBottomPinnedComponent(status);
+				const identity = "session:anchored-padding-growth";
+				tui.setViewportOutputSource({ identity, revision: 0n });
+				const nativeRows = () =>
+					term
+						.getScrollBuffer()
+						.slice(0, -term.rows)
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("transcript-"));
+
+				try {
+					tui.start();
+					await term.waitForRender();
+					expect(nativeRows()).toEqual(rows.slice(0, 3));
+
+					working.setLines([]);
+					if (inserted) {
+						transcript.setLines(rows.slice(0, 4));
+						tui.setViewportOutputSource({ identity, revision: 1n });
+					}
+					tui.requestRender();
+					await term.waitForRender();
+					expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+						...Array<string>(2 - inserted).fill(""),
+						...rows.slice(0, 3 + inserted),
+						"status",
+					]);
+
+					transcript.setLines(rows);
+					tui.setViewportOutputSource({ identity, revision: 2n });
+					tui.requestRender();
+					await term.waitForRender();
+					expect(nativeRows()).toEqual(rows.slice(0, 4 + inserted));
+					expect(term.getViewport().map(line => line.trimEnd())).toEqual([...rows.slice(4 + inserted), "status"]);
+				} finally {
+					tui.stop();
+				}
+			});
+
 			it("recomputes frontier spacer geometry after layout growth", async () => {
 				const term = new VirtualTerminal(40, 6, { isProcessTerminal });
 				const tui = new TUI(term, undefined, { widthSettleMs: 0 });

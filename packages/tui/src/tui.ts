@@ -7465,13 +7465,14 @@ export class TUI extends Container {
 				// The stranded contraction repaints an already-committed tail into the live
 				// viewport. Keep native admission at the pre-contraction committed prefix so
 				// later appends repaint this tail in place until new output scrolls past it.
-				const committedTop = Math.min(sourceTranscriptLineCount, this.#nativeScrollbackViewportTop);
+				// The admission boundary is logical. Leading padding belongs only to the painted frame.
 				const previousTranscriptEnd = Math.min(previousTranscriptLineCount, contractionPreviousLines.length);
 				const nextTranscriptEnd = Math.min(sourceTranscriptLineCount, newLines.length);
+				const committedTop = Math.min(nextTranscriptEnd - leading, this.#nativeScrollbackViewportTop);
 				let commonTranscriptSuffix = 0;
 				while (
-					commonTranscriptSuffix < previousTranscriptEnd &&
-					commonTranscriptSuffix < nextTranscriptEnd &&
+					commonTranscriptSuffix < previousTranscriptEnd - previousLeading &&
+					commonTranscriptSuffix < nextTranscriptEnd - leading &&
 					contractionPreviousLines[previousTranscriptEnd - 1 - commonTranscriptSuffix] ===
 						newLines[nextTranscriptEnd - 1 - commonTranscriptSuffix]
 				) {
@@ -7485,7 +7486,7 @@ export class TUI extends Container {
 				let admissionTop = committedTop;
 				if (commonTranscriptSuffix === 0) {
 					for (let index = 0; index < committedTop; index += 1) {
-						if (contractionPreviousLines[index] !== newLines[index]) {
+						if (contractionPreviousLines[previousLeading + index] !== newLines[leading + index]) {
 							admissionTop = index;
 							break;
 						}
