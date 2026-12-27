@@ -4702,6 +4702,16 @@ fn replace_managed(
 }
 
 #[cfg(target_os = "linux")]
+fn verify_control_name(root: &File, name: &CString, authorized: &File) -> Result<(), &'static str> {
+	let named = statat(root, name)?;
+	let opened = authorized.metadata().map_err(|_| "io_error")?;
+	if named.st_dev != opened.dev() || named.st_ino != opened.ino() {
+		return Err("identity_mismatch");
+	}
+	Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn replace_managed_inner(
 	mode: ReplacementMode,
 	root: &File,
@@ -4736,8 +4746,14 @@ fn replace_managed_inner(
 	let authorized = open_existing(root, relative_path, false)?;
 	// A control record fits in 44 bytes. Lock before staging so unsupported locks
 	// and stale waiters leave no in-flight candidate for a live publisher.
-	if atomic && (is_nfs(&authorized)? || !lock_managed_transcript(&authorized)?) {
-		return Err("atomic_unavailable");
+	if atomic {
+		if is_nfs(&authorized)? || !lock_managed_transcript(&authorized)? {
+			return Err("atomic_unavailable");
+		}
+		// Exchange preserves the displaced inode at a recovery name. Its link
+		// count and even its ctime can still match the waiting writer's FD.
+		let leaf = CString::new(relative_path).map_err(|_| "invalid_path")?;
+		verify_control_name(root, &leaf, &authorized)?;
 	}
 	let predecessor_matches = || {
 		mode.matches(
@@ -5944,11 +5960,26 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(1));
 		}
 		assert!(managed_transcript_lock_contention(&path) > before);
-		let winner = temporary.0.join("winner");
+		let directory = temporary.root();
+		let live = CString::new("counter").expect("leaf");
+		let winner = CString::new("winner").expect("candidate");
 		write_reaper_file(&temporary.0, "winner", b"0003", 0o600);
-		fs::rename(winner, &path).expect("commit competing generation");
+		exchange_managed_replacement(
+			&directory,
+			&winner,
+			&directory,
+			&live,
+			ReplacementMode::AtomicControl,
+			|| (),
+		)
+		.expect("commit competing generation");
+		// The predecessor still has one link. No saved timestamp is involved in this
+		// check.
+		assert_eq!(holder.metadata().expect("predecessor").nlink(), 1);
+		assert_eq!(verify_control_name(&directory, &live, &holder), Err("identity_mismatch"));
+		verify_control_name(&directory, &winner, &holder).expect("displaced predecessor");
 		drop(holder);
-		assert_eq!(waiter.join().expect("waiter").err(), Some("hard_link"));
+		assert_eq!(waiter.join().expect("waiter").err(), Some("identity_mismatch"));
 		assert_eq!(fs::read(&path).expect("winner"), b"0003");
 		assert_eq!(
 			fs::read_dir(temporary.0.join(".gjc-recovery"))
