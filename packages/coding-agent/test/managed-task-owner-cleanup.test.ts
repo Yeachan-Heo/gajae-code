@@ -36,6 +36,7 @@ import {
 	newSessionRootStore,
 	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
+import { restoreManagedTaskArtifactOwner } from "../src/session/task-artifact-owner";
 import {
 	OWNER_DIRECTORY,
 	OWNER_MANIFEST,
@@ -257,7 +258,9 @@ function installWindowsOwnerHooks(): void {
 	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = windowsDirectoryIdentity;
 }
 
-async function serialRenumberedFixture(mode: "missing" | "prepared" | "legacy"): Promise<Fixture> {
+async function serialRenumberedFixture(
+	mode: "missing" | "prepared" | "legacy",
+): Promise<Fixture & { readonly oldLocator: TaskArtifactOwnerLocator }> {
 	installWindowsOwnerHooks();
 	const fixture = makeFixture();
 	const liveDev = BigInt(fixture.locator.directoryDev);
@@ -331,7 +334,7 @@ async function serialRenumberedFixture(mode: "missing" | "prepared" | "legacy"):
 		await Bun.write(recordPath, `${JSON.stringify(record)}\n`);
 		fs.chmodSync(recordPath, 0o600);
 	}
-	return fixture;
+	return { ...fixture, oldLocator };
 }
 
 describe("managed task-artifact owner cleanup", () => {
@@ -352,6 +355,33 @@ describe("managed task-artifact owner cleanup", () => {
 			expect(receipt.taskArtifactOwnerLocator.directoryDev).toBe(fixture.locator.directoryDev);
 			expect(receipt.taskArtifactOwnerDeletionEvidence.locator.directoryDev).toBe(fixture.locator.directoryDev);
 		}
+	});
+
+	it("keeps an evidence-covered owner manifest intact when restoring before retirement resumes", async () => {
+		const fixture = await serialRenumberedFixture("prepared");
+		const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);
+		const manifestBefore = await Bun.file(manifestPath).bytes();
+		const manifestStatBefore = fs.lstatSync(manifestPath, { bigint: true });
+		const owner = restoreManagedTaskArtifactOwner(
+			taskArtifactOwnerStorageContextForScope(fixture.scope),
+			fixture.sessionId,
+			fixture.oldLocator,
+		);
+		try {
+			expect(owner.locator.directoryDev).toBe(fixture.locator.directoryDev);
+			const manifestStatAfter = fs.lstatSync(manifestPath, { bigint: true });
+			expect(await Bun.file(manifestPath).bytes()).toEqual(manifestBefore);
+			expect(manifestStatAfter.ino).toBe(manifestStatBefore.ino);
+			expect(manifestStatAfter.mtimeNs).toBe(manifestStatBefore.mtimeNs);
+		} finally {
+			owner.manager.getManagedStore()?.close();
+		}
+		const result = await deleteManagedSessionCandidate(
+			fixture.scope,
+			candidateFor(fixture.scope, fixture.transcriptPath),
+		);
+		if (result.kind === "error") throw new Error(JSON.stringify(result));
+		expect(result.kind).not.toBe("error");
 	});
 
 	it("refuses a legacy Windows receipt without volume provenance across a serial renumber", async () => {

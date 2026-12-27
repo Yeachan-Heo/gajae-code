@@ -3419,7 +3419,7 @@ export class ManagedSessionDescendantStore {
 		}
 		if (!named.isFile() || named.isSymbolicLink()) throw new Error("source_changed");
 		const expected = {
-			dev: canonicalFileId(named.dev),
+			dev: canonicalDeviceId(named.dev),
 			ino: canonicalFileId(named.ino),
 			nlink: named.nlink,
 			size: Number(named.size),

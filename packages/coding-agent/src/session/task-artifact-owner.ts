@@ -9,8 +9,7 @@ import {
 	type OwnerManifest,
 	openOwnerStore,
 	openOwnerStoreWithLocator,
-	readOwnerManifest,
-	reconcileOwnerLocator,
+	reconcileOwnerLocatorManifest,
 } from "./internal/task-artifact-owner-access";
 import type { NativeDirectoryTreeSnapshot } from "./session-storage";
 import {
@@ -194,8 +193,9 @@ export async function ensureManagedTaskArtifactOwner(
 				}
 
 				if (existingDirectory) {
-					const restoredLocator = reconcileOwnerLocator(context, rootStore, ownerId);
-					const manifest: OwnerManifest = readOwnerManifest(rootStore, restoredLocator);
+					const restored = reconcileOwnerLocatorManifest(context, rootStore, ownerId);
+					const restoredLocator = restored.locator;
+					const manifest: OwnerManifest = restored.manifest;
 					if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
 					const restoredStore = openOwnerStore(context, rootStore, restoredLocator, sessionId);
 					result = taskArtifactOwnerFromStore(restoredLocator, restoredStore);

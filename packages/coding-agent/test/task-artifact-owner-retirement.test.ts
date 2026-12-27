@@ -209,9 +209,8 @@ describe("task artifact owner native retirement", () => {
 	it("reconciles quarantined descendants with naming provenance after a Windows serial rebind", async () => {
 		const fixture = await makeOwnerFixture();
 		fs.mkdirSync(path.join(fixture.ownerPath, "outer", "inner"), { recursive: true, mode: 0o700 });
-		fs.writeFileSync(path.join(fixture.ownerPath, "outer", "inner", "nested.bin"), "nested payload", {
-			mode: 0o600,
-		});
+		await Bun.write(path.join(fixture.ownerPath, "outer", "inner", "nested.bin"), "nested payload");
+		fs.chmodSync(path.join(fixture.ownerPath, "outer", "inner", "nested.bin"), 0o600);
 		const currentEvidence = captureTaskArtifactOwnerDeletionEvidence(
 			fixture.context,
 			fixture.sessionId,
