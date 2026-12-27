@@ -403,29 +403,39 @@ describe("owner frame -> observability", () => {
 		}
 	});
 
-	it("keeps an admitted end when the next preflight throws", async () => {
-		await writeSessionState(root, { ...seed(root), promptCommandId: "previous" });
-		const transport = new FrameTransport();
-		transport.getState = async () => {
-			transport.emit({ type: "agent_end", commandId: "previous" });
-			throw new Error("preflight failed");
-		};
-		owner = finishingOwner(transport);
-		const info = await owner.start();
-		const input = { goal: "finish", maxIterations: 0 };
-		expect(await callEndpoint(info.socketPath, { verb: "operate", input })).toMatchObject({
-			ok: false,
-			error: "preflight failed",
+	for (const preflight of ["throws", "returns idle"]) {
+		it(`keeps an admitted end when the next preflight ${preflight}`, async () => {
+			await writeSessionState(root, { ...seed(root), promptCommandId: "previous" });
+			const transport = new FrameTransport();
+			transport.getState = async () => {
+				transport.emit({ type: "agent_end", commandId: "previous" });
+				if (preflight === "throws") throw new Error("preflight failed");
+				return { isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 };
+			};
+			let sends = 0;
+			transport.sendPrompt = async () => {
+				sends++;
+				return { commandId: "new", ack: true };
+			};
+			owner = finishingOwner(transport);
+			const info = await owner.start();
+			const input = { goal: "finish", maxIterations: 0 };
+			expect(await callEndpoint(info.socketPath, { verb: "operate", input })).toMatchObject({
+				ok: false,
+				error: preflight === "throws" ? "preflight failed" : "lifecycle-not-idle:finalizing",
+			});
+			expect(sends).toBe(0);
+			await owner.stop();
+			expect((await readEvents(root, SID, 0)).filter(event => event.kind === "rpc_agent_completed")).toHaveLength(1);
+			const restarted = new FrameTransport();
+			restarted.sendPrompt = async () => {
+				throw new Error("unexpected submission");
+			};
+			owner = finishingOwner(restarted);
+			const next = await owner.start();
+			expect(await callEndpoint(next.socketPath, { verb: "operate", input })).toMatchObject({ ok: true });
 		});
-		await owner.stop();
-		const restarted = new FrameTransport();
-		restarted.sendPrompt = async () => {
-			throw new Error("unexpected submission");
-		};
-		owner = finishingOwner(restarted);
-		const next = await owner.start();
-		expect(await callEndpoint(next.socketPath, { verb: "operate", input })).toMatchObject({ ok: true });
-	});
+	}
 
 	it("latches a failed binding of an early terminal", async () => {
 		const transport = new FrameTransport();
@@ -608,45 +618,51 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});
 
-	it("stops operate when a completed turn cannot append its terminal evidence", async () => {
-		const transport = new FrameTransport();
-		transport.sendPrompt = async () => {
-			transport.emit({ type: "agent_start", commandId: "c" });
-			transport.emit({ type: "agent_end", commandId: "c" });
-			return { commandId: "c", ack: true };
-		};
-		transport.waitForAgentStart = async () => ({ cursor: 1 });
-		owner = new RuntimeOwner({
-			root,
-			sessionId: SID,
-			transport,
-			framePersistence: {
-				async appendEvent(_dir, _sessionId, event) {
-					if (event.kind === "rpc_agent_completed") throw new Error("terminal append failed");
+	for (const failureKind of ["rpc_agent_end_pending", "rpc_agent_completed"]) {
+		it(`stops operate when a completed turn cannot append ${failureKind}`, async () => {
+			const transport = new FrameTransport();
+			transport.sendPrompt = async () => {
+				transport.emit({ type: "agent_start", commandId: "c" });
+				transport.emit({ type: "agent_end", commandId: "c" });
+				return { commandId: "c", ack: true };
+			};
+			transport.waitForAgentStart = async () => ({ cursor: 1 });
+			owner = new RuntimeOwner({
+				root,
+				sessionId: SID,
+				transport,
+				framePersistence: {
+					async appendEvent(dir, sessionId, event) {
+						if (event.kind === failureKind) throw new Error("terminal append failed");
+						await storage.appendEvent(dir, sessionId, event);
+					},
 				},
-			},
-		});
-		const info = await owner.start();
-		const result = await callEndpoint(info.socketPath, { verb: "operate", input: { goal: "quick" } });
-		expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
-		expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("operate_finalized");
-		await expect(owner.stop()).rejects.toThrow("terminal append failed");
-		expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
-		const restarted = new FrameTransport();
-		owner = finishingOwner(restarted);
-		const next = await owner.start();
-		// An unrelated terminal on the replacement owner cannot repair the missing event.
-		restarted.emit({ type: "agent_end" });
-		for (const maxIterations of [0, 1]) {
-			const retry = await callEndpoint(next.socketPath, {
-				verb: "operate",
-				input: { goal: "quick", maxIterations },
 			});
-			expect(retry).toMatchObject({ ok: false, error: "frame-persistence-failed" });
-		}
-		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
-		expect((await readEvents(root, SID, 0)).map(event => event.kind)).toContain("rpc_agent_completed");
-	});
+			const info = await owner.start();
+			const result = await callEndpoint(info.socketPath, { verb: "operate", input: { goal: "quick" } });
+			expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+			expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("operate_finalized");
+			await expect(owner.stop()).rejects.toThrow("terminal append failed");
+			expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+			const restarted = new FrameTransport();
+			restarted.sendPrompt = async () => {
+				throw new Error("unexpected submission");
+			};
+			owner = finishingOwner(restarted);
+			const next = await owner.start();
+			// An unrelated terminal on the replacement owner cannot repair the missing event.
+			restarted.emit({ type: "agent_end" });
+			for (const maxIterations of [0, 1]) {
+				const retry = await callEndpoint(next.socketPath, {
+					verb: "operate",
+					input: { goal: "quick", maxIterations },
+				});
+				expect(retry).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+			}
+			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+			expect((await readEvents(root, SID, 0)).map(event => event.kind)).toContain("rpc_agent_completed");
+		});
+	}
 
 	it("latches append failure as blocking observation evidence and rejects shutdown", async () => {
 		const transport = new FrameTransport();

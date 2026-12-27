@@ -53,6 +53,7 @@ export async function singleFlightAccept(
 	transport: HarnessSessionTransport,
 	prompt: string,
 	timeoutMs: number,
+	beforeDispatch?: () => void,
 ): Promise<AcceptanceResult> {
 	const busy = accepting.has(transport);
 	if (!busy) accepting.add(transport);
@@ -69,6 +70,8 @@ export async function singleFlightAccept(
 				preSubmitState: pre,
 			};
 		}
+		// Recheck after the asynchronous idle snapshot, without yielding before send.
+		beforeDispatch?.();
 		const { commandId, ack } = await transport.sendPrompt(prompt);
 		if (!ack) {
 			return {

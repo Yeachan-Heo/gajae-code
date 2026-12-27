@@ -346,11 +346,15 @@ export class RuntimeOwner {
 		}
 	}
 
-	#enqueueFrame(write: () => Promise<void>): void {
+	#enqueueFrame(write: () => Promise<void>, kind: "frame" | "admission" = "frame"): void {
 		this.#framePump = this.#framePump
 			.then(async () => {
-				if (this.#framePumpFailure !== null) return;
-				await this.#flushCoalesced();
+				// Even if an earlier append failed, persist the admission fence:
+				// restart must neither resend the turn nor infer a missing terminal.
+				if (kind === "frame") {
+					if (this.#framePumpFailure !== null) return;
+					await this.#flushCoalesced();
+				}
 				await write();
 			})
 			.catch(error => {
@@ -372,9 +376,13 @@ export class RuntimeOwner {
 		try {
 			// A prior turn may have finished while operate_started was being recorded.
 			await this.#drainOperateFrames();
-			const { lifecycle } = await this.#loadState();
+			const { lifecycle, promptCommandId } = await this.#loadState();
 			if (isTerminal(lifecycle) || lifecycle === "finalizing") throw new Error(`lifecycle-not-idle:${lifecycle}`);
-			result = await singleFlightAccept(transport, prompt, timeout);
+			result = await singleFlightAccept(transport, prompt, timeout, () => {
+				if (promptCommandId && ends.has(promptCommandId)) throw new Error("lifecycle-not-idle:finalizing");
+				if (this.#framePumpFailure !== null)
+					throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
+			});
 			return result;
 		} finally {
 			this.#pendingEnds = undefined;
@@ -393,7 +401,7 @@ export class RuntimeOwner {
 				});
 				const end = commandId && ends.get(commandId);
 				if (end && end.cursor > (result?.agentStartCursor ?? -1)) await this.#emitMapped(end.mapped, commandId);
-			});
+			}, "admission");
 			await this.#drainOperateFrames();
 		}
 	}
@@ -412,7 +420,7 @@ export class RuntimeOwner {
 				await this.#framePersistence.writeSessionState(this.#opts.root, state);
 				return true;
 			});
-			if (!applicable) return;
+			if (!applicable || this.#framePumpFailure !== null) return;
 		}
 		await this.#emit(
 			mapped.severity,
