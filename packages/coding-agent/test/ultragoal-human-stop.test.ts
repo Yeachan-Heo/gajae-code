@@ -1485,6 +1485,37 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");
 	});
 
+	test("force drop still aborts the local turn after a delayed hosted-abort rejection", async () => {
+		const h = await harness();
+		const prompt = h.session.prompt("Execute despite delayed host failure");
+		await h.started.promise;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		h.session.registerHumanGoalStopAbort(async () => {
+			entered.resolve();
+			await release.promise;
+			throw new Error("host unavailable");
+		});
+		const dropping = h.drop();
+		try {
+			await entered.promise;
+			for (let attempt = 0; attempt < 100 && h.session.getGoalModeState() !== undefined; attempt++) {
+				await Bun.sleep(5);
+			}
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			release.resolve();
+			await dropping;
+			expect(h.errors).toEqual([]);
+			await prompt;
+			expect(h.session.isStreaming).toBe(false);
+			expect(h.session.activePromptHandle).toBeUndefined();
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			expect((await getUltragoalStatus(h.root.path(), h.manager.getSessionId())).status).toBe("held");
+		} finally {
+			release.resolve();
+		}
+	});
+
 	test("force drop fallback stays bound to the original turn after a successor starts", async () => {
 		const h = await harness();
 		const prompt = h.session.prompt("Execute before hosted settlement");

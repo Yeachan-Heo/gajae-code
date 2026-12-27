@@ -20182,8 +20182,10 @@ export class AgentSession {
 			} catch {
 				// SDK hosting can be unavailable and notifications absent. The durable
 				// fence is already committed, so the session-local terminal abort must
-				// still be attempted instead of leaving the live turn running.
-				if (!current() || generation !== this.#promptGeneration)
+				// still be attempted instead of leaving the live turn running. The goal
+				// may already be dropped while this hosted abort rejected; bind the fallback
+				// to the captured session and prompt generation instead of `current()`.
+				if (activeTurnChanged())
 					return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
 				return finishLocally();
 			}
