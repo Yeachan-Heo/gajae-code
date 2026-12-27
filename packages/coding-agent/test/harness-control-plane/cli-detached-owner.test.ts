@@ -81,7 +81,9 @@ async function startSdkFixture(): Promise<void> {
 						}),
 					);
 					for (const type of ["agent_start", "tool_execution_start", "agent_end"])
-						ws.send(JSON.stringify({ type: "event", payload: { type } }));
+						setTimeout(() => {
+							if (ws.readyState === 1) ws.send(JSON.stringify({ type: "event", payload: { type } }));
+						}, 10);
 				}
 			},
 		},
