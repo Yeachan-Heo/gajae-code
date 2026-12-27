@@ -1,4 +1,4 @@
-import type { AgentTelemetryConfig, AgentTool } from "@gajae-code/agent-core";
+import type { AgentMessage, AgentTelemetryConfig, AgentTool } from "@gajae-code/agent-core";
 import type { Model, ServiceTier, ToolChoice } from "@gajae-code/ai/core";
 import { logger } from "@gajae-code/utils";
 import type { AsyncJobManager, FoldReason } from "../async";
@@ -13,6 +13,7 @@ import type { LocalProtocolOptions } from "../internal-urls/local-protocol";
 import type { WorkflowGateEmitter } from "../modes/shared/agent-wire/workflow-gate-broker";
 import type { PlanModeState } from "../plan-mode/state";
 import type { AgentRegistry } from "../registry/agent-registry";
+import type { SubsessionService } from "../sdk/subsession-service";
 import type {
 	captureMonitorNotificationDestination,
 	ForkContextSeed,
@@ -58,6 +59,7 @@ export type { FindToolDetails, FindToolInput } from "./find";
 export type { ReadToolDetails, ReadToolInput } from "./read";
 export type { SearchToolDetails, SearchToolInput } from "./search";
 export { TOOL_CATALOG } from "./tool-catalog.generated";
+export type { VideoReadToolDetails, VideoReadToolInput } from "./video-read";
 export type { WriteToolDetails, WriteToolInput } from "./write";
 
 /** Tool type (AgentTool from pi-ai) */
@@ -120,6 +122,8 @@ export interface AskAnswerRequest {
 	timeoutMs?: number;
 	/** Number of trailing synthetic transition entries (Other/clarification) appended by the ask tool. */
 	transitionCount?: number;
+	/** Human-blocked workflow ask: only an attended human reply may settle it. */
+	humanBlocked?: boolean;
 }
 
 export type AskRemoteInteraction =
@@ -218,6 +222,8 @@ export interface NestedToolScope {
 }
 
 export interface ToolSession {
+	/** Only installed by interactive parent bootstrap. Resolve again on every call across transitions. */
+	getSubsessions?: () => Omit<SubsessionService, "dispose"> | undefined;
 	/** Effective session-owned and inherited task role selectors. */
 	getAgentModelOverrides?: () => Record<string, ModelSelectorValue>;
 	/** Whether a role selector is explicitly owned by this session. */
@@ -378,7 +384,9 @@ export interface ToolSession {
 	strictToolNames?: boolean;
 	/** Get artifacts directory for artifact:// URLs */
 	getArtifactsDir?: () => string | null;
-	/** Additional artifacts directories explicitly authorized for this session's tree (parent/child/sibling reads). Derived only from the explicitly adopted/shared `ArtifactManager`; never enumerates unrelated live sessions. */
+	/** Sole artifact:// root authorized by an open read-only snapshot. */
+	getSnapshotArtifactsDir?: () => string | null;
+	/** Additional roots explicitly authorized for this session's tree. Managed artifact:// reads use the adopted manager for bytes; other roots only detect ambiguity. Never enumerate unrelated live sessions. */
 	getAuthorizedArtifactsDirs?: () => readonly string[];
 	/** Get the ArtifactManager backing this session (shared across parent + subagents). */
 	getArtifactManager?: () => ArtifactManager | null;
@@ -404,6 +412,13 @@ export interface ToolSession {
 	model?: Model;
 	/** Get the current session model string, regardless of how it was chosen */
 	getActiveModelString?: () => string | undefined;
+	/**
+	 * Conversation messages used to resolve attached videos and charge inline
+	 * media budget. Empty outside permitted video sessions.
+	 */
+	getVideoMessages?: () => readonly AgentMessage[];
+	/** Official Codex Astra uses a local frames-only function instead of a native tool. */
+	useCodexVideoFrames?: () => boolean;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;
 	/** Model registry for passing to subagents (avoids re-discovery) */

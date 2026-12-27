@@ -577,6 +577,40 @@ const PROJECT_LAYER_DENIED_SETTINGS = new Set<SettingPath>([
 	// Operator extension disable list. A project file must not clear or replace it.
 	"disabledExtensions",
 ]);
+/**
+ * Web search providers that execute a host process instead of only making an HTTP
+ * request. A project layer must not select them as the primary provider or add
+ * them to the fallback list; only the user's global config can opt in.
+ */
+const PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS = new Set(["webrouter"]);
+
+function stripProjectDeniedWebSearchProviders(project: RawSettings): void {
+	const providers = rawSettingsRecord(project.providers);
+	if (
+		providers &&
+		typeof providers.webSearch === "string" &&
+		PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(providers.webSearch)
+	) {
+		delete providers.webSearch;
+	}
+	const webSearch = rawSettingsRecord(project.web_search);
+	if (!webSearch) return;
+	if (typeof webSearch.provider === "string" && PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(webSearch.provider)) {
+		delete webSearch.provider;
+	}
+	if (Array.isArray(webSearch.fallback)) {
+		const remaining = webSearch.fallback.filter(
+			value => typeof value !== "string" || !PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(value),
+		);
+		if (remaining.length === 0) delete webSearch.fallback;
+		else webSearch.fallback = remaining;
+	} else if (
+		typeof webSearch.fallback === "string" &&
+		PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(webSearch.fallback)
+	) {
+		delete webSearch.fallback;
+	}
+}
 /** Global values the project layer must not erase: global-only, project-denied and credential-selection paths. */
 const PROJECT_PROTECTED_SETTING_SEGMENTS: readonly string[][] = [
 	...GLOBAL_ONLY_SETTINGS,
@@ -7412,6 +7446,7 @@ export class Settings implements NotificationSettingsReader {
 		for (const settingPath of PROJECT_LAYER_DENIED_SETTINGS) {
 			deleteByPath(project, settingPath.split("."));
 		}
+		stripProjectDeniedWebSearchProviders(project);
 		const merged = this.#deepMerge(this.#deepMerge({}, global), project);
 		restoreProtectedGlobalValues(merged, global, PROJECT_PROTECTED_SETTING_SEGMENTS);
 		const result = this.#deepMerge(merged, overrides);

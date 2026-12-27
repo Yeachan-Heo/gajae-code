@@ -10,7 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createInterface } from "node:readline/promises";
-import type { ImageContent } from "@gajae-code/ai/core";
+import type { ImageContent, VideoReferenceContent } from "@gajae-code/ai/core";
 import {
 	$pickenv,
 	getAgentDbPath,
@@ -121,7 +121,7 @@ import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
-import { setPrimaryControlSurface } from "./session/primary-control-surface";
+import { markInteractiveParent, setPrimaryControlSurface } from "./session/primary-control-surface";
 import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import {
 	isConfinementSupported,
@@ -294,6 +294,7 @@ export function resolveAcpStartupOptions(
 	parsed: Pick<
 		Args,
 		| "allowHome"
+		| "allowPersistedChildren"
 		| "apiKey"
 		| "appendSystemPrompt"
 		| "credential"
@@ -337,6 +338,7 @@ export function resolveAcpStartupOptions(
 ): AcpStartupOptions {
 	const unsupported = [
 		...(parsed.allowHome ? ["--allow-home"] : []),
+		...(parsed.allowPersistedChildren ? ["--allow-persisted-children"] : []),
 		...(parsed.default ? ["--default"] : []),
 		...(parsed.apiKey ? ["--api-key"] : []),
 		...(parsed.appendSystemPrompt ? ["--append-system-prompt"] : []),
@@ -1349,7 +1351,11 @@ export async function runInteractiveMode(
 	resumeAction?: "continue-tail" | "open-idle",
 	startDeferredMcpConfig?: CreateAgentSessionResult["startDeferredMcpConfig"],
 	startDeferredModelProfiles?: DeferredModelProfileStartup,
-	options?: { stopAfterFirstPaint?: boolean; openModelSelectorWithFallback?: string },
+	options?: {
+		stopAfterFirstPaint?: boolean;
+		openModelSelectorWithFallback?: string;
+		initialVideos?: VideoReferenceContent[];
+	},
 ): Promise<void> {
 	const mode = createInteractiveMode
 		? createInteractiveMode({
@@ -1482,6 +1488,7 @@ export async function runInteractiveMode(
 
 	let deferredInitialMessage: string | undefined;
 	let deferredInitialImages: ImageContent[] | undefined;
+	let deferredInitialVideos: VideoReferenceContent[] | undefined;
 	const deferredInitialMessages: string[] = [];
 
 	// A startup turn enforce refused goes the way a typed one does (`submitInteractiveInput`).
@@ -1509,10 +1516,14 @@ export async function runInteractiveMode(
 				// Model selector was opened but hasn't completed yet. Defer the message.
 				deferredInitialMessage = initialMessage;
 				deferredInitialImages = initialImages;
+				deferredInitialVideos = options?.initialVideos;
 			} else {
 				try {
 					maybeGenerateStartupTitle(initialMessage, initialImages);
-					await session.prompt(initialMessage, { images: initialImages });
+					await session.prompt(initialMessage, {
+						images: initialImages,
+						...(options?.initialVideos ? { videoReferences: options.initialVideos } : {}),
+					});
 				} catch (error: unknown) {
 					reportStartupFailure(error, initialMessage, initialImages);
 				}
@@ -1580,11 +1591,16 @@ export async function runInteractiveMode(
 			if (deferredInitialMessage !== undefined && session.model) {
 				const messageToSend = deferredInitialMessage;
 				const imagesToSend = deferredInitialImages;
+				const videosToSend = deferredInitialVideos;
 				deferredInitialMessage = undefined;
 				deferredInitialImages = undefined;
+				deferredInitialVideos = undefined;
 				try {
 					maybeGenerateStartupTitle(messageToSend, imagesToSend);
-					await session.prompt(messageToSend, { images: imagesToSend });
+					await session.prompt(messageToSend, {
+						images: imagesToSend,
+						...(videosToSend ? { videoReferences: videosToSend } : {}),
+					});
 				} catch (error: unknown) {
 					const errorMessage = operatorErrorMessage(error);
 					mode.showError(errorMessage);
@@ -2139,6 +2155,7 @@ async function buildSessionOptions(
 ): Promise<{ options: CreateAgentSessionOptions }> {
 	const options: CreateAgentSessionOptions = {
 		cwd: parsed.cwd ?? getProjectDir(),
+		allowPersistedChildren: parsed.allowPersistedChildren === true,
 	};
 	if (parsed.mcpConfig !== undefined) {
 		options.mcpConfigPath = parsed.mcpConfig;
@@ -3017,7 +3034,7 @@ export async function runRootCommand(
 		if (!deps.suppressProcessExit) process.exitCode = 1;
 		return;
 	}
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, path.join(agentDir, "models.yml"));
 
 	if (parsedArgs.version) {
 		process.stdout.write(`${VERSION}\n`);
@@ -3070,7 +3087,7 @@ export async function runRootCommand(
 	modelRegistry.applyConfiguredModelBindings(settingsInstance);
 	applyTerminalControlFlagsToEnv(parsedArgs);
 	const hasPreparedInput = parsedArgs.messages.length > 0 || parsedArgs.fileArgs.length > 0;
-	const { pipedInput, fileText, fileImages } = await logger.time("prepareInitialMessage", async () => {
+	const { pipedInput, fileText, fileImages, fileVideos } = await logger.time("prepareInitialMessage", async () => {
 		const pipedInput =
 			parsedArgs.mode === "acp"
 				? undefined
@@ -3080,17 +3097,18 @@ export async function runRootCommand(
 						? await readPipedInputIfReady()
 						: await readPipedInput();
 		if (parsedArgs.fileArgs.length === 0) {
-			return { pipedInput, fileText: undefined, fileImages: undefined };
+			return { pipedInput, fileText: undefined, fileImages: undefined, fileVideos: undefined };
 		}
 		const processed = await processFileArguments(parsedArgs.fileArgs, {
 			autoResizeImages: settingsInstance.get("images.autoResize"),
 		});
-		return { pipedInput, fileText: processed.text, fileImages: processed.images };
+		return { pipedInput, fileText: processed.text, fileImages: processed.images, fileVideos: processed.videos };
 	});
-	const { initialMessage, initialImages } = buildInitialMessage({
+	const { initialMessage, initialImages, initialVideos } = buildInitialMessage({
 		parsed: parsedArgs,
 		fileText,
 		fileImages,
+		fileVideos,
 		stdinContent: pipedInput,
 	});
 	const disposition = resolveLaunchDisposition({
@@ -3570,6 +3588,9 @@ export async function runRootCommand(
 			pi.on("agent_end", sync);
 		},
 	];
+	if (isInteractive && !parsedArgs.apiKey && !parsedArgs.noTools && sessionOptions.extensions.length === 1) {
+		markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+	}
 	const createAgentSessionImpl = deps.createAgentSession ?? createAgentSession;
 	const createSession: CreateSessionForMain = async (options, context): Promise<CreateAgentSessionResult> => {
 		const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
@@ -3753,6 +3774,7 @@ export async function runRootCommand(
 						startDeferredModelProfiles,
 						{
 							openModelSelectorWithFallback: shouldOpenModelSelectorOnStartup ? modelFallbackMessage : undefined,
+							initialVideos,
 						},
 					);
 				}
@@ -3797,6 +3819,7 @@ export async function runRootCommand(
 						{
 							stopAfterFirstPaint: true,
 							openModelSelectorWithFallback: shouldOpenModelSelectorOnStartup ? modelFallbackMessage : undefined,
+							initialVideos,
 						},
 					);
 				} catch (error) {
@@ -3814,6 +3837,7 @@ export async function runRootCommand(
 					messages: parsedArgs.messages,
 					initialMessage,
 					initialImages,
+					initialVideos,
 					suppressProcessExit: deps.suppressProcessExit,
 				});
 				if ($pickenv("GJC_TIMING", "PI_TIMING")) {
