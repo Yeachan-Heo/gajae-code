@@ -21087,14 +21087,23 @@ mod exact_replace_path_tests {
 				fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
 				platform::recover_transcript_retirements(&other, &journal).unwrap();
 				assert_eq!(fs::read_dir(&journal).unwrap().count(), 1);
+				let missing_birth_time =
+					boundary == "after" && fs::metadata(&payload).unwrap().created().is_err();
 				if boundary == "after" {
-					assert_eq!(fs::read(payload).unwrap(), b"payload");
+					assert_eq!(fs::read(&payload).unwrap(), b"payload");
 					fs::write(&source, b"successor").unwrap();
 				}
 				for _ in 0..2 {
-					platform::recover_transcript_retirements(&root.0, &journal).unwrap();
-					assert!(!root.0.join(SLOT).exists());
-					assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+					let outcome = platform::recover_transcript_retirements(&root.0, &journal);
+					if missing_birth_time {
+						assert_eq!(outcome, Err("retirement_unproven"));
+						assert_eq!(fs::read(&payload).unwrap(), b"payload");
+						assert_eq!(fs::read_dir(&journal).unwrap().count(), 1);
+					} else {
+						outcome.unwrap();
+						assert!(!root.0.join(SLOT).exists());
+						assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+					}
 					let public: &[u8] = if boundary == "after" {
 						b"successor"
 					} else {
