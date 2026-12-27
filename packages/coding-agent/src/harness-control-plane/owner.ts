@@ -92,6 +92,7 @@ function reconcileLiveOwnerState(state: SessionState): { state: SessionState; re
 	return {
 		state: {
 			...state,
+			...(lifecycle !== state.lifecycle ? { promptCommandId: state.promptCommandId ?? null } : {}),
 			lifecycle,
 			blockers,
 			updatedAt: new Date().toISOString(),
@@ -156,10 +157,29 @@ const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const FAILED_PROMPT = "prompt-terminal-failed";
 
+function missingPromptIdentity(state: SessionState, events: EventEnvelope[]): boolean {
+	if (state.promptCommandId || isTerminal(state.lifecycle)) return false;
+	if (state.lifecycle === "submitted" || state.promptStartPending || state.completionEventId) return true;
+	// A legacy writer can preserve a newer owner's explicit idle marker. An
+	// acceptance event outweighs it, but a missing event does not prove idle.
+	if (events.some(event => event.kind === "prompt_accepted" || event.evidence?.signal === "prompt-accepted"))
+		return true;
+	if (state.promptCommandId === null || state.lifecycle === "started" || state.lifecycle === "new") return false;
+	return (
+		state.lifecycle !== "blocked" ||
+		!state.blockers.some(blocker => isStartupLivenessBlocker(blocker) || blocker === OWNER_STARTUP_BLOCKER)
+	);
+}
+
 function pendingCommand(state: SessionState): string | undefined {
 	if (state.completionEventId || state.blockers.includes(FAILED_PROMPT)) return undefined;
 	if (isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return undefined;
 	return state.promptCommandId ?? undefined;
+}
+
+function pendingSubmitReason(state: SessionState): string | null {
+	if (state.promptStartPending) return "prompt-start-pending";
+	return pendingCommand(state) ? "prompt-terminal-pending" : null;
 }
 
 function hasCommandCompletion(state: SessionState, events: EventEnvelope[]): boolean {
@@ -322,6 +342,9 @@ export class RuntimeOwner {
 			state.handle.ownerHandle.endpoint = this.#socketPath;
 			state.handle.ownerHandle.heartbeatAt = lease.heartbeatAt;
 			state.handle.viewportHandle.tmuxSessionName = restore.tmuxSessionName;
+			// Record positive evidence of a pre-prompt owner before removing its startup blocker.
+			if (state.lifecycle === "started" || state.blockers.includes(OWNER_STARTUP_BLOCKER))
+				state.promptCommandId ??= null;
 			state.blockers = state.blockers.filter(
 				blocker => !isOwnerLivenessBlocker(blocker) && blocker !== OWNER_STARTUP_BLOCKER,
 			);
@@ -332,11 +355,8 @@ export class RuntimeOwner {
 		}
 		const previous = await readSessionState(root, sessionId);
 		const resumeCommand = previous ? pendingCommand(previous) : undefined;
-		// A legacy submitted record has no identity to reconcile. For a known
-		// command, neither an idle host nor an empty replay proves termination.
 		const replay = this.#opts.transport.initialReplay;
-		if (previous?.lifecycle === "submitted" && !previous.promptCommandId)
-			this.#recoveryFence = "prompt-identity-unknown";
+		if (previous && missingPromptIdentity(previous, existing)) this.#recoveryFence = "prompt-identity-unknown";
 		else if (resumeCommand && replay)
 			this.#recoveryFence = replay === "gap" ? "prompt-replay-gap" : "prompt-terminal-pending";
 		if (this.#opts.transport.onEventFrame) {
@@ -430,7 +450,8 @@ export class RuntimeOwner {
 		try {
 			// A prior turn may have finished while operate_started was being recorded.
 			await this.#drainOperateFrames();
-			const { lifecycle, promptCommandId, promptStartPending, blockers } = await this.#loadState();
+			const prior = await this.#loadState();
+			const { lifecycle, promptCommandId, promptStartPending, blockers } = prior;
 			if (blockers.includes(FAILED_PROMPT)) throw new Error(FAILED_PROMPT);
 			if (promptStartPending) throw new Error("prompt-start-pending");
 			if (isTerminal(lifecycle) || lifecycle === "finalizing") throw new Error(`lifecycle-not-idle:${lifecycle}`);
@@ -440,6 +461,9 @@ export class RuntimeOwner {
 				timeout,
 				() => {
 					if (promptCommandId && ends.has(promptCommandId)) throw new Error("lifecycle-not-idle:finalizing");
+					// An idle snapshot can precede delivery of the prior end. Never open a
+					// successor ACK window until the persisted command has settled.
+					if (pendingCommand(prior)) throw new Error("prompt-terminal-pending");
 					if (this.#framePumpFailure !== null)
 						throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
 				},
@@ -576,7 +600,7 @@ export class RuntimeOwner {
 					ownerLive: true,
 					blockers: [],
 				};
-		const submitGateReason = this.#eventSubmitGateReason(kind, evidence);
+		const submitGateReason = (state && pendingSubmitReason(state)) ?? this.#eventSubmitGateReason(kind, evidence);
 		const envelope: EventEnvelope = {
 			eventId,
 			cursor: ++this.#cursor,
@@ -609,7 +633,7 @@ export class RuntimeOwner {
 			state: buildStateView(state, true),
 			evidence,
 			nextAllowedActions: nextAllowedActions(state.lifecycle, true, {
-				submitUnavailableReason: submitGateReason,
+				submitUnavailableReason: submitGateReason ?? pendingSubmitReason(state),
 				recoveryFence: this.#recoveryFence,
 			}),
 		};
@@ -621,7 +645,9 @@ export class RuntimeOwner {
 				? "rpc-not-idle"
 				: null
 			: "rpc-not-live";
-		return this.#recoveryFence ?? submitUnavailableReason(state.lifecycle, true, rpcReason);
+		return (
+			this.#recoveryFence ?? submitUnavailableReason(state.lifecycle, true, rpcReason ?? pendingSubmitReason(state))
+		);
 	}
 
 	async #withReceiptSpoolFromInput<T>(input: Record<string, unknown>, fn: () => Promise<T>): Promise<T> {
@@ -1198,11 +1224,7 @@ export class RuntimeOwner {
 		const lifecycleGate = submitUnavailableReason(
 			state.lifecycle,
 			true,
-			this.#framePumpFailure !== null
-				? "frame-persistence-failed"
-				: state.promptStartPending
-					? "prompt-start-pending"
-					: null,
+			this.#framePumpFailure !== null ? "frame-persistence-failed" : pendingSubmitReason(state),
 		);
 		if (lifecycleGate) {
 			return this.#response(

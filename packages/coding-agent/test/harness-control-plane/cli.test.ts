@@ -389,6 +389,50 @@ describe("gjc harness CLI (foundation)", () => {
 		expect((await readSessionState(root, sessionId))?.lifecycle).toBe("submitted");
 	});
 
+	for (const laterAcceptance of [true, false]) {
+		const history = laterAcceptance ? "with" : "without";
+		it(`observe ignores a legacy turn's earlier completion ${history} a later acceptance`, async () => {
+			await initCleanGitWorkspace();
+			const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+			const sessionId = started.json.evidence.handle.sessionId as string;
+			const state = await readSessionState(root, sessionId);
+			if (!state) throw new Error("missing seeded state");
+			state.lifecycle = "observing";
+			delete state.promptCommandId;
+			await writeSessionState(root, state);
+			await appendEvent(root, sessionId, {
+				eventId: "evt-earlier-completed",
+				cursor: 1,
+				createdAt: "2026-06-03T00:00:01.000Z",
+				severity: "info",
+				kind: "rpc_agent_completed",
+				state: { sessionId, lifecycle: "finalizing", harness: "gajae-code", ownerLive: true, blockers: [] },
+				evidence: { signal: "completed", outcome: "completed" },
+				nextAllowedActions: [],
+				writer: { ownerId: "owner-exited", leaseEpoch: 1 },
+			});
+			if (laterAcceptance) await appendSignal(sessionId, 2, "prompt-accepted");
+
+			// Only later activity triggers the owner-vanished transition on the first observe.
+			const expectedLifecycle = laterAcceptance ? "blocked" : "observing";
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const observed = runHarness(["observe", "--session", sessionId]);
+				expect(observed.code).toBe(0);
+				assertContract(observed.json);
+				expect(observed.json.state.lifecycle).toBe(expectedLifecycle);
+				if (laterAcceptance) expect(observed.json.state.blockers).toContain("owner-vanished:clean");
+				expect(observed.json.evidence.completedOwnerExited).toBeUndefined();
+				expect(observed.json.evidence.terminalResult).toBeUndefined();
+				const signals = observed.json.evidence.observation.observedSignals;
+				expect(signals).not.toContain("completed");
+				if (laterAcceptance) expect(signals).toContain("prompt-accepted");
+				const persisted = await readSessionState(root, sessionId);
+				expect(persisted?.lifecycle).toBe(expectedLifecycle);
+				expect(persisted?.completionEventId).toBeUndefined();
+			}
+		});
+	}
+
 	it("observe exposes durable completion evidence after the owner has exited", async () => {
 		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
 		const sessionId = started.json.evidence.handle.sessionId as string;
@@ -435,19 +479,21 @@ describe("gjc harness CLI (foundation)", () => {
 		expect(state).toBeTruthy();
 		if (!state) throw new Error("missing seeded state");
 		state.lifecycle = "observing";
+		state.promptCommandId = "cmd-without-signal";
+		state.completionEventId = "evt-completed-without-signal";
 		state.updatedAt = "2026-06-03T00:00:00.000Z";
 		await writeSessionState(root, state);
 		await appendSignal(sessionId, 1, "prompt-accepted");
 		await appendSignal(sessionId, 2, "tool-call");
 		await appendSignal(sessionId, 3, "streaming");
 		await appendEvent(root, sessionId, {
-			eventId: "evt-completed-without-signal",
+			eventId: state.completionEventId,
 			cursor: 4,
 			createdAt: "2026-06-03T00:00:04.000Z",
 			severity: "info",
 			kind: "rpc_agent_completed",
 			state: { sessionId, lifecycle: "finalizing", harness: "gajae-code", ownerLive: true, blockers: [] },
-			evidence: { outcome: "completed" },
+			evidence: { outcome: "completed", commandId: state.promptCommandId },
 			nextAllowedActions: [],
 			writer: { ownerId: "owner-exited", leaseEpoch: 1 },
 		});
@@ -486,16 +532,18 @@ describe("gjc harness CLI (foundation)", () => {
 		if (!state) throw new Error("missing seeded state");
 		state.lifecycle = "blocked";
 		state.blockers = ["owner-vanished:dirty"];
+		state.promptCommandId = "cmd-clean";
+		state.completionEventId = "evt-completed-clean";
 		state.updatedAt = "2026-06-03T00:00:00.000Z";
 		await writeSessionState(root, state);
 		await appendEvent(root, sessionId, {
-			eventId: "evt-completed-clean",
+			eventId: state.completionEventId,
 			cursor: 1,
 			createdAt: "2026-06-03T00:00:01.000Z",
 			severity: "info",
 			kind: "rpc_agent_completed",
 			state: { sessionId, lifecycle: "finalizing", harness: "gajae-code", ownerLive: true, blockers: [] },
-			evidence: { outcome: "completed" },
+			evidence: { outcome: "completed", commandId: state.promptCommandId },
 			nextAllowedActions: [],
 			writer: { ownerId: "owner-exited", leaseEpoch: 1 },
 		});

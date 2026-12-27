@@ -287,13 +287,20 @@ function pushUnique(out: string[], value: unknown): void {
 }
 
 function isCurrentCompletion(state: SessionState, event: EventEnvelope): boolean {
+	const terminal = state.lifecycle === "finalizing" || state.lifecycle === "completed";
 	if (!state.promptCommandId)
 		return (
-			state.lifecycle !== "submitted" &&
+			terminal &&
+			!state.completionEventId &&
 			(event.kind === "rpc_agent_completed" || event.evidence?.signal === "completed")
 		);
 	return (
-		(state.lifecycle === "finalizing" || state.lifecycle === "completed") &&
+		(terminal ||
+			state.lifecycle === "observing" ||
+			(state.lifecycle === "blocked" &&
+				state.blockers.length > 0 &&
+				state.blockers.every(isOwnerLivenessBlocker))) &&
+		!state.promptStartPending &&
 		event.kind === "rpc_agent_completed" &&
 		event.eventId === state.completionEventId &&
 		event.evidence?.commandId === state.promptCommandId
@@ -498,7 +505,10 @@ async function buildOwnerExitEvidence(root: string, state: SessionState): Promis
 	// without ever accepting a prompt died during startup. Surface this as an explicit, actionable
 	// startup blocker rather than letting `submit` fall through to a misleading `owner-not-live` gate.
 	const ownerStarted = events.some(event => event.kind === "owner_started");
-	const startupBlocker = terminal && ownerStarted && !promptAcceptedSeen && !completedSeen;
+	// Missing acceptance events in a legacy observing record do not prove a startup death.
+	const beforePrompt =
+		state.lifecycle === "started" || state.promptCommandId === null || state.blockers.includes(OWNER_STARTUP_BLOCKER);
+	const startupBlocker = beforePrompt && terminal && ownerStarted && !promptAcceptedSeen && !completedSeen;
 	if (startupBlocker) reason = "owner-died-before-first-prompt";
 	if (currentWatchdogReason) reason = currentWatchdogReason;
 	return {
@@ -1397,6 +1407,7 @@ export default class Harness extends Command {
 			schemaVersion: SESSION_SCHEMA_VERSION,
 			sessionId,
 			lifecycle: "started",
+			promptCommandId: null,
 			harness,
 			handle,
 			retries: {},

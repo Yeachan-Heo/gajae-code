@@ -136,6 +136,7 @@ function seed(workspace: string): SessionState {
 		schemaVersion: SESSION_SCHEMA_VERSION,
 		sessionId: SID,
 		lifecycle: "observing",
+		promptCommandId: null,
 		harness: "gajae-code",
 		handle: { sessionId: SID, harness: "gajae-code", workspace, branch: "feat/test" } as SessionHandle,
 		retries: {},
@@ -411,6 +412,47 @@ describe("owner frame -> observability", () => {
 			spy.mockRestore();
 		}
 	});
+
+	for (const verb of ["submit", "operate"] as const) {
+		for (const failed of [false, true]) {
+			it(`refuses ${verb} until the previous ${failed ? "failure" : "completion"} settles`, async () => {
+				const transport = new FrameTransport();
+				transport.waitForAgentStart = async () => ({ cursor: 1 });
+				owner = finishingOwner(transport);
+				const { socketPath } = await owner.start();
+				const first = await callEndpoint(socketPath, { verb: "submit", input: { prompt: "first" } });
+				expect(first).toMatchObject({ ok: true });
+				const end = () =>
+					transport.emit({
+						type: "agent_end",
+						commandId: "c",
+						...(failed ? { outcome: { kind: "failed" } } : {}),
+					});
+				const send = spyOn(transport, "sendPrompt").mockImplementation(async () => {
+					// Previously the earlier end was discarded when this new ACK arrived.
+					end();
+					return { commandId: "next", ack: true };
+				});
+				const result = await callEndpoint(socketPath, {
+					verb,
+					input: { prompt: "next", goal: "next", maxIterations: 0 },
+				});
+				expect(send).not.toHaveBeenCalled();
+				expect(result).toMatchObject({ ok: false });
+				expect(first).toMatchObject({
+					nextAllowedActions: expect.arrayContaining([
+						{ verb: "submit", available: false, reason: "prompt-terminal-pending" },
+					]),
+				});
+				end();
+				await callEndpoint(socketPath, { verb: "observe", input: {} });
+				const stored = await readSessionState(root, SID);
+				expect(stored).toMatchObject({ promptCommandId: "c", lifecycle: failed ? "blocked" : "finalizing" });
+				if (failed) expect(stored?.blockers).toContain("prompt-terminal-failed");
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+			});
+		}
+	}
 
 	for (const preflight of ["throws", "returns idle"]) {
 		it(`keeps an admitted end when the next preflight ${preflight}`, async () => {
@@ -779,8 +821,12 @@ describe("owner frame -> observability", () => {
 		await callEndpoint(info.socketPath, { verb: "observe", input: {} });
 		expect((await readSessionState(root, SID))?.promptCommandId).toBeFalsy();
 		expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
-		const send = spyOn(transport, "sendPrompt").mockResolvedValue({ commandId: "retry", ack: true });
-		await callEndpoint(info.socketPath, { verb: "operate", input: { goal: "finish", maxIterations: 0 } });
+		await owner.stop();
+		const restarted = new FrameTransport();
+		owner = finishingOwner(restarted);
+		const next = await owner.start();
+		const send = spyOn(restarted, "sendPrompt").mockResolvedValue({ commandId: "retry", ack: true });
+		await callEndpoint(next.socketPath, { verb: "operate", input: { goal: "finish", maxIterations: 0 } });
 		expect(send).toHaveBeenCalledTimes(1);
 		expect((await readSessionState(root, SID))?.promptCommandId).toBe("retry");
 	});

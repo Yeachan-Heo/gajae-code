@@ -491,6 +491,61 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		expect(controlRequests).toBe(1);
 	}, 60_000);
 
+	for (const history of ["accepted", "missing acceptance", "accepted over idle marker"]) {
+		it(`fences legacy observing after owner loss: ${history}`, async () => {
+			gitInit(workspace);
+			const started = await runHarness([
+				"start",
+				"--input",
+				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+			]);
+			expect(started.code).toBe(0);
+			const state = await readSessionState(root, SID);
+			if (!state) throw new Error("Missing started session");
+			state.lifecycle = "observing";
+			if (history !== "accepted over idle marker") delete state.promptCommandId;
+			await writeSessionState(root, state);
+			const { lease } = await acquireLease(root, SID, {
+				ownerId: "owner-dead",
+				pid: 2_147_483_646,
+				endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+				eventsPath: sessionPaths(root, SID).events,
+				ttlMs: 30_000,
+			});
+			await appendEvent(root, SID, {
+				eventId: "legacy",
+				cursor: 1,
+				createdAt: new Date().toISOString(),
+				severity: "info",
+				kind: history === "missing acceptance" ? "owner_started" : "prompt_accepted",
+				state: { sessionId: SID, lifecycle: "observing", harness: "gajae-code", ownerLive: true, blockers: [] },
+				evidence: {},
+				nextAllowedActions: [],
+				writer: { ownerId: lease.ownerId, leaseEpoch: lease.leaseEpoch },
+			});
+			await runHarness(["observe", "--session", SID]);
+			const recovered = await runHarness(["recover", "--session", SID]);
+			expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
+			for (const verb of ["submit", "validate", "finalize", "recover"]) {
+				expect(recovered.json?.nextAllowedActions).toContainEqual({
+					verb,
+					available: false,
+					reason: "prompt-identity-unknown",
+				});
+			}
+			const attempt = await runHarness([
+				"operate",
+				"--session",
+				SID,
+				"--input",
+				JSON.stringify({ goal: "again", maxIterations: 0 }),
+			]);
+			expect(attempt.code).toBe(1);
+			expect(attempt.json?.evidence).toMatchObject({ reason: "prompt-identity-unknown" });
+			expect(controlRequests).toBe(0);
+		}, 60_000);
+	}
+
 	for (const outcome of ["failed", "completed", "unresolved"]) {
 		it(`recover preserves a replayed ${outcome} prompt when restoring a dead owner`, async () => {
 			gitInit(workspace);
