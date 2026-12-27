@@ -6606,7 +6606,10 @@ export function restorePreparedArtifactRoot(
 		throw new Error("durability_failed");
 	}
 	const quarantine = record.sourceArtifactQuarantine;
-	if (!quarantine) return;
+	if (!quarantine) {
+		if (lock) retireSupersededMigrationReceipts(scope, source, lock);
+		return;
+	}
 	const identity = quarantine.identity;
 	if (
 		quarantine.path !== source.path.slice(0, -6) ||

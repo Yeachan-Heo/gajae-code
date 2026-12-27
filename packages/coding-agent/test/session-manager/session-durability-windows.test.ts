@@ -1873,6 +1873,150 @@ describe("managed session Windows durability", () => {
 		}
 	});
 
+	it("retires superseded artifact-free migration receipts across verified Windows serial rebinds", async () => {
+		const volume = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = syncFs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			const { cwd, sessionsRoot, scope } = await fixture();
+			const legacy = legacyDirectory(sessionsRoot, cwd);
+			const source = path.join(legacy, "artifact-free-serial.jsonl");
+			await fs.mkdir(legacy, { recursive: true });
+			await Bun.write(source, transcript("artifact-free-serial", cwd));
+			const listed = listManagedCandidates(scope);
+			if (listed.kind !== "complete" || !listed.owned[0]) throw new Error("Missing legacy candidate");
+			const candidate = listed.owned[0];
+			expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+			const originalDev = syncFs.lstatSync(scope.directoryPath, { bigint: true }).dev;
+			const sessionsRootPath = path.resolve(sessionsRoot);
+			const underShiftedPath = (target: unknown): boolean => {
+				const candidatePath = path.resolve(String(target));
+				return candidatePath === sessionsRootPath || candidatePath.startsWith(`${sessionsRootPath}${path.sep}`);
+			};
+			let shift = 0n;
+			const shifted = (stat: syncFs.BigIntStats): syncFs.BigIntStats =>
+				Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: stat.dev + shift });
+			const rawLstat = syncFs.lstatSync.bind(syncFs);
+			const rawFstat = syncFs.fstatSync.bind(syncFs);
+			const rawOpen = syncFs.openSync.bind(syncFs);
+			const descriptors = new Map<number, string>();
+			const open = vi.spyOn(syncFs, "openSync").mockImplementation(((
+				target: syncFs.PathLike,
+				flags: syncFs.OpenMode,
+				mode?: syncFs.Mode,
+			) => {
+				const descriptor = rawOpen(target, flags, mode);
+				descriptors.set(descriptor, path.resolve(String(target)));
+				return descriptor;
+			}) as typeof syncFs.openSync);
+			const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+				target: syncFs.PathLike,
+				options?: syncFs.StatSyncOptions,
+			) => {
+				const stat = rawLstat(target, options) as syncFs.BigIntStats;
+				return shift !== 0n && typeof stat.dev === "bigint" && underShiftedPath(target) ? shifted(stat) : stat;
+			}) as typeof syncFs.lstatSync);
+			const fstat = vi.spyOn(syncFs, "fstatSync").mockImplementation(((
+				descriptor: number,
+				options?: syncFs.StatSyncOptions,
+			) => {
+				const stat = rawFstat(descriptor, options) as syncFs.BigIntStats;
+				return shift !== 0n && typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(descriptor) ?? "")
+					? shifted(stat)
+					: stat;
+			}) as typeof syncFs.fstatSync);
+			const exactUnlink = native.exactUnlink;
+			const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+				if (shift === 0n || !underShiftedPath(pathname)) return exactUnlink(pathname, identity);
+				const shiftedDev = originalDev + shift;
+				return exactUnlink(pathname, {
+					...identity,
+					...(identity.dev === shiftedDev ? { dev: originalDev } : {}),
+					...("parentDev" in identity && identity.parentDev === shiftedDev ? { parentDev: originalDev } : {}),
+				} as typeof identity);
+			});
+			const destinationTranscript = path.join(scope.directoryPath, path.basename(source));
+			const renameNoReplace = native.renameNoReplacePathAsync;
+			let interruptTranscriptCopy = true;
+			const rename = vi
+				.spyOn(native, "renameNoReplacePathAsync")
+				.mockImplementation(async (sourcePath, destinationPath) => {
+					if (
+						interruptTranscriptCopy &&
+						path.resolve(String(destinationPath)) === path.resolve(destinationTranscript)
+					) {
+						interruptTranscriptCopy = false;
+						throw new Error("test_migration_interruption");
+					}
+					return renameNoReplace(sourcePath, destinationPath);
+				});
+			const preparedReceiptDevices = async (): Promise<string[]> => {
+				const receiptsDirectory = path.join(managedInternalDirectory(scope), "receipts");
+				const records = await Promise.all(
+					(await fs.readdir(receiptsDirectory))
+						.filter(name => name.endsWith(".prepared.json"))
+						.map(async name => {
+							const record = JSON.parse(await Bun.file(path.join(receiptsDirectory, name)).text()) as {
+								source?: { identity?: { dev?: unknown } };
+							};
+							return String(record.source?.identity?.dev);
+						}),
+				);
+				return records.sort();
+			};
+			try {
+				expect(await openManagedCandidateForWrite(scope, candidate)).toMatchObject({ kind: "error" });
+				expect(await preparedReceiptDevices()).toEqual([originalDev.toString()]);
+
+				shift = 1n;
+				const device8 = originalDev + 1n;
+				const candidate8 = bindManagedCandidateDigest({
+					...candidate,
+					identity: { ...candidate.identity, dev: device8 },
+				});
+				if (!candidate8) throw new Error("Missing device-8 legacy candidate");
+				expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+				interruptTranscriptCopy = true;
+				expect(await openManagedCandidateForWrite(scope, candidate8)).toMatchObject({ kind: "error" });
+				expect(await preparedReceiptDevices()).toEqual([device8.toString()]);
+
+				shift = 2n;
+				const device9 = originalDev + 2n;
+				const candidate9 = bindManagedCandidateDigest({
+					...candidate,
+					identity: { ...candidate.identity, dev: device9 },
+				});
+				if (!candidate9) throw new Error("Missing device-9 legacy candidate");
+				expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+				interruptTranscriptCopy = false;
+				await expect(openManagedCandidateForWrite(scope, candidate9)).resolves.toMatchObject({
+					kind: "opened",
+					migrated: true,
+				});
+			} finally {
+				unlink.mockRestore();
+				rename.mockRestore();
+				fstat.mockRestore();
+				lstat.mockRestore();
+				open.mockRestore();
+			}
+		} finally {
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+		}
+	});
+
 	it("keeps an existing managed SessionManager usable after a verified Windows serial renumbering", async () => {
 		const root = temporaryDirectory("gjc-session-manager-serial-");
 		temporaryDirectories.push(root);
