@@ -1033,6 +1033,7 @@ type AnchoredHandoffState = {
 	frameLines: string[];
 	frontier: number;
 	manualViewportTop: number | undefined;
+	height: number;
 };
 
 // Ignore box edges that repeat on every wrapped row and the variable-length
@@ -3297,6 +3298,7 @@ export class TUI extends Container {
 					frameLines: anchoredHandoffLines.slice(),
 					frontier: Math.max(this.#nativeScrollbackViewportTop, this.#scrollbackResumeViewportTop ?? 0),
 					manualViewportTop: this.#manualViewportTop,
+					height: Math.max(1, this.terminal.rows),
 				}
 			: undefined;
 		if (anchoredHandoff) {
@@ -5318,7 +5320,10 @@ export class TUI extends Container {
 		const pending = this.#manualAnchoredResume;
 		if (!pending) return;
 		const prefixLines = pending.frameLines.slice(0, pending.frontier);
-		const mapping = this.#findAnchoredHandoffResumeStart(prefixLines, liveLines);
+		let mapping = this.#findAnchoredHandoffResumeStart(prefixLines, liveLines);
+		if (mapping === null) {
+			mapping = this.#recoverAnchoredHandoffTailStart(pending.frameLines.slice(pending.frontier), liveLines);
+		}
 		this.#manualAnchoredResume = undefined;
 		if (mapping === null) return;
 		const tail =
@@ -5327,12 +5332,20 @@ export class TUI extends Container {
 				: liveLines.slice(mapping.start);
 		const viewportTop = Math.max(0, liveLines.length - height);
 		const tailHeadCount = Math.max(0, viewportTop - mapping.start);
-		if (tailHeadCount === 0) {
+		// A host height growth can pull the tail of the committed prefix into the
+		// viewport. Restore only the pulled prefix rows that belong above the live
+		// viewport, leaving overlapping live viewport rows for the repaint below.
+		const growth = Math.max(0, height - pending.height);
+		const revealStart = Math.max(0, mapping.start - growth);
+		const restoreEnd = Math.min(mapping.start, viewportTop);
+		const prefixRestore = restoreEnd > revealStart ? liveLines.slice(revealStart, restoreEnd) : [];
+		const admitted = [...prefixRestore, ...tail.slice(0, tailHeadCount)];
+		if (admitted.length === 0) {
 			this.#scrollbackResumeViewportTop = undefined;
 			this.#suffixContractionFrontier = false;
 			return;
 		}
-		let buffer = this.#appendAnchoredHistoryAdmission("", tail.slice(0, tailHeadCount), height);
+		let buffer = this.#appendAnchoredHistoryAdmission("", admitted, height);
 		buffer += "\x1b[?25l";
 		buffer = this.#frameSynchronizedOutput(buffer);
 		if (this.#writeRenderBufferAndReanchorImeCursor(buffer, null, liveLines.length)) {
@@ -7021,7 +7034,6 @@ export class TUI extends Container {
 					this.#restartDurableRenderedLines = [];
 					this.#restartDurableRawLines = [];
 					this.#restartDurableWidth = 0;
-					this.#handoffHeight = 0;
 					this.#restartViewportRepaintPending = false;
 				}
 				if (this.#widthSettleRepairPending) {
@@ -7080,7 +7092,6 @@ export class TUI extends Container {
 					this.#restartDurableRenderedLines = [];
 					this.#restartDurableRawLines = [];
 					this.#restartDurableWidth = 0;
-					this.#handoffHeight = 0;
 					this.#restartViewportRepaintPending = false;
 				}
 				return;

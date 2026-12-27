@@ -445,18 +445,18 @@ describe("suspend and pane resize history handoff", () => {
 		const linkOpen = "\x1b]8;;https://example.test\x07";
 		const linkClose = "\x1b]8;;\x07";
 		const styled = (text: string): string => `${style}${linkOpen}${text}${linkClose}\x1b[0m`;
-		textRows[49] = styled("hello");
+		textRows[49] = styled("A😀");
 		const { term, tui } = createAnchoredTui(80, 24, { textRows, raw: true });
 		try {
 			await startAnchored(term, tui);
 			tui.suspend();
 			await term.flush();
-			textRows[49] = styled("hello world");
+			textRows[49] = styled("A😀B😀");
 			term.clearWriteLog();
 			tui.start();
 			await settleRender(term);
 			const writes = term.getWriteLog().join("");
-			const suffixIndex = writes.indexOf(" world");
+			const suffixIndex = writes.indexOf("B😀");
 			expect(suffixIndex).toBeGreaterThan(0);
 			expect(writes.slice(0, suffixIndex)).toContain(style);
 			expect(writes.slice(0, suffixIndex)).toContain(linkOpen);
@@ -467,9 +467,7 @@ describe("suspend and pane resize history handoff", () => {
 					.getScrollBuffer()
 					.map(line => line.trimEnd())
 					.join(""),
-			).toBe(
-				["prior-shell", ...makeRows(80).slice(0, 49), "hello world", ...makeRows(80).slice(50), ...FOOTER].join(""),
-			);
+			).toBe(["prior-shell", ...makeRows(80).slice(0, 49), "A😀B😀", ...makeRows(80).slice(50), ...FOOTER].join(""));
 			expect(visible(term).slice(-2)).toEqual(FOOTER);
 		} finally {
 			tui.stop();
@@ -557,4 +555,34 @@ describe("suspend and pane resize history handoff", () => {
 			tui.stop();
 		}
 	});
+
+	for (const [width, height] of [
+		[80, 28],
+		[40, 28],
+	] as const) {
+		it(`paints every visible row after manual follow with ${width}×${height} growth`, async () => {
+			const { term, tui, expected, joined } = createAnchoredTui(80, 24);
+			try {
+				await startAnchored(term, tui);
+				expect(tui.scrollViewportPages(-1)).toBe(true);
+				await term.flush();
+				tui.suspend();
+				await term.flush();
+				term.resize(width, height);
+				tui.start();
+				await settleRender(term);
+				expect(tui.followLiveViewport()).toBe(true);
+				await term.flush();
+				expect(joined()).toBe(expected());
+				expect(visible(term)).toEqual(
+					wrapRows([...makeRows(80), ...FOOTER], width)
+						.slice(-height)
+						.map(line => line.trimEnd()),
+				);
+				expect(visible(term).slice(-2)).toEqual(FOOTER);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
 });
