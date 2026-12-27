@@ -81,6 +81,7 @@ function createSelector(
 		profiles?: ReadonlyMap<string, ModelProfileDefinition>;
 		roleRate?: (model: Model) => number | null;
 		configuredDefaultChain?: readonly string[];
+		currentModel?: Model;
 		sessionDefaultChain?: readonly string[];
 		/** When set, the catalog stays empty until this promise resolves. */
 		catalogGate?: Promise<void>;
@@ -114,7 +115,7 @@ function createSelector(
 	let cancelled = 0;
 	const selector = new ModelSelectorComponent(
 		{ requestRender() {}, requestLayoutRender() {} } as unknown as TUI,
-		models[0],
+		options.currentModel ?? models[0],
 		settings,
 		registry,
 		options.catalogGate ? [] : models.map(model => ({ model })),
@@ -438,7 +439,64 @@ test("image role rows use alternative labels, image-only picker filtering, and a
 	const picker = s.view(140);
 	expectAssignHeader(s.selector.render(140), "IMAGE", "mdLink", "alternative 2");
 	expect(picker).toContain("img-one");
-	expect(picker).not.toContain("gpt-4o");
+	expect(picker).not.toContain("claude-sonnet-4-5");
+});
+
+test("active preset shows the effective preset default instead of the catalog-first model", async () => {
+	const deepseek: Model = {
+		...gpt4o,
+		provider: "deepseek",
+		id: "deepseek-v3",
+		name: "DeepSeek V3",
+	};
+	const profile: ModelProfileDefinition = {
+		name: "deepseekmaxxing",
+		displayName: "DeepSeek Maxxing",
+		requiredProviders: ["deepseek"],
+		modelMapping: { default: id(deepseek) },
+		source: "user",
+	};
+	const settings = Settings.isolated({ modelRoles: { default: id(claude) } });
+	settings.override("modelRoles", { default: id(deepseek) });
+	const s = createSelector(settings, [claude, deepseek], {
+		activeModelProfile: profile.name,
+		profiles: new Map([[profile.name, profile]]),
+		configuredDefaultChain: [id(deepseek)],
+		currentModel: deepseek,
+	});
+	await settle();
+	const rendered = s.view(120);
+	expect(rendered).toContain("Preset: DeepSeek Maxxing");
+	const defaultRow = rendered.split("\n").find(line => line.includes("DEFAULT"));
+	expect(defaultRow).toContain(id(deepseek));
+	expect(defaultRow).not.toContain(id(claude));
+});
+
+test("image role picker keeps first-party OpenAI Responses image-generation models", async () => {
+	const imageOne: Model = {
+		...gpt4o,
+		id: "img-one",
+		name: "Image One",
+		output: ["image"],
+	};
+	const gpt55: Model = {
+		...gpt4o,
+		provider: "openai",
+		id: "gpt-5.5",
+		name: "GPT-5.5",
+		api: "openai-responses",
+		output: ["text"],
+	};
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("image", id(imageOne));
+	const s = createSelector(settings, [imageOne, gpt55]);
+	await settle();
+	// Move from default to the image role row, then add an alternative image model.
+	s.press(down, down, down, down, down, "f");
+	expect(s.view(140)).toContain("gpt-5.5");
+	s.press(...enterText("gpt-5.5"), enter);
+	await settle();
+	expect(settings.getModelRole("image")).toEqual([id(imageOne), id(gpt55)]);
 });
 
 test("role picker shows catalog cost, session rate, filters, pin comparison, and Esc cancels", async () => {

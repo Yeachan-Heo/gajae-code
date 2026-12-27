@@ -102,6 +102,247 @@ describe("retry.fallbackChains migration", () => {
 		expect(await readGlobalFallbackChains()).toEqual({ default: ["global/tail"] });
 	});
 
+	test("preserves retry.fallbackRevertPolicy while an active migrated project chain depends on it", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({ modelRoles: { default: "project/head" } }),
+		);
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(await readGlobalFallbackChains()).toEqual({ default: ["global/tail"] });
+		expect((await readGlobal()).retry).toMatchObject({ fallbackRevertPolicy: "never" });
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toEqual({ fallbackRevertPolicy: "never" });
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+	});
+
+	test("preserves an explicit project retry.fallbackRevertPolicy across a runtime global-tail removal", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: { fallbackChains: { default: ["global/tail"] } },
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({
+				modelRoles: { default: "project/head" },
+				retry: { fallbackRevertPolicy: "never" },
+			}),
+		);
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+	});
+
+	test("preserves an explicit override retry.fallbackRevertPolicy while the migrated chain stays active", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: { fallbackChains: { default: ["global/tail"] } },
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({ modelRoles: { default: "project/head" } }),
+		);
+
+		const settings = await Settings.init({
+			agentDir: root,
+			cwd: root,
+			overrides: { "retry.fallbackRevertPolicy": "never" },
+		});
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(settings.getModelRole("default")).toEqual(["project/head", "global/tail"]);
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+	});
+
+	test("clears retry.fallbackRevertPolicy after replacing a global-only migrated chain across reload", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(await readGlobalFallbackChains()).toBeUndefined();
+		expect((await readGlobal()).retry).toEqual({ fallbackRevertPolicy: "never" });
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+
+		resetSettingsForTest();
+		const reloaded = await Settings.init({ agentDir: root, cwd: root });
+		expect(reloaded.getModelRole("default")).toBe("global/new");
+		expect(reloaded.getGlobal("retry.fallbackRevertPolicy")).toBeUndefined();
+	});
+
+	test("clears retry.fallbackRevertPolicy after a restart and role replacement", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+
+		const first = await Settings.init({ agentDir: root, cwd: root });
+		expect(first.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(await readGlobalFallbackChains()).toBeUndefined();
+		expect((await readGlobal()).retry).toEqual({ fallbackRevertPolicy: "never" });
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		expect(restarted.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(restarted.getGlobal("retry.fallbackRevertPolicy")).toBe("never");
+
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+
+		resetSettingsForTest();
+		const reloaded = await Settings.init({ agentDir: root, cwd: root });
+		expect(reloaded.getModelRole("default")).toBe("global/new");
+		expect(reloaded.getGlobal("retry.fallbackRevertPolicy")).toBeUndefined();
+	});
+
+	test("keeps fallbackRevertPolicy across restart until the last migrated role is replaced", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head", executor: "global/executor-head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: {
+					default: ["global/tail"],
+					executor: ["global/executor-tail"],
+				},
+			},
+		});
+
+		const first = await Settings.init({ agentDir: root, cwd: root });
+		expect(first.getModelRole("default")).toEqual(["global/head", "global/tail"]);
+		expect(first.getModelRole("executor")).toEqual(["global/executor-head", "global/executor-tail"]);
+		expect((await readGlobal()).retry).toEqual({ fallbackRevertPolicy: "never" });
+
+		resetSettingsForTest();
+		const restarted = await Settings.init({ agentDir: root, cwd: root });
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{
+				path: "modelRoles",
+				op: "set",
+				value: { default: "global/new", executor: ["global/executor-head", "global/executor-tail"] },
+			},
+		]);
+
+		let durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({
+			default: "global/new",
+			executor: ["global/executor-head", "global/executor-tail"],
+		});
+		expect(durable.retry).toEqual({ fallbackRevertPolicy: "never" });
+
+		await restarted.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new", executor: "global/executor-new" } },
+		]);
+		durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new", executor: "global/executor-new" });
+		expect(durable.retry).toBeUndefined();
+	});
+
+	test("atomic batch removes legacy retry fields without overlapping a sibling retry update", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({ modelRoles: { default: "project/head" } }),
+		);
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		settings.override("modelRoles", { default: "override/new" });
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+			{ path: "retry.requestMaxRetries", op: "set", value: 5 },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toEqual({ requestMaxRetries: 5 });
+		expect(settings.getModelRole("default")).toBe("override/new");
+	});
+
+	test("clears retry.fallbackRevertPolicy when no active migrated chain depends on it", async () => {
+		await writeGlobal({
+			modelRoles: { default: "global/head" },
+			retry: {
+				fallbackRevertPolicy: "never",
+				fallbackChains: { default: ["global/tail"] },
+			},
+		});
+		await fs.mkdir(path.join(root, ".cursor"), { recursive: true });
+		await Bun.write(
+			path.join(root, ".cursor", "settings.json"),
+			JSON.stringify({ modelRoles: { default: "project/head" } }),
+		);
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		settings.override("modelRoles", { default: "override/new" });
+		expect(settings.getModelRole("default")).toBe("override/new");
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: "global/new" } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: "global/new" });
+		expect(durable.retry).toBeUndefined();
+		expect(settings.getModelRole("default")).toBe("override/new");
+	});
+
 	test("normalizes the cloned cwd after loading its project settings", async () => {
 		const clonedCwd = path.join(root, "cloned");
 		await writeGlobal({

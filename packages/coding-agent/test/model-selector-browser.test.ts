@@ -189,6 +189,30 @@ async function browser(
 	return { selector, settings, selections, press, raw, lines, render, cancelled: () => cancelled, models };
 }
 
+test("Roles keeps the Scopes sidebar, Auto wording, and mock footer keymap", async () => {
+	const b = await browser(false);
+	const rendered = b.render(110);
+	expect(rendered).toContain("Scopes");
+	expect(rendered).toContain("Roles");
+	expect(rendered).toContain("All models");
+	expect(rendered).toContain("ALPHA");
+	expect(rendered).toContain("Auto · inherits default");
+	expect(b.lines(110).at(-2)).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
+});
+
+test("compact Roles layout keeps the primary footer keymap visible", async () => {
+	const b = await browser(false, false, 0, 15, 110);
+	const rendered = b.render(110);
+	expect(rendered).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
+});
+
+test("narrow compact Roles layout keeps the complete wrapped primary keymap visible", async () => {
+	const b = await browser(false, false, 0, 14, 60);
+	const rendered = b.render(60);
+	expect(rendered).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move");
+	expect(rendered).toContain("Type to search all");
+});
+
 test("Roles opens the exact executor assignment and applies once without a second target menu", async () => {
 	const b = await browser(false);
 	expect(b.render()).toMatch(/Roles[\s\S]*All models/);
@@ -356,7 +380,7 @@ test("Browse rail paging steps by visible selectable rows instead of the content
 		.map(railCell)
 		.filter((cell): cell is { plain: string; raw: string } => cell !== undefined)
 		.map(cell => cell.plain.trim())
-		.filter(label => label !== "" && label !== "Browse" && label !== "Providers");
+		.filter(label => label !== "" && label !== "Scopes" && label !== "Browse" && label !== "Providers");
 	expect(visibleItems).toHaveLength(18);
 	expect(railCursorLabels(before)).toEqual(["Roles"]);
 	b.press("\x1b[6~");
