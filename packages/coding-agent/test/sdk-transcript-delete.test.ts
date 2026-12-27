@@ -848,6 +848,35 @@ describe("deleteSessionTranscript managed contract", () => {
 		assertNoManagedSessionDeletionInProgress(survivor);
 	});
 
+	it("keeps a live short sibling usable when the deletion has no captured alias", async () => {
+		const directory = path.join(root, "short-sibling");
+		await fs.mkdir(directory, { recursive: true });
+		const missing = path.join(directory, "missing-managed-target.jsonl");
+		const sibling = path.join(directory, "unrelated-managed-sibling.jsonl");
+		await Bun.write(sibling, messageLine("surviving sibling"));
+		// Exercise a real alias on NTFS when available. A regular short leaf
+		// supplies the same fallback inputs on volumes without 8.3 support.
+		const alternate = windowsTranscriptShortName(sibling);
+		const key = alternate ?? path.join(directory, "UNRELA~1.JSO");
+		if (!alternate) await Bun.write(key, messageLine("short sibling"));
+		const unknown = path.join(directory, "MISSIN~1.JSO");
+		const release = await acquireManagedSessionDeleteBarrier(missing);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		try {
+			// Only the synchronous fallback is platform-specific; never run Win32
+			// alias discovery on another OS or yield with the platform overridden.
+			if (process.platform !== "win32") Object.defineProperty(process, "platform", { value: "win32" });
+			expect(() => enterManagedSessionOpenBarrier(unknown)()).toThrow(ManagedSessionDeletionInProgressError);
+			expect(() => assertNoManagedSessionDeletionInProgress(missing)).toThrow(ManagedSessionDeletionInProgressError);
+			assertNoManagedSessionDeletionInProgress(key);
+			enterManagedSessionOpenBarrier(key)();
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			release();
+		}
+		enterManagedSessionOpenBarrier(unknown)();
+	});
+
 	it.skipIf(process.platform !== "win32")(
 		"blocks the real Windows 8.3 short alias before and after unlink until the delete barrier releases",
 		async () => {

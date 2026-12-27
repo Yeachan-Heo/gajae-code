@@ -103,8 +103,12 @@ function normalizeBarrierKey(key: string, shortName?: string): string {
 		) {
 			const short = /^[^.]{1,8}(?:\.[^.]{1,3})?$/u;
 			if (short.test(path.basename(key)) || short.test(path.basename(active))) {
-				if (!distinctEntries(active, key) || !fs.existsSync(key) || !fs.existsSync(active)) {
-					if (state.deletingPath !== undefined) return active;
+				// Once the target is unlinked, a distinct live sibling must remain
+				// usable. A missing candidate could still be the deleted alias.
+				const uncertain = !distinctEntries(target, key) || !fs.existsSync(key);
+				if (state.deletingPath !== undefined) {
+					if (uncertain) return active;
+				} else if (uncertain || !fs.existsSync(active)) {
 					openMatch ??= active;
 				}
 			}
