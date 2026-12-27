@@ -127,6 +127,18 @@ export async function cancelUltragoalRun(
 					logger.warn("Failed to clear pending inline goal cancellation marker", { error: String(error) });
 					cleanupFailures.push(error);
 				}
+				try {
+					if ((await readStoppedHistoryState(cwd, sessionId)) === "absent") {
+						await writeJsonAtomic(
+							stoppedHistoryFencePath(cwd, sessionId),
+							await createStoppedHistoryMarker(cwd, sessionId),
+							{ cwd },
+						);
+					}
+				} catch (error) {
+					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
+					cleanupFailures.push(error);
+				}
 			}
 			if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Inline goal marker cleanup failed.");
 			return false;
@@ -169,18 +181,23 @@ export async function cancelUltragoalRun(
 				await createPublicationGenerationMarker(cwd, sessionId, confirmation.eventId),
 				{ cwd },
 			);
-			if (inlineGoalId) {
-				await writeJsonAtomic(
-					stoppedHistoryFencePath(cwd, sessionId),
-					await createStoppedHistoryMarker(cwd, sessionId),
-					{ cwd },
-				);
-			}
 			// Dispatch owned abort at the publication commit, before the secondary marker
 			// write can fail. A failure below then reports a cleanup gap instead of
 			// leaving the foreground turn running behind a committed fence.
 			binding?.onScope?.("inline");
 			onCommit?.();
+			if (inlineGoalId) {
+				try {
+					await writeJsonAtomic(
+						stoppedHistoryFencePath(cwd, sessionId),
+						await createStoppedHistoryMarker(cwd, sessionId),
+						{ cwd },
+					);
+				} catch (error) {
+					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
+					cleanupFailures.push(error);
+				}
+			}
 			if (inlineMarker && inlineGoalId) {
 				try {
 					await writeJsonAtomic(
@@ -211,11 +228,6 @@ export async function cancelUltragoalRun(
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
 			await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), { cwd });
-			await writeJsonAtomic(
-				stoppedHistoryFencePath(cwd, sessionId),
-				await createStoppedHistoryMarker(cwd, sessionId),
-				{ cwd },
-			);
 			// Dispatch owned abort at the shared-fence commit, before any secondary
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.
@@ -226,6 +238,18 @@ export async function cancelUltragoalRun(
 			// Let the owning session still attempt local terminal abort if its live
 			// turn survived the earlier attempt.
 			binding?.onExistingCommit?.();
+		}
+		try {
+			if ((await readStoppedHistoryState(cwd, sessionId)) === "absent") {
+				await writeJsonAtomic(
+					stoppedHistoryFencePath(cwd, sessionId),
+					await createStoppedHistoryMarker(cwd, sessionId),
+					{ cwd },
+				);
+			}
+		} catch (error) {
+			logger.warn("Failed to persist stopped-history fence", { error: String(error) });
+			cleanupFailures.push(error);
 		}
 		// Persist the goal-scoped fences too. User-provenance goals do not otherwise
 		// consult the run hold, so the shared fence carries their live goal id above;

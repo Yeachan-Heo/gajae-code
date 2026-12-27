@@ -1793,6 +1793,53 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("durable stopped-history fence write failure still aborts the live turn and retries cleanup", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		await fs.mkdir(historyFence, { recursive: true });
+		const prompt = h.session.prompt("Execute durable stop with blocked history fence");
+		await h.started.promise;
+		await expect(h.stop()).rejects.toMatchObject({
+			cancelled: true,
+			execution: { turn: "stopped", ownedWork: "stopped" },
+		});
+		expect(h.aborts()).toBe(1);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(await Bun.file(humanCancellationPath(cwd, sessionId)).json()).toMatchObject({ held: true });
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("absent");
+		await fs.rmdir(historyFence);
+		await h.stop();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+	});
+
+	test("inline stopped-history fence write failure still aborts the live turn and retries cleanup", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		await fs.mkdir(historyFence, { recursive: true });
+		const prompt = h.session.prompt("Execute inline stop with blocked history fence");
+		await h.started.promise;
+		await expect(h.stop()).rejects.toMatchObject({
+			cancelled: true,
+			execution: { turn: "stopped", ownedWork: "stopped" },
+		});
+		expect(h.aborts()).toBe(1);
+		await prompt;
+		expect(h.session.isStreaming).toBe(false);
+		expect(h.session.getGoalModeState()).toBeUndefined();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("absent");
+		await fs.rmdir(historyFence);
+		await h.stop();
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, savedGoal.id)).toBe(true);
+	});
+
 	test("invalid goal-scoped marker destination still aborts the live turn and retries cleanup", async () => {
 		const h = await harness();
 		const cwd = h.root.path();
