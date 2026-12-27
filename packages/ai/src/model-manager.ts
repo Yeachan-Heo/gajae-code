@@ -1,6 +1,13 @@
 import { sanitizeText } from "@gajae-code/utils";
 import { applyFinalCodexGpt56ContextCap } from "./context-cap-policy";
-import { insertModelCacheIfAbsent, readModelCache, updateModelCacheIfUnchanged, writeModelCache } from "./model-cache";
+import {
+	beginModelCacheRefresh,
+	insertModelCacheIfAbsent,
+	readModelCache,
+	updateModelCacheIfUnchanged,
+	writeModelCache,
+	writeModelCacheIfNewer,
+} from "./model-cache";
 import { isRetiredModel, isRetiredModelKey } from "./model-retirements";
 import { applyGeneratedModelPolicies, enrichModelThinking } from "./model-thinking";
 import { type GeneratedProvider, getBundledModels } from "./models";
@@ -311,6 +318,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		};
 	}
 
+	// Allocate the refresh order before awaiting the network fetch so a later-started
+	// cross-process refresh owns a higher order even when an older fetch finishes last.
+	const refreshOrder = shouldFetchFromNetwork ? beginModelCacheRefresh(dbPath) : null;
 	const [fetchedModelsDevModels, fetchedDynamicModels] = shouldFetchFromNetwork
 		? await Promise.all([fetchModelsDev(options), dynamicFetcher ? fetchDynamicModels(dynamicFetcher) : null])
 		: [null, null];
@@ -341,9 +351,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			const snapshotModels = applyFinalCodexGpt56ContextCap(
 				mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), dynamicModels),
 			);
-			if (options.canPublishCache?.() ?? true) {
-				writeModelCache(
+			if (refreshOrder !== null && (options.canPublishCache?.() ?? true)) {
+				writeModelCacheIfNewer(
 					options.providerId,
+					refreshOrder,
 					now(),
 					snapshotModels,
 					true,
@@ -421,7 +432,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			// stored provenance doesn't match the current context. A provenance mismatch
 			// should trigger a rewrite, not skip the write.
 			const fetchedModelsDevSuccessfully = fetchedModelsDevModels !== null;
-			if (options.canPublishCache?.() ?? true) {
+			if (refreshOrder !== null && (options.canPublishCache?.() ?? true)) {
 				const snapshotModels = applyFinalCodexGpt56ContextCap(
 					mergeDynamicModels(mergeModelSources(staticModels, modelsDevModels), fallbackCacheModels),
 				);
@@ -445,6 +456,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance === undefined ? undefined : [],
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
+						refreshOrder,
 					);
 					if (!updated) cacheModels = [];
 				} else if (latestCache == null) {
@@ -458,6 +470,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance === undefined ? undefined : [],
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
+						refreshOrder,
 					);
 					if (!inserted) cacheModels = [];
 				} else if (
@@ -484,6 +497,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 						options.cacheDynamicModelProvenance === undefined ? undefined : [],
 						options.cacheDynamicModelProvenance,
 						options.discoveryUserAgent,
+						refreshOrder,
 					);
 					if (!updated) cacheModels = [];
 				}

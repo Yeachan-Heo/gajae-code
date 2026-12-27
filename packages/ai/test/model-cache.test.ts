@@ -4,11 +4,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	beginModelCacheRefresh,
 	closeModelCache,
 	insertModelCacheIfAbsent,
 	readModelCache,
 	updateModelCacheIfUnchanged,
 	writeModelCache,
+	writeModelCacheIfNewer,
 } from "../src/model-cache";
 import type { Model } from "../src/types";
 
@@ -119,6 +121,49 @@ describe("model cache migrations", () => {
 		expect(migrated?.models.map(model => model.id)).toEqual(["dynamic-cloud-model"]);
 		expect(migrated?.dynamicModelIds).toEqual(["dynamic-cloud-model"]);
 		expect(migrated?.dynamicModelProvenance).toBe("provenance-v4");
+	});
+
+	it("migrates a v6 row and accepts the next ordered refresh", () => {
+		const legacyDb = new Database(dbPath, { create: true });
+		legacyDb.run(`
+			CREATE TABLE model_cache (
+				provider_id TEXT PRIMARY KEY,
+				version INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				authoritative INTEGER NOT NULL DEFAULT 0,
+				static_fingerprint TEXT NOT NULL DEFAULT '',
+				dynamic_model_ids TEXT,
+				dynamic_model_provenance TEXT,
+				discovery_user_agent TEXT,
+				models TEXT NOT NULL
+			)
+		`);
+		legacyDb.run(
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, models)
+			 VALUES (?, ?, ?, ?, ?, ?)`,
+			["ollama-cloud", 6, 1000, 1, "static-v6", JSON.stringify([createModel("legacy-v6", "Legacy V6")])],
+		);
+		legacyDb.close();
+
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 2000, dbPath)?.models.map(model => model.id)).toEqual([
+			"legacy-v6",
+		]);
+		const order = beginModelCacheRefresh(dbPath);
+		expect(order).not.toBeNull();
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				order!,
+				2000,
+				[createModel("fresh-v7", "Fresh V7")],
+				true,
+				"static-v7",
+				dbPath,
+			),
+		).toBe(true);
+		expect(readModelCache("ollama-cloud", TTL_MS, () => 2000, dbPath)?.models.map(model => model.id)).toEqual([
+			"fresh-v7",
+		]);
 	});
 
 	it("does not conditionally replace a row changed after it was observed", () => {
@@ -261,6 +306,88 @@ describe("model cache migrations", () => {
 		expect(readModelCache("ollama-cloud", TTL_MS, () => observedAt, dbPath)?.discoveryUserAgent).toBe(
 			"antigravity/cli/1.3.4",
 		);
+	});
+
+	it("persists monotonic refresh order across database connections", () => {
+		const first = beginModelCacheRefresh(dbPath);
+		expect(first).not.toBeNull();
+		expect(closeModelCache(dbPath)).toBe(true);
+		const second = beginModelCacheRefresh(dbPath);
+		expect(second).not.toBeNull();
+		expect(second!).toBeGreaterThan(first!);
+	});
+
+	it("rejects an older refresh after a newer refresh has written", () => {
+		const olderOrder = beginModelCacheRefresh(dbPath);
+		const newerOrder = beginModelCacheRefresh(dbPath);
+		expect(olderOrder).not.toBeNull();
+		expect(newerOrder).not.toBeNull();
+		expect(newerOrder!).toBeGreaterThan(olderOrder!);
+
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				newerOrder!,
+				2000,
+				[createModel("newer", "Newer")],
+				true,
+				"static",
+				dbPath,
+				["newer"],
+				"provenance",
+			),
+		).toBe(true);
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				olderOrder!,
+				3000,
+				[createModel("older", "Older")],
+				true,
+				"static",
+				dbPath,
+				["older"],
+				"provenance",
+			),
+		).toBe(false);
+
+		const cached = readModelCache<"openai-completions">("ollama-cloud", TTL_MS, () => 3000, dbPath);
+		expect(cached?.updatedAt).toBe(2000);
+		expect(cached?.models.map(model => model.id)).toEqual(["newer"]);
+		expect(cached?.dynamicModelIds).toEqual(["newer"]);
+	});
+
+	it("allows a newer refresh to replace an older refresh that finished first", () => {
+		const olderOrder = beginModelCacheRefresh(dbPath);
+		const newerOrder = beginModelCacheRefresh(dbPath);
+		expect(olderOrder).not.toBeNull();
+		expect(newerOrder).not.toBeNull();
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				olderOrder!,
+				2000,
+				[createModel("older", "Older")],
+				true,
+				"static",
+				dbPath,
+			),
+		).toBe(true);
+		expect(
+			writeModelCacheIfNewer(
+				"ollama-cloud",
+				newerOrder!,
+				3000,
+				[createModel("newer", "Newer")],
+				true,
+				"static",
+				dbPath,
+			),
+		).toBe(true);
+
+		const cached = readModelCache<"openai-completions">("ollama-cloud", TTL_MS, () => 3000, dbPath);
+		expect(cached?.updatedAt).toBe(3000);
+		expect(cached?.models.map(model => model.id)).toEqual(["newer"]);
 	});
 
 	it("inserts a cache row only when the provider is absent", () => {
