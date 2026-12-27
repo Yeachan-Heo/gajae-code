@@ -149,4 +149,64 @@ describe("model discovery credential scopes", () => {
 			storage.close();
 		}
 	});
+
+	test("a failed scoped key lookup cannot reuse another scope's listing evidence", async () => {
+		using tempDir = TempDir.createSync("@gjc-scoped-exclusion-evidence-");
+		const modelsPath = path.join(tempDir.path(), "models.yml");
+		const provider = "scoped-exclusion";
+		const origin = "https://exclusion.example.test";
+		await fs.writeFile(
+			modelsPath,
+			[
+				"providers:",
+				`  ${provider}:`,
+				`    baseUrl: ${origin}/v1`,
+				"    api: openai-responses",
+				"    discovery:",
+				"      type: openai-models-list",
+				"    models: []",
+			].join("\n"),
+		);
+		const store = await SqliteAuthCredentialStore.open(":memory:");
+		const storage = new AuthStorage(store);
+		openStorages.push(storage);
+		await storage.reload();
+		await storage.set(provider, [
+			{ type: "api_key", key: "scope-a-key", origin },
+			{ type: "api_key", key: "scope-b-key", origin: "https://other.example.test" },
+		]);
+		const rows = storage.listCredentialInventory(provider);
+		const rowA = rows[0];
+		const rowB = rows[1];
+		if (!rowA || !rowB) throw new Error("Expected two stored credential rows");
+		storage.acquireCredentialScope("scope-a");
+		storage.acquireCredentialScope("scope-b");
+		storage.setSessionCredentialSelector("scope-a", provider, { kind: "id", value: String(rowA.id) });
+		// Scope B's selected row is bound to another origin, so its key lookup fails here.
+		storage.setSessionCredentialSelector("scope-b", provider, { kind: "id", value: String(rowB.id) });
+		let ids = ["listed-model", "saved-model"];
+		using _fetch = hookFetch((input, init) => {
+			expect(String(input)).toBe(`${origin}/v1/models`);
+			expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer scope-a-key");
+			return Response.json({ data: ids.map(id => ({ id })) });
+		});
+		const registry = new ModelRegistry(storage, modelsPath);
+		try {
+			await registry.refreshProvider(provider, "online", "scope-a");
+			const saved = registry.find(provider, "saved-model", "scope-a");
+			expect(saved).toBeDefined();
+			ids = ["listed-model"];
+			await registry.refreshProvider(provider, "online", "scope-a");
+			const listed = registry.find(provider, "listed-model", "scope-a");
+			expect(listed).toBeDefined();
+			expect(await registry.isModelExcludedByCurrentEndpoint(saved!, "scope-a")).toBe(true);
+			expect(await registry.hasCurrentModelEvidence(listed!, "scope-a")).toBe(true);
+			// Scope B cannot resolve its own key, so scope A's listing cannot answer for it.
+			expect(await registry.getApiKey(listed!, "scope-b")).toBeUndefined();
+			expect(await registry.isModelExcludedByCurrentEndpoint(saved!, "scope-b")).toBe(false);
+			expect(await registry.hasCurrentModelEvidence(listed!, "scope-b")).toBe(false);
+		} finally {
+			await registry.dispose();
+		}
+	});
 });

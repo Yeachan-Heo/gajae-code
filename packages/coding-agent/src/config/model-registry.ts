@@ -4508,11 +4508,13 @@ export class ModelRegistry {
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
 			: this.#getProviderBaseUrlForDiscovery(provider);
 		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
+		const expectedAuthGeneration = this.#scopedProviderEvidenceGeneration(provider, key);
 		const descriptor = configured ? undefined : this.#descriptorDiscoveryEvidence.get(provider);
 		const evidence = configured ? this.#configuredDiscoveryEvidence.get(provider) : descriptor?.fresh && descriptor;
 		return (
+			!!expectedAuthGeneration &&
 			!!evidence &&
-			evidence.authGeneration === this.#getProviderEvidenceGeneration(provider, key) &&
+			evidence.authGeneration === expectedAuthGeneration &&
 			evidence.endpoint === this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "") &&
 			evidence.modelIds.has(model.id)
 		);
@@ -4534,8 +4536,9 @@ export class ModelRegistry {
 			? this.#effectiveDiscoveryProviderConfig(configured).baseUrl
 			: this.#getProviderBaseUrlForDiscovery(provider);
 		const key = await this.getApiKeyForProvider(provider, credentialSessionId, baseUrl).catch(() => undefined);
-		const expectedAuthGeneration = this.#getProviderEvidenceGeneration(provider, key);
+		const expectedAuthGeneration = this.#scopedProviderEvidenceGeneration(provider, key);
 		const expectedEndpoint = this.#normalizeDiscoveryEvidenceEndpoint(baseUrl ?? "");
+		if (!expectedAuthGeneration) return false;
 		if (configured) {
 			const evidence = this.#configuredDiscoveryEvidence.get(provider);
 			const state = this.#discoveryManager.getState(provider);
@@ -8250,6 +8253,11 @@ export class ModelRegistry {
 					!this.authStorage.has(provider)) ||
 				fallbackMatchesCurrentEvidence)
 		);
+	}
+	#scopedProviderEvidenceGeneration(provider: string, resolvedApiKey: string | undefined): string | undefined {
+		// A failed scoped lookup must not borrow the provider's last discovery credential generation.
+		if (resolvedApiKey === undefined && !this.#isCredentiallessProvider(provider)) return undefined;
+		return this.#getProviderEvidenceGeneration(provider, resolvedApiKey);
 	}
 	#getProviderEvidenceGeneration(provider: string, resolvedApiKey?: string): string {
 		if (this.#isCredentiallessProvider(provider)) {
