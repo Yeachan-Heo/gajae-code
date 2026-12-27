@@ -47,7 +47,7 @@ export function projectCodexVideoFrames(messages: Message[]): Message[] {
 				typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : [...msg.content];
 			for (const { videoId, codexPreview: preview } of msg.videoReferences) {
 				if (preview === undefined) continue;
-				const label = `Video video_id=${videoId} (visual frames only, no audio)`;
+				const label = `Video video_id=${videoId} (sampled visual preview; use video_read for audio or more frames)`;
 				if (typeof preview === "string") {
 					content.push({ type: "text", text: `${label}: ${preview}` });
 					continue;
@@ -71,11 +71,20 @@ export function projectCodexVideoFrames(messages: Message[]): Message[] {
 			const output = msg.providerMetadata.output;
 			if (typeof output === "string" || msg.isError) continue;
 			const samples = images(output.frames);
+			// The ordinary function result stays textual. The shared batch serializer
+			// hoists the soundtrack alongside the frames after all sibling outputs.
 			projected[i] = {
 				...msg,
-				content: samples.length
-					? [...msg.content, ...samples]
-					: [{ type: "text", text: "Previous video frames unavailable. Request a shorter interval." }],
+				providerMetadata: output.audio
+					? { type: "audio_read", execution: "client", output: { audio_url: output.audio.audio_url } }
+					: undefined,
+				content:
+					!samples.length && output.frames?.length
+						? [
+								...msg.content,
+								{ type: "text", text: "Previous video frames unavailable. Request a shorter interval." },
+							]
+						: [...msg.content, ...samples],
 			};
 		}
 	}
