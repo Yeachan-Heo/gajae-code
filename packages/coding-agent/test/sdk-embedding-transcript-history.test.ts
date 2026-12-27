@@ -140,6 +140,24 @@ test.each(["message", "ttsr_injection"])("has nothing to show for a malformed %s
 	expect(await readEmbeddedTranscriptHistory(malformed)).toBeUndefined();
 });
 
+test.each([
+	["entry_patch with a non-object message", { type: "entry_patch", entryId: "first", patch: { message: "new" } }],
+	["entry_patch without an entry id", { type: "entry_patch", patch: { message: user("new") } }],
+	["header_patch with a non-string title", { type: "header_patch", patch: { title: 1 } }],
+	["header_patch without a patch", { type: "header_patch" }],
+])("has nothing to show for a malformed %s", async (_name, patch) => {
+	const { directory } = await transcript();
+	const file = path.join(directory, "malformed-patch.jsonl");
+	const header = { type: "session", version: 5, id: "patched", timestamp: "0", cwd: directory };
+	const first = { type: "message", id: "first", parentId: null, timestamp: "0", message: user("first") };
+	const write = (record: object) =>
+		Bun.write(file, `${[header, first, record].map(line => JSON.stringify(line)).join("\n")}\n`);
+	await write({ type: "entry_patch", entryId: "first", patch: { message: user("edited") } });
+	expect(texts((await readEmbeddedTranscriptHistory(file))!.messages)).toEqual(["edited"]);
+	await write(patch);
+	expect(await readEmbeddedTranscriptHistory(file)).toBeUndefined();
+});
+
 test("has nothing to show when any non-empty line is not valid JSON", async () => {
 	const { directory } = await transcript();
 	const header = { type: "session", version: 5, id: "damaged", timestamp: "0", cwd: directory };
