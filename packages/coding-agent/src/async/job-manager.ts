@@ -854,7 +854,7 @@ export class AsyncJobManager {
 	/** Generations settled by failNow, so the runner's later terminal path is a no-op. */
 	readonly #externallySettled = new Set<string>();
 	/** Closed before #disposed so owner cleanups can settle work but cannot register more. */
-	#registrationClosed = false;
+	#registrationClosed: false | "idle-release" | "dispose" = false;
 	readonly #ownerSubagentShutdownLeases = new Map<string, OwnerSubagentShutdownLeaseState>();
 	#ownerSubagentShutdownSeq = 0;
 	#lastDisposeDiagnostics: AsyncJobDisposeDiagnostics = { stuckJobIds: [], deliveriesDrained: true };
@@ -2898,15 +2898,20 @@ export class AsyncJobManager {
 			);
 		};
 		if (!stillIdle()) return undefined;
-		this.#registrationClosed = true;
+		this.#registrationClosed = "idle-release";
 		let held = true;
 		return {
 			stillIdle,
 			rollback: () => {
-				if (held && !this.#disposePromise && !this.#disposed) this.#registrationClosed = false;
+				if (held && this.#registrationClosed === "idle-release") this.#registrationClosed = false;
 				held = false;
 			},
 		};
+	}
+
+	/** A reversible idle release blocks admissions but retains process-global ownership. */
+	isLive(): boolean {
+		return !this.#disposed && this.#registrationClosed !== "dispose" && this.#disposePromise === undefined;
 	}
 
 	/** Whether a new running job can be admitted without starting side effects. */
@@ -3659,7 +3664,7 @@ export class AsyncJobManager {
 				() => unsettledExecutionPromises.delete(promise),
 			);
 		}
-		this.#registrationClosed = true;
+		this.#registrationClosed = "dispose";
 		this.#clearEvictionTimers();
 		this.#runningOwnerCleanups = true;
 		try {
