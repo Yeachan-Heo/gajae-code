@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -60,6 +60,25 @@ describe("provider send freshness fence", () => {
 		await registry.refresh("offline");
 		return { registry, modelsPath, authStorage };
 	}
+
+	test("accepts a republished model with an omitted undefined OAuth flag but rejects an actual change", async () => {
+		const { registry } = await setup();
+		const model = registry.getAll().find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+		const freshness = createProviderSendFreshness(registry, model, undefined)!;
+		const current = { ...model, isOAuth: undefined as boolean | undefined };
+		if (Object.hasOwn(model, "isOAuth")) Reflect.deleteProperty(current, "isOAuth");
+		const lookup = vi.spyOn(registry, "getCurrentModelRow").mockReturnValue(current);
+		try {
+			const finalize = await freshness(dispatch);
+			if (typeof finalize !== "function") throw new Error("Missing transport handoff");
+			finalize();
+			current.isOAuth = true;
+			expect(() => finalize()).toThrow(ModelUnavailableError);
+			await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+		} finally {
+			lookup.mockRestore();
+		}
+	});
 
 	test("waits for a pending commit, then refuses a superseded catalog row", async () => {
 		const { registry, modelsPath } = await setup();

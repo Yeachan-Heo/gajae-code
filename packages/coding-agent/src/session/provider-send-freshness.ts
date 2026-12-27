@@ -102,9 +102,12 @@ export function createProviderSendFreshness(
 					});
 		if (!row) return false;
 		if (row === model) return true;
+		// A cached custom row may omit isOAuth while its rebuilt transport
+		// has an own undefined property. Compare values, not key presence;
+		// an explicit true or false must still invalidate a stale capture.
 		return isDeepStrictEqual(
-			{ ...model, headers: registry.getRequestHeaders(model, undefined) },
-			{ ...row, headers: registry.getRequestHeaders(row, undefined) },
+			{ ...model, isOAuth: model.isOAuth, headers: registry.getRequestHeaders(model, undefined) },
+			{ ...row, isOAuth: row.isOAuth, headers: registry.getRequestHeaders(row, undefined) },
 		);
 	};
 
