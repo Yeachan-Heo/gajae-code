@@ -139,6 +139,7 @@ async function assertExplicitHomeRoots(
 	explicitAgentDir: boolean,
 	providerIds: ReadonlySet<string>,
 	isolatedHome: boolean,
+	skipNativeProjectRoot = false,
 ): Promise<void> {
 	const userRoots = new Map<string, string>();
 	const projectRoots = new Map<string, { label: string; walksAncestors: boolean }>();
@@ -172,9 +173,11 @@ async function assertExplicitHomeRoots(
 	const usesSsh = providerIds.has("ssh-json");
 	if ((usesNative || usesSsh) && !explicitAgentDir)
 		addUserRoot(path.join(canonicalHome, getConfigDirName(), "agent"), "user agent directory");
-	if (usesNative || usesSsh) {
+	if (usesSsh || (usesNative && !skipNativeProjectRoot)) {
 		// Native and SSH project discovery are fixed to `.gjc`; configured project
 		// roots are validated only by adapters that actually consume them below.
+		// A native MCP load that explicitly excludes the project scope never reads
+		// this root, so validating it would reject an unused project link.
 		addProjectRoot(".gjc", "native/SSH project registry root");
 	}
 
@@ -336,6 +339,7 @@ async function loadImpl<T>(
 			}
 			if (options.excludeProjectLevel && itemWithSource._source.level === "project") continue;
 
+			if (options.excludeProjectScope && itemWithSource._source.level === "project") continue;
 			const extensionId = capability.toExtensionId?.(itemWithSource);
 			if (extensionId && disabledExtensionIds.has(extensionId)) {
 				continue;
@@ -449,6 +453,7 @@ export async function loadCapability<T>(capabilityId: string, options: LoadOptio
 		repoRoot,
 		isolatedHome: false,
 		settings: activeSettings,
+		excludeProjectScope: ordinaryOptions.excludeProjectScope,
 		allowExternalUserSkillSymlinks: resolveExternalUserSkillSymlinkTrust(activeSettings),
 		bypassCache: ordinaryOptions.bypassCache,
 	};
@@ -519,7 +524,16 @@ export async function loadCapabilityForHome<T>(
 			: path.join(canonicalHome, getConfigDirName(), "agent");
 	const userAgentStats = await fs.stat(userAgentDir, { bigint: true }).catch(() => null);
 	const userAgentIdentity = userAgentStats ? { dev: userAgentStats.dev, ino: userAgentStats.ino } : null;
-	await assertExplicitHomeRoots(canonicalHome, cwd, Boolean(options.agentDir), effectiveProviderIds, isolatedHome);
+	const skipNativeProjectRoot =
+		capability.id === "mcps" && isolatedOptions.excludeProjectScope === true && effectiveProviderIds.has("native");
+	await assertExplicitHomeRoots(
+		canonicalHome,
+		cwd,
+		Boolean(options.agentDir),
+		effectiveProviderIds,
+		isolatedHome,
+		skipNativeProjectRoot,
+	);
 	const repoRootCandidate = await findRepoRoot(cwd, canonicalHome, {
 		isolatedHome,
 		homeIdentity,
@@ -542,6 +556,7 @@ export async function loadCapabilityForHome<T>(
 		isolatedHome,
 		homeIdentity,
 		settings: isolatedOptions.settings,
+		excludeProjectScope: isolatedOptions.excludeProjectScope,
 		allowExternalUserSkillSymlinks: resolveExternalUserSkillSymlinkTrust(isolatedOptions.settings),
 	};
 

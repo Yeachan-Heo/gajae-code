@@ -32,6 +32,7 @@ import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "..
 import {
 	type InheritedContext,
 	inheritedContextFrame,
+	inheritedLaunchPolicy,
 	SCOPED_SEED_ABORT_OPERATION,
 	scopedSeedAbortInput,
 } from "../inherited-context";
@@ -3576,8 +3577,7 @@ export class Broker {
 								inheritedContext: {
 									leaseId: admission.parent.lease.id,
 									grantEpoch: admission.parent.lease.epoch,
-									credentialRowId: admission.parent.context.credentialRowId,
-									enableMcpAutoload: admission.parent.context.enableMcpAutoload,
+									...inheritedLaunchPolicy(admission.parent.context),
 								},
 							}
 						: {}),
