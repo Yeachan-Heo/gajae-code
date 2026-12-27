@@ -503,6 +503,78 @@ test("the prior file's directories are removed and the next isolate gets fresh r
 		}
 	}, 30_000);
 
+	test("does not recreate a file's log directory when work it left running logs after cleanup", async () => {
+		const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "gjc-preload-late-log-"));
+		const preload = path.resolve(import.meta.dir, "../../../scripts/test-preload-after-all.ts");
+		const loggerModule = path.resolve(import.meta.dir, "../../utils/src/logger.ts");
+		const reportPath = path.join(tempRoot, "late-log-report.json");
+		const lateDonePath = path.join(tempRoot, "late-log-done");
+		const testPath = path.join(tempRoot, "01-late-log.test.ts");
+		const boundaryTestPath = path.join(tempRoot, "02-late-log-boundary.test.ts");
+		// The first file logs, then leaves work that logs once the preload has removed its
+		// isolated roots, as a session claim does when cleanup removes its owners directory.
+		const testSource = `
+import { test } from "bun:test";
+import * as fs from "node:fs";
+import * as logger from ${JSON.stringify(loggerModule)};
+
+const logDir = process.env.GJC_LOG_DIR!;
+
+test("logs and leaves work running past the file", async () => {
+	logger.info("before cleanup");
+	await logger.close();
+	await Bun.write(${JSON.stringify(reportPath)}, JSON.stringify({ logDir }));
+	// Timers stop with the file, but continuations of pending I/O still run
+	// after the preload's file-end cleanup, which is how such work logs late.
+	void (async () => {
+		while (fs.existsSync(logDir)) await fs.promises.stat(${JSON.stringify(tempRoot)});
+		logger.warn("after cleanup");
+		fs.writeFileSync(${JSON.stringify(lateDonePath)}, "done");
+		await logger.close();
+	})();
+});
+`;
+		const boundaryTestSource = `
+import { expect, test } from "bun:test";
+import * as fs from "node:fs";
+
+test("the earlier file's late log ran", async () => {
+	const deadline = Date.now() + 5000;
+	while (!fs.existsSync(${JSON.stringify(lateDonePath)}) && Date.now() < deadline) await Bun.sleep(10);
+	expect(fs.existsSync(${JSON.stringify(lateDonePath)})).toBe(true);
+});
+`;
+		await Promise.all([
+			fs.promises.writeFile(testPath, testSource),
+			fs.promises.writeFile(boundaryTestPath, boundaryTestSource),
+		]);
+		const childEnv: Record<string, string | undefined> = { ...process.env };
+		delete childEnv.GJC_LOG_DIR;
+		delete childEnv.GJC_TEST_PRELOAD_LOG_DIR_PROVENANCE;
+		delete childEnv.GJC_TEST_KEEP_TMP;
+		delete childEnv.XDG_STATE_HOME;
+		let recreatedLogDir: string | undefined;
+
+		try {
+			const child = Bun.spawn(
+				[process.execPath, "test", "--parallel=1", "--preload", preload, testPath, boundaryTestPath],
+				{ cwd: tempRoot, env: childEnv, stdout: "pipe", stderr: "pipe" },
+			);
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect(exitCode, `nested bun test failed:\n${stdout}\n${stderr}`).toBe(0);
+			const { logDir } = JSON.parse(await fs.promises.readFile(reportPath, "utf8")) as { logDir: string };
+			recreatedLogDir = logDir;
+			expect(fs.existsSync(logDir), `late log recreated ${logDir}`).toBe(false);
+		} finally {
+			if (recreatedLogDir) await fs.promises.rm(recreatedLogDir, { recursive: true, force: true });
+			await fs.promises.rm(tempRoot, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("GJC_TEST_KEEP_TMP=1 preserves isolated directories for debugging", async () => {
 		const tempRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), "gjc-preload-keep-cleanup-"));
 		const bridge = path.resolve(import.meta.dir, "../../../scripts/test-preload-after-all.ts");
