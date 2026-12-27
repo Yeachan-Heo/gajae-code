@@ -6,6 +6,7 @@ import { OutputSink } from "../../session/streaming-output";
 import type { ToolSession } from "../../tools";
 import { resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "../../tools/output-meta";
 import type { JsStatusEvent } from "../js/shared/types";
+import { registerPythonKernelOwnerDisposer } from "../owner-cleanup";
 import type { KernelDisplayOutput } from "./display";
 import {
 	checkPythonKernelAvailability,
@@ -1515,3 +1516,5 @@ export async function executePython(code: string, options?: PythonExecutorOption
 		tracked.request.finish();
 	}
 }
+
+registerPythonKernelOwnerDisposer(disposeKernelSessionsByOwner);

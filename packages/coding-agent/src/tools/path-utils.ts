@@ -1,6 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import { isEnoent } from "@gajae-code/utils/fs-error";
@@ -8,31 +6,15 @@ import { peekFile } from "@gajae-code/utils/peek-file";
 import type { Settings } from "../config/settings";
 import { InternalUrlRouter } from "../internal-urls";
 import type { MCPManager } from "../runtime-mcp/manager";
+import { expandTilde } from "../utils/expand-tilde";
 import { ToolError } from "./tool-errors";
 import type { WorkspaceConfinement } from "./workspace-confine";
+import { getActiveWorkspaceConfinement, runWithWorkspaceConfine } from "./workspace-confine-context";
 
-/**
- * The confinement of the session whose tool call is running, if any.
- *
- * AgentSession wraps each tool execution of a confined session in
- * {@link runWithWorkspaceConfine}, so tool code does not thread the instance
- * through every signature. Outside that scope (ordinary sessions) the helpers
- * below fall through to plain filesystem calls.
- */
-const activeConfinement = new AsyncLocalStorage<WorkspaceConfinement>();
-
-/** Run `fn` with `confinement` as the active boundary for every helper below. */
-export function runWithWorkspaceConfine<T>(confinement: WorkspaceConfinement, fn: () => T): T {
-	return activeConfinement.run(confinement, fn);
-}
-
-/** The active session boundary, or `undefined` for an ordinary session. */
-export function getActiveWorkspaceConfinement(): WorkspaceConfinement | undefined {
-	return activeConfinement.getStore();
-}
+export { expandTilde, getActiveWorkspaceConfinement, runWithWorkspaceConfine };
 
 function assertInsideActiveWorkspace(resolved: string, original: string): void {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement?.escapes(resolved)) return;
 	throw new ToolError(
 		`Path escapes the confined session root (${confinement.root}): ${original}. This session can only use its cwd and descendants.`,
@@ -41,7 +23,7 @@ function assertInsideActiveWorkspace(resolved: string, original: string): void {
 
 /** Reject a lexically admitted path whose real target leaves the confined root. */
 export async function assertRealpathInsideActiveWorkspace(resolved: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement || !(await confinement.realpathEscapes(resolved))) return;
 	throw new ToolError(
 		`Path resolves outside the confined session root (${confinement.root}): ${resolved}. This session can only use its cwd and descendants.`,
@@ -50,7 +32,7 @@ export async function assertRealpathInsideActiveWorkspace(resolved: string): Pro
 
 /** Read a file as text; confined sessions read through the pinned walk. */
 export async function readFileTextInsideActiveWorkspace(absolutePath: string): Promise<string> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return readTextFromDisk(absolutePath);
 	const handle = await confinement.openFile(absolutePath);
 	try {
@@ -64,7 +46,7 @@ export async function readFileTextInsideActiveWorkspace(absolutePath: string): P
 
 /** Open an existing file for reading; confined sessions open it through the pinned walk. */
 export async function openFileInsideActiveWorkspace(absolutePath: string): Promise<fs.promises.FileHandle> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return fs.promises.open(absolutePath, "r");
 	return confinement.openFile(absolutePath);
 }
@@ -75,7 +57,7 @@ export async function peekFileInsideActiveWorkspace<T>(
 	maxBytes: number,
 	op: (header: Uint8Array) => T,
 ): Promise<T> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return peekFile(absolutePath, maxBytes, op);
 	const handle = await confinement.openFile(absolutePath);
 	try {
@@ -107,7 +89,7 @@ async function confinedPathKind(confinement: WorkspaceConfinement, absolutePath:
 
 /** Look up what a path names; confined sessions look it up through the pinned walk. */
 export async function pathKindInsideActiveWorkspace(absolutePath: string): Promise<WorkspacePathKind> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (confinement) return confinedPathKind(confinement, absolutePath);
 	try {
 		return (await fs.promises.stat(absolutePath)).isDirectory() ? "directory" : "file";
@@ -125,7 +107,7 @@ export async function pathKindInsideActiveWorkspace(absolutePath: string): Promi
 export async function statInsideActiveWorkspace(
 	absolutePath: string,
 ): Promise<{ isDirectory: boolean; size: number; specialKind: string | undefined }> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		const stat = await fs.promises.stat(absolutePath);
 		return { isDirectory: stat.isDirectory(), size: stat.size, specialKind: specialFileKind(stat) };
@@ -159,7 +141,7 @@ export interface SearchBaseKind {
  * that is, or was swapped for, an outside symlink and report whether its target exists.
  */
 export async function statSearchBase(absolutePath: string): Promise<SearchBaseKind | undefined> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		try {
 			const stat = await fs.promises.stat(absolutePath);
@@ -182,14 +164,14 @@ export async function existsInsideActiveWorkspace(
 	absolutePath: string,
 	unconfinedExists: (absolutePath: string) => Promise<boolean>,
 ): Promise<boolean> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return unconfinedExists(absolutePath);
 	return (await confinedPathKind(confinement, absolutePath)) !== "missing";
 }
 
 /** Read a file's bytes; confined sessions read through the pinned walk. */
 export async function readFileBytesInsideActiveWorkspace(absolutePath: string): Promise<Uint8Array> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		const kind = specialFileKind(await fs.promises.stat(absolutePath));
 		if (kind) throw new Error(`Cannot open '${absolutePath}': it is a ${kind}, not a regular file or directory.`);
@@ -207,7 +189,7 @@ export async function readFileBytesInsideActiveWorkspace(absolutePath: string): 
 
 /** Replace a file; confined sessions publish atomically through the pinned walk. */
 export async function writeFileTextInsideActiveWorkspace(absolutePath: string, content: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await Bun.write(absolutePath, content);
 		return;
@@ -222,12 +204,12 @@ export async function writeFileTextInsideActiveWorkspace(absolutePath: string, c
  * write). An ordinary session admits everything here.
  */
 export async function assertWritableInsideActiveWorkspace(absolutePath: string, followFinal: boolean): Promise<void> {
-	await activeConfinement.getStore()?.assertWritable(absolutePath, followFinal);
+	await getActiveWorkspaceConfinement()?.assertWritable(absolutePath, followFinal);
 }
 
 /** Remove a file; confined sessions unlink through the pinned walk. */
 export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await fs.promises.unlink(absolutePath);
 		return;
@@ -237,7 +219,7 @@ export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise
 
 /** Create a directory tree; confined sessions create it through the pinned walk. */
 export async function mkdirInsideActiveWorkspace(absolutePath: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await fs.promises.mkdir(absolutePath, { recursive: true });
 		return;
@@ -536,16 +518,6 @@ export async function assertLocalOnlyReadPathsResolved(
 		if (isLocalOnlyReadBlockedPath(inspectionPath)) throw localOnlyReadError();
 		if ((await resolveLocalOnlyTarget(inspectionPath)) === "remote") throw localOnlyReadError();
 	}
-}
-
-export function expandTilde(filePath: string, home?: string): string {
-	if (filePath.charCodeAt(0) !== 0x7e) return filePath;
-	const h = home ?? os.homedir();
-	if (filePath === "~") return h;
-	if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
-		return h + filePath.slice(1);
-	}
-	return path.join(h, filePath.slice(1));
 }
 
 export function expandPath(filePath: string): string {
@@ -1100,7 +1072,7 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
 	// A confined session probes spellings only beneath its root: through an outside
 	// symlink, which spelling exists would describe outside files.
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	const fileExists = confinement ? (candidate: string) => confinement.existsBeneathRootSync(candidate) : pathExists;
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];

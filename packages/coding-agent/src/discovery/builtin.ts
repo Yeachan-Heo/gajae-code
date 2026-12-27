@@ -24,7 +24,7 @@ import { type SystemPrompt, systemPromptCapability } from "../capability/system-
 import { type CustomTool, toolCapability } from "../capability/tool";
 import type { LoadContext, LoadResult } from "../capability/types";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
-import { expandTilde } from "../tools/path-utils";
+import { expandTilde } from "../utils/expand-tilde";
 import {
 	buildRuleFromMarkdown,
 	canonicalizePathWithinHome,
@@ -37,6 +37,7 @@ import {
 	getUserSkillScanDirs,
 	loadFilesFromDir,
 	readContainedFile,
+	readProjectSettingsFile,
 	SOURCE_PATHS,
 	scanSkillsFromDir,
 } from "./helpers";
@@ -267,7 +268,7 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 
 	const userAgentDir = resolveUserAgentDir(ctx);
 	const paths = [
-		...getProjectConfigDirs().flatMap(projectConfigDir => [
+		...(ctx.excludeProjectScope ? [] : getProjectConfigDirs()).flatMap(projectConfigDir => [
 			{ path: path.join(ctx.cwd, projectConfigDir, "mcp.json"), level: "project" as const },
 			{ path: path.join(ctx.cwd, projectConfigDir, ".mcp.json"), level: "project" as const },
 		]),
@@ -1000,6 +1001,12 @@ registerProvider<CustomTool>(toolCapability.id, {
 });
 
 // Settings
+function readSettingsFile(ctx: LoadContext, file: string, scope: ReadScope): Promise<string | null> {
+	return scope === "project" && !ctx.isolatedHome
+		? readProjectSettingsFile(ctx, file)
+		: readBuiltinFile(ctx, file, scope);
+}
+
 async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 	const items: Settings[] = [];
 	const warnings: string[] = [];
@@ -1018,7 +1025,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 	for (const { dir, level } of await getConfigDirs(ctx)) {
 		const scope = readScopeForLevel(level);
 		const settingsPath = await canonicalBuiltinPath(ctx, path.join(dir, "settings.json"), scope);
-		const settingsContent = settingsPath ? await readBuiltinFile(ctx, settingsPath, scope) : null;
+		const settingsContent = settingsPath ? await readSettingsFile(ctx, settingsPath, scope) : null;
 		if (settingsContent && settingsPath) {
 			const data = tryParseJson<Record<string, unknown>>(settingsContent);
 			if (data) {
@@ -1035,7 +1042,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 
 		const configPath = await canonicalBuiltinPath(ctx, path.join(dir, "config.yml"), scope);
 		if (!configPath) continue;
-		const configContent = await readBuiltinFile(ctx, configPath, scope);
+		const configContent = await readSettingsFile(ctx, configPath, scope);
 		if (!configContent) continue;
 
 		const data = parseYamlSettings(configContent, configPath);

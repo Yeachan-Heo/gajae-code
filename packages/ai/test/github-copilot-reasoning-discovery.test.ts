@@ -251,6 +251,16 @@ describe("GitHub Copilot advertised capabilities", () => {
 		}
 	});
 
+	it("does not treat an embedding or completion endpoint as an available chat model", async () => {
+		const models = await discoverCopilotModels([
+			{ id: "embedding", capabilities: { type: "embeddings" } },
+			{ id: "autocomplete", capabilities: { type: "completion" } },
+			{ id: "chat", capabilities: { type: "chat" } },
+			{ id: "untyped" },
+		]);
+		expect(models.map(model => model.id)).toEqual(["chat", "untyped"]);
+	});
+
 	it("does not inherit bundled levels when a live Copilot row omits effort support", async () => {
 		const models = await discoverCopilotModels([
 			{ id: "gpt-6-astra", supported_endpoints: ["/responses"], capabilities: { supports: {} } },
@@ -268,6 +278,32 @@ describe("GitHub Copilot advertised capabilities", () => {
 			const payload = await captureResponsesPayload(model, { reasoning: Effort.High }, model.id);
 			expect(payload.reasoning).toBeUndefined();
 		}
+	});
+
+	it("does not inherit bundled reasoning for Claude Haiku 4.5 when a live row omits effort support", async () => {
+		// The static-only fallback keeps its bundled policy; only the live row fails closed.
+		expect(getBundledModel("github-copilot", "claude-haiku-4.5")?.reasoning).toBe(true);
+		const models = await discoverCopilotModels([
+			{
+				id: "claude-haiku-4.5",
+				supported_endpoints: ["/v1/messages"],
+				capabilities: {
+					limits: { max_prompt_tokens: 128_000, max_output_tokens: 32_000 },
+				},
+			},
+		]);
+
+		const model = modelById(models, "claude-haiku-4.5");
+		expect(model.api).toBe("anthropic-messages");
+		expect(model.advertisedCapabilities).toBe(true);
+		expect(model.reasoning).toBe(false);
+		expect(model.thinking).toBeUndefined();
+		expect(getSupportedEfforts(model)).toEqual([]);
+		expect(model.contextWindow).toBe(128_000);
+		expect(model.maxTokens).toBe(32_000);
+		const payload = await captureAnthropicPayload(model, { reasoning: Effort.High }, model.id);
+		expect(payload.thinking).toBeUndefined();
+		expect(payload.output_config).toBeUndefined();
 	});
 
 	it("preserves automatic tool choice in the raw Fable catalog and discovery", async () => {

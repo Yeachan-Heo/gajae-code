@@ -32,6 +32,8 @@ import {
 	ULTRAGOAL_SUCCESSION_FENCE_SCHEMA,
 	ultragoalSuccessionFencePath,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-succession";
+import { GoalTool } from "@gajae-code/coding-agent/goals/tools/goal-tool";
+import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { assertUltragoalAskAllowed } from "@gajae-code/coding-agent/tools/ultragoal-ask-guard";
 import { YAML } from "bun";
 import { mulberry32 } from "../helpers/seeded-random";
@@ -56,6 +58,13 @@ async function setProjectBudget(cwd: string, budget: number): Promise<void> {
 	);
 }
 
+async function setAgentBudget(agentDir: string, budget: number): Promise<void> {
+	await fs.writeFile(
+		path.join(agentDir, "config.yml"),
+		YAML.stringify({ gjc: { ultragoal: { nudgeBudget: budget } } }, null, 2),
+	);
+}
+
 const SINGLE_BRIEF = "Implement the story";
 const MULTI_BRIEF =
 	"Shared context.\n\n@goal: First story\nDo the first thing.\n\n@goal: Second story\nDo the second thing.";
@@ -63,6 +72,27 @@ const DEFAULT_OBJECTIVE_GOAL = {
 	objective: DEFAULT_ULTRAGOAL_OBJECTIVE,
 	status: "active",
 };
+
+function createDropGoalTool(options: {
+	cwd: string;
+	agentDir: string;
+	skipProjectSettings: boolean;
+	dropGoal: () => Promise<null>;
+}): GoalTool {
+	const session = {
+		cwd: options.cwd,
+		settings: {
+			skipsProjectSettings: options.skipProjectSettings,
+			getAgentDir: () => options.agentDir,
+		},
+		getSessionAgentDir: () => options.agentDir,
+		getSessionId: () => TEST_SESSION_ID,
+		getGoalModeState: () => ({ enabled: true, mode: "active", goal: DEFAULT_OBJECTIVE_GOAL }),
+		getGoalRuntime: () => ({ dropGoal: options.dropGoal }),
+	} as unknown as ToolSession;
+	return new GoalTool(session);
+}
+
 const NUDGE_TARGET_STATUSES = ["active", "pending", "failed"] as const;
 const NUDGE_TARGET_STATUS_SET = new Set<string>(NUDGE_TARGET_STATUSES);
 const GENERATED_GOAL_STATUSES = [
@@ -702,6 +732,51 @@ describe("ultragoal nudge guard", () => {
 		expect(summary.nudgeRemaining).toBe(9);
 		const ledger = await readUltragoalLedger(cwd, TEST_SESSION_ID);
 		expect(summary.nudgeCount).toBe(countUltragoalNudges(ledger, "G001"));
+	});
+
+	it("GoalTool forwards skipProjectSettings so the profile budget overrides a conflicting project budget", async () => {
+		const cwd = await tempDir();
+		const agentDir = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 0);
+		await setAgentBudget(agentDir, 2);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+		const tool = createDropGoalTool({
+			cwd,
+			agentDir,
+			skipProjectSettings: true,
+			dropGoal: async () => null,
+		});
+
+		await expect(tool.execute("call-drop", { op: "drop" })).rejects.toThrow(/try-harder nudge \(1\/2\)/);
+		const ledger = await readUltragoalLedger(cwd, TEST_SESSION_ID);
+		const nudges = ledger.filter(event => event.event === "nudge");
+		expect(nudges).toHaveLength(1);
+		expect(nudges[0]).toMatchObject({ goalId: "G001", surface: "drop", attempt: 1 });
+	});
+
+	it("GoalTool skipProjectSettings ignores a conflicting project budget when the profile budget is 0", async () => {
+		const cwd = await tempDir();
+		const agentDir = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await setProjectBudget(cwd, 5);
+		await setAgentBudget(agentDir, 0);
+		await createUltragoalPlan({ cwd, brief: SINGLE_BRIEF });
+		let dropped = false;
+		const tool = createDropGoalTool({
+			cwd,
+			agentDir,
+			skipProjectSettings: true,
+			dropGoal: async () => {
+				dropped = true;
+				return null;
+			},
+		});
+
+		await expect(tool.execute("call-drop", { op: "drop" })).resolves.toBeDefined();
+		expect(dropped).toBe(true);
+		const ledger = await readUltragoalLedger(cwd, TEST_SESSION_ID);
+		expect(ledger.filter(event => event.event === "nudge")).toEqual([]);
 	});
 
 	// Pure diagnostics must never append a nudge row.

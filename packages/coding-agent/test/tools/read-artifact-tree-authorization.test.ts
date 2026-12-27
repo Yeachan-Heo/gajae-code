@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -7,6 +7,7 @@ import type { AgentToolContext } from "@gajae-code/agent-core";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { InternalUrlRouter } from "@gajae-code/coding-agent/internal-urls";
 import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
+import type { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
@@ -31,6 +32,8 @@ function toolSessionFor(sessionManager: SessionManager, cwd: string): ToolSessio
 		getSessionSpawns: () => "*",
 		getArtifactsDir: () => sessionManager.getArtifactsDir(),
 		getArtifactManager: () => sessionManager.getArtifactManager(),
+		getSnapshotArtifactsDir: () => sessionManager.getSnapshotArtifactsDir(),
+		isArtifactManagerAuthorized: (manager: ArtifactManager) => sessionManager.isArtifactManagerAuthorized(manager),
 		getAuthorizedArtifactsDirs: () => {
 			const manager = sessionManager.getArtifactManager();
 			return manager ? [manager.dir] : [];
@@ -91,6 +94,170 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 	InternalUrlRouter.resetForTests();
 	fs.rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe("ReadTool managed artifact authority", () => {
+	let owner: SessionManager;
+	let session: ToolSession;
+
+	beforeEach(() => {
+		owner = SessionManager.create(tempDir, SessionManager.managedDestination(tempDir, path.join(tempDir, "agent")));
+		session = toolSessionFor(owner, tempDir);
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		await owner.close();
+	});
+
+	it("does not pass artifact capabilities to unrelated protocol handlers", async () => {
+		InternalUrlRouter.instance().register({
+			scheme: "probe",
+			immutable: true,
+			async resolve(url, context) {
+				expect(context).not.toHaveProperty("managedArtifactReader");
+				expect(context).not.toHaveProperty("getArtifactManager");
+				expect(context).not.toHaveProperty("isArtifactManagerAuthorized");
+				return { url: url.href, content: "isolated", contentType: "text/plain", size: 8 };
+			},
+		});
+		expect(textOf(await readInternalUrl(session, "probe://example"))).toContain("isolated");
+	});
+
+	it("reads an inclusive SSH range through one captured descriptor", async () => {
+		const manager = owner.getArtifactManager()!;
+		const id = await manager.save("abcREMOTEdef", "ssh");
+		const store = manager.getManagedStore()!;
+		const capture = spyOn(store, "captureArtifactDescriptor");
+		const read = spyOn(store, "readRangeExpectedSync");
+		const text = textOf(await readInternalUrl(session, `artifact://${id}?range=3-8`));
+		expect(text).toContain("<untrusted-content>");
+		expect(text).toContain("REMOTE");
+		expect(text).not.toContain("abc");
+		expect(text).not.toContain("def");
+		expect(capture).toHaveBeenCalledTimes(1);
+		expect(read).toHaveBeenCalledWith(`${id}.ssh.log`, 3, 6, capture.mock.results[0].value);
+	});
+
+	it("reads only the snapshot root and rejects a root change before delivery", async () => {
+		const file = path.join(tempDir, "snapshot.jsonl");
+		const header = { type: "session", version: 5, id: "snapshot", timestamp: new Date().toISOString(), cwd: tempDir };
+		await Bun.write(file, `${JSON.stringify(header)}\n`);
+		await Bun.write(path.join(tempDir, "snapshot", "7.note.log"), "snapshot bytes");
+		await Bun.write(path.join(tempDir, "8.note.log"), "outside");
+		const snapshot = await SessionManager.openReadOnlySnapshot(file);
+		try {
+			const reader = toolSessionFor(snapshot, tempDir);
+			reader.getAuthorizedArtifactsDirs = () => [tempDir];
+			expect(textOf(await readInternalUrl(reader, "artifact://7"))).toContain("snapshot bytes");
+			expect(snapshot.getArtifactManager()).toBeNull();
+			await expect(readInternalUrl(reader, "artifact://8")).rejects.toThrow("artifact://8 not found");
+
+			const router = InternalUrlRouter.instance();
+			const resolve = router.resolve.bind(router);
+			spyOn(router, "resolve").mockImplementationOnce(async (...args) => {
+				const resource = await resolve(...args);
+				reader.getArtifactsDir = () => tempDir;
+				return resource;
+			});
+			await expect(readInternalUrl(reader, "artifact://7")).rejects.toThrow("not authorized");
+		} finally {
+			await snapshot.close();
+		}
+	});
+
+	it("requires both the live manager and its authorized root", async () => {
+		const manager = owner.getArtifactManager()!;
+		const id = await manager.save("secret", "note");
+		const url = `artifact://${id}`;
+		await expect(readInternalUrl({ ...session, isArtifactManagerAuthorized: () => false }, url)).rejects.toThrow(
+			"not authorized",
+		);
+		await expect(readInternalUrl({ ...session, getArtifactManager: () => null }, url)).rejects.toThrow(
+			"not authorized",
+		);
+		const other = { ...session, getArtifactsDir: () => tempDir, getAuthorizedArtifactsDirs: () => [] };
+		await expect(readInternalUrl(other, url)).rejects.toThrow("not authorized");
+	});
+
+	it("discards bytes when authority expires during the read", async () => {
+		const manager = owner.getArtifactManager()!;
+		const id = await manager.save("secret", "note");
+		const read = spyOn(manager.getManagedStore()!, "readRangeExpectedSync");
+		const expiring = { ...session, isArtifactManagerAuthorized: () => read.mock.calls.length === 0 };
+		await expect(readInternalUrl(expiring, `artifact://${id}`)).rejects.toThrow("not authorized");
+		expect(read).toHaveBeenCalledTimes(1);
+	});
+
+	for (const revoked of ["manager", "root", "root accessor", "permission"]) {
+		it(`rejects a revoked ${revoked} between protocol resolution and delivery`, async () => {
+			const manager = owner.getArtifactManager()!;
+			const id = await manager.save("secret", "note");
+			const store = manager.getManagedStore()!;
+			const read = store.readRangeExpectedSync.bind(store);
+			let expired = false;
+			spyOn(store, "readRangeExpectedSync").mockImplementation((...args) => {
+				const bytes = read(...args);
+				queueMicrotask(() => {
+					expired = true;
+					if (revoked === "root accessor") expiring.getArtifactsDir = () => tempDir;
+				});
+				return bytes;
+			});
+			const expiring = {
+				...session,
+				getArtifactManager: () => (expired && revoked === "manager" ? null : manager),
+				isArtifactManagerAuthorized: () => !expired || revoked !== "permission",
+				getArtifactsDir: () => (expired && revoked === "root" ? tempDir : manager.dir),
+				getAuthorizedArtifactsDirs: () => [],
+			};
+			await expect(readInternalUrl(expiring, `artifact://${id}`)).rejects.toThrow("not authorized");
+			expect(expired).toBe(true);
+		});
+	}
+
+	it("refuses a path replaced after capture even if the size stays the same", async () => {
+		const manager = owner.getArtifactManager()!;
+		const id = await manager.save("before", "note");
+		const store = manager.getManagedStore()!;
+		const capture = store.captureArtifactDescriptor.bind(store);
+		const changed = spyOn(store, "captureArtifactDescriptor").mockImplementationOnce(name => {
+			const descriptor = capture(name);
+			const file = path.join(manager.dir, name);
+			fs.renameSync(file, `${file}.prior`);
+			fs.writeFileSync(file, "second", { mode: 0o600 });
+			return descriptor;
+		});
+		await expect(readInternalUrl(session, `artifact://${id}`)).rejects.toThrow();
+		expect(changed).toHaveBeenCalledTimes(1);
+	});
+
+	it.skipIf(process.platform === "win32")("rejects symlinks and hard links instead of reopening by path", async () => {
+		const manager = owner.getArtifactManager()!;
+		await manager.save("initialize", "note");
+		const outside = path.join(tempDir, "outside");
+		fs.writeFileSync(outside, "secret", { mode: 0o600 });
+		fs.symlinkSync(outside, path.join(manager.dir, "81.note.log"));
+		fs.linkSync(outside, path.join(manager.dir, "82.note.log"));
+		await expect(readInternalUrl(session, "artifact://81")).rejects.toThrow();
+		await expect(readInternalUrl(session, "artifact://82")).rejects.toThrow();
+	});
+
+	it("checks other roots for duplicates but never falls back to their files", async () => {
+		const manager = owner.getArtifactManager()!;
+		const id = await manager.save("managed", "note");
+		const multi = { ...session, getAuthorizedArtifactsDirs: () => [manager.dir, tempDir] };
+		fs.writeFileSync(path.join(tempDir, `${id}.other`), "duplicate");
+		fs.writeFileSync(path.join(tempDir, "83.other"), "fallback");
+		await expect(readInternalUrl(multi, `artifact://${id}`)).rejects.toThrow("ambiguous id");
+		await expect(readInternalUrl(multi, "artifact://83")).rejects.toThrow("artifact://83 not found");
+		const extra = path.join(tempDir, "extra");
+		fs.mkdirSync(extra);
+		fs.writeFileSync(path.join(extra, "83.duplicate"), "also not authorized for bytes");
+		await expect(
+			readInternalUrl({ ...multi, getAuthorizedArtifactsDirs: () => [tempDir, extra] }, "artifact://83"),
+		).rejects.toThrow("ambiguous id");
+	});
 });
 
 describe("ReadTool artifact:// / agent:// tree authorization (tool boundary)", () => {

@@ -35,6 +35,7 @@ export const TtyWriter = nativeBindings.TtyWriter;
 
 // functions
 export const __gjcInstallTokioRuntime = nativeBindings.__gjcInstallTokioRuntime;
+export const __piNativesConfinedFsV1 = nativeBindings.__piNativesConfinedFsV1;
 export const __piNativesPublishOutcomeV1 = nativeBindings.__piNativesPublishOutcomeV1;
 export const __piNativesTwoPassPruneV1 = nativeBindings.__piNativesTwoPassPruneV1;
 export const __piNativesV0_24_1 = nativeBindings.__piNativesV0_24_1;
@@ -65,6 +66,7 @@ export const editPatchApplyText = nativeBindings.editPatchApplyText;
 export const editSeekSequence = nativeBindings.editSeekSequence;
 export const encodeSixel = nativeBindings.encodeSixel;
 export const exactRemoveDirectoryTree = nativeBindings.exactRemoveDirectoryTree;
+export const exactReplaceOwnerOnlyPath = nativeBindings.exactReplaceOwnerOnlyPath;
 export const exactReplacePath = nativeBindings.exactReplacePath;
 export const exactReplaceRetained = nativeBindings.exactReplaceRetained;
 export const exactRestore = nativeBindings.exactRestore;

@@ -77,6 +77,12 @@ import { kProviderResolvedToolCall, type ProviderResolvedCarrier } from "../util
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { TransportFailureFacts } from "../utils/fallback-transport";
 import { getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
+import {
+	acpProviderDispatch,
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	markLocalDispatchRefusal,
+} from "../utils/provider-dispatch";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
 import {
 	type AcpAgentPeer,
@@ -1959,6 +1965,17 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			this.#activePromptModelId = model.id;
 			arm(idleTimeoutMs, "agent-update");
 			turn.rearmIdle = () => arm(idleTimeoutMs, "agent-update");
+			const dispatchAdmission = invokeProviderDispatch(
+				options?.onProviderDispatch,
+				acpProviderDispatch(model.api, model.baseUrl),
+			);
+			void dispatchAdmission.catch(() => undefined);
+			const finalizeDispatch = await Promise.race([dispatchAdmission, turn.cancellation.then(() => null)]);
+			if (finalizeDispatch === null || turn.settled) {
+				if (finalizeDispatch === null) this.#stopChildIfMatches(procAtTurn);
+				return;
+			}
+			finalizeProviderDispatch(finalizeDispatch);
 			const promptCall = this.#connection!.prompt({ sessionId: session.id, prompt: blocks });
 			void promptCall.catch(() => undefined);
 			this.#inFlightPrompt = { promise: promptCall, sessionId: session.id };
@@ -1999,6 +2016,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			if (!turn.settled) {
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				applyTurnError(output, mapped, spawnFailureMessage(mapped));
+				markLocalDispatchRefusal(output, mapped);
 				settleTurn(turn, output.stopReason === "aborted" ? "aborted" : "error");
 			}
 		} finally {
@@ -2218,6 +2236,17 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			this.#lastUsageUpdateUsed = undefined;
 			this.#activePromptModelId = model.id;
 			arm(idleTimeoutMs, "agent-update");
+			const dispatchAdmission = invokeProviderDispatch(
+				options?.onProviderDispatch,
+				acpProviderDispatch(model.api, model.baseUrl),
+			);
+			void dispatchAdmission.catch(() => undefined);
+			const finalizeDispatch = await Promise.race([dispatchAdmission, turn.cancellation.then(() => null)]);
+			if (finalizeDispatch === null || turn.settled) {
+				if (finalizeDispatch === null) this.#stopChildIfMatches(procAtTurn);
+				return;
+			}
+			finalizeProviderDispatch(finalizeDispatch);
 			const promptPromise = this.#connection!.prompt({ sessionId: session.id, prompt: promptBlocks });
 			void promptPromise.catch(() => undefined);
 			const inFlight: InFlightPrompt = { promise: promptPromise, sessionId: session.id };
@@ -2231,6 +2260,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			if (!turn.settled) {
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				applyTurnError(output, mapped, spawnFailureMessage(mapped));
+				markLocalDispatchRefusal(output, mapped);
 				settleTurn(turn, output.stopReason === "aborted" ? "aborted" : "error");
 			}
 			this.#inFlightPrompt = null;

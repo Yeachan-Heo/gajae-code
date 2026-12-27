@@ -163,12 +163,20 @@ function getOpenRouterFallbackModelIds(modelId: string): string[] {
 	return orderedCandidates;
 }
 
+const requestedIdAliasSources = new WeakMap<Model<Api>, Model<Api>>();
+
+export function getResolverAliasSource(model: Model<Api>): Model<Api> | undefined {
+	return requestedIdAliasSources.get(model);
+}
+
 function cloneModelWithRequestedId(model: Model<Api>, requestedId: string): Model<Api> {
-	return {
+	const cloned: Model<Api> = {
 		...model,
 		id: requestedId,
 		...(model.name === model.id ? { name: requestedId } : {}),
 	};
+	requestedIdAliasSources.set(cloned, model);
+	return cloned;
 }
 
 const providerModelIndexes = new WeakMap<
@@ -1048,6 +1056,7 @@ export function resolveModelOverride(
 			matchPreferences,
 			modelRegistry,
 			sessionId,
+			credentialSessionId,
 			aliasIntent,
 		});
 		if (model) {
@@ -1404,6 +1413,7 @@ export function resolveRoleSelection(
 	settings: Settings,
 	availableModels: Model<Api>[],
 	modelRegistry?: CanonicalModelRegistry,
+	credentialSessionId?: string,
 ): { model: Model<Api>; thinkingLevel?: ThinkingLevel } | undefined {
 	const matchPreferences = { usageOrder: settings.getStorage()?.getModelUsageOrder() };
 	for (const role of roles) {
@@ -1411,6 +1421,7 @@ export function resolveRoleSelection(
 			settings,
 			matchPreferences,
 			modelRegistry,
+			credentialSessionId,
 		});
 		if (resolved.model && (role === "image" || !isImageOnlyModel(resolved.model))) {
 			return { model: resolved.model, thinkingLevel: resolved.thinkingLevel };
@@ -1423,6 +1434,7 @@ function resolveExactCanonicalScopePattern(
 	pattern: string,
 	modelRegistry: Pick<ModelRegistry, "getCanonicalVariants">,
 	availableModels: Model<Api>[],
+	credentialSessionId?: string,
 ): { models: Model<Api>[]; thinkingLevel?: ThinkingLevel; explicitThinkingLevel: boolean } | undefined {
 	// Exact concrete selectors must win before a suffix is interpreted as thinking.
 	// This preserves canonical/OpenRouter model IDs that themselves contain colons.
@@ -1439,7 +1451,7 @@ function resolveExactCanonicalScopePattern(
 	const explicitThinkingLevel = thinkingLevel !== undefined;
 
 	const variants = modelRegistry
-		.getCanonicalVariants(canonicalId, { availableOnly: true, candidates: availableModels })
+		.getCanonicalVariants(canonicalId, { availableOnly: true, candidates: availableModels, credentialSessionId })
 		.map(variant => variant.model);
 	if (variants.length === 0) {
 		return undefined;
@@ -1510,7 +1522,12 @@ function resolveModelScopeSync(
 			continue;
 		}
 
-		const exactCanonical = resolveExactCanonicalScopePattern(pattern, modelRegistry, availableModels);
+		const exactCanonical = resolveExactCanonicalScopePattern(
+			pattern,
+			modelRegistry,
+			availableModels,
+			credentialSessionId,
+		);
 		if (exactCanonical) {
 			for (const model of exactCanonical.models) {
 				addScopedModel({
@@ -1528,6 +1545,7 @@ function resolveModelScopeSync(
 		const { model, thinkingLevel, warning, explicitThinkingLevel } = resolveSelector(pattern, availableModels, {
 			modelRegistry,
 			preferences,
+			credentialSessionId,
 		});
 
 		if (warning) {
@@ -1572,23 +1590,56 @@ export async function resolveModelScope(
  * model matches any pattern — callers MUST treat this as "no usable model"
  * rather than falling back to the global default (see issue #1022).
  */
+export function resolveAllowedModelsForEnabledPatternsSync(
+	patterns: readonly string[] | undefined,
+	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
+	preferences?: ModelMatchPreferences,
+	credentialSessionId?: string,
+): Model<Api>[] {
+	const available = modelRegistry.getAvailable(credentialSessionId);
+	if (!patterns || patterns.length === 0) {
+		return available;
+	}
+	const scoped = resolveModelScopeSync([...patterns], modelRegistry, preferences, credentialSessionId);
+	if (scoped.length === 0) {
+		return [];
+	}
+	const allowed = new Set(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`));
+	return available.filter(model => allowed.has(`${model.provider}/${model.id}`));
+}
+
+export function isModelAllowedByEnabledPatternsSync(
+	model: Model<Api>,
+	patterns: readonly string[] | undefined,
+	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
+	preferences?: ModelMatchPreferences,
+	credentialSessionId?: string,
+): boolean {
+	const available = modelRegistry.getAvailable(credentialSessionId);
+	if (!available.some(candidate => modelsAreEqual(candidate, model))) return false;
+	if (!patterns || patterns.length === 0) return true;
+	const registryView: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants"> = {
+		getAvailable: () => available,
+		getCanonicalVariants: (canonicalId, options) =>
+			modelRegistry.getCanonicalVariants(canonicalId, { ...options, candidates: available }),
+	};
+	return resolveModelScopeSync([...patterns], registryView, preferences, credentialSessionId).some(entry =>
+		modelsAreEqual(entry.model, model),
+	);
+}
+
 export function resolveAllowedModelsSync(
 	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
 	settings: Settings | undefined,
 	preferences?: ModelMatchPreferences,
 	credentialSessionId?: string,
 ): Model<Api>[] {
-	const available = modelRegistry.getAvailable(credentialSessionId);
-	const patterns = settings?.get("enabledModels");
-	if (!patterns || patterns.length === 0) {
-		return available;
-	}
-	const scoped = resolveModelScopeSync(patterns, modelRegistry, preferences, credentialSessionId);
-	if (scoped.length === 0) {
-		return [];
-	}
-	const allowed = new Set(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`));
-	return available.filter(model => allowed.has(`${model.provider}/${model.id}`));
+	return resolveAllowedModelsForEnabledPatternsSync(
+		settings?.get("enabledModels"),
+		modelRegistry,
+		preferences,
+		credentialSessionId,
+	);
 }
 
 export async function resolveAllowedModels(

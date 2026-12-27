@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { shortenPath } from "../tools/render-utils";
+import { shortenPath } from "../utils/shorten-path";
 
 export type GjcLaunchWorktreeMode =
 	| { enabled: false }

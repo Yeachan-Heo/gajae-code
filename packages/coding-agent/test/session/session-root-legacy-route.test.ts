@@ -22,6 +22,7 @@ import {
 	ManagedCommittedMutationError,
 	ManagedReplaceError,
 	ManagedSessionDescendantStore,
+	RefusedReplacementCleanupPendingError,
 } from "../../src/session/internal/managed-session-storage";
 import { sessionClaimSetOf } from "../../src/session/internal/session-claim-set";
 import {
@@ -356,7 +357,7 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 	] as const)("%s failing with a refused-copy cleanup pending is retryable, not a stop", async method => {
 		const { sessionManager, file } = await prompted("observe");
 		vi.spyOn(ManagedSessionDescendantStore.prototype, method).mockImplementationOnce(() => {
-			throw new Error("managed_replace_receipt_cleanup_pending:io_error");
+			throw new RefusedReplacementCleanupPendingError();
 		});
 		const before = await Bun.file(file).text();
 		if (method === "appendExpectedSync") {

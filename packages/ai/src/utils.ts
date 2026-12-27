@@ -7,6 +7,7 @@ import type {
 	OpenAIResponsesHistoryPayload,
 	ProviderPayload,
 } from "./types";
+import { omitResponsesAudioParts } from "./utils/openai-responses-audio";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
 
@@ -423,10 +424,11 @@ function sanitizeResponsesStringFieldsForReplay(item: Record<string, unknown>): 
 		item.input = stringifyResponsesStringParamForReplay(item.input);
 	}
 	if ((item.type === "function_call_output" || item.type === "custom_tool_call_output") && "output" in item) {
+		const output = Array.isArray(item.output) ? omitResponsesAudioParts(item.output) : item.output;
 		item.output =
-			typeof item.output === "string"
-				? neutralizeReservedControlTokens(item.output.toWellFormed())
-				: stringifyResponsesStringParamForReplay(item.output);
+			typeof output === "string"
+				? neutralizeReservedControlTokens(output.toWellFormed())
+				: stringifyResponsesStringParamForReplay(output);
 	}
 }
 
@@ -460,6 +462,7 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	if (typeof item.call_id === "string") {
 		sanitizedItem.call_id = normalizeReplayedResponsesHistoryCallId(item.call_id, normalizedCallIds);
 	}
+	if (item.type === "video_metadata_call" || item.type === "video_read_call") sanitizedItem.id = item.id;
 	sanitizeResponsesStringFieldsForReplay(sanitizedItem);
 
 	return sanitizedItem as unknown as OpenAIResponsesReplayItem;

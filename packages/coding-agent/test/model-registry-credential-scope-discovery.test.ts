@@ -7,9 +7,10 @@ import { ModelRegistry } from "../src/config/model-registry";
 
 const openStorages: AuthStorage[] = [];
 
-function oauth(name: string) {
+function oauth(name: string, origin: string) {
 	return {
 		type: "oauth" as const,
+		origin,
 		access: `${name}-token`,
 		refresh: `${name}-refresh`,
 		expires: Date.now() + 60 * 60_000,
@@ -20,7 +21,7 @@ function oauth(name: string) {
 
 async function createStorage(order: readonly string[]): Promise<AuthStorage> {
 	const store = await SqliteAuthCredentialStore.open(":memory:");
-	for (const name of order) store.saveOAuth("pinned-discovery", oauth(name));
+	for (const name of order) store.saveOAuth("pinned-discovery", oauth(name, "https://catalog.example.test"));
 	const storage = new AuthStorage(store);
 	await storage.reload();
 	openStorages.push(storage);
@@ -101,15 +102,17 @@ describe("model discovery credential scopes", () => {
 				throw new Error("invalid_grant: refresh token revoked");
 			},
 		});
+		const origin = "https://revoked-catalog.example.test";
 		await storage.set("revoked-pinned-discovery", [
 			{
 				type: "oauth",
+				origin,
 				access: "revoked-access",
 				refresh: "revoked-refresh",
 				expires: Date.now() - 60_000,
 				email: "revoked@example.com",
 			},
-			oauth("alternate"),
+			oauth("alternate", origin),
 		]);
 		expect(storage.listCredentialInventory("revoked-pinned-discovery").map(row => row.email)).toEqual([
 			"revoked@example.com",
