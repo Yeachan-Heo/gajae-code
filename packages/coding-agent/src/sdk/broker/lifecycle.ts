@@ -142,6 +142,7 @@ import {
 import {
 	cancellableSleep,
 	DEFAULT_BROKER_PRESPAWN_PREPARATION_TIMEOUT_MS,
+	DEFAULT_DEPENDENCY_PREPARATION_TIMEOUT_MS,
 	DEFAULT_READINESS_TIMEOUT_MS,
 	deriveLifecycleOuterDeadlines,
 	isValidReadinessTimeoutMs,
@@ -6456,11 +6457,29 @@ export async function prepareBrokerLaunchWorktree(
 	plan: GjcLaunchWorktreePlan,
 	opts: { signal?: AbortSignal; deadlineAt: number },
 ): Promise<SessionLifecycleWorktreeReceipt> {
-	return await preparePlannedWorktree(plan, {
-		signal: opts.signal ?? new AbortController().signal,
+	const signal = opts.signal ?? new AbortController().signal;
+	const receipt = await preparePlannedWorktree(plan, {
+		signal,
 		deadlineAt: opts.deadlineAt,
 		now: Date.now,
 	});
+	try {
+		const dependencyDeadlineAt = Date.now() + DEFAULT_DEPENDENCY_PREPARATION_TIMEOUT_MS;
+		const depHook = ensureReusableNodeModulesForTest;
+		if (depHook) {
+			await depHook(plan.repoRoot, plan.worktreePath, { signal, deadlineAt: dependencyDeadlineAt });
+		} else {
+			await ensureReusableNodeModulesCancellable(plan.repoRoot, plan.worktreePath, {
+				signal,
+				deadlineAt: dependencyDeadlineAt,
+				now: () => Date.now(),
+			});
+		}
+	} catch (error) {
+		if (receipt.created && !receipt.reused) removeOwnedLaunchWorktree(plan, receipt);
+		throw error;
+	}
+	return receipt;
 }
 
 async function preparePlannedWorktree(

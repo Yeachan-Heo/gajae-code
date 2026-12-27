@@ -3911,11 +3911,19 @@ export class Broker {
 							...(prepared.branch ? { branch: prepared.branch } : {}),
 						};
 					} catch (caught) {
-						if ((caught as { code?: string }).code === "worktree_preparation_timeout")
+						const code = (caught as { code?: string }).code;
+						if (code === "worktree_preparation_timeout")
 							return await settlePreparedRejection(
 								error(
 									"worktree_preparation_timeout",
 									"Worktree preparation exceeded its deadline before the child was launched.",
+								),
+							);
+						if (code === "dependency_preparation_timeout")
+							return await settlePreparedRejection(
+								error(
+									"dependency_preparation_timeout",
+									"Dependency preparation exceeded its deadline before the child was launched.",
 								),
 							);
 						return await settlePreparedRejection(

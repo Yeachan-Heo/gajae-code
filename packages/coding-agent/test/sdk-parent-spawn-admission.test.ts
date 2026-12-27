@@ -5,11 +5,15 @@ import * as path from "node:path";
 import { AuthStorage } from "@gajae-code/ai/core";
 import { getAgentDbPath } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
-import { planLaunchWorktree } from "../src/gjc-runtime/launch-worktree";
+import { DependencyPreparationTimeoutError, planLaunchWorktree } from "../src/gjc-runtime/launch-worktree";
 import { reserveLaunchWorktree } from "../src/gjc-runtime/launch-worktree-reservation";
 import { Broker, type SpawnQ26Reconciliation, type SpawnRegistrationRequest } from "../src/sdk/broker/broker";
 import { deriveIdempotencyIdentity, getBrokerIdentityKey } from "../src/sdk/broker/identity";
-import { readSessionLifecycleLaunchRequest, setEnsureLaunchWorktreeForTest } from "../src/sdk/broker/lifecycle";
+import {
+	readSessionLifecycleLaunchRequest,
+	setEnsureLaunchWorktreeForTest,
+	setEnsureReusableNodeModulesForTest,
+} from "../src/sdk/broker/lifecycle";
 import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../src/sdk/broker/parent-capability";
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
@@ -2361,6 +2365,76 @@ describe("connection-owned parent spawn admission", () => {
 			expect(f.counts.launches).toBe(1);
 		} finally {
 			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
+	it("prepares reusable node_modules for parent-spawned worktrees", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const calls: Array<{ sourceRoot: string; worktreePath: string; signal: AbortSignal; deadlineAt: number }> = [];
+		setEnsureLaunchWorktreeForTest(undefined, async plan => {
+			await fs.mkdir(plan.worktreePath, { recursive: true });
+			return {
+				enabled: true as const,
+				cwd: plan.worktreePath,
+				created: true,
+				reused: false,
+				createdBranch: true,
+				...(plan.branchName ? { branch: plan.branchName } : {}),
+			};
+		});
+		setEnsureReusableNodeModulesForTest(undefined, async (sourceRoot, worktreePath, options) => {
+			calls.push({ sourceRoot, worktreePath, signal: options.signal, deadlineAt: options.deadlineAt });
+			return "present";
+		});
+		try {
+			const response = await f.owner.global(
+				"subsession.spawn",
+				{ task: "dependency-ready child", cwd: f.cwd, worktree: { name: "prepare-deps" } },
+				{ idempotencyKey: "worktree-prepare-deps" },
+			);
+			expect(response).toMatchObject({ ok: true });
+			expect(calls).toHaveLength(1);
+			const planned = planLaunchWorktree(f.cwd, { enabled: true, detached: false, name: "prepare-deps" });
+			if (!planned.enabled) throw new Error("expected worktree plan");
+			expect(calls[0]!.sourceRoot).toBe(path.resolve(planned.repoRoot));
+			expect(calls[0]!.worktreePath).toBe(path.resolve(planned.worktreePath));
+			expect(calls[0]!.signal.aborted).toBe(false);
+			expect(calls[0]!.deadlineAt).toBeGreaterThan(Date.now());
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
+	it("removes a created worktree when dependency preparation times out", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const planned = planLaunchWorktree(f.cwd, { enabled: true, detached: false, name: "dependency-timeout" });
+		if (!planned.enabled) throw new Error("expected worktree plan");
+		setEnsureReusableNodeModulesForTest(undefined, async () => {
+			throw new DependencyPreparationTimeoutError();
+		});
+		try {
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "dependency timeout", cwd: f.cwd, worktree: { name: "dependency-timeout" } },
+					{ idempotencyKey: "worktree-dependency-timeout" },
+				),
+			).rejects.toMatchObject({ code: "dependency_preparation_timeout" });
+			expect(f.counts.launches).toBe(0);
+			await expect(fs.stat(planned.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+			const branches = Bun.spawnSync(["git", "branch", "--list", "dependency-timeout"], {
+				cwd: f.cwd,
+				stdout: "pipe",
+			});
+			expect(branches.stdout.toString().trim()).toBe("");
+			const store = await f.store();
+			expect(store.claims().every(claim => claim.state === "closed")).toBe(true);
+			await expect(f.spawn("after-dependency-timeout")).resolves.toMatchObject({ ok: true });
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
 			await f.dispose();
 		}
 	});

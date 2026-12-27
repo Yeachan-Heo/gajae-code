@@ -496,4 +496,105 @@ describe("persistent parent Broker connection", () => {
 			await f.dispose();
 		}
 	});
+
+	it("retries recovery when replacement enrollment fails before installing the service", async () => {
+		const f = await fixture();
+		const parent = SessionManager.create(
+			f.root,
+			SessionManager.explicitDestination(path.join(f.root, "parent-sessions")),
+		);
+		const parentId = spyOn(parent, "getSessionId").mockReturnValue("parent");
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const durable: SpawnRelationV1 = {
+			version: SPAWN_RELATION_VERSION,
+			relationId: "relation-retry-enrollment",
+			childSessionId: "retry-child",
+			parentSessionId: "parent",
+			rootSessionId: "parent",
+			label: "Retry child",
+			createdAt: 1_000,
+			workspace: { cwd: path.join(f.cwd, "child"), worktreeRoot: null },
+		};
+		let brokerRelations: { ok: true; result: { relations: { relation: SpawnRelationV1; closeState: string }[] } } = {
+			ok: true,
+			result: { relations: [] },
+		};
+		const relations = spyOn(PersistentParentBrokerConnection.prototype, "relations").mockImplementation(
+			async () => brokerRelations,
+		);
+		const revoked = Promise.withResolvers<void>();
+		const originalRevoke = f.grant.revoke.bind(f.grant);
+		const revoke = spyOn(f.grant, "revoke").mockImplementation(() => {
+			originalRevoke();
+			revoked.resolve();
+		});
+		let activeGrant: ParentCapabilityGrant = f.grant;
+		let renewals = 0;
+		const fakeSession = {
+			isDisposed: false,
+			registerToolSessionTransitionCleanup: () => () => {},
+		};
+		const cleanup = bindSessionSubsessions(fakeSession as never, {
+			agentDir: f.root,
+			cwd: f.cwd,
+			sessionManager: parent,
+			allowPersistedChildren: true,
+			grant: f.grant,
+			jobs: { manager: {} as never, ownerId: "graph-recovery-retry" },
+			renewGrant: async () => {
+				renewals += 1;
+				return await createParentCapabilityGrant("parent", f.cwd);
+			},
+			activateGrant: grant => {
+				activeGrant = grant;
+				f.setVerify(input => activeGrant.verify(input));
+				return true;
+			},
+		});
+		try {
+			const bound = sessionSubsessions(fakeSession as never);
+			expect(bound).toBeDefined();
+			expect(await bound!.loadRetainedChildren()).toEqual([]);
+			expect(f.enrolled).toHaveLength(1);
+
+			brokerRelations = { ok: true, result: { relations: [{ relation: durable, closeState: "closed" }] } };
+			f.broker.parentConnections.close(f.enrolled[0]!.connection);
+			await revoked.promise;
+
+			const discoverySpy = spyOn(discovery, "readSdkBrokerDiscovery").mockResolvedValueOnce(null);
+			try {
+				expect(await bound!.loadRetainedChildren()).toEqual([]);
+				expect(renewals).toBe(1);
+				expect(f.enrolled).toHaveLength(1);
+				expect(() => activeGrant.capability).toThrow("revoked");
+			} finally {
+				discoverySpy.mockRestore();
+			}
+
+			const loaded = await bound!.loadRetainedChildren();
+			expect(renewals).toBe(2);
+			expect(f.enrolled).toHaveLength(2);
+			expect(activeGrant).not.toBe(f.grant);
+			expect(() => activeGrant.capability).not.toThrow();
+			expect(loaded).toEqual([
+				{
+					sessionId: "retry-child",
+					label: "Retry child",
+					cwd: durable.workspace.cwd,
+					hostState: "unavailable",
+					relation: durable,
+				},
+			]);
+			expect(readSubsessionLinks(parent.getEntries()).map(link => link.childSessionId)).toEqual(["retry-child"]);
+		} finally {
+			await cleanup();
+			relations.mockRestore();
+			scoped.mockRestore();
+			inventory.mockRestore();
+			parentId.mockRestore();
+			revoke.mockRestore();
+			await f.dispose();
+		}
+	});
 });
