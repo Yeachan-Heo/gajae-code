@@ -15396,7 +15396,7 @@ describe("ModelRegistry", () => {
 					models: [{ id: staticId, name: staticId, contextWindow: 32768, maxTokens: 4096 }],
 				},
 			});
-			await authStorage.set(optionalProvider, [{ type: "api_key", key: optionalAccess }]);
+			await authStorage.set(optionalProvider, [{ type: "api_key", key: optionalAccess, origin: optionalBaseUrl }]);
 			const optionalCredential = await authStorage.peekApiKey(optionalProvider, { baseUrl: optionalEndpoint });
 			if (!optionalCredential) throw new Error("Expected the optional-auth credential");
 			let requests = 0;
@@ -15428,7 +15428,9 @@ describe("ModelRegistry", () => {
 				expect(requests).toBe(requestsBeforeFailure);
 				expect(reader.find(optionalProvider, withdrawnId)).toBeDefined();
 				expect(reader.find(optionalProvider, keptId)).toBeDefined();
-				expect(await authStorage.getApiKey(optionalProvider)).toBe(optionalCredential);
+				expect(await authStorage.getApiKey(optionalProvider, undefined, { baseUrl: optionalEndpoint })).toBe(
+					optionalCredential,
+				);
 				const currentCache = readModelCache<Api>(optionalProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
 				expect(currentCache?.withheldModelIds).toEqual([]);
 				expect(currentCache?.dynamicModelIds).toEqual(expect.arrayContaining([withdrawnId, keptId]));
@@ -15471,7 +15473,9 @@ describe("ModelRegistry", () => {
 				expect(
 					reader.getAvailable().some(model => model.provider === optionalProvider && model.id === staticId),
 				).toBe(true);
-				expect(await authStorage.getApiKey(optionalProvider)).toBe(optionalCredential);
+				expect(await authStorage.getApiKey(optionalProvider, undefined, { baseUrl: optionalEndpoint })).toBe(
+					optionalCredential,
+				);
 			} finally {
 				peekApiKeySpy.mockRestore();
 				await reader.dispose();
