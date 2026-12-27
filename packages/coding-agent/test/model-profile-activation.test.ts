@@ -2687,7 +2687,7 @@ describe("model profile activation", () => {
 		});
 	}
 
-	for (const edit of ["none", "before B", "during B", "clear planner during B"] as const) {
+	for (const edit of ["none", "before B", "during B", "clear planner during B", "same session"] as const) {
 		test.each(["A then B", "B then A"] as const)(`nested profile rollback: %s, edit ${edit}`, async order => {
 			const settings = Settings.isolated();
 			const roles = settings.override("modelRoles", { plan: "provider-a/plan" });
@@ -2696,11 +2696,12 @@ describe("model profile activation", () => {
 				settings.overrideModelRoles({ critic: "provider-c/critic" });
 				settings.setAgentModelOverride("critic", "provider-c/critic");
 			};
+			const sharedSession = edit === "same session" ? fakeSession() : undefined;
 			const start = (sibling: boolean) => {
 				const entered = Promise.withResolvers<void>();
 				const release = Promise.withResolvers<void>();
 				let current = true;
-				const session = Object.assign(fakeSession(), {
+				const session = Object.assign(sharedSession ?? fakeSession(), {
 					getProfileInstalledOverrideKeys: () => ({ modelRoles: ["plan"], agentModelOverrides: ["planner"] }),
 					async syncEagerDelegation() {
 						entered.resolve();
@@ -2708,19 +2709,23 @@ describe("model profile activation", () => {
 					},
 				});
 				// A role-only sibling leaves the model map and its entry tokens unchanged.
+				const profileName = sibling && sharedSession ? "profile-b" : "profile-a";
 				const roleOnly: ModelProfileDefinition = {
-					name: "profile-a",
+					name: profileName,
 					source: "user",
 					requiredProviders: ["provider-b"],
 					modelMapping: { executor: "provider-b/executor" },
 				};
-				const registry = sibling && edit === "during B" ? fakeRegistry({ profiles: [roleOnly] }) : fakeRegistry();
+				const registry =
+					sibling && (edit === "during B" || sharedSession)
+						? fakeRegistry({ profiles: [roleOnly] })
+						: fakeRegistry();
 				const activation = activateModelProfile(
 					{
 						session,
 						settings,
 						modelRegistry: registry as never,
-						profileName: "profile-a",
+						profileName,
 						preserveManualOverrides: true,
 					},
 					{ preserveDefaultModelSelection: true, isCurrent: () => current },
@@ -2745,7 +2750,8 @@ describe("model profile activation", () => {
 					await b.entered;
 					expect(settings.getOverrideReplacementRevision("modelRoles")).not.toBe(owner);
 					if (edit === "during B") editCritic();
-					if (edit === "clear planner during B") {
+					if (sharedSession) expect(sharedSession.getActiveModelProfile()).toBe("profile-b");
+					if (edit === "clear planner during B" || sharedSession) {
 						const overrides = settings.getOverride("task.agentModelOverrides");
 						expect(overrides).not.toHaveProperty("planner");
 						settings.override("task.agentModelOverrides", { ...overrides }, Symbol(), {
@@ -2773,7 +2779,7 @@ describe("model profile activation", () => {
 					edit === "before B" || edit === "during B" ? { critic: "provider-c/critic" } : {};
 				expect(settings.getOverride("modelRoles")).toEqual({ ...roles.value, ...edits });
 				expect(settings.getOverride("task.agentModelOverrides")).toEqual(
-					edit === "clear planner during B" ? {} : { ...agents.value, ...edits },
+					edit === "clear planner during B" || sharedSession ? {} : { ...agents.value, ...edits },
 				);
 				expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(roles.revision);
 				expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(agents.revision);

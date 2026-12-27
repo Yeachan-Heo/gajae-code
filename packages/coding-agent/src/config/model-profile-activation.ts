@@ -2932,6 +2932,11 @@ function rollbackProfilePublication(
 	for (;;) {
 		const { revision, previousReplacement, override, entryRevisions } = undo.publication;
 		const ownership = settings.rollbackOverrideReplacement(path, undo.publication);
+		if (!ownership.ownsOmissions) {
+			// The successor owns its entire snapshot, including inherited entries.
+			cancelledProfileOverrides.set(revision, undo);
+			return { override: current, entryRevisions: currentEntryRevisions };
+		}
 		const restored = restoreConcurrentProfileOverrides(
 			undo.previous,
 			override,
@@ -2941,10 +2946,6 @@ function rollbackProfilePublication(
 			entryRevisions,
 			ownership,
 		);
-		if (!ownership.ownsOmissions) {
-			cancelledProfileOverrides.set(revision, undo);
-			return restored;
-		}
 		// Fold cancelled predecessors into the same write so listeners never observe a cancelled profile.
 		const predecessor = previousReplacement && cancelledProfileOverrides.get(previousReplacement);
 		if (!predecessor) return restored;
@@ -3748,10 +3749,12 @@ export async function rollbackPreparedModelProfileActivation(
 					publishedState.activatedModelProfile,
 				));
 
+	// Role ownership follows publication tokens, not the displayed profile: a different
+	// profile may already be visible while both activations are still cancellable.
 	const currentModelRolesOverride = prepared.settings.getOverride("modelRoles");
 	const currentModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
 	const restoredModelRoles =
-		publishedState && canRollbackPublishedProfile()
+		publishedState && sessionIsBound()
 			? rollbackProfilePublication(
 					prepared.settings,
 					"modelRoles",
@@ -3799,7 +3802,7 @@ export async function rollbackPreparedModelProfileActivation(
 	const currentAgentModelOverrideEntryRevisions =
 		prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
 	const restoredAgentModelOverrides =
-		publishedState && canRollbackPublishedProfile()
+		publishedState && sessionIsBound()
 			? rollbackProfilePublication(
 					prepared.settings,
 					"task.agentModelOverrides",

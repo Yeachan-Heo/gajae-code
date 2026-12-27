@@ -628,44 +628,48 @@ for (const [path, role, sibling, navigation] of [
 	});
 }
 
-test("Roles deletion of an omitted executor survives profile rollback while untouched planner restores", async () => {
-	const path = "task.agentModelOverrides";
-	const settings = Settings.isolated();
-	settings.set(path, { executor: id(gpt4o) });
-	const previous = settings.override(path, { executor: id(claude), planner: id(o3) });
-	const published = settings.override(path, { reviewer: id(gpt4oMini) }, Symbol(), {
-		claimedKeys: ["reviewer"],
-		claimOmissions: true,
-	});
-	const s = createSelector(settings);
-	await settle();
-	expect(settings.get(path)?.executor).toBe(id(gpt4o));
-	s.press(down, "x");
-	await settle();
-	expect(settings.getGlobal(path)?.executor).toBeUndefined();
-	expect(settings.get(path)?.executor).toBeUndefined();
-
-	const restored = restoreConcurrentProfileOverrides(
-		previous.value,
-		published.value,
-		settings.getOverride(path),
-		previous.entryRevisions,
-		settings.getOverrideEntryRevisions(path),
-		published.entryRevisions,
-		settings.rollbackOverrideReplacement(path, published),
-	);
-	if (restored.override === undefined) settings.clearOverride(path, { preserveReplacement: true });
-	else {
-		settings.override(path, restored.override, Symbol(), {
-			claimedKeys: Object.keys(restored.override),
-			...(restored.entryRevisions ? { entryRevisions: restored.entryRevisions } : {}),
+for (const [path, role, sibling, navigation] of [
+	["modelRoles", "default", "plan", []],
+	["task.agentModelOverrides", "executor", "planner", [down]],
+] as const) {
+	test(`Roles deletion of omitted ${role} survives profile rollback while ${sibling} restores`, async () => {
+		const settings = Settings.isolated();
+		settings.set(path, { [role]: id(gpt4o) });
+		const previous = settings.override(path, { [role]: id(claude), [sibling]: id(o3) });
+		const published = settings.override(path, { reviewer: id(gpt4oMini) }, Symbol(), {
+			claimedKeys: ["reviewer"],
+			claimOmissions: true,
 		});
-	}
-	expect(settings.getOverride(path)).toEqual({ planner: id(o3) });
-	expect(settings.get(path)?.executor).toBeUndefined();
-	expect(settings.get(path)?.planner).toBe(id(o3));
-	expect(settings.getOverrideEntryRevision(path, "planner")).toBe(previous.entryRevisions.get("planner"));
-});
+		const s = createSelector(settings);
+		await settle();
+		expect(settings.get(path)?.[role]).toBe(id(gpt4o));
+		s.press(...navigation, "x");
+		await settle();
+		expect(settings.getGlobal(path)?.[role]).toBeUndefined();
+		expect(settings.get(path)?.[role]).toBeUndefined();
+
+		const restored = restoreConcurrentProfileOverrides(
+			previous.value,
+			published.value,
+			settings.getOverride(path),
+			previous.entryRevisions,
+			settings.getOverrideEntryRevisions(path),
+			published.entryRevisions,
+			settings.rollbackOverrideReplacement(path, published),
+		);
+		if (restored.override === undefined) settings.clearOverride(path, { preserveReplacement: true });
+		else {
+			settings.override(path, restored.override, Symbol(), {
+				claimedKeys: Object.keys(restored.override),
+				...(restored.entryRevisions ? { entryRevisions: restored.entryRevisions } : {}),
+			});
+		}
+		expect(settings.getOverride(path)).toEqual({ [sibling]: id(o3) });
+		expect(settings.get(path)?.[role]).toBeUndefined();
+		expect(settings.get(path)?.[sibling]).toBe(id(o3));
+		expect(settings.getOverrideEntryRevision(path, sibling)).toBe(previous.entryRevisions.get(sibling));
+	});
+}
 
 test("task agent override chain edits use the separate overrides path and emit a change", async () => {
 	const settings = Settings.isolated();
