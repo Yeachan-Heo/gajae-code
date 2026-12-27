@@ -1118,7 +1118,7 @@ describe("provider onboarding setup core", () => {
 			{ id: "gpt-6.2-sol", input: ["text", "image"], contextWindow: 1_050_000, maxTokens: 128_000 },
 		];
 		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
-			providers?: Record<string, { discovery?: unknown; models?: unknown }>;
+			providers?: Record<string, { discovery?: unknown; disableImplicitDiscovery?: unknown; models?: unknown }>;
 		};
 		const provider = parsed.providers?.haryai;
 
@@ -1131,6 +1131,7 @@ describe("provider onboarding setup core", () => {
 			compat: { supportsStore: false, maxTokensField: "max_tokens" },
 		});
 		expect(provider?.discovery).toBeUndefined();
+		expect(provider?.disableImplicitDiscovery).toBe(true);
 		expect(result.modelIds).toEqual(seeded.map(model => model.id));
 		expect(provider?.models).toEqual(
 			seeded.map(model => ({
@@ -1143,6 +1144,7 @@ describe("provider onboarding setup core", () => {
 		authStorage.setRuntimeApiKey("haryai", "test-key");
 		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
 		try {
+			expect(registry.mayDiscoverModels("haryai")).toBe(false);
 			for (const model of seeded) {
 				expect(registry.find("haryai", model.id)).toMatchObject({
 					...model,
