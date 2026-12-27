@@ -1158,6 +1158,7 @@ export class Settings implements NotificationSettingsReader {
 			return target;
 		};
 		const directoryPath = projectRoot ? projectTargetFor(dir) : undefined;
+		const directoryEntry = directoryPath ? fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }) : undefined;
 		const directory = directoryPath ? fs.statSync(directoryPath, { bigint: true, throwIfNoEntry: false }) : undefined;
 		const projectTarget = projectRoot ? projectTargetFor(projectPath) : undefined;
 		const projectFiles = new Map<string, RecoveryProjectFile>();
@@ -1186,9 +1187,12 @@ export class Settings implements NotificationSettingsReader {
 						view.#loadProjectSettings(true, projectFiles),
 					);
 					view.#rebuildMerged();
+					const entry = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
 					const current = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
 					if (
 						projectTargetFor(dir) !== directoryPath ||
+						directoryEntry?.dev !== entry?.dev ||
+						directoryEntry?.ino !== entry?.ino ||
 						directory?.dev !== current?.dev ||
 						directory?.ino !== current?.ino
 					)
@@ -1199,7 +1203,11 @@ export class Settings implements NotificationSettingsReader {
 				// Ordinary setters update memory immediately but their save is queued
 				// behind our global transaction. Never wait for it or publish stale policy.
 				for (const key of ["enabledModels", "disabledProviders"]) {
-					if (this.#modified.has(key) || this.#pendingDurableReservations.has(key))
+					const queued = this.#modified.get(key);
+					if (
+						this.#pendingDurableReservations.has(key) ||
+						(queued && !util.isDeepStrictEqual(queued.value, snapshot[key]))
+					)
 						throw new Error("Model policy changed during recovery");
 				}
 				return publish(snapshot, view.get("enabledModels"), view.get("disabledProviders"));
@@ -1208,6 +1216,10 @@ export class Settings implements NotificationSettingsReader {
 		};
 		// Never create a project configuration directory just to store a lock.
 		if (!directory || !directoryPath || !projectTarget) return refresh();
+		const parentPath = path.dirname(projectTarget);
+		const parent = fs.lstatSync(parentPath, { bigint: true });
+		if (!parent.isDirectory() || fs.realpathSync(parentPath) !== parentPath)
+			throw new Error("Project lock parent changed during recovery");
 		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(directoryPath)))
 			throw new Error("Cannot verify the project configuration directory during recovery");
 		if (projectTarget === global.configPath) return refresh();
@@ -1216,7 +1228,7 @@ export class Settings implements NotificationSettingsReader {
 		await enqueueAtomicYamlOperation(projectTarget, async target => {
 			if (target !== projectTarget || projectTargetFor(projectPath) !== projectTarget)
 				throw new Error("Project settings redirected during recovery");
-			return withFileLock(target, refresh);
+			return withFileLock(target, refresh, { expectedParent: { dev: parent.dev, ino: parent.ino } });
 		});
 	}
 

@@ -1,3 +1,4 @@
+import { dlopen, FFIType } from "bun:ffi";
 import * as crypto from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";
@@ -33,6 +34,8 @@ const LOCK_FENCED_OWNER_ENTRY = `${LOCK_INFO_ENTRY}/${LOCK_FENCED_OWNER_NAME}`;
 const LOCK_FENCED_OWNER_TEMP_PREFIX = ".owner.";
 
 export interface FileLockOptions {
+	/** Require this existing canonical parent; never create any missing ancestors. */
+	expectedParent?: Pick<BigIntStats, "dev" | "ino">;
 	staleMs?: number;
 	/** Age after which an ownerless removal transition may be adopted; defaults to `staleMs`. */
 	orphanTransitionAgeMs?: number;
@@ -178,6 +181,7 @@ export function isPersistentLockFailure(error: FileLockAcquireError): boolean {
 const DEFAULT_OPTIONS: Required<
 	Omit<
 		FileLockOptions,
+		| "expectedParent"
 		| "orphanTransitionAgeMs"
 		| "reclaimEmptyOwnerlessAfterMs"
 		| "ownerHostId"
@@ -3317,6 +3321,45 @@ export async function genericFileLockDirStaleVerdict(
 	};
 }
 
+function assertLockParent(directory: string, expected: Pick<BigIntStats, "dev" | "ino">): void {
+	const parent = fsSync.lstatSync(directory, { bigint: true });
+	if (
+		!parent.isDirectory() ||
+		parent.dev !== expected.dev ||
+		parent.ino !== expected.ino ||
+		fsSync.realpathSync(directory) !== directory
+	)
+		throw new Error("File lock parent changed");
+}
+
+let mkdirAt: ((fd: number, name: string, mode: number) => number) | undefined;
+
+/** Establish the pending directory relative to the approved parent, not a later realpath answer. */
+function stageInExpectedParent(pending: string, expected: Pick<BigIntStats, "dev" | "ino">): void {
+	const directory = path.dirname(pending);
+	assertLockParent(directory, expected);
+	if (process.platform === "win32") {
+		// No mkdirat on Windows. Keep the canonical check and creation synchronous.
+		fsSync.mkdirSync(pending, { mode: 0o700 });
+		return;
+	}
+	const fd = fsSync.openSync(
+		directory,
+		fsSync.constants.O_RDONLY | fsSync.constants.O_DIRECTORY | fsSync.constants.O_NOFOLLOW,
+	);
+	try {
+		const parent = fsSync.fstatSync(fd, { bigint: true });
+		if (!parent.isDirectory() || parent.dev !== expected.dev || parent.ino !== expected.ino)
+			throw new Error("File lock parent changed");
+		mkdirAt ??= dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+			mkdirat: { args: [FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
+		}).symbols.mkdirat;
+		if (mkdirAt(fd, path.basename(pending), 0o700) !== 0) throw new Error("Could not stage lock in approved parent");
+	} finally {
+		fsSync.closeSync(fd);
+	}
+}
+
 async function tryAcquireLock(
 	lockPath: string,
 	ownerHostId: string | undefined,
@@ -3326,11 +3369,13 @@ async function tryAcquireLock(
 	onAcquired: (() => void) | undefined,
 	retryBudget: FileLockAcquisitionRetryBudget,
 	fencedOwnerRecord: boolean,
+	expectedParent: FileLockOptions["expectedParent"],
 	onPublished?: (owner: LockInfo) => void,
 	onPublicationRolledBack?: (owner: LockInfo) => void,
 	onPublicationFailed?: (owner: LockInfo, identity: GenericFileLockDirIdentity, releasePath: string) => void,
 ): Promise<FileLockAcquisitionResult> {
-	await ensureLockParent(path.dirname(lockPath));
+	if (expectedParent) assertLockParent(path.dirname(lockPath), expectedParent);
+	else await ensureLockParent(path.dirname(lockPath));
 	const afterParentMkdir = FileLockTestHooks.afterParentMkdir;
 	if (afterParentMkdir) await afterParentMkdir(lockPath);
 	const stagingIdentity = currentFileLockStagingIdentity();
@@ -3346,7 +3391,10 @@ async function tryAcquireLock(
 	let pendingStagingIdentity: FileLockStagingRootIdentity | undefined;
 	let failedPublicationPath = lockPath;
 	try {
-		await fs.mkdir(pendingPath, { mode: 0o700 });
+		if (expectedParent) {
+			stageInExpectedParent(pendingPath, expectedParent);
+			assertLockParent(path.dirname(pendingPath), expectedParent);
+		} else await fs.mkdir(pendingPath, { mode: 0o700 });
 		removePending = true;
 		try {
 			pendingStagingIdentity = await captureFileLockStagingRootIdentity(pendingPath, retryBudget);
@@ -3372,6 +3420,7 @@ async function tryAcquireLock(
 			},
 		);
 		await FileLockTestHooks.afterStagingInfoWrite?.(pendingPath);
+		if (expectedParent) assertLockParent(path.dirname(lockPath), expectedParent);
 		// A plain POSIX rename replaces an existing empty directory. The legacy
 		// directory lock is a real holder, so publication must use the native
 		// no-replace primitive rather than treating an empty destination as free.
@@ -3382,6 +3431,13 @@ async function tryAcquireLock(
 		const destinationPath = path.join(canonicalParent, path.basename(lockPath));
 		failedPublicationPath = destinationPath;
 		const parent = await fs.lstat(canonicalParent, { bigint: true });
+		if (
+			expectedParent &&
+			(parent.dev !== expectedParent.dev ||
+				parent.ino !== expectedParent.ino ||
+				canonicalParent !== path.dirname(lockPath))
+		)
+			throw new Error("File lock parent changed");
 		const parentIdentity = {
 			dev: canonicalLockDeviceId(parent.dev),
 			ino: canonicalLockFileId(parent.ino),
@@ -4335,7 +4391,8 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 		retryDelayMs: opts.retryDelayMs,
 		signal: opts.signal,
 	};
-	await ensureLockParent(path.dirname(lockPath));
+	if (opts.expectedParent) assertLockParent(path.dirname(lockPath), opts.expectedParent);
+	else await ensureLockParent(path.dirname(lockPath));
 	await retryPendingFencedOwnerRecoveries(lockPath, retryBudget);
 	await retryPendingStagingCleanups(lockPath, retryBudget);
 	try {
@@ -4411,6 +4468,7 @@ export async function acquireFileLock(filePath: string, options: FileLockOptions
 			opts.onAcquired,
 			retryBudget,
 			fencedOwnerRecord,
+			opts.expectedParent,
 			owner => {
 				const state: LocalLockState = { owner, status: "held" };
 				publishedState = state;

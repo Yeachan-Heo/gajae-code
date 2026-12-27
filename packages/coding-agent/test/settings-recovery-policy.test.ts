@@ -154,6 +154,49 @@ for (const phase of ["project lock", "discovery"]) {
 	}
 }
 
+test("an identical queued global allowlist does not block recovery", async () => {
+	await settings.close();
+	const agentDir = path.dirname(globalPath);
+	await Bun.write(globalPath, JSON.stringify(policy));
+	settings = await Settings.loadForScope({ cwd: path.dirname(agentDir), agentDir });
+	const trigger = Promise.withResolvers<void>();
+	const queued = trigger.promise.then(() => settings.set("enabledModels", [...policy.enabledModels]));
+	FileLockTestHooks.afterParentMkdir = async candidate => {
+		if (candidate !== `${projectPath}.lock`) return;
+		trigger.resolve();
+		await queued;
+	};
+	const published: string[][] = [];
+	await recover((_, models) => published.push(models));
+	expect(published).toEqual([policy.enabledModels]);
+	await settings.flushOrThrow();
+}, 5000);
+
+test.skipIf(process.platform === "win32")("does not stage a lock in a substituted project parent", async () => {
+	const external = TempDir.createSync("@external-recovery-parent-");
+	const dir = path.dirname(projectPath);
+	const staged: string[] = [];
+	try {
+		await Bun.write(projectPath, JSON.stringify(policy));
+		FileLockTestHooks.afterParentMkdir = async candidate => {
+			if (candidate !== `${projectPath}.lock`) return;
+			await fs.rename(dir, `${dir}-original`);
+			await fs.symlink(external.path(), dir);
+		};
+		FileLockTestHooks.afterStagingInfoWrite = async () => {
+			staged.push(...(await fs.readdir(external.path())));
+		};
+		const published: string[][] = [];
+		await expect(recover((_, models) => published.push(models))).rejects.toThrow();
+		expect(staged).toEqual([]);
+		expect(await fs.readdir(external.path())).toEqual([]);
+		expect(published).toEqual([]);
+	} finally {
+		FileLockTestHooks.afterStagingInfoWrite = undefined;
+		external.removeSync();
+	}
+});
+
 test.skipIf(process.platform === "win32")("rejects an external project target before locking it", async () => {
 	const external = TempDir.createSync("@external-recovery-policy-");
 	try {
@@ -183,6 +226,25 @@ test.skipIf(process.platform === "win32")("applies policy through an in-reposito
 	await recover((_, models) => published.push(models));
 	expect(published).toEqual([policy.enabledModels]);
 });
+
+test.skipIf(process.platform === "win32")(
+	"refuses a replaced project directory link even to the same target",
+	async () => {
+		const dir = path.dirname(projectPath);
+		const target = path.join(path.dirname(dir), "linked-settings");
+		await fs.rename(dir, target);
+		await fs.symlink(target, dir);
+		await Bun.write(projectPath, JSON.stringify(policy));
+		FileLockTestHooks.afterParentMkdir = async candidate => {
+			if (candidate !== path.join(target, "config.yml.lock")) return;
+			await fs.rename(dir, `${dir}-original`);
+			await fs.symlink(target, dir);
+		};
+		const published: string[][] = [];
+		await expect(recover((_, models) => published.push(models))).rejects.toThrow("Project directory changed");
+		expect(published).toEqual([]);
+	},
+);
 
 for (const alias of ["shared", "global"]) {
 	test.skipIf(process.platform === "win32")(`locks the ${alias} symlink target exactly once`, async () => {
