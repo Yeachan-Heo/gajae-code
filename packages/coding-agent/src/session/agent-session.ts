@@ -197,7 +197,11 @@ import {
 } from "./btw-contract";
 import { type BtwMainObservation, type BtwPrefixCandidate, BtwPrefixLedger } from "./btw-prefix-ledger";
 import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projection";
-import { composeProviderDispatchCallbacks, createProviderSendFreshness } from "./provider-send-freshness";
+import {
+	captureProviderSendCredentialSnapshot,
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+} from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 import {
@@ -38977,6 +38981,10 @@ export class AgentSession {
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+			const credentialSnapshot =
+				this.#modelRegistry.isCatalogModel?.(model) === true
+					? captureProviderSendCredentialSnapshot(this.#modelRegistry, model)
+					: undefined;
 			sideAttempt = this.agent.mintSideAttemptScope();
 			const sideScope = sideAttempt.scope;
 			this.#attemptRecordStore.register(sideScope);
@@ -39026,7 +39034,12 @@ export class AgentSession {
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
-			const freshness = createProviderSendFreshness(this.#modelRegistry, model, this.credentialSessionId);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				model,
+				this.credentialSessionId,
+				credentialSnapshot,
+			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
 			const streamOptions = onProviderDispatch ? { ...options, onProviderDispatch } : options;
 			for await (const event of streamSimple(
@@ -39166,6 +39179,10 @@ export class AgentSession {
 		const apiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
 		args.signal?.throwIfAborted();
 		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+		const credentialSnapshot =
+			this.#modelRegistry.isCatalogModel?.(model) === true
+				? captureProviderSendCredentialSnapshot(this.#modelRegistry, model)
+				: undefined;
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -39253,7 +39270,12 @@ export class AgentSession {
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const freshness = createProviderSendFreshness(this.#modelRegistry, scope.model, this.credentialSessionId);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				scope.model,
+				this.credentialSessionId,
+				credentialSnapshot,
+			);
 			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
 			const scoped = withAcpWorkspace(
 				scope.model,

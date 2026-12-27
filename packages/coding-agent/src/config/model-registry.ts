@@ -8595,9 +8595,11 @@ export class ModelRegistry {
 	): Model<Api> | undefined {
 		if (!this.#catalogRowSelectable(provider, credentialSessionId)) return undefined;
 		const exact = (model: Model<Api>) => model.provider === provider && model.id === id;
-		return (
-			this.getAvailable(credentialSessionId).find(exact) ??
-			(options?.allowMissingCredential ? this.getAll(credentialSessionId).find(exact) : undefined)
+		const available = this.getAvailable(credentialSessionId).find(exact);
+		if (available || !options?.allowMissingCredential) return available;
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		return this.getAll(credentialSessionId).find(
+			model => exact(model) && this.#isModelInventoryAvailable(model, undefined, copilotIds),
 		);
 	}
 
@@ -8613,10 +8615,13 @@ export class ModelRegistry {
 		if (!this.#catalogRowSelectable(model.provider, credentialSessionId)) return undefined;
 		const resolve = (models: readonly Model<Api>[]) =>
 			resolveProviderModelReference(model.provider, model.id, models);
-		return (
-			resolve(this.getAvailable(credentialSessionId)) ??
-			(options?.allowMissingCredential ? resolve(this.getAll(credentialSessionId)) : undefined)
+		const available = resolve(this.getAvailable(credentialSessionId));
+		if (available || !options?.allowMissingCredential) return available;
+		const copilotIds = this.#copilotAvailableIds(credentialSessionId);
+		const inventoryAvailable = this.getAll(credentialSessionId).filter(row =>
+			this.#isModelInventoryAvailable(row, undefined, copilotIds),
 		);
+		return resolve(inventoryAvailable);
 	}
 
 	/** Provider ids declared in models.yml, including override-only providers. */
@@ -8743,11 +8748,9 @@ export class ModelRegistry {
 		return evidence.subscriptionIds;
 	}
 
-	#isModelAvailable(
+	#isModelInventoryAvailable(
 		model: Model<Api>,
 		disabledProviders?: ReadonlySet<string>,
-		credentialSessionId?: string,
-		passiveEnvironment = false,
 		copilotIds?: ReadonlySet<string> | null,
 	): boolean {
 		const disabled = disabledProviders ?? getDisabledProviderIdsFromSettings(this.#settings);
@@ -8762,6 +8765,18 @@ export class ModelRegistry {
 			!this.#runtimeModelOverlays.some(row => row.provider === model.provider && row.id === model.id)
 		)
 			return false;
+		return true;
+	}
+
+	#isModelAvailable(
+		model: Model<Api>,
+		disabledProviders?: ReadonlySet<string>,
+		credentialSessionId?: string,
+		passiveEnvironment = false,
+		copilotIds?: ReadonlySet<string> | null,
+	): boolean {
+		if (!this.#isModelInventoryAvailable(model, disabledProviders, copilotIds)) return false;
+		if (this.#keylessProviders.has(model.provider)) return true;
 		const configOverridePresent = passiveEnvironment
 			? this.#passiveConfigOverridePresence(model.provider)
 			: undefined;
@@ -9663,6 +9678,13 @@ export class ModelRegistry {
 		);
 		this.#applyEffectiveAuthHeader(model, apiKey);
 		return apiKey;
+	}
+
+	/** Synchronize an environment-backed provider credential before capturing a send baseline. */
+	synchronizeProviderCredential(provider: string): void {
+		if (this.#runtimeProviderApiKeyEnvNames.has(provider)) this.#refreshRotatingConfigApiKey(provider);
+		if (this.#customProviderApiKeyEnvNames.has(provider) && !this.#runtimeProviderCredentialInstalled.has(provider))
+			this.#refreshRotatingConfigApiKey(provider, true);
 	}
 
 	/** Get a model API key together with the stored row that resolved it, when any. */

@@ -168,7 +168,7 @@ export function rephaseFailedOutcome(
 	const category = promptFailureCategory(
 		failureCode,
 		outcome.provenance,
-		outcome.category === "agent_runtime" && failureCode === "model_unavailable",
+		outcome.localRefusal === true || (outcome.category === "agent_runtime" && failureCode === "model_unavailable"),
 	);
 	const phase = promptFailurePhase(evidence);
 	const message = promptFailureMessage(phase, category);
@@ -207,6 +207,7 @@ export function failedPromptOutcome(input: {
 		phase,
 		category,
 		...(input.providerCode !== undefined ? { providerCode: input.providerCode } : {}),
+		...(input.localRefusal === true ? { localRefusal: true as const } : {}),
 		...providerDiagnosticField(input.providerDiagnostic),
 	};
 }

@@ -62,10 +62,13 @@ export function createProviderSendFreshness(
 		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) {
 			throw new ModelUnavailableError(model);
 		}
+		// The row lookup may synchronize environment-backed credentials and advance the
+		// configuration generation; check generation afterwards so a stale captured key
+		// cannot pass alongside a post-rotation generation.
+		if (!currentConfigurationMatches()) throw new ModelUnavailableError(model);
 		if (currentCredentialGeneration(registry, model.provider) !== credentialCapture.generation) {
 			throw new ModelUnavailableError(model);
 		}
-		if (!currentConfigurationMatches()) throw new ModelUnavailableError(model);
 		return undefined;
 	};
 

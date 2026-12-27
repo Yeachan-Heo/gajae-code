@@ -6795,23 +6795,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const resolvedCredentialScopes = new Map<string, string | undefined>();
 		const resolveAgentApiKey = async (provider: string, signal?: AbortSignal): Promise<ResolvedApiKey> => {
 			const liveModel = resolveLiveSessionApiKeyModel(sessionAgent?.state.model, model, provider);
-			const credentialSnapshot = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
 			const hasExplicitScopePolicy =
 				modelRegistry.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
 				modelRegistry.authStorage.hasSessionCredentialAuto(provider, credentialSessionId);
-			const resolution = await lookupSessionApiKey(
-				modelRegistry,
-				provider,
-				credentialSessionId,
-				liveModel,
-				!hasExplicitScopePolicy,
-				signal,
-			);
-			resolvedCredentialScopes.set(provider, resolution.credentialSessionId);
+			const resolveOnce = async () => {
+				modelRegistry.synchronizeProviderCredential(provider);
+				const snapshot = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				const resolution = await lookupSessionApiKey(
+					modelRegistry,
+					provider,
+					credentialSessionId,
+					liveModel,
+					!hasExplicitScopePolicy,
+					signal,
+				);
+				const current = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				return { resolution, generation: snapshot.generation, stable: current.generation === snapshot.generation };
+			};
+			let resolved = await resolveOnce();
+			if (!resolved.stable) resolved = await resolveOnce();
+			resolvedCredentialScopes.set(provider, resolved.resolution.credentialSessionId);
 			return {
-				apiKey: resolution.apiKey,
-				credentialGeneration: credentialSnapshot.generation,
-				...(resolution.credentialRowId === undefined ? {} : { credentialId: resolution.credentialRowId }),
+				apiKey: resolved.resolution.apiKey,
+				credentialGeneration: resolved.generation,
+				...(resolved.resolution.credentialRowId === undefined
+					? {}
+					: { credentialId: resolved.resolution.credentialRowId }),
 			};
 		};
 		const resolvedCredentialType = (provider: string): "api_key" | "oauth" | undefined => {

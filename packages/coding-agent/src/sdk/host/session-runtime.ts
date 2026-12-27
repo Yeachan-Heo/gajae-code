@@ -1121,7 +1121,11 @@ function canonicalTerminalOutcome(
 		}
 		if (candidate.kind === "failed")
 			return canonicalFailedOutcome(
-				{ code: candidate.code, message: (outcome as { message?: unknown }).message },
+				{
+					code: candidate.code,
+					message: (outcome as { message?: unknown }).message,
+					localRefusal: (outcome as { localRefusal?: unknown }).localRefusal,
+				},
 				candidate.provenance === "deadline" ? "deadline" : "agent_failed",
 				evidence,
 				typeof candidate.providerCode === "string" ? candidate.providerCode : undefined,

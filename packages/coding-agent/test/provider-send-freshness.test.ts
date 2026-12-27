@@ -3,12 +3,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AssistantMessage } from "@gajae-code/ai";
-import { markLocalModelRefusal } from "@gajae-code/utils";
+import { hookFetch, markLocalModelRefusal } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { providerFailureFromAgentEnd } from "../src/sdk/host/session-runtime";
 import { failedPromptOutcome } from "../src/sdk/prompt-failure";
 import { AuthStorage } from "../src/session/auth-storage";
-import { createProviderSendFreshness } from "../src/session/provider-send-freshness";
+import {
+	captureProviderSendCredentialSnapshot,
+	createProviderSendFreshness,
+} from "../src/session/provider-send-freshness";
 import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE, ModelUnavailableError } from "../src/setup/model-onboarding-guidance";
 
 const provider = "freshness-test";
@@ -142,6 +145,99 @@ describe("provider send freshness fence", () => {
 		gate.resolve();
 		await pendingRefresh;
 		await expect(verdict).resolves.toBeInstanceOf(ModelUnavailableError);
+	});
+
+	test("refuses when the row lookup synchronizes a rotated apiKeyEnv after capture", async () => {
+		const apiKeyEnv = `GJC_FRESHNESS_ROTATING_KEY_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+		const previous = Bun.env[apiKeyEnv];
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-provider-freshness-env-"));
+		dirs.push(dir);
+		const modelsPath = path.join(dir, "models.yml");
+		fs.writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					[provider]: {
+						baseUrl: "https://example.test/v1",
+						api: "openai-responses",
+						apiKeyEnv,
+						models: [{ id: modelId }],
+					},
+				},
+			}),
+		);
+		const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
+		authStorages.push(authStorage);
+		Bun.env[apiKeyEnv] = "first-key";
+		try {
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh("offline");
+			const model = registry
+				.getAll()
+				.find(candidate => candidate.provider === provider && candidate.id === modelId)!;
+			const snapshot = captureProviderSendCredentialSnapshot(registry, model);
+			const freshness = createProviderSendFreshness(registry, model, undefined, snapshot)!;
+			await freshness(dispatch);
+
+			Bun.env[apiKeyEnv] = "rotated-key";
+			await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
+
+			registry.synchronizeProviderCredential(provider);
+			expect(captureProviderSendCredentialSnapshot(registry, model).generation).not.toBe(snapshot.generation);
+		} finally {
+			if (previous === undefined) delete Bun.env[apiKeyEnv];
+			else Bun.env[apiKeyEnv] = previous;
+		}
+	});
+
+	test("refuses a Copilot model dropped from the current account inventory despite allowMissingCredential", async () => {
+		const { registry, authStorage } = await setup();
+		const scope = "freshness-copilot-inventory";
+		await authStorage.set("github-copilot", {
+			type: "oauth",
+			access: "ghu_freshness_token",
+			refresh: "ghu_freshness_refresh",
+			expires: Date.now() + 60 * 60 * 1000,
+			email: "freshness@example.test",
+		});
+		const rows = [
+			{
+				id: "gpt-6-luna",
+				supported_endpoints: ["/chat/completions"],
+				capabilities: { supports: { reasoning_effort: ["none", "low", "high"] } },
+			},
+			{
+				id: "gpt-6-nova",
+				supported_endpoints: ["/chat/completions"],
+				capabilities: { supports: { reasoning_effort: ["low", "high"] } },
+			},
+		];
+		using _hook = hookFetch(() => Response.json({ data: rows }));
+		await registry.refreshProvider("github-copilot", "online", scope);
+		const model = registry
+			.getAvailable(scope)
+			.find(candidate => candidate.provider === "github-copilot" && candidate.id === "gpt-6-nova")!;
+		expect(model).toBeDefined();
+		const freshness = createProviderSendFreshness(registry, model, scope)!;
+		await freshness(dispatch);
+
+		rows.splice(1, 1);
+		await registry.refreshProvider("github-copilot", "offline", scope);
+		await registry.refreshProvider("github-copilot", "online", scope);
+		expect(
+			registry
+				.getAvailable(scope)
+				.some(candidate => candidate.provider === "github-copilot" && candidate.id === "gpt-6-nova"),
+		).toBe(false);
+		expect(
+			registry
+				.getAll(scope)
+				.some(candidate => candidate.provider === "github-copilot" && candidate.id === "gpt-6-nova"),
+		).toBe(true);
+		expect(
+			registry.getCurrentModelRow("github-copilot", "gpt-6-nova", scope, { allowMissingCredential: true }),
+		).toBeUndefined();
+		await expect(freshness(dispatch)).rejects.toBeInstanceOf(ModelUnavailableError);
 	});
 
 	test("leaves models this registry never published untouched", async () => {
