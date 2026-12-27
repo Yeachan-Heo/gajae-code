@@ -302,6 +302,7 @@
 									"type": "string",
 									"enum": [
 										"openai-completions",
+										"openai-responses",
 										"anthropic-messages"
 									]
 								}
