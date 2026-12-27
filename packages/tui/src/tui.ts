@@ -2043,20 +2043,27 @@ export class TUI extends Container {
 		if (this.#manualViewportLeaseSuspendPending) return true;
 
 		this.#manualViewportLeaseSuspendPending = true;
-		this.#revokeRasterLeases("manual-viewport");
-		void this.notifyTerminalLifecycle({
-			kind: "explicit-cleanup",
-			source: "tui",
-			terminalGeneration: this.#terminalGeneration,
-		})
-			.then(result => {
-				this.#manualViewportLeaseSuspendPending = false;
-				if (result.stillPending === 0) resume();
-			})
-			.catch(() => {
-				this.#manualViewportLeaseSuspendPending = false;
-			});
+		void this.#clearRasterForPaging().then(cleared => {
+			this.#manualViewportLeaseSuspendPending = false;
+			if (cleared) resume();
+		});
 		return true;
+	}
+
+	async #clearRasterForPaging(): Promise<boolean> {
+		const lifecycle = this.#rasterLifecycle;
+		this.#revokeRasterLeases("manual-viewport");
+		try {
+			const result = await this.notifyTerminalLifecycle({
+				kind: "explicit-cleanup",
+				source: "tui",
+				terminalGeneration: this.#terminalGeneration,
+			});
+			return lifecycle === this.#rasterLifecycle && result.stillPending === 0 && this.#rasterCleanup.size === 0;
+		} catch {
+			// Keep the failed erase in the lifecycle queue and refuse this page.
+			return false;
+		}
 	}
 
 	/** Reveal a semantic viewport anchor without changing the rendered content width. */
@@ -2133,6 +2140,16 @@ export class TUI extends Container {
 
 	async #drainHostScroll(): Promise<void> {
 		try {
+			if (this.#pendingHostOffset && (this.#rasterLeases.size || this.#rasterCleanup.size)) {
+				// Reserve the drain before erasure. Wheel input can update the pending
+				// offset, and a follow can cancel the page before it reaches the host.
+				this.#inFlightHostOffset = this.#pendingHostOffset;
+				if (!(await this.#clearRasterForPaging()) || !this.#pendingHostOffset) {
+					this.#pendingHostOffset = undefined;
+					this.#hostHistoryTop = undefined;
+					return;
+				}
+			}
 			// Coalesce rapid wheel events. A return to the bottom must be sent
 			// after any outstanding PageUp, never raced against it.
 			while (this.#pendingHostOffset !== undefined) {
@@ -3170,6 +3187,7 @@ export class TUI extends Container {
 	get manualViewportActive(): boolean {
 		return (
 			this.#hostHistoryTop !== undefined ||
+			this.#inFlightHostOffset !== undefined ||
 			this.#manualViewportTop !== undefined ||
 			this.#manualViewportLeaseSuspendPending
 		);

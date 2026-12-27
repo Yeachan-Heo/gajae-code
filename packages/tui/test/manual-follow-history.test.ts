@@ -119,11 +119,13 @@ describe("native history after following a manual viewport", () => {
 			else if (action === "reset") tui.resetViewportAnchorIntent();
 			else if (action === "overlay") tui.showOverlay(new Text("choose", 0, 0));
 			else expect(tui.followLiveViewport()).toBe(true);
-			expect(tui.manualViewportActive).toBe(false);
+			// The host still owns the viewport until its return to live is acknowledged.
+			expect(tui.manualViewportActive).toBe(true);
 			expect(offsets).toEqual([9]);
 			pending.resolve(9);
 			await Bun.sleep(0);
 			expect(offsets).toEqual([9, 0]);
+			expect(tui.manualViewportActive).toBe(false);
 		} finally {
 			pending.resolve(undefined);
 			if (tui.isRunning) tui.stop();
@@ -227,6 +229,112 @@ describe("native history after following a manual viewport", () => {
 			}
 		} finally {
 			page.resolve(4);
+			live.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it.each([
+		"page",
+		"follow during erase",
+		"erase failure",
+	] as const)("gates native paging on painted raster cleanup: %s", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const page = Promise.withResolvers<number>();
+		const live = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		let cause: string | undefined;
+		let causeAtPage: string | undefined;
+		let writesAtPage = "";
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offset === 0) return live.promise;
+				causeAtPage = cause;
+				writesAtPage = term.getWriteLog().join("");
+				return page.promise;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		const bytes = (value: string) => new TextEncoder().encode(value);
+		const request = (ownerId: string, column: number): Parameters<TUI["acquireRasterLease"]>[0] => ({
+			ownerId,
+			rect: { column, row: 0, width: 2, height: 1 },
+			erase: { type: "raster-erase", bytes: bytes("PET_ERASE") },
+		});
+		const blocked = { status: "rejected", reason: "manual-viewport" };
+		try {
+			tui.start();
+			await term.waitForRender();
+			const lease = await tui.acquireRasterLease({
+				...request("pet", 0),
+				onInvalidated: notice => {
+					cause = notice.cause;
+				},
+			});
+			if (lease.status !== "acquired") throw new Error("lease not acquired");
+			const paint = () =>
+				tui.submitTerminalOutput({
+					token: lease.token,
+					operation: { type: "raster-multipart-batch", records: [bytes("PET_PAINT")] },
+				});
+			expect((await paint()).status).toBe("written");
+			term.clearWriteLog();
+
+			if (action === "erase failure") {
+				const write = term.write.bind(term);
+				term.write = data => {
+					if (data.includes("PET_ERASE")) throw new Error("injected erase failure");
+					write(data);
+				};
+				expect(tui.scrollViewportPages(-1)).toBe(true);
+				await Bun.sleep(0);
+				expect(offsets).toEqual([]);
+				expect(tui.manualViewportActive).toBe(false);
+				expect(tui.terminalAvailable).toBe(false);
+				term.write = write;
+				tui.start();
+				await term.waitForRender();
+				expect(tui.terminalAvailable).toBe(true);
+				expect(offsets).toEqual([]);
+			}
+			// Admission runs on the raster queue, after PageUp takes ownership of the viewport.
+			const queued = tui.acquireRasterLease(request("queued", 5));
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			if (action === "follow during erase") expect(tui.followLiveViewport()).toBe(true);
+			expect(await queued).toEqual(blocked);
+			await Bun.sleep(0);
+			if (action === "follow during erase") {
+				expect(offsets).toEqual([]);
+				expect(cause).toBe("manual-viewport");
+				expect(tui.manualViewportActive).toBe(false);
+				return;
+			}
+			expect(offsets).toEqual([9]);
+			expect(writesAtPage).toContain("PET_ERASE");
+			expect(causeAtPage).toBe("manual-viewport");
+			expect((await paint()).status).toBe("stale-token");
+			expect(term.getWriteLog().join("")).not.toContain("PET_PAINT");
+			page.resolve(9);
+			await Bun.sleep(0);
+			expect(await tui.acquireRasterLease(request("reading", 5))).toEqual(blocked);
+
+			expect(tui.followLiveViewport()).toBe(true);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+			expect(await tui.acquireRasterLease(request("returning", 5))).toEqual(blocked);
+			live.resolve(0);
+			await Bun.sleep(0);
+			expect((await tui.acquireRasterLease(request("pet", 0))).status).toBe("acquired");
+		} finally {
+			page.resolve(9);
 			live.resolve(0);
 			if (tui.isRunning) tui.stop();
 		}
