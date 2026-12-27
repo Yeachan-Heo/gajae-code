@@ -139,7 +139,13 @@ describe("SDK harness prompt acceptance", () => {
 		payload: { type: "agent_start", sessionId: "session", commandId: "command-id", turnId: "turn-id" },
 	});
 
-	for (const scenario of ["replayed completion", "replayed failure", "early live completion", "foreign end only"]) {
+	for (const scenario of [
+		"replayed completion",
+		"replayed failure",
+		"early live completion",
+		"foreign end only",
+		"validation blocked",
+	]) {
 		it(`recovers a submitted ACK across owner attachment: ${scenario}`, async () => {
 			const root = await mkdtemp(path.join(tmpdir(), "h"));
 			const sessionId = "session";
@@ -167,7 +173,8 @@ describe("SDK harness prompt acceptance", () => {
 				};
 				const foreign = { type: "event", payload: { type: "agent_end", sessionId, commandId: "other" } };
 				const events: Record<string, unknown>[] = [foreign, promptStart()];
-				if (scenario === "replayed completion" || failed) events.push(end, end);
+				if (scenario === "replayed completion" || failed || scenario === "validation blocked")
+					events.push(end, end);
 				responses = validResponses();
 				responses.replay = {
 					type: "event_replay_result",
@@ -220,6 +227,18 @@ describe("SDK harness prompt acceptance", () => {
 					expect(state?.completionEventId).toBeUndefined();
 				} else {
 					expect(state).toMatchObject({ lifecycle: "finalizing", completionEventId: ends[0]?.eventId });
+					if (scenario === "validation blocked") {
+						await callEndpoint(socketPath, { verb: "finalize", input: {} });
+						const blocked = await readSessionState(root, sessionId);
+						expect(blocked?.lifecycle).toBe("blocked");
+						await owner.stop();
+						owner = new RuntimeOwner({ root, sessionId, transport: await transport(client) });
+						await owner.start();
+						expect(await readSessionState(root, sessionId)).toEqual(blocked);
+						expect((await readEvents(root, sessionId, 0)).filter(e => e.kind === "rpc_agent_completed")).toEqual(
+							ends,
+						);
+					}
 				}
 			} finally {
 				try {

@@ -368,6 +368,27 @@ describe("gjc harness CLI (foundation)", () => {
 		}
 	});
 
+	it("does not promote an earlier completion over a pending command after owner loss", async () => {
+		await initCleanGitWorkspace();
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		const state = await readSessionState(root, sessionId);
+		if (!state) throw new Error("missing seeded state");
+		await writeSessionState(root, {
+			...state,
+			lifecycle: "submitted",
+			promptStartPending: true,
+			promptCommandId: "new",
+		});
+		await appendSignal(sessionId, 1, "completed");
+		const observed = runHarness(["observe", "--session", sessionId]);
+		expect(observed.code).toBe(0);
+		expect(observed.json.state.lifecycle).toBe("submitted");
+		expect(observed.json.evidence.completedOwnerExited).toBeUndefined();
+		expect(observed.json.evidence.observation.observedSignals).not.toContain("completed");
+		expect((await readSessionState(root, sessionId))?.lifecycle).toBe("submitted");
+	});
+
 	it("observe exposes durable completion evidence after the owner has exited", async () => {
 		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
 		const sessionId = started.json.evidence.handle.sessionId as string;

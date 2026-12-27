@@ -652,6 +652,49 @@ describe("owner frame -> observability", () => {
 		expect(result).toMatchObject({ ok: false });
 	});
 
+	it("drains a queued prompt failure before writing receipts", async () => {
+		await bindTurn("c");
+		const transport = new FrameTransport();
+		const writing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			validationCommands: [{ name: "test", command: "bun test" }],
+			framePersistence: {
+				async appendEvent(dir, sid, event) {
+					if (event.kind === "rpc_tool_started") {
+						writing.resolve();
+						await release.promise;
+					}
+					await storage.appendEvent(dir, sid, event);
+				},
+			},
+			finalizeChecks: {
+				...passingChecks,
+				async resolveCommit() {
+					transport.emit({ type: "tool_execution_start", toolName: "read", toolCallId: "held" });
+					transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
+					return "abc123";
+				},
+			},
+		});
+		const info = await owner.start();
+		const result = callEndpoint(info.socketPath, { verb: "finalize", input: {} });
+		try {
+			await Promise.race([writing.promise, result]);
+			await Promise.race([result, flush()]);
+			expect(await readReceiptIndex(root, SID, "validation")).toHaveLength(0);
+		} finally {
+			release.resolve();
+			await result;
+		}
+		expect(await result).toMatchObject({ ok: false });
+		expect((await readSessionState(root, SID))?.blockers).toContain("prompt-terminal-failed");
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+	});
+
 	it("records the ACK before waiting for start and never finalizes a preflight failure", async () => {
 		const transport = new FrameTransport();
 		const send = spyOn(transport, "sendPrompt");

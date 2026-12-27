@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type PlanRequest, planTmuxOwnerIsolationSync } from "../../src/gjc-runtime/tmux-owner-isolation";
 import { resolveOwner } from "../../src/harness-control-plane/owner";
-import { readSessionState } from "../../src/harness-control-plane/storage";
+import { acquireLease } from "../../src/harness-control-plane/session-lease";
+import { readEvents, readSessionState, sessionPaths, writeSessionState } from "../../src/harness-control-plane/storage";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 import { createHarnessCliEnvWithFixtureBroker, type HarnessCliBrokerFixture } from "./cli-workspace-env";
 
@@ -34,6 +35,8 @@ let cliEnv: HarnessCliBrokerFixture;
 let sdkServer: ReturnType<typeof Bun.serve>;
 let disableSdkHost = false;
 let completeBeforeAck = false;
+let replayEvents: Record<string, unknown>[] = [];
+let controlRequests = 0;
 let completeTurn: (() => void) | undefined;
 
 async function startSdkFixture(): Promise<void> {
@@ -69,11 +72,19 @@ async function startSdkFixture(): Promise<void> {
 				}
 				if (frame.type === "event_replay") {
 					ws.send(
-						JSON.stringify({ type: "event_replay_result", id, ok: true, events: [], generation: 1, lastSeq: 0 }),
+						JSON.stringify({
+							type: "event_replay_result",
+							id,
+							ok: true,
+							events: replayEvents,
+							generation: 1,
+							lastSeq: replayEvents.length,
+						}),
 					);
 					return;
 				}
 				if (frame.type === "control_request") {
+					controlRequests++;
 					const emit = (type: string) =>
 						ws.send(JSON.stringify({ type: "event", payload: { type, commandId: "fixture-command" } }));
 					if (completeBeforeAck) {
@@ -246,6 +257,8 @@ beforeEach(async () => {
 	disableSdkHost = false;
 	completeBeforeAck = false;
 	completeTurn = undefined;
+	replayEvents = [];
+	controlRequests = 0;
 	await startSdkFixture();
 });
 
@@ -435,6 +448,75 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		},
 		60_000,
 	);
+	for (const outcome of ["failed", "completed"]) {
+		it(`recover preserves a replayed ${outcome} prompt when restoring a dead owner`, async () => {
+			gitInit(workspace);
+			const started = await runHarness([
+				"start",
+				"--input",
+				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+			]);
+			expect(started.code).toBe(0);
+			const state = await readSessionState(root, SID);
+			if (!state) throw new Error("Missing started session");
+			const commandId = "fixture-command";
+			await writeSessionState(root, {
+				...state,
+				lifecycle: "submitted",
+				promptStartPending: true,
+				promptCommandId: commandId,
+			});
+			await acquireLease(root, SID, {
+				ownerId: "owner-dead",
+				pid: 2_147_483_646,
+				endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+				eventsPath: sessionPaths(root, SID).events,
+				ttlMs: 30_000,
+			});
+			const failed = outcome === "failed";
+			replayEvents = [
+				{
+					type: "event",
+					payload: {
+						type: "agent_end",
+						sessionId: SID,
+						commandId,
+						...(failed ? { outcome: { kind: "failed" } } : {}),
+					},
+				},
+			];
+
+			const recovered = await runHarness(["recover", "--session", SID]);
+			expect(recovered.code).toBe(0);
+			expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
+			const owner = await resolveOwner(root, SID);
+			expect(owner.live).toBe(true);
+			const stored = await readSessionState(root, SID);
+			expect(stored?.handle.ownerHandle.endpoint).toBe(owner.socketPath);
+			expect(stored?.handle.processHandle).toMatchObject({
+				kind: "runtime-owner",
+				ownerId: owner.lease?.ownerId,
+				pid: owner.lease?.pid,
+			});
+			expect(stored?.promptCommandId).toBe(commandId);
+			expect(stored?.promptStartPending).toBeUndefined();
+			const ends = (await readEvents(root, SID, 0)).filter(
+				event => event.kind === "rpc_agent_completed" || event.kind === "rpc_agent_failed",
+			);
+			expect(ends).toHaveLength(1);
+			expect(ends[0]).toMatchObject({ kind: `rpc_agent_${outcome}`, evidence: { commandId } });
+			if (failed) {
+				expect(stored?.lifecycle).toBe("blocked");
+				expect(stored?.blockers).toContain("prompt-terminal-failed");
+				expect(stored?.completionEventId).toBeUndefined();
+			} else {
+				expect(stored?.lifecycle).toBe("finalizing");
+				expect(ends[0]?.eventId).toBeTruthy();
+				expect(stored?.completionEventId).toBe(ends[0]?.eventId);
+			}
+			expect(controlRequests).toBe(0);
+		}, 60_000);
+	}
 	it("recover bootstraps an owner for a started session whose owner was never spawned (#421)", async () => {
 		gitInit(workspace);
 		// start WITHOUT --detach persists a `started` session with no owner lease/endpoint.

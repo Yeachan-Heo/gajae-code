@@ -27,6 +27,7 @@ import {
 	ValidationObservationUncertainError,
 	type ValidationRun,
 } from "./finalize";
+import { isOwnerLivenessBlocker } from "./lifecycle-reconciliation";
 import { type OperateResult, operate } from "./operate";
 import { preserveDirtyWorktree } from "./preserve";
 import { RECEIPT_SPOOL_DIR_ENV, withReceiptSpoolDir } from "./receipt-spool";
@@ -155,6 +156,12 @@ const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const FAILED_PROMPT = "prompt-terminal-failed";
 
+function pendingCommand(state: SessionState): string | undefined {
+	if (state.completionEventId || state.blockers.includes(FAILED_PROMPT)) return undefined;
+	if (state.lifecycle !== "observing" && state.lifecycle !== "submitted") return undefined;
+	return state.promptCommandId ?? undefined;
+}
+
 function hasCommandCompletion(state: SessionState, events: EventEnvelope[]): boolean {
 	return (
 		!!state.promptCommandId &&
@@ -242,9 +249,9 @@ export class RuntimeOwner {
 		);
 	}
 
-	async start(): Promise<OwnerStartInfo> {
+	async start(restore?: { tmuxSessionName: string | null }): Promise<OwnerStartInfo> {
 		try {
-			return await this.#startOnce();
+			return await this.#startOnce(restore);
 		} catch (startError) {
 			try {
 				await this.stop();
@@ -264,7 +271,7 @@ export class RuntimeOwner {
 		}
 	}
 
-	async #startOnce(): Promise<OwnerStartInfo> {
+	async #startOnce(restore?: { tmuxSessionName: string | null }): Promise<OwnerStartInfo> {
 		const { root, sessionId } = this.#opts;
 		const eventsPath = sessionPaths(root, sessionId).events;
 		const existing = await readEvents(root, sessionId, 0);
@@ -306,11 +313,25 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
+		// Only the new lease holder may publish recovery. Do it before subscribing
+		// or accepting requests so the launcher cannot overwrite replay results.
+		if (restore) {
+			const state = await this.#loadState();
+			state.handle.processHandle = { kind: "runtime-owner", ownerId: this.ownerId, pid: lease.pid };
+			state.handle.ownerHandle.endpoint = this.#socketPath;
+			state.handle.ownerHandle.heartbeatAt = lease.heartbeatAt;
+			state.handle.viewportHandle.tmuxSessionName = restore.tmuxSessionName;
+			state.blockers = state.blockers.filter(blocker => !isOwnerLivenessBlocker(blocker));
+			if (state.lifecycle === "started" || (state.lifecycle === "blocked" && !state.blockers.length))
+				state.lifecycle = state.promptStartPending ? "submitted" : "observing";
+			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+			await this.#framePersistence.writeSessionState(root, state);
+		}
 		if (this.#opts.transport.onEventFrame) {
 			const previous = await readSessionState(root, sessionId);
 			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(
 				frame => this.#handleFrame(frame),
-				previous?.promptCommandId ?? undefined,
+				previous ? pendingCommand(previous) : undefined,
 			);
 			await this.#drainOperateFrames();
 		}
@@ -468,13 +489,7 @@ export class RuntimeOwner {
 		if (mapped.kind === "rpc_agent_completed") {
 			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-				if (!state?.promptCommandId || state.promptCommandId !== commandId) return false;
-				if (
-					state.lifecycle === "finalizing" ||
-					isTerminal(state.lifecycle) ||
-					state.blockers.includes(FAILED_PROMPT)
-				)
-					return false;
+				if (!state || typeof commandId !== "string" || pendingCommand(state) !== commandId) return false;
 				delete state.promptStartPending;
 				if (failed) {
 					state.lifecycle = "blocked";
@@ -698,6 +713,8 @@ export class RuntimeOwner {
 		family: "validation" | "completion" | "review-failure" | "review-verdict",
 		receipt: ReceiptEnvelope<unknown>,
 	): Promise<ReceiptIndexEntry | null> {
+		// A queued terminal may itself need the lifecycle lock. Drain first.
+		await this.#drainOperateFrames();
 		return this.#withLifecycleMutation(async () => {
 			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 			if (!state) throw new Error(`session_not_found:${this.#opts.sessionId}`);

@@ -285,10 +285,18 @@ function pushUnique(out: string[], value: unknown): void {
 	if (typeof value === "string" && !out.includes(value)) out.push(value);
 }
 
-function completedTerminalEvent(events: EventEnvelope[]): CompletedTerminalEvent | null {
+function isCurrentCompletion(state: SessionState, event: EventEnvelope): boolean {
+	if (!state.promptCommandId) return event.kind === "rpc_agent_completed" || event.evidence?.signal === "completed";
+	return (
+		event.kind === "rpc_agent_completed" &&
+		event.eventId === state.completionEventId &&
+		event.evidence?.commandId === state.promptCommandId
+	);
+}
+
+function completedTerminalEvent(state: SessionState, events: EventEnvelope[]): CompletedTerminalEvent | null {
 	for (const event of [...events].reverse()) {
-		const signal = (event.evidence as { signal?: unknown } | undefined)?.signal;
-		if (event.kind === "rpc_agent_completed" || signal === "completed") {
+		if (isCurrentCompletion(state, event)) {
 			return { cursor: event.cursor, createdAt: event.createdAt, kind: event.kind };
 		}
 	}
@@ -308,10 +316,11 @@ async function buildObservation(
 	const events = await readEvents(root, state.sessionId, 0);
 	const observedSignals = ["SessionStart"];
 	for (const event of events.slice(-200)) {
-		pushUnique(observedSignals, (event.evidence as { signal?: unknown } | undefined)?.signal);
+		const signal = event.evidence?.signal;
+		if (signal !== "completed" || isCurrentCompletion(state, event)) pushUnique(observedSignals, signal);
 		if (event.kind === "prompt_accepted") pushUnique(observedSignals, "prompt-accepted");
 	}
-	const terminalEvent = completedTerminalEvent(events);
+	const terminalEvent = completedTerminalEvent(state, events);
 	const lastEventAt = events.at(-1)?.createdAt;
 	return {
 		observation: {
@@ -445,14 +454,15 @@ async function buildOwnerExitEvidence(root: string, state: SessionState): Promis
 			: null;
 	const lastEvent = events.at(-1) ?? null;
 	let lastSignal: string | null = null;
-	let promptAcceptedSeen = false;
+	let promptAcceptedSeen = !!state.promptCommandId;
 	let completedSeen = false;
 	let lastRpcActivityAt: string | null = null;
 	for (const event of events) {
 		const signal = (event.evidence as { signal?: unknown } | undefined)?.signal;
-		if (typeof signal === "string") lastSignal = signal;
+		const completed = isCurrentCompletion(state, event);
+		if (typeof signal === "string" && (signal !== "completed" || completed)) lastSignal = signal;
 		if (event.kind === "prompt_accepted" || signal === "prompt-accepted") promptAcceptedSeen = true;
-		if (event.kind === "rpc_agent_completed" || signal === "completed") completedSeen = true;
+		if (completed) completedSeen = true;
 		// Terminal completion/failure frames are NOT owner liveness — exclude them from activity.
 		if (event.kind.startsWith("rpc_") && event.kind !== "rpc_agent_completed" && event.kind !== "rpc_agent_failed") {
 			lastRpcActivityAt = event.createdAt;
@@ -542,22 +552,6 @@ async function writeVanishReceiptForDecision(
 	});
 	await writeReceiptImmutable(root, state.sessionId, "vanish", receipt.receiptId, receipt);
 	return receipt.receiptId;
-}
-
-function updateStateWithRestoredOwner(state: SessionState, leasePath: string, resolved: ResolvedOwner): void {
-	state.lifecycle = "observing";
-	state.blockers = state.blockers.filter(blocker => !isOwnerLivenessBlocker(blocker));
-	state.handle.processHandle = {
-		kind: "runtime-owner",
-		ownerId: resolved.lease?.ownerId ?? null,
-		pid: resolved.lease?.pid ?? null,
-	};
-	state.handle.ownerHandle = {
-		leasePath,
-		endpoint: resolved.socketPath,
-		heartbeatAt: resolved.lease?.heartbeatAt ?? null,
-	};
-	state.updatedAt = nowIso();
 }
 
 async function reconcileLifecycle(
@@ -890,7 +884,11 @@ export default class Harness extends Command {
 			else process.env[SPAWN_PROVENANCE_ENV] = previousSpawnProvenance;
 		}
 		const owner = new RuntimeOwner({ root, sessionId, transport });
-		const info = await owner.start();
+		const info = await owner.start(
+			input.restore === true
+				? { tmuxSessionName: input.tmux === true ? deterministicHarnessTmuxSessionName(sessionId) : null }
+				: undefined,
+		);
 		writeJson({ ok: true, owner: info });
 		// Publish watchdog evidence only after verified child and endpoint teardown so
 		// callers can treat the generation marker as proof of quiescence.
@@ -903,11 +901,11 @@ export default class Harness extends Command {
 		if (exitReason) await persistOwnerWatchdogExit(root, sessionId, info, exitReason);
 	}
 
-	#buildOwnerCommand(sessionId: string): string[] {
+	#buildOwnerCommand(sessionId: string, restore: boolean, tmux: boolean): string[] {
 		const argv1 = process.argv[1];
-		return argv1
-			? [process.execPath, argv1, "harness", "__owner", "--session", sessionId]
-			: [process.execPath, "harness", "__owner", "--session", sessionId];
+		const command = [process.execPath, ...(argv1 ? [argv1] : []), "harness", "__owner", "--session", sessionId];
+		if (restore) command.push("--input", JSON.stringify({ restore, tmux }));
+		return command;
 	}
 
 	async #waitForOwner(root: string, sessionId: string): Promise<boolean> {
@@ -1067,6 +1065,7 @@ export default class Harness extends Command {
 		root: string,
 		sessionId: string,
 		cwd: string,
+		restore: boolean,
 	): Promise<{
 		started: boolean;
 		sessionName: string;
@@ -1117,7 +1116,7 @@ export default class Harness extends Command {
 			envAssignments.push(`GJC_SDK_DISABLE=${shellQuote(process.env.GJC_SDK_DISABLE)}`);
 		for (const [name, value] of Object.entries(tmuxPaneModeEnvironment(process.env)))
 			envAssignments.push(`${name}=${shellQuote(value)}`);
-		const shellCommand = `exec env ${envAssignments.join(" ")} ${this.#buildOwnerCommand(sessionId).map(shellQuote).join(" ")}`;
+		const shellCommand = `exec env ${envAssignments.join(" ")} ${this.#buildOwnerCommand(sessionId, restore, true).map(shellQuote).join(" ")}`;
 		const probe = await this.#harnessOwnerIsolationProbe(tmuxCommand);
 		const probeServer = probe.probeServer;
 		probe.probeServer = async (requestedSocketKey, controlArgv) =>
@@ -1260,8 +1259,8 @@ export default class Harness extends Command {
 	}
 
 	/** Spawn the owner daemon. Tmux isolation failures and unroutable starts block; unavailable tmux may fall back. */
-	async #spawnDetachedOwner(root: string, sessionId: string, cwd: string): Promise<OwnerSpawnResult> {
-		const tmux = await this.#startTmuxResidentOwner(root, sessionId, cwd);
+	async #spawnDetachedOwner(root: string, sessionId: string, cwd: string, restore = false): Promise<OwnerSpawnResult> {
+		const tmux = await this.#startTmuxResidentOwner(root, sessionId, cwd, restore);
 		if (!tmux.started && tmux.reason?.startsWith("tmux-owner-")) {
 			return {
 				live: false,
@@ -1307,7 +1306,7 @@ export default class Harness extends Command {
 			};
 		}
 		const fallbackReason = tmux.reason;
-		const cmd = this.#buildOwnerCommand(sessionId);
+		const cmd = this.#buildOwnerCommand(sessionId, restore, false);
 		const trustedSpoolDir = resolveReceiptSpoolDir();
 		const childEnv: NodeJS.ProcessEnv = {
 			...process.env,
@@ -1837,15 +1836,12 @@ export default class Harness extends Command {
 		// delta `unknown` → classifier `human-check` with `ownerRequired: false`) would stay stuck.
 		const restoredOwner =
 			ownerNeverStarted || (decision.ownerRequired && beforeExit.endpointPresent)
-				? await this.#spawnDetachedOwner(root, sessionId, state.handle.workspace)
+				? await this.#spawnDetachedOwner(root, sessionId, state.handle.workspace, true)
 				: null;
 		if (restoredOwner?.live) {
 			const resolved = await resolveOwner(root, sessionId);
 			if (resolved.live && resolved.socketPath) {
-				updateStateWithRestoredOwner(state, state.handle.ownerHandle.leasePath, resolved);
-				if (restoredOwner.tmuxSessionName)
-					state.handle.viewportHandle.tmuxSessionName = restoredOwner.tmuxSessionName;
-				await writeSessionState(root, state);
+				state = await loadState(root, sessionId);
 				writeJson(
 					buildResponse(state, true, {
 						pending: false,
