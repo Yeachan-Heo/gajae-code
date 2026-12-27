@@ -18,6 +18,7 @@ import type {
 	MessageAttribution,
 	TextContent,
 	ToolResultMessage,
+	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import { SILENT_ABORT_MARKER } from "@gajae-code/ai/providers/transform-messages";
 
@@ -397,6 +398,8 @@ export interface FileMentionMessage {
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge";
 		image?: ImageContent;
+		/** Native video reference for a model that accepts video input. */
+		video?: VideoReferenceContent;
 		/** Set when this mention duplicated a recently shown path (compact note, no full body). */
 		duplicate?: boolean;
 		/** Set when a stale entry was pruned to a digest notice (never silently deleted). */
@@ -647,9 +650,13 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					const content: (TextContent | ImageContent)[] = [
 						{ type: "text" as const, text: `<system-reminder>\n${fileContents}\n</system-reminder>` },
 					];
+					const videoReferences: VideoReferenceContent[] = [];
 					for (const file of m.files) {
 						if (file.image) {
 							content.push(file.image);
+						}
+						if (file.video) {
+							videoReferences.push(file.video);
 						}
 					}
 					return {
@@ -657,6 +664,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						content,
 						attribution: "user",
 						timestamp: m.timestamp,
+						...(videoReferences.length > 0 ? { videoReferences } : {}),
 					};
 				}
 				case "user":
