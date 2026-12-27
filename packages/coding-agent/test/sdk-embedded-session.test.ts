@@ -1142,8 +1142,8 @@ test("settings-load failure closes an already-open supplied manager and keeps cl
 	expect(closeCalls()).toBe(2);
 });
 
-async function embeddedAccountWorkspace(explicitPatternOnly = false) {
-	const modelRoles = explicitPatternOnly ? {} : { default: "google/cold-model" };
+async function embeddedAccountWorkspace({ publishModel = false, withRole = true, runtimePin = true } = {}) {
+	const modelRoles = withRole ? { default: "google/cold-model" } : {};
 	const { root, agentDir, cwd } = await workspace();
 	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
 	await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles }));
@@ -1163,7 +1163,7 @@ async function embeddedAccountWorkspace(explicitPatternOnly = false) {
 	const runtime = accounts.find(row => row.credential.type === "oauth" && row.credential.email === "a@example.test");
 	const pinned = accounts.find(row => row.credential.type === "oauth" && row.credential.email === "b@example.test");
 	if (!runtime || !pinned) throw new Error("Expected two stored accounts");
-	authStorage.setRuntimeCredentialSelector("google", { kind: "id", value: String(runtime.id) });
+	if (runtimePin) authStorage.setRuntimeCredentialSelector("google", { kind: "id", value: String(runtime.id) });
 	const scope = "embedded-credential-scope";
 	const rows: Array<number | undefined> = [];
 	const refreshProvider = ModelRegistry.prototype.refreshProvider;
@@ -1175,7 +1175,7 @@ async function embeddedAccountWorkspace(explicitPatternOnly = false) {
 	) {
 		if (strategy === "offline") return refreshProvider.call(this, provider, strategy, id);
 		rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
-		if (!explicitPatternOnly || provider !== "google") return;
+		if (!publishModel || provider !== "google") return;
 		this.registerProvider(provider, {
 			baseUrl: "https://google.example.test/v1beta",
 			api: "google-generative-ai",
@@ -1203,8 +1203,10 @@ for (const [modelPattern, pin] of [
 	["google/cold-model", false],
 ] as const) {
 	test(`embedded discovery resolves explicit ${modelPattern} without a configured role (pin: ${pin})`, async () => {
-		const { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery } =
-			await embeddedAccountWorkspace(true);
+		const { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery } = await embeddedAccountWorkspace({
+			publishModel: true,
+			withRole: false,
+		});
 		const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
 		const embedded = await createEmbeddedAgentSession({
 			cwd,
@@ -1237,6 +1239,75 @@ for (const [modelPattern, pin] of [
 		}
 	});
 }
+
+for (const choice of ["concrete model", "preferred account"] as const) {
+	test(`embedded discovery limits both refresh phases to the ${choice}`, async () => {
+		const { cwd, agentDir, authStorage, scope, discovery, pinned } = await embeddedAccountWorkspace({
+			runtimePin: false,
+		});
+		const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
+		const google = getBundledModel("google", "gemini-1.5-flash");
+		if (!google) throw new Error("Expected bundled Google model");
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			authStorage,
+			credentialSessionId: scope,
+			...(choice === "concrete model"
+				? { model: google, modelPattern: "anthropic/cold-model" }
+				: {
+						preferredCredentialSelector: {
+							provider: "google",
+							selector: { kind: "id" as const, value: String(pinned.id) },
+							raw: `google/id:${pinned.id}`,
+						},
+					}),
+			storage: { persist: false },
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		try {
+			expect(key.mock.calls.map(([provider]) => provider)).not.toContain("anthropic");
+			expect(discovery.mock.calls).toEqual([
+				["google", "offline", scope],
+				["google", "online-if-uncached", scope],
+			]);
+			if (choice === "concrete model") expect(embedded.session.model?.id).toBe(google.id);
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	});
+}
+
+test("unqualified unpinned model patterns keep workspace discovery candidates", async () => {
+	const { cwd, agentDir, authStorage, scope, discovery } = await embeddedAccountWorkspace({ publishModel: true });
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		credentialSessionId: scope,
+		modelPattern: "cold-model",
+		storage: { persist: false },
+		systemPrompt: ["Trusted prompt"],
+		trustedPromptOnly: true,
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		slashCommands: [],
+	});
+	try {
+		expect(discovery).toHaveBeenCalledWith("google", "online-if-uncached", scope);
+		expect(embedded.session.model).toMatchObject({ provider: "google", id: "cold-model" });
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+});
 
 async function configureUnrelatedOAuthProvider(agentDir: string, authStorage: AuthStorage) {
 	await authStorage.set("anthropic", [

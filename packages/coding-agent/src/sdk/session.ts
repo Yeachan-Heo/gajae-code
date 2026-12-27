@@ -2767,20 +2767,21 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
 			// Even offline discovery can rotate OAuth tokens. Narrow the preflight itself,
 			// not just the later online discovery, to the explicit target or account.
-			const target = pinProvider ?? startupModelReference?.provider;
+			const target = pinProvider ?? startupModelReference?.provider ?? preferredCredentialProvider;
 			if (target) await modelRegistry.refreshProvider(target, "offline", credentialSessionId);
 			else await modelRegistry.refresh("offline", credentialSessionId);
 			// An explicit OAuth pattern is resolved by the pinned-account path below.
 			// A literal selector must pass stored-cache admission, not trigger a fetch.
-			const selectors = options.modelPattern
-				? options.credentialSelector
-					? []
-					: [options.modelPattern]
-				: target
-					? options.embeddedModelSelectors.filter(
-							selector => parseModelString(selector)?.provider.toLowerCase() === target.toLowerCase(),
-						)
-					: options.embeddedModelSelectors;
+			let selectors = options.embeddedModelSelectors;
+			if (!options.model && options.modelPattern && options.credentialSelector) {
+				selectors = [];
+			} else if (!options.model && options.modelPattern && startupModelReference) {
+				selectors = [options.modelPattern];
+			} else if (target) {
+				selectors = selectors.filter(
+					selector => parseModelString(selector)?.provider.toLowerCase() === target.toLowerCase(),
+				);
+			}
 			try {
 				await refreshMissingQualifiedModelProviders(selectors, modelRegistry, credentialSessionId);
 			} catch {
