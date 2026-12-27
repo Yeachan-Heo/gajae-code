@@ -746,12 +746,12 @@ describe("autorouting preflight contract", () => {
 			const retiring = Promise.withResolvers<void>();
 			const finish = Promise.withResolvers<void>();
 			const rename = native.renameNoReplacePathAsync;
-			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (from, to) => {
-				if (path.basename(to) === "cancel-issue") {
+			const hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+				if (path.basename(args[1]) === "cancel-issue") {
 					controller.abort();
 					await release.promise;
 				}
-				return rename(from, to);
+				return rename(...args);
 			});
 			const discard = ArtifactManager.prototype.discardAttemptStaging;
 			const cleanup = spyOn(ArtifactManager.prototype, "discardAttemptStaging").mockImplementation(async function (
