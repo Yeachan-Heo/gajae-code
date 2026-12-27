@@ -21,7 +21,8 @@ import { getActiveSkills } from "../extensibility/skills";
 
 import { InternalUrlRouter } from "../internal-urls";
 import { normalizeInternalUrlInput, parseInternalUrl } from "../internal-urls/parse";
-import type { InternalUrl } from "../internal-urls/types";
+import { authorizedArtifactsDirsFromContext } from "../internal-urls/registry-helpers";
+import type { InternalUrl, ResolveContext } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -38,6 +39,7 @@ import {
 } from "../session/streaming-output";
 import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tryResolveInternalUrlSync } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
+import { audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "../utils/audio";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-limits";
 import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading";
@@ -1287,6 +1289,78 @@ type ParsedSelector =
 	| { kind: "conflicts" }
 	| { kind: "lines"; ranges: [LineRange, ...LineRange[]]; raw?: boolean };
 
+interface AudioMediaRange {
+	startSeconds: number;
+	endSeconds: number;
+}
+
+const AUDIO_CLIP_BARE_SECONDS_RE = /^\d+\.\d+$/;
+const AUDIO_CLIP_COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
+const AUDIO_CLIP_UNIT_TIMESTAMP_RE = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i;
+
+function parseAudioClipTimestamp(value: string): number | null {
+	const trimmed = value.trim();
+	const colon = AUDIO_CLIP_COLON_TIMESTAMP_RE.exec(trimmed);
+	if (colon) {
+		const hours = colon[1] === undefined ? 0 : Number.parseInt(colon[1], 10);
+		const minutes = Number.parseInt(colon[2]!, 10);
+		const seconds = Number.parseFloat(colon[3]!);
+		return hours * 3600 + minutes * 60 + seconds;
+	}
+	const unit = AUDIO_CLIP_UNIT_TIMESTAMP_RE.exec(trimmed);
+	if (unit && (unit[1] !== undefined || unit[2] !== undefined || unit[3] !== undefined)) {
+		const hours = unit[1] === undefined ? 0 : Number.parseFloat(unit[1]);
+		const minutes = unit[2] === undefined ? 0 : Number.parseFloat(unit[2]);
+		const seconds = unit[3] === undefined ? 0 : Number.parseFloat(unit[3]);
+		return hours * 3600 + minutes * 60 + seconds;
+	}
+	if (AUDIO_CLIP_BARE_SECONDS_RE.test(trimmed)) return Number.parseFloat(trimmed);
+	return null;
+}
+
+/** Parse `:<start>-<end>` audio clip bounds in seconds or timestamp units. */
+function parseAudioClipRange(selector: string): AudioMediaRange | null {
+	const parts = selector.trim().split("-");
+	if (parts.length !== 2) return null;
+	const [rawStart, rawEnd] = parts;
+	if (!rawStart || !rawEnd) return null;
+	const start = /^\d+$/.test(rawStart) ? Number.parseInt(rawStart, 10) : parseAudioClipTimestamp(rawStart);
+	const end = /^\d+$/.test(rawEnd) ? Number.parseInt(rawEnd, 10) : parseAudioClipTimestamp(rawEnd);
+	if (
+		start === null ||
+		end === null ||
+		!Number.isFinite(start) ||
+		!Number.isFinite(end) ||
+		start < 0 ||
+		end <= start
+	) {
+		return null;
+	}
+	return { startSeconds: start, endSeconds: end };
+}
+
+function audioPathMimeForRead(filePath: string): string | undefined {
+	const mime = audioMimeType(filePath);
+	if (mime !== undefined) return mime;
+	return path.extname(filePath).toLowerCase() === ".webm" ? "audio/webm" : undefined;
+}
+
+/** Split a trailing audio clip selector, including colon/unit timestamps that splitPathAndSel leaves literal. */
+function splitAudioReadTarget(rawPath: string): { path: string; sel?: string } | null {
+	if (audioPathMimeForRead(rawPath) !== undefined) return { path: rawPath };
+	for (let index = rawPath.lastIndexOf(":"); index > 0; index = rawPath.lastIndexOf(":", index - 1)) {
+		const base = rawPath.slice(0, index);
+		if (audioPathMimeForRead(base) === undefined) continue;
+		const sel = rawPath.slice(index + 1);
+		if (parseAudioClipRange(sel) !== null) return { path: base, sel };
+	}
+	return null;
+}
+
+function formatAudioClipSeconds(seconds: number): string {
+	return `${Number(seconds.toFixed(2))}s`;
+}
+
 const LINE_RANGE_RE = /^L?(\d+)(?:([-+])L?(\d+)?)?$/i;
 
 /** Returns true when the selector requested verbatim/raw output (alone or combined with a range). */
@@ -1468,7 +1542,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		});
 	}
 	readonly parameters = readSchema;
-	readonly nonAbortable = true;
+	readonly nonAbortable = false;
 	readonly strict = true;
 	readonly safeSummary = summarizeReadToolActivity;
 
@@ -2612,6 +2686,74 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		};
 	}
 
+	async #readAudioFile(
+		absolutePath: string,
+		fileSize: number,
+		selector: string | undefined,
+		suffixResolution: { from: string; to: string } | undefined,
+		mimeType: string,
+		audioOnlyWebm: boolean,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const displayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		let range: AudioMediaRange | undefined;
+		if (selector !== undefined) {
+			const parsedRange = parseAudioClipRange(selector);
+			if (!parsedRange) {
+				throw new ToolError(
+					`Invalid selector ':${selector}' on '${displayPath}'. Use :<start>-<end> (e.g. :0-10, :1:30-2:15, or :90s-2m) to read an audio clip in seconds.`,
+				);
+			}
+			range = parsedRange;
+		}
+		const clip = range
+			? `, clip ${formatAudioClipSeconds(range.startSeconds)}-${formatAudioClipSeconds(range.endSeconds)}`
+			: "";
+		const summaryDetails = `${mimeType}, ${formatBytes(fileSize)}${clip}`;
+		const details: ReadToolDetails = {
+			resolvedPath: absolutePath,
+			contentType: mimeType,
+			...(suffixResolution ? { suffixResolution } : {}),
+		};
+		const textResult = (text: string): AgentToolResult<ReadToolDetails> =>
+			toolResult<ReadToolDetails>(details)
+				.text(prependSuffixResolutionNotice(text, suffixResolution))
+				.sourcePath(absolutePath)
+				.done();
+		const canRead =
+			this.session.canReadAudio?.() === true &&
+			!this.session.settings.get("images.blockImages") &&
+			getActiveWorkspaceConfinement() === undefined &&
+			this.session.filesystemRoot === undefined;
+		if (!canRead) {
+			return textResult(
+				`(audio not attached: native audio input is unavailable for this request; ${displayPath}, ${summaryDetails})`,
+			);
+		}
+		const reference = audioOnlyWebm
+			? await createAudioReference(absolutePath, { mimeType: "audio/webm" })
+			: await createAudioReference(absolutePath);
+		if (!reference) {
+			return textResult(`(audio not attached: audio file is unavailable; ${displayPath}, ${summaryDetails})`);
+		}
+		const prepared = await prepareAudio(reference, { signal, ...range });
+		throwIfAborted(signal);
+		if (typeof prepared === "string") {
+			return textResult(`(audio not attached: ${prepared}; ${displayPath}, ${summaryDetails})`);
+		}
+		const duration =
+			prepared.durationSeconds !== undefined && Number.isFinite(prepared.durationSeconds)
+				? `, ${formatAudioClipSeconds(prepared.durationSeconds)}`
+				: "";
+		const result = textResult(
+			`Audio attached: ${displayPath} (${mimeType}, ${formatBytes(fileSize)}${duration}${clip})`,
+		);
+		return {
+			...result,
+			providerMetadata: { type: "audio_read", execution: "client", output: prepared },
+		};
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: ReadParams,
@@ -2731,9 +2873,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			return this.#readSqlite(sqlitePath, signal, params.truncation);
 		}
 
-		const localTarget = splitPathAndSel(readPath);
+		const audioTarget = splitAudioReadTarget(readPath);
+		const localTarget = audioTarget ?? splitPathAndSel(readPath);
 		const localReadPath = localTarget.path;
-		const parsed = parseSel(localTarget.sel);
+		// Audio starts at zero seconds, whereas text selectors are one-based.
+		const parsed = parseSel(audioTarget ? undefined : localTarget.sel);
 
 		await assertLocalOnlyReadPathsResolved([localReadPath], this.session.cwd, !urlReadsDisabled);
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);
@@ -2811,6 +2955,35 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (stat.specialKind) {
 			throw new ToolError(
 				`Cannot open '${localReadPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
+			);
+		}
+
+		const canReopenForAudio =
+			this.session.canReadAudio?.() === true &&
+			!this.session.settings.get("images.blockImages") &&
+			getActiveWorkspaceConfinement() === undefined &&
+			this.session.filesystemRoot === undefined;
+		const audioFileMime = audioMimeType(absolutePath);
+		const isWebmPath = path.extname(absolutePath).toLowerCase() === ".webm";
+		let audioOnlyWebm = false;
+		if (audioFileMime === undefined && isWebmPath && canReopenForAudio) {
+			try {
+				audioOnlyWebm = await isAudioOnlyWebm(absolutePath, signal);
+			} catch {
+				audioOnlyWebm = false;
+			}
+			throwIfAborted(signal);
+		}
+		// A confined WebM must not be reopened by a media probe; summarize it without sending media.
+		if (audioFileMime !== undefined || audioOnlyWebm || (isWebmPath && !canReopenForAudio)) {
+			return this.#readAudioFile(
+				absolutePath,
+				fileSize,
+				localTarget.sel,
+				suffixResolution,
+				audioFileMime ?? "audio/webm",
+				audioOnlyWebm,
+				signal,
 			);
 		}
 
@@ -3473,15 +3646,52 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError("Cannot combine query extraction with line selectors");
 		}
 
-		// Resolve the internal URL
-		const resource = await internalRouter.resolve(url, {
+		// Do not expose the session's writable manager to protocol handlers.
+		let managedArtifactReader: ResolveContext["managedArtifactReader"];
+		let snapshotRoot: string | null = null;
+		if (scheme === "artifact" && this.session.getArtifactManager) {
+			const manager = this.session.getArtifactManager();
+			if (!manager) {
+				snapshotRoot = this.session.getSnapshotArtifactsDir?.() ?? null;
+				if (!snapshotRoot || this.session.getArtifactsDir?.() !== snapshotRoot)
+					throw new ToolError("Session artifact read is not authorized");
+			} else if (manager.getManagedStore()) {
+				managedArtifactReader = {
+					root: manager.dir,
+					capture: manager.captureManagedRead.bind(manager),
+					assertAuthorized: () => {
+						if (
+							this.session.getArtifactManager?.() !== manager ||
+							!this.session.isArtifactManagerAuthorized?.(manager)
+						)
+							throw new ToolError("Session artifact read is not authorized");
+					},
+				};
+			}
+		}
+		const context: ResolveContext = {
 			cwd: this.session.cwd,
-			getArtifactsDir: this.session.getArtifactsDir,
-			getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+			getArtifactsDir: () => snapshotRoot ?? this.session.getArtifactsDir?.() ?? null,
+			getAuthorizedArtifactsDirs: () => (snapshotRoot ? [] : (this.session.getAuthorizedArtifactsDirs?.() ?? [])),
+			...(managedArtifactReader && { managedArtifactReader }),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
-		});
+		};
+		const resource = await internalRouter.resolve(url, context);
+		// The session may have released its manager or root while the router was returning the bytes.
+		if (
+			snapshotRoot &&
+			(this.session.getArtifactManager?.() !== null ||
+				this.session.getSnapshotArtifactsDir?.() !== snapshotRoot ||
+				this.session.getArtifactsDir?.() !== snapshotRoot)
+		)
+			throw new ToolError("Session artifact read is not authorized");
+		if (managedArtifactReader) {
+			if (!authorizedArtifactsDirsFromContext(context).includes(path.resolve(managedArtifactReader.root)))
+				throw new ToolError("Session artifact read is not authorized");
+			managedArtifactReader.assertAuthorized();
+		}
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
 		// by their protocol handler and wrapped after selection/truncation below.

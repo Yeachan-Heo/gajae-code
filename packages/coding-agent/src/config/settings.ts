@@ -32,9 +32,10 @@ import {
 // gate: the package barrel's procmgr namespace pulls @gajae-code/natives.
 import { getShellConfig as resolveShellConfig } from "@gajae-code/utils/shell-config";
 import { YAML } from "bun";
+import { findRepoRoot } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
-import { loadCapability } from "../discovery";
+import { isRecoveryProjectPath, withRecoveryProjectFiles } from "../discovery/recovery-project-files";
 import { extractWorkflowSetting, type WorkflowSettingKey } from "../gjc-runtime/workflow-settings";
 import { isLightTheme, setAutoThemeMapping, setColorBlindMode, setSymbolPreset } from "../modes/theme/theme";
 import {
@@ -57,6 +58,7 @@ import {
 	assertSafeAtomicYamlSettingsFlush,
 	atomicYamlPathHash,
 	type CasReceipt,
+	canonicalConfigPath,
 	deleteByPath,
 	enqueueAtomicYamlOperation,
 	isSafeAtomicYamlPath,
@@ -70,6 +72,7 @@ import {
 	validateAutoroutingLocal,
 } from "./autorouting-contract";
 import { type ConfigHotReloadFileSnapshot, isTransientConfigReloadFailure } from "./config-hot-reload";
+import { withFileLock } from "./file-lock";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
@@ -370,6 +373,16 @@ function isNotificationSettingsPath(path: string): boolean {
 	);
 }
 
+const LEGACY_FALLBACK_TAILS_SETTING_PATH = "legacyFallbackTails";
+
+function assertPublicSettingPathWritable(path: string): void {
+	if (path !== LEGACY_FALLBACK_TAILS_SETTING_PATH && !path.startsWith(`${LEGACY_FALLBACK_TAILS_SETTING_PATH}.`))
+		return;
+	throw new Error(
+		`Setting ${path} is internal to settings migration and cannot be modified through the public Settings API.`,
+	);
+}
+
 function isAtomicSettingsPath(path: string): boolean {
 	return (
 		typeof path === "string" &&
@@ -403,6 +416,7 @@ function stageAtomicSettingsPatches(patches: readonly SettingsAtomicPatch[]): Se
 		} catch {
 			throw new TypeError("Could not read settings atomic patch.");
 		}
+		if (typeof path === "string") assertPublicSettingPathWritable(path);
 		if (!isAtomicSettingsPath(path)) {
 			throw new Error(
 				typeof path === "string"
@@ -577,6 +591,40 @@ const PROJECT_LAYER_DENIED_SETTINGS = new Set<SettingPath>([
 	// Operator extension disable list. A project file must not clear or replace it.
 	"disabledExtensions",
 ]);
+/**
+ * Web search providers that execute a host process instead of only making an HTTP
+ * request. A project layer must not select them as the primary provider or add
+ * them to the fallback list; only the user's global config can opt in.
+ */
+const PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS = new Set(["webrouter"]);
+
+function stripProjectDeniedWebSearchProviders(project: RawSettings): void {
+	const providers = rawSettingsRecord(project.providers);
+	if (
+		providers &&
+		typeof providers.webSearch === "string" &&
+		PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(providers.webSearch)
+	) {
+		delete providers.webSearch;
+	}
+	const webSearch = rawSettingsRecord(project.web_search);
+	if (!webSearch) return;
+	if (typeof webSearch.provider === "string" && PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(webSearch.provider)) {
+		delete webSearch.provider;
+	}
+	if (Array.isArray(webSearch.fallback)) {
+		const remaining = webSearch.fallback.filter(
+			value => typeof value !== "string" || !PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(value),
+		);
+		if (remaining.length === 0) delete webSearch.fallback;
+		else webSearch.fallback = remaining;
+	} else if (
+		typeof webSearch.fallback === "string" &&
+		PROJECT_LAYER_DENIED_WEB_SEARCH_PROVIDERS.has(webSearch.fallback)
+	) {
+		delete webSearch.fallback;
+	}
+}
 /** Global values the project layer must not erase: global-only, project-denied and credential-selection paths. */
 const PROJECT_PROTECTED_SETTING_SEGMENTS: readonly string[][] = [
 	...GLOBAL_ONLY_SETTINGS,
@@ -697,24 +745,186 @@ function legacyFallbackChains(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
+function legacyFallbackTailsRecord(value: unknown): Record<string, string[]> {
+	const record = rawSettingsRecord(value);
+	if (!record) return {};
+	const tails: Record<string, string[]> = {};
+	for (const [role, entry] of Object.entries(record)) {
+		const selectors = selectorChain(entry);
+		if (selectors.length > 0) tails[role] = [...new Set(selectors)];
+	}
+	return tails;
+}
+
+function rawLegacyFallbackTailsEqual(raw: unknown, expected: Record<string, string[]>): boolean {
+	const rawRecord = rawSettingsRecord(raw);
+	const expectedKeys = Object.keys(expected);
+	if (!rawRecord) return expectedKeys.length === 0;
+	if (Object.keys(rawRecord).length !== expectedKeys.length) return false;
+	return expectedKeys.every(
+		role => Object.hasOwn(rawRecord, role) && util.isDeepStrictEqual(rawRecord[role], expected[role]),
+	);
+}
+
+function activeRoleDependsOnLegacyTail(
+	activeModelRoles: Readonly<Record<string, unknown>>,
+	...legacyTails: ReadonlyMap<string, readonly string[]>[]
+): boolean {
+	for (const tailsByRole of legacyTails) {
+		for (const [role, tails] of tailsByRole) {
+			if (tails.length === 0) continue;
+			const active = selectorChain(activeModelRoles[role]);
+			if (tails.some(tail => active.includes(tail))) return true;
+		}
+	}
+	return false;
+}
+
+function mergeLegacyTailSelectors(target: Map<string, string[]>, role: string, selectors: readonly string[]): void {
+	if (selectors.length === 0) return;
+	const existing = target.get(role) ?? [];
+	target.set(role, [...new Set([...existing, ...selectors])]);
+}
+
 // A project override can leave a global tail pending migration. A replacement
 // chain owns its entire value, even after that override disappears.
-function reconcileLegacyRoleTails(current: RawSettings, patches: AtomicYamlPatch[]): void {
-	const roles = patches.find(patch => patch.path === "modelRoles");
-	if (roles?.op !== "set") return;
-	const tails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
+function reconcileLegacyRoleTails(
+	current: RawSettings,
+	patches: AtomicYamlPatch[],
+	projectModelRoles: Readonly<Record<string, unknown>>,
+	overrideModelRoles: Readonly<Record<string, unknown>>,
+	migratedLegacyTails: ReadonlyMap<string, readonly string[]>,
+): void {
+	const rolePatches = patches.filter(patch => patch.path === "modelRoles" || patch.path.startsWith("modelRoles."));
+	if (rolePatches.length === 0) return;
 	const before = rawSettingsRecord(current.modelRoles);
-	const after = rawSettingsRecord(roles.value);
-	if (!after) return;
-	const changed = Object.keys(tails).filter(name => !util.isDeepStrictEqual(before?.[name], after[name]));
-	if (!changed.length) return;
-	const remaining = { ...tails };
-	for (const name of changed) delete remaining[name];
-	patches.push(
-		Object.keys(remaining).length
-			? { path: "retry.fallbackChains", op: "set", value: remaining }
-			: { path: "retry.fallbackChains", op: "unset" },
+	let after: Record<string, unknown> = { ...(before ?? {}) };
+	for (const patch of rolePatches) {
+		if (patch.path === "modelRoles") {
+			after = patch.op === "set" ? { ...(rawSettingsRecord(patch.value) ?? {}) } : {};
+			continue;
+		}
+		const role = patch.path.slice("modelRoles.".length);
+		const next = { ...after };
+		if (patch.op === "set") {
+			Object.defineProperty(next, role, {
+				value: patch.value,
+				writable: true,
+				enumerable: true,
+				configurable: true,
+			});
+		} else {
+			delete next[role];
+		}
+		after = next;
+	}
+	const changed = [...new Set([...Object.keys(before ?? {}), ...Object.keys(after)])].filter(
+		name => !util.isDeepStrictEqual(before?.[name], after[name]),
 	);
+	if (!changed.length) return;
+
+	const requestedPaths = new Set(patches.map(patch => patch.path));
+	const rawTails = legacyFallbackChains(getByPath(current, ["retry", "fallbackChains"]));
+	const persistedLegacyTails = legacyFallbackTailsRecord(getByPath(current, ["legacyFallbackTails"]));
+	const resultingActiveModelRoles: Record<string, unknown> = {
+		...after,
+		...projectModelRoles,
+		...overrideModelRoles,
+	};
+	const remainingRawTails = { ...rawTails };
+	const removedTails = new Map<string, string[]>();
+	let touchedLegacyTail = false;
+	let removedRawTail = false;
+	for (const role of changed) {
+		const hasRawTail = Object.hasOwn(rawTails, role);
+		const rawTailSelectors = selectorChain(rawTails[role]);
+		const trackedTails = migratedLegacyTails.get(role) ?? [];
+		const overrideRole = selectorChain(overrideModelRoles[role]);
+		const effectiveProjectRole = overrideRole.length > 0 ? overrideRole : selectorChain(projectModelRoles[role]);
+		// Project and runtime override chains are not persisted by Settings. Keep
+		// the raw global tail while it is the only durable source for an
+		// effective non-global role chain.
+		const keepRawTail = hasRawTail && rawTailSelectors.some(selector => effectiveProjectRole.includes(selector));
+		if (hasRawTail || trackedTails.length > 0) touchedLegacyTail = true;
+		if (hasRawTail && !keepRawTail) removedRawTail = true;
+		mergeLegacyTailSelectors(removedTails, role, rawTailSelectors);
+		mergeLegacyTailSelectors(removedTails, role, trackedTails);
+		if (!keepRawTail) delete remainingRawTails[role];
+	}
+	if (!touchedLegacyTail) return;
+
+	const retry = rawSettingsRecord(getByPath(current, ["retry"])) ?? {};
+	const retryKeys = Object.keys(retry);
+	const hasPolicy = getByPath(current, ["retry", "fallbackRevertPolicy"]) !== undefined;
+	const policyTails = new Map<string, string[]>();
+	for (const [role, selectors] of Object.entries(persistedLegacyTails))
+		mergeLegacyTailSelectors(policyTails, role, selectors);
+	for (const [role, selectors] of migratedLegacyTails) mergeLegacyTailSelectors(policyTails, role, selectors);
+	for (const [role, tail] of Object.entries(rawTails)) {
+		mergeLegacyTailSelectors(policyTails, role, selectorChain(tail));
+	}
+	for (const [role, selectors] of removedTails) mergeLegacyTailSelectors(policyTails, role, selectors);
+	const hasActiveDefaultFallback = new Set(selectorChain(resultingActiveModelRoles.default)).size > 1;
+	const preservePolicy =
+		hasPolicy && (activeRoleDependsOnLegacyTail(resultingActiveModelRoles, policyTails) || hasActiveDefaultFallback);
+	const clearPolicy = hasPolicy && !preservePolicy;
+	const requestedRetryPaths = [...requestedPaths].filter(path => path === "retry" || path.startsWith("retry."));
+	const pushCleanupPatch = (patch: AtomicYamlPatch): void => {
+		if (requestedPaths.has(patch.path)) return;
+		patches.push(patch);
+	};
+	const syncLegacyTailMarker = (keep: boolean): void => {
+		const next: Record<string, string[]> = {};
+		if (keep) {
+			const provenance = new Map<string, string[]>();
+			for (const [role, selectors] of Object.entries(persistedLegacyTails)) {
+				mergeLegacyTailSelectors(provenance, role, selectors);
+			}
+			for (const [role, selectors] of migratedLegacyTails) mergeLegacyTailSelectors(provenance, role, selectors);
+			for (const [role, tail] of Object.entries(rawTails)) {
+				mergeLegacyTailSelectors(provenance, role, selectorChain(tail));
+			}
+			for (const [role, selectors] of provenance) {
+				const active = selectorChain(resultingActiveModelRoles[role]);
+				const activeTails = selectors.filter(selector => active.includes(selector));
+				if (activeTails.length > 0) next[role] = activeTails;
+			}
+		}
+		const rawMarker = getByPath(current, ["legacyFallbackTails"]);
+		if (Object.keys(next).length === 0) {
+			if (rawMarker !== undefined) pushCleanupPatch({ path: "legacyFallbackTails", op: "unset" });
+			return;
+		}
+		if (!rawLegacyFallbackTailsEqual(rawMarker, next)) {
+			pushCleanupPatch({ path: "legacyFallbackTails", op: "set", value: next });
+		}
+	};
+
+	if (Object.keys(remainingRawTails).length > 0) {
+		if (removedRawTail && !requestedPaths.has("retry.fallbackChains")) {
+			patches.push({ path: "retry.fallbackChains", op: "set", value: remainingRawTails });
+		}
+		syncLegacyTailMarker(hasPolicy);
+		return;
+	}
+
+	// The last legacy tail is gone, so retry.fallbackChains has no remaining
+	// owner. Drop retry.fallbackRevertPolicy too unless a resulting effective role
+	// chain still depends on a migrated tail. Tracked migrated tails cover the
+	// startup migration that already removed persisted retry.fallbackChains.
+	const canUnsetRetryParent =
+		retryKeys.length > 0 &&
+		retryKeys.every(key => key === "fallbackChains" || key === "fallbackRevertPolicy") &&
+		(!hasPolicy || clearPolicy) &&
+		requestedRetryPaths.length === 0;
+	if (canUnsetRetryParent) {
+		patches.push({ path: "retry", op: "unset" });
+		syncLegacyTailMarker(hasPolicy && preservePolicy);
+		return;
+	}
+	if (removedRawTail) pushCleanupPatch({ path: "retry.fallbackChains", op: "unset" });
+	if (clearPolicy) pushCleanupPatch({ path: "retry.fallbackRevertPolicy", op: "unset" });
+	syncLegacyTailMarker(hasPolicy && preservePolicy);
 }
 
 function hasOwnModelRole(source: RawSettings, role: string): boolean {
@@ -828,6 +1038,43 @@ function applySettingsPatch(raw: RawSettings, patch: SettingsPatch): void {
 	setByPath(raw, patch.path.split("."), patch.value);
 }
 
+/** Build requested patches for reconciling ordinary (queued) role writes. */
+function ordinaryRoleReconcilePatches(
+	current: RawSettings,
+	captured: readonly SettingsPatch[],
+): AtomicYamlPatch[] | undefined {
+	const hasUserRoleChange = captured.some(
+		patch =>
+			!patch.legacyFallbackMigration &&
+			(patch.modelRole !== undefined || patch.path === "modelRoles" || patch.path.startsWith("modelRoles.")),
+	);
+	if (!hasUserRoleChange) return undefined;
+	const after = structuredClone(current);
+	for (const patch of captured) {
+		if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+		applySettingsPatch(after, { ...patch, value: structuredClone(patch.value) });
+	}
+	const requested: AtomicYamlPatch[] = [];
+	const afterModelRoles = getByPath(after, ["modelRoles"]);
+	requested.push(
+		afterModelRoles === undefined
+			? { path: "modelRoles", op: "unset" }
+			: { path: "modelRoles", op: "set", value: afterModelRoles },
+	);
+	for (const patch of captured) {
+		if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
+		if (patch.legacyFallbackMigration) continue;
+		if (patch.modelRole !== undefined || patch.path === "modelRoles" || patch.path.startsWith("modelRoles."))
+			continue;
+		requested.push(
+			patch.value === undefined
+				? { path: patch.path, op: "unset" }
+				: { path: patch.path, op: "set", value: structuredClone(patch.value) },
+		);
+	}
+	return requested;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Settings Class
 // ═══════════════════════════════════════════════════════════════════════════
@@ -883,6 +1130,8 @@ export class Settings implements NotificationSettingsReader {
 	/** Legacy fallback migration warnings emitted once per settings instance. */
 	#legacyFallbackMigrationWarnings = 0;
 	#legacyFallbackMigrationGlobalFingerprint: string | undefined;
+	/** Legacy fallback tails folded into migrated role chains for this instance. */
+	#migratedLegacyTails = new Map<string, string[]>();
 	/** Legacy custom-image migration error emitted once per settings instance. */
 	#legacyCustomImageProviderDiagnosticLogged = false;
 
@@ -921,6 +1170,7 @@ export class Settings implements NotificationSettingsReader {
 
 		if (options.overrides) {
 			for (const [key, value] of Object.entries(options.overrides)) {
+				assertPublicSettingPathWritable(key);
 				if (isNotificationSettingsPath(key)) throw new NotificationSettingsOverrideError(key as SettingPath);
 				setByPath(this.#overrides, key.split("."), structuredClone(value));
 			}
@@ -1018,6 +1268,7 @@ export class Settings implements NotificationSettingsReader {
 	): Settings {
 		const instance = new Settings({ inMemory: true, overrides: options.overrides });
 		for (const [key, value] of Object.entries(globalSettings)) {
+			assertPublicSettingPathWritable(key);
 			setByPath(instance.#global, key.split("."), structuredClone(value));
 		}
 		normalizeSessionDirectoryMigration(instance.#global);
@@ -1054,6 +1305,203 @@ export class Settings implements NotificationSettingsReader {
 			return (pathScopedValue ?? value) as SettingValue<P>;
 		}
 		return getDefault(path);
+	}
+
+	/** Keep the project writer fence through the synchronous recovery append, inside the global transaction. */
+	async withRecoveryModelPolicy(
+		global: AtomicYamlConfigTransaction,
+		publish: (
+			snapshot: Readonly<Record<string, unknown>>,
+			enabledModels: string[],
+			disabledProviders: string[],
+		) => void,
+	): Promise<void> {
+		const view = new Settings({ cwd: this.#cwd, agentDir: this.#agentDir, inMemory: true });
+		const globalPath = this.#configPath ?? global.configPath;
+		if (canonicalConfigPath(globalPath) !== global.configPath)
+			throw new Error("Global settings redirected during recovery");
+		// Pin both the lexical entry and the file it reaches before waiting for the
+		// project lock. An in-place edit can be reread; a different target cannot.
+		const watch = (file: string, target = canonicalConfigPath(file)) => {
+			const entry = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+			const initial = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+			if (entry && !initial?.isFile()) throw new Error(`Expected a regular settings file: ${file}`);
+			const pinned = initial && {
+				async read() {
+					const flags = fs.constants.O_RDONLY | (process.platform === "win32" ? 0 : fs.constants.O_NONBLOCK);
+					const handle = await fs.promises.open(target, flags);
+					try {
+						const opened = await handle.stat({ bigint: true });
+						if (!opened.isFile() || opened.dev !== initial.dev || opened.ino !== initial.ino)
+							throw new Error("Settings replaced during profile recovery");
+						return await handle.readFile("utf8");
+					} finally {
+						await handle.close();
+					}
+				},
+			};
+			const version = (retryReplacement = false) => {
+				const link = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+				const current = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+				if (
+					canonicalConfigPath(file) !== target ||
+					entry?.dev !== link?.dev ||
+					entry?.ino !== link?.ino ||
+					initial?.dev !== current?.dev ||
+					initial?.ino !== current?.ino
+				) {
+					if (retryReplacement) return null;
+					throw new Error("Settings replaced during profile recovery");
+				}
+				return current && `${current.size}:${current.mtimeNs}:${current.ctimeNs}`;
+			};
+			return { file, pinned, version };
+		};
+		const globalFile = watch(globalPath, global.configPath);
+		const dir = path.resolve(this.#cwd, ".gjc");
+		const projectPath = path.join(dir, "config.yml");
+		const legacyPath = path.join(dir, "settings.json");
+		const projectRoot = this.#projectSettings
+			? fs.realpathSync((await findRepoRoot(this.#cwd)) ?? this.#cwd)
+			: undefined;
+		const projectTargetFor = (file: string) => {
+			const target = canonicalConfigPath(file);
+			if (!projectRoot || !isRecoveryProjectPath(projectRoot, target))
+				throw new Error("Project settings outside the repository during recovery");
+			return target;
+		};
+		const directoryPath = projectRoot ? projectTargetFor(dir) : undefined;
+		const directoryEntry = directoryPath ? fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false }) : undefined;
+		const directory = directoryPath ? fs.statSync(directoryPath, { bigint: true, throwIfNoEntry: false }) : undefined;
+		const projectTarget = projectRoot ? projectTargetFor(projectPath) : undefined;
+		const projectFiles = new Map<string, { read(): Promise<string> }>();
+		const project = projectTarget
+			? [watch(projectPath, projectTarget), watch(legacyPath, projectTargetFor(legacyPath))]
+			: [];
+		for (const { file, pinned } of project) {
+			if (pinned) projectFiles.set(file, pinned);
+		}
+		const versions = [globalFile, ...project].map(file => file.version);
+		const refresh = async () => {
+			// Editors need not take writer locks. Retry only discovery, never publication,
+			// and rebuild every layer so a newly restrictive policy takes effect too.
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const before = versions.map(version => version());
+				const runtimeGeneration = this.#runtimeGeneration;
+				view.#overrides = structuredClone(this.#overrides);
+				const snapshot = globalFile.pinned
+					? (rawSettingsRecord(YAML.parse(await globalFile.pinned.read())) ?? {})
+					: {};
+				view.#global = snapshot;
+				view.#project = {};
+				view.#rebuildMerged();
+				if (this.#projectSettings) {
+					// Follow the enabled providers' actual reads, including missing files.
+					// Native files remain pinned across attempts under the writer lock.
+					const providerChecks: Array<() => boolean> = [];
+					let readFailure: unknown;
+					const read = async (file: string): Promise<string | null> => {
+						try {
+							if (file === projectPath || file === legacyPath) {
+								const pinned = projectFiles.get(file);
+								if (!pinned) return null;
+								const content = await pinned.read();
+								return file === projectPath && content === "" ? "{}" : content;
+							}
+							const target = canonicalConfigPath(file);
+							if (!projectRoot || !isRecoveryProjectPath(projectRoot, target)) {
+								// Ordinary discovery ignores out-of-repository provider links.
+								// A link redirected back into scope requires fresh discovery.
+								providerChecks.push(() => canonicalConfigPath(file) === target);
+								return null;
+							}
+							const input = watch(file, target);
+							const initial = input.version();
+							providerChecks.push(() => input.version(true) === initial);
+							return input.pinned ? await input.pinned.read() : null;
+						} catch (error) {
+							// Discovery converts a provider exception into a warning. Never
+							// publish a more permissive policy after a failed recovery read.
+							readFailure = error;
+							return null;
+						}
+					};
+					view.#project = await withRecoveryProjectFiles(view, read, () =>
+						view.#loadProjectSettings(true, projectFiles.keys()),
+					);
+					if (readFailure !== undefined) throw readFailure;
+					if (providerChecks.some(unchanged => !unchanged())) continue;
+					view.#rebuildMerged();
+					const entry = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+					const current = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
+					if (
+						projectTargetFor(dir) !== directoryPath ||
+						directoryEntry?.dev !== entry?.dev ||
+						directoryEntry?.ino !== entry?.ino ||
+						directory?.dev !== current?.dev ||
+						directory?.ino !== current?.ino
+					)
+						throw new Error("Project directory changed during recovery");
+				}
+				if (versions.some((version, index) => version() !== before[index])) continue;
+				if (runtimeGeneration !== this.#runtimeGeneration) continue;
+				// Ordinary setters update memory immediately but their save is queued
+				// behind our global transaction. Never wait for it or publish stale policy.
+				for (const key of ["enabledModels", "disabledProviders"]) {
+					const queued = this.#modified.get(key);
+					if (
+						this.#pendingDurableReservations.has(key) ||
+						(queued && !util.isDeepStrictEqual(queued.value, snapshot[key]))
+					)
+						throw new Error("Model policy changed during recovery");
+				}
+				return publish(snapshot, view.get("enabledModels"), view.get("disabledProviders"));
+			}
+			throw new Error("Settings changed during profile recovery");
+		};
+		if (!directoryPath || !projectTarget) return refresh();
+		if (!directory) {
+			// Do not create .gjc just to take config.yml.lock. First writers check
+			// this sibling lock after mkdir; a writer already past that check must
+			// have created the directory, which we reject under the lock.
+			const cwd = fs.realpathSync(this.#cwd);
+			if (
+				directoryEntry ||
+				directoryPath !== path.join(cwd, ".gjc") ||
+				projectTarget !== path.join(directoryPath, "config.yml")
+			)
+				throw new Error("Cannot verify the absent project configuration directory during recovery");
+			// A shared checkout need not belong to us. Pin its identity and require
+			// successful lock creation; ownership checks apply to an existing .gjc.
+			const expectedParent = fs.lstatSync(cwd, { bigint: true });
+			await enqueueAtomicYamlOperation(projectTarget, async target => {
+				if (target !== projectTarget) throw new Error("Project settings redirected during recovery");
+				return withFileLock(
+					directoryPath,
+					async () => {
+						if (projectTargetFor(dir) !== directoryPath || fs.lstatSync(dir, { throwIfNoEntry: false }))
+							throw new Error("Project directory changed during recovery");
+						return refresh();
+					},
+					{ expectedParent },
+				);
+			});
+			return;
+		}
+		const parentPath = path.dirname(projectTarget);
+		const parent = fs.lstatSync(parentPath, { bigint: true });
+		if (!parent.isDirectory() || fs.realpathSync(parentPath) !== parentPath)
+			throw new Error("Project lock parent changed during recovery");
+		if (!directory.isDirectory() || !(await this.#projectConfigDirIsUsable(directoryPath)))
+			throw new Error("Cannot verify the project configuration directory during recovery");
+		if (projectTarget === global.configPath) return refresh();
+		// Use the same queue and writer lock, without an eager YAML read or mkdir.
+		// Only the identity-checked readers above may consume a project file.
+		await enqueueAtomicYamlOperation(projectTarget, async target => {
+			if (target !== projectTarget || projectTargetFor(projectPath) !== projectTarget)
+				throw new Error("Project settings redirected during recovery");
+			return withFileLock(target, refresh, { expectedParent: { dev: parent.dev, ino: parent.ino } });
+		});
 	}
 
 	/**
@@ -1590,6 +2038,7 @@ export class Settings implements NotificationSettingsReader {
 	 * returning, so later durable batches cannot overtake this mutation.
 	 */
 	set<P extends SettingPath>(path: P, value: SettingValue<P> | undefined): void {
+		assertPublicSettingPathWritable(path);
 		if (value === undefined) {
 			this.unset(path);
 			return;
@@ -1710,6 +2159,7 @@ export class Settings implements NotificationSettingsReader {
 	 * `undefined` value. Defaults/project settings become visible immediately.
 	 */
 	unset<P extends SettingPath>(path: P): void {
+		assertPublicSettingPathWritable(path);
 		this.#assertDurableConfigWritable();
 		const prev = this.get(path);
 		const previousGlobalValue = getByPath(this.#global, path.split("."));
@@ -1998,7 +2448,13 @@ export class Settings implements NotificationSettingsReader {
 				)
 					throw changedWhilePreparing();
 				const durablePatches: AtomicYamlPatch[] = this.#appendRoleWriteGenerationPatches(current, patches);
-				reconcileLegacyRoleTails(current, durablePatches);
+				reconcileLegacyRoleTails(
+					current,
+					durablePatches,
+					shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"])),
+					shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"])),
+					this.#migratedLegacyTails,
+				);
 				assertNonOverlappingAtomicYamlPatches(durablePatches);
 				revisions = this.#reserveDurableBatch(durablePatches);
 				return durablePatches;
@@ -2035,6 +2491,7 @@ export class Settings implements NotificationSettingsReader {
 	 * @param revision Internal ownership token, installed before synchronous publication.
 	 */
 	override<P extends SettingPath>(path: P, value: SettingValue<P>, revision = Symbol()): void {
+		assertPublicSettingPathWritable(path);
 		if (isNotificationSettingsPath(path)) throw new NotificationSettingsOverrideError(path);
 		const previous = this.get(path);
 		const clonedValue = structuredClone(value);
@@ -2077,6 +2534,7 @@ export class Settings implements NotificationSettingsReader {
 	 * Clear a runtime override.
 	 */
 	clearOverride(path: SettingPath): void {
+		assertPublicSettingPathWritable(path);
 		const previous = this.get(path);
 		// Every explicit runtime mutation invalidates prepared builders, including a clear whose
 		// path had no own override: the caller's intent is a new runtime generation.
@@ -2723,15 +3181,28 @@ export class Settings implements NotificationSettingsReader {
 		return reconciled.settings;
 	}
 
-	async #loadProjectSettings(bypassCache = false): Promise<RawSettings> {
+	async #loadProjectSettings(bypassCache = false, recoveryFiles?: Iterable<string>): Promise<RawSettings> {
 		if (!this.#projectSettings) return {};
 		try {
+			const { loadCapability } = await import("../discovery");
 			const result = await loadCapability(settingsCapability.id, {
 				cwd: this.#cwd,
 				agentDir: this.#agentDir,
 				settings: this,
 				bypassCache,
 			});
+			if (recoveryFiles && !this.get("disabledProviders").includes("native")) {
+				// Provider errors and invalid items normally become warnings. Recovery
+				// must not interpret a missing input as a more permissive policy.
+				const discovered = new Set(
+					(result.items as SettingsCapabilityItem[])
+						.filter(item => item.level === "project" && item._source.provider === "native")
+						.map(item => path.resolve(item.path)),
+				);
+				for (const file of recoveryFiles) {
+					if (!discovered.has(file)) throw new Error(`Missing project settings during recovery: ${file}`);
+				}
+			}
 			let merged: RawSettings = {};
 
 			// Log any warnings from settings discovery (parse failures, unreadable files, etc.)
@@ -2765,6 +3236,7 @@ export class Settings implements NotificationSettingsReader {
 			const reconciled = reconcileSettingsSchema(migrated);
 			return reconciled.settings;
 		} catch (error) {
+			if (recoveryFiles) throw error;
 			// A malformed project file is tolerated (its layer is skipped), but a
 			// marker-read failure (EACCES/EISDIR/transient I/O - an fs error with
 			// a code, not a parse error) must PROPAGATE: silently returning {}
@@ -2869,7 +3341,27 @@ export class Settings implements NotificationSettingsReader {
 			...Object.keys(projectChains),
 			...Object.keys(overrideChains),
 		]);
+		const storedLegacyTailsRaw = getByPath(this.#global, ["legacyFallbackTails"]);
+		const storedLegacyTails = legacyFallbackTailsRecord(storedLegacyTailsRaw);
+		const persistedGlobalRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
+		const persistedProjectRoles = shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"]));
+		const persistedOverrideRoles = shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"]));
+		const restoredLegacyTails = new Map<string, string[]>();
+		for (const [role, tails] of Object.entries(storedLegacyTails)) {
+			const candidates = new Set([
+				...selectorChain(persistedGlobalRoles[role]),
+				...selectorChain(persistedProjectRoles[role]),
+				...selectorChain(persistedOverrideRoles[role]),
+				...selectorChain(globalChains[role]),
+				...selectorChain(projectChains[role]),
+				...selectorChain(overrideChains[role]),
+			]);
+			const activeTails = tails.filter(selector => candidates.has(selector));
+			if (activeTails.length > 0) restoredLegacyTails.set(role, activeTails);
+		}
+		this.#rememberMigratedLegacyTails(restoredLegacyTails);
 		const retainedGlobalChains: Record<string, unknown> = {};
+		const migratedTails = new Map<string, string[]>();
 		const effectiveRoles = shallowModelSelectorRecord(getByPath(this.#merged, ["modelRoles"]));
 		for (const role of roles) {
 			const source = Object.hasOwn(overrideChains, role)
@@ -2900,6 +3392,7 @@ export class Settings implements NotificationSettingsReader {
 						: this.#global;
 			const targetRoles = shallowModelSelectorRecord(getByPath(target, ["modelRoles"]));
 			setByPath(target, ["modelRoles"], { ...targetRoles, [role]: chain });
+			migratedTails.set(role, tail);
 			if (target === this.#global) {
 				this.#recordLegacyFallbackMigrationPatch("modelRoles", getByPath(this.#global, ["modelRoles"]));
 			}
@@ -2911,9 +3404,33 @@ export class Settings implements NotificationSettingsReader {
 				);
 			}
 		}
+		const retainedGlobalChainRoles = Object.keys(retainedGlobalChains);
+		const hadGlobalPolicy = getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined;
+		if (storedLegacyTailsRaw === undefined && hadGlobalPolicy && retainedGlobalChainRoles.length > 0) {
+			// A base-version partial migration folded a global legacy tail into a
+			// multi-selector global role without persisted provenance while
+			// retaining raw tails for project/override-owned roles. Recover those
+			// folded tails so replacing the folded role can still retire the
+			// policy preserved alongside the retained chains.
+			const globalRoles = shallowModelSelectorRecord(getByPath(this.#global, ["modelRoles"]));
+			for (const [role, value] of Object.entries(globalRoles)) {
+				if (roles.has(role)) continue;
+				if (hasOwnModelRole(this.#project, role) || hasOwnModelRole(this.#overrides, role)) continue;
+				const chain = selectorChain(value);
+				if (chain.length < 2) continue;
+				mergeLegacyTailSelectors(migratedTails, role, chain.slice(1));
+			}
+		}
+		this.#rememberMigratedLegacyTails(migratedTails);
+		this.#rebuildMerged();
+		const activeModelRoles = shallowModelSelectorRecord(getByPath(this.#merged, ["modelRoles"]));
+		const hadStoredLegacyTails = Object.keys(storedLegacyTails).length > 0;
+		const shouldRetirePolicy =
+			(roles.size > 0 || hadStoredLegacyTails) &&
+			!activeRoleDependsOnLegacyTail(activeModelRoles, this.#migratedLegacyTails);
 		for (const source of [this.#project, this.#overrides]) {
 			deleteByPath(source, ["retry", "fallbackChains"]);
-			deleteByPath(source, ["retry", "fallbackRevertPolicy"]);
+			if (shouldRetirePolicy) deleteByPath(source, ["retry", "fallbackRevertPolicy"]);
 		}
 		if (Object.keys(retainedGlobalChains).length > 0) {
 			setByPath(this.#global, ["retry", "fallbackChains"], retainedGlobalChains);
@@ -2923,6 +3440,7 @@ export class Settings implements NotificationSettingsReader {
 			this.#recordLegacyFallbackMigrationPatch("retry.fallbackChains", undefined);
 		}
 		if (
+			shouldRetirePolicy &&
 			Object.keys(retainedGlobalChains).length === 0 &&
 			getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined
 		) {
@@ -2937,7 +3455,43 @@ export class Settings implements NotificationSettingsReader {
 			delete this.#global.retry;
 			this.#recordLegacyFallbackMigrationPatch("retry", undefined);
 		}
+		// Persist only genuinely migrated legacy tails so a restart can still
+		// clear fallbackRevertPolicy when those tails are replaced without
+		// mistaking user-authored multi-selector chains for migration output.
+		const hasGlobalPolicy = getByPath(this.#global, ["retry", "fallbackRevertPolicy"]) !== undefined;
+		const nextLegacyTails: Record<string, string[]> = {};
+		if (hasGlobalPolicy) {
+			const provenance = new Map<string, string[]>();
+			for (const [role, selectors] of restoredLegacyTails) {
+				mergeLegacyTailSelectors(provenance, role, selectors);
+			}
+			for (const [role, selectors] of migratedTails) {
+				mergeLegacyTailSelectors(provenance, role, selectors);
+			}
+			for (const [role, selectors] of provenance) {
+				const active = selectorChain(activeModelRoles[role]);
+				const activeTails = selectors.filter(selector => active.includes(selector));
+				if (activeTails.length > 0) nextLegacyTails[role] = activeTails;
+			}
+		}
+		if (Object.keys(nextLegacyTails).length > 0) {
+			if (!rawLegacyFallbackTailsEqual(storedLegacyTailsRaw, nextLegacyTails)) {
+				setByPath(this.#global, ["legacyFallbackTails"], nextLegacyTails);
+				this.#recordLegacyFallbackMigrationPatch("legacyFallbackTails", nextLegacyTails);
+			}
+		} else if (storedLegacyTailsRaw !== undefined) {
+			deleteByPath(this.#global, ["legacyFallbackTails"]);
+			this.#recordLegacyFallbackMigrationPatch("legacyFallbackTails", undefined);
+		}
 		this.#rebuildMerged();
+	}
+
+	#rememberMigratedLegacyTails(tails: ReadonlyMap<string, readonly string[]>): void {
+		for (const [role, selectors] of tails) {
+			if (selectors.length === 0) continue;
+			const existing = this.#migratedLegacyTails.get(role) ?? [];
+			this.#migratedLegacyTails.set(role, [...new Set([...existing, ...selectors])]);
+		}
 	}
 
 	#recordLegacyFallbackMigrationPatch(path: string, value: unknown): void {
@@ -6878,6 +7432,19 @@ export class Settings implements NotificationSettingsReader {
 							}
 						}
 						this.#fenceNotificationValidationForExternalDurableDelta(current, captured);
+						const requestedRolePatches = ordinaryRoleReconcilePatches(current, captured);
+						let roleCleanupPatches: AtomicYamlPatch[] = [];
+						if (requestedRolePatches) {
+							const requestedCount = requestedRolePatches.length;
+							reconcileLegacyRoleTails(
+								current,
+								requestedRolePatches,
+								shallowModelSelectorRecord(getByPath(this.#project, ["modelRoles"])),
+								shallowModelSelectorRecord(getByPath(this.#overrides, ["modelRoles"])),
+								this.#migratedLegacyTails,
+							);
+							roleCleanupPatches = requestedRolePatches.slice(requestedCount);
+						}
 						durableBeforeWrite = structuredClone(current);
 						const roleWritePatchEntry = captured.find(
 							patch => patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH,
@@ -6890,6 +7457,10 @@ export class Settings implements NotificationSettingsReader {
 							if (patch.path === MODEL_PROFILE_ROLE_WRITES_SETTING_PATH) continue;
 							applySettingsPatch(current, patch);
 						}
+						for (const patch of roleCleanupPatches) {
+							if (patch.op === "unset") deleteByPath(current, patch.path.split("."));
+							else setByPath(current, patch.path.split("."), structuredClone(patch.value));
+						}
 						if (hasRoleWritePatch && pendingRoleWriteRoles.length > 0) {
 							const rebased = buildDurableModelProfileRoleWritePatch(current, pendingRoleWriteRoles);
 							if (rebased?.op === "set") {
@@ -6900,7 +7471,7 @@ export class Settings implements NotificationSettingsReader {
 								);
 							}
 						}
-						return { shouldWrite: captured.length > 0 };
+						return { shouldWrite: captured.length > 0 || roleCleanupPatches.length > 0 };
 					},
 					shouldWrite: result => result.shouldWrite,
 					mutationPaths: () => captured.map(settingsPatchKey),
@@ -7412,6 +7983,7 @@ export class Settings implements NotificationSettingsReader {
 		for (const settingPath of PROJECT_LAYER_DENIED_SETTINGS) {
 			deleteByPath(project, settingPath.split("."));
 		}
+		stripProjectDeniedWebSearchProviders(project);
 		const merged = this.#deepMerge(this.#deepMerge({}, global), project);
 		restoreProtectedGlobalValues(merged, global, PROJECT_PROTECTED_SETTING_SEGMENTS);
 		const result = this.#deepMerge(merged, overrides);
