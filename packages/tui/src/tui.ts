@@ -2197,9 +2197,10 @@ export class TUI extends Container {
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
-			// Replaying into the input gate would retry indefinitely while offline.
-			// Keep the queue until fresh input or an explicit follow confirms live.
-			if (!this.#hostScrollNeedsReset) {
+			if (this.#hostScrollNeedsReset) {
+				// Replaying into the input gate would retry indefinitely while offline.
+				if (this.#stopped) this.#hostInput = [];
+			} else {
 				const queued = this.#hostInput;
 				this.#hostInput = [];
 				const owner = this.#focusedComponent;
@@ -3202,6 +3203,7 @@ export class TUI extends Container {
 		return (
 			this.#hostHistoryTop !== undefined ||
 			this.#inFlightHostOffset !== undefined ||
+			this.#hostScrollNeedsReset ||
 			this.#manualViewportTop !== undefined ||
 			this.#manualViewportLeaseSuspendPending
 		);
@@ -4081,7 +4083,14 @@ export class TUI extends Container {
 				!matchesKey(data, "pageDown"))
 		) {
 			this.#hostInput.push(data);
-			if (this.#hostInput.length === 1 || this.#inFlightHostOffset === undefined) this.#followHostHistory();
+			if (
+				this.#hostInput.length === 1 ||
+				(this.#hostScrollNeedsReset &&
+					this.#inFlightHostOffset === undefined &&
+					this.#pendingHostOffset === undefined)
+			) {
+				this.#followHostHistory();
+			}
 			return;
 		}
 		if (this.#inputListeners.size > 0) {

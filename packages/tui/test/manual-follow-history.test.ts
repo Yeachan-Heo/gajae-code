@@ -13,78 +13,81 @@ class OutputCard extends Text {
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
 
 describe("native history after following a manual viewport", () => {
-	it.each(["follow", "page down", "unsent", "uncertain", "acknowledged"])(
-		"recovers from unavailable native history: %s",
-		async action => {
-			const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
-			const offsets: number[] = [];
-			const received: string[] = [];
-			const recovery = Promise.withResolvers<number>();
-			const explicit = action === "follow" || action === "page down";
-			const tui = new TUI(term, undefined, {
-				scrollHistory: async (offset): Promise<number | "unsent" | undefined> => {
-					offsets.push(offset);
-					if (action === "unsent") return "unsent";
-					if (offsets.length === 1) return action === "acknowledged" ? offset : undefined;
-					if (offsets.length === 2) return explicit ? undefined : "unsent";
-					if (action === "acknowledged" && offsets.length === 3) return "unsent";
-					return recovery.promise;
-				},
-			});
-			const body = new Container();
-			const text = rows("row", 60);
-			body.addChild(new Text(text.join("\n"), 0, 0));
-			const footer = Object.assign(new Text("status\neditor", 0, 0), {
-				handleInput(data: string) {
-					received.push(data);
-				},
-			});
-			tui.addChild(body);
-			tui.addChild(footer);
-			tui.setBottomPinnedComponent(footer);
-			tui.setViewportAnchorComponent(body);
-			tui.setViewportOutputSource({ identity: "chat", revision: 1n });
-			tui.setFocus(footer);
-			tui.addInputListener(data => {
-				if (data === "x") tui.followLiveViewport();
-				return undefined;
-			});
-			try {
-				tui.start();
-				await term.waitForRender();
-				expect(tui.scrollViewportPages(-1)).toBe(true);
-				await Bun.sleep(0);
-				await term.flush();
-				if (action !== "acknowledged") {
-					expect(visible(term)).toEqual([...text.slice(41, 51), "status", "editor"]);
-				}
-				if (explicit) {
-					expect(action === "follow" ? tui.followLiveViewport() : tui.scrollViewportPages(1)).toBe(true);
-					expect(offsets).toEqual([9, 0, 0]);
-				} else {
-					term.sendInput("x");
-					await Bun.sleep(0);
-					term.sendInput("\r");
-					if (action === "unsent") {
-						expect(offsets).toEqual([9]);
-						expect(received).toEqual(["x", "\r"]);
-						return;
-					}
-					expect(received).toEqual([]);
-					expect(offsets).toEqual(action === "acknowledged" ? [9, 0, 0, 0] : [9, 0, 0]);
-				}
-				recovery.resolve(0);
-				await Bun.sleep(0);
-				await term.flush();
-				expect(received).toEqual(explicit ? [] : ["x", "\r"]);
-				expect(tui.manualViewportActive).toBe(false);
-				expect(visible(term)).toEqual([...text.slice(-10), "status", "editor"]);
-			} finally {
-				recovery.resolve(0);
-				tui.stop();
+	it.each([
+		"follow",
+		"page down",
+		"unsent",
+		"uncertain",
+		"acknowledged",
+	])("recovers from unavailable native history: %s", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const offsets: number[] = [];
+		const received: string[] = [];
+		const recovery = Promise.withResolvers<number>();
+		const explicit = action === "follow" || action === "page down";
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async (offset): Promise<number | "unsent" | undefined> => {
+				offsets.push(offset);
+				if (action === "unsent") return "unsent";
+				if (offsets.length === 1) return action === "acknowledged" ? offset : undefined;
+				if (offsets.length === 2) return explicit ? undefined : "unsent";
+				if (action === "acknowledged" && offsets.length === 3) return "unsent";
+				return recovery.promise;
+			},
+		});
+		const body = new Container();
+		const text = rows("row", 60);
+		body.addChild(new Text(text.join("\n"), 0, 0));
+		const footer = Object.assign(new Text("status\neditor", 0, 0), {
+			handleInput(data: string) {
+				received.push(data);
+			},
+		});
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		tui.setFocus(footer);
+		tui.addInputListener(data => {
+			if (data === "x") tui.followLiveViewport();
+			return undefined;
+		});
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await Bun.sleep(0);
+			await term.flush();
+			if (action !== "acknowledged") {
+				expect(visible(term)).toEqual([...text.slice(41, 51), "status", "editor"]);
 			}
-		},
-	);
+			if (explicit) {
+				expect(action === "follow" ? tui.followLiveViewport() : tui.scrollViewportPages(1)).toBe(true);
+				expect(offsets).toEqual([9, 0, 0]);
+			} else {
+				term.sendInput("x");
+				await Bun.sleep(0);
+				term.sendInput("\r");
+				if (action === "unsent") {
+					expect(offsets).toEqual([9]);
+					expect(received).toEqual(["x", "\r"]);
+					return;
+				}
+				expect(received).toEqual([]);
+				expect(offsets).toEqual(action === "acknowledged" ? [9, 0, 0, 0] : [9, 0, 0]);
+			}
+			recovery.resolve(0);
+			await Bun.sleep(0);
+			await term.flush();
+			expect(received).toEqual(explicit ? [] : ["x", "\r"]);
+			expect(tui.manualViewportActive).toBe(false);
+			expect(visible(term)).toEqual([...text.slice(-10), "status", "editor"]);
+		} finally {
+			recovery.resolve(0);
+			tui.stop();
+		}
+	});
 
 	it.each([
 		"typing",
@@ -336,6 +339,7 @@ describe("native history after following a manual viewport", () => {
 				expect(offsets).toEqual([9, 1, 0, 0]);
 				expect(received).toEqual([]);
 				expect(listened).toEqual([]);
+				expect(tui.manualViewportActive).toBe(true);
 				if (action === "disconnect then follow") {
 					expect(tui.followLiveViewport()).toBe(true);
 					expect(offsets).toEqual([9, 1, 0, 0, 0]);
@@ -354,6 +358,7 @@ describe("native history after following a manual viewport", () => {
 				expect(offsets).toEqual([9, 1, 0, 0, 0]);
 				expect(received).toEqual([...input, "y", "\r"]);
 				expect(listened).toEqual(["\r", "\r"]);
+				expect(tui.manualViewportActive).toBe(false);
 				return;
 			}
 			live.resolve(0);
