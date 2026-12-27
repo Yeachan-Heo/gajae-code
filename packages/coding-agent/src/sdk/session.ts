@@ -5970,7 +5970,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// Resolve deferred --model pattern now that extension models are registered.
 		if (!model && options.modelPattern && !startupCredentialModelRejected) {
-			const availableModels = modelRegistry.getAll(credentialSessionId);
+			// A bare pattern inherits its credential pin's provider. Role catalogs remain available to other lookups.
+			const pinnedProvider = !startupModelReference ? startupPinTarget?.provider.toLowerCase() : undefined;
+			const catalog = modelRegistry.getAll(credentialSessionId);
+			const availableModels = pinnedProvider
+				? catalog.filter(candidate => candidate.provider.toLowerCase() === pinnedProvider)
+				: catalog;
 			const matchPreferences = {
 				usageOrder: settings.getStorage()?.getModelUsageOrder(),
 			};

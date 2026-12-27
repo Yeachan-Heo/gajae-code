@@ -1161,7 +1161,12 @@ test("settings-load failure closes an already-open supplied manager and keeps cl
 	expect(closeCalls()).toBe(2);
 });
 
-async function embeddedAccountWorkspace({ publishModel = false, withRole = true, runtimePin = true } = {}) {
+async function embeddedAccountWorkspace({
+	publishModel = false,
+	publishGoogle = true,
+	withRole = true,
+	runtimePin = true,
+} = {}) {
 	const modelRoles = withRole ? { default: "google/cold-model" } : {};
 	const { root, agentDir, cwd } = await workspace();
 	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
@@ -1195,6 +1200,7 @@ async function embeddedAccountWorkspace({ publishModel = false, withRole = true,
 		if (strategy === "offline") return refreshProvider.call(this, provider, strategy, id);
 		rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
 		if (!publishModel || (provider !== "google" && provider !== "anthropic")) return;
+		if (provider === "google" && !publishGoogle) return;
 		this.registerProvider(provider, {
 			baseUrl: provider === "google" ? "https://google.example.test/v1beta" : "https://anthropic.example.test/v1",
 			api: provider === "google" ? "google-generative-ai" : "anthropic-messages",
@@ -1363,6 +1369,44 @@ for (const choice of ["role", "fallback"] as const) {
 		}
 	});
 }
+
+test("a bare model pinned to Google cannot use the same ID from another role provider", async () => {
+	const { cwd, agentDir, authStorage, scope, pinned } = await embeddedAccountWorkspace({
+		publishModel: true,
+		publishGoogle: false,
+	});
+	await Bun.write(
+		path.join(cwd, ".gjc", "settings.json"),
+		JSON.stringify({ modelRoles: { slow: "anthropic/cold-model" } }),
+	);
+	await configureUnrelatedOAuthProvider(agentDir, authStorage);
+	const embedded = await createEmbeddedAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		credentialSessionId: scope,
+		modelPattern: "cold-model",
+		credentialSelector: {
+			provider: "google",
+			selector: { kind: "id", value: String(pinned.id) },
+			raw: `google/id:${pinned.id}`,
+		},
+		storage: { persist: false },
+		systemPrompt: ["Trusted prompt"],
+		trustedPromptOnly: true,
+		disableExtensionDiscovery: true,
+		enableMCP: false,
+		enableLsp: false,
+		slashCommands: [],
+	});
+	try {
+		expect(embedded.session.modelRegistry.find("anthropic", "cold-model", scope)).toBeDefined();
+		expect(embedded.session.model?.provider).toBeUndefined();
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+});
 
 test("unqualified unpinned model patterns keep workspace discovery candidates", async () => {
 	const { cwd, agentDir, authStorage, scope, discovery } = await embeddedAccountWorkspace({ publishModel: true });
