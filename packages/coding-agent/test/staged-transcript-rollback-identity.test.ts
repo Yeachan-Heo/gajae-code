@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
-import { appendFile, chmod, mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as native from "@gajae-code/natives";
@@ -50,6 +50,20 @@ async function candidate(managed: boolean, appendInit = true) {
 	return { manager, store, final, payload };
 }
 
+// A chmod immediately after publication can land in the same filesystem tick.
+// Retry only the fixture mutation, never the operation under test. Native hooks are synchronous.
+function advanceCtime(file: string): void {
+	const before = fs.statSync(file, { bigint: true });
+	const deadline = performance.now() + 1500;
+	do {
+		fs.chmodSync(file, 0o400);
+		fs.chmodSync(file, Number(before.mode & 0o777n));
+		if (fs.statSync(file, { bigint: true }).ctimeNs !== before.ctimeNs) return;
+		Bun.sleepSync(5);
+	} while (performance.now() < deadline);
+	throw new Error("Fixture ctime did not advance");
+}
+
 async function replaceWithCopy(final: string) {
 	const bytes = await readFile(final);
 	await writeFile(`${final}.next`, bytes, { mode: 0o600, flag: "wx" });
@@ -66,9 +80,7 @@ it("rejects a header changed immediately after no-replace publication", async ()
 		const result = await move(...args);
 		if (result.ok && args[1].endsWith(".jsonl")) {
 			survivor = args[1];
-			await Bun.sleep(10);
-			await chmod(survivor, 0o400);
-			await chmod(survivor, 0o600);
+			advanceCtime(survivor);
 		}
 		return result;
 	});
@@ -113,14 +125,11 @@ for (const change of ["replacement", "ctime"] as const) {
 				bytes = await readFile(source);
 				const before = await stat(source, { bigint: true });
 				if (change === "replacement") await replaceWithCopy(source);
-				else {
-					await Bun.sleep(10);
-					await chmod(source, 0o400);
-					await chmod(source, 0o600);
-				}
-				survivor = await stat(source, { bigint: true });
-				if (change === "replacement") expect(survivor.ino).not.toBe(before.ino);
-				else expect(survivor.ctimeNs).not.toBe(before.ctimeNs);
+				else advanceCtime(source);
+				const after = await stat(source, { bigint: true });
+				if (change === "replacement") expect(after.ino).not.toBe(before.ino);
+				else expect(after.ctimeNs).not.toBe(before.ctimeNs);
+				survivor = after;
 			}
 			return move(...args);
 		});
@@ -139,15 +148,14 @@ for (const change of ["replacement", "ctime"] as const) {
 		let survivor: Buffer | undefined;
 		using _hook = spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
 			if (args[1] === final) {
-				survivor = await readFile(staged);
+				const bytes = await readFile(staged);
 				if (change === "replacement") await replaceWithCopy(staged);
 				else {
 					const before = await stat(staged, { bigint: true });
-					await Bun.sleep(10);
-					await chmod(staged, 0o400);
-					await chmod(staged, 0o600);
+					advanceCtime(staged);
 					expect((await stat(staged, { bigint: true })).ctimeNs).not.toBe(before.ctimeNs);
 				}
+				survivor = bytes;
 			}
 			return move(...args);
 		});
@@ -166,9 +174,7 @@ it.skipIf(process.platform !== "darwin")("does not adopt ctime drift after a man
 	using _hook = spyOn(native, "exactReplaceOwnerOnlyPath").mockImplementation((...args) => {
 		const outcome = replace(...args);
 		if (outcome.ok && args[1] === final) {
-			Bun.sleepSync(10);
-			fs.chmodSync(final, 0o400);
-			fs.chmodSync(final, 0o600);
+			advanceCtime(final);
 			changed = true;
 		}
 		return outcome;
@@ -245,13 +251,15 @@ it("keeps the managed predecessor through the second append check", async () => 
 	await manager.commitStaged(deferred);
 	const bytes = await readFile(final);
 	const append = store.appendExpectedSync.bind(store);
+	let changed = false;
 	using hook = spyOn(store, "appendExpectedSync").mockImplementation((...args) => {
-		fs.chmodSync(final, 0o400);
-		fs.chmodSync(final, 0o600);
+		advanceCtime(final);
+		changed = true;
 		return append(...args);
 	});
 	expect(() => manager.appendSessionInit(metadata)).toThrow();
 	expect(hook).toHaveBeenCalledTimes(1);
+	expect(changed).toBe(true);
 	expect(await readFile(final)).toEqual(bytes);
 	expect(await payload()).toBe("candidate payload");
 });
@@ -292,11 +300,7 @@ for (const managed of [false, true]) {
 				const bytes = await readFile(file);
 				const before = await stat(file, { bigint: true });
 				if (change === "replacement") await replaceWithCopy(file);
-				else {
-					await Bun.sleep(10);
-					await chmod(file, 0o400);
-					await chmod(file, 0o600);
-				}
+				else advanceCtime(file);
 				const successor = await stat(file, { bigint: true });
 				if (change === "replacement") expect(successor.ino).not.toBe(before.ino);
 				else expect(successor.ctimeNs).not.toBe(before.ctimeNs);
@@ -420,10 +424,10 @@ for (const managed of [false, true]) {
 				if (change === "rewrite") {
 					await writeFile(final, bytes);
 					await utimes(final, before.atime, before.mtime);
+					if ((await stat(final, { bigint: true })).ctimeNs === before.ctimeNs) advanceCtime(final);
 				} else {
 					// utimes can round nanoseconds. Isolate ctime drift with the exact original mtime.
-					await chmod(final, 0o400);
-					await chmod(final, 0o600);
+					advanceCtime(final);
 				}
 				const after = await stat(final, { bigint: true });
 				expect(after.ino).toBe(before.ino);
