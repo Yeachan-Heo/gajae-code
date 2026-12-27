@@ -110,6 +110,7 @@ import {
 	type ToolOutputPruneEvictionHandle,
 } from "@gajae-code/agent-core/compaction/pruning";
 import type {
+	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AttemptScopeRef,
@@ -314,7 +315,10 @@ import {
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../config/model-profile-contract";
-import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
+import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
@@ -352,6 +356,7 @@ import {
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
@@ -781,6 +786,17 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
+
+/** Internal capability for releasing session-owned resources only after every tool session cleanup settles. */
+export const postToolSessionCleanupCapability: unique symbol = Symbol.for(
+	"gajae-code.agent-session.post-tool-session-cleanup.v1",
+);
+
+type ToolCleanupFailure = { label: string; error: unknown };
+type ToolSessionCleanup = () => Promise<void> | void;
+/** Unique registration identity so unregister/re-register of the same callback stays distinct. */
+type ToolSessionCleanupRegistration = { readonly cleanup: ToolSessionCleanup };
+type ToolSessionCleanupSet = Set<ToolSessionCleanupRegistration>;
 
 /** Internal built-in monitor ingress; public custom-message sends remain fenced. */
 export const captureMonitorNotificationDestination = Symbol("captureMonitorNotificationDestination");
@@ -5396,8 +5412,15 @@ export class AgentSession {
 	#disposeDeadlineExpired: PromiseWithResolvers<void> | undefined;
 	#disposeTimeoutMs = SIGNAL_TEARDOWN_TIMEOUT_MS;
 	#disposeActiveStepLabel: string | undefined;
-	readonly #toolSessionCleanups = new Set<() => Promise<void> | void>();
-	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
+	readonly #toolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolSessionTransitionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #postToolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolCleanupRuns = new Map<ToolSessionCleanupSet, Promise<void>>();
+	readonly #toolCleanupRunSnapshots = new Map<ToolSessionCleanupSet, ReadonlySet<ToolSessionCleanupRegistration>>();
+	#fullToolCleanupRun: Promise<readonly ToolCleanupFailure[]> | undefined;
+	#fullToolCleanupGracefulJoin = false;
+	#fullToolCleanupAttempts: Map<ToolSessionCleanupSet, Promise<void>> | undefined;
+	#toolCleanupRegistrationClosed = false;
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
@@ -9933,61 +9956,229 @@ export class AgentSession {
 		return this.#isDisposed;
 	}
 
-	registerToolSessionCleanup(cleanup: () => Promise<void> | void): () => void {
+	registerToolSessionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
-		this.#toolSessionCleanups.add(cleanup);
-		return () => this.#toolSessionCleanups.delete(cleanup);
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionCleanups.add(registration);
+		return () => this.#toolSessionCleanups.delete(registration);
 	}
 
-	registerToolSessionTransitionCleanup(cleanup: () => Promise<void> | void): () => void {
+	registerToolSessionTransitionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed)
 			throw new Error("Cannot register tool transition cleanup after session disposal has started.");
-		this.#toolSessionTransitionCleanups.add(cleanup);
-		return () => this.#toolSessionTransitionCleanups.delete(cleanup);
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool transition cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionTransitionCleanups.add(registration);
+		return () => this.#toolSessionTransitionCleanups.delete(registration);
 	}
 
-	async #runToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionTransitionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
+	/** Register owned-resource cleanup that runs only after every tool session cleanup settles; internal lifecycle seam. */
+	[postToolSessionCleanupCapability](cleanup: ToolSessionCleanup): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register post-tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register post-tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#postToolSessionCleanups.add(registration);
+		return () => this.#postToolSessionCleanups.delete(registration);
+	}
+
+	#runToolSessionTransitionCleanups(): Promise<void> {
+		return this.#runRegisteredToolCleanups(
+			this.#toolSessionTransitionCleanups,
+			"Tool session transition cleanup failed.",
+		);
+	}
+
+	/**
+	 * Share one full teardown run across graceful dispose and signal teardown. Both cleanup
+	 * sets run before post-tool cleanups, and a set attempted during this run stays claimed
+	 * until the whole run settles so a concurrent owner cannot retry a failed callback while
+	 * another set is still pending. A signal-only failure preserves callbacks and their
+	 * dependencies for graceful disposal, which is terminal.
+	 *
+	 * Graceful disposal preserves transition-before-direct order so transitions can
+	 * unregister direct callbacks; a signal arriving while that transition is pending
+	 * immediately starts the not-yet-started direct set once within its bounded budget.
+	 * Signal teardown closes cleanup registration after taking its snapshot so a callback
+	 * registered later cannot be skipped before owned resources close. When a normal
+	 * transition run is already in flight, shutdown immediately starts only registrations
+	 * accepted after that run's snapshot and shares both results without rerunning or
+	 * retrying the already-claimed registrations. A failed signal run keeps post-tool
+	 * cleanups and owned dependencies open for the later graceful retry; graceful disposal
+	 * is terminal, so it clears failed tool registrations before closing post-tool resources
+	 * and surfaces their failures.
+	 */
+	#runFullToolSessionCleanups(owner: "graceful" | "signal"): Promise<readonly ToolCleanupFailure[]> {
+		if (this.#fullToolCleanupRun) {
+			if (owner === "signal") {
+				this.#toolCleanupRegistrationClosed = true;
+				if (this.#fullToolCleanupAttempts) {
+					void this.#startFullRunCleanupSet(
+						this.#fullToolCleanupAttempts,
+						this.#toolSessionCleanups,
+						"Tool session cleanup failed.",
+					).catch(() => {});
+				}
+			} else {
+				// Graceful disposal is terminal even when it joins an in-flight signal run.
+				this.#fullToolCleanupGracefulJoin = true;
+			}
+			return this.#fullToolCleanupRun;
 		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session transition cleanup failed.");
+		if (owner === "signal") this.#toolCleanupRegistrationClosed = true;
+		this.#fullToolCleanupGracefulJoin = owner === "graceful";
+		const completion = Promise.withResolvers<readonly ToolCleanupFailure[]>();
+		const run = completion.promise;
+		const attempts = new Map<ToolSessionCleanupSet, Promise<void>>();
+		this.#fullToolCleanupRun = run;
+		this.#fullToolCleanupAttempts = attempts;
+		void (async () => {
+			const failures: ToolCleanupFailure[] = [];
+			try {
+				const transitionRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionTransitionCleanups,
+					"Tool session transition cleanup failed.",
+				);
+				// Graceful transitions can unregister direct callbacks before the direct
+				// set is snapshotted. A signal run starts both sets immediately, and a
+				// signal arriving during this wait starts the direct set from above.
+				if (owner === "graceful") await Promise.allSettled([transitionRun]);
+				const toolRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionCleanups,
+					"Tool session cleanup failed.",
+				);
+				const results = await Promise.allSettled([transitionRun, toolRun]);
+				const transitionResult = results[0]!;
+				const toolResult = results[1]!;
+				const toolCleanupFailed = transitionResult.status === "rejected" || toolResult.status === "rejected";
+				const graceful = owner === "graceful" || this.#fullToolCleanupGracefulJoin;
+				if (transitionResult.status === "rejected") {
+					failures.push({ label: "tool session transition cleanups", error: transitionResult.reason });
+				}
+				if (toolResult.status === "rejected") {
+					failures.push({ label: "tool session cleanups", error: toolResult.reason });
+				}
+				// A failed signal run leaves callbacks retained for the later graceful owner. Keep
+				// owned post-tool dependencies open until that retry finishes so a callback never
+				// runs against resources its retry still needs. Graceful disposal is terminal:
+				// clear failed tool registrations before closing post-tool resources and surface
+				// their failures instead of leaving them retryable after closure.
+				if (graceful || !toolCleanupFailed) {
+					if (graceful && toolCleanupFailed) {
+						this.#toolSessionTransitionCleanups.clear();
+						this.#toolSessionCleanups.clear();
+					}
+					try {
+						const postToolRun = this.#startFullRunCleanupSet(
+							attempts,
+							this.#postToolSessionCleanups,
+							"Post-tool session cleanup failed.",
+						);
+						await postToolRun;
+					} catch (error) {
+						failures.push({ label: "post-tool session cleanups", error });
+					} finally {
+						if (owner === "graceful" || this.#fullToolCleanupGracefulJoin) this.#postToolSessionCleanups.clear();
+					}
+				}
+			} catch (error) {
+				failures.push({ label: "tool session cleanups", error });
+			} finally {
+				if (this.#fullToolCleanupAttempts === attempts) this.#fullToolCleanupAttempts = undefined;
+				if (this.#fullToolCleanupRun === run) {
+					this.#fullToolCleanupRun = undefined;
+					this.#fullToolCleanupGracefulJoin = false;
+				}
+				completion.resolve(failures);
+			}
+		})();
+		return run;
 	}
 
-	async #runToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
-		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session cleanup failed.");
-	}
-
-	#claimToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		this.#toolSessionTransitionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session transition cleanup failed.");
-	}
-
-	#claimToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		this.#toolSessionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session cleanup failed.");
-	}
-
-	async #settleClaimedToolSessionCleanups(
-		cleanups: readonly (() => Promise<void> | void)[],
+	#startFullRunCleanupSet(
+		attempts: Map<ToolSessionCleanupSet, Promise<void>>,
+		cleanups: ToolSessionCleanupSet,
 		message: string,
 	): Promise<void> {
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+		const existing = attempts.get(cleanups);
+		if (existing) return existing;
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		let run: Promise<void>;
+		if (!inFlight) {
+			run = this.#runRegisteredToolCleanups(cleanups, message);
+		} else {
+			// A normal transition may have snapshotted before shutdown started. Start only
+			// callbacks accepted after that snapshot and share both results without rerunning
+			// or retrying the already-claimed callbacks.
+			const claimed = this.#toolCleanupRunSnapshots.get(cleanups);
+			const remaining = claimed ? Array.from(cleanups).filter(registration => !claimed.has(registration)) : [];
+			if (remaining.length === 0) {
+				run = inFlight;
+			} else {
+				const deltaRun = this.#invokeToolCleanups(cleanups, remaining, message);
+				run = (async () => {
+					const results = await Promise.allSettled([inFlight, deltaRun]);
+					const failures = results
+						.filter((result): result is PromiseRejectedResult => result.status === "rejected")
+						.map(result => result.reason);
+					if (failures.length === 1) throw failures[0];
+					if (failures.length > 1) throw new AggregateError(failures, message);
+				})();
+			}
+		}
+		attempts.set(cleanups, run);
+		return run;
+	}
+
+	/**
+	 * Share one in-flight run per cleanup set across graceful dispose, session transitions,
+	 * and signal teardown. Callers join the same completion promise instead of observing an
+	 * emptied set as "done" or invoking callbacks twice; successful cleanups are removed,
+	 * while failed ones stay registered so a later owner can retry them after the full
+	 * teardown run settles.
+	 */
+	#runRegisteredToolCleanups(cleanups: ToolSessionCleanupSet, message: string): Promise<void> {
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		if (inFlight) return inFlight;
+		const teardownAttempt = this.#fullToolCleanupAttempts?.get(cleanups);
+		if (teardownAttempt) return teardownAttempt;
+		const completion = Promise.withResolvers<void>();
+		const snapshot = Array.from(cleanups);
+		this.#toolCleanupRuns.set(cleanups, completion.promise);
+		this.#toolCleanupRunSnapshots.set(cleanups, new Set(snapshot));
+		void (async () => {
+			try {
+				await this.#invokeToolCleanups(cleanups, snapshot, message);
+				completion.resolve();
+			} catch (error) {
+				completion.reject(error);
+			} finally {
+				if (this.#toolCleanupRuns.get(cleanups) === completion.promise) {
+					this.#toolCleanupRuns.delete(cleanups);
+					this.#toolCleanupRunSnapshots.delete(cleanups);
+				}
+			}
+		})();
+		return completion.promise;
+	}
+
+	async #invokeToolCleanups(
+		cleanups: ToolSessionCleanupSet,
+		snapshot: readonly ToolSessionCleanupRegistration[],
+		message: string,
+	): Promise<void> {
+		const results = await Promise.allSettled(snapshot.map(async registration => await registration.cleanup()));
+		const failures: unknown[] = [];
+		for (let index = 0; index < results.length; index++) {
+			const result = results[index]!;
+			if (result.status === "fulfilled") cleanups.delete(snapshot[index]!);
+			else failures.push(result.reason);
+		}
 		if (failures.length > 0) throw new AggregateError(failures, message);
 	}
 
@@ -15738,8 +15929,15 @@ export class AgentSession {
 			}
 			if (AsyncJobManager.instance() === ownedAsyncManager) AsyncJobManager.setInstance(undefined);
 		}
-		await awaitDisposeStep("tool session transition cleanups", this.#runToolSessionTransitionCleanups(), true);
-		await awaitDisposeStep("tool session cleanups", this.#runToolSessionCleanups(), true);
+		const toolCleanupFailures = await awaitDisposeStep(
+			"tool session cleanups",
+			this.#runFullToolSessionCleanups("graceful"),
+			true,
+		);
+		for (const failure of toolCleanupFailures ?? []) {
+			disposeFailures.push({ label: failure.label, error: failure.error, critical: true });
+			logger.warn("Session dispose step failed", { label: failure.label, error: String(failure.error) });
+		}
 		const releaseExtensionResources = this.#releaseExtensionResources;
 		this.#releaseExtensionResources = undefined;
 		await awaitDisposeStep(
@@ -15939,16 +16137,17 @@ export class AgentSession {
 			// BOTH cleanup sets here inside the same budget: the SDK binds a tool's
 			// `registerSessionCleanup` to registerToolSessionTransitionCleanup, so a
 			// python REPL kernel lands in the transition set while a directly-registered
-			// cleanup lands in the other. Graceful dispose drains both; draining only
-			// one here left signal exit orphaning the subprocess. Each runner clears
-			// its set, so a graceful dispose running first makes this a no-op rather
-			// than a double free.
-			this.#claimToolSessionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session cleanups failed", { error }),
-			),
-			this.#claimToolSessionTransitionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session transition cleanups failed", { error }),
-			),
+			// cleanup lands in the other. Graceful dispose and signal teardown share one
+			// full teardown run covering both sets and the post-tool cleanups that follow
+			// them, so a failed set cannot be retried while the other set is still pending
+			// and post-tool resources still close only after tool cleanup settles. The
+			// signal deadline bounds only this caller while the shared run continues, and a
+			// late signal starts any not-yet-started direct cleanups immediately.
+			this.#runFullToolSessionCleanups("signal").then(failures => {
+				for (const failure of failures) {
+					logger.warn(`signal teardown: ${failure.label} failed`, { error: failure.error });
+				}
+			}),
 		]);
 		const completed = await Promise.race([work.then(() => true), Bun.sleep(timeoutMs).then(() => false)]);
 		if (!completed) logger.warn("signal teardown: cleanup exceeded its bounded caller deadline");
@@ -19674,7 +19873,8 @@ export class AgentSession {
 		return Object.freeze({
 			generation: this.#sessionTransitionGeneration,
 			transitioning: this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive,
-			disposed: this.#isDisposed,
+			// Signal teardown retires controls even before graceful disposal joins it.
+			disposed: this.#isDisposed || this.#toolCleanupRegistrationClosed,
 		});
 	}
 
@@ -29128,6 +29328,7 @@ export class AgentSession {
 			previousChain: ModelProfileMaterializationChainSnapshot | undefined;
 			previousChainEntryId: string | undefined;
 			sessionId: string;
+			transcriptIdentity: string | undefined;
 			writesChain: boolean;
 		},
 	): SettingsAtomicPatch[] {
@@ -29138,7 +29339,7 @@ export class AgentSession {
 		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
 		const receiptDigest = createModelProfileMaterializationReceiptDigest({
 			sessionId: input.sessionId,
-			transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			transcriptIdentity: input.transcriptIdentity,
 			previousChainEntryId: input.previousChainEntryId,
 			ownershipVersion: input.ownershipVersion,
 			previousChain: input.previousChain,
@@ -29761,6 +29962,9 @@ export class AgentSession {
 				? this.sessionManager.getModelProfileMaterializationKey()
 				: undefined;
 			const materializationSessionId = this.sessionManager.getSessionId();
+			const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+				this.sessionManager.getSessionFile(),
+			);
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 				this.#concreteDefaultModelSelectionPatches(
 					model,
@@ -29783,6 +29987,7 @@ export class AgentSession {
 							previousChain: materializationPreviousChain,
 							previousChainEntryId: materializationPreviousChainEntryId,
 							sessionId: materializationSessionId,
+							transcriptIdentity: materializationTranscriptIdentity,
 							writesChain: materializationWritesChain,
 						}),
 					assertCurrent,
@@ -30495,6 +30700,9 @@ export class AgentSession {
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 					const materializationSessionId = this.sessionManager.getSessionId();
+					const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+						this.sessionManager.getSessionFile(),
+					);
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -30561,6 +30769,7 @@ export class AgentSession {
 											previousChain: materializationPreviousChain,
 											previousChainEntryId: materializationPreviousChainEntryId,
 											sessionId: materializationSessionId,
+											transcriptIdentity: materializationTranscriptIdentity,
 											writesChain: selectionEntries.configuredDefaultChain !== undefined,
 										})
 								: patches;
@@ -36338,10 +36547,12 @@ export class AgentSession {
 			// Match it against the history just before each subsequent append, not just the root.
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
 			const ownership = readDurableModelProfileOwnership(this.settings);
-			const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+			const transcriptIdentity = modelProfileMaterializationTranscriptIdentity(this.sessionManager.getSessionFile());
+			const legacyTranscriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 			const validationKey = JSON.stringify([
 				this.sessionManager.getSessionId(),
 				transcriptIdentity ?? null,
+				legacyTranscriptIdentity ?? null,
 				this.sessionManager.getBranchGeneration(),
 				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
 				materializationReceiptDigest.digest,
@@ -36366,6 +36577,7 @@ export class AgentSession {
 				const evidence = {
 					sessionId: this.sessionManager.getSessionId(),
 					transcriptIdentity,
+					legacyTranscriptIdentity,
 					persistedChain: configuredChain,
 					ownership,
 					receiptDigest: materializationReceiptDigest,
@@ -40301,7 +40513,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
-			let pendingRecoveredDefaultChain: readonly string[] | undefined;
+			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -40446,14 +40658,19 @@ export class AgentSession {
 				// sessions preserve keepSessionModel.
 				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
 				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
-				const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+				const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+					this.sessionManager.getSessionFile(),
+				);
+				const materializationLegacyTranscriptIdentity =
+					this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
-					transcriptIdentity,
+					transcriptIdentity: materializationTranscriptIdentity,
+					legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
 					ownership:
@@ -40468,7 +40685,8 @@ export class AgentSession {
 					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 					persistedChainIsStale = isInterruptedModelProfileMaterialization({
 						sessionId: this.sessionManager.getSessionId(),
-						transcriptIdentity,
+						transcriptIdentity: materializationTranscriptIdentity,
+						legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
 						ownership:
@@ -40542,7 +40760,7 @@ export class AgentSession {
 						!this.#recoveryPublicationBlocked() &&
 						!this.sessionManager.isReadOnlySnapshot()
 					) {
-						pendingRecoveredDefaultChain = [...defaultEntries];
+						pendingRecoveredDefaultChain = { entries: [...defaultEntries], model: resolvedModel };
 					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
@@ -40697,6 +40915,103 @@ export class AgentSession {
 							throw new Error("Exact MCP control retirement changed before session switch commit");
 						assertStagedAuditSource();
 					}
+				}
+				const persistRecoveredDefaultChain = async (recovered: {
+					entries: readonly string[];
+					model: Model<Api>;
+				}): Promise<void> => {
+					const { entries, model: recoveredModel } = recovered;
+					const targetSessionId = this.sessionManager.getSessionId();
+					let recoveryValidated = false;
+					let recoveryFailure = "unavailable";
+					pendingRecoveredDefaultChain = undefined;
+					await withMaterializationEvidence(
+						this.settings,
+						(durableSnapshot, enabledPatterns, disabledProviders) => {
+							assertStagedAuditSource();
+							if (
+								this.sessionManager.getSessionId() !== targetSessionId ||
+								this.#recoveryPublicationBlocked() ||
+								this.sessionManager.isReadOnlySnapshot()
+							)
+								return;
+							// Recovery resolution awaits can outlive a newer durable default write,
+							// chain append, or enabledModels narrowing. Re-read the receipt, persisted
+							// target chain, and current durable enabledModels policy before publishing.
+							const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+							if (currentDefaultEntries.length !== entries.length) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (
+								!isCurrentInterruptedModelProfileMaterialization({
+									durableSnapshot,
+									settings: this.settings,
+									sessionId: this.sessionManager.getSessionId(),
+									transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+										this.sessionManager.getSessionFile(),
+									),
+									legacyTranscriptIdentity:
+										this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+									persistedChain: this.getConfiguredModelChainState("default"),
+									persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+									currentDefaultEntries,
+								})
+							) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (disabledProviders.includes(recoveredModel.provider)) {
+								throw new Error(
+									"Recovered session model is prohibited by the durable disabledProviders policy before session switch publication.",
+								);
+							}
+							if (
+								!isModelAllowedByEnabledPatternsSync(
+									recoveredModel,
+									enabledPatterns,
+									this.#modelRegistry,
+									{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+									this.credentialSessionId,
+								)
+							) {
+								recoveryFailure = "policy";
+								return;
+							}
+							this.setConfiguredModelChain("default", entries, "modelRoles");
+							recoveryValidated = true;
+						},
+					);
+					if (!recoveryValidated) {
+						if (recoveryFailure === "policy") {
+							throw new Error(
+								"Recovered session model is no longer allowed by the durable enabledModels policy before session switch publication.",
+							);
+						}
+						if (recoveryFailure === "stale") {
+							throw new Error(
+								"Recovered session model evidence was invalidated by a newer durable default write before session switch publication.",
+							);
+						}
+						throw new Error(
+							"Recovered session model evidence could not be validated before session switch publication.",
+						);
+					}
+				};
+				// Validate and publish recovered-model evidence before exact MCP control
+				// retirement commits. A rejected recovery must roll back with the
+				// predecessor grant intact.
+				if (pendingRecoveredDefaultChain) {
+					assertStagedAuditTranscript();
+					await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
+				}
+				if (exactOwnershipChanged) {
+					if (!conventionalRetirement && exactRetirement && !exactRetirement.canCommit())
+						throw new Error("Exact MCP control retirement changed before session switch commit");
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
 					if (exactRetirement) {
@@ -40708,41 +41023,9 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
-				const persistRecoveredDefaultChain = (entries: readonly string[]): Promise<void> => {
-					const targetSessionId = this.sessionManager.getSessionId();
-					pendingRecoveredDefaultChain = undefined;
-					return withMaterializationEvidence(this.settings, durableSnapshot => {
-						assertStagedAuditSource();
-						if (
-							this.sessionManager.getSessionId() !== targetSessionId ||
-							this.#recoveryPublicationBlocked() ||
-							this.sessionManager.isReadOnlySnapshot()
-						)
-							return;
-						// Recovery resolution awaits can outlive a newer durable default write or chain append.
-						// Re-read both the receipt and the persisted target chain before publishing.
-						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
-						if (currentDefaultEntries.length !== entries.length) return;
-						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
-						if (
-							!isCurrentInterruptedModelProfileMaterialization({
-								durableSnapshot,
-								settings: this.settings,
-								sessionId: this.sessionManager.getSessionId(),
-								transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
-								persistedChain: this.getConfiguredModelChainState("default"),
-								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
-								currentDefaultEntries,
-							})
-						)
-							return;
-						this.setConfiguredModelChain("default", entries, "modelRoles");
-					});
-				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -40829,8 +41112,6 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
-				} else {
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {
