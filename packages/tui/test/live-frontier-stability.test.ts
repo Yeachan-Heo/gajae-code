@@ -76,7 +76,13 @@ async function exercise(isProcessTerminal: boolean, rebuild: boolean, prefix: st
 }
 
 describe("first transcript paint", () => {
-	it.each([false, true])("recovers messages around a failed first render (anchor source: %s)", async anchored => {
+	it.each([
+		"regular",
+		"anchored",
+		"shrink",
+		"repeated shrink",
+	])("recovers messages around a failed first render (%s)", async mode => {
+		const anchored = mode !== "regular";
 		const term = new VirtualTerminal(40, 6, { isProcessTerminal: true });
 		const tui = new TUI(term);
 		tui.setClearOnShrink(false);
@@ -114,6 +120,16 @@ describe("first transcript paint", () => {
 			await term.waitForRender();
 			expect(term.getScrollBuffer().slice(0, -term.rows).join("")).not.toContain("render error");
 			expect(term.getViewport().map(line => line.trimEnd())).toEqual([...sibling.slice(-4), ...footer]);
+			if (mode.endsWith("shrink")) {
+				for (const height of mode === "shrink" ? [4] : [5, 4]) {
+					term.resize(40, height);
+					await term.waitForRender();
+					expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+						...sibling.slice(2 - height),
+						...footer,
+					]);
+				}
+			}
 			failing = false;
 			tui.requestRender();
 			await term.waitForRender();

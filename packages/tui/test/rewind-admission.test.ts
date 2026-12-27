@@ -273,6 +273,10 @@ describe("anchored conversation during normal CLI interaction", () => {
 	}
 
 	for (const [profile, paging, height, narrow] of [
+		["all", "reading", 10, 40],
+		["except-cursor", "reading", 12, 60],
+		["unknown", "reading", 16, 40],
+		["clip", "reading", 9, 40],
 		["all", "reading", 6, 17],
 		["all", "followed", 10, 20],
 		["except-cursor", "reading", 10, 17],
@@ -321,6 +325,7 @@ describe("anchored conversation during normal CLI interaction", () => {
 					await term.flush();
 					if (paging === "followed") expect(tui.followLiveViewport()).toBe(true);
 				}
+				const followWhileTall = narrow >= 40;
 				for (const [cols, lines] of [
 					[narrow, height],
 					[40, 8],
@@ -328,12 +333,13 @@ describe("anchored conversation during normal CLI interaction", () => {
 					tui.suspend();
 					await term.flush();
 					term.resize(cols, lines);
-					text.push(`during-${cols}`);
+					if (!followWhileTall) text.push(`during-${cols}`);
 					tui.setViewportOutputSource({ identity: "chat", revision: BigInt(text.length) });
 					tui.start();
 					await term.waitForRender();
 					expect(tui.manualViewportActive).toBe(paging === "reading");
 					expect(visible(term).some(line => line.includes("editor"))).toBe(true);
+					if (followWhileTall) break;
 				}
 				if (paging === "reading") {
 					expect(tui.followLiveViewport()).toBe(true);

@@ -316,6 +316,7 @@ describe("native history after following a manual viewport", () => {
 		"stop",
 		"suspend",
 		"repeat follow",
+		"page during return",
 		"disconnect",
 		"disconnect then follow",
 		"disconnect before typing",
@@ -367,6 +368,17 @@ describe("native history after following a manual viewport", () => {
 			tui.start();
 			await term.waitForRender();
 			term.sendInput("\x1b[5~");
+			if (action === "page during return") {
+				page.resolve(9);
+				await Bun.sleep(0);
+				tui.followLiveViewport();
+				expect(tui.scrollViewportPages(-1)).toBe(true);
+				tui.stop();
+				live.resolve(0);
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 0]);
+				return;
+			}
 			term.sendInput("\x1b[<65;1;1M"); // Wheel down three rows before PageUp settles.
 			expect(offsets).toEqual([9]);
 			page.resolve(4);

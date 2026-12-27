@@ -2468,6 +2468,20 @@ export class TUI extends Container {
 		const frontier = this.#nativeScrollbackViewportTop;
 		const settledEnd = this.#latestHasLiveTail ? (this.#livePreviewStart ?? frontier) : liveTranscriptLineCount;
 		const end = Math.min(liveViewportTop, settledEnd);
+		// Height growth can expose rows already archived while we were
+		// reading. Keep the same overlap as a settled live resize, including
+		// for the next append rather than moving the frontier backwards.
+		if (
+			!this.#inspectionSource &&
+			!this.#latestHasLiveTail &&
+			this.#viewportOutputSource &&
+			this.#bottomPinnedComponent &&
+			frontier > liveViewportTop &&
+			frontier < liveTranscriptLineCount
+		) {
+			this.#liveOverlapEnd = frontier;
+			this.#scrollbackResumeViewportTop = frontier;
+		}
 		if (
 			end > frontier &&
 			!this.#inspectionSource &&
@@ -5744,6 +5758,7 @@ export class TUI extends Container {
 		placementsToPaint: KittyPlacementSpan[] = placementsToClear,
 		geometry?: { transcriptLineCount: number; suffixLineCount: number; frontierSpacerLineCount?: number },
 		avoidScrollback = true,
+		parkDiagnosticPage = false,
 	): boolean {
 		const paintManual = this.#manualViewportTop !== undefined && !paintLive;
 		const transcriptLineCount = geometry?.transcriptLineCount ?? this.#manualTranscriptLineCount;
@@ -5919,7 +5934,7 @@ export class TUI extends Container {
 		}
 		// A bottom-row cursor causes height changes to push/pull history.
 		// Park an invisible cursor away from that edge; leave IME anchors alone.
-		if (cursorPage && (paintManual || !cursorPos)) {
+		if (parkDiagnosticPage || (cursorPage && (paintManual || !cursorPos))) {
 			cursorSeq = "\x1b[?25l\x1b[H";
 			cursorToRow = nextViewportTop;
 		} else if (
@@ -6386,6 +6401,10 @@ export class TUI extends Container {
 		// preview cannot prove which rows are safe to admit. Retry the whole
 		// transcript on recovery, including children with unchanged revisions.
 		const failedAdmission = anchorRenderFailed && (initialRender || this.#liveTailActive);
+		// Until the first successful paint, none of the displayed siblings
+		// may be scrolled into history by a height reduction. Re-trim every
+		// failing frame and keep its terminal cursor off the lower margin.
+		const diagnosticPage = failedAdmission && (initialRender || this.#liveTailBaselineViewportTop === 0);
 		if (failedAdmission) {
 			this.#viewportAnchorRenderCache = undefined;
 			preview = undefined;
@@ -6772,7 +6791,7 @@ export class TUI extends Container {
 			}
 			// The first full paint scrolls every offscreen row into native history.
 			// Paint just the visible page so settlement starts at row zero.
-			if (initialRender && anchorRenderFailed && newLines.length > height) {
+			if (diagnosticPage && newLines.length > height) {
 				const hidden = newLines.length - height;
 				newLines = newLines.slice(hidden);
 				sourceTranscriptLineCount -= hidden;
@@ -6879,6 +6898,7 @@ export class TUI extends Container {
 			}
 			// Extract cursor position (marker must be found before diff comparison)
 			cursorPos = this.#extractCursorPosition(newLines, height);
+			if (diagnosticPage) cursorPos = null;
 			newLines = this.#applyMouseSelection(newLines);
 			// Terminate every non-image line so the latest frame mirrors emitted bytes
 			// (closes SGR + OSC 8 hyperlink state). Must run after cursor extraction
@@ -7286,7 +7306,7 @@ export class TUI extends Container {
 			}
 			const cursorRow = Math.max(0, newLines.length - 1);
 			const { seq, toRow } =
-				page && !cursorPos
+				(page || (diagnosticPage && newLines.length === height)) && !cursorPos
 					? { seq: "\x1b[?25l\x1b[H", toRow: cursorRow - height + 1 }
 					: this.#cursorControlSequence(cursorPos, newLines.length, cursorRow);
 			buffer += seq;
@@ -7379,6 +7399,7 @@ export class TUI extends Container {
 				nextKittyPlacementSpans,
 				nextFrameGeometry,
 				true,
+				diagnosticPage,
 			);
 		};
 		if (transcriptIdentityReplaced && !initialRender) {
