@@ -177,7 +177,7 @@ describe("async native no-replace publication boundary (issue #4394)", () => {
 					expect(events).toEqual(["started"]);
 					const receipt = await pending;
 					expect(events).toEqual(["started", "timer", "native result", "receipt"]);
-					expect(receipt).toEqual(store.readExpected("session.jsonl"));
+					expect(store.readExpected("session.jsonl")).toEqual(receipt);
 					expect(receipt.bytes).toEqual(source.bytes);
 					expect(store.readExpected("source")).toBeNull();
 				} finally {
