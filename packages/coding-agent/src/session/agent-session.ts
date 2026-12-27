@@ -349,6 +349,7 @@ import {
 	formatModelSelectorValue,
 	formatModelString,
 	managedCursorFallbackUnavailableReason,
+	parseModelPattern,
 	parseModelString,
 	type ResolvedModelRoleValue,
 	refreshMissingQualifiedModelProviders,
@@ -30489,6 +30490,21 @@ export class AgentSession {
 		return roleModels;
 	}
 
+	// Patterns have already been expanded once, just as in resolveModelRoleValue.
+	// Do not recursively interpret aliases inside an expanded role chain.
+	#matchesDiscoveryPattern(pattern: string, role: string, models: Model[]): boolean {
+		return !!parseModelPattern(
+			pattern,
+			models,
+			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+			{
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...this.#persistedModelProfileAliasIntent(role),
+			},
+		).model;
+	}
+
 	#deferredDiscovery(selector: string): Promise<boolean> | undefined {
 		if (!this.#deferredModelProviders || this.#isDisposed || this.#sessionTransitionKind) return;
 		const provider = parseModelString(selector)?.provider;
@@ -30526,7 +30542,7 @@ export class AgentSession {
 			for (let offset = 1; offset <= roleOrder.length; offset++) {
 				const role = roleOrder[(start + offset) % roleOrder.length]!;
 				if (role === current?.role) break;
-				for (const selector of normalizeModelSelectorValue(this.settings.getModelRole(role))) {
+				for (const selector of resolveConfiguredModelPatterns(this.settings.getModelRole(role), this.settings)) {
 					const discovery = this.#deferredDiscovery(selector);
 					if (discovery) {
 						await discovery;
@@ -30538,17 +30554,14 @@ export class AgentSession {
 						)
 							return undefined;
 					}
-					const match = resolveModelRoleValue(
-						selector,
-						this.#modelRegistry.getAvailable(this.credentialSessionId),
-						{
-							settings: this.settings,
-							modelRegistry: this.#modelRegistry,
-							credentialSessionId: this.credentialSessionId,
-							...this.#persistedModelProfileAliasIntent(role),
-						},
-					);
-					if (match.model) break;
+					if (
+						this.#matchesDiscoveryPattern(
+							selector,
+							role,
+							this.#modelRegistry.getAvailable(this.credentialSessionId),
+						)
+					)
+						break;
 				}
 				const candidate = this.#getRoleModelCycleCandidates([role], undefined)[0];
 				if (!candidate) continue;
@@ -36711,11 +36724,25 @@ export class AgentSession {
 				continue;
 			}
 			if (cancellationSignal.aborted || !transitionStillOwned()) return await rollbackCancelled();
-			const discovery = this.#deferredDiscovery(selector);
-			if (discovery) {
-				const result = await awaitWithCancellation(discovery);
-				if (result.kind === "aborted" || !transitionStillOwned()) return await rollbackCancelled();
-				if (result.value) allowedModels = await resolveCandidates();
+			if (this.#deferredModelProviders) {
+				// Keep the original controller selector for retry accounting. Only discovery
+				// needs its concrete providers, in order, up to the first allowed match.
+				const patterns = resolveConfiguredModelPatterns(selector, this.settings);
+				for (const pattern of patterns) {
+					const discovery = this.#deferredDiscovery(pattern);
+					if (discovery) {
+						const result = await awaitWithCancellation(discovery);
+						if (result.kind === "aborted" || !transitionStillOwned()) return await rollbackCancelled();
+						if (result.value) allowedModels = await resolveCandidates();
+						if (
+							cancellationSignal.aborted ||
+							!transitionStillOwned() ||
+							(abortEpoch !== undefined && this.#abortAdmissionEpoch !== abortEpoch)
+						)
+							return await rollbackCancelled();
+					}
+					if (patterns.length > 1 && this.#matchesDiscoveryPattern(pattern, "default", allowedModels)) break;
+				}
 			}
 			const profileAliasIntent = this.#persistedModelProfileAliasIntent("default");
 			const profileResolution = profileAliasIntent

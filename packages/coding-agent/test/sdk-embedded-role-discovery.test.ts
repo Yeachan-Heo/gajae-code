@@ -47,7 +47,9 @@ for (const scenario of [
 	"smol role cycle",
 	"smol chain after an unavailable head",
 	"cycle outside role order",
+	"cycle through pi/default outside role order",
 	"fallback after 429",
+	"fallback through pi/default after 429",
 ] as const) {
 	test(`embedded ${scenario} leaves unused OAuth providers untouched`, async () => {
 		using root = TempDir.createSync("@gjc-embedded-role-discovery-");
@@ -62,6 +64,11 @@ for (const scenario of [
 		const modelRoles = {
 			"targetless startup": {},
 			"cycle outside role order": { slow: "openai/gpt-4o", smol: selector },
+			"cycle through pi/default outside role order": {
+				default: selector,
+				slow: "openai/gpt-4o",
+				smol: "pi/default",
+			},
 			"smol role cycle": { default: primarySelector, smol: selector, slow: "embedded-unrelated/other" },
 			"smol chain after an unavailable head": {
 				default: primarySelector,
@@ -69,6 +76,9 @@ for (const scenario of [
 				slow: "embedded-unrelated/other",
 			},
 			"fallback after 429": { default: [primarySelector, selector] },
+			"fallback through pi/default after 429": {
+				default: [selector, "embedded-unrelated/other"],
+			},
 		}[scenario];
 		await Bun.write(
 			path.join(agentDir, "config.yml"),
@@ -144,12 +154,18 @@ for (const scenario of [
 					return;
 				}
 				expect(session.model).toMatchObject({ provider: primary.provider, id: primary.id });
-				if (scenario !== "fallback after 429") {
-					const order = scenario === "cycle outside role order" ? ["slow", "smol"] : ["default", "smol", "slow"];
+				if (scenario !== "fallback after 429" && scenario !== "fallback through pi/default after 429") {
+					const order =
+						scenario === "cycle outside role order" || scenario === "cycle through pi/default outside role order"
+							? ["slow", "smol"]
+							: ["default", "smol", "slow"];
 					const result = await session.cycleRoleModels(order, { temporary: true });
 					expect(result).toMatchObject({ role: "smol", model: secondary });
 					expect(session.model).toMatchObject(secondary);
 				} else {
+					if (scenario === "fallback through pi/default after 429") {
+						session.setConfiguredModelChain("default", [primarySelector, "pi/default"], "model-selection");
+					}
 					const calls: string[] = [];
 					const success = createMockModel({ responses: [{ content: ["Fallback accepted"] }] });
 					session.agent.streamFn = (model, context, options) => {
