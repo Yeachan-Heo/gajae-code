@@ -14751,8 +14751,8 @@ export class SessionManager {
 		}
 		const staged = this.#stagedPublication;
 		const deferred = staged?.committed && staged.deferArtifactFinalize;
-		// A plain writer consumes its predecessor check on the first append. Reopen
-		// for each deferred write so a cached descriptor cannot bypass the fence.
+		// Deferred writes must start from the last explicitly refreshed publication,
+		// not from a cached writer's more recent local append.
 		if (deferred && this.#persistWriter?.isOpen()) this.#closePersistWriterInternalSync();
 		if (this.#persistWriter && this.#persistWriterPath === this.#sessionFile) {
 			// Every append through an open writer, not only its open, passes enforce's write gate.
@@ -14774,8 +14774,13 @@ export class SessionManager {
 				? this.#plainKnownTranscriptStat
 				: undefined;
 		const known = knownBaseline?.stat;
-		const expectedFirstAppend = deferred ? staged?.publishedFinalSnapshot?.identity : undefined;
-		if (deferred && (!expectedFirstAppend || !(this.#storage instanceof FileSessionStorage)))
+		const unpublished = staged && !staged.committed;
+		const expectedFirstAppend = unpublished
+			? this.#captureIssuedTranscript()?.identity
+			: deferred
+				? staged.publishedFinalSnapshot?.identity
+				: undefined;
+		if ((unpublished || deferred) && (!expectedFirstAppend || !(this.#storage instanceof FileSessionStorage)))
 			throw new Error("staged_session_write_refused");
 		this.#persistWriter = new NdjsonFileWriter(this.#storage, sessionFile, {
 			...(expectedFirstAppend ? { expectedFirstAppend } : {}),
@@ -14791,7 +14796,7 @@ export class SessionManager {
 		// changing any bytes. Adopt that fresh ctime from the opened descriptor only while its
 		// content still matches this manager's last known complete view; a foreign append
 		// before open keeps the older identity so disk-full repair still fails closed.
-		if (known) {
+		if (known && !expectedFirstAppend) {
 			try {
 				const openedStat = this.#persistWriter.statSync();
 				if (sameSessionStorageContentStat(openedStat, known))
@@ -19310,7 +19315,8 @@ export class SessionManager {
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
 		if (
 			this.#stagedAuthorityRevoked() ||
-			this.#stagedPublication?.deferArtifactFinalize ||
+			(this.#stagedPublication &&
+				(!this.#stagedPublication.committed || this.#stagedPublication.deferArtifactFinalize)) ||
 			stage.entryRevision !== this.#entryRevision ||
 			stage.leafRevision !== this.#leafRevision ||
 			stage.headerExportRevision !== this.#headerExportRevision ||
@@ -21786,7 +21792,8 @@ export class SessionManager {
 			const staged = this.#stagedPublication;
 			const deferred = staged?.committed && staged.deferArtifactFinalize;
 			const predecessor = deferred ? staged.publishedFinalSnapshot?.identity : this.#managedPersistExpectedIdentity;
-			if (deferred && !predecessor) throw new Error("staged_session_write_refused");
+			const requireIssued = staged && (!staged.committed || deferred);
+			if (requireIssued && !predecessor) throw new Error("staged_session_write_refused");
 			try {
 				if (predecessor) {
 					try {
@@ -21794,10 +21801,10 @@ export class SessionManager {
 							relativePath,
 							bytes,
 							predecessor,
-							deferred ? "staged" : undefined,
+							requireIssued ? "staged" : undefined,
 						);
 					} catch (err) {
-						if (deferred) throw err;
+						if (requireIssued) throw err;
 						let predecessorMissing = false;
 						try {
 							predecessorMissing = store.descriptorExpected(relativePath) === null;

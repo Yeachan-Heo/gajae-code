@@ -1,4 +1,4 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import { appendFile, chmod, mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,13 +12,19 @@ const temp = trackTempDirs();
 const deferred = { deferArtifactFinalize: true };
 const metadata = { systemPrompt: "test", task: "accepted", tools: [] };
 
-async function candidate(managed: boolean) {
+const parents: SessionManager[] = [];
+afterEach(async () => {
+	for (const parent of parents.splice(0)) await parent.close();
+});
+
+async function candidate(managed: boolean, appendInit = true) {
 	const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-staged-rollback-"));
 	const cwd = path.join(root, "cwd");
 	const agentDir = path.join(root, "agent");
 	await mkdir(cwd);
 	await mkdir(agentDir);
 	const parent = managed ? SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir)) : undefined;
+	if (parent) parents.push(parent);
 	await parent?.flush();
 	const artifacts = parent?.getArtifactManager();
 	await artifacts?.save("parent sibling", "sibling");
@@ -35,7 +41,7 @@ async function candidate(managed: boolean) {
 		: await SessionManager.openStaged(final);
 	const id = await manager.saveArtifact("candidate payload", "tool");
 	if (!id) throw new Error("Missing artifact");
-	manager.appendSessionInit({ ...metadata, task: `artifact://${id}` });
+	if (appendInit) manager.appendSessionInit({ ...metadata, task: `artifact://${id}` });
 	const payload = async () => {
 		const files = await readdir(directory);
 		const name = files.find(file => file.endsWith(".tool.log"));
@@ -199,6 +205,54 @@ it("revokes managed writes and artifact access before withdrawal can re-enter", 
 
 for (const managed of [false, true]) {
 	describe(managed ? "managed staged transcript" : "path staged transcript", () => {
+		for (const change of ["replacement", "missing", "ctime", "ctime after append"]) {
+			it(`protects pre-publication append against ${change}`, async () => {
+				const { manager } = await candidate(managed, change === "ctime after append");
+				const file = manager.getSessionFile();
+				if (!file) throw new Error("Missing staging path");
+				if (change === "missing") {
+					await rename(file, `${file}.retired`);
+					expect(() => manager.appendSessionInit(metadata)).toThrow();
+					await expect(readFile(file)).rejects.toMatchObject({ code: "ENOENT" });
+					return;
+				}
+				const bytes = await readFile(file);
+				const before = await stat(file, { bigint: true });
+				if (change === "replacement") await replaceWithCopy(file);
+				else {
+					await Bun.sleep(10);
+					await chmod(file, 0o400);
+					await chmod(file, 0o600);
+				}
+				const successor = await stat(file, { bigint: true });
+				if (change === "replacement") expect(successor.ino).not.toBe(before.ino);
+				else expect(successor.ctimeNs).not.toBe(before.ctimeNs);
+				expect(() => manager.appendSessionInit(metadata)).toThrow();
+				expect(await readFile(file)).toEqual(bytes);
+				expect(await stat(file, { bigint: true })).toMatchObject({
+					ino: successor.ino,
+					mode: successor.mode,
+					ctimeNs: successor.ctimeNs,
+				});
+			});
+		}
+
+		it("refuses pre-publication model promotion over a successor", async () => {
+			const { manager } = await candidate(managed, false);
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Missing staging path");
+			const selection = await manager.stageDefaultModelSelection("provider/model", "high");
+			try {
+				const bytes = await replaceWithCopy(file);
+				const successor = await stat(file, { bigint: true });
+				expect(manager.promoteDefaultModelSelection(selection).kind).toBe("not_promoted");
+				expect(await readFile(file)).toEqual(bytes);
+				expect((await stat(file, { bigint: true })).ino).toBe(successor.ino);
+			} finally {
+				await manager.discardDefaultModelSelectionStage(selection);
+			}
+		});
+
 		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			"refuses an identical replacement before remap can bind its successor",
 			async () => {

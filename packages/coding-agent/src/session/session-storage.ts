@@ -1496,7 +1496,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#closeAdapter: SessionStorageWriterCloseAdapter;
 	#securityContext: SessionStorageSecurityContext;
 	#appendLock: ((path: string) => SessionStorageExclusiveLock | undefined) | undefined;
-	#expectedFirstAppend: ManagedFileSnapshot["identity"] | undefined;
+	#expectedAppend: ManagedFileSnapshot["identity"] | undefined;
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
 	#descriptorLockHeld = false;
@@ -1520,15 +1520,16 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#closeAdapter = options?.closeAdapter ?? defaultCloseAdapter;
 		this.#securityContext = options?.securityContext;
 		this.#appendLock = options?.appendLock;
-		this.#expectedFirstAppend = options?.expectedFirstAppend;
+		this.#expectedAppend = options?.expectedFirstAppend;
 		this.#bufferSize =
 			options?.bufferSize === undefined ? undefined : normalizeBufferedWriterCapacity(options.bufferSize);
 		this.#buffer = this.#bufferSize === undefined ? undefined : Buffer.allocUnsafe(this.#bufferSize);
 		const flags = options?.flags ?? "a";
-		if (this.#expectedFirstAppend && flags !== "a") throw new Error("staged_session_write_refused");
+		if (this.#expectedAppend && (flags !== "a" || !this.#expectedAppend.sha256 || this.#expectedAppend.nlink !== 1n))
+			throw new Error("staged_session_write_refused");
 		const dir = path.dirname(fpath);
 		assertNoReparsePath(dir);
-		if (!this.#expectedFirstAppend && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		if (!this.#expectedAppend && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		assertNoReparsePath(dir);
 		assertNoReparsePath(fpath);
 		// Fallible lock-namespace setup runs before the target is opened or truncated,
@@ -1537,18 +1538,13 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		// Never truncate before the descriptor and its terminal pathname have passed native security.
 		const openFlags =
 			fs.constants.O_WRONLY |
-			(this.#expectedFirstAppend ? fs.constants.O_NONBLOCK : fs.constants.O_CREAT) |
+			(this.#expectedAppend ? fs.constants.O_NONBLOCK : fs.constants.O_CREAT) |
 			(flags === "a" ? fs.constants.O_APPEND : 0) |
 			(fs.constants.O_NOFOLLOW ?? 0);
 		const fd = fs.openSync(fpath, openFlags, 0o600);
 		try {
 			// Even applying permissions would mutate a successor before proving ownership.
-			secureOwnerOnlyFileDescriptor(
-				fpath,
-				fd,
-				this.#expectedFirstAppend ? "verify" : "apply",
-				this.#securityContext,
-			);
+			secureOwnerOnlyFileDescriptor(fpath, fd, this.#expectedAppend ? "verify" : "apply", this.#securityContext);
 			if (flags === "w") fs.ftruncateSync(fd, 0);
 		} catch (error) {
 			fs.closeSync(fd);
@@ -1594,15 +1590,14 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#writeToKernel(bytes: Uint8Array): void {
 		const buffer = this.#asBuffer(bytes);
 		this.#withAppendLockSync(() => {
-			const expected = this.#expectedFirstAppend;
+			const expected = this.#expectedAppend;
 			if (expected) {
 				const current = fs.fstatSync(this.#fd, { bigint: true });
 				if (
 					!sameIdentity(identity(current), expected) ||
-					hashExpectedFile(this.#path, statFromNode(current)) !== expected.sha256
+					(expected.sha256 && hashExpectedFile(this.#path, statFromNode(current)) !== expected.sha256)
 				)
 					throw new Error("staged_session_identity_changed");
-				this.#expectedFirstAppend = undefined;
 			}
 			let offset = 0;
 			while (offset < buffer.byteLength) {
@@ -1611,6 +1606,14 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				if (written === 0) throw new Error("Short write");
 				offset += written;
 				this.#bytesWritten += written;
+			}
+			if (expected) {
+				// The issued digest protects the first write. Keep the exact descriptor
+				// generation under lock for later appends without rehashing the entire prefix.
+				const next = identity(fs.fstatSync(this.#fd, { bigint: true }));
+				if (next.nlink !== 1n || next.size !== expected.size + buffer.byteLength)
+					throw new Error("staged_session_identity_changed");
+				this.#expectedAppend = next;
 			}
 		});
 	}
