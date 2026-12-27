@@ -1322,10 +1322,13 @@ export class SdkClient {
 		incarnation.rejectHello = undefined;
 		const settleHello = (): void => {
 			resolveHello?.();
-			if (reconnecting) this.#notifyReconnectHandlers();
 		};
 		if (deferSettlement) this.#deferMessageSettlement(settleHello);
 		else settleHello();
+		// Reconnect observers must install their replay barrier before the next
+		// live frame can be processed, while promise continuations still yield
+		// past the WebSocket callback.
+		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 
 	#settlePending(
