@@ -1,9 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils/temp";
+import * as whichModule from "@gajae-code/utils/which";
 import {
 	AUDIO_DURATION_DIAGNOSTIC,
 	AUDIO_LIMIT_DIAGNOSTIC,
+	AUDIO_UNVERIFIED_DURATION_DIAGNOSTIC,
 	createAudioReference,
 	prepareAudio,
 } from "../src/utils/audio";
@@ -16,7 +18,7 @@ async function attach(file: string) {
 	return ref;
 }
 
-function fixture(file: string, seconds = 1) {
+function fixture(file: string, seconds = 1, args: string[] = []) {
 	const child = Bun.spawnSync([
 		"ffmpeg",
 		"-v",
@@ -25,9 +27,22 @@ function fixture(file: string, seconds = 1) {
 		"lavfi",
 		"-i",
 		`sine=duration=${seconds}:sample_rate=16000`,
+		...args,
 		file,
 	]);
 	if (child.exitCode !== 0) throw new Error(child.stderr.toString());
+}
+
+async function withoutFfprobe(run: () => Promise<void>): Promise<void> {
+	const realWhich = whichModule.$which;
+	const probe = spyOn(whichModule, "$which").mockImplementation(command =>
+		command === "ffprobe" ? null : realWhich(command),
+	);
+	try {
+		await run();
+	} finally {
+		probe.mockRestore();
+	}
 }
 
 decode("preserves verified native audio bytes and transcodes only requested clips", async () => {
@@ -48,6 +63,66 @@ decode("preserves verified native audio bytes and transcodes only requested clip
 	for (const options of [{ remainingInlineBytes: 60 }, { remainingAudioBytes: 60 }])
 		expect(await prepareAudio(ref, options)).toBe(AUDIO_LIMIT_DIAGNOSTIC);
 	expect(await prepareAudio(ref, { endSeconds: 0 })).toContain("nonempty");
+});
+
+decode("transcodes clips without copying source tags", async () => {
+	using dir = TempDir.createSync("gjc-audio-tags-");
+	const file = path.join(dir.path(), "tagged.mp3");
+	fixture(file, 1, [
+		"-metadata",
+		"title=PRIVATE_TITLE",
+		"-metadata",
+		"artist=PRIVATE_ARTIST",
+		"-metadata",
+		"comment=PRIVATE_COMMENT",
+	]);
+	const original = Buffer.from(await Bun.file(file).arrayBuffer());
+	expect(original.toString("latin1")).toContain("PRIVATE_TITLE");
+	const ref = await attach(file);
+	const whole = await prepareAudio(ref);
+	if (typeof whole === "string") throw new Error(whole);
+	expect(whole.audio_url).toBe(`data:audio/mpeg;base64,${original.toBase64()}`);
+	const clip = await prepareAudio(ref, { startSeconds: 0.25, endSeconds: 0.75 });
+	if (typeof clip === "string") throw new Error(clip);
+	expect(clip.audio_url).toStartWith("data:audio/mpeg;base64,");
+	const text = Buffer.from(clip.audio_url.slice("data:audio/mpeg;base64,".length), "base64").toString("latin1");
+	for (const tag of ["PRIVATE_TITLE", "PRIVATE_ARTIST", "PRIVATE_COMMENT"]) expect(text).not.toContain(tag);
+});
+
+decode("accepts only complete locally verified WAV layouts when ffprobe is unavailable", async () => {
+	using dir = TempDir.createSync("gjc-wav-noprobe-");
+	const good = path.join(dir.path(), "good.wav");
+	fixture(good);
+	const valid = Buffer.from(await Bun.file(good).arrayBuffer());
+	const wrongByteRate = Buffer.from(valid);
+	wrongByteRate.writeUInt32LE(1, 28);
+	const truncated = valid.subarray(0, valid.byteLength - 2);
+	const malformed = [path.join(dir.path(), "rate.wav"), path.join(dir.path(), "truncated.wav")];
+	await Bun.write(malformed[0]!, wrongByteRate);
+	await Bun.write(malformed[1]!, truncated);
+	const goodRef = await attach(good);
+	const malformedRefs = await Promise.all(malformed.map(attach));
+	await withoutFfprobe(async () => {
+		const whole = await prepareAudio(goodRef);
+		if (typeof whole === "string") throw new Error(whole);
+		expect(whole.audio_url).toBe(`data:audio/wav;base64,${valid.toBase64()}`);
+		expect(whole.durationSeconds).toBeCloseTo(1);
+		for (const ref of malformedRefs) {
+			await expect(prepareAudio(ref)).resolves.toBe(AUDIO_UNVERIFIED_DURATION_DIAGNOSTIC);
+		}
+	});
+});
+
+decode("rejects an empty transcode range past an unverified end of file", async () => {
+	using dir = TempDir.createSync("gjc-audio-empty-range-");
+	const file = path.join(dir.path(), "short.mp3");
+	fixture(file);
+	const ref = await attach(file);
+	await withoutFfprobe(async () => {
+		await expect(prepareAudio(ref, { startSeconds: 5, endSeconds: 6 })).resolves.toBe(
+			"The decoder could not read this audio.",
+		);
+	});
 });
 
 decode("rejects a recording over 20 minutes but admits a short interval", async () => {

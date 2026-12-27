@@ -18,6 +18,7 @@ import {
 	MediaDiagnostic,
 	type MediaDiagnosticMessages,
 	type MediaInput,
+	STRIP_METADATA_ARGS,
 	withVerifiedMediaFile,
 } from "./media-input";
 import { videoFileIdentity } from "./video";
@@ -28,8 +29,7 @@ const MAX_WAVEFORM_BYTES = 8 * 1024 * 1024;
 const WAV_HEADER_BYTES = 64 * 1024;
 const AUDIO_WAVEFORM_BINS = 32;
 // Never let a file masquerade as a playlist, concat script or network stream.
-const AUDIO_PROBE_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,asf,ogg,mp3,wav,flac,aac,aiff";
-const AUDIO_FFMPEG_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,asf,ogg,mp3,wav,flac,aac,aiff";
+const AUDIO_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,asf,ogg,mp3,wav,flac,aac,aiff";
 
 export const AUDIO_WAVEFORM_BUCKETS = AUDIO_WAVEFORM_BINS;
 export const AUDIO_LIMIT_DIAGNOSTIC = "Audio exceeds the inline media limit. Choose a shorter interval.";
@@ -55,7 +55,7 @@ const AUDIO_MESSAGES: MediaDiagnosticMessages = {
 };
 const AUDIO_DECODER: MediaDecoderConfig = {
 	label: "Audio",
-	formats: { ffprobe: AUDIO_PROBE_FORMATS, ffmpeg: AUDIO_FFMPEG_FORMATS },
+	formats: { ffprobe: AUDIO_FORMATS, ffmpeg: AUDIO_FORMATS },
 	messages: AUDIO_MESSAGES,
 };
 
@@ -164,14 +164,25 @@ export async function createAudioReference(
 	} catch {
 		return undefined;
 	}
-	const mimeType = options?.mimeType ?? audioMimeType(sourcePath);
+	const extensionMime = audioMimeType(sourcePath);
+	const requestedMime = options?.mimeType?.toLowerCase();
+	const audioWebm =
+		extensionMime === undefined &&
+		path.extname(sourcePath).toLowerCase() === ".webm" &&
+		requestedMime === "audio/webm";
+	const mimeType =
+		requestedMime === undefined || requestedMime === extensionMime
+			? extensionMime
+			: audioWebm
+				? "audio/webm"
+				: undefined;
 	if (!mimeType) return undefined;
 	const stat = await fs.lstat(sourcePath, { bigint: true }).catch(() => undefined);
 	if (!stat?.isFile()) return undefined;
 	return {
 		sourcePath,
 		sourceIdentity: videoFileIdentity(stat),
-		mimeType: mimeType.toLowerCase(),
+		mimeType,
 	};
 }
 
@@ -237,42 +248,62 @@ async function readHandleBytes(handle: fs.FileHandle, size: number, position = 0
 	return buffer.subarray(0, offset);
 }
 
-function parseWav(bytes: Uint8Array): WavInfo | undefined {
+function parseWav(bytes: Uint8Array, fileSize = bytes.byteLength): WavInfo | undefined {
 	if (bytes.byteLength < 12) return undefined;
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) return undefined;
 	const info: WavInfo = {};
 	let offset = 12;
+	let blockAlign = 0;
 	let byteRate = 0;
 	let sawFormat = false;
 	while (offset + 8 <= bytes.byteLength) {
 		const chunkId = view.getUint32(offset, false);
 		const chunkSize = view.getUint32(offset + 4, true);
 		const payload = offset + 8;
-		if (chunkId === 0x666d7420 && chunkSize >= 16 && payload + 16 <= bytes.byteLength) {
+		if (chunkId === 0x666d7420) {
+			if (chunkSize < 16 || payload + chunkSize > fileSize || payload + 16 > bytes.byteLength) return undefined;
+			const audioFormat = view.getUint16(payload, true);
+			const channels = view.getUint16(payload + 2, true);
+			const sampleRate = view.getUint32(payload + 4, true);
+			const declaredByteRate = view.getUint32(payload + 8, true);
+			const declaredBlockAlign = view.getUint16(payload + 12, true);
+			const bitsPerSample = view.getUint16(payload + 14, true);
+			if (
+				(audioFormat !== 1 && audioFormat !== 3) ||
+				channels === 0 ||
+				sampleRate === 0 ||
+				bitsPerSample === 0 ||
+				bitsPerSample % 8 !== 0 ||
+				bitsPerSample > 32 ||
+				(audioFormat === 3 && bitsPerSample !== 32)
+			) {
+				return undefined;
+			}
+			const frameBytes = channels * (bitsPerSample / 8);
+			const expectedByteRate = sampleRate * frameBytes;
+			if (declaredBlockAlign !== frameBytes || declaredByteRate !== expectedByteRate) return undefined;
 			sawFormat = true;
-			info.audioFormat = view.getUint16(payload, true);
-			info.channels = view.getUint16(payload + 2, true) || undefined;
-			info.sampleRate = view.getUint32(payload + 4, true) || undefined;
-			byteRate = view.getUint32(payload + 8, true);
-			info.bitsPerSample = view.getUint16(payload + 14, true);
-			info.codec =
-				info.audioFormat === 1
-					? info.bitsPerSample === 8
-						? "pcm_u8"
-						: `pcm_s${info.bitsPerSample}le`
-					: info.audioFormat === 3
-						? "pcm_f32le"
-						: undefined;
+			blockAlign = frameBytes;
+			byteRate = expectedByteRate;
+			info.audioFormat = audioFormat;
+			info.channels = channels;
+			info.sampleRate = sampleRate;
+			info.bitsPerSample = bitsPerSample;
+			info.codec = audioFormat === 1 ? (bitsPerSample === 8 ? "pcm_u8" : `pcm_s${bitsPerSample}le`) : "pcm_f32le";
 		} else if (chunkId === 0x64617461) {
+			if (!sawFormat || blockAlign <= 0 || byteRate <= 0) return undefined;
+			if (chunkSize === 0 || chunkSize % blockAlign !== 0 || payload + chunkSize > fileSize) return undefined;
 			info.dataOffset = payload;
 			info.dataSize = chunkSize;
-			if (byteRate > 0) info.duration = chunkSize / byteRate;
+			info.duration = chunkSize / byteRate;
 			break;
 		}
-		offset = payload + chunkSize + (chunkSize & 1);
+		const next = payload + chunkSize + (chunkSize & 1);
+		if (next <= offset) return undefined;
+		offset = next;
 	}
-	return sawFormat ? info : undefined;
+	return sawFormat && info.dataOffset !== undefined ? info : undefined;
 }
 
 function computeWaveformPeaks(
@@ -465,7 +496,7 @@ export async function prepareAudio(
 				if (info && !info.hasAudio) throw new MediaDiagnostic(NO_AUDIO_TRACK);
 				const wavHeader =
 					!info && mimeType === "audio/wav"
-						? parseWav(await readHandleBytes(handle, Math.min(input.size, WAV_HEADER_BYTES)))
+						? parseWav(await readHandleBytes(handle, Math.min(input.size, WAV_HEADER_BYTES)), input.size)
 						: undefined;
 				const range = resolveClipRange(options, info?.duration ?? wavHeader?.duration);
 				const inlineLimit = Math.min(options?.remainingInlineBytes ?? MAX_VIDEO_MEDIA_BYTES, MAX_VIDEO_MEDIA_BYTES);
@@ -488,10 +519,10 @@ export async function prepareAudio(
 				if (nativeCandidate) {
 					const bytes = await readHandleBytes(handle, input.size);
 					if (bytes.byteLength !== input.size) throw new MediaDiagnostic(REATTACH);
-					const wav = mimeType === "audio/wav" ? (parseWav(bytes) ?? wavHeader) : undefined;
+					const wav = mimeType === "audio/wav" ? parseWav(bytes) : undefined;
 					if (!info && mimeType === "audio/wav" && !wav) throw new MediaDiagnostic(PROBE_FAILED);
 					const durationSeconds = range.duration ?? wav?.duration ?? info?.duration;
-					if (durationSeconds === undefined) {
+					if (!isFinitePositive(durationSeconds)) {
 						throw new MediaDiagnostic(AUDIO_UNVERIFIED_DURATION_DIAGNOSTIC);
 					}
 					if (durationSeconds > MAX_AUDIO_DURATION_SECONDS) {
@@ -529,7 +560,7 @@ export async function prepareAudio(
 				if (range.duration * 12_000 > maxBytes) throw new MediaDiagnostic(AUDIO_LIMIT_DIAGNOSTIC);
 				using tmp = TempDir.createSync("gjc-audio-transcode-");
 				const output = path.join(tmp.path(), "audio.mp3");
-				const args = ["-nostdin", ...seekArgs(range, input.arg)];
+				const args = ["-nostdin", "-abort_on", "empty_output", ...seekArgs(range, input.arg)];
 				args.push(
 					"-vn",
 					"-ac",
@@ -540,6 +571,7 @@ export async function prepareAudio(
 					"libmp3lame",
 					"-b:a",
 					"96k",
+					...STRIP_METADATA_ARGS,
 					"-fs",
 					String(maxBytes + 1),
 					output,

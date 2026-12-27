@@ -22,6 +22,7 @@ import {
 	MediaDiagnostic,
 	type MediaDiagnosticMessages,
 	type MediaInput,
+	STRIP_METADATA_ARGS,
 	withVerifiedMediaFile,
 } from "./media-input";
 
@@ -42,8 +43,7 @@ const CODEX_FRAME_LIMIT =
 	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
 const CODEX_AUDIO_LIMIT = "The Codex audio reader supports at most 20 minutes of audio. Use a shorter interval.";
 // Never let a file masquerade as a playlist, concat script or network stream.
-const VIDEO_PROBE_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
-const VIDEO_FFMPEG_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
+const VIDEO_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
 
 const VIDEO_MESSAGES: MediaDiagnosticMessages = {
 	cancelled: CANCELLED,
@@ -54,7 +54,7 @@ const VIDEO_MESSAGES: MediaDiagnosticMessages = {
 };
 const VIDEO_DECODER: MediaDecoderConfig = {
 	label: "Video",
-	formats: { ffprobe: VIDEO_PROBE_FORMATS, ffmpeg: VIDEO_FFMPEG_FORMATS },
+	formats: { ffprobe: VIDEO_FORMATS, ffmpeg: VIDEO_FORMATS },
 	messages: VIDEO_MESSAGES,
 };
 
@@ -262,6 +262,7 @@ async function readFrames(
 			"mjpeg",
 			"-q:v",
 			"5",
+			...STRIP_METADATA_ARGS,
 			"-f",
 			"mpjpeg",
 			"pipe:1",
@@ -455,6 +456,8 @@ async function readAudio(
 		"ffmpeg",
 		[
 			"-nostdin",
+			"-abort_on",
+			"empty_output",
 			"-ss",
 			seek.toFixed(6),
 			"-i",
@@ -469,6 +472,7 @@ async function readAudio(
 			"-ar",
 			String(AUDIO_RATE),
 			...codec,
+			...STRIP_METADATA_ARGS,
 			"-fs",
 			String(maxBytes + 1),
 			output,

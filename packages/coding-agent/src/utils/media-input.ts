@@ -11,6 +11,9 @@ import * as path from "node:path";
 import { $which } from "@gajae-code/utils/which";
 import { videoFileIdentity } from "./video";
 
+// Extracted intervals must not inherit source tags such as a full transcript or location.
+export const STRIP_METADATA_ARGS = ["-map_metadata", "-1", "-map_metadata:s", "-1", "-map_chapters", "-1"] as const;
+
 export class MediaDiagnostic extends Error {}
 
 export interface VerifiedMediaSource {
