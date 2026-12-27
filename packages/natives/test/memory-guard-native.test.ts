@@ -102,8 +102,10 @@ describe("probeWindowsJobMemory", () => {
 		};
 		expect(() => validate(stale)).toThrow("two-pass");
 		expect(() => validate({ ...stale, FileLockPruneStatus: { Marked: "marked" } })).toThrow("two-pass");
-		const current = { ...stale, __piNativesTwoPassPruneV1: () => undefined };
-		expect(() => validate({ ...current, pruneFileLock: undefined })).toThrow("two-pass");
+		const twoPass = { ...stale, __piNativesTwoPassPruneV1: () => undefined };
+		expect(() => validate({ ...twoPass, pruneFileLock: undefined })).toThrow("two-pass");
+		expect(() => validate(twoPass)).toThrow("confined filesystem");
+		const current = { ...twoPass, __piNativesConfinedFsV1: () => undefined };
 		validate(current);
 	});
 });

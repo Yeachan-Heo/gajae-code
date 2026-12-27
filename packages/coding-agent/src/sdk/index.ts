@@ -115,5 +115,6 @@ export * from "./session-directory";
 export { safeManagedCandidateSessionId } from "./session-readonly/scope";
 export * from "./settings-catalog";
 export * from "./side-conversation";
+export * from "./subsession-service";
 export * from "./turn-result";
 export * from "./workflow-gates";

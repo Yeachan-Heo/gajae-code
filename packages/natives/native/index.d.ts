@@ -232,6 +232,13 @@ export declare class NotificationServer {
    */
   onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void
   /**
+   * Configure provider credentials accepted as server-side proof of provider
+   * provenance for human-blocked ask replies. May be called before or after
+   * [`Self::start`]; replacing credentials clears provenance on connections
+   * attested with a removed credential.
+   */
+  configureProviderHumanReplyCredentials(credentials: Array<string>): void
+  /**
    * Bind the loopback endpoint and start serving. Resolves with the bound
    * endpoint info once the socket is bound.
    *
@@ -585,6 +592,8 @@ export declare class RecoveryFsRoot {
    * authority.
    */
   renameManagedTreeNoReplace(sourceRelativePath: string, destinationRelativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsPublishResult
+  /** Issue a managed tree without exposing a temporary destination directory. */
+  renameManagedTreeAtomicNoReplace(sourceRelativePath: string, destinationRelativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsPublishResult
   /** Remove an exact managed directory tree through retained authority. */
   removeManagedTree(relativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsRetainedCleanupResult
   /**
@@ -685,6 +694,15 @@ export declare class TtyWriter {
  * loaded, before any native consumer can start async or parallel work.
  */
 export declare function __gjcInstallTokioRuntime(): void
+
+/**
+ * Confined filesystem capability sentinel.
+ *
+ * The loader and embedder require this sentinel so a same-version artifact
+ * whose confined writes publish without the exclusive or exchange rename
+ * fails closed.
+ */
+export declare function __piNativesConfinedFsV1(): void
 
 /**
  * Publish-result wire-contract sentinel.
@@ -1081,33 +1099,48 @@ export declare function confinedOpenRead(root: string, rootId: string, relative:
 
 /**
  * Kill every process of the current user that runs under a confined-shell
- * profile granting `inside` but not `outside`, and return how many were
- * signalled.
+ * profile granting `inside` but not `outside`, and return how many
+ * distinct processes were signalled.
+ *
+ * On macOS each match is sent `SIGKILL` bound to the incarnation whose profile
+ * was checked (its pid and pid version). Where that primitive is unavailable,
+ * the call fails with an `Unsupported` error when a matching process exists
+ * and signals nothing.
+ *
+ * The calling process is always excluded from the sweep and must run outside
+ * the target profile; a caller that matches the target profile is left alive.
  *
  * `inside` is an existing directory only the profile grants (the container's
  * home) and `outside` an existing directory the profile denies but an
  * unsandboxed process may read (the directory that holds the container). Both
- * must be canonical. A process is checked again immediately before its
- * `SIGKILL`, and the scan repeats until a pass finds none, so children forked
- * during the sweep are caught too. Other platforms have no confined shell and
- * return zero.
+ * must be canonical. The scan repeats until a pass finds none, so children
+ * forked during the sweep are caught too. Other platforms have no confined
+ * shell and return zero.
  */
 export declare function confinedSandboxKill(inside: string, outside: string): number
 
 /**
  * Remove the file `relative` beneath `root` through the pinned parent
  * descriptor.
+ *
+ * A symlink at a parent component fails the operation. A symlink at the final
+ * component is removed itself and never followed, so its target, inside the
+ * root or not, is left untouched.
  */
 export declare function confinedUnlink(root: string, rootId: string, relative: string): void
 
 /**
  * Atomically replace or create `relative` beneath `root` with `data`.
  *
- * The bytes are staged in an exclusively created sibling temp file opened
- * through the pinned parent descriptor, synced, and published with
- * `renameat` against that same descriptor. An existing target keeps its
- * mode. A symlinked, hard-linked, or non-regular target is rejected. Missing
- * parent directories are created only when `create_parents` is set.
+ * The bytes are staged through the pinned parent descriptor, synced, and
+ * renamed into place through that same descriptor. A new file is staged
+ * beside its final name; a replacement is staged in an owner-only directory
+ * there, and keeps the target's mode, ownership, and ACL. A symlinked,
+ * hard-linked, or non-regular target is rejected. Missing parent directories
+ * are created only when `create_parents` is set. A destination that another
+ * process created or replaced while the bytes were staged is kept, and the
+ * call fails. That is checked immediately before the rename; a save that lands
+ * in between is overwritten, as with ordinary user-file writes.
  */
 export declare function confinedWriteFileAtomic(root: string, rootId: string, relative: string, data: Buffer, createParents: boolean): void
 
@@ -1340,6 +1373,13 @@ export declare function encodeSixel(bytes: Uint8Array, targetWidthPx: number, ta
  * removal never vacates the caller's path before scrubbing completes.
  */
 export declare function exactRemoveDirectoryTree(path: string, snapshot: NativeDirectoryTreeSnapshot, parentIdentity?: NativeDirectoryParentIdentity | undefined | null, detachOnly?: boolean | undefined | null): NativeExactUnlinkResult
+
+/**
+ * Unix exact replacement requiring predecessor ctime and owner-only security
+ * on the destination parent and locked predecessor immediately before
+ * exchange.
+ */
+export declare function exactReplaceOwnerOnlyPath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
 
 /**
  * Atomically replace a staged regular file only after validating the exact
@@ -3278,6 +3318,11 @@ export interface ReplyEvent {
   idempotencyKey?: string
   /** One-shot receipt binding this callback to the atomically claimed reply. */
   replyReceiptId: string
+  /**
+   * True only when the claiming connection supplied server-verified provider
+   * provenance for human-blocked replies.
+   */
+  providerHumanReply: boolean
 }
 
 /**
