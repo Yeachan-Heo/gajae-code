@@ -1,16 +1,56 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
-import * as contextManager from "@gajae-code/coding-agent/eval/js/context-manager";
-import * as pyExecutor from "@gajae-code/coding-agent/eval/py/executor";
+import * as evalOwnerCleanup from "@gajae-code/coding-agent/eval/owner-cleanup";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import * as tabSupervisor from "@gajae-code/coding-agent/tools/browser/tab-supervisor";
+import type { BrowserReleaseTabOptions } from "@gajae-code/coding-agent/tools/browser/owner-cleanup";
+import * as browserOwnerCleanup from "@gajae-code/coding-agent/tools/browser/owner-cleanup";
 import { TempDir } from "@gajae-code/utils";
+
+// Session teardown reaches these handlers through the lazy cleanup registries, so
+// the heavy modules are imported after wrapping their registration calls. The
+// captures still receive the real exported release functions, letting every test
+// assert teardown reaches those functions with the right owner and arguments.
+const releaseTabs = vi.fn<(ownerId: string | null | undefined, opts?: BrowserReleaseTabOptions) => Promise<number>>();
+const disposeKernels = vi.fn<(ownerId: string) => Promise<void>>();
+const disposeVms = vi.fn<(ownerId: string) => Promise<void>>();
+
+const registerPythonKernelOwnerDisposer = evalOwnerCleanup.registerPythonKernelOwnerDisposer;
+const registerVmContextOwnerDisposer = evalOwnerCleanup.registerVmContextOwnerDisposer;
+const registerBrowserTabOwnerCleanup = browserOwnerCleanup.registerBrowserTabOwnerCleanup;
+const pythonRegistration = vi
+	.spyOn(evalOwnerCleanup, "registerPythonKernelOwnerDisposer")
+	.mockImplementation(() => registerPythonKernelOwnerDisposer(ownerId => disposeKernels(ownerId)));
+const vmRegistration = vi
+	.spyOn(evalOwnerCleanup, "registerVmContextOwnerDisposer")
+	.mockImplementation(() => registerVmContextOwnerDisposer(ownerId => disposeVms(ownerId)));
+const browserRegistration = vi
+	.spyOn(browserOwnerCleanup, "registerBrowserTabOwnerCleanup")
+	.mockImplementation(handlers =>
+		registerBrowserTabOwnerCleanup({
+			...handlers,
+			releaseTabsForOwner: (ownerId, opts) => releaseTabs(ownerId, opts),
+		}),
+	);
+
+const pyExecutor = await import("@gajae-code/coding-agent/eval/py/executor");
+const contextManager = await import("@gajae-code/coding-agent/eval/js/context-manager");
+const tabSupervisor = await import("@gajae-code/coding-agent/tools/browser/tab-supervisor");
+
+expect(pythonRegistration).toHaveBeenCalledTimes(1);
+expect(pythonRegistration.mock.calls[0]?.[0]).toBe(pyExecutor.disposeKernelSessionsByOwner);
+expect(vmRegistration).toHaveBeenCalledTimes(1);
+expect(vmRegistration.mock.calls[0]?.[0]).toBe(contextManager.disposeVmContextsByOwner);
+expect(browserRegistration).toHaveBeenCalledTimes(1);
+expect(browserRegistration.mock.calls[0]?.[0].releaseTabsForOwner).toBe(tabSupervisor.releaseTabsForOwner);
+pythonRegistration.mockRestore();
+vmRegistration.mockRestore();
+browserRegistration.mockRestore();
 
 const disposeOwnedPythonKernels = pyExecutor.disposeKernelSessionsByOwner;
 
@@ -19,9 +59,6 @@ describe("AgentSession.disposeChildSubprocesses (#698 signal teardown)", () => {
 	let authStorage: AuthStorage | undefined;
 	let session: AgentSession | undefined;
 	let sessionManager: SessionManager;
-	let releaseTabs: ReturnType<typeof vi.fn>;
-	let disposeKernels: ReturnType<typeof vi.fn>;
-	let disposeVms: ReturnType<typeof vi.fn>;
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@gjc-signal-teardown-");
@@ -36,9 +73,23 @@ describe("AgentSession.disposeChildSubprocesses (#698 signal teardown)", () => {
 		sessionManager = SessionManager.inMemory();
 		session = new AgentSession({ agent, sessionManager, settings: Settings.isolated(), modelRegistry });
 
-		releaseTabs = vi.spyOn(tabSupervisor, "releaseTabsForOwner").mockResolvedValue(0);
-		disposeKernels = vi.spyOn(pyExecutor, "disposeKernelSessionsByOwner").mockResolvedValue(undefined);
-		disposeVms = vi.spyOn(contextManager, "disposeVmContextsByOwner").mockResolvedValue(undefined);
+		releaseTabs.mockReset();
+		releaseTabs.mockResolvedValue(0);
+		disposeKernels.mockReset();
+		disposeKernels.mockResolvedValue(undefined);
+		disposeVms.mockReset();
+		disposeVms.mockResolvedValue(undefined);
+	});
+
+	afterAll(() => {
+		evalOwnerCleanup.registerPythonKernelOwnerDisposer(pyExecutor.disposeKernelSessionsByOwner);
+		evalOwnerCleanup.registerVmContextOwnerDisposer(contextManager.disposeVmContextsByOwner);
+		browserOwnerCleanup.registerBrowserTabOwnerCleanup({
+			releaseTabsForOwner: tabSupervisor.releaseTabsForOwner,
+			expireBrowserReleaseForOwner: tabSupervisor.expireBrowserReleaseForOwner,
+			listTabsForGc: tabSupervisor.listTabsForGc,
+			releaseTabIfGcEligible: tabSupervisor.releaseTabIfGcEligible,
+		});
 	});
 
 	afterEach(async () => {
