@@ -769,6 +769,8 @@ export class RuntimeOwner {
 
 	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: string | undefined): Promise<void> {
 		const isTerminalFrame = mapped.kind === "rpc_agent_completed" || mapped.kind === "rpc_agent_failed";
+		const failedOutcome = mapped.kind === "rpc_agent_completed" && mapped.evidence.outcomeKind === "failed";
+		const refusedNotAdmitted = failedOutcome && mapped.evidence.outcomeAdmitted === false;
 		if (isTerminalFrame) {
 			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 			if (state?.pendingDispatch) {
@@ -788,8 +790,6 @@ export class RuntimeOwner {
 				if (typeof commandId !== "string" || commandId !== pending.commandId) return;
 				// agent_failed is a diagnostic; the invocation remains active until agent_end.
 				if (mapped.kind === "rpc_agent_completed") {
-					const failedOutcome = mapped.evidence.outcomeKind === "failed";
-					const refusedNotAdmitted = failedOutcome && mapped.evidence.outcomeAdmitted === false;
 					await this.#withLifecycleMutation(async () => {
 						const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
 						if (!current?.pendingDispatch || current.pendingDispatch.commandId !== commandId) return;
@@ -826,6 +826,7 @@ export class RuntimeOwner {
 					if (
 						!current ||
 						current.pendingDispatch ||
+						refusedNotAdmitted ||
 						current.lifecycle === "completed" ||
 						current.lifecycle === "retired" ||
 						current.lifecycle === "finalizing"
@@ -838,10 +839,11 @@ export class RuntimeOwner {
 				});
 			}
 		}
+		const emittedSignal = refusedNotAdmitted ? "error" : mapped.signal;
 		await this.#emit(
-			mapped.severity,
+			refusedNotAdmitted ? "warn" : mapped.severity,
 			mapped.kind,
-			mapped.signal ? { ...mapped.evidence, signal: mapped.signal } : mapped.evidence,
+			emittedSignal ? { ...mapped.evidence, signal: emittedSignal } : mapped.evidence,
 			true,
 		);
 	}

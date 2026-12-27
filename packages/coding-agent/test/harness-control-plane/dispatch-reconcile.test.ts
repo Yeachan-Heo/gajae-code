@@ -864,6 +864,57 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(state?.lifecycle).toBe("observing");
 	});
 
+	it("does not treat an admitted:false terminal outcome as completion for operate", async () => {
+		const transport = new DurableHostTransport();
+		transport.terminalOutcomeBeforeAck = { kind: "failed", admitted: false };
+		let finalizeChecksCalls = 0;
+		const finalizeChecks: FinalizeChecks = {
+			async runValidation(spec) {
+				finalizeChecksCalls += 1;
+				return { exactCommand: spec.command, cwd: ".", exitStatus: 0, pass: true };
+			},
+			async resolveCommit() {
+				finalizeChecksCalls += 1;
+				return "abc123";
+			},
+			async commitOnBranch() {
+				finalizeChecksCalls += 1;
+				return true;
+			},
+			async prOrIssue() {
+				finalizeChecksCalls += 1;
+				return { prUrl: "https://x/pr/1", issueArtifact: null };
+			},
+		};
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			acceptanceTimeoutMs: 200,
+			finalizeChecks,
+			validationCommands: [{ name: "t", command: "true" }],
+		});
+		const info = await owner.start();
+
+		const operated = (await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "cancelled preflight", maxIterations: 1 },
+		})) as Record<string, unknown>;
+		expect(operated.ok).toBe(false);
+		expect((operated.evidence as Record<string, unknown>).operate).toMatchObject({
+			completed: false,
+			lifecycle: "observing",
+		});
+		expect(finalizeChecksCalls).toBe(0);
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("observing");
+		expect(state?.blockers).toEqual([]);
+		const events = await readEvents(root, SID, 0);
+		expect(
+			events.filter(event => (event.evidence as { signal?: unknown } | undefined)?.signal === "completed"),
+		).toHaveLength(0);
+	});
+
 	it("blocks operate finalization when its prompt ends with a failed outcome", async () => {
 		const transport = new DurableHostTransport();
 		transport.terminalOutcomeBeforeAck = { kind: "failed", code: "prompt_failed", message: "provider failed" };
@@ -1278,6 +1329,38 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(releaseCalls).toBe(1);
 		const state = await readSessionState(root, SID);
 		expect(state?.pendingDispatch?.phase).toBe("acknowledged");
+	});
+
+	it("keeps refusal readiness when draining a buffered startup terminal frame", async () => {
+		await writeSessionState(root, {
+			...seedState(root),
+			lifecycle: "submitted",
+			pendingDispatch: pendingIntent("client-ref-startup-refusal"),
+		});
+		const transport = new DurableHostTransport();
+		transport.records.set("client-ref-startup-refusal", {
+			status: "failed",
+			commandId: "sdk-command-startup-refusal",
+			turnId: "turn-startup-refusal",
+			errorCode: "busy",
+			refusalNotAdmitted: true,
+		});
+		transport.reconcileHook = () => {
+			transport.emitLifecycle("agent_end", "sdk-command-startup-refusal", { kind: "failed", admitted: false });
+		};
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+		await waitFor(async () => (await readEvents(root, SID, 0)).some(event => event.kind === "rpc_agent_completed"));
+
+		const state = await readSessionState(root, SID);
+		expect(state?.lifecycle).toBe("observing");
+		expect(state?.blockers).toEqual([]);
+		expect(state?.pendingDispatch).toBeUndefined();
+		const retry = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "retry after startup refusal" },
+		})) as Record<string, unknown>;
+		expect(retry.ok).toBe(true);
 	});
 
 	it("refuses operate dispatch after terminal reconciliation sets lifecycle finalizing", async () => {
