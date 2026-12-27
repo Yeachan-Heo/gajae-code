@@ -1597,6 +1597,105 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	}, 15000);
 
+	test("a prompt cancelled while waiting for stop publication does not start afterward", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const historyFence = stoppedHistoryFencePath(cwd, sessionId);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const write = stateWriter.writeJsonAtomic;
+		vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] !== historyFence) return write(...args);
+			entered.resolve();
+			await release.promise;
+			return write(...args);
+		});
+		const prompt = h.session.prompt("Execute the durable plan");
+		await h.started.promise;
+		const stopping = h.stop();
+		let fresh: Promise<void> | undefined;
+		let freshOutcome: "resolved" | "rejected" | "pending" = "pending";
+		let freshError: unknown;
+		const waitingForStop = Promise.withResolvers<void>();
+		const originalGetSessionId = h.manager.getSessionId.bind(h.manager);
+		vi.spyOn(h.manager, "getSessionId").mockImplementation(() => {
+			// Wait until the fresh prompt has passed admission and parked on the
+			// pending stop publication before cancelling it.
+			if ((new Error().stack ?? "").includes("assertOwnedWorkSettledForNewTurn")) waitingForStop.resolve();
+			return originalGetSessionId();
+		});
+		try {
+			await entered.promise;
+			await prompt;
+			expect(h.requests()).toBe(1);
+			fresh = h.session.prompt("Start work that will be cancelled");
+			fresh.then(
+				() => {
+					freshOutcome = "resolved";
+				},
+				error => {
+					freshOutcome = "rejected";
+					freshError = error;
+				},
+			);
+			await waitingForStop.promise;
+			h.session.cancelPendingPreflightForTerminalAbort();
+			release.resolve();
+			await stopping;
+			for (let attempt = 0; attempt < 100 && freshOutcome === "pending"; attempt++) await Bun.sleep(5);
+			expect(String(freshOutcome)).toBe("rejected");
+			expect(freshError).toMatchObject({ name: "PromptPreflightCancelledError" });
+			expect(h.requests()).toBe(1);
+			expect(h.session.messages.filter(message => message.role === "user")).toHaveLength(1);
+		} finally {
+			release.resolve();
+			if (freshOutcome === "pending") await h.session.abort();
+			if (fresh) await fresh.catch(() => {});
+			await stopping.catch(() => {});
+		}
+	}, 15000);
+
+	test("a failed no-goal turn during force-drop confirmation still publishes the stopped-history fence", async () => {
+		const h = await harness("steer", false, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const originalStreamFn = h.session.agent.streamFn;
+		let failTurn: (() => void) | undefined;
+		h.session.agent.streamFn = async (model, context, options) => {
+			const stream = await originalStreamFn(model, context, options);
+			if (h.requests() === 1) {
+				failTurn = () => {
+					const failed = {
+						...createAssistantMessage("ordinary turn failed"),
+						stopReason: "error" as const,
+						errorMessage: "provider failed",
+					};
+					stream.push({ type: "error", reason: "error", error: failed });
+					stream.end();
+				};
+			}
+			return stream;
+		};
+
+		const prompt = h.session.prompt("Ordinary turn that fails during confirmation");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 100 && !failTurn; attempt++) await Bun.sleep(1);
+		expect(failTurn).toBeDefined();
+		const approval = Promise.withResolvers<boolean>();
+		h.setConfirm(approval.promise);
+		const dropping = h.goal.handleCommand("drop --force");
+		expect(h.confirmations()).toBe(1);
+		failTurn!();
+		await prompt.catch(() => {});
+		expect(h.session.isStreaming).toBe(false);
+		approval.resolve(true);
+		await dropping;
+		expect(h.errors).toEqual([]);
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("stopped");
+		expect(await h.session.retry()).toBe(false);
+	}, 15000);
+
 	test("hosted force-drop keeps the latch when earlier-attempt goal-owned work cannot be proven settled", async () => {
 		const h = await harness();
 		const sessionId = h.manager.getSessionId();

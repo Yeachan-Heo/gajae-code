@@ -429,6 +429,7 @@ export class GoalModeController {
 				});
 				if (!(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
 					if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+					if (this.#hasReplacementGoal(session, restored.goal.id)) return false;
 					const previousTools = this.#previousTools;
 					if (previousTools) {
 						await session.setActiveToolsByName(this.#restoreToolsWithCurrentMCPSelection(previousTools), {
@@ -437,6 +438,7 @@ export class GoalModeController {
 							retryOnMcpCatalogChange: true,
 						});
 						if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+						if (this.#hasReplacementGoal(session, restored.goal.id)) return false;
 					}
 					this.#clearRestoredState();
 					this.ctx.modeGate.exit("goal");
@@ -465,6 +467,11 @@ export class GoalModeController {
 			this.ctx.sessionManager.getSessionId() === sessionId &&
 			this.ctx.sessionManager.getCwd() === cwd
 		);
+	}
+
+	#hasReplacementGoal(session: AgentSession, restorationGoalId: string): boolean {
+		const current = session.getGoalModeState()?.goal;
+		return current !== undefined && current.id !== restorationGoalId;
 	}
 
 	async #restoreStillValid(session: AgentSession, sessionId: string, cwd: string, goalId: string): Promise<boolean> {

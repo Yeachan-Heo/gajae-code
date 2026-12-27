@@ -205,7 +205,7 @@ async function persistHostEvidenceContinuitySecret(
 	try {
 		const handle = await fs.open(temporary, "wx", 0o600);
 		try {
-			await handle.writeFile(`${secret}\n`, "utf8");
+			await Bun.write(Bun.file(handle.fd), `${secret}\n`);
 			await handle.chmod(0o600);
 			await handle.sync();
 		} finally {

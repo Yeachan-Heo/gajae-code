@@ -3918,6 +3918,8 @@ interface HumanGoalStopRecord extends GoalStopIdentity {
 	turnHandle?: string;
 	/** Turn lineage captured for this stop; a successor turn is never a cleanup retry. */
 	turnLineageIdHash?: string;
+	/** Whether a live turn existed when the interactive stop confirmation opened. */
+	turnCaptured?: boolean;
 	/** Original committed scope; a cleanup retry must never promote inline to durable. */
 	scope?: "inline" | "durable";
 }
@@ -20579,6 +20581,7 @@ export class AgentSession {
 		const identity: GoalStopIdentity = remembered
 			? { ...remembered.identity, provenanceGoalId: remembered.provenanceGoalId }
 			: { goalId, provenanceGoalId, source, runId };
+		const turnCaptured = this.activePromptHandle !== undefined || this.agent.state.isStreaming;
 		const generation = this.#promptGeneration;
 		const stopGeneration = this.#humanGoalStopGeneration;
 		const current = () => {
@@ -20607,7 +20610,7 @@ export class AgentSession {
 			// fork goal stops through its fork-local marker unless this fork owns
 			// unfinished state of its own.
 			const ownsUltragoalRun = source === "ultragoal" && runId === sessionId;
-			return this.#stopConfirmedGoal(sessionId, cwd, ownsUltragoalRun, current, identity);
+			return this.#stopConfirmedGoal(sessionId, cwd, ownsUltragoalRun, current, identity, turnCaptured);
 		};
 	}
 
@@ -20636,6 +20639,7 @@ export class AgentSession {
 		durable: boolean,
 		current: () => boolean,
 		identity: GoalStopIdentity,
+		turnCaptured = false,
 	): Promise<unknown> {
 		// Revoke admission synchronously, before filesystem work or abort settlement.
 		const existingStop = this.#matchingGoalStopRecord(sessionId, cwd, identity);
@@ -20660,6 +20664,7 @@ export class AgentSession {
 			audited: false,
 			turnHandle: this.activePromptHandle,
 			turnLineageIdHash: this.#turnLineageIdHash,
+			turnCaptured,
 		};
 		this.#humanGoalStopGeneration++;
 		this.#deferredAutoContinueDuringTransition = undefined;
@@ -23270,6 +23275,9 @@ export class AgentSession {
 		// session: an unsettled job may still act, so a same-session turn must not
 		// overlap it (the documented boundary is a new session).
 		await this.#assertOwnedWorkSettledForNewTurn();
+		// A terminal abort can cancel this pending prompt while the admission wait
+		// above is awaiting stop publication or owned-work settlement.
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
 		// Re-check after the publication await: a handoff can engage during that
 		// window, and #beginInFlight below would otherwise start a turn against the
 		// session being handed off.

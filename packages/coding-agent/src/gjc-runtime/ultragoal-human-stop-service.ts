@@ -75,6 +75,7 @@ export async function cancelUltragoalRun(
 		audited: boolean;
 		goalId?: string;
 		provenanceGoalId?: string;
+		turnCaptured?: boolean;
 	},
 	durable: boolean,
 	onCommit?: () => void,
@@ -153,11 +154,12 @@ export async function cancelUltragoalRun(
 		let durableNoGoalFence = false;
 		if (stopEvidence && !stopEvidence.unfinished) {
 			bindIdentity();
-			// A live no-goal turn has no inline marker to carry a restart-persistent
-			// fence. Fall through to the durable shared-fence path so an interrupted
-			// turn cannot resume after restart.
+			// A no-goal turn captured when confirmation opened has no inline marker
+			// to carry a restart-persistent fence, even if that turn fails before
+			// confirmation resolves. Fall through to the durable shared-fence path so
+			// an interrupted turn cannot resume after restart.
 			durableNoGoalFence =
-				binding?.identity !== undefined && binding.identity() === undefined && session.isStreaming;
+				binding?.identity !== undefined && binding.identity() === undefined && confirmation.turnCaptured === true;
 		}
 		if (stopEvidence && !stopEvidence.unfinished && !durableNoGoalFence) {
 			// Publish the durable goal-scoped fence before the publication generation.

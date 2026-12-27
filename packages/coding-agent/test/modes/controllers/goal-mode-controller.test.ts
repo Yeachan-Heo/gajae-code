@@ -610,4 +610,85 @@ describe("GoalModeController", () => {
 		expect(gate.activeMode).toBe("goal");
 		expect(warnings).toEqual([]);
 	});
+
+	test("a stale restore preserves a same-session replacement goal created during tool selection", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let toolUpdates = 0;
+		const session = restoreSessionMock({
+			goal: goalA,
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+			explicitEmptyTools: false,
+			setActiveToolsByName: async () => {
+				toolUpdates++;
+				entered.resolve();
+				await release.promise;
+			},
+		});
+		const { controller, gate, warnings } = restoreHarness(
+			() => session,
+			() => "a",
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await entered.promise;
+		await session.setGoalModeState({ enabled: true, mode: "active", goal: goalB });
+		await controller.handleSessionEvent({
+			type: "goal_updated",
+			goal: goalB,
+			state: { enabled: true, mode: "active", goal: goalB },
+		} as unknown as Parameters<GoalModeController["handleSessionEvent"]>[0]);
+		release.resolve();
+
+		expect(await stale).toBe(false);
+		expect(toolUpdates).toBe(1);
+		expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(controller.enabled).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+		expect(warnings).toEqual([]);
+	});
+
+	test("a stale restore preserves a same-session replacement goal created during rollback tool selection", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const rollbackEntered = Promise.withResolvers<void>();
+		const rollbackRelease = Promise.withResolvers<void>();
+		let cancelChecks = 0;
+		let toolUpdates = 0;
+		const session = restoreSessionMock({
+			goal: goalA,
+			isGoalRunCancelled: async () => ++cancelChecks === 3,
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+			explicitEmptyTools: false,
+			setActiveToolsByName: async () => {
+				toolUpdates++;
+				if (toolUpdates !== 2) return;
+				rollbackEntered.resolve();
+				await rollbackRelease.promise;
+			},
+		});
+		const { controller, gate, warnings } = restoreHarness(
+			() => session,
+			() => "a",
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await rollbackEntered.promise;
+		await session.setGoalModeState({ enabled: true, mode: "active", goal: goalB });
+		await controller.handleSessionEvent({
+			type: "goal_updated",
+			goal: goalB,
+			state: { enabled: true, mode: "active", goal: goalB },
+		} as unknown as Parameters<GoalModeController["handleSessionEvent"]>[0]);
+		rollbackRelease.resolve();
+
+		expect(await stale).toBe(false);
+		expect(toolUpdates).toBe(2);
+		expect(session.getGoalModeState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(controller.enabled).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+		expect(warnings).toEqual([]);
+	});
 });
