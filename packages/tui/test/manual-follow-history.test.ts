@@ -174,11 +174,16 @@ describe("native history after following a manual viewport", () => {
 		const offsets: number[] = [];
 		const received: string[] = [];
 		let clicks = 0;
+		let offline = action === "disconnect";
 		const tui = new TUI(term, undefined, {
 			scrollHistory: async offset => {
 				offsets.push(offset);
 				if (offsets.length === 1) return page.promise;
-				if (action === "disconnect" && offset === 0 && offsets.length === 3) return undefined;
+				if (action === "disconnect" && offset === 0) {
+					if (offsets.length === 3) return undefined;
+					if (offline) return live.promise;
+					return 0;
+				}
 				return offset === 0 ? live.promise : offset;
 			},
 		});
@@ -249,10 +254,15 @@ describe("native history after following a manual viewport", () => {
 			if (action === "disconnect") live.reject(new Error("offline"));
 			else live.resolve(0);
 			await Bun.sleep(0);
-			expect(received).toEqual(action === "stop" || action === "replace" ? [] : input);
+			expect(received).toEqual(action === "stop" || action === "replace" || action === "disconnect" ? [] : input);
 			if (action === "disconnect") {
+				expect(tui.manualViewportActive).toBe(true);
+				offline = false;
 				term.sendInput("y");
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 1, 0, 0, 0]);
 				expect(received).toEqual([...input, "y"]);
+				expect(tui.manualViewportActive).toBe(false);
 			}
 		} finally {
 			page.resolve(4);

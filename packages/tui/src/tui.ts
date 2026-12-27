@@ -2194,14 +2194,19 @@ export class TUI extends Container {
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
-			// Release input only after acknowledgment or a bounded reset and
-			// handoff to local paging. An offline host cannot freeze the editor.
-			const queued = this.#hostInput;
-			this.#hostInput = [];
-			const owner = this.#focusedComponent;
-			for (const data of queued) {
-				if (this.#stopped || owner !== this.#focusedComponent) break;
-				this.#handleInput(data);
+			if (this.#hostScrollNeedsReset) {
+				// Keep queued keyboard input gated while the host may still be paged.
+				if (this.#stopped) this.#hostInput = [];
+			} else {
+				// Release input only after acknowledgment or a bounded reset and
+				// handoff to local paging. An offline host cannot freeze the editor.
+				const queued = this.#hostInput;
+				this.#hostInput = [];
+				const owner = this.#focusedComponent;
+				for (const data of queued) {
+					if (this.#stopped || owner !== this.#focusedComponent) break;
+					this.#handleInput(data);
+				}
 			}
 		}
 	}
@@ -2215,7 +2220,7 @@ export class TUI extends Container {
 	}
 
 	#followHostHistory(): boolean {
-		const active = this.#hostHistoryTop !== undefined;
+		const active = this.#hostHistoryTop !== undefined || this.#hostScrollNeedsReset;
 		if (active) this.#moveHostHistory(0);
 		return active;
 	}
@@ -3198,6 +3203,7 @@ export class TUI extends Container {
 		return (
 			this.#hostHistoryTop !== undefined ||
 			this.#inFlightHostOffset !== undefined ||
+			this.#hostScrollNeedsReset ||
 			this.#manualViewportTop !== undefined ||
 			this.#manualViewportLeaseSuspendPending
 		);
@@ -4056,7 +4062,8 @@ export class TUI extends Container {
 	}
 
 	#handleInput(data: string): void {
-		const hostPaging = this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined;
+		const hostPaging =
+			this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined || this.#hostScrollNeedsReset;
 		// Native history coordinates don't identify live cells, even while a
 		// return is pending. Never deliver them now or replay them after typing.
 		if (hostPaging && data.startsWith("\x1b[<") && parseSgrMouseEvent(data)?.kind !== "wheel") return;
@@ -4076,7 +4083,14 @@ export class TUI extends Container {
 				!matchesKey(data, "pageDown"))
 		) {
 			this.#hostInput.push(data);
-			if (this.#hostInput.length === 1) this.#followHostHistory();
+			if (
+				this.#hostInput.length === 1 ||
+				(this.#hostScrollNeedsReset &&
+					this.#inFlightHostOffset === undefined &&
+					this.#pendingHostOffset === undefined)
+			) {
+				this.#followHostHistory();
+			}
 			return;
 		}
 		if (this.#inputListeners.size > 0) {
