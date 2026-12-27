@@ -22,7 +22,7 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 	supportsAnthropicOnDemandCompaction,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/core";
 import { getAnthropicCompactionPayload, isAnthropicCompactionBlock } from "@gajae-code/ai/utils";
 import { isRecord } from "@gajae-code/utils";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";

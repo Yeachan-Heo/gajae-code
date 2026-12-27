@@ -11,8 +11,8 @@
  * maintenance-only hook veto from an interruption that also cancels user work.
  */
 
-import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai";
 import { isProviderSafetyStopAuthenticated } from "@gajae-code/ai/agent-runtime";
+import { type AssistantMessage, type ProviderDiagnostic, sanitizeProviderDiagnostic } from "@gajae-code/ai/core";
 import { isLocalDispatchRefusalMessage, markLocalDispatchRefusalError } from "@gajae-code/ai/utils/provider-dispatch";
 
 export class CompactionCancelledError extends Error {

@@ -19,7 +19,7 @@ import {
 	type ProviderSessionState,
 	type SimpleStreamOptions,
 	type Usage,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/core";
 import { assertEndpointConfiguration, type EndpointConfiguration, logger, prompt } from "@gajae-code/utils";
 import { normalizeMessagesForProvider, normalizeTools } from "../agent-loop";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";

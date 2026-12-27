@@ -47,6 +47,25 @@ import {
 } from "../model-thinking";
 import { calculateCost } from "../models";
 import { readProviderDiagnostic } from "../provider-diagnostic";
+import {
+	ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS,
+	isAnthropicInvalidRequestStatus,
+	isAnthropicThinkingSignatureInvalidError,
+} from "../utils/anthropic-compaction-helpers";
+
+import {
+	ANTHROPIC_PROVIDER_SESSION_STATE_KEY,
+	clearAnthropicFastModeFallback,
+	normalizeAnthropicBaseUrl,
+} from "../utils/provider-session-helpers";
+
+export {
+	ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS,
+	clearAnthropicFastModeFallback,
+	isAnthropicThinkingSignatureInvalidError,
+	normalizeAnthropicBaseUrl,
+};
+
 import { isUsageLimitError } from "../rate-limit-utils";
 import { getEnvApiKey, OUTPUT_FALLBACK_BUFFER } from "../stream";
 import type {
@@ -167,20 +186,6 @@ export type AnthropicHeaderOptions = {
 	 */
 	zcodeSourceHeaders?: boolean;
 };
-
-export function normalizeAnthropicBaseUrl(baseUrl?: string): string | undefined {
-	const trimmed = baseUrl?.trim();
-	if (!trimmed) {
-		return undefined;
-	}
-	// Normalize the path only: a slash or `/v1` inside a signed query is data.
-	const suffixStart = trimmed.search(/[?#]/);
-	const path = suffixStart === -1 ? trimmed : trimmed.slice(0, suffixStart);
-	const suffix = suffixStart === -1 ? "" : trimmed.slice(suffixStart);
-	const withoutTrailingSlashes = path.replace(/\/+$/, "");
-	const origin = withoutTrailingSlashes.endsWith("/v1") ? withoutTrailingSlashes.slice(0, -3) : withoutTrailingSlashes;
-	return `${origin}${suffix}`;
-}
 
 /**
  * Splits a normalized base URL into the query-free base handed to the SDK and the raw
@@ -443,8 +448,6 @@ type AnthropicSamplingParams = MessageCreateParamsStreaming & {
 const ANTHROPIC_STOP_SEQUENCES_MAX = 4;
 let warnedStopSequencesTrim = false;
 
-const ANTHROPIC_PROVIDER_SESSION_STATE_KEY = "anthropic-messages";
-
 /**
  * Scope of a classified replayed-thinking repair currently applied to this
  * session: `latest` drops native thinking from the newest assistant turn, `all`
@@ -553,23 +556,6 @@ function getAnthropicProviderSessionState(
 	return created;
 }
 
-/**
- * Clears the in-session "server rejected fast mode" sticky flag. Call when the
- * caller is explicitly re-arming `serviceTier: "priority"` (e.g. user toggled
- * `/fast on` after a previous turn auto-disabled it) so the next request
- * actually carries `speed: "fast"` again. No-op when the map or state entry
- * hasn't been materialized yet.
- */
-export function clearAnthropicFastModeFallback(
-	providerSessionState: Map<string, ProviderSessionState> | undefined,
-): void {
-	if (!providerSessionState) return;
-	const state = providerSessionState.get(ANTHROPIC_PROVIDER_SESSION_STATE_KEY) as
-		| AnthropicProviderSessionState
-		| undefined;
-	if (state) state.fastModeDisabled = false;
-}
-
 function isAnthropicStrictGrammarTooLargeError(error: unknown): boolean {
 	if (extractHttpStatusFromError(error) !== 400) return false;
 	const message = error instanceof Error ? error.message : String(error);
@@ -602,18 +588,6 @@ export function isAnthropicFastModeUnsupportedError(error: unknown): boolean {
 	return false;
 }
 
-/**
- * Proxies (e.g. CLIProxyAPI) can deliver Anthropic's 400 body as an in-stream
- * SSE `error` event on an HTTP 200 response; the thrown error then carries no
- * HTTP status at all (issue #3900). Accept both the direct 400 and the
- * statusless SSE shape — the strict `invalid_request_error` message checks in
- * each matcher keep the statusless branch from claiming unrelated failures.
- */
-function isAnthropicInvalidRequestStatus(error: unknown): boolean {
-	const status = extractHttpStatusFromError(error);
-	return status === 400 || status === undefined;
-}
-
 export function isAnthropicThinkingBlockMutationError(error: unknown): boolean {
 	if (!isAnthropicInvalidRequestStatus(error)) return false;
 	const message = error instanceof Error ? error.message : String(error);
@@ -622,23 +596,6 @@ export function isAnthropicThinkingBlockMutationError(error: unknown): boolean {
 		/thinking|redacted_thinking/i.test(message) &&
 		/latest assistant message/i.test(message) &&
 		/cannot be modified/i.test(message)
-	);
-}
-
-/**
- * 400 shape where a replayed `thinking`/`redacted_thinking` block fails signature
- * validation, e.g. `messages.5.content.24: Invalid \`signature\` in \`thinking\` block`.
- * Unlike the latest-assistant mutation error above, the cited block can sit anywhere
- * in the replayed history, so recovery must repair every assistant message rather
- * than only the latest one.
- */
-export function isAnthropicThinkingSignatureInvalidError(error: unknown): boolean {
-	if (!isAnthropicInvalidRequestStatus(error)) return false;
-	const message = error instanceof Error ? error.message : String(error);
-	return (
-		/invalid_request_error/i.test(message) &&
-		/thinking|redacted_thinking/i.test(message) &&
-		/invalid\s+`?signature`?/i.test(message)
 	);
 }
 
@@ -1292,7 +1249,7 @@ export interface AnthropicCompactionRequest {
 	instructions?: string;
 }
 
-export const ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS = 16_384;
+/** Maximum character length for Anthropic server-side compaction instructions (re-exported from utils/anthropic-compaction-helpers). */
 
 export type AnthropicEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type AnthropicThinkingDisplay = "summarized" | "omitted";

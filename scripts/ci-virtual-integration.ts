@@ -31,6 +31,12 @@ export interface AuthorityBase {
 	readonly baseConclusion: string;
 }
 
+export const GREEN_DEV_RUNS_PER_PAGE = 100;
+// GitHub caps filtered Actions run searches (branch/event/status/...) at 1,000
+// results, so pages beyond this limit cannot yield evidence.
+export const GREEN_DEV_RUNS_SEARCH_LIMIT = 1000;
+const GREEN_DEV_RUNS_MAX_PAGES = Math.ceil(GREEN_DEV_RUNS_SEARCH_LIMIT / GREEN_DEV_RUNS_PER_PAGE);
+
 export interface VirtualIntegrationEvidence {
 	readonly schemaVersion: 1;
 	readonly subject: "ci-virtual-integration";
@@ -74,6 +80,33 @@ function requiredEnv(name: string): string {
 	if (!value) throw virtualIntegrationError(`missing ${name}`);
 	return value;
 }
+
+function firstReachableGreenRun(
+	greenRuns: readonly GreenDevRun[],
+	ancestorsOfHead: ReadonlySet<string>,
+): GreenDevRun | undefined {
+	for (const run of greenRuns) {
+		if (
+			run?.conclusion === "success" &&
+			typeof run.headSha === "string" &&
+			SOURCE_SHA.test(run.headSha) &&
+			Number.isInteger(run.databaseId) &&
+			ancestorsOfHead.has(run.headSha)
+		) {
+			return run;
+		}
+	}
+	return undefined;
+}
+
+function authorityBaseFromRun(run: GreenDevRun): AuthorityBase {
+	return {
+		baseSha: run.headSha,
+		baseRunId: String(run.databaseId),
+		baseConclusion: run.conclusion,
+	};
+}
+
 /**
  * Select the authoritative terminal-green dev push to use as the virtual-merge
  * base. The candidate head is integrated against the newest reachable green
@@ -87,20 +120,27 @@ function requiredEnv(name: string): string {
  */
 export function selectAuthorityBase(greenRuns: readonly GreenDevRun[], ancestorsOfHead: ReadonlySet<string>): AuthorityBase {
 	if (!Array.isArray(greenRuns)) throw virtualIntegrationError("green run list unavailable");
-	for (const run of greenRuns) {
-		if (
-			run?.conclusion === "success" &&
-			typeof run.headSha === "string" &&
-			SOURCE_SHA.test(run.headSha) &&
-			Number.isInteger(run.databaseId) &&
-			ancestorsOfHead.has(run.headSha)
-		) {
-			return {
-				baseSha: run.headSha,
-				baseRunId: String(run.databaseId),
-				baseConclusion: run.conclusion,
-			};
-		}
+	const run = firstReachableGreenRun(greenRuns, ancestorsOfHead);
+	if (!run) throw virtualIntegrationError("no reachable terminal-green dev push for the candidate head");
+	return authorityBaseFromRun(run);
+}
+
+/**
+ * Page through newest-first filtered dev run pages until a reachable terminal
+ * green push appears. The first page is enough on the normal path; later pages
+ * are requested only when no candidate has been found yet. A short or empty
+ * page ends the search, and the filtered Actions search limit bounds the
+ * maximum number of pages that can supply evidence.
+ */
+export async function selectAuthorityBasePaged(
+	fetchPage: (page: number) => Promise<unknown>,
+	ancestorsOfHead: ReadonlySet<string>,
+): Promise<AuthorityBase> {
+	for (let page = 1; page <= GREEN_DEV_RUNS_MAX_PAGES; page++) {
+		const runs = parseGreenDevRuns(await fetchPage(page));
+		const run = firstReachableGreenRun(runs, ancestorsOfHead);
+		if (run) return authorityBaseFromRun(run);
+		if (runs.length < GREEN_DEV_RUNS_PER_PAGE) break;
 	}
 	throw virtualIntegrationError("no reachable terminal-green dev push for the candidate head");
 }
@@ -366,23 +406,10 @@ export async function runCanaries(options: {
 async function selectAuthorityBaseFromEnv(): Promise<AuthorityBase> {
 	const headSha = requiredEnv("CI_VI_HEAD_SHA");
 	const repository = requiredEnv("GITHUB_REPOSITORY");
-	// Fetch full history so ancestor checks resolve for any candidate base.
-	const listResult = await $`gh api --method GET ${`repos/${repository}/actions/workflows/dev-ci.yml/runs?branch=dev&event=push&status=success&per_page=100`}`
-		.cwd(repoRoot)
-		.quiet()
-		.nothrow();
-	if (listResult.exitCode !== 0) throw virtualIntegrationError("green dev run list unavailable");
-	let greenRuns: unknown;
-	try {
-		greenRuns = JSON.parse(listResult.stdout.toString());
-	} catch {
-		throw virtualIntegrationError("green dev run list malformed");
-	}
-	const typedGreenRuns = parseGreenDevRuns(greenRuns);
-	// Build the ancestor set of the candidate head once, then let the pure
-	// selector choose the newest reachable green dev push. rev-list is exact
-	// and bounded by the commit graph, so an unrelated green SHA can never be
-	// selected as a base for history it is not part of.
+	// Build the ancestor set of the candidate head once, then let the selector
+	// choose the newest reachable green dev push. rev-list is exact and bounded
+	// by the commit graph, so an unrelated green SHA can never be selected as a
+	// base for history it is not part of.
 	const revListResult = await $`git rev-list ${headSha}`.cwd(repoRoot).quiet().nothrow();
 	if (revListResult.exitCode !== 0) throw virtualIntegrationError("ancestor set unavailable");
 	const ancestorsOfHead = new Set(
@@ -392,7 +419,16 @@ async function selectAuthorityBaseFromEnv(): Promise<AuthorityBase> {
 			.map(sha => sha.trim())
 			.filter(Boolean),
 	);
-	const authority = selectAuthorityBase(typedGreenRuns, ancestorsOfHead);
+	const authority = await selectAuthorityBasePaged(async page => {
+		const url = `repos/${repository}/actions/workflows/dev-ci.yml/runs?branch=dev&event=push&status=success&per_page=${GREEN_DEV_RUNS_PER_PAGE}&page=${page}`;
+		const listResult = await $`gh api --method GET ${url}`.cwd(repoRoot).quiet().nothrow();
+		if (listResult.exitCode !== 0) throw virtualIntegrationError("green dev run list unavailable");
+		try {
+			return JSON.parse(listResult.stdout.toString());
+		} catch {
+			throw virtualIntegrationError("green dev run list malformed");
+		}
+	}, ancestorsOfHead);
 	console.log(`authority_base_sha=${authority.baseSha}`);
 	console.log(`authority_base_run_id=${authority.baseRunId}`);
 	console.log(`authority_base_conclusion=${authority.baseConclusion}`);
