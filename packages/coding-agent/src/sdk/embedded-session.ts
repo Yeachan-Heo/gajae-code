@@ -18,10 +18,7 @@ import { createSdkPreferenceControls } from "./preference-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
 
 export interface EmbeddedAgentSessionOptions
-	extends Omit<
-		CreateAgentSessionOptions,
-		"sessionManager" | "settings" | "modelRegistry" | "agentRegistry" | "embeddedModelSelectors"
-	> {
+	extends Omit<CreateAgentSessionOptions, "sessionManager" | "settings" | "modelRegistry" | "embeddedModelSelectors"> {
 	cwd: string;
 	agentDir: string;
 	/** `{ manager }` hands over an already open/claimed manager: the factory adopts its cwd, path, destination and claim, and owns closing it. */
@@ -30,6 +27,8 @@ export interface EmbeddedAgentSessionOptions
 		| { managed: true; file?: string }
 		| { persist: false }
 		| { manager: CreateAgentSessionResult["session"]["sessionManager"] };
+	/** Share IRC only across trusted roots with distinct agent IDs. Omit for an isolated registry per root. */
+	agentRegistry?: AgentRegistry;
 	/** Trusted factory injection for embedding integration tests. */
 	createSession?: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>;
 	/**
@@ -303,7 +302,7 @@ export async function createEmbeddedAgentSession(
 			...sessionOptions,
 			settings,
 			...(registry ? { modelRegistry: registry, embeddedModelSelectors } : {}),
-			agentRegistry: new AgentRegistry(),
+			agentRegistry: sessionOptions.agentRegistry ?? new AgentRegistry(),
 			sessionManager: manager,
 		};
 		// The factory reads the surface from the options object it is given.

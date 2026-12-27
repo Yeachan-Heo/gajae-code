@@ -8,6 +8,7 @@ import { getTerminalSessionsDir, resetAgentDirFromEnvironment, setAgentDir } fro
 import { YAML } from "bun";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
+import { AgentRegistry } from "../src/registry/agent-registry";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -42,6 +43,44 @@ async function workspace() {
 	await Promise.all([agentDir, cwd].map(directory => fs.mkdir(directory, { recursive: true })));
 	return { root, agentDir, cwd };
 }
+
+test("trusted embedded roots can share IRC without taking ownership of the registry", async () => {
+	const { cwd, agentDir, root } = await workspace();
+	const registry = new AgentRegistry();
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	const open = async (agentId: string, agentRegistry?: AgentRegistry) => {
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			agentId,
+			agentRegistry,
+			authStorage,
+			storage: { persist: false },
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		cleanups.push(async () => {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		});
+		return embedded;
+	};
+	const first = await open("root-one", registry);
+	const second = await open("root-two", registry);
+	await open("isolated");
+	expect(registry.listVisibleTo("root-one").map(ref => ref.id)).toEqual(["root-two"]);
+	expect(registry.get("root-two")?.session).toBe(second.session);
+	expect(AgentRegistry.global().get("isolated")).toBeUndefined();
+	await first.session.dispose();
+	await first.releaseResources();
+	expect(registry.get("root-one")).toBeUndefined();
+	expect(registry.get("root-two")?.session).toBe(second.session);
+});
 
 function stubManager(options: {
 	cwd: string;
@@ -1103,13 +1142,11 @@ test("settings-load failure closes an already-open supplied manager and keeps cl
 	expect(closeCalls()).toBe(2);
 });
 
-async function embeddedAccountWorkspace() {
+async function embeddedAccountWorkspace(explicitPatternOnly = false) {
+	const modelRoles = explicitPatternOnly ? {} : { default: "google/cold-model" };
 	const { root, agentDir, cwd } = await workspace();
 	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
-	await Bun.write(
-		path.join(cwd, ".gjc", "settings.json"),
-		JSON.stringify({ modelRoles: { default: "google/cold-model" } }),
-	);
+	await Bun.write(path.join(cwd, ".gjc", "settings.json"), JSON.stringify({ modelRoles }));
 	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
 	cleanups.push(async () => authStorage.close());
 	await authStorage.set(
@@ -1129,17 +1166,107 @@ async function embeddedAccountWorkspace() {
 	authStorage.setRuntimeCredentialSelector("google", { kind: "id", value: String(runtime.id) });
 	const scope = "embedded-credential-scope";
 	const rows: Array<number | undefined> = [];
-	const discovery = vi
-		.spyOn(ModelRegistry.prototype, "refreshProvider")
-		.mockImplementation(async (provider, _, id) => {
-			rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
+	const refreshProvider = ModelRegistry.prototype.refreshProvider;
+	const discovery = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockImplementation(async function (
+		this: ModelRegistry,
+		provider,
+		strategy,
+		id,
+	) {
+		if (strategy === "offline") return refreshProvider.call(this, provider, strategy, id);
+		rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
+		if (!explicitPatternOnly || provider !== "google") return;
+		this.registerProvider(provider, {
+			baseUrl: "https://google.example.test/v1beta",
+			api: "google-generative-ai",
+			apiKey: "fixture-key",
+			models: [
+				{
+					id: "cold-model",
+					name: "Cold model",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 128000,
+					maxTokens: 8192,
+				},
+			],
 		});
+	});
 	cleanups.push(async () => discovery.mockRestore());
 	return { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery };
 }
 
+for (const [modelPattern, pin] of [
+	["google/cold-model", true],
+	["cold-model", true],
+	["google/cold-model", false],
+] as const) {
+	test(`embedded discovery resolves explicit ${modelPattern} without a configured role (pin: ${pin})`, async () => {
+		const { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery } =
+			await embeddedAccountWorkspace(true);
+		const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { persist: false },
+			authStorage,
+			credentialSessionId: scope,
+			modelPattern,
+			credentialSelector: pin
+				? { provider: "google", selector: { kind: "id", value: String(pinned.id) }, raw: `google/id:${pinned.id}` }
+				: undefined,
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		try {
+			expect(embedded.session.model).toMatchObject({ provider: "google", id: "cold-model" });
+			expect(discovery.mock.calls).toEqual([
+				["google", "offline", scope],
+				["google", "online-if-uncached", scope],
+			]);
+			expect(rows).toEqual([pin ? pinned.id : runtime.id]);
+			expect(key.mock.calls.map(([provider]) => provider)).not.toContain("anthropic");
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	});
+}
+
+async function configureUnrelatedOAuthProvider(agentDir: string, authStorage: AuthStorage) {
+	await authStorage.set("anthropic", [
+		{ type: "oauth", access: "other-token", refresh: "other-refresh", expires: Date.now() + 1000 },
+	]);
+	await Bun.write(
+		path.join(agentDir, "models.yml"),
+		JSON.stringify({
+			providers: {
+				anthropic: {
+					baseUrl: "https://anthropic.example.test/v1",
+					api: "anthropic-messages",
+					discovery: { type: "openai-models-list" },
+				},
+			},
+		}),
+	);
+	// Stop before token exchange while observing even offline discovery preflight.
+	const getApiKey = authStorage.getApiKey.bind(authStorage);
+	const key = vi.spyOn(authStorage, "getApiKey").mockImplementation(async (provider, ...args) => {
+		if (provider === "anthropic") return undefined;
+		return getApiKey(provider, ...args);
+	});
+	cleanups.push(async () => key.mockRestore());
+	return key;
+}
+
 test("embedded discovery uses only the explicit account and releases its scope even when selection fails", async () => {
 	const { cwd, agentDir, authStorage, runtime, pinned, scope, rows, discovery } = await embeddedAccountWorkspace();
+	const key = await configureUnrelatedOAuthProvider(agentDir, authStorage);
 	const open = (id: number, credentialSessionId = scope) =>
 		createEmbeddedAgentSession({
 			cwd,
@@ -1178,6 +1305,7 @@ test("embedded discovery uses only the explicit account and releases its scope e
 		expect(discovery).toHaveBeenCalledWith("google", "online-if-uncached", scope);
 		expect(rows).toEqual([pinned.id]);
 		expect(authStorage.getSelectedOAuthCredentialRowId("google", "transport")).toBe(runtime.id);
+		expect(key.mock.calls.map(([provider]) => provider)).not.toContain("anthropic");
 	} finally {
 		await embedded.session.dispose();
 		await embedded.releaseResources();

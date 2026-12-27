@@ -2765,13 +2765,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (options.credentialSelector && pinProvider)
 			applyCredentialSelector(credentialSessionId, pinProvider, options.credentialSelector.selector);
 		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
-			await modelRegistry.refresh("offline", credentialSessionId);
-			// Do not ask another provider to interpret an unresolved explicit selector.
-			const selectors = options.credentialSelector
-				? options.embeddedModelSelectors.filter(
-						selector => parseModelString(selector)?.provider.toLowerCase() === pinProvider?.toLowerCase(),
-					)
-				: options.embeddedModelSelectors;
+			// Even offline discovery can rotate OAuth tokens. Narrow the preflight itself,
+			// not just the later online discovery, to the explicit target or account.
+			const target = pinProvider ?? startupModelReference?.provider;
+			if (target) await modelRegistry.refreshProvider(target, "offline", credentialSessionId);
+			else await modelRegistry.refresh("offline", credentialSessionId);
+			// An explicit OAuth pattern is resolved by the pinned-account path below.
+			// A literal selector must pass stored-cache admission, not trigger a fetch.
+			const selectors = options.modelPattern
+				? options.credentialSelector
+					? []
+					: [options.modelPattern]
+				: target
+					? options.embeddedModelSelectors.filter(
+							selector => parseModelString(selector)?.provider.toLowerCase() === target.toLowerCase(),
+						)
+					: options.embeddedModelSelectors;
 			try {
 				await refreshMissingQualifiedModelProviders(selectors, modelRegistry, credentialSessionId);
 			} catch {
@@ -2798,7 +2807,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (
 			startupPinSelectsOAuth &&
 			startupPinTarget &&
-			startupRegistryMutationAuthorized &&
+			(startupRegistryMutationAuthorized || options.embeddedModelSelectors !== undefined) &&
 			!modelRegistry.find(startupPinTarget.provider, startupPinTarget.modelId, credentialSessionId)
 		) {
 			// The CLI skips its unscoped startup discovery under --credential so another
