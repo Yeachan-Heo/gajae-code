@@ -2049,6 +2049,59 @@ const MANAGED_PRE_WRITE_REFUSAL_MESSAGES = new Set([
 ]);
 
 /**
+ * Native exact-replacement failure codes returned before the destination namespace is mutated.
+ * Mirrors the pre-mutation results in `crates/pi-natives/src/path_identity.rs` (`exact_replace_path`
+ * and its exact-retained security checks). Any failure after the exchange/rename carries a
+ * detached or retained path, and those paths are checked separately. Unknown codes stay uncertain.
+ */
+const MANAGED_PRE_MUTATION_REPLACEMENT_CODES = new Set([
+	"invalid_request",
+	"parent_mismatch",
+	"identity_mismatch",
+	"not_found",
+	"not_directory",
+	"not_regular_file",
+	"reparse_point",
+	"hard_link_unsupported",
+	"quarantine_collision",
+	"already_exists",
+	"atomic_unavailable",
+	"cross_device",
+	"interrupted",
+	"permission_denied",
+	"access_denied",
+	"lock_failed",
+	"destination_busy",
+	"sharing_violation",
+	"unsupported_platform",
+	"owner_mismatch",
+	"mode_mismatch",
+	"shared_writable",
+	"acl_present",
+	"acl_denied",
+	"acl_io_error",
+	"acl_malformed",
+	"acl_unavailable",
+	"acl_verify_failed",
+	"acl_unknown",
+]);
+
+/** A replacement failure whose native result proves no destination mutation was published. */
+function isPreMutationReplacementRefusal(error: ManagedReplaceError): boolean {
+	if (error.stage !== "replacement") return false;
+	if (
+		error.detachedPath !== undefined ||
+		error.retainedSuccessorPath !== undefined ||
+		error.retainedPlaceholderPath !== undefined ||
+		error.retainedUnknownPath !== undefined
+	)
+		return false;
+	// The native contract records windowsErrorCode only for pre-mutation failures.
+	if (error.windowsErrorCode !== undefined) return true;
+	return MANAGED_PRE_MUTATION_REPLACEMENT_CODES.has(error.code);
+}
+
+/**
  * The managed store's cross-process identity fence refused this write before writing it: another
  * writer changed the transcript. The message is its only channel, and only a raw (unwrapped)
  * refusal counts: a {@link ManagedCommittedMutationError} means the write may have landed (on
@@ -2059,7 +2112,11 @@ const MANAGED_PRE_WRITE_REFUSAL_MESSAGES = new Set([
 function isPreWriteIdentityRefusal(error: unknown): boolean {
 	if (error instanceof ManagedAppendIdentityMismatchError) return true;
 	if (error instanceof ManagedCommittedMutationError) return false;
-	if (error instanceof ManagedReplaceError && error.stage !== "replacement") return false;
+	if (error instanceof ManagedReplaceError) {
+		// A busy refusal is retryable and handled separately; it is still pre-mutation.
+		if (error.stage !== "replacement" || isTranscriptBusy(error)) return false;
+		return isPreMutationReplacementRefusal(error);
+	}
 	return error instanceof Error && MANAGED_PRE_WRITE_REFUSAL_MESSAGES.has(error.message);
 }
 
@@ -8992,7 +9049,8 @@ export class SessionManager {
 	#persistWriter: NdjsonFileWriter | undefined;
 	#persistWriterPath: string | undefined;
 	#persistChain: Promise<void> = Promise.resolve();
-	#persistFailure: { error: Error; handedOff: boolean } | undefined;
+	/** First latched persistence error, or an uncertainty-only record when no error latched. */
+	#persistFailure: { error: Error | undefined; handedOff: boolean } | undefined;
 	get #persistError(): Error | undefined {
 		return this.#persistFailure?.error;
 	}
@@ -14492,9 +14550,10 @@ export class SessionManager {
 		return this.#persistError;
 	}
 
-	/** @internal Whether the first latched failure could follow a transcript mutation. */
+	/** @internal Whether a transcript write may have taken effect and has not been repaired. */
 	hasUncertainTranscriptWrite(): boolean {
-		return this.#persistFailure?.handedOff === true && this.getLatchedPersistenceFailure() !== undefined;
+		if (!this.persist || !this.#sessionFile) return false;
+		return this.#persistFailure?.handedOff === true;
 	}
 
 	/** Ownership loss remains observable even when an agent event listener aborts the turn. */
@@ -14611,6 +14670,26 @@ export class SessionManager {
 		// baseline; keep the stat fence and let the next repair hash the current own bytes.
 		this.#rememberPlainTranscriptStat(sessionFile, stat);
 	}
+	#latchPersistFailure(error: Error, handedOff: boolean): void {
+		const existing = this.#persistFailure;
+		if (!existing) {
+			this.#persistFailure = { error, handedOff };
+			return;
+		}
+		this.#persistFailure = { error: existing.error ?? error, handedOff: existing.handedOff || handedOff };
+	}
+	/** Record that a storage handoff may have reached the transcript without latching an error. */
+	#noteUncertainTranscriptWrite(): void {
+		const existing = this.#persistFailure;
+		if (!existing) this.#persistFailure = { error: undefined, handedOff: true };
+		else if (!existing.handedOff) this.#persistFailure = { error: existing.error, handedOff: true };
+	}
+	/** A successful full rewrite replaced the transcript from resident entries; clear repair uncertainty. */
+	#clearRepairedTranscriptWriteUncertainty(): void {
+		const existing = this.#persistFailure;
+		if (existing?.handedOff !== true) return;
+		this.#persistFailure = existing.error === undefined ? undefined : { error: existing.error, handedOff: false };
+	}
 	#recordPersistError(err: unknown, handedOff = true): Error {
 		const normalized = toError(err);
 		// Enforce's write gate refused the write before it wrote anything: not a persistence failure,
@@ -14626,7 +14705,7 @@ export class SessionManager {
 				this.#sessionFile ?? "",
 				"identity_unavailable",
 			);
-			this.#persistFailure ??= { error: unavailable, handedOff };
+			this.#latchPersistFailure(unavailable, handedOff);
 			if (!this.#persistErrorReported) {
 				this.#persistErrorReported = true;
 				logger.error("Session persistence error.", {
@@ -14644,6 +14723,7 @@ export class SessionManager {
 		if (isDiskFull(normalized)) {
 			this.#needsFullRewriteOnNextPersist = true;
 			this.#flushed = false;
+			if (handedOff) this.#noteUncertainTranscriptWrite();
 			// The bytes a cut-short managed append left are this process's own: expect the file as
 			// it left it, so the repair rewrite is not refused as another writer's change.
 			const leftBehind = diskFullAppendIdentity(normalized);
@@ -14734,7 +14814,7 @@ export class SessionManager {
 			this.#flushed = false;
 			return normalized;
 		}
-		this.#persistFailure ??= { error: normalized, handedOff };
+		this.#latchPersistFailure(normalized, handedOff);
 		if (!this.#persistErrorReported) {
 			this.#persistErrorReported = true;
 			logger.error("Session persistence error.", {
@@ -14890,7 +14970,7 @@ export class SessionManager {
 					this.#closeRetryOriginError = closeError;
 					// Record the error immediately so the identity check in close() will pass
 					// when the retry succeeds, even if toError() is called again later.
-					this.#persistFailure ??= { error: closeError, handedOff: true };
+					this.#latchPersistFailure(closeError, true);
 				}
 				throw error;
 			}
@@ -18864,6 +18944,7 @@ export class SessionManager {
 					// commands here — a second copy of the advice is how `gjc export`
 					// came back (#5732).
 					if (err instanceof Error && err.message === "content_too_large") {
+						if (write) write.handedOff = false;
 						throw new SessionNearLimitRewriteError({
 							transcriptBytes: bytes.byteLength,
 							capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
@@ -18997,6 +19078,7 @@ export class SessionManager {
 		const written = entries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		const live = this.#fileEntries.find(entry => entry.type === "session") as SessionHeader | undefined;
 		if (written && live) this.#markHeaderCommitted(live, written, HEADER_FIELDS);
+		this.#clearRepairedTranscriptWriteUncertainty();
 	}
 
 	/**
@@ -19487,6 +19569,8 @@ export class SessionManager {
 		this.#needsFullRewriteOnNextPersist = false;
 		this.#diskFullRepairExpected = undefined;
 		this.#plainDiskFullRepairPending = false;
+		if (stage.persistsToExistingFile && !(this.destination.kind === "managed" && stage.boundedCold))
+			this.#clearRepairedTranscriptWriteUncertainty();
 		if (stage.persistsToExistingFile && this.#sessionFile) this.#rememberPlainTranscriptStat(this.#sessionFile);
 		this.#flushed = stage.persistsToExistingFile;
 		this.#ensuredOnDisk = stage.persistsToExistingFile;
@@ -20064,7 +20148,7 @@ export class SessionManager {
 				{ cause: priorError ?? error },
 			);
 			this.#terminalRewriteError = failure;
-			this.#persistFailure = { error: failure, handedOff: false };
+			this.#persistFailure = { error: failure, handedOff: this.#persistFailure?.handedOff === true };
 			const cleanupError = await this.#releaseStrictCloseResources();
 			this.#disposeSnapshotSidecarsBestEffort();
 			const errors = [failure];
@@ -20078,7 +20162,7 @@ export class SessionManager {
 			} else {
 				this.#releasedRewriteFailure = failure;
 			}
-			return { kind: "close_unknown", error: this.#persistFailure.error };
+			return { kind: "close_unknown", error: this.#persistFailure.error ?? failure };
 		}
 		this.#strictWriterSettled = false;
 		return { kind: "close_failed_retryable", error: priorError ?? error };
@@ -22135,21 +22219,25 @@ export class SessionManager {
 				const liveBytesBefore =
 					err instanceof SessionNearLimitRewriteError ? err.transcriptBytes : this.getTranscriptFileBytes();
 				if (err instanceof SessionNearLimitRewriteError) {
-					this.#recordPersistError(err);
+					this.#recordPersistError(err, write.handedOff);
 					throw nearLimit(liveBytesBefore);
 				}
+				// The rejected append never reached the transcript; track the recovery rewrite as
+				// its own write attempt so only a failure after handoff reports uncertainty.
+				write.handedOff = false;
 				try {
-					this.#rewriteFileSync();
+					this.#rewriteFileSync(write);
 				} catch (rewriteError) {
 					// The recovery rewrite itself failed. The appended entry stays in
 					// the resident list (its effect, including any committed source
 					// edit, is not lost), but the receipt is not durable yet: report
 					// the typed near-limit outcome instead of an unclassified abort.
 					if (rewriteError instanceof SessionNearLimitRewriteError) {
-						this.#recordPersistError(rewriteError);
+						this.#recordPersistError(rewriteError, write.handedOff);
 						throw nearLimit(liveBytesBefore);
 					}
-					throw rewriteError;
+					const recorded = this.#recordPersistError(rewriteError, write.handedOff);
+					throw this.#persistError ?? recorded;
 				}
 				if (publishResumeBreadcrumb) writeTerminalBreadcrumb(this.cwd, this.#sessionFile);
 				this.#readOnlyResume = false;

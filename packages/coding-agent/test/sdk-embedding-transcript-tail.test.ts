@@ -5,7 +5,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain, readEmbeddedTranscriptTail } from "../src/sdk/embedding";
 import { STRICT_SESSION_MAX_EMPTY_LINES, STRICT_SESSION_MAX_RECORDS } from "../src/sdk/session-readonly/format";
+import { captureManagedFileNoFollow } from "../src/sdk/session-readonly/inspection";
 import {
+	ManagedAppendIdentityMismatchError,
+	ManagedAppendNoSpaceError,
 	ManagedAppendRepairUnavailableError,
 	ManagedCommittedMutationError,
 	ManagedReplaceError,
@@ -214,6 +217,151 @@ test.each([
 	} finally {
 		spy.mockRestore();
 		await expect(sessionManager.close()).rejects.toBe(sessionManager.getLatchedPersistenceFailure());
+	}
+});
+
+test("reports a disk-full managed append handed to storage as uncertain until a repaired rewrite succeeds", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile()!;
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const append = prototype.appendExpectedIdentitySync;
+	const spy = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw new ManagedCommittedMutationError(
+			"append",
+			new ManagedAppendNoSpaceError(captureManagedFileNoFollow(file).identity),
+		);
+	});
+	try {
+		expect(() => sessionManager.appendMessage(user("second"))).toThrow();
+		expect(sessionManager.getLatchedPersistenceFailure()).toBeUndefined();
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(await Bun.file(file).text()).toContain("second");
+	} finally {
+		spy.mockRestore();
+	}
+	sessionManager.appendMessage(user("after-free"));
+	await sessionManager.flush();
+	expect(sessionManager.getLatchedPersistenceFailure()).toBeUndefined();
+	expect(isEmbeddedWriteUncertain(session)).toBe(false);
+	expect(isEmbeddedAppendRefused(session)).toBe(false);
+	const repaired = await Bun.file(file).text();
+	expect(repaired).toContain("second");
+	expect(repaired).toContain("after-free");
+	await sessionManager.close();
+});
+
+test("keeps publication uncertainty after a preparation failure while a disk-full rewrite is owed", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile()!;
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const append = prototype.appendExpectedIdentitySync;
+	const spy = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		append.apply(this, args);
+		throw new ManagedCommittedMutationError(
+			"append",
+			new ManagedAppendNoSpaceError(captureManagedFileNoFollow(file).identity),
+		);
+	});
+	let latched: unknown;
+	try {
+		expect(() => sessionManager.appendMessage(user("second"))).toThrow();
+		spy.mockRestore();
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(() =>
+			sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "call",
+				toolName: "example",
+				content: [],
+				details: { count: 1n },
+				isError: false,
+				timestamp: 2,
+			}),
+		).toThrow(/BigInt/i);
+		latched = sessionManager.getLatchedPersistenceFailure();
+		expect(latched).toBeInstanceOf(TypeError);
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+		expect(await Bun.file(file).text()).toContain("second");
+	} finally {
+		spy.mockRestore();
+		if (latched === undefined) await sessionManager.close().catch(() => {});
+	}
+	await expect(sessionManager.close()).rejects.toBe(latched);
+});
+
+test("treats a pre-mutation acl_present replacement refusal as definite", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile()!;
+	const before = await Bun.file(file).text();
+	const spy = vi
+		.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+		.mockImplementationOnce(() => {
+			throw new ManagedReplaceError({ ok: false, code: "acl_present" }, "receipt", "replacement");
+		});
+	let latched: unknown;
+	try {
+		await expect(sessionManager.rewriteEntries()).rejects.toThrow("managed_append_identity_mismatch");
+		latched = sessionManager.getLatchedPersistenceFailure();
+		expect(latched).toBeInstanceOf(ManagedAppendIdentityMismatchError);
+		expect(await Bun.file(file).text()).toBe(before);
+		expect(isEmbeddedWriteUncertain(session)).toBe(false);
+		expect(isEmbeddedAppendRefused(session)).toBe(true);
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(latched);
+	}
+});
+
+test("keeps a post-publication replacement conflict uncertain despite its pre-mutation code name", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	const session = { sessionManager };
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile()!;
+	const failure = new ManagedReplaceError(
+		{ ok: false, code: "identity_mismatch", retainedSuccessorPath: file },
+		"receipt",
+		"replacement",
+	);
+	const spy = vi
+		.spyOn(ManagedSessionDescendantStore.prototype, "replaceExpectedIdentitySync")
+		.mockImplementationOnce(() => {
+			throw failure;
+		});
+	try {
+		await expect(sessionManager.rewriteEntries()).rejects.toBe(failure);
+		expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
+		expect(isEmbeddedWriteUncertain(session)).toBe(true);
+		expect(isEmbeddedAppendRefused(session)).toBe(false);
+	} finally {
+		spy.mockRestore();
+		await expect(sessionManager.close()).rejects.toBe(failure);
 	}
 });
 

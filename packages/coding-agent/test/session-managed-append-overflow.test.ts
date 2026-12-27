@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain } from "../src/sdk/embedding";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import {
@@ -593,5 +594,61 @@ describe("SessionManager managed append overflow recovery", () => {
 		await resumed.flush();
 		expect(await Bun.file(file).text()).toContain("resident only");
 		await resumed.close();
+	});
+
+	it.each([
+		"replacement error after publish",
+		"peer append after publish",
+	] as const)("records uncertainty when the near-limit recovery rewrite fails after %s", async failureKind => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		const agentDir = path.join(root, "agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+		const manager = SessionManager.create(cwd, destination);
+		const session = { sessionManager: manager };
+		try {
+			manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected managed session file");
+			const prototype = ManagedSessionDescendantStore.prototype;
+			const replace = prototype.replaceExpectedIdentitySync;
+			const appendSpy = vi.spyOn(prototype, "appendExpectedSync").mockImplementationOnce(() => {
+				throw new Error("content_too_large");
+			});
+			const replaceSpy = vi.spyOn(prototype, "replaceExpectedIdentitySync").mockImplementationOnce(function (
+				this: ManagedSessionDescendantStore,
+				...args
+			) {
+				replace.apply(this, args);
+				if (failureKind === "peer append after publish") {
+					fs.appendFileSync(
+						sessionFile,
+						`${JSON.stringify({ type: "custom", id: "foreign", parentId: null, timestamp: "0", customType: "peer" })}\n`,
+					);
+					return;
+				}
+				throw new Error("EIO after publish");
+			});
+			let latched: unknown;
+			try {
+				expect(() => manager.appendMessage({ role: "user", content: "second", timestamp: 2 })).toThrow();
+				latched = manager.getLatchedPersistenceFailure();
+				expect(latched).toBeInstanceOf(Error);
+				expect(isEmbeddedWriteUncertain(session)).toBe(true);
+				expect(isEmbeddedAppendRefused(session)).toBe(false);
+				expect(await Bun.file(sessionFile).text()).toContain("second");
+			} finally {
+				appendSpy.mockRestore();
+				replaceSpy.mockRestore();
+			}
+			await expect(manager.close()).rejects.toBe(latched);
+		} catch (error) {
+			await manager.close().catch(() => {});
+			throw error;
+		}
 	});
 });
