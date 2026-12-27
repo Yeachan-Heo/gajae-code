@@ -1961,7 +1961,7 @@ export class AuthStorage {
 	#configValueResolver: (config: string, cacheScope?: string, provider?: string) => Promise<string | undefined>;
 	#resolvedStoredApiKeyValues: Map<string, Map<string, { fingerprint: string; usable: boolean }>> = new Map();
 	/** Recent values resolved from stored API-key references, bounded by MAX_RESOLVED_STORED_API_KEY_SECRETS. */
-	#resolvedStoredApiKeySecrets = new Map<string, { storageProvider: string; secret: string }>();
+	#resolvedStoredApiKeySecrets = new Map<string, { storageProvider: string; reference: string; secret: string }>();
 	#storedApiKeyResolutionInFlight: Map<string, Map<string, Promise<string | undefined>>> = new Map();
 	#refreshOAuthCredentialOverride?: AuthStorageOptions["refreshOAuthCredential"];
 	#fetchUsageReportsOverride?: AuthStorageOptions["fetchUsageReports"];
@@ -3668,7 +3668,7 @@ export class AuthStorage {
 			this.#rememberRotatedAccessTokens(storageProvider, current, credentials);
 		} else {
 			this.#forgetRotatedAccessTokens(storageProvider);
-			this.#forgetResolvedStoredApiKeySecrets(storageProvider);
+			this.#pruneResolvedStoredApiKeySecrets(storageProvider, credentials);
 			this.#resolvedStoredApiKeyValues.delete(provider);
 			this.#storedApiKeyResolutionInFlight.delete(provider);
 		}
@@ -3715,7 +3715,7 @@ export class AuthStorage {
 			if (!secret || secret === REMOTE_REFRESH_SENTINEL) continue;
 			const cacheKey = `${storageProvider}\u0000${reference}\u0000${secret}`;
 			this.#resolvedStoredApiKeySecrets.delete(cacheKey);
-			this.#resolvedStoredApiKeySecrets.set(cacheKey, { storageProvider, secret });
+			this.#resolvedStoredApiKeySecrets.set(cacheKey, { storageProvider, reference, secret });
 		}
 		while (this.#resolvedStoredApiKeySecrets.size > MAX_RESOLVED_STORED_API_KEY_SECRETS) {
 			const oldest = this.#resolvedStoredApiKeySecrets.keys().next().value;
@@ -3724,9 +3724,13 @@ export class AuthStorage {
 		}
 	}
 
-	#forgetResolvedStoredApiKeySecrets(storageProvider: string): void {
+	#pruneResolvedStoredApiKeySecrets(storageProvider: string, credentials: readonly StoredCredential[]): void {
+		// Usability must be recomputed after a store change. Redaction still needs
+		// the values already handed to callers for references that remain active.
 		for (const [cacheKey, entry] of this.#resolvedStoredApiKeySecrets) {
-			if (entry.storageProvider === storageProvider) this.#resolvedStoredApiKeySecrets.delete(cacheKey);
+			if (entry.storageProvider !== storageProvider) continue;
+			if (!credentials.some(({ credential }) => credential.type === "api_key" && credential.key === entry.reference))
+				this.#resolvedStoredApiKeySecrets.delete(cacheKey);
 		}
 	}
 

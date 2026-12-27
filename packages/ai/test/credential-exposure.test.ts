@@ -270,6 +270,30 @@ describe("AuthStorage.collectSecretValues", () => {
 		expect(resolutions).toBe(1);
 	});
 
+	test("retains resolved secrets only while the same stored reference survives sibling changes", async () => {
+		const provider = "github-copilot";
+		const structured = syntheticStructuredKey("preserved-command");
+		const reference = { type: "api_key" as const, key: "!synthetic-preserved" };
+		const sibling = { type: "api_key" as const, key: "synthetic-sibling" };
+		let resolutions = 0;
+		const storage = openStorage({
+			configValueResolver: async config => {
+				resolutions++;
+				return config === reference.key ? structured.raw : undefined;
+			},
+		});
+		await storage.set(provider, reference);
+		expect(await storage.getApiKey(provider)).toBe(structured.raw);
+		for (const rows of [[reference, sibling], [sibling, reference], [reference]]) {
+			await storage.set(provider, rows);
+			expect(storage.collectSecretValues()).toEqual(expect.arrayContaining([structured.raw, structured.token]));
+		}
+		await storage.set(provider, sibling);
+		expect(storage.collectSecretValues()).not.toContain(structured.raw);
+		expect(storage.collectSecretValues()).not.toContain(structured.token);
+		expect(resolutions).toBe(1);
+	});
+
 	test("bounds retained resolved stored-key values", async () => {
 		let index = 0;
 		const storage = openStorage({
