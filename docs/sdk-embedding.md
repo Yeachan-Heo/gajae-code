@@ -130,6 +130,38 @@ cannot be overtaken. A caller that holds an active YAML lease cannot flush that 
 gets `Cannot flush Settings for busy atomic YAML file`; `flush()` resolves after a failed
 background save while `flushOrThrow()` rejects.
 
+### Project-isolated settings scope
+
+`skipProjectSettings: true` is a `SettingsOptions` flag.
+`Settings.loadForScope({ cwd, agentDir, skipProjectSettings: true })` loads the
+global profile (`config.yml`, agent DB initialization and agent-directory legacy
+migrations) but skips project-scope discovery and both the config-root and
+project workflow migrations. `settings.skipsProjectSettings` reports the scope,
+and `snapshot()`, `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` preserve it.
+
+```ts
+const settings = await Settings.loadForScope({
+  cwd,
+  agentDir,
+  skipProjectSettings: true,
+});
+await settings.close();
+```
+
+- Project settings discovery and project workflow migrations are skipped.
+  The selected agent profile is still read and its legacy settings may be migrated.
+- Config-root workflow migration is skipped because its collision check inspects
+  `<cwd>/.gjc/settings.json`; a config-root source that collides with the
+  workspace is left untouched.
+- `skipProjectSettings: true` rejects before opening the agent database or
+  reading either profile when `agentDir` resolves to `<cwd>/.gjc`, the project
+  settings directory. `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` enforce the
+  same boundary for their target `cwd`. The check compares resolved paths
+  without filesystem access. Callers must supply a distinct agent profile:
+  symlinks and case aliases can still point to the same physical files.
+- Omitting `skipProjectSettings` keeps normal project discovery and migration,
+  including when `agentDir` resolves to the project settings directory.
+
 ### Required vs optional inputs
 
 Typically you must provide only what you want to control:
@@ -376,6 +408,8 @@ try {
 - **Continue here** takes a session from a broker-launched host between turns. `resolveSessionOwnership({ surface })` names the caller's surface (or `"exempt"` for a manager that never claims). `checkSessionHandover(error, agentDir, options?)` returns `{ error, target }`: `error` is `undefined` when a wait or recheck finds the session free or held by this process, and `target` is present when the holder is a live broker-launched host the caller can close. `handOverSession(error, agentDir, ownership)` closes a discovered host between turns and then attempts to claim the session for the caller, returning `{ kind: "closed", claim }` or `{ kind: "refused", message }`; a host running a turn refuses with `SESSION_HANDOVER_BUSY_MESSAGE`. `closed` does not prove a host exited: the session may already have been free. `claim` can be absent on fail-open, under `"exempt"` or `off`, or when `observe` or a relaxed live mode permits proceeding despite a conflict or failed check. These modes do not prevent closing a discovered host. If present, the caller keeps `claim` until an open or switch under the same ownership takes its own claim, and releases it with `claim?.release()` in a `finally` on success, failure or cancellation.
 - Under `enforce`, a claim that cannot lock (Windows, a filesystem without locks, a stalled lock) fails open and raises one notice per process (once per install on an unsupported platform such as Windows). Without a registered sink it goes to stderr, so an embedding whose stderr nobody reads registers `setSessionOwnershipNoticeSink(message => …)` before its first session opens and shows the message itself; `observe` and `off` stay quiet. The sink is best-effort and non-blocking: the notice is delivered once without waiting for the sink, and a synchronous exception or a returned promise rejection is neither propagated nor logged, so existing `void` callbacks (including `async` functions) remain compatible. A session's own notices (a turn that runs without a claim, an automatic compaction that did not run) arrive as `notice` events on `subscribe`.
 - Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
+
+For a failed transcript write, `isTranscriptBusy(error)` identifies contention before the write, and `findSessionOwnershipError(error)` returns the `SessionOwnershipError` when the owners directory failed a check. Show the ownership error's `operatorMessage` and let the user retry after resolving the cause. These helpers follow wrappers that only re-raise a refusal. Do not treat a failed rollback, an aggregate of failures, or an uncertain write as permission to repeat the write.
 
 **A process that serves several sessions** (an application with one endpoint per session) must not be closed for one of them:
 - Initialize the session's extensions with an `onSessionClose` handler (`InitializeExtensionsOptions`) to answer a broker `session.close` of the session in place. Throw an error with `code: "busy"` to refuse an `ifIdle` close; otherwise resolve, and dispose the session once the SDK calls `onShutdown`. Only that session's endpoint registration carries the broker-private close marker, and it carries no process identity, so no broker, of any version, can verify the process to signal it. The broker closes such a session only through its endpoint, never signals the process, and answers `close_refused` when the owner cannot take the close.
