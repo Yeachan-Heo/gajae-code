@@ -149,6 +149,91 @@ describe("stored credentials respect the saved destination", () => {
 		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe("fixture-env");
 	});
 
+	test("binds only legacy unbound rows to the old origin", async () => {
+		const auth = new AuthStorage(store);
+		const boundOther = bindCredentialToOrigin(key, other);
+		await auth.set(provider, [key, boundOther]);
+		expect(await auth.bindUnboundCredentialsToOrigin(provider, baseUrl)).toBe(1);
+		const rows = store.listAuthCredentials(provider).map(row => row.credential);
+		expect(rows).toEqual([{ ...key, origin }, boundOther]);
+		// Already-bound rows are untouched and a second pass is a no-op.
+		expect(await auth.bindUnboundCredentialsToOrigin(provider, other)).toBe(0);
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([{ ...key, origin }, boundOther]);
+	});
+
+	test("write-lock origin pin catches an unbound row added after the initial bind", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		expect(await auth.bindUnboundCredentialsToOrigin(provider, baseUrl)).toBe(1);
+		const late = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+		try {
+			late.upsertAuthCredentialForProvider(provider, { type: "api_key", key: "sk-late-originless" });
+			let inside: string | undefined;
+			auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
+				inside = store
+					.listAuthCredentials(provider)
+					.find(row => row.credential.type === "api_key" && row.credential.key === "sk-late-originless")
+					?.credential.origin;
+			});
+			expect(inside).toBe(origin);
+			expect(store.listAuthCredentials(provider).map(row => row.credential.origin)).toEqual([origin, origin]);
+		} finally {
+			late.close();
+		}
+	});
+
+	test("late origin pin commits before the final lock so a crash after rename cannot unpin it", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		const late = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+		try {
+			late.upsertAuthCredentialForProvider(provider, { type: "api_key", key: "sk-late-originless" });
+			let observed: string | undefined;
+			expect(() =>
+				auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
+					observed = late
+						.listAuthCredentials(provider)
+						.find(row => row.credential.type === "api_key" && row.credential.key === "sk-late-originless")
+						?.credential.origin;
+					throw new Error("simulated exit after rename");
+				}),
+			).toThrow("simulated exit after rename");
+			expect(observed).toBe(origin);
+			expect(store.listAuthCredentials(provider).map(row => row.credential.origin)).toEqual([origin, origin]);
+		} finally {
+			late.close();
+		}
+	});
+
+	test("origin pin retries when an unbound row appears before the final commit lock", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		const late = await SqliteAuthCredentialStore.open(path.join(directory, "agent.db"));
+		const originalLock = store.withWriteLock.bind(store);
+		let lockCalls = 0;
+		vi.spyOn(store, "withWriteLock").mockImplementation(<T>(fn: () => T): T => {
+			lockCalls += 1;
+			if (lockCalls === 1) {
+				late.upsertAuthCredentialForProvider(provider, { type: "api_key", key: "sk-raced-originless" });
+			}
+			return originalLock(fn);
+		});
+		try {
+			let inside: string | undefined;
+			auth.underCredentialWriteLockWithOriginPin(provider, baseUrl, () => {
+				inside = store
+					.listAuthCredentials(provider)
+					.find(row => row.credential.type === "api_key" && row.credential.key === "sk-raced-originless")
+					?.credential.origin;
+			});
+			expect(lockCalls).toBe(2);
+			expect(inside).toBe(origin);
+			expect(store.listAuthCredentials(provider).map(row => row.credential.origin)).toEqual([origin, origin]);
+		} finally {
+			late.close();
+		}
+	});
+
 	test("legacy reads do not bind; a same-key re-save survives reopening SQLite", async () => {
 		const auth = new AuthStorage(store);
 		await auth.set(provider, key);
@@ -190,6 +275,204 @@ describe("stored credentials respect the saved destination", () => {
 		expect(credentialMatchesOrigin(store.listAuthCredentials(copilot)[0]!.credential, "https://api.github.com")).toBe(
 			false,
 		);
+	});
+
+	test("startup quarantine blocks usage and account probes for originless stored rows", async () => {
+		const fetchUsage = vi.fn(async () => null);
+		const auth = new AuthStorage(store, {
+			usageProviderResolver: candidate =>
+				candidate === provider
+					? ({
+							id: candidate,
+							supports: () => true,
+							resolveUsageBaseUrl: (request: { baseUrl?: string }) => request.baseUrl,
+							fetchUsage,
+						} as never)
+					: undefined,
+		});
+		await auth.set(provider, {
+			type: "oauth",
+			access: "access",
+			refresh: "refresh",
+			expires: Date.now() + 3600_000,
+		});
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(await auth.fetchUsageReports({ provider: provider as never, baseUrlResolver: () => baseUrl })).toEqual([]);
+		const health = await auth.checkCredentials({
+			provider: provider as never,
+			baseUrlResolver: () => baseUrl,
+		});
+		expect(health[0]?.ok).toBeNull();
+		expect(health[0]?.reason).toContain("origin");
+		expect(fetchUsage).not.toHaveBeenCalled();
+	});
+
+	test("originless imports after reconciliation are quarantined for configured providers", async () => {
+		const auth = new AuthStorage(store);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		await auth.importCredentialIfAbsent(provider, {
+			type: "oauth",
+			access: "late-access",
+			refresh: "late-refresh",
+			expires: Date.now() + 3600_000,
+		});
+		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
+	});
+
+	test("non-endpoint-owned configured providers stay unquarantined across reloads and imports", async () => {
+		const importProvider = "fixture-non-store-import";
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider, importProvider], []);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+		const oauth = {
+			type: "oauth" as const,
+			access: "late-access",
+			refresh: "late-refresh",
+			expires: Date.now() + 3600_000,
+		};
+		await auth.importCredentialIfAbsent(importProvider, oauth);
+		expect(auth.getOriginBoundProviders().has(importProvider)).toBe(false);
+		expect(await auth.getOAuthAccess(importProvider, undefined, { baseUrl: other })).toMatchObject({
+			accessToken: "late-access",
+		});
+	});
+
+	test("removing a configured endpoint retains quarantine across reloads and restarts", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+
+		// The provider stays configured but its baseUrl is removed: the prior quarantine must persist.
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider], []);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBeUndefined();
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+
+		// A restarted process sees the durable marker and keeps failing closed without a configured endpoint.
+		const restarted = new AuthStorage(store);
+		restarted.reconcileAmbiguousLegacyCredentialOrigins([provider], []);
+		expect(restarted.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await restarted.peekApiKey(provider, { baseUrl: baseUrl })).toBeUndefined();
+
+		// An explicit rebind clears the durable quarantine and restores resolution.
+		await restarted.set(provider, bindCredentialToOrigin(key, baseUrl));
+		expect(restarted.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await restarted.getApiKey(provider, undefined, { baseUrl })).toBe(key.key);
+	});
+
+	test("non-endpoint-owned configured provider keeps stored apiKeyEnv precedence across broker snapshot reloads", async () => {
+		const listeners = new Set<() => void>();
+		const snapshotStore = new Proxy(store, {
+			get(target, property) {
+				if (property === "onSnapshotChanged") {
+					return (listener: () => void) => {
+						listeners.add(listener);
+						return () => listeners.delete(listener);
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const auth = new AuthStorage(snapshotStore);
+		await auth.set(provider, key);
+		auth.setConfigApiKey(provider, "fixture-env", { envSourced: true });
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider], []);
+		await auth.reloadFresh();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.getApiKey(provider, undefined, { baseUrl: other })).toBe(key.key);
+		for (const listener of listeners) listener();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		expect(await auth.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+	});
+
+	test("post-startup broker imports are quarantined for configured providers", async () => {
+		const listeners = new Set<() => void>();
+		const snapshotStore = new Proxy(store, {
+			get(target, property) {
+				if (property === "onSnapshotChanged") {
+					return (listener: () => void) => {
+						listeners.add(listener);
+						return () => listeners.delete(listener);
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const auth = new AuthStorage(snapshotStore);
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(false);
+		store.upsertAuthCredentialForProvider(provider, {
+			type: "oauth",
+			access: "broker-access",
+			refresh: "broker-refresh",
+			expires: Date.now() + 3600_000,
+		});
+		for (const listener of listeners) listener();
+		expect(auth.getOriginBoundProviders().has(provider)).toBe(true);
+		expect(await auth.getOAuthAccess(provider, undefined, { baseUrl })).toBeUndefined();
+	});
+
+	test("reconciliation refreshes a stale originless cache after another process binds the row", async () => {
+		const reader = new AuthStorage(store);
+		await reader.set(provider, key);
+		expect(await reader.peekApiKey(provider, { baseUrl: other })).toBe(key.key);
+		// A concurrent process binds the persisted row to the previous origin without touching reader's cache.
+		store.bindUnboundCredentialsToOrigin(provider, baseUrl);
+		reader.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(await reader.peekApiKey(provider, { baseUrl: other })).toBeUndefined();
+		expect(await reader.getApiKey(provider, undefined, { baseUrl: other })).toBeUndefined();
+		expect(await reader.getApiKey(provider, undefined, { baseUrl })).toBe(key.key);
+	});
+
+	test("Kiro OAuth accepts the official same-region CodeWhisperer and q hosts only", async () => {
+		const auth = new AuthStorage(store);
+		const oauth = bindCredentialToOrigin(
+			{
+				type: "oauth",
+				access: "kiro-access",
+				refresh: "kiro-refresh",
+				expires: Date.now() + 3600_000,
+			},
+			"https://codewhisperer.us-east-1.amazonaws.com/",
+		);
+		await auth.set("kiro", oauth);
+		expect(auth.credentialMatchesProviderOrigin("kiro", oauth, "https://q.us-east-1.amazonaws.com/")).toBe(true);
+		expect(auth.credentialMatchesProviderOrigin("kiro", oauth, "https://q.eu-west-1.amazonaws.com/")).toBe(false);
+		expect(auth.credentialMatchesProviderOrigin("kiro", oauth, other)).toBe(false);
+		expect(
+			auth.credentialMatchesProviderOrigin(
+				"kiro",
+				{ ...oauth, origin: "https://q.us-east-1.amazonaws.com" },
+				"https://codewhisperer.us-east-1.amazonaws.com/",
+			),
+		).toBe(true);
+		expect(
+			await auth.getOAuthAccess("kiro", undefined, { baseUrl: "https://q.us-east-1.amazonaws.com/" }),
+		).toMatchObject({ accessToken: "kiro-access" });
+	});
+
+	test("quarantine snapshot and restore support staged reload rollback", async () => {
+		const auth = new AuthStorage(store);
+		await auth.set(provider, key);
+		const before = auth.getOriginBoundProviders();
+		auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBeUndefined();
+		auth.restoreOriginBoundProviders(before);
+		expect(await auth.peekApiKey(provider, { baseUrl })).toBe(key.key);
 	});
 
 	test("OAuth mismatch cannot refresh; a matching refresh retains authority", async () => {
