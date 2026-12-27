@@ -134,17 +134,90 @@ function contextItem(value: unknown): SessionStateSnapshot {
 	};
 }
 
-function replayEvents(value: unknown): { events: Record<string, unknown>[]; gap: boolean } {
+interface ReplayHistory {
+	generation: number;
+	lastSeq: number;
+	gap: Record<string, unknown> | null | undefined;
+	events: Record<string, unknown>[];
+}
+
+function replayEvents(value: unknown): ReplayHistory {
 	const response = record(value, "SDK event replay response was not an object.");
 	if (response.type !== "event_replay_result" || response.ok !== true || typeof response.id !== "string")
 		invalidResponse("SDK event replay response had an invalid envelope.");
-	nonNegativeIntegerAt(response, "generation", "SDK event replay response had an invalid generation.");
-	nonNegativeIntegerAt(response, "lastSeq", "SDK event replay response had an invalid lastSeq.");
+	const generation = nonNegativeIntegerAt(
+		response,
+		"generation",
+		"SDK event replay response had an invalid generation.",
+	);
+	const lastSeq = nonNegativeIntegerAt(response, "lastSeq", "SDK event replay response had an invalid lastSeq.");
 	if (!Array.isArray(response.events)) invalidResponse("SDK event replay response was missing events.");
 	return {
-		gap: response.gap != null,
+		generation,
+		lastSeq,
+		gap: response.gap as Record<string, unknown> | null | undefined,
 		events: response.events.map(event => record(event, "SDK event replay response contained a malformed event.")),
 	};
+}
+
+// The legacy owner discarded command identity and normalized even cancellations
+// to completed. Only an intact SDK history can independently establish success.
+function soleCompletedCommand(replay: ReplayHistory, sessionId: string): string | undefined {
+	const { generation, gap, events, lastSeq } = replay;
+	if (events.length !== lastSeq) return undefined;
+	// The initial query starts at generation zero; a real host allocates a
+	// positive generation. A reset alone does not establish a complete ring.
+	if (generation === 0) {
+		if (gap != null) return undefined;
+	} else if (gap?.kind !== "generation_reset" || gap.fromGeneration !== 0 || gap.toGeneration !== generation) {
+		return undefined;
+	}
+	let ready = generation === 0;
+	let commandId: string | undefined;
+	let turnId: string | undefined;
+	let completed = false;
+	for (const [index, frame] of events.entries()) {
+		if (frame.type !== "event" || frame.generation !== generation || frame.seq !== index + 1) return undefined;
+		if (frame.sessionId !== undefined && frame.sessionId !== sessionId) return undefined;
+		if (frame.name === "session_ready" || frame.name === "session_prepared") {
+			if (commandId || frame.sessionId !== sessionId) return undefined;
+			ready = true;
+		}
+		const event = frame.payload as Record<string, unknown> | undefined;
+		if (event?.sessionId !== undefined && event.sessionId !== sessionId) return undefined;
+		if (event?.type !== undefined && event.type !== frame.kind) return undefined;
+		if (event?.kind !== undefined && event.type === undefined && event.kind !== frame.kind) return undefined;
+		switch (frame.kind) {
+			case "agent_start":
+				if (!ready || commandId || !event || event.type !== frame.kind || event.sessionId !== sessionId)
+					return undefined;
+				if (typeof event.commandId !== "string" || !event.commandId.trim()) return undefined;
+				if (typeof event.turnId !== "string" || !event.turnId.trim()) return undefined;
+				commandId = event.commandId;
+				turnId = event.turnId;
+				break;
+			case "turn_start":
+			case "turn_end":
+				if (!commandId || completed || !event || event.type !== frame.kind || event.sessionId !== sessionId)
+					return undefined;
+				break;
+			case "agent_failed":
+				return undefined;
+			case "agent_end": {
+				if (!commandId || completed || !event || event.type !== frame.kind || event.sessionId !== sessionId)
+					return undefined;
+				if (event.commandId !== commandId || event.turnId !== turnId) return undefined;
+				const outcome = event.outcome as Record<string, unknown> | undefined;
+				if (outcome?.kind !== "stopped" || outcome.reason !== "end_turn" || outcome.provenance !== "agent")
+					return undefined;
+				completed = true;
+				break;
+			}
+		}
+		if (event?.commandId !== undefined && event.commandId !== commandId) return undefined;
+		if (event?.turnId !== undefined && event.turnId !== turnId) return undefined;
+	}
+	return completed ? commandId : undefined;
 }
 
 function acceptedPrompt(value: unknown): string {
@@ -237,6 +310,8 @@ export async function createSdkSessionTransport(
 		throw error;
 	}
 	let cursor = 0;
+	let uninterrupted = true;
+	let legacyCompletedCommandId: string | undefined;
 	// Only the outstanding control request needs to collect a batch of starts.
 	let earlyStarts: Map<string, number> | undefined;
 	let earlyEnds: Set<string> | undefined;
@@ -275,6 +350,7 @@ export async function createSdkSessionTransport(
 	}
 	client.onFrame(frame => {
 		if (frame.type === "hello" || frame.type === "server_hello") return;
+		if (frame.type === "event") uninterrupted = false;
 		cursor += 1;
 		lastFrameAt = new Date().toISOString();
 		const normalized = sdkEventToAgentWire(frame);
@@ -303,6 +379,7 @@ export async function createSdkSessionTransport(
 		deliver(frame, normalized);
 	});
 	client.onReconnectFailed(() => {
+		uninterrupted = false;
 		live = false;
 	});
 
@@ -345,6 +422,7 @@ export async function createSdkSessionTransport(
 	}
 	const unsubscribeReconnect = client.onReconnect(() => {
 		if (closed) return;
+		uninterrupted = false;
 		live = true;
 		reconnectEpoch++;
 		if (pendingTerminal) void recoverTerminal(pendingTerminal);
@@ -352,6 +430,7 @@ export async function createSdkSessionTransport(
 	// The SDK normally reconnects on the next request. A pending command can
 	// block every such request, so start its bounded reconnect without sending a turn.
 	const unsubscribeDisconnect = client.onDisconnect(() => {
+		uninterrupted = false;
 		if (!live || (!pendingTerminal && !earlyStarts && !missedEnds)) return;
 		void client.connect().catch(error => {
 			if (live)
@@ -361,9 +440,13 @@ export async function createSdkSessionTransport(
 		});
 	});
 	let initialReplay: "complete" | "gap";
+	let legacyReplayGeneration: number | undefined;
 	try {
-		const { events, gap } = await readReplay();
-		initialReplay = gap ? "gap" : "complete";
+		const replay = await readReplay();
+		legacyCompletedCommandId = soleCompletedCommand(replay, options.sessionId);
+		const { events, gap } = replay;
+		initialReplay = gap != null ? "gap" : "complete";
+		if (legacyCompletedCommandId && replay.generation > 0) legacyReplayGeneration = replay.generation;
 		for (const event of events) {
 			cursor += 1;
 			lastFrameAt = new Date().toISOString();
@@ -389,6 +472,10 @@ export async function createSdkSessionTransport(
 
 	return {
 		initialReplay,
+		legacyReplayGeneration,
+		get legacyCompletedCommandId() {
+			return uninterrupted && !closed ? legacyCompletedCommandId : undefined;
+		},
 		async getState(): Promise<SessionStateSnapshot> {
 			if (live && pendingTerminal?.retryOnObservation) void recoverTerminal(pendingTerminal);
 			const [metadata, context] = await Promise.all([client.query("session.metadata"), client.query("context.get")]);
@@ -396,6 +483,7 @@ export async function createSdkSessionTransport(
 			return contextItem(context);
 		},
 		async sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }> {
+			uninterrupted = false;
 			const sentEpoch = reconnectEpoch;
 			earlyStarts = new Map();
 			earlyEnds = new Set();

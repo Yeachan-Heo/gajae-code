@@ -15,6 +15,7 @@ import {
 import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../../src/harness-control-plane/types";
 import type { SdkClient } from "../../src/sdk/client";
 import { SdkClientError, SdkPreparedDispatchError } from "../../src/sdk/client/client";
+import { SessionEventStream } from "../../src/sdk/host/events";
 import { MODEL_NOT_SELECTED_CODE, MODEL_NOT_SELECTED_PUBLIC_MESSAGE } from "../../src/setup/model-onboarding-guidance";
 
 type Responses = {
@@ -179,6 +180,113 @@ describe("SDK harness transport response validation", () => {
 			followupQueueDepth: 0,
 		});
 		await expect(sdkTransport.sendPrompt("hello")).resolves.toEqual({ commandId: "command-id", ack: true });
+	});
+});
+
+describe("SDK evidence for legacy finalizing recovery", () => {
+	const correlation = { commandId: "previous", turnId: "turn-id" };
+	const start = { type: "agent_start", ...correlation };
+	const end = { type: "agent_end", ...correlation };
+	const success = { ...end, outcome: { kind: "stopped", reason: "end_turn", provenance: "agent" } };
+	const cancelled = { ...end, outcome: { kind: "stopped", reason: "cancelled", provenance: "client_cancel" } };
+	// The SDK broadcasts turn boundaries without invocation correlation, even within a single command.
+	const turn = [{ type: "turn_start" }, { type: "turn_end" }];
+	const run = [start, ...turn, ...turn, success];
+
+	async function restore(history: { type: string }[], generation = 0, ready = false) {
+		const stream = new SessionEventStream({ generation });
+		if (ready) stream.emit({ name: "session_ready", sessionId: "session" });
+		const frame = (event: { type: string }) =>
+			stream.emit({ kind: event.type, payload: { sessionId: "session", ...event } });
+		for (const event of history) frame(event);
+		responses = validResponses();
+		responses.replay = {
+			type: "event_replay_result",
+			id: "replay-id",
+			ok: true,
+			generation,
+			lastSeq: stream.sequence,
+			...stream.replay(0, 0),
+		};
+		let emit!: (event: Record<string, unknown>) => void;
+		let disconnect!: () => void;
+		let reconnect!: () => void;
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+			onDisconnect: listener => {
+				disconnect = listener;
+				return () => {};
+			},
+			onReconnect: listener => {
+				reconnect = listener;
+				return () => {};
+			},
+		});
+		// A legacy owner subscribes without a command ID. Historical frames are
+		// evidence for recovery, not new live starts or completions.
+		const received: Record<string, unknown>[] = [];
+		sdk.onEventFrame?.(event => received.push(event));
+		expect(received).toEqual([]);
+		return { sdk, live: (event: { type: string }) => emit(frame(event)), disconnect, reconnect };
+	}
+
+	for (const interruption of ["disconnect", "later command"]) {
+		it(`recognizes a single multi-turn command only until ${interruption}`, async () => {
+			const { sdk, live, disconnect, reconnect } = await restore(run);
+			expect(sdk.initialReplay).toBe("complete");
+			expect(sdk.legacyCompletedCommandId).toBe(correlation.commandId);
+			if (interruption === "disconnect") {
+				disconnect();
+				expect(sdk.legacyCompletedCommandId).toBeUndefined();
+				reconnect();
+			} else {
+				const next = { commandId: "other", turnId: "other-turn" };
+				live({ ...start, ...next });
+				expect(sdk.legacyCompletedCommandId).toBeUndefined();
+				live({ ...success, ...next });
+			}
+			expect(sdk.legacyCompletedCommandId).toBeUndefined();
+		});
+	}
+
+	for (const [reason, history] of Object.entries({
+		"foreign command": [start, ...turn, { ...success, commandId: "other" }],
+		"foreign turn": [start, ...turn, { ...success, turnId: "other" }],
+		"second command": [...run, { ...start, commandId: "other", turnId: "other-turn" }],
+		cancelled: [start, ...turn, cancelled],
+		"missing outcome": [start, ...turn, end],
+		"missing start": [...turn, success],
+		"maintenance checkpoint": [start, ...turn, { type: "agent_end" }],
+		"host run": [{ type: "agent_start" }, ...turn, { type: "agent_end" }],
+	})) {
+		it(`withholds legacy completion evidence for ${reason}`, async () => {
+			const { sdk } = await restore(history);
+			expect(sdk.legacyCompletedCommandId).toBeUndefined();
+		});
+	}
+
+	it("does not complete a partial initial replay with a matching live terminal", async () => {
+		const { sdk, live } = await restore([start, ...turn]);
+		expect(sdk.legacyCompletedCommandId).toBeUndefined();
+		live(success);
+		expect(sdk.legacyCompletedCommandId).toBeUndefined();
+	});
+
+	it("recognizes the original host's complete generation without clearing its reset signal", async () => {
+		const generation = Date.now();
+		const { sdk } = await restore(run, generation, true);
+		expect(sdk.initialReplay).toBe("gap");
+		expect(sdk.legacyReplayGeneration).toBe(generation);
+		expect(sdk.legacyCompletedCommandId).toBe(correlation.commandId);
+	});
+
+	it("rejects a generation reset without the original ready frame", async () => {
+		const { sdk } = await restore(run, 1);
+		expect(sdk.initialReplay).toBe("gap");
+		expect(sdk.legacyCompletedCommandId).toBeUndefined();
 	});
 });
 

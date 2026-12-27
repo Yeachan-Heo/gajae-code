@@ -217,48 +217,112 @@ function hasCommandCompletion(state: SessionState, events: EventEnvelope[]): boo
 	);
 }
 
-function hasFinalizingCompletion(state: SessionState, events: EventEnvelope[]): boolean {
+function finalizingCompletion(
+	state: SessionState,
+	events: EventEnvelope[],
+	transport: HarnessSessionTransport,
+	goal: string,
+): "verified" | "goal-mismatch" | "invalid" {
 	if (state.promptCommandId !== undefined || state.completionEventId !== undefined)
-		return hasCommandCompletion(state, events);
-	// Legacy owners wrote finalizing before appending the unbound agent_end.
-	// Only resume a single unambiguous turn, never infer identity from a signal.
+		return hasCommandCompletion(state, events) ? "verified" : "invalid";
+	// Neither the legacy ACK nor its mapped terminal retained a command ID.
+	// Require a single owner submission AND a single successful SDK execution.
 	if (
-		state.lifecycle !== "finalizing" ||
 		state.promptDispatchPending !== undefined ||
 		state.promptStartPending !== undefined ||
-		state.promptDigest !== undefined
+		state.promptDigest !== undefined ||
+		!transport.legacyCompletedCommandId
 	)
-		return false;
-	let completed = false;
-	let accepted = false;
-	let started = false;
-	for (const event of events) {
-		if (event.state?.sessionId !== state.sessionId || event.evidence?.commandId !== undefined) return false;
-		if (completed && (event.state.lifecycle !== "finalizing" || event.kind === "prompt_not_accepted")) return false;
-		if (event.kind === "rpc_agent_completed") {
-			if (
-				completed ||
-				!event.eventId ||
-				event.state.lifecycle !== "finalizing" ||
-				event.evidence?.signal !== "completed" ||
-				event.evidence.stopReason !== "completed"
-			)
-				return false;
-			completed = true;
-		} else if (event.kind === "prompt_accepted" || event.evidence?.signal === "prompt-accepted") {
-			if (completed || accepted) return false;
-			accepted = true;
-		} else if (event.kind === "rpc_agent_started") {
-			if (completed || started) return false;
-			started = true;
-		} else if (
-			event.kind === "rpc_agent_failed" ||
-			event.kind === "rpc_agent_end_pending" ||
-			event.evidence?.signal === "completed"
+		return "invalid";
+	if (transport.initialReplay !== "complete") {
+		// Production SDK generations are allocated at or above the host start
+		// time. A replacement host's complete ring cannot attest an older run.
+		const generation = transport.legacyReplayGeneration;
+		const first = events[0];
+		if (
+			transport.initialReplay !== "gap" ||
+			generation === undefined ||
+			!Number.isSafeInteger(generation) ||
+			generation <= 0 ||
+			!first ||
+			!(generation <= Date.parse(first.createdAt))
 		)
-			return false;
+			return "invalid";
 	}
-	return completed;
+	let writer: EventEnvelope["writer"] | undefined;
+	let originalGoal: string | undefined;
+	let started = false;
+	let accepted = false;
+	let completed = false;
+	for (const [index, event] of events.entries()) {
+		const { kind, evidence } = event;
+		if (
+			event.cursor !== index + 1 ||
+			!event.eventId ||
+			event.state?.sessionId !== state.sessionId ||
+			!evidence ||
+			evidence.commandId !== undefined ||
+			(completed && event.state.lifecycle !== "finalizing")
+		)
+			return "invalid";
+		if (kind === "owner_started") {
+			if (writer && !completed) return "invalid";
+			writer = event.writer;
+			if (
+				!writer?.ownerId ||
+				writer.ownerId !== evidence.ownerId ||
+				!Number.isSafeInteger(writer.leaseEpoch) ||
+				writer.leaseEpoch < 1 ||
+				writer.leaseEpoch !== evidence.leaseEpoch
+			)
+				return "invalid";
+			continue;
+		}
+		if (!writer || writer.ownerId !== event.writer?.ownerId || writer.leaseEpoch !== event.writer.leaseEpoch)
+			return "invalid";
+		if (completed) {
+			// Old operate_started always preceded a dispatch, even while finalizing.
+			if (kind !== "operate_resumed" && kind !== "classified:continue" && kind !== "rpc_activity") return "invalid";
+			continue;
+		}
+		switch (kind) {
+			case "operate_started":
+				if (started || accepted || originalGoal || typeof evidence.goal !== "string" || !evidence.goal)
+					return "invalid";
+				originalGoal = evidence.goal;
+				break;
+			case "prompt_accepted": {
+				if (accepted || evidence.reason !== "protocol-ack-single-flight") return "invalid";
+				// Only direct submit stored the start cursor; operate stored the goal instead.
+				const cursor = evidence.agentStartCursor;
+				const direct = typeof cursor === "number" && Number.isSafeInteger(cursor) && cursor > 0;
+				if (originalGoal ? cursor !== undefined : !direct) return "invalid";
+				accepted = true;
+				break;
+			}
+			case "rpc_agent_started":
+				if (started || evidence.signal !== "SessionStart") return "invalid";
+				started = true;
+				break;
+			case "rpc_turn_started":
+				// A single SDK run can have many internal turns, not many owner ACKs.
+				if (!started || evidence.signal !== "prompt-accepted") return "invalid";
+				break;
+			case "rpc_agent_completed":
+				if (!started || !accepted || event.state.lifecycle !== "finalizing") return "invalid";
+				if (evidence.signal !== "completed" || evidence.stopReason !== "completed") return "invalid";
+				completed = true;
+				break;
+			case "prompt_not_accepted":
+			case "rpc_agent_failed":
+			case "rpc_agent_end_pending":
+				return "invalid";
+			default:
+				if (evidence.signal === "completed" || evidence.signal === "prompt-accepted") return "invalid";
+		}
+	}
+	if (!completed) return "invalid";
+	return originalGoal && originalGoal !== goal ? "goal-mismatch" : "verified";
 }
 
 export class RuntimeOwner {
@@ -991,7 +1055,8 @@ export class RuntimeOwner {
 		}
 	}
 
-	async #observeGit(forOperate = false): Promise<Observation> {
+	async #observeGit(operateGoal?: string): Promise<Observation> {
+		const forOperate = operateGoal !== undefined;
 		const state = await this.#loadState();
 		const workspace = state.handle.workspace;
 		let streaming = false;
@@ -1035,8 +1100,15 @@ export class RuntimeOwner {
 		// Sticky semantic signals come from the persisted owner event log -> survive polling gaps.
 		if (forOperate) await this.#drainOperateFrames();
 		const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
-		if (forOperate && state.lifecycle === "finalizing" && !hasFinalizingCompletion(state, events))
-			throw new Error("frame-persistence-failed");
+		if (forOperate && state.lifecycle === "finalizing") {
+			if (finalizingCompletion(state, events, this.#opts.transport, operateGoal) !== "verified")
+				throw new Error("frame-persistence-failed");
+			if (
+				state.promptCommandId === undefined &&
+				(!rpcLive || !rpcState || streaming || rpcState.steeringQueueDepth || rpcState.followupQueueDepth)
+			)
+				throw new Error("frame-persistence-failed");
+		}
 		const recent = events.slice(-200);
 		// Sticky completion is useful to observers, but cannot authorize a new turn.
 		const observedSignals = this.#aggregateSignals(recent)
@@ -1225,11 +1297,13 @@ export class RuntimeOwner {
 		if (!goal) return this.#response(state, { error: "empty-goal" }, false);
 		if (state.blockers.includes(FAILED_PROMPT))
 			return this.#response(state, { reason: FAILED_PROMPT }, false, FAILED_PROMPT);
-		if (
-			state.lifecycle === "finalizing" &&
-			!hasFinalizingCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
-		)
-			throw new Error("frame-persistence-failed");
+		if (state.lifecycle === "finalizing") {
+			const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
+			const completion = finalizingCompletion(state, events, this.#opts.transport, goal);
+			if (completion === "invalid") throw new Error("frame-persistence-failed");
+			if (completion === "goal-mismatch")
+				return this.#response(state, { reason: "prompt-goal-mismatch" }, false, "prompt-goal-mismatch");
+		}
 		if (state.promptStartPending)
 			return this.#response(state, { reason: "prompt-start-pending" }, false, "prompt-start-pending");
 		if (
@@ -1262,6 +1336,8 @@ export class RuntimeOwner {
 				const persisted = await this.#persistValidationLifecycle(signal, lifecycle, blockers);
 				if (!persisted.persisted) return;
 			}
+			if (kind === "operate_started" && state.lifecycle === "finalizing" && state.promptCommandId === undefined)
+				return this.#emit(severity, "operate_resumed", {});
 			await this.#emit(severity, kind, evidence);
 		};
 		const result: OperateResult = await operate(goal, {
@@ -1279,7 +1355,7 @@ export class RuntimeOwner {
 			},
 			observe: async () => {
 				await this.#drainOperateFrames();
-				return this.#observeGit(true);
+				return this.#observeGit(goal);
 			},
 			finalizeChecks,
 			validationCommands: this.#validationCommands,
