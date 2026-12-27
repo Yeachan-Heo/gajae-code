@@ -18,6 +18,7 @@ import {
 } from "../adapter-internals/provider-safety-stop";
 import {
 	Effort,
+	modelSupportsAudioInput,
 	modelSupportsPersistentReasoning,
 	modelSupportsReasoningControl,
 	modelSupportsVideoRead,
@@ -48,6 +49,7 @@ import { neutralizeReservedControlTokens, normalizeResponsesToolCallId, sanitize
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import { SERVER_OVERLOADED_PROVIDER_CODE } from "../utils/fallback-transport";
 import { captureUnicodeEscapeEvidence, isCompleteJson, parseStreamingJson } from "../utils/json-parse";
+import { audioInputPart } from "../utils/openai-responses-audio";
 import { isVideoCall, videoCallItem, videoResultItem } from "../utils/openai-responses-video";
 import { areJsonValuesEqual } from "../utils/schema";
 import { joinTextWithImagePlaceholder, NON_VISION_IMAGE_PLACEHOLDER, partitionVisionContent } from "./vision-guard";
@@ -402,6 +404,8 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 ): void {
 	const supportsImages = model.input.includes("image");
 	const imageParts: ResponseInputContent[] = [];
+	const audioParts: ResponseInputContent[] = [];
+	const supportsAudio = modelSupportsAudioInput(model);
 
 	for (const toolResult of toolResults) {
 		appendResponsesToolResultOutput(
@@ -413,7 +417,16 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 			knownCallIds,
 			customCallIds,
 		);
+		if (supportsAudio && !toolResult.isError && toolResult.providerMetadata?.type === "audio_read") {
+			const { callId } = normalizeResponsesToolCallId(toolResult.toolCallId);
+			if (strictResponsesPairing && !knownCallIds.has(callId)) continue;
+			audioParts.push(
+				{ type: "input_text", text: `Audio from call_id=${callId}` },
+				audioInputPart(toolResult.providerMetadata.output),
+			);
+		}
 	}
+	imageParts.push(...audioParts);
 
 	if (imageParts.length === 0) {
 		return;
@@ -452,7 +465,7 @@ function appendResponsesToolResultOutput(
 	const hasImages = toolResult.content.some((block): block is ImageContent => block.type === "image");
 	const omittedImages = hasImages && !supportsImages;
 	const normalized = normalizeResponsesToolCallId(toolResult.toolCallId);
-	if (toolResult.providerMetadata) {
+	if (toolResult.providerMetadata && toolResult.providerMetadata.type !== "audio_read") {
 		messages.push(
 			videoResultItem(toolResult.providerMetadata, normalized.callId) as unknown as ResponseInput[number],
 		);
