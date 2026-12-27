@@ -462,6 +462,9 @@ export const SETTINGS_SCHEMA = {
 	// General settings (no UI)
 	// ────────────────────────────────────────────────────────────────────────
 	lastChangelogVersion: { type: "string", default: undefined },
+	// Internal migration provenance: role -> legacy retry.fallbackChains selectors
+	// persisted into modelRoles. Hidden from the UI; maintained by Settings only.
+	legacyFallbackTails: { type: "record", default: {} as Record<string, string[]> },
 
 	// Auth broker — credentials proxied through a remote `gjc auth-broker serve`
 	// host. Hidden from the UI; populate via env vars or hand-edited config.yml.

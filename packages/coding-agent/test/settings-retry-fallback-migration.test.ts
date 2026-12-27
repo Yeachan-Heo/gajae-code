@@ -247,6 +247,33 @@ describe("retry.fallbackChains migration", () => {
 		expect(reloaded.getGlobal("retry.fallbackRevertPolicy")).toBeUndefined();
 	});
 
+	test("preserves fallbackRevertPolicy for a user-authored multi-selector chain without legacy provenance", async () => {
+		await writeGlobal({
+			modelRoles: { default: ["old/head", "old/tail"] },
+			retry: { fallbackRevertPolicy: "never" },
+		});
+
+		const settings = await Settings.init({ agentDir: root, cwd: root });
+		expect(settings.getModelRole("default")).toEqual(["old/head", "old/tail"]);
+		const initial = await readGlobal();
+		expect(initial.modelRoles).toEqual({ default: ["old/head", "old/tail"] });
+		expect(initial.retry).toEqual({ fallbackRevertPolicy: "never" });
+		expect(initial.legacyFallbackTails).toBeUndefined();
+
+		await settings.commitAtomicBatchWithCurrent(async () => [
+			{ path: "modelRoles", op: "set", value: { default: ["new/head", "new/tail"] } },
+		]);
+		const durable = await readGlobal();
+		expect(durable.modelRoles).toEqual({ default: ["new/head", "new/tail"] });
+		expect(durable.retry).toEqual({ fallbackRevertPolicy: "never" });
+		expect(settings.get("retry.fallbackRevertPolicy")).toBe("never");
+
+		resetSettingsForTest();
+		const reloaded = await Settings.init({ agentDir: root, cwd: root });
+		expect(reloaded.getModelRole("default")).toEqual(["new/head", "new/tail"]);
+		expect(reloaded.getGlobal("retry.fallbackRevertPolicy")).toBe("never");
+	});
+
 	test("keeps fallbackRevertPolicy across restart until the last migrated role is replaced", async () => {
 		await writeGlobal({
 			modelRoles: { default: "global/head", executor: "global/executor-head" },
