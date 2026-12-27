@@ -2514,13 +2514,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		async function seedProviders(
 			hosts: Record<string, string>,
 			auth: { pin: boolean; keyless: boolean } = { pin: true, keyless: false },
+			committedHosts: Record<string, string> = {},
 		): Promise<void> {
 			fixtureAuth = auth;
 			writeProviders(hosts);
 			for (const [provider, host] of Object.entries(hosts)) {
 				if (!auth.keyless) {
 					// Approve the initial and committed endpoints separately before the reload race starts.
-					const endpoints = host === OLD ? [OLD, NEW] : [host];
+					const endpoints = host === OLD ? [OLD, committedHosts[provider] ?? NEW] : [host];
 					await authStorage.set(
 						provider,
 						endpoints.map(endpoint => ({ type: "api_key", key: "fixture-key", origin: `https://${endpoint}` })),
@@ -2945,7 +2946,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			test(`a commit pending at acquisition keeps a valid saved-chain successor (${auth.keyless ? "keyless" : "unpinned"})`, async () => {
 				const DROPPED = "dropped.commit.example.test";
 				const KEPT = "kept.commit.example.test";
-				await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": OLD }, auth);
+				const committed = { "fixture-commit-a": DROPPED, "fixture-commit-b": KEPT };
+				await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": OLD }, auth, committed);
 				using hosts = recordHosts(host => (host === DROPPED ? ["other-model"] : [commitModel]));
 				const written = Promise.withResolvers<void>();
 				const commit = modelRegistry.refresh("offline", commitScope, written.promise);
@@ -2953,7 +2955,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				using _reserve = vi.spyOn(modelRegistry, "reserveSavedModelRestore").mockImplementation(scope => {
 					const reservation = reserve(scope);
 					if (!hosts.held) {
-						writeProviders({ "fixture-commit-a": DROPPED, "fixture-commit-b": KEPT });
+						writeProviders(committed);
 						written.resolve();
 						hosts.held = true;
 					}
