@@ -28,6 +28,7 @@ export const ModelCompatSchema = z.object({
 	supportsResponsesSessionAffinity: z.boolean().optional(),
 	supportsServiceTier: z.boolean().optional(),
 	supportsUltrafastTier: z.boolean().optional(),
+	supportsVideoRead: z.boolean().optional(),
 	supportsMultipleSystemMessages: z.boolean().optional(),
 	supportsReasoningEffort: z.boolean().optional(),
 	reasoningEffortMap: ReasoningEffortMapSchema.optional(),
@@ -218,7 +219,9 @@ export const ProviderDiscoverySchema = z.object({
 		"openai-models-list",
 		"models-dev",
 	]),
-	apiByModelPrefix: z.record(z.string().min(1), z.enum(["openai-completions", "anthropic-messages"])).optional(),
+	apiByModelPrefix: z
+		.record(z.string().min(1), z.enum(["openai-completions", "openai-responses", "anthropic-messages"]))
+		.optional(),
 	catalogFormat: z.enum(["impact-relay", "kunavo", "aigrow"]).optional(),
 	modelsDevProvider: z.string().min(1).optional(),
 	outputModalities: z.array(z.string().min(1)).min(1).optional(),

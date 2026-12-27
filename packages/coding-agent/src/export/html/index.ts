@@ -378,9 +378,26 @@ async function writeSessionHtmlAtomically(
 	}
 }
 
+/** Drop hidden video data before the JSON clone so even large extracts never enter the export string. */
+function omitPrivateVideoData(key: string, value: unknown): unknown {
+	if (!value || typeof value !== "object") return value;
+	if (Array.isArray(value) && (key === "items" || key === "replacementHistory")) {
+		return value.filter(item => item?.type !== "video_read_call_output");
+	}
+	const record = value as Record<string, unknown>;
+	if (record.type === "video" && typeof record.videoId === "string") {
+		return { type: record.type, videoId: record.videoId, mimeType: record.mimeType };
+	}
+	if (record.type === "video_read" && key === "providerMetadata" && "output" in record) {
+		return { type: record.type, execution: record.execution, output: {} };
+	}
+	return value;
+}
+
 function sessionEmbedJson(value: unknown): string {
 	// Session JSON carries MCP/HTTP header collections as flat name/value arrays.
-	return JSON.stringify(redactStructuredSecrets(JSON.parse(JSON.stringify(value)), undefined, { headerPairs: true }));
+	const safe = JSON.parse(JSON.stringify(value, omitPrivateVideoData));
+	return JSON.stringify(redactStructuredSecrets(safe, undefined, { headerPairs: true }));
 }
 
 /** Export session to HTML using SessionManager and AgentState. */

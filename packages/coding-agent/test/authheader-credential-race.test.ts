@@ -339,7 +339,7 @@ describe("authHeader credential race through a real session", () => {
 		const credentialKeys = options.credentials ?? [KEY_A, KEY_B];
 		await authStorage.set(
 			PROVIDER,
-			credentialKeys.map(key => ({ type: "api_key" as const, key })),
+			credentialKeys.map(key => ({ type: "api_key" as const, key, origin: new URL(BASE_URL).origin })),
 		);
 		const modelRegistry = await createRegistry(dir, authStorage);
 		modelRegistries.push(modelRegistry);
