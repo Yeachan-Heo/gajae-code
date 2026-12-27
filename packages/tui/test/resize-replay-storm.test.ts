@@ -206,6 +206,7 @@ describe("multiplexer resize replay storm regression", () => {
 		let origSty: string | undefined;
 		let origZellij: string | undefined;
 		let origLaunched: string | undefined;
+		let origPsmuxSession: string | undefined;
 
 		beforeEach(() => {
 			origWtSession = Bun.env.WT_SESSION;
@@ -215,12 +216,14 @@ describe("multiplexer resize replay storm regression", () => {
 			origSty = Bun.env.STY;
 			origZellij = Bun.env.ZELLIJ;
 			origLaunched = Bun.env.GJC_TMUX_LAUNCHED;
+			origPsmuxSession = Bun.env.PSMUX_SESSION;
 			Bun.env.WT_SESSION = "test-windows-terminal-session";
 			delete Bun.env.TMUX;
 			delete Bun.env.TMUX_PANE;
 			delete Bun.env.STY;
 			delete Bun.env.ZELLIJ;
 			delete Bun.env.GJC_TMUX_LAUNCHED;
+			delete Bun.env.PSMUX_SESSION;
 		});
 
 		afterEach(() => {
@@ -238,6 +241,8 @@ describe("multiplexer resize replay storm regression", () => {
 			else Bun.env.ZELLIJ = origZellij;
 			if (origLaunched === undefined) delete Bun.env.GJC_TMUX_LAUNCHED;
 			else Bun.env.GJC_TMUX_LAUNCHED = origLaunched;
+			if (origPsmuxSession === undefined) delete Bun.env.PSMUX_SESSION;
+			else Bun.env.PSMUX_SESSION = origPsmuxSession;
 		});
 
 		it("requestRender(true) repaints only the viewport without clearing scrollback", async () => {
@@ -283,13 +288,16 @@ describe("multiplexer resize replay storm regression", () => {
 		let origTmux: string | undefined;
 		let origTmuxPane: string | undefined;
 		let origLaunched: string | undefined;
+		let origPsmuxSession: string | undefined;
 
 		beforeEach(() => {
 			origTmux = process.env.TMUX;
 			origTmuxPane = process.env.TMUX_PANE;
 			origLaunched = process.env.GJC_TMUX_LAUNCHED;
+			origPsmuxSession = process.env.PSMUX_SESSION;
 			delete process.env.TMUX;
 			delete process.env.TMUX_PANE;
+			delete process.env.PSMUX_SESSION;
 			process.env.GJC_TMUX_LAUNCHED = "1";
 		});
 
@@ -300,6 +308,8 @@ describe("multiplexer resize replay storm regression", () => {
 			else process.env.TMUX_PANE = origTmuxPane;
 			if (origLaunched === undefined) delete process.env.GJC_TMUX_LAUNCHED;
 			else process.env.GJC_TMUX_LAUNCHED = origLaunched;
+			if (origPsmuxSession === undefined) delete process.env.PSMUX_SESSION;
+			else process.env.PSMUX_SESSION = origPsmuxSession;
 		});
 
 		it("treats the launched pane as a multiplexer for forced redraws", async () => {
@@ -329,6 +339,7 @@ describe("multiplexer resize replay storm regression", () => {
 		let origSty: string | undefined;
 		let origZellij: string | undefined;
 		let origLaunched: string | undefined;
+		let origPsmuxSession: string | undefined;
 
 		beforeEach(() => {
 			origTermuxVersion = process.env.TERMUX_VERSION;
@@ -337,9 +348,11 @@ describe("multiplexer resize replay storm regression", () => {
 			origSty = process.env.STY;
 			origZellij = process.env.ZELLIJ;
 			origLaunched = process.env.GJC_TMUX_LAUNCHED;
+			origPsmuxSession = process.env.PSMUX_SESSION;
 			process.env.TERMUX_VERSION = "1";
 			delete process.env.TMUX;
 			delete process.env.TMUX_PANE;
+			delete process.env.PSMUX_SESSION;
 			delete process.env.STY;
 			delete process.env.ZELLIJ;
 			delete process.env.GJC_TMUX_LAUNCHED;
@@ -358,6 +371,8 @@ describe("multiplexer resize replay storm regression", () => {
 			else process.env.ZELLIJ = origZellij;
 			if (origLaunched === undefined) delete process.env.GJC_TMUX_LAUNCHED;
 			else process.env.GJC_TMUX_LAUNCHED = origLaunched;
+			if (origPsmuxSession === undefined) delete process.env.PSMUX_SESSION;
+			else process.env.PSMUX_SESSION = origPsmuxSession;
 		});
 
 		it("does not full-clear or replay the transcript on a height-only resize", async () => {
@@ -402,6 +417,7 @@ describe("multiplexer resize replay storm regression", () => {
 		let origSty: string | undefined;
 		let origZellij: string | undefined;
 		let origLaunched: string | undefined;
+		let origPsmuxSession: string | undefined;
 		let origTerm: string | undefined;
 		let origWtSession: string | undefined;
 		let origTermProgram: string | undefined;
@@ -412,11 +428,13 @@ describe("multiplexer resize replay storm regression", () => {
 			origSty = process.env.STY;
 			origZellij = process.env.ZELLIJ;
 			origLaunched = process.env.GJC_TMUX_LAUNCHED;
+			origPsmuxSession = process.env.PSMUX_SESSION;
 			origTerm = process.env.TERM;
 			origWtSession = process.env.WT_SESSION;
 			origTermProgram = process.env.TERM_PROGRAM;
 			delete process.env.TMUX;
 			delete process.env.TMUX_PANE;
+			delete process.env.PSMUX_SESSION;
 			delete process.env.STY;
 			delete process.env.ZELLIJ;
 			delete process.env.GJC_TMUX_LAUNCHED;
@@ -436,6 +454,8 @@ describe("multiplexer resize replay storm regression", () => {
 			else process.env.ZELLIJ = origZellij;
 			if (origLaunched === undefined) delete process.env.GJC_TMUX_LAUNCHED;
 			else process.env.GJC_TMUX_LAUNCHED = origLaunched;
+			if (origPsmuxSession === undefined) delete process.env.PSMUX_SESSION;
+			else process.env.PSMUX_SESSION = origPsmuxSession;
 			if (origTerm === undefined) delete process.env.TERM;
 			else process.env.TERM = origTerm;
 			if (origWtSession === undefined) delete process.env.WT_SESSION;
