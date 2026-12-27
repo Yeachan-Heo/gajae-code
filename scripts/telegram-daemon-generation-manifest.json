@@ -582,7 +582,7 @@
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:acquireDaemonOwnership": "e84194734bc9a8be5c1b275f4994eafde9b3b19791ac88cd501b38ecdd577b55",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:acquireTransitionLock": "148715ae25e7c78a3176b80bfd609cfc219052e1690108f17a03b7f10a7656f4",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:bindProvisionalDaemonPid": "3d81721d2252b958e3414fd795db69f58002cf74bc4bed92b064b9eef69c1541",
-    "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:callBotApi": "21e9b41a3978c06d788d543344a1dc2ee9875c8f50f068bbb65a459888c1814d",
+    "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:callBotApi": "f9d5ed702063956c1e0ff094e0e02c0a192532c5c51457a01ec6dac3de595532",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:classifyForeignLiveOwner": "c907f82f6d51c514f36d0309cca46070bb207993d40fb79deea3b4674a7fa81a",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:confirmTelegramDaemonSpawn": "b983c7cef93976030409f557da2609f9ff696e15036f40151174aaef72188338",
     "telegram:packages/coding-agent/src/sdk/bus/telegram-daemon.ts:createBotApiAdapter": "dbd5fee0de776d6b26329cc732b1a6a03e249ba083573c5384278fffd070ddcc",
