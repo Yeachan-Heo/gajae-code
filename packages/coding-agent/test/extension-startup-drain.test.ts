@@ -118,6 +118,31 @@ async function isStillPending(promise: Promise<unknown>): Promise<boolean> {
 	return outcome === "pending";
 }
 
+test("signal and normal disposal share startup settlement before releasing owned resources", async () => {
+	const harness = await createDrainSession();
+	const cleanup = Promise.withResolvers<void>();
+	harness.session.registerToolSessionCleanup(() => cleanup.resolve());
+	const initialization = initializeExtensions(harness.session, {
+		reportSendError: () => {},
+		reportRuntimeError: () => {},
+		drainStartupOnDispose: true,
+	});
+	await harness.startEntered.promise;
+	const signal = harness.session.disposeChildSubprocesses();
+	try {
+		await cleanup.promise;
+		const disposing = harness.session.dispose();
+		expect(await isStillPending(Promise.race([signal, disposing]))).toBe(true);
+		expect(harness.state()).toEqual({ startFinished: false, cleanupRan: true, extensionResourcesReleased: false });
+		harness.releaseStart.resolve();
+		await Promise.all([initialization, signal, disposing]);
+		expect(harness.state()).toEqual({ startFinished: true, cleanupRan: true, extensionResourcesReleased: true });
+	} finally {
+		harness.releaseStart.resolve();
+		await signal;
+	}
+});
+
 test("opt-in initialization makes direct session disposal wait for an in-flight session_start handler", async () => {
 	const harness = await createDrainSession();
 	const initialization = initializeExtensions(harness.session, {
