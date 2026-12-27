@@ -4551,7 +4551,7 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				throw new Error("task_artifact_owner_legacy_scope_unsupported", { cause });
 			}
 		}
-		let retiredTarget = rebindRetiredTargetWindowsIdentity(scope, {
+		const reboundTarget = rebindRetiredTargetWindowsIdentity(scope, {
 			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
 			...(volumeGuid === undefined ? {} : { volumeGuid }),
 			persistedDev,
@@ -4571,6 +4571,8 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 				sessionId: item.sessionId,
 			},
 		});
+		if (!reboundTarget) return undefined;
+		let retiredTarget = reboundTarget;
 		if (
 			retiredTarget.taskArtifactOwnerDeletionEvidence &&
 			retiredTarget.volumeGuid !== undefined &&
@@ -4829,11 +4831,11 @@ function persistedDeviceIdMatches(value: unknown, expected: bigint, platform: No
 	}
 }
 
-function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: RetiredTarget): RetiredTarget {
+function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: RetiredTarget): RetiredTarget | undefined {
 	if (managedScopePlatform(scope) !== "win32") return target;
 	if (target.volumeGuid === undefined) return target;
 	const scopeIdentity = managedDirectoryIdentityForScope(scope);
-	if (scopeIdentity.volumeGuid === undefined || scopeIdentity.volumeGuid !== target.volumeGuid) return target;
+	if (scopeIdentity.volumeGuid === undefined || scopeIdentity.volumeGuid !== target.volumeGuid) return undefined;
 	const transcriptDirectory = path.dirname(target.path);
 	let directoryStat: fs.BigIntStats;
 	try {
@@ -4848,7 +4850,7 @@ function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: Retired
 		managedScopePlatform(scope),
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
-	if (directoryIdentity.volumeGuid !== target.volumeGuid) return target;
+	if (directoryIdentity.volumeGuid !== target.volumeGuid) return undefined;
 	let observedDev: bigint;
 	try {
 		const observed = captureManagedFileNoFollow(target.path);

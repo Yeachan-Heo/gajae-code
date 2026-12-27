@@ -518,7 +518,7 @@ describe("managed task-artifact owner cleanup", () => {
 		expect(fs.existsSync(fixture.ownerPath)).toBe(true);
 	});
 
-	it("fails closed for a legacy Windows receipt when the live capture has a volume GUID", async () => {
+	it("reconciles a legacy Windows receipt with the live capture volume GUID on the same volume", async () => {
 		const fixture = makeFixture();
 		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
 			...fixture.target,
@@ -533,10 +533,11 @@ describe("managed task-artifact owner cleanup", () => {
 			fixture.scope,
 			candidateFor(fixture.scope, fixture.transcriptPath),
 		);
-		expect(result.kind).not.toBe("deleted");
-		expect(result.kind).not.toBe("already_deleted");
-		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
-		expect(fs.existsSync(fixture.ownerPath)).toBe(true);
+		expect(result.kind).not.toBe("error");
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
+		const receipt = await ownerReceipt(fixture);
+		expect(receipt).toBeDefined();
+		expect(["owner_pending", "owner_retired"]).toContain(receipt?.state);
 	});
 
 	it("establishes async writer authority for an owner-bearing cold scope", async () => {

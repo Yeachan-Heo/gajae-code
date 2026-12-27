@@ -7,7 +7,11 @@ import type { NativeExactUnlinkResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
 import { collectGcDiskReport, resolveGcDiskPolicy } from "../src/gjc-runtime/gc-runtime";
 import { Broker } from "../src/sdk/broker/broker";
-import { MANAGED_SESSION_BINDING_FILE, type ManagedScope } from "../src/sdk/session-readonly/scope";
+import {
+	MANAGED_SESSION_BINDING_FILE,
+	type ManagedScope,
+	ManagedSessionScopeTestHooks,
+} from "../src/sdk/session-readonly/scope";
 import {
 	bindManagedGcSessionRetirementTarget,
 	discoverManagedGcSessionRetirementReceipts,
@@ -22,8 +26,10 @@ import { ManagedSessionDescendantStore } from "../src/session/internal/managed-s
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootStore,
+	TaskArtifactOwnerAccessTestHooks,
 } from "../src/session/internal/task-artifact-owner-access";
 import { hasSiblingTaskArtifactOwnerTranscript } from "../src/session/internal/task-artifact-owner-transcript";
+import { retireSessionTranscript } from "../src/session/session-retirement";
 import { FileSessionStorage } from "../src/session/session-storage";
 import {
 	OWNER_DIRECTORY,
@@ -53,6 +59,10 @@ const roots: string[] = [];
 
 afterEach(() => {
 	vi.restoreAllMocks();
+	ManagedSessionScopeTestHooks.platform = undefined;
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+	TaskArtifactOwnerAccessTestHooks.platform = undefined;
+	TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
 	for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -784,6 +794,44 @@ describe("owner-aware disk session retirement", () => {
 	);
 
 	for (const phase of ["prepared", "artifacts_removed"] as const) {
+		it(`advances a legacy base-format ${phase} continuation on the same Windows volume`, async () => {
+			const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+			const resolveDirectoryIdentity = (pathname: string) => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true as const,
+					platform: "win32" as const,
+					canonicalPath: `${volumeGuid}\\${path.basename(pathname)}`,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
+			ManagedSessionScopeTestHooks.platform = "win32";
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+			const fixture = makeFixture();
+			const persisted =
+				phase === "prepared" ? await publishPrepared(fixture) : await publishArtifactsRemoved(fixture);
+			expect(persisted.evidence.volumeGuid).toBeUndefined();
+			TaskArtifactOwnerAccessTestHooks.platform = "win32";
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+			const outcome = await retireSessionTranscript(
+				new FileSessionStorage(),
+				fixture.sessionsRoot,
+				fixture.transcriptPath,
+				{ managedScope: fixture.scope },
+			);
+			if (outcome.kind === "kept" && outcome.reason.includes("task_artifact_owner_continuation_evidence_mismatch"))
+				throw new Error(`legacy ${phase} continuation was refused: ${outcome.reason}`);
+			if (
+				outcome.kind === "cleanup_pending" &&
+				outcome.reason.includes("task_artifact_owner_continuation_evidence_mismatch")
+			)
+				throw new Error(`legacy ${phase} continuation was refused: ${outcome.reason}`);
+			const receipt = await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath);
+			expect(receipt).toBeDefined();
+			expect(["owner_pending", "owner_retired"]).toContain(receipt?.state);
+		});
+
 		it(`replays ${phase} through actual GC with persisted phase authority`, async () => {
 			const fixture = makeFixture();
 			await backdate(fixture.transcriptPath, 90);

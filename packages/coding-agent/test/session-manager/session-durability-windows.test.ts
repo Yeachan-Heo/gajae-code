@@ -1156,6 +1156,51 @@ describe("managed session Windows durability", () => {
 		expect(isRetiredIn(retired, candidate)).toBe(false);
 	});
 
+	it("refuses tombstone replay after a Windows volume GUID mismatch even when numeric identity matches", async () => {
+		const { cwd, agentDir, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const transcriptPath = path.join(legacy, "mismatched-volume-tombstone.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await Bun.write(transcriptPath, transcript("mismatched-volume-tombstone", cwd));
+		const listed = listManagedCandidates(scope);
+		if (listed.kind !== "complete" || !listed.owned[0]) throw new Error("Missing legacy candidate");
+		const candidate = listed.owned[0];
+		const volumeA = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+		const volumeB = "\\\\?\\Volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		const resolveVolume = (volume: string) => (pathname: string) => {
+			const stat = rawLstat(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true as const,
+				platform: "win32" as const,
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveVolume(volumeA);
+		expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
+			if (event.flow === "direct" && event.stage === "initial") throw new Error("test_crash");
+		};
+		try {
+			await expect(deleteManagedSessionCandidate(scope, candidate)).resolves.toMatchObject({
+				kind: "error",
+				message: "test_crash",
+			});
+		} finally {
+			ManagedSessionScopeTestHooks.beforeVerifiedDelete = undefined;
+		}
+		expect(syncFs.existsSync(transcriptPath)).toBe(true);
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveVolume(volumeB);
+		const restarted = resolveManagedScope({ cwd, agentDir, sessionsRoot });
+		if (restarted.kind !== "resolved") throw new Error(restarted.message);
+		await expect(prepareManagedSessionScopeForWrite(restarted.scope)).resolves.toMatchObject({ kind: "resolved" });
+		expect(syncFs.existsSync(transcriptPath)).toBe(true);
+	});
+
 	it("matches a base-version committed receipt after Windows device normalization", async () => {
 		const { cwd, sessionsRoot, scope } = await fixture();
 		const legacy = legacyDirectory(sessionsRoot, cwd);
