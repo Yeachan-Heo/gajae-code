@@ -34357,11 +34357,16 @@ export class AgentSession {
 		const sourceIdByMessage = new Map<AgentMessage, string>();
 		const sourceIdBySignature = new Map<string, string | null>();
 		const sourceIdByTimestamp = new Map<string, string | null>();
+		const sourceIdByContentSignature = new Map<string, string | null>();
 		const timestampKey = (message: AgentMessage): string | undefined => {
 			const timestamp = (message as { timestamp?: unknown }).timestamp;
 			return typeof timestamp === "number" && Number.isFinite(timestamp)
 				? `${message.role}:${timestamp}`
 				: undefined;
+		};
+		const contentKey = (message: AgentMessage): string | undefined => {
+			const content = (message as { content?: unknown }).content;
+			return content === undefined ? undefined : JSON.stringify({ role: message.role, content });
 		};
 		const messagesWithProvenance = messages.map(message => {
 			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
@@ -34369,6 +34374,11 @@ export class AgentSession {
 			if (key) {
 				const existing = sourceIdByTimestamp.get(key);
 				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			const contentSignature = contentKey(message);
+			if (contentSignature) {
+				const existing = sourceIdByContentSignature.get(contentSignature);
+				sourceIdByContentSignature.set(contentSignature, existing === undefined ? (entryId ?? null) : null);
 			}
 			if (!entryId) return message;
 			sourceIdByMessage.set(message, entryId);
@@ -34399,22 +34409,71 @@ export class AgentSession {
 		const converted = await this.#convertToLlm(transformedMessages);
 		// Retained Codex history is serialized from these transformed messages, so a context
 		// handler that rewrote or redacted a kept user turn is what later replay restores.
-		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
+		const retainedSourceMessages: AgentMessage[] = [];
+		const retainedSourceIndices: number[] = [];
+		for (let index = 0; index < transformedMessages.length; index++) {
+			const message = transformedMessages[index];
+			if (!message || !isUserAuthoredQueuedMessage(message)) continue;
+			retainedSourceMessages.push(message);
+			retainedSourceIndices.push(index);
+		}
 		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
 		// Carry source entry identity with the transformed messages: object identity survives
 		// reordering (including the built-in no-op), carried symbols survive spread clones,
-		// unique content matches unchanged clones, and a unique source timestamp covers
-		// security-boundary deep clones (such as function hooks) that drop symbols.
-		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
-		const retainedUserEntryIds = retainedSourceMessages.map(message => {
+		// and a unique source timestamp covers security-boundary deep clones (such as function
+		// hooks) that drop symbols. A role/content match is only used when the transformed turn
+		// still occupies its source slot and its content is unique, covering fresh clones that
+		// change only their timestamp without letting a rewritten turn borrow another turn's
+		// content match. Strong matches reserve their entry ids first, so two transformed turns
+		// can never share one source id; ambiguous, conflicting, or rewritten turns omit
+		// provenance instead of guessing by content or position alone.
+		const retainedUserEntryIds: Array<string | undefined> = retainedSourceMessages.map(() => undefined);
+		const reservedEntryIds = new Set<string>();
+		const contentFallbackIndices: number[] = [];
+		for (let index = 0; index < retainedSourceMessages.length; index++) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
 			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
-			if (direct) return direct;
+			if (direct) {
+				if (reservedEntryIds.has(direct)) continue;
+				reservedEntryIds.add(direct);
+				retainedUserEntryIds[index] = direct;
+				continue;
+			}
 			const signature = JSON.stringify(message);
 			const matched = sourceIdBySignature.get(signature);
-			if (matched !== undefined) return matched ?? undefined;
+			if (matched !== undefined) {
+				if (matched && !reservedEntryIds.has(matched)) {
+					reservedEntryIds.add(matched);
+					retainedUserEntryIds[index] = matched;
+				}
+				continue;
+			}
 			const key = timestampKey(message);
-			return key ? (sourceIdByTimestamp.get(key) ?? undefined) : undefined;
-		});
+			const matchedTimestamp = key ? sourceIdByTimestamp.get(key) : undefined;
+			if (matchedTimestamp !== undefined) {
+				if (matchedTimestamp && !reservedEntryIds.has(matchedTimestamp)) {
+					reservedEntryIds.add(matchedTimestamp);
+					retainedUserEntryIds[index] = matchedTimestamp;
+				}
+				continue;
+			}
+			contentFallbackIndices.push(index);
+		}
+		for (const index of contentFallbackIndices) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
+			const transformedIndex = retainedSourceIndices[index];
+			const sourceMessage = transformedIndex === undefined ? undefined : messagesWithProvenance[transformedIndex];
+			if (!sourceMessage) continue;
+			const contentSignature = contentKey(message);
+			if (!contentSignature || contentSignature !== contentKey(sourceMessage)) continue;
+			const matchedContent = sourceIdByContentSignature.get(contentSignature);
+			if (!matchedContent || matchedContent !== sourceIdByMessage.get(sourceMessage)) continue;
+			if (reservedEntryIds.has(matchedContent)) continue;
+			reservedEntryIds.add(matchedContent);
+			retainedUserEntryIds[index] = matchedContent;
+		}
 		return {
 			context: {
 				systemPrompt: [...this.agent.state.systemPrompt],
