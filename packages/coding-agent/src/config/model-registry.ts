@@ -9614,6 +9614,26 @@ export class ModelRegistry {
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
+	/** Preview the parent's stored account at the active model's dispatch destination. */
+	getTransferableCredentialRowId(model: Model<Api>, sessionId: string): number | undefined {
+		const provider = model.provider;
+		const owner = this.getAuthStorageOwner();
+		this.authStorage.assertPersistedCredentialContext(provider, sessionId, owner);
+		const baseUrl = this.#credentialBaseUrlForProvider(provider, modelCredentialBaseUrl(model), sessionId);
+		const row = this.authStorage.getEffectivePersistedCredentialRowId(provider, sessionId, { owner, baseUrl });
+		// A sticky parent already chose an account. Check that exact row at the
+		// model destination instead of ranking alternatives or switching accounts.
+		if (row === undefined) return undefined;
+		return this.authStorage.hasUsableAuth(provider, {
+			owner,
+			baseUrl,
+			sessionId,
+			credentialSelector: { kind: "id", value: String(row) },
+		})
+			? row
+			: undefined;
+	}
+
 	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
 	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
 		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
