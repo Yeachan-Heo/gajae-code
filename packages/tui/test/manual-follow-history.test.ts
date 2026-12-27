@@ -582,12 +582,12 @@ describe("host paging across a transcript rewind", () => {
 			expect(afterRewind.slice(0, -term.rows)).toEqual(beforeRewind.slice(0, -term.rows));
 			expect(visible(term)).toEqual([...retained.slice(-10), "status", "editor"]);
 
-			tui.scrollViewportBy(-1);
-			await Bun.sleep(0);
-			expect(offsets).toEqual([9, 10]);
 			tui.scrollViewportBy(1);
 			await Bun.sleep(0);
-			expect(offsets).toEqual([9, 10, 9]);
+			expect(offsets).toEqual([9, 8]);
+			tui.scrollViewportBy(-1);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 8, 9]);
 
 			const continuation = rows("next", 15);
 			body.addChild(new Text(continuation.join("\n"), 0, 0));
@@ -603,7 +603,7 @@ describe("host paging across a transcript rewind", () => {
 			expect(visible(term)).toEqual([...continuation.slice(5), "status", "editor"]);
 			tui.scrollViewportBy(-1);
 			await Bun.sleep(0);
-			expect(offsets).toEqual([9, 10, 9, 15]);
+			expect(offsets).toEqual([9, 8, 9, 15]);
 		} finally {
 			pending.resolve(9);
 			if (tui.isRunning) tui.stop();
