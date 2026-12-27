@@ -23,28 +23,39 @@ import type { Api, KnownProvider, Model, ModelCost, Usage } from "./types";
 type BundledCatalog = typeof import("./models.json");
 
 let bundledCatalog: BundledCatalog | undefined;
+let bundledCatalogOwned = false;
+let bundledCatalogRemaining = 0;
+let bundledCatalogExhausted = false;
 let providerNames: KnownProvider[] | undefined;
 const providerModelRegistry: Map<string, Map<string, Model<Api>>> = new Map();
 
-function getBundledCatalog(): BundledCatalog {
+function getBundledCatalog(): BundledCatalog | undefined {
 	// TS types a .json import as its contents; at runtime `with { type: "file" }`
 	// yields the file path (bunfs path in compiled binaries, disk path in dev).
 	if (bundledCatalog !== undefined) return bundledCatalog;
+	if (bundledCatalogExhausted) return undefined;
 	const resource = modelsJsonPath as unknown;
 	if (typeof resource === "string") {
 		bundledCatalog = JSON.parse(readFileSync(resource, "utf8")) as BundledCatalog;
+		bundledCatalogOwned = true;
 	} else if (resource !== null && typeof resource === "object") {
 		bundledCatalog = resource as BundledCatalog;
+		bundledCatalogOwned = false;
 	} else {
 		throw new Error("Bundled models catalog resource is invalid.");
 	}
+	const keys = Object.keys(bundledCatalog) as KnownProvider[];
+	providerNames ??= keys;
+	bundledCatalogRemaining = keys.length;
 	return bundledCatalog;
 }
 
 function getProviderModels(provider: GeneratedProvider): Map<string, Model<Api>> | undefined {
 	const cached = providerModelRegistry.get(provider);
 	if (cached) return cached;
-	const models = getBundledCatalog()[provider];
+	const catalog = getBundledCatalog();
+	if (!catalog) return undefined;
+	const models = catalog[provider];
 	if (!models) return undefined;
 	const policyBatchIds: string[] = [];
 	const policyBatch: Model<Api>[] = [];
@@ -58,6 +69,16 @@ function getProviderModels(provider: GeneratedProvider): Map<string, Model<Api>>
 		}
 		policyBatchIds.push(id);
 		policyBatch.push(normalized);
+	}
+	// Release each raw provider slice from the parsed JSON tree once extracted so
+	// the full ~2.6 MB raw catalog AST can be reclaimed after static model load.
+	if (bundledCatalogOwned) {
+		delete (catalog as Record<string, unknown>)[provider];
+		bundledCatalogRemaining -= 1;
+		if (bundledCatalogRemaining <= 0) {
+			bundledCatalog = undefined;
+			bundledCatalogExhausted = true;
+		}
 	}
 	// MiniMax's Anthropic M Plan selector is newer than the generated catalog
 	// seed and must remain available in offline/static model lists. Its 1M
@@ -110,7 +131,10 @@ export function getBundledModel<TApi extends Api = Api>(provider: GeneratedProvi
 export function getBundledProviders(): KnownProvider[] {
 	// Defensive copy: the old eager path returned a fresh Array.from(...), so
 	// callers may freely mutate their result without corrupting enumeration.
-	providerNames ??= Object.keys(getBundledCatalog()) as KnownProvider[];
+	if (providerNames === undefined) {
+		const catalog = getBundledCatalog();
+		providerNames ??= catalog ? (Object.keys(catalog) as KnownProvider[]) : [];
+	}
 	return providerNames.slice();
 }
 
