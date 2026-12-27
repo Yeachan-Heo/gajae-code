@@ -3,6 +3,7 @@ import { appendFile, mkdir, readdir, readFile, rename, unlink, writeFile } from 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as native from "@gajae-code/natives";
+import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
@@ -74,6 +75,32 @@ it("keeps only the collision error when the unpublished staging name is already 
 	}
 	await manager.discardStaged();
 	await manager.discardStaged();
+	expect(await readFile(final, "utf8")).toBe("other");
+	expect(await payload()).toBeUndefined();
+});
+
+it("retires the recorded move source without recapturing its staging name after a managed collision", async () => {
+	const { manager, store, final, payload } = await candidate(true);
+	const staged = manager.getSessionFile();
+	if (!store || !staged) throw new Error("Missing managed staging");
+	await writeFile(final, "other", { mode: 0o600, flag: "wx" });
+	const move = store.moveFileNoReplace.bind(store);
+	let collision: unknown;
+	using reads = spyOn(ManagedSessionDescendantStore.prototype, "readExpected");
+	using _move = spyOn(store, "moveFileNoReplace").mockImplementation(async (...args) => {
+		try {
+			return await move(...args);
+		} catch (error) {
+			collision = error;
+			reads.mockClear();
+			throw error;
+		}
+	});
+	const failure = await manager.commitStaged(deferred).catch((error: unknown) => error);
+	expect(collision).toBeInstanceOf(Error);
+	expect(failure).toBe(collision);
+	expect(reads.mock.calls.map(([name]) => name)).not.toContain(path.basename(staged));
+	await expect(readFile(staged)).rejects.toMatchObject({ code: "ENOENT" });
 	expect(await readFile(final, "utf8")).toBe("other");
 	expect(await payload()).toBeUndefined();
 });
