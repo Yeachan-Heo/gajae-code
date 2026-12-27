@@ -18,6 +18,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { applyStartupModelProfiles } from "../src/main";
 
 // Coverage for `session.resumeModelBehavior`: by default (`keepSessionModel`),
 // resuming a session restores the model the session last used, even if the
@@ -451,6 +452,54 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(session.getActiveModelProfile()).toBe("opus-codex");
 		expect(settings.getOverride("modelRoles")).toEqual(modelRoles);
 		expect(settings.getOverride("task.agentModelOverrides")).toEqual(agentModelOverrides);
+	});
+
+	it.each([
+		"keepSessionModel",
+		"useCurrentDefault",
+	] as const)("applies the configured profile on cold root startup with a preserved selection and %s", async resumeModelBehavior => {
+		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
+		const opusSelector = `${opus.provider}/${opus.id}`;
+		const profile: ModelProfileDefinition = {
+			name: "cold-resume-profile",
+			source: "user",
+			requiredProviders: ["anthropic"],
+			modelMapping: { default: opusSelector, executor: opusSelector },
+		};
+		vi.spyOn(modelRegistry, "refresh").mockResolvedValue(undefined);
+		vi.spyOn(modelRegistry, "getModelProfiles").mockReturnValue(new Map([[profile.name, profile]]));
+		vi.spyOn(modelRegistry, "getModelProfile").mockImplementation(name =>
+			name === profile.name ? profile : undefined,
+		);
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"modelProfile.default": profile.name,
+			"session.resumeModelBehavior": resumeModelBehavior,
+		});
+		const sessionFile = await createPersistedTarget(opus, settings);
+		await targetSession!.setModelTemporary(sonnet, undefined, {
+			cause: "user-selection",
+			persistAsSessionDefault: true,
+			preserveGlobalProfile: true,
+		});
+		await targetSession!.sessionManager.flush();
+		session = await createSdkColdSession(sessionFile, settings);
+		const savedChain = session.getConfiguredModelChainState("default");
+		expect(savedChain).toMatchObject({ origin: "model_selection", preserveGlobalProfile: true });
+		if (resumeModelBehavior === "keepSessionModel") expect(session.model?.id).toBe(sonnet.id);
+
+		await applyStartupModelProfiles({ session, settings, modelRegistry, parsedArgs: {} });
+
+		expect(session.getActiveModelProfile()).toBe(profile.name);
+		expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe(opusSelector);
+		if (resumeModelBehavior === "keepSessionModel") {
+			expect(session.model?.id).toBe(sonnet.id);
+			expect(session.getConfiguredModelChainState("default")).toEqual(savedChain);
+		} else {
+			expect(session.model?.id).toBe(opus.id);
+			expect(session.getConfiguredModelChainState("default")?.origin).toBe("profile-activation");
+		}
 	});
 
 	it("retains a matching durable profile's runtime role layer across a preserved-selection cross-file resume", async () => {

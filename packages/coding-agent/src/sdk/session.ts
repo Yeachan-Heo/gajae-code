@@ -7516,7 +7516,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 		}
-		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
+		// Only a successful saved-chain restore owns the startup model. An explicit model,
+		// useCurrentDefault, or a rejected selector must not inherit the transcript marker.
+		const restoredPreservedDefault =
+			persistedDefaultChain?.preserveGlobalProfile === true &&
+			!interruptedMaterialization &&
+			restoredSavedSelector !== undefined;
+		if (retainedRecoveryBindingsAfterLateRestore || restoredPreservedDefault) {
+			session.markStartupRecoveryBindingsRequired();
+		}
 		if (recoveredSessionDefault)
 			session.installRecoveredDefaultFallbackChain(
 				recoveredSessionDefault.entries,
