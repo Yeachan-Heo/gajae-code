@@ -635,7 +635,7 @@ describe("broker session.resume with a host-supplied session store", () => {
 			);
 			expect(response).toMatchObject({ ok: false, error: { code: "unavailable" } });
 			expect(storage.existsSync(sessionPath)).toBe(true);
-			expect(await fs.stat(sessionPath).then(() => true, () => false)).toBe(true);
+			expect(await fs.stat(sessionPath).catch(() => null)).not.toBeNull();
 			expect(broker.index.listSessions().sessions.some(row => row.sessionId === sessionId)).toBe(true);
 		} finally {
 			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
