@@ -7013,7 +7013,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return undefined;
 		};
-		for (;;) {
+		admission: for (;;) {
 			while (model && (savedModelCommitChanged() || (sharedRestore && savedModelCommitPending()))) {
 				const selected = model;
 				const { provider, id } = selected;
@@ -7128,16 +7128,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					if (commitSinceSelection()) continue;
 					reboundPrompt = rebuilt.systemPrompt;
 				}
-				// An ordinary provider refresh does not advance the saved commit generation.
-				// It may restore the primary or invalidate exclusion while the successor is prepared.
-				if (
-					selectedModelRemoved &&
-					(!(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) ||
-						!(await isSelectedModelRemoved()) ||
-						!modelRegistry.find(rebound.provider, rebound.id, credentialSessionId))
-				) {
-					selectionInterrupted = true;
-					continue;
+				// Ordinary listings do not advance the commit generation. Wait outside the restore
+				// reservation and retain the original chain position until both fences are stable.
+				if (selectedModelRemoved) {
+					for (;;) {
+						const listingsCurrent = await modelRegistry.waitForSavedModelListings(provider, rebound.provider);
+						if (commitSinceSelection()) continue admission;
+						const verified =
+							(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) &&
+							(await isSelectedModelRemoved());
+						if (sharedRestore) await modelRegistry.waitForSavedModelCommit();
+						if (commitSinceSelection()) continue admission;
+						if (!listingsCurrent()) continue;
+						if (!verified || !modelRegistry.find(rebound.provider, rebound.id, credentialSessionId)) {
+							selectionInterrupted = true;
+							continue admission;
+						}
+						break;
+					}
 				}
 				if (commitSinceSelection()) continue;
 				systemPrompt = reboundPrompt;
@@ -7146,6 +7154,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				modelSelectedApi = rebound.api;
 				thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
 				selectionInterrupted = false;
+				// The successor already passed the final commit wait; don't reopen an await gap.
+				if (selectedModelRemoved) break admission;
 			}
 			if (!sharedRestore) break;
 			const generation = modelRegistry.savedModelCommitGeneration;

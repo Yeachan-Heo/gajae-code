@@ -3041,6 +3041,7 @@ export class ModelRegistry {
 	#pendingCatalogMutations = 0;
 	#catalogRefreshGeneration = 0;
 	#providerRefreshGenerations = new Map<string, number>();
+	#pendingProviderRefreshes = new Map<string, Promise<void>>();
 	// Resumed scopes validating and selecting saved models; other contexts' discovery waits.
 	#savedModelRestoreReservations = new Map<string, { count: number; released: PromiseWithResolvers<void> }>();
 	// Synchronous static reloads requested during a restore; applied when the last reservation releases.
@@ -4217,6 +4218,24 @@ export class ModelRegistry {
 		this.#backgroundRefreshes.set(contextKey, refreshPromise);
 	}
 
+	/** @internal After releasing restore reservations, fence both listings through synchronous admission. */
+	async waitForSavedModelListings(primary: string, successor: string): Promise<() => boolean> {
+		for (;;) {
+			if (this.#disposed) throw new Error("Model registry is disposed");
+			const pending = this.#pendingProviderRefreshes.get(primary) ?? this.#pendingProviderRefreshes.get(successor);
+			if (pending) {
+				await this.#untilDisposed(pending);
+				continue;
+			}
+			const primaryGeneration = this.#providerRefreshGenerations.get(primary);
+			const successorGeneration = this.#providerRefreshGenerations.get(successor);
+			return () =>
+				!this.#disposed &&
+				this.#providerRefreshGenerations.get(primary) === primaryGeneration &&
+				this.#providerRefreshGenerations.get(successor) === successorGeneration;
+		}
+	}
+
 	async refreshProvider(
 		providerId: string,
 		strategy: ModelRefreshStrategy = "online",
@@ -4232,7 +4251,7 @@ export class ModelRegistry {
 		}
 		const providerRefreshGeneration = (this.#providerRefreshGenerations.get(providerId) ?? 0) + 1;
 		this.#providerRefreshGenerations.set(providerId, providerRefreshGeneration);
-		await this.#enqueueCatalogMutation(async () => {
+		const run = this.#enqueueCatalogMutation(async () => {
 			if (this.#disposed) return;
 			const refreshGeneration = this.#catalogRefreshGeneration;
 			this.#suspendRebuild();
@@ -4269,6 +4288,19 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 		});
+		// Catalog mutations serialize, so waiting for the newest generation also drains earlier ones.
+		if (this.#providerRefreshGenerations.get(providerId) === providerRefreshGeneration)
+			this.#pendingProviderRefreshes.set(providerId, run);
+		try {
+			await run;
+		} catch (error) {
+			// An unexpected rejection can precede normal discovery failure bookkeeping.
+			this.#configuredDiscoveryEvidence.delete(providerId);
+			this.#descriptorDiscoveryEvidence.delete(providerId);
+			throw error;
+		} finally {
+			if (this.#pendingProviderRefreshes.get(providerId) === run) this.#pendingProviderRefreshes.delete(providerId);
+		}
 	}
 
 	/**

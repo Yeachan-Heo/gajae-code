@@ -3196,6 +3196,89 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(servedRefresh).toBe(true);
 			});
 
+		for (const result of ["restored", "overlapping", "503", "excluded"] as const)
+			test(`a primary listing held past final successor exclusion: ${result}`, async () => {
+				const primary = "fixture-commit-a";
+				const successor = "fixture-commit-b";
+				const kept = "kept.commit.example.test";
+				await seedProviders({ [primary]: OLD, [successor]: kept });
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const waiting = Promise.withResolvers<void>();
+				const refreshes: Promise<void>[] = [];
+				let requests = 0;
+				using _fetch = hookFetch(async input => {
+					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+					if (host === OLD || host === kept) return Response.json({ data: [{ id: commitModel }] });
+					if (host !== NEW) throw new Error(`Unexpected catalog host: ${host}`);
+					if (!refreshes.length) return Response.json({ data: [{ id: "other-model" }] });
+					requests++;
+					entered.resolve();
+					await release.promise;
+					if (result === "503") return new Response("unavailable", { status: 503 });
+					const excluded = result === "excluded" || (result === "overlapping" && requests === 1);
+					return Response.json({ data: [{ id: excluded ? "other-model" : commitModel }] });
+				});
+				await modelRegistry.refreshProvider(primary, "online", commitScope);
+				await modelRegistry.refreshProvider(successor, "online", commitScope);
+				const excluded = modelRegistry.isModelExcludedByCurrentEndpoint.bind(modelRegistry);
+				let exclusions = 0;
+				using _excluded = vi
+					.spyOn(modelRegistry, "isModelExcludedByCurrentEndpoint")
+					.mockImplementation(async (model, scope) => {
+						const removed = await excluded(model, scope);
+						// The second exclusion is the final async check, after successor authentication.
+						if (removed && model.provider === primary && scope === commitScope && ++exclusions === 2) {
+							refreshes.push(modelRegistry.refreshProvider(primary, "online", commitScope));
+							await Promise.race([entered.promise, ...refreshes]);
+							if (result === "overlapping")
+								refreshes.push(modelRegistry.refreshProvider(primary, "online", commitScope));
+						}
+						return removed;
+					});
+				const wait = modelRegistry.waitForSavedModelListings.bind(modelRegistry);
+				using _wait = vi.spyOn(modelRegistry, "waitForSavedModelListings").mockImplementation((first, next) => {
+					const settled = wait(first, next);
+					if (refreshes.length) waiting.resolve();
+					return settled;
+				});
+				const startup = createAgentSession({
+					...sharedRegistrySessionOptions(
+						commitSession(`${primary}/${commitModel}`, `${successor}/${commitModel}`),
+					),
+					extensions: [
+						async () => {
+							await queueCommit({ [primary]: NEW, [successor]: kept });
+							await modelRegistry.refreshProvider(primary, "online", commitScope);
+						},
+					],
+				});
+				try {
+					const first = await Promise.race([
+						waiting.promise.then(() => "waiting"),
+						startup.then(() => "admitted"),
+					]);
+					expect(first).toBe("waiting");
+					release.resolve();
+					await Promise.all(refreshes);
+					if (result === "503") {
+						await expect(startup).rejects.toThrow(`Model ${primary}/${commitModel} is no longer available`);
+					} else {
+						expect((await startup).session.model?.provider).toBe(result === "excluded" ? successor : primary);
+					}
+					expect(requests).toBe(result === "overlapping" ? 2 : 1);
+				} finally {
+					entered.resolve();
+					waiting.resolve();
+					release.resolve();
+					await startup.then(
+						({ session }) => session.dispose(),
+						() => undefined,
+					);
+					await Promise.all(refreshes);
+				}
+			});
+
 		test("a failed changed-endpoint listing cannot turn cache eviction into proof of removal", async () => {
 			const KEPT = "kept.commit.example.test";
 			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": KEPT }, { pin: false, keyless: false });
