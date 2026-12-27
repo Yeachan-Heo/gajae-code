@@ -2194,14 +2194,16 @@ export class TUI extends Container {
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
-			// Release input only after acknowledgment or a bounded reset and
-			// handoff to local paging. An offline host cannot freeze the editor.
-			const queued = this.#hostInput;
-			this.#hostInput = [];
-			const owner = this.#focusedComponent;
-			for (const data of queued) {
-				if (this.#stopped || owner !== this.#focusedComponent) break;
-				this.#handleInput(data);
+			// Replaying into the input gate would retry indefinitely while offline.
+			// Keep the queue until fresh input or an explicit follow confirms live.
+			if (!this.#hostScrollNeedsReset) {
+				const queued = this.#hostInput;
+				this.#hostInput = [];
+				const owner = this.#focusedComponent;
+				for (const data of queued) {
+					if (this.#stopped || owner !== this.#focusedComponent) break;
+					this.#handleInput(data);
+				}
 			}
 		}
 	}
@@ -2215,9 +2217,9 @@ export class TUI extends Container {
 	}
 
 	#followHostHistory(): boolean {
-		const active = this.#hostHistoryTop !== undefined;
-		if (active) this.#moveHostHistory(0);
-		return active;
+		const paged = this.#hostHistoryTop !== undefined;
+		if (paged || (this.#hostScrollNeedsReset && this.#inFlightHostOffset === undefined)) this.#moveHostHistory(0);
+		return paged || this.#hostScrollNeedsReset;
 	}
 
 	scrollViewportBy(
@@ -2628,8 +2630,7 @@ export class TUI extends Container {
 				return { status: "rejected", reason: "invalid-geometry" };
 			if (!this.#validRect(request.rect)) return { status: "rejected", reason: "invalid-geometry" };
 			if (!this.terminalAvailable) return { status: "rejected", reason: "terminal-unavailable" };
-			// Input may fail over locally after a lost reset. Raster output must
-			// still wait for proof that the host actually returned to live.
+			// Local paging alone does not confirm that the host returned to live.
 			if (this.manualViewportActive || this.#hostScrollNeedsReset)
 				return { status: "rejected", reason: "manual-viewport" };
 			if (
@@ -4056,7 +4057,8 @@ export class TUI extends Container {
 	}
 
 	#handleInput(data: string): void {
-		const hostPaging = this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined;
+		const hostPaging =
+			this.#hostHistoryTop !== undefined || this.#inFlightHostOffset !== undefined || this.#hostScrollNeedsReset;
 		// Native history coordinates don't identify live cells, even while a
 		// return is pending. Never deliver them now or replay them after typing.
 		if (hostPaging && data.startsWith("\x1b[<") && parseSgrMouseEvent(data)?.kind !== "wheel") return;
@@ -4076,7 +4078,7 @@ export class TUI extends Container {
 				!matchesKey(data, "pageDown"))
 		) {
 			this.#hostInput.push(data);
-			if (this.#hostInput.length === 1) this.#followHostHistory();
+			if (this.#hostInput.length === 1 || this.#inFlightHostOffset === undefined) this.#followHostHistory();
 			return;
 		}
 		if (this.#inputListeners.size > 0) {

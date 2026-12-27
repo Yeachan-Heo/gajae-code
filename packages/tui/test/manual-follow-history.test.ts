@@ -163,6 +163,8 @@ describe("native history after following a manual viewport", () => {
 		"resume",
 		"stop",
 		"disconnect",
+		"disconnect then follow",
+		"disconnect before typing",
 		"replace",
 		"interrupt",
 		"click",
@@ -172,13 +174,17 @@ describe("native history after following a manual viewport", () => {
 		const page = Promise.withResolvers<number>();
 		const live = Promise.withResolvers<number>();
 		const offsets: number[] = [];
+		const recovery = Promise.withResolvers<number>();
+		const disconnected = action.startsWith("disconnect");
+		const listened: string[] = [];
 		const received: string[] = [];
 		let clicks = 0;
 		const tui = new TUI(term, undefined, {
 			scrollHistory: async offset => {
 				offsets.push(offset);
 				if (offsets.length === 1) return page.promise;
-				if (action === "disconnect" && offset === 0 && offsets.length === 3) return undefined;
+				if (disconnected && offsets.length === 3) return undefined;
+				if (disconnected && offsets.length > 4) return recovery.promise;
 				return offset === 0 ? live.promise : offset;
 			},
 		});
@@ -200,6 +206,7 @@ describe("native history after following a manual viewport", () => {
 		tui.setFocus(footer);
 		tui.addInputListener(data => {
 			if (data === "\x1b[5~") return { consume: tui.scrollViewportPages(-1) };
+			if (data === "\r") listened.push(data);
 			return undefined;
 		});
 		try {
@@ -228,9 +235,13 @@ describe("native history after following a manual viewport", () => {
 				return;
 			}
 			const input = ["x", "\x1b[200~pasted text\x1b[201~", "\r"];
-			for (const data of input) term.sendInput(data);
+			if (action === "disconnect before typing") {
+				expect(tui.followLiveViewport()).toBe(true);
+			} else {
+				for (const data of input) term.sendInput(data);
+			}
 			await Bun.sleep(0);
-			expect(offsets).toEqual(action === "disconnect" ? [9, 1, 0, 0] : [9, 1, 0]);
+			expect(offsets).toEqual(disconnected ? [9, 1, 0, 0] : [9, 1, 0]);
 			expect(received).toEqual([]);
 			if (action === "interrupt") {
 				// Cancel before the host returns. A pending Enter must not be
@@ -246,15 +257,37 @@ describe("native history after following a manual viewport", () => {
 			}
 			if (action === "stop") tui.stop();
 			if (action === "replace") tui.setViewportOutputSource({ identity: "other", revision: 0n });
-			if (action === "disconnect") live.reject(new Error("offline"));
-			else live.resolve(0);
+			if (disconnected) {
+				live.reject(new Error("offline"));
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 1, 0, 0]);
+				expect(received).toEqual([]);
+				expect(listened).toEqual([]);
+				if (action === "disconnect then follow") {
+					expect(tui.followLiveViewport()).toBe(true);
+					expect(offsets).toEqual([9, 1, 0, 0, 0]);
+				}
+				if (action === "disconnect before typing") {
+					for (const data of input) term.sendInput(data);
+				}
+				term.sendInput("y");
+				term.sendInput("\r");
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 1, 0, 0, 0]);
+				expect(received).toEqual([]);
+				expect(listened).toEqual([]);
+				recovery.resolve(0);
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 1, 0, 0, 0]);
+				expect(received).toEqual([...input, "y", "\r"]);
+				expect(listened).toEqual(["\r", "\r"]);
+				return;
+			}
+			live.resolve(0);
 			await Bun.sleep(0);
 			expect(received).toEqual(action === "stop" || action === "replace" ? [] : input);
-			if (action === "disconnect") {
-				term.sendInput("y");
-				expect(received).toEqual([...input, "y"]);
-			}
 		} finally {
+			recovery.resolve(0);
 			page.resolve(4);
 			live.resolve(0);
 			if (tui.isRunning) tui.stop();
