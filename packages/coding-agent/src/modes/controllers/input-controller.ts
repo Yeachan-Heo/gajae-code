@@ -3601,7 +3601,7 @@ export class InputController {
 				}
 			}
 		}
-		this.ctx.ui.requestRender();
+		this.ctx.ui.requestRender(false, "tools.expansion");
 	}
 
 	toggleThinkingBlockVisibility(): void {

@@ -385,6 +385,47 @@ test("SdkClient settles owner responses before isolated frame observers", async 
 	});
 });
 
+test("SdkClient preserves frame observer arrival order across deferred correlated responses", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token");
+		const socket = await connect(client);
+		const observed: string[] = [];
+		client.onFrame(frame => {
+			if (frame.type === "control_response" && typeof frame.id === "string") {
+				observed.push(`response:${frame.id}`);
+				return;
+			}
+			if (frame.type === "event") {
+				const payload = frame.payload as { event_type?: unknown; type?: unknown } | undefined;
+				observed.push(String(payload?.event_type ?? payload?.type));
+			}
+		});
+		let atFirstContinuation: string[] = [];
+		let atSecondContinuation: string[] = [];
+		const first = client.control("first").then(() => {
+			atFirstContinuation = observed.slice();
+		});
+		const second = client.control("second").then(() => {
+			atSecondContinuation = observed.slice();
+		});
+		await flush();
+		const firstFrame = sent(socket, 0);
+		const secondFrame = sent(socket, 1);
+
+		socket.message({ type: "control_response", id: firstFrame.id, ok: true, result: { settled: true } });
+		socket.message({ type: "event", payload: { type: "agent_start" } });
+		socket.message({ type: "control_response", id: secondFrame.id, ok: true, result: { settled: true } });
+		expect(observed).toEqual([]);
+
+		await Promise.all([first, second]);
+		for (let index = 0; index < 6 && observed.length < 3; index++) await Bun.sleep(0);
+		expect(atFirstContinuation).toEqual([`response:${firstFrame.id}`]);
+		expect(atSecondContinuation).toEqual([`response:${firstFrame.id}`, "agent_start", `response:${secondFrame.id}`]);
+		expect(observed).toEqual([`response:${firstFrame.id}`, "agent_start", `response:${secondFrame.id}`]);
+		await client.close();
+	});
+});
+
 test("SdkClient rejects malformed frames and marks a lost sent response uncertain", async () => {
 	await withFakeTransport(async () => {
 		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 0 });
