@@ -8,6 +8,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentSession, isSessionDisposalIncompleteError } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import * as browserCleanup from "@gajae-code/coding-agent/tools/browser/owner-cleanup";
 import * as tabSupervisor from "@gajae-code/coding-agent/tools/browser/tab-supervisor";
 import type { Process } from "@gajae-code/natives";
 import { logger, TempDir } from "@gajae-code/utils";
@@ -21,7 +22,7 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 	let tempDir: TempDir;
 	let authStorage: AuthStorage;
 	let session: AgentSession;
-	let releaseTabs: Mock<typeof tabSupervisor.releaseTabsForOwner>;
+	let releaseTabs: Mock<typeof browserCleanup.releaseTabsForOwnerIfLoaded>;
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@gjc-disposal-browser-timeout-");
@@ -38,7 +39,7 @@ describe("AgentSession disposal with browser tab release timeout", () => {
 			settings: Settings.isolated(),
 			modelRegistry: new ModelRegistry(authStorage),
 		});
-		releaseTabs = vi.spyOn(tabSupervisor, "releaseTabsForOwner").mockResolvedValue(0);
+		releaseTabs = vi.spyOn(browserCleanup, "releaseTabsForOwnerIfLoaded").mockResolvedValue(0);
 	});
 
 	afterEach(async () => {
