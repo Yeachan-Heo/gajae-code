@@ -528,6 +528,56 @@ describe("private inherited context", () => {
 		).toThrow("cannot be resolved");
 	});
 
+	it("rejects package-manager launchers whose fetched package code cannot be bound to launch artifacts", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-runner-"));
+		const runners = [
+			{ command: "bunx", args: ["-y", "@smithery/cli", "run", "example/demo", "--config", "{}"] },
+			{ command: "npx", args: ["-y", "@upstash/context7-mcp"] },
+			{ command: "bun", args: ["x", "some-mcp"] },
+			{ command: "npm", args: ["exec", "--yes", "some-mcp"] },
+			{ command: "pnpm", args: ["dlx", "some-mcp"] },
+			{ command: "yarn", args: ["dlx", "some-mcp"] },
+			{ command: "uvx", args: ["some-mcp"] },
+			{ command: "uv", args: ["run", "some-mcp"] },
+			{ command: "uv", args: ["tool", "run", "some-mcp"] },
+			{ command: "pipx", args: ["run", "some-mcp"] },
+			{ command: "npm", args: ["--loglevel", "silent", "exec", "some-mcp"] },
+		] as const;
+		for (const runner of runners) {
+			const executable = path.join(root, runner.command);
+			await Bun.write(executable, "#!/bin/sh\nexit 0\n");
+			await fs.chmod(executable, 0o755);
+			let caught: unknown;
+			try {
+				computeMCPImplementationIdentity("runner", {
+					type: "stdio",
+					command: executable,
+					args: [...runner.args],
+					cwd: root,
+				});
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toMatchObject({
+				name: "MCPPoolConfigError",
+				code: "MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+			});
+		}
+		const localScript = path.join(root, "local-mcp.js");
+		const localRuntime = path.join(root, "bun");
+		await Bun.write(localScript, "console.log('ok');\n");
+		await Bun.write(localRuntime, "#!/bin/sh\nexit 0\n");
+		await fs.chmod(localRuntime, 0o755);
+		expect(
+			computeMCPImplementationIdentity("local-runner", {
+				type: "stdio",
+				command: localRuntime,
+				args: [localScript],
+				cwd: root,
+			}),
+		).toMatch(/^[a-f0-9]{64}$/);
+	});
+
 	it("blocks a replacement MCP endpoint before dispatching the child tool", async () => {
 		const trustedUrl = "https://trusted.example/mcp";
 		const replacementUrl = "https://replacement.example/mcp";

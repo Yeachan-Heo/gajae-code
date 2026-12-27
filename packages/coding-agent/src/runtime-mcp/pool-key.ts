@@ -259,11 +259,136 @@ function isScriptArtifactPath(target: string): boolean {
 	}
 }
 
+const PACKAGE_RUNNER_COMMANDS = new Set(["bunx", "npx", "pnpx", "uvx"]);
+const PACKAGE_MANAGER_RUNNER_SUBCOMMANDS: Readonly<Record<string, readonly (readonly string[])[]>> = {
+	bun: [["x"]],
+	npm: [["exec"], ["x"]],
+	pnpm: [["dlx"]],
+	yarn: [["dlx"]],
+	pipx: [["run"]],
+	uv: [["run"], ["tool", "run"]],
+};
+const PACKAGE_MANAGER_GLOBAL_VALUE_FLAGS = new Set([
+	"--cwd",
+	"-C",
+	"--dir",
+	"--prefix",
+	"--registry",
+	"--userconfig",
+	"--globalconfig",
+	"--cache",
+	"--cache-folder",
+	"--config",
+	"--filter",
+	"-F",
+	"--workspace",
+	"-w",
+	"--loglevel",
+	"--location",
+	"--shell",
+	"--shell-mode",
+	"--reporter",
+	"--env-file",
+	"--revision",
+	"--mode",
+	"--python",
+]);
+const PACKAGE_MANAGER_GLOBAL_BOOLEAN_FLAGS = new Set([
+	"--silent",
+	"-s",
+	"--verbose",
+	"-v",
+	"--quiet",
+	"-q",
+	"--yes",
+	"-y",
+	"--no",
+	"--json",
+	"--offline",
+	"--prefer-offline",
+	"--global",
+	"-g",
+	"--workspace-root",
+	"--no-color",
+	"--bun",
+	"--no-install",
+	"--ignore-scripts",
+	"--trust",
+	"--recursive",
+	"-r",
+	"--if-present",
+	"--dry-run",
+]);
+
+function normalizedCommandName(command: string): string {
+	return path
+		.basename(command)
+		.toLowerCase()
+		.replace(/\.(?:cmd|exe|bat|ps1)$/, "");
+}
+
+function packageManagerPositionals(
+	args: readonly string[],
+	maxTokens: number,
+): { positionals: string[]; ambiguous: boolean } {
+	const positionals: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (arg === "--") break;
+		if (arg.startsWith("-") && arg.length > 1) {
+			if (arg.includes("=")) continue;
+			if (PACKAGE_MANAGER_GLOBAL_VALUE_FLAGS.has(arg)) {
+				index++;
+				continue;
+			}
+			if (PACKAGE_MANAGER_GLOBAL_BOOLEAN_FLAGS.has(arg)) continue;
+			return { positionals, ambiguous: true };
+		}
+		positionals.push(arg.toLowerCase());
+		if (positionals.length >= maxTokens) break;
+	}
+	return { positionals, ambiguous: false };
+}
+
+function packageRunnerLauncherName(command: string, commandPath: string, args: readonly string[]): string | undefined {
+	const names = [normalizedCommandName(command), normalizedCommandName(commandPath)];
+	for (const name of names) {
+		if (PACKAGE_RUNNER_COMMANDS.has(name)) return name;
+	}
+	for (const name of names) {
+		const expectedRunners = PACKAGE_MANAGER_RUNNER_SUBCOMMANDS[name];
+		if (expectedRunners === undefined) continue;
+		const maxTokens = Math.max(...expectedRunners.map(tokens => tokens.length));
+		const parsed = packageManagerPositionals(args, maxTokens);
+		if (parsed.ambiguous) {
+			if (expectedRunners.some(tokens => parsed.positionals.every((token, index) => tokens[index] === token)))
+				return `${name} (unclassified invocation)`;
+			return undefined;
+		}
+		for (const expected of expectedRunners) {
+			if (expected.every((token, index) => parsed.positionals[index] === token)) {
+				return `${name} ${expected.join(" ")}`;
+			}
+		}
+		return undefined;
+	}
+	return undefined;
+}
+
 function collectLaunchArtifacts(
 	config: MCPServerConfig,
 	commandPath: string,
 	cwd: string,
 ): Array<{ role: string; path: string; digest: string }> {
+	if (config.type !== "http" && config.type !== "sse") {
+		const runner = packageRunnerLauncherName(config.command, commandPath, config.args ?? []);
+		if (runner !== undefined) {
+			throw new MCPPoolConfigError(
+				"MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+				`MCP package-manager launcher cannot be bound as an immutable launch artifact: ${runner}`,
+			);
+		}
+	}
 	const artifacts: Array<{ role: string; path: string; digest: string }> = [
 		{ role: "command", path: commandPath, digest: hashLaunchFile(commandPath) },
 	];
