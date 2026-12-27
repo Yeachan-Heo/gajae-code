@@ -41,19 +41,45 @@ import {
 	renderJsonTreeLines,
 } from "../../tools/json-tree";
 import { runWithWorkspaceConfine } from "../../tools/path-utils";
-import { formatExpandHint, replaceTabs, resolveImageOptions, truncateToWidth } from "../../tools/render-utils";
+import {
+	formatExpandHint,
+	replaceTabs,
+	resolveImageOptions,
+	shortenPath,
+	TRUNCATE_LENGTHS,
+	truncateToWidth,
+} from "../../tools/render-utils";
 import { toolRenderers } from "../../tools/renderers";
+import { safeSubsessionError } from "../../tools/subsession";
 import { WorkspaceConfinement } from "../../tools/workspace-confine";
-import { renderStatusLine, sanitizeStatusLineText } from "../../tui";
+import { renderStatusLine } from "../../tui";
 import {
 	containsSixelSequence,
 	getSixelLineMask,
 	isSixelPassthroughEnabled,
 	sanitizeWithOptionalSixelPassthrough,
 } from "../../utils/sixel";
+import { sanitizeStatusText } from "../shared";
+import type { InteractiveModeContext } from "../types";
 import { renderDiff } from "./diff";
 
 const SGR_FINAL = 0x6d;
+
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+function receiptReference(value: unknown): string | undefined {
+	return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value) ? value : undefined;
+}
+
+function receiptText(value: unknown): string {
+	return typeof value === "string"
+		? truncateToWidth(replaceTabs(sanitizeStatusText(value)), TRUNCATE_LENGTHS.CONTENT)
+		: "";
+}
 
 function isPaintHex(code: number): boolean {
 	return (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66);
@@ -702,8 +728,19 @@ function resolveEditModeForTool(toolName: string, tool: AgentTool | undefined): 
 	return (tool as { mode?: EditMode } | undefined)?.mode;
 }
 
+export function hubReceiptOptions(name: string, ctx: InteractiveModeContext): ToolExecutionOptions | undefined {
+	if (name !== "task" && name !== "subagent" && name !== "subsession") return;
+	return {
+		observerShortcut: ctx.keybindings.getDisplayString("app.session.observe"),
+		parentAgentId: ctx.session.getAgentId(),
+	};
+}
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
+	/** Effective app.session.observe binding, supplied by the owning UI. */
+	observerShortcut?: string;
+	parentAgentId?: string;
 	editFuzzyThreshold?: number;
 	editAllowFuzzy?: boolean;
 	/** Internal observer for visible asynchronous renderer mutations. */
@@ -764,10 +801,12 @@ export class ToolExecutionComponent extends Container {
 	#expanded = false;
 	#manuallyExpanded: boolean | undefined;
 	#showImages: boolean;
+	#observerShortcut: string | undefined;
+	#parentAgentId: string | undefined;
 	#editFuzzyThreshold: number | undefined;
 	#editAllowFuzzy: boolean | undefined;
 	#isPartial = true;
-	#deferredResult?: { start: Component; append: (start: Component) => void };
+	#callOnly = false;
 	#tool?: AgentTool;
 	#intentArgVisibility?: IntentArgumentVisibility;
 	#ui: TUI;
@@ -837,6 +876,8 @@ export class ToolExecutionComponent extends Container {
 		this.#toolName = toolName;
 		this.#toolLabel = tool?.label ?? toolName;
 		this.#showImages = options.showImages ?? true;
+		this.#observerShortcut = options.observerShortcut;
+		this.#parentAgentId = options.parentAgentId;
 		this.#editFuzzyThreshold = options.editFuzzyThreshold;
 		this.#editAllowFuzzy = options.editAllowFuzzy;
 		this.#onVisibleTranscriptMutation = options.onVisibleTranscriptMutation;
@@ -867,6 +908,9 @@ export class ToolExecutionComponent extends Container {
 			this.addChild(this.#contentBox);
 		} else {
 			this.addChild(this.#contentText);
+		}
+		if (toolName === "task" || toolName === "subagent") {
+			this.addChild(new Text(theme.fg("dim", `[Task] · ${this.#hubHint()}`), 1, 0));
 		}
 
 		this.#editMode = resolveEditModeForTool(toolName, tool);
@@ -985,13 +1029,9 @@ export class ToolExecutionComponent extends Container {
 		this.#result = result;
 		this.#invalidateStaleKittyConversions();
 		this.#isPartial = isPartial;
-		if (!isPartial && this.#deferredResult) {
-			const { start, append } = this.#deferredResult;
-			this.#deferredResult = undefined;
-			append(start);
-		}
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
+			this.#callOnly = false;
 			this.#argsComplete = true;
 		}
 		this.#updateSpinnerAnimation();
@@ -1137,7 +1177,7 @@ export class ToolExecutionComponent extends Container {
 			this.#toolName === "task" &&
 			(this.#result?.details as { async?: { state?: string } } | undefined)?.async?.state === "running";
 		const isPartialTask = this.#isPartial && this.#toolName === "task" && !isBackgroundAsyncTask;
-		const needsSpinner = !this.#deferredResult && (isStreamingArgs || isPartialTask);
+		const needsSpinner = isStreamingArgs || isPartialTask;
 		if (needsSpinner && !this.#spinnerAnimation) {
 			this.#spinnerAnimation = registerAnimationCallback(() => {
 				if (this.#disposed) return;
@@ -1175,7 +1215,6 @@ export class ToolExecutionComponent extends Container {
 	override dispose(): void {
 		if (this.#disposed) return;
 		this.#disposed = true;
-		this.#deferredResult = undefined;
 		this.#imageConversionGenerations.clear();
 		this.#imageConversionsInFlight.clear();
 		this.#convertedImages.clear();
@@ -1212,7 +1251,6 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override render(width: number): string[] {
-		if (this.#deferredResult) return this.#deferredResult.start.render(width);
 		if (this.#displayBuiltWithGraphicsFallback !== isTerminalGraphicsFallbackActive()) {
 			this.#updateDisplay();
 		}
@@ -1226,7 +1264,7 @@ export class ToolExecutionComponent extends Container {
 			budget === undefined || lines.length <= budget
 				? lines
 				: clipPartialToolLines(lines, budget, theme.fg("dim", " … "));
-		if (this.#result === undefined && !this.#deferredResult && !this.#suppressPreviewFloorCapture) {
+		if (this.#result === undefined && !this.#suppressPreviewFloorCapture) {
 			const key = this.#previewKey(width);
 			this.#previewFloorByWidth.set(key, rendered.length);
 		}
@@ -1237,10 +1275,6 @@ export class ToolExecutionComponent extends Container {
 		if (!this.#isPartial) return undefined;
 		const getBudget = (this.#ui as { getLiveTranscriptRowBudget?: () => number }).getLiveTranscriptRowBudget;
 		return typeof getBudget === "function" ? Math.max(1, getBudget.call(this.#ui)) : undefined;
-	}
-
-	#transcriptLabel(): string {
-		return sanitizeStatusLineText(this.#toolLabel);
 	}
 
 	#isCustomToolRenderer(): boolean {
@@ -1331,7 +1365,7 @@ export class ToolExecutionComponent extends Container {
 			const firstNonEmpty = lines.find(line => Bun.stripANSI(line).trim().length > 0);
 			return [firstNonEmpty ?? lines[0] ?? ""];
 		}
-		if (this.#result === undefined) {
+		if (this.#result === undefined || this.#callOnly) {
 			this.#previewFloorByWidth.set(this.#previewKey(width), lines.length);
 			return lines;
 		}
@@ -1342,21 +1376,87 @@ export class ToolExecutionComponent extends Container {
 		return [...padding, ...clipped];
 	}
 
-	deferTranscriptResult(append: (start: Component) => void): void {
-		const label = this.#transcriptLabel();
-		const start: Component = {
-			render: width => [theme.fg("dim", truncateToWidth(`${label} started`, width))],
-			invalidate() {},
-		};
-		this.#deferredResult = { start, append };
-		this.stopAnimation();
+	moveToTranscriptTail(): void {
+		// Intervening output supersedes the old stream preview. Keep the
+		// command card until the result arrives; other cards retain their own progress.
+		if (this.#callOnly || !this.#isPartial || (this.#toolName !== "bash" && this.#toolName !== "eval")) return;
+		this.#callOnly = true;
+		if (this.#result) this.#updateDisplay();
 	}
 
 	isTranscriptSettled(): boolean {
-		return this.#deferredResult !== undefined || (!this.#isPartial && this.#result !== undefined);
+		return !this.#isPartial && this.#result !== undefined;
+	}
+
+	#hubHint(handle?: string): string {
+		const shortcut = this.#observerShortcut ? receiptText(this.#observerShortcut) : "";
+		return `${shortcut ? `${shortcut}: ` : ""}Agent Hub · /hub sessions${handle ? ` ${handle}` : ""}`;
 	}
 
 	#updateDisplay(): void {
+		if (this.#toolName === "subsession" && this.#args?.action === "spawn") {
+			const details: unknown = this.#result?.details;
+			const receipt = recordValue(details);
+			const turn = recordValue(receipt?.initialTurn);
+			const handle = receiptReference(receipt?.handle);
+			const turnRef = receiptReference(turn?.clientRef);
+			const valid =
+				receipt?.action === "spawn" &&
+				handle &&
+				turnRef &&
+				receiptReference(turn?.commandId) &&
+				receiptReference(turn?.turnId) &&
+				typeof receipt.label === "string" &&
+				receiptText(receipt.label).length > 0 &&
+				typeof receipt.cwd === "string" &&
+				receiptText(receipt.cwd).length > 0 &&
+				typeof receipt.hostState === "string" &&
+				["open", "closing", "closed", "uncertain"].includes(receipt.hostState);
+			const started = valid && receipt.hostState === "open" && !this.#isPartial && !this.#result?.isError;
+			const failed = !this.#isPartial && this.#result?.isError;
+			const status = failed
+				? "admission failed"
+				: started
+					? "started"
+					: !this.#result || this.#isPartial
+						? "admission pending"
+						: "admission unconfirmed";
+			const lines = [
+				renderStatusLine(
+					{
+						icon: started ? "success" : this.#result?.isError ? "error" : "pending",
+						title: `Subsession ${status}`,
+					},
+					theme,
+				),
+			];
+			if (failed) {
+				const error = safeSubsessionError(recordValue(receipt?.error)?.code);
+				lines.push(`${error.code}: ${receiptText(error.message)}`);
+			} else if (valid) {
+				lines.push(`${receiptText(receipt.label)} [GJC] · ${handle}`);
+				lines.push(
+					`cwd: ${receiptText(shortenPath(receipt.cwd as string))} · parent: ${receiptText(this.#parentAgentId ?? "unavailable")} · turn: ${turnRef}`,
+				);
+				if (receipt.hostState === "closed" || receipt.hostState === "closing")
+					lines.push(`Host: ${receipt.hostState}`);
+			} else {
+				lines.push("[GJC] · awaiting a validated spawn receipt");
+			}
+			if (!failed) lines.push(this.#hubHint(valid ? handle : undefined));
+			const bg = (text: string) =>
+				theme.bg(started ? "toolSuccessBg" : this.#result?.isError ? "toolErrorBg" : "toolPendingBg", text);
+			if (this.#usesContentBox) {
+				this.#contentBox.setBgFn(bg);
+				this.#contentBox.clear();
+				this.#contentBox.addChild(new Text(lines.join("\n"), 0, 0));
+			} else {
+				this.#contentText.setCustomBgFn(bg);
+				this.#contentText.setText(lines.join("\n"));
+			}
+			this.#displayBuiltWithGraphicsFallback = isTerminalGraphicsFallbackActive();
+			return;
+		}
 		// Set background based on state
 		const bgFn = this.#isPartial
 			? (text: string) => theme.bg("toolPendingBg", text)
@@ -1369,6 +1469,7 @@ export class ToolExecutionComponent extends Container {
 		this.#renderState.isPartial = this.#isPartial;
 		this.#renderState.spinnerFrame = this.#spinnerFrame;
 
+		const callOnly = this.#callOnly;
 		// A call the loop rejected carries the loop's failure envelope in place of the
 		// tool's own details. A renderer owns only its own detail shape, so handing it
 		// the envelope either throws — leaving the TUI's bare `[render error: Box]`
@@ -1397,7 +1498,7 @@ export class ToolExecutionComponent extends Container {
 			this.#contentBox.clear();
 
 			// Render call component
-			const shouldRenderCall = !this.#result || !mergeCallAndResult;
+			const shouldRenderCall = callOnly || !this.#result || !mergeCallAndResult;
 			if (shouldRenderCall && tool.renderCall) {
 				try {
 					const callComponent = tool.renderCall(this.#getCallArgsForRender(), this.#renderState, theme);
@@ -1415,7 +1516,7 @@ export class ToolExecutionComponent extends Container {
 			}
 
 			// Render result component if we have a result
-			if (this.#result && tool.renderResult) {
+			if (!callOnly && this.#result && tool.renderResult) {
 				try {
 					const renderResult = tool.renderResult as (
 						result: { content: Array<{ type: string; text?: string }>; details?: unknown; isError?: boolean },
@@ -1444,7 +1545,7 @@ export class ToolExecutionComponent extends Container {
 						this.#contentBox.addChild(new Text(theme.fg("toolOutput", replaceTabs(output)), 0, 0));
 					}
 				}
-			} else if (this.#result) {
+			} else if (!callOnly && this.#result) {
 				// Has result but no custom renderResult
 				const output = this.#getTextOutput();
 				if (output) {
@@ -1543,7 +1644,7 @@ export class ToolExecutionComponent extends Container {
 				const renderContext = this.#buildRenderContext();
 				this.#renderState.renderContext = renderContext;
 
-				const shouldRenderCall = !this.#result || !renderer.mergeCallAndResult;
+				const shouldRenderCall = callOnly || !this.#result || !renderer.mergeCallAndResult;
 				if (shouldRenderCall) {
 					// Render call component
 					try {
@@ -1559,7 +1660,7 @@ export class ToolExecutionComponent extends Container {
 				}
 
 				// Render result component if we have a result
-				if (this.#result) {
+				if (!callOnly && this.#result) {
 					try {
 						const resultComponent = renderer.renderResult(
 							{
@@ -1600,7 +1701,7 @@ export class ToolExecutionComponent extends Container {
 		}
 		this.#imageSpacers = [];
 
-		if (this.#result) {
+		if (!callOnly && this.#result) {
 			const imageBlocks = this.#getAllImageBlocks();
 
 			for (let i = 0; i < imageBlocks.length; i++) {
@@ -1663,7 +1764,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.#toolName === "bash") {
 			// Bash needs render context even before a result exists. The renderer uses the pending-call args
 			// plus this context to keep the inline command preview visible while tool-call JSON is still streaming.
-			if (this.#result) {
+			if (this.#result && !this.#callOnly) {
 				// Pass raw output and expanded state - renderer handles width-aware truncation
 				const output = this.#getTextOutput().trimEnd();
 				context.output = output;
@@ -1675,7 +1776,7 @@ export class ToolExecutionComponent extends Container {
 					? BASH_DEFAULT_PREVIEW_LINES
 					: Math.max(1, Math.min(BASH_DEFAULT_PREVIEW_LINES, liveBudget - 6));
 			context.timeout = normalizeTimeoutSeconds(this.#args?.timeout, 3600);
-		} else if (this.#toolName === "eval" && this.#result) {
+		} else if (this.#toolName === "eval" && this.#result && !this.#callOnly) {
 			const output = this.#getTextOutput().trimEnd();
 			context.output = output;
 			context.expanded = this.#expanded;

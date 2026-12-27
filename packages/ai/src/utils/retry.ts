@@ -1,5 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import { extractHttpStatusFromError, isRetryableError } from "@gajae-code/utils";
+import { isLocalDispatchRefusalError } from "./provider-dispatch";
 
 /**
  * GitHub Copilot intermittently rejects preview models (gpt-5.3-OpenAI code backend,
@@ -58,6 +59,7 @@ export async function callWithCopilotModelRetry<T>(
 			return await fn();
 		} catch (error) {
 			lastError = error;
+			if (isLocalDispatchRefusalError(error)) throw error;
 			if (!isCopilotTransientModelError(error) && !isRetryableError(error)) throw error;
 			if (attempt === COPILOT_MODEL_RETRY_MAX_ATTEMPTS - 1) break;
 			await scheduler.wait(retryBaseDelayMs * (attempt + 1), { signal: options.signal });

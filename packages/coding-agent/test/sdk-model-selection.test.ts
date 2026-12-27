@@ -144,6 +144,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		cleanup(): Promise<void>;
 	}
 
+	const ownedOrigin = "https://owned-discovery.example.test";
+
 	async function seedOwnedDiscoveryFixture(
 		cacheCredential: "wrong" | "selected" = "selected",
 		keepRegistry = cacheCredential === "wrong",
@@ -155,7 +157,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const provider = "fixture-owned-discovery";
 		const foreignProvider = "fixture-foreign-discovery";
 		const modelId = "discovered-only-model";
-		const baseUrl = "https://owned-discovery.example.test/v1";
+		const baseUrl = `${ownedOrigin}/v1`;
 		const commandMarker = path.join(root, "command-ran");
 		const originalAgentDir = getAgentDir();
 		const originalGjcAgentDir = process.env.GJC_CODING_AGENT_DIR;
@@ -189,7 +191,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				JSON.stringify({
 					providers: {
 						[provider]: {
-							baseUrl: baseUrl.replace(/\/v1$/, ""),
+							baseUrl: ownedOrigin,
 							api: "openai-responses",
 							discovery: { type: "openai-models-list" },
 						},
@@ -202,9 +204,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const commandReference = `!printf command-ran > ${JSON.stringify(commandMarker)}`;
 			seedAuth = await AuthStorage.create(getAgentDbPath(agentDir));
 			await seedAuth.set(provider, [
-				{ type: "api_key", key: wrongKey },
-				{ type: "api_key", key: selectedKey },
-				{ type: "api_key", key: commandReference },
+				{ type: "api_key", key: wrongKey, origin: ownedOrigin },
+				{ type: "api_key", key: selectedKey, origin: ownedOrigin },
+				{ type: "api_key", key: commandReference, origin: ownedOrigin },
 			]);
 			await seedAuth.set(foreignProvider, [{ type: "api_key", key: foreignKey }]);
 			const rows = seedAuth.listCredentialInventory(provider);
@@ -218,7 +220,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 			seedRegistry = new ModelRegistry(seedAuth, modelsPath);
 			if (cacheCredential === "selected") {
-				expect(await seedAuth.getApiKey(provider)).toBe(wrongKey);
+				expect(await seedAuth.getApiKey(provider, undefined, { baseUrl })).toBe(wrongKey);
 			}
 			const cacheKey = cacheCredential === "selected" ? selectedKey : wrongKey;
 			let seedRequests = 0;
@@ -667,10 +669,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const provider = fixture.provider;
 		try {
 			await auth.set(provider, [
-				{ type: "oauth", access: "fixture-access", refresh: "fixture-refresh", expires: Date.now() + 3600000 },
+				{
+					type: "oauth",
+					access: "fixture-access",
+					refresh: "fixture-refresh",
+					expires: Date.now() + 3600000,
+					origin: ownedOrigin,
+				},
 			]);
 			auth.setSessionCredentialAuto(provider, scope);
-			expect(await auth.getApiKey(provider, scope)).toBe("fixture-access");
+			expect(await auth.getApiKey(provider, scope, { baseUrl: ownedOrigin })).toBe("fixture-access");
 			expect(auth.getSessionCredentialRowId(provider, scope)).toBeDefined();
 			auth.setRuntimeApiKey(provider, "fixture-override");
 			const requests: boolean[] = [];
@@ -692,12 +700,14 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			const { provider, modelId } = fixture;
 			try {
 				const auth = registry.authStorage;
-				if (envSourced) expect(await auth.peekApiKey(provider)).toBe("fixture-literal-wrong");
+				if (envSourced)
+					expect(await auth.peekApiKey(provider, { baseUrl: ownedOrigin })).toBe("fixture-literal-wrong");
 				auth.setRuntimeCredentialSelector(provider, { kind: "id", value: String(fixture.selectedRowId) });
 				const manager = savedModelSession(`${provider}/${modelId}`);
 				// Use a stable scope: AUTO ranks stored rows by scope, not by insertion order.
 				const credentialSessionId = "auto-scope";
 				await auth.getApiKey(provider, credentialSessionId, {
+					baseUrl: ownedOrigin,
 					credentialSelector: { kind: "id", value: String(fixture.wrongRowId) },
 				});
 				expect(auth.getSessionCredentialRowId(provider, credentialSessionId)).toBe(fixture.wrongRowId);
@@ -2503,8 +2513,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		): Promise<void> {
 			fixtureAuth = auth;
 			writeProviders(hosts);
-			for (const provider of Object.keys(hosts)) {
-				if (!auth.keyless) await authStorage.set(provider, [{ type: "api_key", key: "fixture-key" }]);
+			for (const [provider, host] of Object.entries(hosts)) {
+				if (!auth.keyless) {
+					// Approve the initial and committed endpoints separately before the reload race starts.
+					const endpoints = host === OLD ? [OLD, NEW] : [host];
+					await authStorage.set(
+						provider,
+						endpoints.map(endpoint => ({ type: "api_key", key: "fixture-key", origin: `https://${endpoint}` })),
+					);
+				}
 				if (auth.pin) authStorage.setSessionCredentialAuto(provider, commitScope);
 			}
 			await modelRegistry.refresh("offline");

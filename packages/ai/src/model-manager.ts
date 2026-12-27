@@ -82,6 +82,12 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	canPublishCache?: () => boolean;
 	/** Credential-and-endpoint identity required to reuse dynamic catalog IDs. */
 	cacheDynamicModelProvenance?: string;
+	/**
+	 * Whether GitHub Copilot discovery is using an OAuth subscription credential.
+	 * Subscription inventories require a fresh bound snapshot on offline reads;
+	 * API-key credentials may serve an expired cache from the same credential.
+	 */
+	copilotSubscriptionAuth?: boolean;
 	/** Discovery User-Agent (e.g., for Antigravity): cache invalidates on change. */
 	discoveryUserAgent?: string;
 }
@@ -277,12 +283,13 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	// subscription IDs from the very same verified snapshot as the models, never
 	// from a second read that another account could have replaced.
 	const copilotOffline = options.providerId === "github-copilot" && strategy === "offline";
+	const copilotSubscriptionOffline = copilotOffline && options.copilotSubscriptionAuth === true;
 	if (
 		copilotOffline &&
-		(!cache?.fresh ||
-			!cache.authoritative ||
+		(!cache?.authoritative ||
 			!cacheWithdrawalEvidenceCompatible ||
-			!cacheRowMatchesBoundDynamicProvenance(cache, options.cacheDynamicModelProvenance))
+			!cacheRowMatchesBoundDynamicProvenance(cache, options.cacheDynamicModelProvenance) ||
+			(copilotSubscriptionOffline && !cache?.fresh))
 	) {
 		return {
 			models: staticModels,
@@ -998,13 +1005,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null;
 }
 
-function isModelInputArray(value: unknown): value is ("text" | "image")[] {
+function isModelInputArray(value: unknown): value is Model<Api>["input"] {
 	if (!Array.isArray(value) || value.length === 0) {
 		return false;
 	}
 	for (let i = 0; i < value.length; i++) {
 		const item = value[i];
-		if (item !== "text" && item !== "image") {
+		if (item !== "text" && item !== "image" && item !== "audio") {
 			return false;
 		}
 	}

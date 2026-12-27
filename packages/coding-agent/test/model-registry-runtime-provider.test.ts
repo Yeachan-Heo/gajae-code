@@ -160,6 +160,126 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("credential transfer follows the model origin before dispatch and never switches a sticky parent", async () => {
+		const provider = "oauth-provider";
+		const baseUrl = "https://api.example.test/v1";
+		const otherUrl = "https://other.example.test/v1";
+		const token = { type: "oauth" as const, access: "fixture", refresh: "refresh", expires: Date.now() + 600_000 };
+		const keyUrl = "https://key.example.test/v1";
+		const rows = await authStorage.setWithReceipt(provider, [
+			bindCredentialToOrigin({ type: "api_key", key: "fixture-key" }, keyUrl),
+			bindCredentialToOrigin({ ...token, email: "first@example.test" }, baseUrl),
+			bindCredentialToOrigin(
+				{ ...token, access: "other", refresh: "other-refresh", email: "other@example.test" },
+				otherUrl,
+			),
+		]);
+		const first = rows.find(row => row.credential.origin === new URL(baseUrl).origin);
+		const other = rows.find(row => row.credential.origin === new URL(otherUrl).origin);
+		if (!first || !other) throw new Error("Missing origin-bound OAuth rows");
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		try {
+			registry.registerProvider(
+				provider,
+				{
+					baseUrl,
+					api: "openai-completions",
+					models: [baseModel],
+					oauth: {
+						name: "Custom OAuth",
+						login: async () => token,
+						refreshToken: async credentials => credentials,
+						getApiKey: credentials => credentials.access,
+					},
+				},
+				"ext://oauth",
+			);
+			const model = registry.find(provider, baseModel.id);
+			if (!model) throw new Error("Missing runtime model");
+			const alternate = { ...model, baseUrl: otherUrl };
+			const session = "parent-session";
+			expect(registry.getCredentialBaseUrl(provider)).toBe(baseUrl);
+			expect(registry.getTransferableCredentialRowId(alternate, session)).toBe(other.id);
+			expect(registry.getTransferableCredentialRowId(model, session)).toBe(first.id);
+			const missing = { ...model, baseUrl: "https://missing.example.test" };
+			expect(registry.getTransferableCredentialRowId(missing, session)).toBeUndefined();
+			expect(authStorage.getSessionCredentialRowId(provider, session)).toBeUndefined();
+
+			authStorage.switchSessionCredential(provider, session, { kind: "id", value: String(first.id) });
+			expect(registry.getTransferableCredentialRowId(alternate, session)).toBeUndefined();
+			expect(authStorage.getSessionCredentialRowId(provider, session)).toBe(first.id);
+			expect(registry.getTransferableCredentialRowId(model, session)).toBe(first.id);
+
+			const dispatched = await registry.getApiKeyWithCredentialRowId(model, "after-request");
+			expect(dispatched.credentialRowId).toBe(first.id);
+			expect(registry.getTransferableCredentialRowId(model, "after-request")).toBe(first.id);
+			expect(
+				registry.getTransferableCredentialRowId({ ...model, baseUrl: keyUrl }, "after-request"),
+			).toBeUndefined();
+
+			const mixed = await authStorage.setWithReceipt(provider, [
+				bindCredentialToOrigin({ type: "api_key", key: "fixture-key" }, keyUrl),
+				first.credential,
+				bindCredentialToOrigin(
+					{ ...token, access: "peer", refresh: "peer-refresh", email: "peer@example.test" },
+					baseUrl,
+				),
+			]);
+			const selected = mixed.find(
+				row => row.credential.type === "oauth" && row.credential.email === "first@example.test",
+			);
+			if (!selected) throw new Error("Missing selected account");
+			authStorage.switchSessionCredential(provider, session, { kind: "id", value: String(selected.id) });
+			expect(registry.getTransferableCredentialRowId(model, session)).toBe(selected.id);
+			expect(registry.getTransferableCredentialRowId({ ...model, baseUrl: keyUrl }, session)).toBeUndefined();
+		} finally {
+			registry.dispose();
+		}
+	});
+
+	test("a bound child registers an OAuth provider without inspecting an unbound credential", async () => {
+		const provider = "oauth-provider";
+		const baseUrl = "https://api.example.test/v1";
+		const token = { type: "oauth" as const, access: "fixture", refresh: "refresh", expires: Date.now() + 600_000 };
+		await authStorage.set("anthropic", token);
+		const rowId = authStorage.getEffectivePersistedCredentialRowId("anthropic", "parent-session");
+		expect(rowId).toBeDefined();
+		// This storage now behaves like a hosted child: one inherited persisted row,
+		// no authority over any other provider's credentials.
+		authStorage.requirePersistedCredentials("anthropic", rowId);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath);
+		const seen: string[] = [];
+		try {
+			registry.registerProvider(
+				provider,
+				{
+					baseUrl,
+					api: "openai-completions",
+					models: [baseModel],
+					oauth: {
+						name: "Custom OAuth",
+						login: async () => token,
+						refreshToken: async credentials => credentials,
+						getApiKey: credentials => credentials.access,
+						modifyModels(models, credentials) {
+							seen.push(credentials.access);
+							return models;
+						},
+					},
+				},
+				"ext://oauth",
+			);
+			// Registration asks whether this provider has an OAuth credential; a child
+			// outside the bind answers "none" instead of aborting its own startup.
+			expect(seen).toEqual([]);
+			expect(getProviderModels(registry, provider)).toHaveLength(1);
+			// Credential-bearing resolution still refuses the unbound provider.
+			await expect(registry.getApiKeyForProvider(provider)).rejects.toThrow("persisted auth login");
+		} finally {
+			registry.dispose();
+		}
+	});
+
 	test("OpenAI enrollment follows transport defaults and trusted overrides", () => {
 		const { $pickCredentialEnv, readEndpointConfiguration } = utils;
 		for (const override of [undefined, "https://proxy.example.test/v1"]) {

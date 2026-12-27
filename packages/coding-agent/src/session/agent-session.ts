@@ -110,9 +110,11 @@ import {
 	type ToolOutputPruneEvictionHandle,
 } from "@gajae-code/agent-core/compaction/pruning";
 import type {
+	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AttemptScopeRef,
+	AudioAttachment,
 	Context,
 	DeveloperMessage,
 	Effort,
@@ -135,31 +137,36 @@ import type {
 	Usage,
 	UsageReport,
 	UserMessage,
+	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	clearAnthropicFastModeFallback,
 	codexToolCanonicalName,
 	codexToolWireName,
 	getSupportedEfforts,
 	isContextOverflow,
+	isExplicitCodexTerminalVeto,
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
 	isSqliteError,
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
+	modelSupportsAudioInput,
+	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
+	modelSupportsVideoAttachments,
 	modelsAreEqual,
+	normalizeAnthropicBaseUrl,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
+	resolveReservedToolNames,
 	resolveServiceTier,
 	shouldSendServiceTier,
 	streamSimple,
 } from "@gajae-code/ai/core";
-import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
-import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
-import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -175,8 +182,14 @@ import {
 	STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE,
 } from "@gajae-code/ai/utils/fallback-transport";
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import {
+	isLocalDispatchRefusalError,
+	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
+import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
@@ -192,6 +205,12 @@ import {
 } from "./btw-contract";
 import { type BtwMainObservation, type BtwPrefixCandidate, BtwPrefixLedger } from "./btw-prefix-ledger";
 import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projection";
+import {
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+	type ProviderSendCredentialSnapshot,
+	resolveProviderSendCredential,
+} from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 import {
@@ -255,6 +274,7 @@ import {
 	hasFsCode,
 	isEacces,
 	isEnoent,
+	isLocalModelRefusal,
 	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
@@ -307,7 +327,10 @@ import {
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../config/model-profile-contract";
-import { withMaterializationEvidence } from "../config/model-profile-materialization-evidence";
+import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
@@ -345,6 +368,7 @@ import {
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
@@ -370,16 +394,14 @@ import { getDefault, SETTINGS_SCHEMA, type SettingPath } from "../config/setting
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { loadCapability } from "../discovery";
-import { expandApplyPatchToEntries, normalizeDiff, normalizeToLF, ParseError, previewPatch, stripBom } from "../edit";
+import { normalizeDiff, ParseError } from "../edit/diff";
+import { expandApplyPatchToEntries } from "../edit/modes/apply-patch";
+import { previewPatch } from "../edit/modes/patch";
+import { normalizeToLF, stripBom } from "../edit/normalize";
 import { MAX_EDIT_FILE_BYTES } from "../edit/read-file";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import {
-	disposeKernelSessionsByOwner,
-	executePython as executePythonCommand,
-	type PythonResult,
-} from "../eval/py/executor";
+import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
+import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
-import { exportSessionToHtml } from "../export/html";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -550,9 +572,11 @@ import type { WorkspaceTreeRuntime } from "../runtime/workspace-tree-service";
 import { type ExactMcpServerControlResult, MCPManager, type PreparedExactMcpCatalog } from "../runtime-mcp/manager";
 import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runtime-mcp/plugin-mcp-name-filter";
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
+import { resolveMCPToolImplementationIdentity } from "../runtime-mcp/tool-bridge";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
 import { hostToolNameValidationError } from "../sdk/host/host-tools";
+import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
@@ -601,7 +625,10 @@ import {
 	notifyWorkflowGateEmitterChanged,
 } from "../tools/ask-answer-registry";
 import { assertEditableFile } from "../tools/auto-generated-guard";
-import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
+import {
+	expireBrowserReleaseForOwnerIfLoaded as expireBrowserReleaseForOwner,
+	releaseTabsForOwnerIfLoaded as releaseTabsForOwner,
+} from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { githubPermissionIntent } from "../tools/github-side-effect";
@@ -614,6 +641,7 @@ import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { WorkspaceConfinement } from "../tools/workspace-confine";
+import { type AudioFileReference, audioMimeType, prepareAudio } from "../utils/audio";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
@@ -621,6 +649,7 @@ import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { prepareCodexVideo } from "../utils/video-read";
 import {
 	buildWorkflowIntentDiff,
 	WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
@@ -769,6 +798,17 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
+
+/** Internal capability for releasing session-owned resources only after every tool session cleanup settles. */
+export const postToolSessionCleanupCapability: unique symbol = Symbol.for(
+	"gajae-code.agent-session.post-tool-session-cleanup.v1",
+);
+
+type ToolCleanupFailure = { label: string; error: unknown };
+type ToolSessionCleanup = () => Promise<void> | void;
+/** Unique registration identity so unregister/re-register of the same callback stays distinct. */
+type ToolSessionCleanupRegistration = { readonly cleanup: ToolSessionCleanup };
+type ToolSessionCleanupSet = Set<ToolSessionCleanupRegistration>;
 
 /** Internal built-in monitor ingress; public custom-message sends remain fenced. */
 export const captureMonitorNotificationDestination = Symbol("captureMonitorNotificationDestination");
@@ -1262,6 +1302,7 @@ export interface AgentSessionLifecycleState {
 }
 
 export interface AgentSessionConfig {
+	inheritedContext?: InheritedContextGate;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -1378,6 +1419,8 @@ export interface AgentSessionConfig {
 	discoverableToolAllowedNames?: readonly string[];
 	/** Optional accessor for live MCP server instructions, injected as untrusted user-role request data. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Resolve the live implementation identity of an MCP server from its owning manager. */
+	resolveMcpServerIdentity?: (serverName: string) => string | undefined;
 
 	/** Enable hidden-by-default MCP tool discovery for this session. */
 	mcpDiscoveryEnabled?: boolean;
@@ -1516,6 +1559,12 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Explicit local video attachments, separate from provider-independent content. */
+	videoReferences?: VideoReferenceContent[];
+	/** Explicit local references; the session verifies and decodes them before admission. */
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
 	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
 	inputRewritten?: true;
 	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
@@ -1551,6 +1600,12 @@ export interface PromptOptions {
 	 * agent execution begins. SDK bus installs a closure that fsyncs acceptance.
 	 */
 	onPreflightAcceptCommit?: () => void | Promise<void>;
+	/**
+	 * @internal Side-effect-free guard re-run immediately before every core agent
+	 * attempt, including native busy-wait retries. Unlike onPreflightAcceptCommit
+	 * it may run more than once and must not persist or mutate.
+	 */
+	onAttemptPreflight?: () => void;
 	/** Ordinary model prompt's core acceptance observer, initially before agent_start, then for replacement
 	 * handles of that exact logical run until prompt settles. Observer errors are contained.
 	 * Does not fire for locally handled commands or skill invocations. Not a persistence fence. */
@@ -2161,7 +2216,19 @@ interface BtwPrefixScopeState {
 	instruction: string;
 }
 
-type BtwAttemptEnd = { kind: "done" } | { kind: "failed"; message: string } | { kind: "incomplete" };
+type BtwAttemptEnd =
+	| { kind: "done" }
+	| { kind: "failed"; message: string; localRefusal?: boolean; errorCode?: string }
+	| { kind: "incomplete" };
+
+function isModelUnavailableDispatchRefusal(error: unknown): boolean {
+	return (
+		isLocalDispatchRefusalError(error) &&
+		typeof error === "object" &&
+		error !== null &&
+		(error as { code?: unknown }).code === "model_unavailable"
+	);
+}
 
 /** Detached copy of a provider dispatch: fresh headers and a copied body, so a hook cannot alter the original frame. */
 function copyProviderDispatch(dispatch: ProviderDispatch): ProviderDispatch {
@@ -2867,7 +2934,16 @@ interface BackgroundIrcExchange {
 	readonly snapshotClearRootId?: string | null;
 }
 type QueuedFollowUpOwner = { cancel(): boolean };
+type PreparedAudioInput = { attachments: AudioAttachment[]; diagnostics: string[] };
+const AUDIO_UNAVAILABLE_DIAGNOSTIC = "(audio not attached: native audio input is unavailable for this request)";
+const AUDIO_PREPARATION_FAILED_DIAGNOSTIC = "(audio not attached: audio preparation failed)";
+const AUDIO_INLINE_LIMIT_DIAGNOSTIC = "(audio not attached: audio exceeds the inline media limit)";
 type QueueFollowUpOptions = {
+	videoReferences?: VideoReferenceContent[];
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
+	audioPrepared?: boolean;
 	forceOneAtATime?: boolean;
 	claimsGenuineUserIntent?: boolean;
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
@@ -3825,6 +3901,7 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 }
 
 export class AgentSession {
+	readonly #inheritedContext: InheritedContextGate | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -3841,6 +3918,12 @@ export class AgentSession {
 	getSessionAgentDir(): string {
 		return this.#requestedAgentDir ?? this.settings.getAgentDir();
 	}
+
+	#skipWorkflowProjectSettings(): boolean {
+		// Caller-provided settings cannot lift a session's filesystem confinement.
+		return this.sessionManager.isFilesystemConfined() || this.settings.skipsProjectSettings;
+	}
+
 	readonly memoryBackend: LazyService<MemoryBackend>;
 	readonly notificationSessionController: NotificationSessionController | undefined;
 	readonly taskDepth: number;
@@ -5365,8 +5448,15 @@ export class AgentSession {
 	#disposeDeadlineExpired: PromiseWithResolvers<void> | undefined;
 	#disposeTimeoutMs = SIGNAL_TEARDOWN_TIMEOUT_MS;
 	#disposeActiveStepLabel: string | undefined;
-	readonly #toolSessionCleanups = new Set<() => Promise<void> | void>();
-	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
+	readonly #toolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolSessionTransitionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #postToolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolCleanupRuns = new Map<ToolSessionCleanupSet, Promise<void>>();
+	readonly #toolCleanupRunSnapshots = new Map<ToolSessionCleanupSet, ReadonlySet<ToolSessionCleanupRegistration>>();
+	#fullToolCleanupRun: Promise<readonly ToolCleanupFailure[]> | undefined;
+	#fullToolCleanupGracefulJoin = false;
+	#fullToolCleanupAttempts: Map<ToolSessionCleanupSet, Promise<void>> | undefined;
+	#toolCleanupRegistrationClosed = false;
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
@@ -5509,8 +5599,10 @@ export class AgentSession {
 		  ) => Promise<{ systemPrompt: string[] }>)
 		| undefined;
 	#getMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
+	#resolveMcpServerIdentity: ((serverName: string) => string | undefined) | undefined;
 	#reloadSshTool: (() => Promise<AgentTool | null>) | undefined;
 	#requestedToolNames: ReadonlySet<string> | undefined;
+	#videoReadExplicitlyDisabled = false;
 	#baseSystemPrompt: string[];
 	#initialWorkspaceTree: WorkspaceTree | undefined;
 	#skipIgnoreFiles: boolean;
@@ -7588,6 +7680,7 @@ export class AgentSession {
 	}
 
 	constructor(config: AgentSessionConfig) {
+		this.#inheritedContext = config.inheritedContext;
 		this.agent = config.agent;
 		this.agent.setProvisionalAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			const contentIndex = assistantMessageEvent.contentIndex ?? 0;
@@ -8116,10 +8209,17 @@ export class AgentSession {
 				const identity = manager.getSessionIdentityGeneration();
 				const branch = this.#yieldBranchGeneration();
 				const transition = this.#sessionTransitionCompletion;
+				// An awaited batch already taken from the queue owns its delivery: an abort's
+				// queue drop must not clear it or cancel its ownership-gate wait before the
+				// gate settles (see awaited-jobs-held-host).
 				const deliverySignal = AbortSignal.any([
-					signal ?? this.#postPromptTasksAbortController.signal,
+					...(awaitedBatch
+						? []
+						: [
+								signal ?? this.#postPromptTasksAbortController.signal,
+								this.#promptPreflightAbortController.signal,
+							]),
 					this.#disposeAbortController.signal,
-					this.#promptPreflightAbortController.signal,
 				]);
 				// Mandated boundary comment (corrected turn semantics): same origin
 				// split as the streaming injector — an allowed owned-completion
@@ -8356,6 +8456,7 @@ export class AgentSession {
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
+		this.#resolveMcpServerIdentity = config.resolveMcpServerIdentity;
 		this.#reloadSshTool = config.reloadSshTool;
 		this.#baseSystemPrompt = this.agent.state.systemPrompt;
 		this.#trustedPromptOnly = config.trustedPromptOnly === true;
@@ -8508,6 +8609,7 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
+			this.#assertInheritedTool(ctx.toolCall.name);
 			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
 				return {
 					block: true,
@@ -9890,61 +9992,229 @@ export class AgentSession {
 		return this.#isDisposed;
 	}
 
-	registerToolSessionCleanup(cleanup: () => Promise<void> | void): () => void {
+	registerToolSessionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
-		this.#toolSessionCleanups.add(cleanup);
-		return () => this.#toolSessionCleanups.delete(cleanup);
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionCleanups.add(registration);
+		return () => this.#toolSessionCleanups.delete(registration);
 	}
 
-	registerToolSessionTransitionCleanup(cleanup: () => Promise<void> | void): () => void {
+	registerToolSessionTransitionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed)
 			throw new Error("Cannot register tool transition cleanup after session disposal has started.");
-		this.#toolSessionTransitionCleanups.add(cleanup);
-		return () => this.#toolSessionTransitionCleanups.delete(cleanup);
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool transition cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionTransitionCleanups.add(registration);
+		return () => this.#toolSessionTransitionCleanups.delete(registration);
 	}
 
-	async #runToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionTransitionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
+	/** Register owned-resource cleanup that runs only after every tool session cleanup settles; internal lifecycle seam. */
+	[postToolSessionCleanupCapability](cleanup: ToolSessionCleanup): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register post-tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register post-tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#postToolSessionCleanups.add(registration);
+		return () => this.#postToolSessionCleanups.delete(registration);
+	}
+
+	#runToolSessionTransitionCleanups(): Promise<void> {
+		return this.#runRegisteredToolCleanups(
+			this.#toolSessionTransitionCleanups,
+			"Tool session transition cleanup failed.",
+		);
+	}
+
+	/**
+	 * Share one full teardown run across graceful dispose and signal teardown. Both cleanup
+	 * sets run before post-tool cleanups, and a set attempted during this run stays claimed
+	 * until the whole run settles so a concurrent owner cannot retry a failed callback while
+	 * another set is still pending. A signal-only failure preserves callbacks and their
+	 * dependencies for graceful disposal, which is terminal.
+	 *
+	 * Graceful disposal preserves transition-before-direct order so transitions can
+	 * unregister direct callbacks; a signal arriving while that transition is pending
+	 * immediately starts the not-yet-started direct set once within its bounded budget.
+	 * Signal teardown closes cleanup registration after taking its snapshot so a callback
+	 * registered later cannot be skipped before owned resources close. When a normal
+	 * transition run is already in flight, shutdown immediately starts only registrations
+	 * accepted after that run's snapshot and shares both results without rerunning or
+	 * retrying the already-claimed registrations. A failed signal run keeps post-tool
+	 * cleanups and owned dependencies open for the later graceful retry; graceful disposal
+	 * is terminal, so it clears failed tool registrations before closing post-tool resources
+	 * and surfaces their failures.
+	 */
+	#runFullToolSessionCleanups(owner: "graceful" | "signal"): Promise<readonly ToolCleanupFailure[]> {
+		if (this.#fullToolCleanupRun) {
+			if (owner === "signal") {
+				this.#toolCleanupRegistrationClosed = true;
+				if (this.#fullToolCleanupAttempts) {
+					void this.#startFullRunCleanupSet(
+						this.#fullToolCleanupAttempts,
+						this.#toolSessionCleanups,
+						"Tool session cleanup failed.",
+					).catch(() => {});
+				}
+			} else {
+				// Graceful disposal is terminal even when it joins an in-flight signal run.
+				this.#fullToolCleanupGracefulJoin = true;
+			}
+			return this.#fullToolCleanupRun;
 		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session transition cleanup failed.");
+		if (owner === "signal") this.#toolCleanupRegistrationClosed = true;
+		this.#fullToolCleanupGracefulJoin = owner === "graceful";
+		const completion = Promise.withResolvers<readonly ToolCleanupFailure[]>();
+		const run = completion.promise;
+		const attempts = new Map<ToolSessionCleanupSet, Promise<void>>();
+		this.#fullToolCleanupRun = run;
+		this.#fullToolCleanupAttempts = attempts;
+		void (async () => {
+			const failures: ToolCleanupFailure[] = [];
+			try {
+				const transitionRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionTransitionCleanups,
+					"Tool session transition cleanup failed.",
+				);
+				// Graceful transitions can unregister direct callbacks before the direct
+				// set is snapshotted. A signal run starts both sets immediately, and a
+				// signal arriving during this wait starts the direct set from above.
+				if (owner === "graceful") await Promise.allSettled([transitionRun]);
+				const toolRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionCleanups,
+					"Tool session cleanup failed.",
+				);
+				const results = await Promise.allSettled([transitionRun, toolRun]);
+				const transitionResult = results[0]!;
+				const toolResult = results[1]!;
+				const toolCleanupFailed = transitionResult.status === "rejected" || toolResult.status === "rejected";
+				const graceful = owner === "graceful" || this.#fullToolCleanupGracefulJoin;
+				if (transitionResult.status === "rejected") {
+					failures.push({ label: "tool session transition cleanups", error: transitionResult.reason });
+				}
+				if (toolResult.status === "rejected") {
+					failures.push({ label: "tool session cleanups", error: toolResult.reason });
+				}
+				// A failed signal run leaves callbacks retained for the later graceful owner. Keep
+				// owned post-tool dependencies open until that retry finishes so a callback never
+				// runs against resources its retry still needs. Graceful disposal is terminal:
+				// clear failed tool registrations before closing post-tool resources and surface
+				// their failures instead of leaving them retryable after closure.
+				if (graceful || !toolCleanupFailed) {
+					if (graceful && toolCleanupFailed) {
+						this.#toolSessionTransitionCleanups.clear();
+						this.#toolSessionCleanups.clear();
+					}
+					try {
+						const postToolRun = this.#startFullRunCleanupSet(
+							attempts,
+							this.#postToolSessionCleanups,
+							"Post-tool session cleanup failed.",
+						);
+						await postToolRun;
+					} catch (error) {
+						failures.push({ label: "post-tool session cleanups", error });
+					} finally {
+						if (owner === "graceful" || this.#fullToolCleanupGracefulJoin) this.#postToolSessionCleanups.clear();
+					}
+				}
+			} catch (error) {
+				failures.push({ label: "tool session cleanups", error });
+			} finally {
+				if (this.#fullToolCleanupAttempts === attempts) this.#fullToolCleanupAttempts = undefined;
+				if (this.#fullToolCleanupRun === run) {
+					this.#fullToolCleanupRun = undefined;
+					this.#fullToolCleanupGracefulJoin = false;
+				}
+				completion.resolve(failures);
+			}
+		})();
+		return run;
 	}
 
-	async #runToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
-		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session cleanup failed.");
-	}
-
-	#claimToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		this.#toolSessionTransitionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session transition cleanup failed.");
-	}
-
-	#claimToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		this.#toolSessionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session cleanup failed.");
-	}
-
-	async #settleClaimedToolSessionCleanups(
-		cleanups: readonly (() => Promise<void> | void)[],
+	#startFullRunCleanupSet(
+		attempts: Map<ToolSessionCleanupSet, Promise<void>>,
+		cleanups: ToolSessionCleanupSet,
 		message: string,
 	): Promise<void> {
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+		const existing = attempts.get(cleanups);
+		if (existing) return existing;
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		let run: Promise<void>;
+		if (!inFlight) {
+			run = this.#runRegisteredToolCleanups(cleanups, message);
+		} else {
+			// A normal transition may have snapshotted before shutdown started. Start only
+			// callbacks accepted after that snapshot and share both results without rerunning
+			// or retrying the already-claimed callbacks.
+			const claimed = this.#toolCleanupRunSnapshots.get(cleanups);
+			const remaining = claimed ? Array.from(cleanups).filter(registration => !claimed.has(registration)) : [];
+			if (remaining.length === 0) {
+				run = inFlight;
+			} else {
+				const deltaRun = this.#invokeToolCleanups(cleanups, remaining, message);
+				run = (async () => {
+					const results = await Promise.allSettled([inFlight, deltaRun]);
+					const failures = results
+						.filter((result): result is PromiseRejectedResult => result.status === "rejected")
+						.map(result => result.reason);
+					if (failures.length === 1) throw failures[0];
+					if (failures.length > 1) throw new AggregateError(failures, message);
+				})();
+			}
+		}
+		attempts.set(cleanups, run);
+		return run;
+	}
+
+	/**
+	 * Share one in-flight run per cleanup set across graceful dispose, session transitions,
+	 * and signal teardown. Callers join the same completion promise instead of observing an
+	 * emptied set as "done" or invoking callbacks twice; successful cleanups are removed,
+	 * while failed ones stay registered so a later owner can retry them after the full
+	 * teardown run settles.
+	 */
+	#runRegisteredToolCleanups(cleanups: ToolSessionCleanupSet, message: string): Promise<void> {
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		if (inFlight) return inFlight;
+		const teardownAttempt = this.#fullToolCleanupAttempts?.get(cleanups);
+		if (teardownAttempt) return teardownAttempt;
+		const completion = Promise.withResolvers<void>();
+		const snapshot = Array.from(cleanups);
+		this.#toolCleanupRuns.set(cleanups, completion.promise);
+		this.#toolCleanupRunSnapshots.set(cleanups, new Set(snapshot));
+		void (async () => {
+			try {
+				await this.#invokeToolCleanups(cleanups, snapshot, message);
+				completion.resolve();
+			} catch (error) {
+				completion.reject(error);
+			} finally {
+				if (this.#toolCleanupRuns.get(cleanups) === completion.promise) {
+					this.#toolCleanupRuns.delete(cleanups);
+					this.#toolCleanupRunSnapshots.delete(cleanups);
+				}
+			}
+		})();
+		return completion.promise;
+	}
+
+	async #invokeToolCleanups(
+		cleanups: ToolSessionCleanupSet,
+		snapshot: readonly ToolSessionCleanupRegistration[],
+		message: string,
+	): Promise<void> {
+		const results = await Promise.allSettled(snapshot.map(async registration => await registration.cleanup()));
+		const failures: unknown[] = [];
+		for (let index = 0; index < results.length; index++) {
+			const result = results[index]!;
+			if (result.status === "fulfilled") cleanups.delete(snapshot[index]!);
+			else failures.push(result.reason);
+		}
 		if (failures.length > 0) throw new AggregateError(failures, message);
 	}
 
@@ -10203,6 +10473,7 @@ export class AgentSession {
 	 * new cleanup work or a verified receipt after opening, so check again before admission.
 	 */
 	#sessionTurnAdmissionGate(signal?: AbortSignal): Promise<void> | undefined {
+		this.#inheritedContext?.assertTurn();
 		const manager = this.sessionManager;
 		const generation = manager.getSessionIdentityGeneration();
 		const current = () =>
@@ -15694,8 +15965,15 @@ export class AgentSession {
 			}
 			if (AsyncJobManager.instance() === ownedAsyncManager) AsyncJobManager.setInstance(undefined);
 		}
-		await awaitDisposeStep("tool session transition cleanups", this.#runToolSessionTransitionCleanups(), true);
-		await awaitDisposeStep("tool session cleanups", this.#runToolSessionCleanups(), true);
+		const toolCleanupFailures = await awaitDisposeStep(
+			"tool session cleanups",
+			this.#runFullToolSessionCleanups("graceful"),
+			true,
+		);
+		for (const failure of toolCleanupFailures ?? []) {
+			disposeFailures.push({ label: failure.label, error: failure.error, critical: true });
+			logger.warn("Session dispose step failed", { label: failure.label, error: String(failure.error) });
+		}
 		const releaseExtensionResources = this.#releaseExtensionResources;
 		this.#releaseExtensionResources = undefined;
 		await awaitDisposeStep(
@@ -15756,8 +16034,8 @@ export class AgentSession {
 				"Detaching retained Python kernel ownership during dispose while Python execution is still active",
 			);
 		}
-		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwner(this.#evalKernelOwnerId));
-		await awaitDisposeStep("VM contexts", disposeVmContextsByOwner(this.#evalKernelOwnerId));
+		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwnerIfLoaded(this.#evalKernelOwnerId));
+		await awaitDisposeStep("VM contexts", disposeVmContextsByOwnerIfLoaded(this.#evalKernelOwnerId));
 		this.#releasePowerAssertion();
 		// Disconnect the agent event listener BEFORE closing session resources so a late
 		// provider/tool message_end cannot append to the closing SessionManager.
@@ -15883,10 +16161,10 @@ export class AgentSession {
 			releaseTabsForOwner(sessionId, { kill: true }).catch((error: unknown) =>
 				logger.warn("signal teardown: releaseTabsForOwner failed", { error }),
 			),
-			disposeKernelSessionsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeKernelSessionsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeKernelSessionsByOwner failed", { error }),
 			),
-			disposeVmContextsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeVmContextsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeVmContextsByOwner failed", { error }),
 			),
 			// Tool-owned resources (e.g. the python tool's persistent per-session
@@ -15895,16 +16173,17 @@ export class AgentSession {
 			// BOTH cleanup sets here inside the same budget: the SDK binds a tool's
 			// `registerSessionCleanup` to registerToolSessionTransitionCleanup, so a
 			// python REPL kernel lands in the transition set while a directly-registered
-			// cleanup lands in the other. Graceful dispose drains both; draining only
-			// one here left signal exit orphaning the subprocess. Each runner clears
-			// its set, so a graceful dispose running first makes this a no-op rather
-			// than a double free.
-			this.#claimToolSessionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session cleanups failed", { error }),
-			),
-			this.#claimToolSessionTransitionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session transition cleanups failed", { error }),
-			),
+			// cleanup lands in the other. Graceful dispose and signal teardown share one
+			// full teardown run covering both sets and the post-tool cleanups that follow
+			// them, so a failed set cannot be retried while the other set is still pending
+			// and post-tool resources still close only after tool cleanup settles. The
+			// signal deadline bounds only this caller while the shared run continues, and a
+			// late signal starts any not-yet-started direct cleanups immediately.
+			this.#runFullToolSessionCleanups("signal").then(failures => {
+				for (const failure of failures) {
+					logger.warn(`signal teardown: ${failure.label} failed`, { error: failure.error });
+				}
+			}),
 		]);
 		const completed = await Promise.race([work.then(() => true), Bun.sleep(timeoutMs).then(() => false)]);
 		if (!completed) logger.warn("signal teardown: cleanup exceeded its bounded caller deadline");
@@ -16476,7 +16755,7 @@ export class AgentSession {
 	getToolForExecution(name: string, options?: { nestedToolScope?: NestedToolScope }): AgentTool | undefined {
 		if (!this.#isStrictToolInvocationAllowed(name)) return undefined;
 		const tool = this.getToolByName(name);
-		if (!tool) return undefined;
+		if (!tool || (name === "video_read" && !this.#canAttachVideo())) return undefined;
 		const prepared = this.#prepareToolForExecution(tool);
 		const scope = options?.nestedToolScope;
 		return scope ? this.#wrapNestedToolForTtsr(prepared, scope, name) : prepared;
@@ -17382,10 +17661,215 @@ export class AgentSession {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
+	#allowsVideoRead(model: Model | undefined): boolean {
+		const tool = this.#toolRegistry.get("video_read");
+		return (
+			!!tool &&
+			this.#builtinToolIdentities.has(tool) &&
+			(this.#requestedToolNames?.has(tool.name) ?? true) &&
+			modelSupportsVideoAttachments(model) &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined()
+		);
+	}
+
+	#canAttachVideo(): boolean {
+		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
+	}
+
+	canReadAudio(): boolean {
+		const model = this.model;
+		return (
+			!this.#trustedPromptOnly &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined() &&
+			modelSupportsAudioInput(model, model && this.#modelRegistry.getProviderBaseUrl?.(model.provider))
+		);
+	}
+
+	#isAudioMentionPath(mention: string): boolean {
+		return audioMimeType(mention) !== undefined || /\.webm$/i.test(mention);
+	}
+
+	#queuedAudioMentionPaths(text: string, originalInputText = text): string[] {
+		const mentions = extractFileMentions(text).filter(mention => this.#isAudioMentionPath(mention));
+		if (!mentions.length || text === originalInputText) return mentions;
+		const approved = new Set(extractFileMentions(originalInputText));
+		return mentions.filter(mention => approved.has(mention));
+	}
+
+	#safeAudioDiagnostic(diagnostic: string, sources: readonly AudioFileReference[]): string {
+		const trimmed = diagnostic.trim();
+		if (
+			!trimmed ||
+			trimmed.length > 300 ||
+			/[\r\n]/.test(trimmed) ||
+			trimmed.includes("/") ||
+			trimmed.includes("\\") ||
+			/data:|base64|sourcePath|sourceIdentity/i.test(trimmed) ||
+			sources.some(source => trimmed.includes(source.sourcePath))
+		)
+			return AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+		return trimmed;
+	}
+
+	async #prepareAudioInputs(
+		sources: readonly AudioFileReference[] | undefined,
+		mentionPaths: readonly string[],
+		signal?: AbortSignal,
+		admissionBudget?: VideoMediaBudget,
+	): Promise<PreparedAudioInput> {
+		const explicitSources = sources ?? [];
+		if (explicitSources.length === 0 && mentionPaths.length === 0) {
+			return { attachments: [], diagnostics: [] };
+		}
+		if (this.#trustedPromptOnly) return { attachments: [], diagnostics: [] };
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		this.#assertPromptAdmissionFence(fence);
+		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
+		// attachments on the wire, so reserve their bytes first and restore prompt order below.
+		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
+		const mentioned: AudioAttachment[] = [];
+		const diagnostics: string[] = [];
+		if (mentionPaths.length > 0) {
+			let mentionMessages: AgentMessage[] = [];
+			try {
+				mentionMessages = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					generateFileMentionMessages(
+						[...mentionPaths],
+						this.sessionManager.getCwd(),
+						{
+							autoResizeImages: this.settings.get("images.autoResize"),
+							supportsAudioInput: true,
+							audioBudget: budget,
+							signal: fence.signal,
+						},
+						false,
+					),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+			}
+			this.#assertPromptAdmissionFence(fence);
+			for (const mention of mentionMessages) {
+				if (mention.role !== "fileMention") continue;
+				for (const file of mention.files) {
+					if (file.audio) {
+						mentioned.push(file.audio);
+						continue;
+					}
+					if (file.content.startsWith("(audio not attached:")) {
+						const reason = file.content.slice("(audio not attached:".length).split(";", 1)[0]?.trim();
+						if (reason)
+							diagnostics.push(`(audio not attached: ${this.#safeAudioDiagnostic(reason, explicitSources)})`);
+					}
+				}
+			}
+		}
+		const attachments: AudioAttachment[] = [];
+		for (let index = explicitSources.length - 1; index >= 0; index--) {
+			const source = explicitSources[index];
+			this.#assertPromptAdmissionFence(fence);
+			if (!source?.sourcePath || !source.sourceIdentity) {
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+				continue;
+			}
+			let prepared: AudioAttachment | string;
+			try {
+				prepared = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					prepareAudio(source, {
+						signal: fence.signal,
+						remainingAudioBytes: budget.remainingAudioBytes,
+						remainingInlineBytes: budget.remainingInlineBytes,
+					}),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				prepared = AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+			}
+			this.#assertPromptAdmissionFence(fence);
+			if (typeof prepared === "string") {
+				diagnostics.push(this.#safeAudioDiagnostic(prepared, [source]));
+				continue;
+			}
+			if (!budget.consume(prepared.audio_url, true)) {
+				diagnostics.push(AUDIO_INLINE_LIMIT_DIAGNOSTIC);
+				continue;
+			}
+			attachments.push(prepared);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		return { attachments: attachments.reverse().concat(mentioned), diagnostics };
+	}
+
+	#applyPreparedAudioToUserMessage(message: UserMessage, prepared: PreparedAudioInput): void {
+		if (prepared.attachments.length > 0) {
+			message.audioAttachments = [...(message.audioAttachments ?? []), ...prepared.attachments];
+		}
+		if (prepared.diagnostics.length > 0) {
+			const content: (TextContent | ImageContent)[] =
+				typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+			for (const diagnostic of prepared.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+			message.content = content;
+		}
+	}
+
+	// Select the transport only after the model-selection fence and admission. In
+	// particular a slow first decode must not let a later follow-up start the run.
+	async #prepareVideoAttachments(
+		refs: VideoReferenceContent[],
+		signal?: AbortSignal,
+	): Promise<VideoReferenceContent[] | undefined> {
+		if (!this.#canAttachVideo()) return undefined;
+		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		const prepared: VideoReferenceContent[] = [];
+		for (const ref of refs) {
+			this.#assertPromptAdmissionFence(fence);
+			prepared.push(
+				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareCodexVideo(ref, fence.signal)),
+			);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
+	#toolNamesForModel(model: Model | undefined): string[] {
+		const names = this.getActiveToolNames().filter(name => name !== "video_read");
+		if (!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model)) names.push("video_read");
+		return names;
+	}
+
 	async #prepareDefaultModelSelectionPrompt(model: Model): Promise<string[] | undefined> {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		if (!this.getActiveToolNames().includes("edit")) return undefined;
-		const built = await this.#rebuildSystemPrompt(this.getActiveToolNames(), this.#toolRegistry, model);
+		const names = this.#toolNamesForModel(model);
+		if (!names.includes("edit") && !names.includes("video_read") && !this.#canAttachVideo()) return undefined;
+		const built = await this.#rebuildSystemPrompt(names, this.#toolRegistry, model);
 		return built.systemPrompt;
 	}
 
@@ -17431,7 +17915,8 @@ export class AgentSession {
 				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
 				tools: omittedHostTools,
 			});
-		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
+		if (this.getActiveToolNames().includes("edit") || this.#toolRegistry.has("video_read"))
+			await this.refreshBaseSystemPrompt();
 	}
 
 	/** Whether the current context has committed persisted, constructor, or caller MCP selection authority. */
@@ -17909,6 +18394,23 @@ export class AgentSession {
 		].join("|");
 	}
 
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
+		if (!this.#inheritedContext) return;
+		this.#inheritedContext.assertTool(name, mcpServerIdentity);
+		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
+		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
+		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
+		if (!isMCPBridgeTool(tool)) return undefined;
+		const identity = resolveMCPToolImplementationIdentity(
+			tool as AgentTool & { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+			serverName => this.#resolveMcpServerIdentity?.(serverName),
+		);
+		return identity ?? null;
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -17923,7 +18425,10 @@ export class AgentSession {
 						guardToolForUltragoalAsk(
 							innerTool,
 							() => this.sessionManager.getCwd(),
-							() => ({ sessionId: this.sessionManager.getSessionId() }),
+							() => ({
+								sessionId: this.sessionManager.getSessionId(),
+								skipProjectSettings: this.#skipWorkflowProjectSettings(),
+							}),
 							() => this.getSessionAgentDir(),
 						),
 					),
@@ -17931,7 +18436,20 @@ export class AgentSession {
 			),
 			this.#builtinToolIdentities.has(tool),
 		);
-		const wrapped = (this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded) as T;
+		const extensionWrapped = (
+			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
+		) as T;
+		const wrapped = this.#inheritedContext
+			? new Proxy(extensionWrapped, {
+					get: (target, prop) => {
+						if (prop !== "execute") return Reflect.get(target, prop, target);
+						return (...args: Parameters<AgentTool["execute"]>) => {
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
+							return target.execute(...args);
+						};
+					},
+				})
+			: extensionWrapped;
 		// The object published into `agent.state.tools` — and therefore the object the
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
@@ -18046,6 +18564,7 @@ export class AgentSession {
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const name of toolNames) {
+			if (name === "video_read" && !this.#allowsVideoRead(this.model)) continue;
 			const tool = this.#toolRegistry.get(name);
 			if (tool) {
 				tools.push(tool);
@@ -18306,8 +18825,10 @@ export class AgentSession {
 				}
 			}
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
-				if (appliedRevision !== undefined) this.#commitExplicitMCPToolSelectionAuthority();
-				else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
+				if (appliedRevision !== undefined) {
+					this.#videoReadExplicitlyDisabled = !toolNames.some(name => name.toLowerCase() === "video_read");
+					this.#commitExplicitMCPToolSelectionAuthority();
+				} else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
 			}
 		} catch (error) {
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
@@ -19391,7 +19912,8 @@ export class AgentSession {
 		return Object.freeze({
 			generation: this.#sessionTransitionGeneration,
 			transitioning: this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive,
-			disposed: this.#isDisposed,
+			// Signal teardown retires controls even before graceful disposal joins it.
+			disposed: this.#isDisposed || this.#toolCleanupRegistrationClosed,
 		});
 	}
 
@@ -20057,10 +20579,11 @@ export class AgentSession {
 				this.#restartCleanupCheckedOpen.warning = undefined;
 				changed = true;
 			}
+			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
+			return true;
 		}
-		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
@@ -21255,6 +21778,16 @@ export class AgentSession {
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
+		const videoReferences =
+			!options?.synthetic && options?.attribution !== "agent" && options?.videoReferences?.length
+				? options.videoReferences
+				: undefined;
+		const audioAttachments =
+			!options?.synthetic && options?.attribution !== "agent" && options?.audioAttachments?.length
+				? options.audioAttachments
+				: undefined;
+		if (videoReferences && !text.trim()) text = "[Video]";
+		else if (audioAttachments && !text.trim()) text = "[Audio]";
 		const hasUsableImage =
 			options?.images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
 		if (typeof text !== "string" || (text.trim().length === 0 && !hasUsableImage))
@@ -21267,14 +21800,16 @@ export class AgentSession {
 		if (owner && !owner.released) throw this.#sessionAdmissionBusyError();
 		const expandPromptTemplates = !this.#trustedPromptOnly && (options?.expandPromptTemplates ?? true);
 		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
+		const originalInputText = options?.inputRewritten ? (options.originalInputText ?? "") : text;
 
 		// Every prompt path can mutate Agent state, regardless of expansion or attribution.
 		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
-			const invocation = claimsGenuineUserIntent
-				? this.resolvePromptSkillInvocation(text, options?.images)
-				: undefined;
+			const invocation =
+				claimsGenuineUserIntent && !videoReferences && !audioAttachments
+					? this.resolvePromptSkillInvocation(text, options?.images)
+					: undefined;
 			if (invocation) {
 				const sessionId = this.sessionManager.getSessionId();
 				let promptAdmissionFence: PromptAdmissionFence = {
@@ -21419,6 +21954,9 @@ export class AgentSession {
 				let queued: QueuedFollowUpOwner;
 				try {
 					queued = await this.#queueSteer(expandedText, options?.images, {
+						videoReferences,
+						audioAttachments,
+						originalInputText,
 						claimsGenuineUserIntent,
 						forceOneAtATime: true,
 						expectedPromptHandle: pending.forcedRun,
@@ -21456,6 +21994,9 @@ export class AgentSession {
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			const queued = await this.#queueSteer(expandedText, options?.images, {
+				videoReferences,
+				audioAttachments,
+				originalInputText,
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
 				reservationSignal: pending ? admissionSignal : options.preflightSignal,
@@ -21486,12 +22027,18 @@ export class AgentSession {
 			const queued =
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+							videoReferences,
+							audioAttachments,
+							originalInputText,
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
 							reservationSignal,
 							onQueuedAfterAdmission,
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
+							videoReferences,
+							audioAttachments,
+							originalInputText,
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
 							reservationSignal,
@@ -21525,12 +22072,18 @@ export class AgentSession {
 					const queued =
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+									videoReferences,
+									audioAttachments,
+									originalInputText,
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
 									reservationSignal,
 									onQueuedAfterAdmission,
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
+									videoReferences,
+									audioAttachments,
+									originalInputText,
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
 									reservationSignal,
@@ -21552,6 +22105,9 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+				const attached = videoReferences
+					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
+					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -21561,6 +22117,7 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
+							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -21578,6 +22135,8 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						audioAttachments,
+						originalInputText,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
 						admissionLease: admission,
 						admissionSignal,
@@ -21635,6 +22194,7 @@ export class AgentSession {
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 			confirmedInterview =
 				skill === "deep-interview" &&
@@ -21726,6 +22286,7 @@ export class AgentSession {
 				activeSubskills: activations.length ? activations.map(toActiveSubskillEntry) : undefined,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 		} catch {
 			return undefined;
@@ -21923,11 +22484,14 @@ export class AgentSession {
 		options?: Pick<
 			PromptOptions,
 			| "holdAwaitedJobs"
+			| "audioAttachments"
+			| "originalInputText"
 			| "toolChoice"
 			| "images"
 			| "skipCompactionCheck"
 			| "onPreflightAccepted"
 			| "onPreflightAcceptCommit"
+			| "onAttemptPreflight"
 			| "preflightSignal"
 		> & {
 			sdkRunToken?: string;
@@ -22206,9 +22770,31 @@ export class AgentSession {
 					}
 					// Mentions are read by pathname on the host after a realpath check; in a confined
 					// session the model reads mentioned files with its tools instead.
-					const fileMentions = this.sessionManager.isFilesystemConfined()
-						? []
-						: extractFileMentions(effectivePrompt);
+					const allFileMentions = extractFileMentions(effectivePrompt);
+					const fileMentions = this.sessionManager.isFilesystemConfined() ? [] : allFileMentions;
+					const genuineUserPrompt = promptMessage.role === "user" && promptMessage.attribution !== "agent";
+					// Mentions follow the prompt on the wire. Let the approved mentions claim space
+					// first, then prepare explicit inputs once under the same admission fence.
+					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
+					const audioBudget =
+						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
+							? getVideoMediaBudget(this.messages, "audio-admission")
+							: undefined;
+					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
+						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
+						if (confinedAudioMentions.length > 0) {
+							fileMentionMessages = [
+								{
+									role: "fileMention",
+									files: confinedAudioMentions.map(mention => ({
+										path: mention,
+										content: AUDIO_UNAVAILABLE_DIAGNOSTIC,
+									})),
+									timestamp: Date.now(),
+								},
+							];
+						}
+					}
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
 						// Collect resolved paths already shown (read or mentioned) in the
@@ -22229,11 +22815,44 @@ export class AgentSession {
 									recentlyShownPaths.add(resolveReadPath(resolved, cwd));
 							}
 						}
-						fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
-							autoResizeImages: this.settings.get("images.autoResize"),
-							maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
-							recentlyShownPaths,
-						});
+						fileMentionMessages = await this.#awaitPromptPreflight(
+							generation,
+							preflightSignal,
+							generateFileMentionMessages(
+								fileMentions,
+								cwd,
+								{
+									autoResizeImages: this.settings.get("images.autoResize"),
+									maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
+									recentlyShownPaths,
+									approvedMediaMentions:
+										options?.originalInputText === effectivePrompt
+											? undefined
+											: new Set(extractFileMentions(options?.originalInputText ?? "")),
+									supportsAudioInput: genuineUserPrompt && this.canReadAudio(),
+									audioBudget,
+									signal: preflightSignal,
+								},
+								genuineUserPrompt && this.#canAttachVideo(),
+							),
+						);
+						if (modelSupportsCodexVideoFrames(this.model)) {
+							for (const mention of fileMentionMessages) {
+								if (mention.role !== "fileMention") continue;
+								for (const file of mention.files) {
+									if (file.video)
+										file.video = await this.#awaitPromptPreflight(
+											generation,
+											preflightSignal,
+											prepareCodexVideo(file.video, preflightSignal),
+										);
+								}
+							}
+						}
+					}
+					if (explicitAudio?.length && promptMessage.role === "user") {
+						const prepared = await this.#prepareAudioInputs(explicitAudio, [], preflightSignal, audioBudget);
+						this.#applyPreparedAudioToUserMessage(promptMessage, prepared);
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and
@@ -22432,6 +23051,7 @@ export class AgentSession {
 					else options?.onPreflightAccepted?.();
 					this.#assertExternalSessionIngress({ allowCancelAndSubmit: true });
 				},
+				...(options?.onAttemptPreflight ? { onAttemptPreflight: options.onAttemptPreflight } : {}),
 				onAccepted: () => {
 					this.#assertRecoveryPublicationSafe();
 					// A new root prompt alone decides which request, if any, its turn's recap summarizes.
@@ -22735,6 +23355,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueSteer(expandedText, images, {
+			originalInputText: text,
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
 		});
@@ -22746,7 +23367,7 @@ export class AgentSession {
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: Pick<PromptOptions, "followUpQueuePolicy">,
+		options?: Pick<PromptOptions, "followUpQueuePolicy" | "inputRewritten" | "originalInputText">,
 	): Promise<void> {
 		const hasUsableImage =
 			images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
@@ -22765,6 +23386,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueFollowUpTextAfterReservation(expandedText, images, {
+			originalInputText: options?.inputRewritten ? (options.originalInputText ?? "") : text,
 			forceOneAtATime: options?.followUpQueuePolicy === "sequential",
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
@@ -22811,10 +23433,16 @@ export class AgentSession {
 		}
 	}
 
+	#videoSteerTail?: Promise<void>;
+
 	async #queueSteer(
 		text: string,
 		images?: ImageContent[],
 		options?: {
+			videoReferences?: VideoReferenceContent[];
+			audioAttachments?: AudioFileReference[];
+			/** @internal Original user input before any rewrite, used to authorize media mentions. */
+			originalInputText?: string;
 			claimsGenuineUserIntent?: boolean;
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -22842,9 +23470,63 @@ export class AgentSession {
 		});
 		assertImagePlaceholdersHavePayload(text, images);
 		const displayText = text || (images && images.length > 0 ? "[Image]" : "");
+		// Keep steer order while an earlier video or audio attachment is decoding. Steers must still be
+		// able to interrupt the current run independently of the follow-up queue.
+		let videoReferences: VideoReferenceContent[] | undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		const needsAudioPreparation = Boolean(audioSources?.length || audioMentionPaths.length);
+		const prior = this.#videoSteerTail;
+		if (prior || options?.videoReferences || needsAudioPreparation) {
+			const ready = Promise.withResolvers<void>();
+			this.#videoSteerTail = ready.promise;
+			const sessionId = this.sessionId;
+			const cancellation = this.#promptPreflightCancellationGeneration;
+			try {
+				if (prior) await prior;
+				if (
+					options?.reservationSignal?.aborted ||
+					sessionId !== this.sessionId ||
+					cancellation !== this.#promptPreflightCancellationGeneration
+				)
+					throw promptPreflightCancelledError();
+				if (options?.videoReferences)
+					videoReferences = await this.#prepareVideoAttachments(
+						options.videoReferences,
+						options.reservationSignal,
+					);
+				if (needsAudioPreparation)
+					preparedAudio = await this.#prepareAudioInputs(
+						audioSources,
+						audioMentionPaths,
+						options?.reservationSignal,
+					);
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: options?.allowDuringSessionTransition,
+					allowCancelAndSubmit: options?.allowCancelAndSubmit,
+				});
+			} finally {
+				if (this.#videoSteerTail === ready.promise) this.#videoSteerTail = undefined;
+				ready.resolve();
+			}
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
+		const message = {
+			role: "user" as const,
+			content,
+			...(videoReferences ? { videoReferences } : {}),
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -22860,6 +23542,7 @@ export class AgentSession {
 			(expectedPromptHandle !== undefined && this.activePromptHandle !== expectedPromptHandle)
 		)
 			throw Object.assign(new Error("The expected run is not active."), { code: "turn_not_active" });
+		if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
 		const admission = this.agent.steer(message, options?.forceOneAtATime ? { forceOneAtATime: true } : undefined);
 		if (!admission.admitted) {
 			if (options?.expectedSdkRunToken !== undefined || expectedPromptHandle !== undefined)
@@ -22867,6 +23550,7 @@ export class AgentSession {
 			const queuedFollowUp = await this.#queueFollowUpAfterReservation(message, displayText, {
 				forceOneAtATime: options?.forceOneAtATime,
 				claimsGenuineUserIntent: options?.claimsGenuineUserIntent,
+				audioPrepared: true,
 				onPromoted: options?.onPromoted,
 				onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 				sdkRunToken: options?.sdkRunToken,
@@ -22994,10 +23678,36 @@ export class AgentSession {
 			allowCancelAndSubmit: options?.allowCancelAndSubmit,
 		});
 		assertImagePlaceholdersHavePayload(text, images);
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		if (audioSources?.length || audioMentionPaths.length) {
+			preparedAudio = await this.#prepareAudioInputs(audioSources, audioMentionPaths, options?.reservationSignal);
+			if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
+			this.#assertExternalSessionIngress({
+				allowTrackedSuccessor: options?.allowDuringSessionTransition,
+				allowCancelAndSubmit: options?.allowCancelAndSubmit,
+			});
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
-		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), options);
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
+		const message = {
+			role: "user" as const,
+			content,
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
+		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
+			...options,
+			audioPrepared: true,
+		});
 	}
 
 	async #queueFollowUpTextAfterReservation(
@@ -23012,7 +23722,12 @@ export class AgentSession {
 		assertImagePlaceholdersHavePayload(text, images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		return this.#queueFollowUpAfterReservation(
 			message,
 			text || (images && images.length > 0 ? "[Image]" : ""),
@@ -23151,6 +23866,25 @@ export class AgentSession {
 					undefined,
 					transitionGeneration,
 				);
+			}
+			if (options?.videoReferences && message.role === "user") {
+				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
+				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				if (refs) message.videoReferences = refs;
+			}
+			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
+				// Audio preparation runs inside the follow-up FIFO reservation as well.
+				const messageText = this.#getUserMessageText(message);
+				const mentionPaths = this.#queuedAudioMentionPaths(messageText, options.originalInputText);
+				if (options.audioAttachments?.length || mentionPaths.length) {
+					const preparedAudio = await this.#prepareAudioInputs(
+						options.audioAttachments,
+						mentionPaths,
+						reservationSignal,
+					);
+					if (reservationSignal?.aborted) throw promptPreflightCancelledError();
+					this.#applyPreparedAudioToUserMessage(message, preparedAudio);
+				}
 			}
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
@@ -24284,6 +25018,7 @@ export class AgentSession {
 				}
 				const queuedFollowUp = await this.#queueFollowUp(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					forceOneAtATime: Boolean(options?.queuedAtDispatch || options?.queuePolicy === "sequential"),
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
@@ -24320,6 +25055,7 @@ export class AgentSession {
 				}
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
@@ -24367,6 +25103,7 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
@@ -25592,6 +26329,15 @@ export class AgentSession {
 		}
 		return [...ids];
 	}
+	/** Internal hosted-child seam. Comparison and cancellation are synchronous; never adopt a successor. */
+	abortInheritedSeed(expectedSdkRunToken: string): boolean {
+		if (!this.#inheritedContext?.installed || this.#activeSdkRunToken !== expectedSdkRunToken) return false;
+		const handle = this.agent.activeResourceRunId;
+		if (!handle || !this.#runCancellationDomains.abort(handle).ok) return false;
+		if (handle === this.agent.activeResourceRunId) this.agent.abort();
+		return true;
+	}
+
 	async abortPromptAndWait(
 		handle: string,
 		options: {
@@ -28625,6 +29371,7 @@ export class AgentSession {
 			previousChain: ModelProfileMaterializationChainSnapshot | undefined;
 			previousChainEntryId: string | undefined;
 			sessionId: string;
+			transcriptIdentity: string | undefined;
 			writesChain: boolean;
 		},
 	): SettingsAtomicPatch[] {
@@ -28635,7 +29382,7 @@ export class AgentSession {
 		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
 		const receiptDigest = createModelProfileMaterializationReceiptDigest({
 			sessionId: input.sessionId,
-			transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			transcriptIdentity: input.transcriptIdentity,
 			previousChainEntryId: input.previousChainEntryId,
 			ownershipVersion: input.ownershipVersion,
 			previousChain: input.previousChain,
@@ -29258,6 +30005,9 @@ export class AgentSession {
 				? this.sessionManager.getModelProfileMaterializationKey()
 				: undefined;
 			const materializationSessionId = this.sessionManager.getSessionId();
+			const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+				this.sessionManager.getSessionFile(),
+			);
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 				this.#concreteDefaultModelSelectionPatches(
 					model,
@@ -29280,6 +30030,7 @@ export class AgentSession {
 							previousChain: materializationPreviousChain,
 							previousChainEntryId: materializationPreviousChainEntryId,
 							sessionId: materializationSessionId,
+							transcriptIdentity: materializationTranscriptIdentity,
 							writesChain: materializationWritesChain,
 						}),
 					assertCurrent,
@@ -29992,6 +30743,9 @@ export class AgentSession {
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 					const materializationSessionId = this.sessionManager.getSessionId();
+					const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+						this.sessionManager.getSessionFile(),
+					);
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -30058,6 +30812,7 @@ export class AgentSession {
 											previousChain: materializationPreviousChain,
 											previousChainEntryId: materializationPreviousChainEntryId,
 											sessionId: materializationSessionId,
+											transcriptIdentity: materializationTranscriptIdentity,
 											writesChain: selectionEntries.configuredDefaultChain !== undefined,
 										})
 								: patches;
@@ -31763,17 +32518,29 @@ export class AgentSession {
 			if (!model) {
 				throw new Error("No model selected for handoff");
 			}
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const { value: apiKey, credentialSnapshot: handoffCredentialSnapshot } = await resolveProviderSendCredential(
+				this.#modelRegistry,
+				model,
+				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			);
 			if (!apiKey) {
 				throw new Error(`No API key for ${model.provider}`);
 			}
 
+			const handoffFreshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				model,
+				this.credentialSessionId,
+				handoffCredentialSnapshot,
+				handoffSignal,
+			);
 			const handoffText = await generateHandoff(
 				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
 				model,
 				apiKey,
 				{
 					...this.#maintenanceProviderTransport(),
+					...(handoffFreshness ? { onProviderDispatch: handoffFreshness } : {}),
 					authCredentialType: this.#modelRegistry.getSessionCredentialType(
 						model.provider,
 						this.credentialSessionId,
@@ -33143,6 +33910,17 @@ export class AgentSession {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
+		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
+		if (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		) {
+			const tools = this.#toolNamesForModel(model)
+				.map(name => this.#toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => !!tool);
+			this.#setGuardedAgentTools(tools);
+			this.#invalidateDiscoveryCaches();
+		}
 	}
 
 	#setModelWithProviderSessionReset(model: Model | undefined): void {
@@ -33255,6 +34033,9 @@ export class AgentSession {
 				return {
 					role: message.role,
 					content: this.#normalizeProviderReplayValue(message.content),
+					...(message.role === "user" && message.audioAttachments
+						? { audioAttachments: this.#normalizeProviderReplayValue(message.audioAttachments) }
+						: {}),
 					providerPayload: message.providerPayload,
 				};
 			case "assistant": {
@@ -33365,6 +34146,7 @@ export class AgentSession {
 						path: file.path,
 						content: file.content,
 						image: file.image,
+						...(file.audio ? { audio: this.#normalizeProviderReplayValue(file.audio) } : {}),
 					})),
 				};
 			default:
@@ -33670,7 +34452,10 @@ export class AgentSession {
 		retryAfterMs: number | undefined,
 		failedRowIds: Set<number>,
 		signal: AbortSignal,
-	): Promise<{ apiKey: string; credentialRowId: number } | undefined> {
+	): Promise<
+		| { apiKey: string; credentialRowId: number; credentialSnapshot?: Required<ProviderSendCredentialSnapshot> }
+		| undefined
+	> {
 		if (candidate.provider !== this.model?.provider) return undefined;
 		if (this.#hasManagedFallbackCredentialPin(candidate.provider)) return undefined;
 		const authStorage = this.#modelRegistry.authStorage;
@@ -33715,10 +34500,15 @@ export class AgentSession {
 				continue;
 			}
 			let resolved: { apiKey: string | undefined; credentialRowId: number | undefined };
+			let credentialSnapshot: Required<ProviderSendCredentialSnapshot> | undefined;
 			try {
-				resolved = await this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
-					credentialSelector: { kind: "id", value: String(peer.id) },
-				});
+				const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+					this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
+						credentialSelector: { kind: "id", value: String(peer.id) },
+					}),
+				);
+				resolved = resolution.value;
+				credentialSnapshot = resolution.credentialSnapshot;
 			} catch (error) {
 				logger.warn("Failed to resolve stored credential while rotating auto-compaction", {
 					provider: candidate.provider,
@@ -33741,18 +34531,14 @@ export class AgentSession {
 				continue;
 			}
 			if (authStorage.isCredentialAvailable(candidate.provider, peer.id, candidate.id)) {
-				return { apiKey: resolved.apiKey, credentialRowId: peer.id };
+				return { apiKey: resolved.apiKey, credentialRowId: peer.id, credentialSnapshot };
 			}
 		}
 		return undefined;
 	}
 
-	async #resolveCompactionCandidate(
+	async #resolveCompactionCandidateCredential(
 		candidate: Model,
-		previousCandidate: Model | undefined,
-		previousFailure: unknown,
-		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
-		previousCredentials: readonly string[] = [],
 		signal?: AbortSignal,
 	): Promise<
 		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
@@ -33839,6 +34625,30 @@ export class AgentSession {
 		const apiKey = resolved.apiKey;
 		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
 		signal?.throwIfAborted();
+		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+	}
+
+	async #resolveCompactionCandidate(
+		candidate: Model,
+		previousCandidate: Model | undefined,
+		previousFailure: unknown,
+		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
+		previousCredentials: readonly string[] = [],
+		signal?: AbortSignal,
+	): Promise<
+		| {
+				apiKey: string;
+				credentialRowId: number | undefined;
+				authError?: undefined;
+				credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
+		  }
+		| { apiKey: undefined; authError: Error }
+	> {
+		const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+			this.#resolveCompactionCandidateCredential(candidate, signal),
+		);
+		if (resolution.value.apiKey === undefined) return resolution.value;
+		signal?.throwIfAborted();
 		if (previousCandidate) {
 			await this.#emitCompactionModelSubstitution(
 				previousCandidate,
@@ -33846,7 +34656,7 @@ export class AgentSession {
 				this.#compactionFailureReason(previousFailure, previousCredentials),
 			);
 		}
-		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+		return { ...resolution.value, credentialSnapshot: resolution.credentialSnapshot };
 	}
 	#isCompactionAuthFailure(error: unknown): boolean {
 		if (!(error instanceof Error)) return false;
@@ -34075,11 +34885,16 @@ export class AgentSession {
 		const sourceIdByMessage = new Map<AgentMessage, string>();
 		const sourceIdBySignature = new Map<string, string | null>();
 		const sourceIdByTimestamp = new Map<string, string | null>();
+		const sourceIdByContentSignature = new Map<string, string | null>();
 		const timestampKey = (message: AgentMessage): string | undefined => {
 			const timestamp = (message as { timestamp?: unknown }).timestamp;
 			return typeof timestamp === "number" && Number.isFinite(timestamp)
 				? `${message.role}:${timestamp}`
 				: undefined;
+		};
+		const contentKey = (message: AgentMessage): string | undefined => {
+			const content = (message as { content?: unknown }).content;
+			return content === undefined ? undefined : JSON.stringify({ role: message.role, content });
 		};
 		const messagesWithProvenance = messages.map(message => {
 			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
@@ -34087,6 +34902,11 @@ export class AgentSession {
 			if (key) {
 				const existing = sourceIdByTimestamp.get(key);
 				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			const contentSignature = contentKey(message);
+			if (contentSignature) {
+				const existing = sourceIdByContentSignature.get(contentSignature);
+				sourceIdByContentSignature.set(contentSignature, existing === undefined ? (entryId ?? null) : null);
 			}
 			if (!entryId) return message;
 			sourceIdByMessage.set(message, entryId);
@@ -34117,22 +34937,71 @@ export class AgentSession {
 		const converted = await this.#convertToLlm(transformedMessages);
 		// Retained Codex history is serialized from these transformed messages, so a context
 		// handler that rewrote or redacted a kept user turn is what later replay restores.
-		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
+		const retainedSourceMessages: AgentMessage[] = [];
+		const retainedSourceIndices: number[] = [];
+		for (let index = 0; index < transformedMessages.length; index++) {
+			const message = transformedMessages[index];
+			if (!message || !isUserAuthoredQueuedMessage(message)) continue;
+			retainedSourceMessages.push(message);
+			retainedSourceIndices.push(index);
+		}
 		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
 		// Carry source entry identity with the transformed messages: object identity survives
 		// reordering (including the built-in no-op), carried symbols survive spread clones,
-		// unique content matches unchanged clones, and a unique source timestamp covers
-		// security-boundary deep clones (such as function hooks) that drop symbols.
-		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
-		const retainedUserEntryIds = retainedSourceMessages.map(message => {
+		// and a unique source timestamp covers security-boundary deep clones (such as function
+		// hooks) that drop symbols. A role/content match is only used when the transformed turn
+		// still occupies its source slot and its content is unique, covering fresh clones that
+		// change only their timestamp without letting a rewritten turn borrow another turn's
+		// content match. Strong matches reserve their entry ids first, so two transformed turns
+		// can never share one source id; ambiguous, conflicting, or rewritten turns omit
+		// provenance instead of guessing by content or position alone.
+		const retainedUserEntryIds: Array<string | undefined> = retainedSourceMessages.map(() => undefined);
+		const reservedEntryIds = new Set<string>();
+		const contentFallbackIndices: number[] = [];
+		for (let index = 0; index < retainedSourceMessages.length; index++) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
 			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
-			if (direct) return direct;
+			if (direct) {
+				if (reservedEntryIds.has(direct)) continue;
+				reservedEntryIds.add(direct);
+				retainedUserEntryIds[index] = direct;
+				continue;
+			}
 			const signature = JSON.stringify(message);
 			const matched = sourceIdBySignature.get(signature);
-			if (matched !== undefined) return matched ?? undefined;
+			if (matched !== undefined) {
+				if (matched && !reservedEntryIds.has(matched)) {
+					reservedEntryIds.add(matched);
+					retainedUserEntryIds[index] = matched;
+				}
+				continue;
+			}
 			const key = timestampKey(message);
-			return key ? (sourceIdByTimestamp.get(key) ?? undefined) : undefined;
-		});
+			const matchedTimestamp = key ? sourceIdByTimestamp.get(key) : undefined;
+			if (matchedTimestamp !== undefined) {
+				if (matchedTimestamp && !reservedEntryIds.has(matchedTimestamp)) {
+					reservedEntryIds.add(matchedTimestamp);
+					retainedUserEntryIds[index] = matchedTimestamp;
+				}
+				continue;
+			}
+			contentFallbackIndices.push(index);
+		}
+		for (const index of contentFallbackIndices) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
+			const transformedIndex = retainedSourceIndices[index];
+			const sourceMessage = transformedIndex === undefined ? undefined : messagesWithProvenance[transformedIndex];
+			if (!sourceMessage) continue;
+			const contentSignature = contentKey(message);
+			if (!contentSignature || contentSignature !== contentKey(sourceMessage)) continue;
+			const matchedContent = sourceIdByContentSignature.get(contentSignature);
+			if (!matchedContent || matchedContent !== sourceIdByMessage.get(sourceMessage)) continue;
+			if (reservedEntryIds.has(matchedContent)) continue;
+			reservedEntryIds.add(matchedContent);
+			retainedUserEntryIds[index] = matchedContent;
+		}
 		return {
 			context: {
 				systemPrompt: [...this.agent.state.systemPrompt],
@@ -34167,7 +35036,7 @@ export class AgentSession {
 
 		for (const candidate of candidates) {
 			signal.throwIfAborted();
-			const { apiKey, authError } = await this.#resolveCompactionCandidate(
+			const resolved = await this.#resolveCompactionCandidate(
 				candidate,
 				previousCandidate,
 				previousFailure,
@@ -34191,13 +35060,22 @@ export class AgentSession {
 				throw error;
 			});
 			signal.throwIfAborted();
-			if (apiKey === undefined) {
+			if (resolved.apiKey === undefined) {
 				previousCandidate = candidate;
-				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
+				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, resolved.authError);
 				continue;
 			}
+			const apiKey = resolved.apiKey;
 
 			attemptedCredentials.push(apiKey);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				candidate,
+				this.credentialSessionId,
+				resolved.credentialSnapshot,
+				signal,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
 				const liveProviderContext =
 					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
@@ -34214,8 +35092,10 @@ export class AgentSession {
 						candidate.provider,
 						this.credentialSessionId,
 					),
+					...(onProviderDispatch ? { onProviderDispatch } : {}),
 				});
 			} catch (error) {
+				if (isLocalDispatchRefusalError(error)) throw error;
 				if (error instanceof SummarizationRefusedError) {
 					// A refused summarization call is deterministic for this history, so
 					// retrying the same candidate only re-bills the context. Walk to the
@@ -34777,6 +35657,7 @@ export class AgentSession {
 					}
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
+					let credentialSnapshot = resolved.credentialSnapshot;
 					// Every key this candidate was called with, withheld by value from its displayed failure.
 					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
@@ -34789,6 +35670,14 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
+							const freshness = createProviderSendFreshness(
+								this.#modelRegistry,
+								candidate,
+								this.credentialSessionId,
+								credentialSnapshot,
+								autoCompactionSignal,
+							);
+							const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
 							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
@@ -34806,10 +35695,22 @@ export class AgentSession {
 									candidate.provider,
 									this.credentialSessionId,
 								),
+								...(onProviderDispatch ? { onProviderDispatch } : {}),
 							});
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
+								throw error;
+							}
+							if (isLocalDispatchRefusalError(error)) {
+								lastError = error;
+								recordCandidateFailure(
+									candidate,
+									(error as Error).message,
+									error,
+									"provider_error",
+									triedApiKeys,
+								);
 								throw error;
 							}
 
@@ -34836,6 +35737,7 @@ export class AgentSession {
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
 									credentialRowId = rotatedCredential.credentialRowId;
+									credentialSnapshot = rotatedCredential.credentialSnapshot;
 									triedApiKeys.push(apiKey);
 									logger.warn("Auto-compaction hit a usage limit, retrying on another credential", {
 										error: message,
@@ -35327,6 +36229,7 @@ export class AgentSession {
 	}
 
 	#isRetryableError(message: AssistantMessage): boolean {
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return false;
 		if (isTerminalCodexProviderFailure(message)) return false;
 		if (this.#isTerminalProviderFirstEventTimeout(message)) return false;
 		if (message.errorMessage?.startsWith("Model fallback chain exhausted;")) return false;
@@ -35488,6 +36391,7 @@ export class AgentSession {
 	#classifyErrorForRetry(message: AssistantMessage): RetryErrorClassification {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return "terminal";
 		if (message.stopReason !== "error") return "none";
+		if (isLocalDispatchRefusalMessage(message)) return "terminal";
 		if (message.errorKind === "provider_safety_stop") return "terminal";
 		// A decode loop is deterministic for the submitted context: replaying the
 		// identical conversation re-trips the guard and re-bills the full context.
@@ -35761,10 +36665,12 @@ export class AgentSession {
 			// Match it against the history just before each subsequent append, not just the root.
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
 			const ownership = readDurableModelProfileOwnership(this.settings);
-			const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+			const transcriptIdentity = modelProfileMaterializationTranscriptIdentity(this.sessionManager.getSessionFile());
+			const legacyTranscriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 			const validationKey = JSON.stringify([
 				this.sessionManager.getSessionId(),
 				transcriptIdentity ?? null,
+				legacyTranscriptIdentity ?? null,
 				this.sessionManager.getBranchGeneration(),
 				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
 				materializationReceiptDigest.digest,
@@ -35789,6 +36695,7 @@ export class AgentSession {
 				const evidence = {
 					sessionId: this.sessionManager.getSessionId(),
 					transcriptIdentity,
+					legacyTranscriptIdentity,
 					persistedChain: configuredChain,
 					ownership,
 					receiptDigest: materializationReceiptDigest,
@@ -36256,6 +37163,7 @@ export class AgentSession {
 		// disable the terminal-403 guard in `#markFailedCredential`.
 	): FallbackTrigger | undefined {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return undefined;
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return undefined;
 		if (message.stopReason === "error" && message.errorKind === "provider_safety_stop") return undefined;
 		if (classifyContextOverflow(message, transportFailure, this.model?.contextWindow ?? 0)) return undefined;
 		const transport = classifyFallbackTrigger(transportFailure ?? { status: message.errorStatus });
@@ -36891,6 +37799,9 @@ export class AgentSession {
 			this.settings.has("retry.maxRetries") ||
 			this.settings.has("retry.baseDelayMs") ||
 			this.settings.has("retry.maxDelayMs");
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) {
+			return managedOutcome ? { type: "terminal", terminal: { stopReason: "error", messages: [message] } } : false;
+		}
 		const classification = this.#classifyErrorForRetry(message);
 		const localSnapshot = classification === "local_snapshot";
 		const localBufferOverflow = classification === "local_buffer_overflow";
@@ -37689,6 +38600,7 @@ export class AgentSession {
 			signal?: AbortSignal;
 			resourceRunId?: string;
 			onPreflightAccepted?: () => void | Promise<void>;
+			onAttemptPreflight?: () => void;
 			onAccepted?: () => void | Promise<void>;
 		},
 	): Promise<void> {
@@ -37716,6 +38628,8 @@ export class AgentSession {
 					if (!preflightAccepted) {
 						await seam?.onPreflightAccepted?.();
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
+						// Do not publish recap or workflow metadata for an edit that lost admission.
+						seam?.onAttemptPreflight?.();
 						preflightAccepted = true;
 						// Runs once after acceptance. A shared transaction may commit before a
 						// later cancellation; retain that durable record rather than retry it.
@@ -37723,6 +38637,7 @@ export class AgentSession {
 						if (acceptance !== undefined) await acceptance;
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
+					seam?.onAttemptPreflight?.();
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
@@ -37951,11 +38866,15 @@ export class AgentSession {
 				sandboxRoot,
 				confineNetworkMode,
 				timeout: clampTimeout("bash") * 1000,
-				env: buildGjcRuntimeSessionEnv({
-					sessionFile: null,
-					sessionId,
-					cwd,
-				}),
+				env: {
+					...buildGjcRuntimeSessionEnv({
+						sessionFile: null,
+						sessionId,
+						cwd,
+						skipProjectSettings: this.#skipWorkflowProjectSettings(),
+					}),
+					GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
+				},
 				onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
 			});
 
@@ -38136,19 +39055,22 @@ export class AgentSession {
 				result = hookResult?.result;
 			}
 
-			result ??= await executePythonCommand(code, {
-				cwd,
-				sessionId: kernelSessionId,
-				kernelOwnerId,
-				kernelMode,
-				settings,
-				onChunk: onChunk
-					? chunk => {
-							if (ownsSession()) onChunk(chunk);
-						}
-					: undefined,
-				signal,
-			});
+			if (!result) {
+				const { executePython: executePythonCommand } = await import("../eval/py/executor");
+				result = await executePythonCommand(code, {
+					cwd,
+					sessionId: kernelSessionId,
+					kernelOwnerId,
+					kernelMode,
+					settings,
+					onChunk: onChunk
+						? chunk => {
+								if (ownsSession()) onChunk(chunk);
+							}
+						: undefined,
+					signal,
+				});
+			}
 			// Keep tracking the backend until it settles, but never publish its
 			// result into a successor session or expose stale completion output.
 			if (!ownsSession()) return cancelledResult();
@@ -38768,11 +39690,12 @@ export class AgentSession {
 		const existing = baseOptions.onProviderDispatch;
 		const observed: SimpleStreamOptions = {
 			...baseOptions,
-			onProviderDispatch: (dispatch: ProviderDispatch) => {
+			onProviderDispatch: async (dispatch: ProviderDispatch) => {
 				const callerCopy = existing ? copyProviderDispatch(dispatch) : undefined;
 				// The observation never throws; the caller's hook may, and that veto must propagate.
 				observation.onProviderDispatch(dispatch);
-				if (existing && callerCopy) existing(callerCopy);
+				if (existing && callerCopy) return await existing(callerCopy);
+				return undefined;
 			},
 		};
 		let stream: AssistantMessageEventStream;
@@ -38866,7 +39789,11 @@ export class AgentSession {
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+				this.#modelRegistry,
+				model,
+				() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
 			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -38919,10 +39846,19 @@ export class AgentSession {
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				model,
+				this.credentialSessionId,
+				credentialSnapshot,
+				args.signal,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+			const streamOptions = onProviderDispatch ? { ...options, onProviderDispatch } : options;
 			for await (const event of streamSimple(
 				model,
 				context,
-				withAcpWorkspace(model, options, this.sessionManager),
+				withAcpWorkspace(model, streamOptions, this.sessionManager),
 			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
@@ -38931,6 +39867,13 @@ export class AgentSession {
 					assistantMessage = event.message;
 					break;
 				} else if (event.type === "error") {
+					if (
+						isLocalModelRefusal(event.error) &&
+						event.error.errorKind === "local_dispatch_refusal" &&
+						event.error.errorCode === "model_unavailable"
+					) {
+						throw localDispatchRefusalErrorFromMessage(event.error);
+					}
 					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
 				}
 			}
@@ -39046,7 +39989,11 @@ export class AgentSession {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
 		// Retain the real lookup, not an abort race that loses its settlement owner.
-		const apiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
+		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+			this.#modelRegistry,
+			model,
+			() => this.#modelRegistry.getApiKey(model, credentialSessionId),
+		);
 		args.signal?.throwIfAborted();
 		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 		if (scope.systemPrompt.length === 0) {
@@ -39121,14 +40068,34 @@ export class AgentSession {
 					if (!replyText) appendText(btwFinalText(event.message));
 					return { kind: "done" };
 				} else if (event.type === "error") {
-					return { kind: "failed", message: event.error.errorMessage || "Ephemeral turn failed" };
+					const localRefusal =
+						isLocalModelRefusal(event.error) &&
+						event.error.errorKind === "local_dispatch_refusal" &&
+						event.error.errorCode === "model_unavailable";
+					return {
+						kind: "failed",
+						message: event.error.errorMessage || "Ephemeral turn failed",
+						...(localRefusal ? { localRefusal: true, errorCode: event.error.errorCode } : {}),
+					};
 				}
 			}
 			return { kind: "incomplete" };
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				scope.model,
+				this.credentialSessionId,
+				credentialSnapshot,
+				requestSignal,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+			const scoped = withAcpWorkspace(
+				scope.model,
+				{ ...options, ...(onProviderDispatch ? { onProviderDispatch } : {}) },
+				this.sessionManager,
+			);
 			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
 			const consumption = consume(iterator);
 			attempts.push({ iterator, consumption });
@@ -39166,7 +40133,15 @@ export class AgentSession {
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
-			if (end.kind === "failed") throw new Error(end.message);
+			if (end.kind === "failed") {
+				if (end.localRefusal) {
+					throw localDispatchRefusalErrorFromMessage({
+						errorMessage: end.message,
+						errorCode: end.errorCode,
+					});
+				}
+				throw new Error(end.message);
+			}
 			if (end.kind !== "done") throw new Error("Ephemeral turn ended without a final message");
 		};
 		// Returns true when the prefix-preserving request produced the answer; false means no text was
@@ -39220,11 +40195,17 @@ export class AgentSession {
 				end = await runAttempt(context, options);
 			} catch (error) {
 				// Caller cancellation, timeouts and partial output keep the original error contract.
-				if (requestSignal.aborted || replyText.trim()) throw error;
+				if (requestSignal.aborted || replyText.trim() || isModelUnavailableDispatchRefusal(error)) throw error;
 				logger.debug("BTW prefix fallback", { reason: candidate.rejectionReason() ?? "provider_failure" });
 				return false;
 			}
 			requestSignal.throwIfAborted();
+			if (end.kind === "failed" && end.localRefusal) {
+				throw localDispatchRefusalErrorFromMessage({
+					errorMessage: end.message,
+					errorCode: end.errorCode,
+				});
+			}
 			if (replyText.trim()) {
 				if (end.kind === "failed") throw new Error(end.message);
 				if (end.kind === "incomplete") throw new Error("Ephemeral turn ended without a final message");
@@ -39721,7 +40702,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
-			let pendingRecoveredDefaultChain: readonly string[] | undefined;
+			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -39866,14 +40847,19 @@ export class AgentSession {
 				// sessions preserve keepSessionModel.
 				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
 				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
-				const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+				const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+					this.sessionManager.getSessionFile(),
+				);
+				const materializationLegacyTranscriptIdentity =
+					this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
-					transcriptIdentity,
+					transcriptIdentity: materializationTranscriptIdentity,
+					legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
 					ownership:
@@ -39888,7 +40874,8 @@ export class AgentSession {
 					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 					persistedChainIsStale = isInterruptedModelProfileMaterialization({
 						sessionId: this.sessionManager.getSessionId(),
-						transcriptIdentity,
+						transcriptIdentity: materializationTranscriptIdentity,
+						legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
 						ownership:
@@ -39962,7 +40949,7 @@ export class AgentSession {
 						!this.#recoveryPublicationBlocked() &&
 						!this.sessionManager.isReadOnlySnapshot()
 					) {
-						pendingRecoveredDefaultChain = [...defaultEntries];
+						pendingRecoveredDefaultChain = { entries: [...defaultEntries], model: resolvedModel };
 					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
@@ -40117,6 +41104,103 @@ export class AgentSession {
 							throw new Error("Exact MCP control retirement changed before session switch commit");
 						assertStagedAuditSource();
 					}
+				}
+				const persistRecoveredDefaultChain = async (recovered: {
+					entries: readonly string[];
+					model: Model<Api>;
+				}): Promise<void> => {
+					const { entries, model: recoveredModel } = recovered;
+					const targetSessionId = this.sessionManager.getSessionId();
+					let recoveryValidated = false;
+					let recoveryFailure = "unavailable";
+					pendingRecoveredDefaultChain = undefined;
+					await withMaterializationEvidence(
+						this.settings,
+						(durableSnapshot, enabledPatterns, disabledProviders) => {
+							assertStagedAuditSource();
+							if (
+								this.sessionManager.getSessionId() !== targetSessionId ||
+								this.#recoveryPublicationBlocked() ||
+								this.sessionManager.isReadOnlySnapshot()
+							)
+								return;
+							// Recovery resolution awaits can outlive a newer durable default write,
+							// chain append, or enabledModels narrowing. Re-read the receipt, persisted
+							// target chain, and current durable enabledModels policy before publishing.
+							const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+							if (currentDefaultEntries.length !== entries.length) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (
+								!isCurrentInterruptedModelProfileMaterialization({
+									durableSnapshot,
+									settings: this.settings,
+									sessionId: this.sessionManager.getSessionId(),
+									transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+										this.sessionManager.getSessionFile(),
+									),
+									legacyTranscriptIdentity:
+										this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+									persistedChain: this.getConfiguredModelChainState("default"),
+									persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+									currentDefaultEntries,
+								})
+							) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (disabledProviders.includes(recoveredModel.provider)) {
+								throw new Error(
+									"Recovered session model is prohibited by the durable disabledProviders policy before session switch publication.",
+								);
+							}
+							if (
+								!isModelAllowedByEnabledPatternsSync(
+									recoveredModel,
+									enabledPatterns,
+									this.#modelRegistry,
+									{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+									this.credentialSessionId,
+								)
+							) {
+								recoveryFailure = "policy";
+								return;
+							}
+							this.setConfiguredModelChain("default", entries, "modelRoles");
+							recoveryValidated = true;
+						},
+					);
+					if (!recoveryValidated) {
+						if (recoveryFailure === "policy") {
+							throw new Error(
+								"Recovered session model is no longer allowed by the durable enabledModels policy before session switch publication.",
+							);
+						}
+						if (recoveryFailure === "stale") {
+							throw new Error(
+								"Recovered session model evidence was invalidated by a newer durable default write before session switch publication.",
+							);
+						}
+						throw new Error(
+							"Recovered session model evidence could not be validated before session switch publication.",
+						);
+					}
+				};
+				// Validate and publish recovered-model evidence before exact MCP control
+				// retirement commits. A rejected recovery must roll back with the
+				// predecessor grant intact.
+				if (pendingRecoveredDefaultChain) {
+					assertStagedAuditTranscript();
+					await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
+				}
+				if (exactOwnershipChanged) {
+					if (!conventionalRetirement && exactRetirement && !exactRetirement.canCommit())
+						throw new Error("Exact MCP control retirement changed before session switch commit");
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
 					if (exactRetirement) {
@@ -40128,41 +41212,9 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
-				const persistRecoveredDefaultChain = (entries: readonly string[]): Promise<void> => {
-					const targetSessionId = this.sessionManager.getSessionId();
-					pendingRecoveredDefaultChain = undefined;
-					return withMaterializationEvidence(this.settings, durableSnapshot => {
-						assertStagedAuditSource();
-						if (
-							this.sessionManager.getSessionId() !== targetSessionId ||
-							this.#recoveryPublicationBlocked() ||
-							this.sessionManager.isReadOnlySnapshot()
-						)
-							return;
-						// Recovery resolution awaits can outlive a newer durable default write or chain append.
-						// Re-read both the receipt and the persisted target chain before publishing.
-						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
-						if (currentDefaultEntries.length !== entries.length) return;
-						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
-						if (
-							!isCurrentInterruptedModelProfileMaterialization({
-								durableSnapshot,
-								settings: this.settings,
-								sessionId: this.sessionManager.getSessionId(),
-								transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
-								persistedChain: this.getConfiguredModelChainState("default"),
-								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
-								currentDefaultEntries,
-							})
-						)
-							return;
-						this.setConfiguredModelChain("default", entries, "modelRoles");
-					});
-				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -40249,8 +41301,6 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
-				} else {
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {
@@ -40995,7 +42045,13 @@ export class AgentSession {
 	 */
 	async navigateTree(
 		targetId: string,
-		options: { summarize?: boolean; customInstructions?: string; includeTarget?: boolean } = {},
+		options: {
+			summarize?: boolean;
+			customInstructions?: string;
+			includeTarget?: boolean;
+			/** Refuse instead of eager hydration when bounded cold activation fails. */
+			boundedOnly?: boolean;
+		} = {},
 	): Promise<{
 		editorText?: string;
 		cancelled: boolean;
@@ -41090,13 +42146,25 @@ export class AgentSession {
 			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
 				const model = this.#getMaintenanceModel();
 				if (!model) throw new Error("No model available for summarization");
-				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+				const { value: apiKey, credentialSnapshot: branchCredentialSnapshot } = await resolveProviderSendCredential(
+					this.#modelRegistry,
+					model,
+					() => this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+				);
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
+				const branchFreshness = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					this.credentialSessionId,
+					branchCredentialSnapshot,
+					this.#branchSummaryAbortController.signal,
+				);
 				const result = await generateBranchSummary(entriesToSummarize, {
 					...this.#maintenanceProviderTransport(),
+					...(branchFreshness ? { onProviderDispatch: branchFreshness } : {}),
 					authCredentialType: this.#modelRegistry.getSessionCredentialType(
 						model.provider,
 						this.credentialSessionId,
@@ -41185,7 +42253,7 @@ export class AgentSession {
 				this.sessionManager.resetLeaf();
 			} else {
 				// No summary, navigating to non-root
-				this.sessionManager.branch(newLeafId);
+				this.sessionManager.branch(newLeafId, options.boundedOnly ? { boundedOnly: true } : undefined);
 			}
 			this.#commitSessionTransition();
 
@@ -41752,6 +42820,7 @@ export class AgentSession {
 	 */
 	async exportToHtml(outputPath?: string): Promise<string> {
 		const themeName = getCurrentThemeName();
+		const { exportSessionToHtml } = await import("../export/html");
 		return exportSessionToHtml(this.sessionManager, this.state, { outputPath, themeName });
 	}
 

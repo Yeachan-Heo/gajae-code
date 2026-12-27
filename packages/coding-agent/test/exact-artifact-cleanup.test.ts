@@ -95,7 +95,7 @@ describe("exact managed artifact cleanup", () => {
 		async () => {
 			const fixture = makeArtifactFixture();
 			const attemptId = "cleanup-attempt";
-			const staging = fixture.manager.createAttemptStaging(attemptId);
+			const staging = await fixture.manager.createAttemptStaging(attemptId);
 			const stagingStore = staging.getManagedStore();
 			if (!stagingStore) throw new Error("managed_attempt_store_missing");
 			const stagingRelativePath = path.posix.join(".staging", attemptId);
@@ -162,7 +162,7 @@ describe("exact managed artifact cleanup", () => {
 			const fixture = makeArtifactFixture();
 			const attemptId = "live-child-attempt";
 			const stagingRelativePath = path.posix.join(".staging", attemptId);
-			const staging = fixture.manager.createAttemptStaging(attemptId);
+			const staging = await fixture.manager.createAttemptStaging(attemptId);
 			const stagingStore = staging.getManagedStore();
 			if (!stagingStore) throw new Error("managed_attempt_store_missing");
 			fixtureStores.push(stagingStore);
@@ -236,7 +236,7 @@ describe("exact managed artifact cleanup", () => {
 	it("does not adopt a replacement at the issued attempt-root name", async () => {
 		const fixture = makeArtifactFixture();
 		const attemptId = "reused-attempt";
-		const staging = fixture.manager.createAttemptStaging(attemptId);
+		const staging = await fixture.manager.createAttemptStaging(attemptId);
 		const stagingStore = staging.getManagedStore();
 		if (!stagingStore) throw new Error("managed_attempt_store_missing");
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
@@ -292,7 +292,7 @@ describe("exact managed artifact cleanup", () => {
 			const fixture = makeArtifactFixture();
 			await fixture.manager.save("preexisting parent artifact", "tool");
 			const attemptId = "commit-quarantined-attempt";
-			const staging = fixture.manager.createAttemptStaging(attemptId);
+			const staging = await fixture.manager.createAttemptStaging(attemptId);
 			const stagedId = await staging.save("published candidate artifact", "tool");
 
 			const nativeResults: native.RecoveryFsRetainedCleanupResult[] = [];
@@ -320,7 +320,7 @@ describe("exact managed artifact cleanup", () => {
 
 				// A real reservation must remain so explicit rollback removes exactly
 				// the parent publication instead of treating this commit as unreserved.
-				await fixture.manager.rollbackLastAttemptCommit(attemptId);
+				await fixture.manager.rollbackLastAttemptCommit(staging);
 				expect(await fixture.manager.exists("1")).toBe(false);
 				expect(await Bun.file(path.join(fixture.root, "0.tool.log")).text()).toBe("preexisting parent artifact");
 			} finally {
@@ -332,7 +332,7 @@ describe("exact managed artifact cleanup", () => {
 	it("does not classify a publication error named cleanup_pending as staging cleanup success", async () => {
 		const fixture = makeArtifactFixture();
 		const attemptId = "publication-pending-error";
-		const staging = fixture.manager.createAttemptStaging(attemptId);
+		const staging = await fixture.manager.createAttemptStaging(attemptId);
 		const stagingStore = staging.getManagedStore();
 		if (!stagingStore) throw new Error("managed_attempt_store_missing");
 		fixtureStores.push(stagingStore);
