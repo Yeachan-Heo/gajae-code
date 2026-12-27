@@ -3754,6 +3754,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			});
 		};
 
+		const hostedChildModelsPath =
+			options.inheritedContext && typeof modelRegistry.getModelsConfigPath === "function"
+				? modelRegistry.getModelsConfigPath()
+				: undefined;
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -3778,7 +3782,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			enableMcpAutoload: options.enableMcpAutoload,
 			mcpCatalogSourceAvailable,
 			credentialBoundary: options.inheritedContext
-				? createHostedChildCredentialBoundary(agentDir, { cwd })
+				? createHostedChildCredentialBoundary(agentDir, {
+						cwd,
+						...(hostedChildModelsPath ? { modelsPaths: [hostedChildModelsPath] } : {}),
+					})
 				: undefined,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch

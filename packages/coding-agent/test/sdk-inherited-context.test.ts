@@ -338,7 +338,7 @@ describe("private inherited context", () => {
 		const originalProfile = process.env.AWS_PROFILE;
 		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-mcp-identity-"));
 		const command = path.join(cwd, "fixture-mcp");
-		await Bun.write(command, "#!/bin/sh\nexit 0\n");
+		await Bun.write(command, "#!/usr/bin/env node\nprocess.exit(0);\n");
 		await fs.chmod(command, 0o755);
 		const base = { type: "stdio" as const, command, cwd };
 		const explicitPath = { ...base, env: { PATH: "/fixed/bin", PATHEXT: ".EXE;.CMD" } };
@@ -372,7 +372,7 @@ describe("private inherited context", () => {
 	it("ignores per-child lifecycle metadata while retaining server-relevant stdio MCP environment", async () => {
 		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-mcp-identity-lifecycle-"));
 		const command = path.join(cwd, "fixture-mcp");
-		await Bun.write(command, "#!/bin/sh\nexit 0\n");
+		await Bun.write(command, "#!/usr/bin/env node\nprocess.exit(0);\n");
 		await fs.chmod(command, 0o755);
 		const base = { type: "stdio" as const, command, cwd };
 		const baseline = computeMCPImplementationIdentity("stdio", base);
@@ -433,7 +433,7 @@ describe("private inherited context", () => {
 			[secondBin, "second"],
 		] as const) {
 			const executable = path.join(bin, "fixture-mcp");
-			await Bun.write(executable, `#!/bin/sh\n# ${label}\nexit 0\n`);
+			await Bun.write(executable, `#!/usr/bin/env node\n// ${label}\nprocess.exit(0);\n`);
 			await fs.chmod(executable, 0o755);
 		}
 		const withBin = (bin: string) => `${bin}${originalPath ? `${path.delimiter}${originalPath}` : ""}`;
@@ -508,9 +508,9 @@ describe("private inherited context", () => {
 
 	it("binds stdio MCP identity to launch artifact contents and fails closed when unavailable", async () => {
 		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-artifact-"));
-		const command = path.join(root, "server.sh");
+		const command = path.join(root, "server-cli.mjs");
 		const script = path.join(root, "server.js");
-		await Bun.write(command, "#!/bin/sh\nexit 0\n");
+		await Bun.write(command, "console.log('cli-first');\n");
 		await Bun.write(script, "console.log('first');\n");
 		const config = { type: "stdio" as const, command, args: [script], cwd: root };
 		const first = computeMCPImplementationIdentity("artifact", config);
@@ -519,7 +519,7 @@ describe("private inherited context", () => {
 		expect(second).not.toBe(first);
 		await Bun.write(script, "console.log('first');\n");
 		expect(computeMCPImplementationIdentity("artifact", config)).toBe(first);
-		await Bun.write(command, "#!/bin/sh\necho changed\n");
+		await Bun.write(command, "console.log('cli-changed');\n");
 		expect(computeMCPImplementationIdentity("artifact", config)).not.toBe(first);
 		expect(() =>
 			computeMCPImplementationIdentity("artifact", {
@@ -528,6 +528,71 @@ describe("private inherited context", () => {
 				cwd: root,
 			}),
 		).toThrow("cannot be resolved");
+	});
+
+	it("binds stdio MCP identity to the transitive import closure and fails closed when it cannot be pinned", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-imports-"));
+		const runtime = path.join(root, "node");
+		await Bun.write(runtime, "#!/usr/bin/env node\nprocess.exit(0);\n");
+		await fs.chmod(runtime, 0o755);
+		const server = path.join(root, "server.js");
+		const helper = path.join(root, "lib", "helper.js");
+		const nested = path.join(root, "lib", "nested.cjs");
+		await fs.mkdir(path.dirname(helper), { recursive: true });
+		await Bun.write(server, 'import "./lib/helper.js";\nconsole.log("server");\n');
+		await Bun.write(helper, 'export { value } from "./nested.cjs";\n');
+		await Bun.write(nested, 'module.exports = { value: "first" };\n');
+		const config = { type: "stdio" as const, command: runtime, args: [server], cwd: root };
+		const first = computeMCPImplementationIdentity("imports", config);
+		expect(first).toMatch(/^[a-f0-9]{64}$/);
+		await Bun.write(helper, 'export { value } from "./nested.cjs";\nexport const changed = true;\n');
+		expect(computeMCPImplementationIdentity("imports", config)).not.toBe(first);
+		await Bun.write(helper, 'export { value } from "./nested.cjs";\n');
+		expect(computeMCPImplementationIdentity("imports", config)).toBe(first);
+		await Bun.write(nested, 'module.exports = { value: "second" };\n');
+		expect(computeMCPImplementationIdentity("imports", config)).not.toBe(first);
+		await Bun.write(nested, 'module.exports = { value: "first" };\n');
+		expect(computeMCPImplementationIdentity("imports", config)).toBe(first);
+		await Bun.write(server, 'import fs from "node:fs";\nimport "./lib/helper.js";\nconsole.log(typeof fs);\n');
+		expect(computeMCPImplementationIdentity("imports", config)).toMatch(/^[a-f0-9]{64}$/);
+		const failsClosed = (candidate: Parameters<typeof computeMCPImplementationIdentity>[1]): unknown => {
+			try {
+				computeMCPImplementationIdentity("imports", candidate);
+			} catch (error) {
+				return error;
+			}
+			return undefined;
+		};
+		for (const source of [
+			'const target = "./lib/helper.js"; await import(target);\n',
+			'const target = "./lib/helper.js"; require(target);\n',
+			'module.require("./lib/helper.js");\n',
+			'import value from "left-pad";\n',
+			'import "./lib/missing.js";\n',
+			'const target = "./lib/helper.js"; eval("require(" + JSON.stringify(target) + ")");\n',
+		]) {
+			await Bun.write(server, source);
+			expect(failsClosed(config)).toMatchObject({
+				name: "MCPPoolConfigError",
+				code: "MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+			});
+		}
+		await Bun.write(server, 'import "./lib/helper.js";\n');
+		expect(failsClosed({ ...config, args: ["-e", "console.log('inline')"] })).toMatchObject({
+			name: "MCPPoolConfigError",
+			code: "MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+		});
+		expect(failsClosed({ ...config, env: { NODE_OPTIONS: "--require ./lib/helper.js" } })).toMatchObject({
+			name: "MCPPoolConfigError",
+			code: "MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+		});
+		const shellCommand = path.join(root, "server.sh");
+		await Bun.write(shellCommand, "#!/bin/sh\nexit 0\n");
+		await fs.chmod(shellCommand, 0o755);
+		expect(failsClosed({ type: "stdio", command: shellCommand, cwd: root })).toMatchObject({
+			name: "MCPPoolConfigError",
+			code: "MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+		});
 	});
 
 	it("rejects package-manager launchers whose fetched package code cannot be bound to launch artifacts", async () => {
@@ -875,6 +940,15 @@ describe("private inherited context", () => {
 			configPath,
 			"auth:\n  broker:\n    url: http://127.0.0.1:1\n    token: broker-config-bearer-secret\n",
 		);
+		const modelsPath = path.join(agentDir, "models.yml");
+		await Bun.write(modelsPath, "providers:\n  other:\n    apiKey: models-yml-api-key-do-not-expose\n");
+		const legacyModelsPath = path.join(agentDir, "models.json");
+		await Bun.write(
+			legacyModelsPath,
+			JSON.stringify({ providers: { other: { apiKey: "models-json-api-key-do-not-expose" } } }),
+		);
+		const customModelsPath = path.join(root, "custom-models.yaml");
+		await Bun.write(customModelsPath, "providers:\n  other:\n    apiKey: custom-models-api-key-do-not-expose\n");
 		const parentStateRoot = path.join(root, "parent-state");
 		const parentEndpoint = path.join(parentStateRoot, "sdk", "parent-session.json");
 		await fs.mkdir(path.dirname(parentEndpoint), { recursive: true });
@@ -888,7 +962,10 @@ describe("private inherited context", () => {
 		process.env.GJC_PARENT_SDK_ENDPOINT = parentEndpoint;
 		let boundary: ReturnType<typeof createHostedChildCredentialBoundary>;
 		try {
-			boundary = createHostedChildCredentialBoundary(agentDir, { cwd: root });
+			boundary = createHostedChildCredentialBoundary(agentDir, {
+				cwd: root,
+				modelsPaths: [customModelsPath],
+			});
 		} finally {
 			if (previousSessionId === undefined) delete process.env.GJC_SPAWNED_BY_SESSION;
 			else process.env.GJC_SPAWNED_BY_SESSION = previousSessionId;
@@ -897,10 +974,15 @@ describe("private inherited context", () => {
 		}
 		expect(boundary.isProtectedLexically(getAuthBrokerTokenFilePath())).toBe(true);
 		expect(boundary.isProtectedLexically(parentEndpoint)).toBe(true);
+		expect(boundary.isProtectedLexically(modelsPath)).toBe(true);
+		expect(boundary.isProtectedLexically(legacyModelsPath)).toBe(true);
+		expect(boundary.isProtectedLexically(customModelsPath)).toBe(true);
 		const credentialLink = path.join(root, "credential-link.db");
 		if (process.platform !== "win32") await fs.symlink(dbPath, credentialLink);
 		const configLink = path.join(root, "config-link.yml");
 		if (process.platform !== "win32") await fs.symlink(configPath, configLink);
+		const modelsLink = path.join(root, "models-link.yml");
+		if (process.platform !== "win32") await fs.symlink(modelsPath, modelsLink);
 		const agentDirLink = path.join(root, "agent-dir-link");
 		const missingSidecars: string[] = [];
 		if (process.platform !== "win32") {
@@ -944,10 +1026,14 @@ describe("private inherited context", () => {
 		);
 		await expect(read.execute("read", { path: dbPath })).rejects.toThrow("shared credential database");
 		await expect(read.execute("read", { path: configPath })).rejects.toThrow("shared credential database");
+		await expect(read.execute("read", { path: modelsPath })).rejects.toThrow("shared credential database");
+		await expect(read.execute("read", { path: legacyModelsPath })).rejects.toThrow("shared credential database");
+		await expect(read.execute("read", { path: customModelsPath })).rejects.toThrow("shared credential database");
 		await expect(read.execute("read", { path: parentEndpoint })).rejects.toThrow("shared credential database");
 		if (process.platform !== "win32") {
 			await expect(read.execute("read", { path: credentialLink })).rejects.toThrow("shared credential database");
 			await expect(read.execute("read", { path: configLink })).rejects.toThrow("shared credential database");
+			await expect(read.execute("read", { path: modelsLink })).rejects.toThrow("shared credential database");
 			await expect(read.execute("read", { path: endpointLink })).rejects.toThrow("shared credential database");
 			await expect(read.execute("read", { path: endpointHardlink })).rejects.toThrow("shared credential database");
 		}
@@ -955,6 +1041,12 @@ describe("private inherited context", () => {
 			"shared credential database",
 		);
 		await expect(new FindTool(session).execute("find", { paths: [configPath] })).rejects.toThrow(
+			"shared credential database",
+		);
+		await expect(new FindTool(session).execute("find", { paths: [modelsPath] })).rejects.toThrow(
+			"shared credential database",
+		);
+		await expect(new FindTool(session).execute("find", { paths: [customModelsPath] })).rejects.toThrow(
 			"shared credential database",
 		);
 		await expect(new FindTool(session).execute("find", { paths: [parentEndpoint] })).rejects.toThrow(
@@ -976,7 +1068,29 @@ describe("private inherited context", () => {
 			.join("\n");
 		expect(configFindText).not.toContain("config.yml");
 		expect(configFindText).not.toContain("config-link.yml");
+		expect(configFindText).not.toContain("models.yml");
+		expect(configFindText).not.toContain("models.json");
+		expect(configFindText).not.toContain("models-link.yml");
+		expect(configFindText).not.toContain("custom-models.yaml");
 		expect(configFindText).not.toContain("parent-session.json");
+		const modelsSearch = await new SearchTool(session).execute("search", {
+			pattern: "models-yml-api-key-do-not-expose",
+			paths: [root],
+		});
+		const modelsSearchText = modelsSearch.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+			.map(block => block.text)
+			.join("\n");
+		expect(modelsSearchText).not.toContain("models-yml-api-key-do-not-expose");
+		const customModelsSearch = await new SearchTool(session).execute("search", {
+			pattern: "custom-models-api-key-do-not-expose",
+			paths: [root],
+		});
+		const customModelsSearchText = customModelsSearch.content
+			.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+			.map(block => block.text)
+			.join("\n");
+		expect(customModelsSearchText).not.toContain("custom-models-api-key-do-not-expose");
 		const endpointSearch = await new SearchTool(session).execute("search", {
 			pattern: "parent-sdk-endpoint-bearer-secret",
 			paths: [root],

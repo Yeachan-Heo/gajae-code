@@ -139,6 +139,8 @@ export interface HostedChildCredentialBoundaryOptions {
 	parentSessionId?: string;
 	parentStateRoot?: string;
 	parentEndpointPaths?: readonly string[];
+	/** Explicit models configuration paths, including custom agent-dir model files. */
+	modelsPaths?: readonly string[];
 }
 
 function safeEndpointSessionId(value: string | undefined): string | undefined {
@@ -152,7 +154,23 @@ export function createHostedChildCredentialBoundary(
 	agentDir: string,
 	options: HostedChildCredentialBoundaryOptions = {},
 ): CredentialBoundary {
-	const protectedPaths = [getAgentDbPath(agentDir), path.join(agentDir, "config.yml"), getAuthBrokerTokenFilePath()];
+	const modelsPaths = new Set<string>([
+		path.join(agentDir, "models.yml"),
+		path.join(agentDir, "models.yaml"),
+		path.join(agentDir, "models.json"),
+		path.join(agentDir, "models.jsonc"),
+	]);
+	for (const modelsPath of options.modelsPaths ?? []) {
+		const trimmed = modelsPath?.trim();
+		if (!trimmed) continue;
+		modelsPaths.add(path.resolve(trimmed));
+	}
+	const protectedPaths = [
+		getAgentDbPath(agentDir),
+		path.join(agentDir, "config.yml"),
+		...modelsPaths,
+		getAuthBrokerTokenFilePath(),
+	];
 	const parentSessionId = safeEndpointSessionId(options.parentSessionId ?? process.env.GJC_SPAWNED_BY_SESSION);
 	const stateRoots = new Set<string>();
 	if (options.parentStateRoot) stateRoots.add(path.resolve(options.parentStateRoot));

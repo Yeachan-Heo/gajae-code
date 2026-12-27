@@ -18478,8 +18478,13 @@ export class AgentSession {
 	}
 
 	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
+		const modelsPath =
+			typeof this.#modelRegistry.getModelsConfigPath === "function"
+				? this.#modelRegistry.getModelsConfigPath()
+				: undefined;
 		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir(), {
 			cwd: this.sessionManager.getCwd(),
+			...(modelsPath ? { modelsPaths: [modelsPath] } : {}),
 		});
 		return this.#inheritedCredentialBoundary;
 	}
