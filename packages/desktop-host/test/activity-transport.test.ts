@@ -259,7 +259,7 @@ async function fixture(retentionMs?: number, canonicalFactory = false) {
 		}),
 	);
 	const auth = await AuthStorage.create(path.join(scopedAgentDir, "agent.db"));
-	await auth.set(provider, { type: "api_key", key: secret });
+	await auth.set(provider, { type: "api_key", key: secret, origin: new URL(endpoint).origin });
 	auth.close();
 	const jobs = new AsyncJobManager({ onJobComplete: () => {}, retentionMs });
 	const priorManager = AsyncJobManager.instance();
