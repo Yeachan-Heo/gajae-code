@@ -4843,7 +4843,6 @@ function resumeReadFailure(error: unknown, storage: SessionStorage, path: string
 	return { kind: "error", reason: missing ? "missing" : "read-failed" };
 }
 
-
 function inspectResumeSessionFile(
 	filePath: string,
 	storage: SessionStorage,
