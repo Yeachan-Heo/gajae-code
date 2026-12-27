@@ -20,13 +20,19 @@ export class VirtualTerminal implements Terminal {
 
 	#isProcessTerminal = false;
 
-	constructor(columns = 80, rows = 24, options: { isProcessTerminal?: boolean } = {}) {
-		this.#isProcessTerminal = options.isProcessTerminal === true;
+	constructor(
+		columns = 80,
+		rows = 24,
+		options: { isProcessTerminal?: boolean; reflowCursorLine?: boolean; windowsMode?: boolean } = {},
+	) {
+		const { isProcessTerminal, ...xtermOptions } = options;
+		this.#isProcessTerminal = isProcessTerminal === true;
 		this._columns = columns;
 		this._rows = rows;
 
 		// Create xterm instance with specified dimensions
 		this.xterm = new XtermTerminal({
+			...xtermOptions,
 			cols: columns,
 			rows: rows,
 			// Disable all interactive features for testing

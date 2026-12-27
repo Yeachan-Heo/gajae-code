@@ -4,7 +4,7 @@ import type { reassertRawTty as reassertRawTtyFn } from "@gajae-code/natives";
 import { $env, $flag, $pickenv } from "@gajae-code/utils";
 import { setKittyProtocolActive } from "./keys";
 import { StdinBuffer } from "./stdin-buffer";
-import { detectTerminalId, isPaseoEmbedder, isUnderTerminalMultiplexer } from "./terminal-capabilities";
+import { detectTerminalId, isPaseoEmbedder, isUnderTerminalMultiplexer, isUnderTmux } from "./terminal-capabilities";
 import { flushTerminalOutput, terminalWriterIsDead, writeTerminalOutput } from "./terminal-writer";
 
 type NativeReassertRawTty = typeof reassertRawTtyFn;
@@ -321,6 +321,7 @@ type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 function detectResizeReflow(): Terminal["resizeReflow"] {
 	// A multiplexer owns the pane's history and can reflow independently
 	// of the outer host. Never inherit its cursor-line exception.
+	if (isUnderTmux()) return "all";
 	if (isUnderTerminalMultiplexer()) return undefined;
 	if (isAppleTerminal() || $env.TERM_PROGRAM === "herdr") return "all";
 	const id = detectTerminalId();

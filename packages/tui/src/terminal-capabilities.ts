@@ -87,6 +87,15 @@ export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = Bun.env): boole
 	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.SSH_TTY);
 }
 
+export function isUnderTmux(env: NodeJS.ProcessEnv = Bun.env): boolean {
+	return (
+		multiplexerEnvEnabled(env.TMUX) ||
+		multiplexerEnvEnabled(env.TMUX_PANE) ||
+		multiplexerEnvEnabled(env.GJC_TMUX_LAUNCHED) ||
+		!!env.TERM?.trim().toLowerCase().startsWith("tmux")
+	);
+}
+
 /**
  * Returns whether the process runs under a terminal multiplexer (tmux, GNU
  * screen, or zellij). Recognizes the same host markers as the renderer's
@@ -96,17 +105,12 @@ export function isRemoteTerminalSession(env: NodeJS.ProcessEnv = Bun.env): boole
  * outer terminal.
  */
 export function isUnderTerminalMultiplexer(env: NodeJS.ProcessEnv = Bun.env): boolean {
-	if (
-		multiplexerEnvEnabled(env.TMUX) ||
-		multiplexerEnvEnabled(env.TMUX_PANE) ||
+	return (
+		isUnderTmux(env) ||
 		multiplexerEnvEnabled(env.STY) ||
 		multiplexerEnvEnabled(env.ZELLIJ) ||
-		multiplexerEnvEnabled(env.GJC_TMUX_LAUNCHED)
-	) {
-		return true;
-	}
-	const term = env.TERM?.trim().toLowerCase() ?? "";
-	return term.startsWith("tmux") || term.startsWith("screen");
+		!!env.TERM?.trim().toLowerCase().startsWith("screen")
+	);
 }
 
 let terminalGraphicsFallbackDepth = 0;

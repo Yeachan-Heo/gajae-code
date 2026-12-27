@@ -3,7 +3,7 @@ import { Container, TUI } from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 for (const profile of ["all", undefined] as const) {
-	// Change only the advertised policy: xterm still reflows the native buffer in both cases.
+	// Only the advertised policy changes: even "all" runs with xterm's reflowCursorLine: false.
 	class ProfileTerminal extends VirtualTerminal {
 		override readonly resizeReflow = profile;
 	}
@@ -90,6 +90,131 @@ for (const profile of ["all", undefined] as const) {
 					for (const sequence of ["3J", "?47h", "?1047h", "?1049h"]) {
 						expect(writes).not.toContain(`\x1b[${sequence}`);
 					}
+				} finally {
+					tui.stop();
+				}
+			});
+		}
+	}
+}
+
+it("keeps the user row when only its colored background continues at the top of a split", async () => {
+	class ReflowTerminal extends VirtualTerminal {
+		override readonly resizeReflow = "all" as const;
+	}
+	const term = new ReflowTerminal(80, 24, { isProcessTerminal: true, reflowCursorLine: true });
+	const tui = new TUI(term, undefined, { widthSettleMs: 10 });
+	const body = new Container();
+	const history = Array.from({ length: 50 }, (_, i) => `history-${i}`);
+	const replies = Array.from({ length: 21 }, (_, i) => `reply-${i}`);
+	const user = "QA-HELLO 추가 응답";
+	body.addChild({
+		render: width => [...history, `\x1b[44m${user}${" ".repeat(width - Bun.stringWidth(user))}\x1b[0m`, ...replies],
+		invalidate() {},
+	});
+	const footer = { render: () => ["status", "editor"], invalidate() {} };
+	tui.addChild(body);
+	tui.addChild(footer);
+	tui.setViewportAnchorComponent(body);
+	tui.setBottomPinnedComponent(footer);
+	tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+	try {
+		term.write("shell\r\n");
+		await term.flush();
+		tui.start();
+		await term.waitForRender();
+		for (const cols of [40, 80, 37, 80]) {
+			term.resize(cols, 24);
+			await term.waitForRender();
+			await Bun.sleep(40);
+			await term.flush();
+			if (cols < 80) {
+				// Ghostty can pull an unfinished wrap back into the viewport on
+				// widening. Check where the continuation ends, not just its text.
+				const archived = term.getScrollBuffer().slice(0, -term.rows);
+				expect(archived.at(-1)?.trim()).toBe("");
+				expect(archived.filter(line => line.trim() === user)).toHaveLength(1);
+			}
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.filter(Boolean),
+			).toEqual(["shell", ...history, user, ...replies, "status", "editor"]);
+		}
+	} finally {
+		tui.stop();
+	}
+});
+
+for (const [profile, engine] of [
+	["all", { reflowCursorLine: true }],
+	// windowsMode keeps existing buffer lines instead of reflowing them.
+	[undefined, { windowsMode: true }],
+] as const) {
+	class EngineTerminal extends VirtualTerminal {
+		override readonly resizeReflow = profile;
+	}
+
+	for (const [wide, narrow, rows, count] of [
+		[80, 79, 24, 72],
+		[40, 17, 8, 24],
+	] as const) {
+		for (const mode of ["live", "PageUp", "PageUp with full border", "append before resize"]) {
+			const host = profile === "all" ? "reflowCursorLine/all" : "windowsMode/unknown";
+			it(`preserves transcript after ${wide}×${rows} → ${narrow} → ${wide} and reply (${host}, ${mode})`, async () => {
+				const term = new EngineTerminal(wide, rows, { isProcessTerminal: true, ...engine });
+				const tui = new TUI(term, undefined, { widthSettleMs: 10 });
+				const text = Array.from({ length: count }, (_, i) => `R${String(i).padStart(2, "0")}:`.padEnd(wide, "x"));
+				const body = new Container();
+				body.addChild({
+					render: width => text.flatMap(line => Bun.wrapAnsi(line, width, { hard: true }).split("\n")),
+					invalidate() {},
+				});
+				const footer = (width: number) => [
+					"status",
+					mode === "PageUp with full border" ? "─".repeat(width) : "editor",
+				];
+				const pinned = { render: footer, invalidate() {} };
+				tui.addChild(body);
+				tui.addChild(pinned);
+				tui.setViewportAnchorComponent(body);
+				tui.setBottomPinnedComponent(pinned);
+				tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+				const checkTranscript = () => {
+					expect(term.getScrollBuffer().join("")).toBe(["prior-shell", ...text, ...footer(wide)].join(""));
+					expect(visible(term).slice(-2)).toEqual(footer(wide));
+				};
+				try {
+					term.write("prior-shell\r\n");
+					await term.flush();
+					tui.start();
+					await term.waitForRender();
+					if (mode === "append before resize") {
+						text.push(...Array.from({ length: 4 }, (_, i) => `extra-${i}`.padEnd(wide, "y")));
+						tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+						await term.waitForRender();
+						checkTranscript();
+					}
+					if (mode.startsWith("PageUp")) {
+						expect(tui.scrollViewportPages(-1)).toBe(true);
+						await term.flush();
+					}
+					for (const width of [narrow, wide]) {
+						term.resize(width, rows);
+						await term.waitForRender();
+						await Bun.sleep(40);
+						await term.flush();
+					}
+					if (mode.startsWith("PageUp")) {
+						expect(tui.followLiveViewport()).toBe(true);
+						await term.flush();
+					}
+					checkTranscript();
+					text.push(...Array.from({ length: rows }, (_, i) => `reply-${i}`));
+					tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+					await term.waitForRender();
+					checkTranscript();
 				} finally {
 					tui.stop();
 				}
