@@ -489,6 +489,24 @@ describe("provider send dispatch fence", () => {
 		expect(inits[1]?.redirect).toBeUndefined();
 	});
 
+	it("disables automatic redirects for dispatch-gated generic fetch wrappers", async () => {
+		const inits: RequestInit[] = [];
+		const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+			inits.push(init ?? {});
+			return createSseResponse();
+		}) as FetchImpl;
+		await streamOpenAIResponses(responsesModel, context, {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+			onProviderDispatch: async () => {},
+		}).result();
+		await streamOpenAIResponses(responsesModel, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+
+		expect(inits).toHaveLength(2);
+		expect(inits[0]?.redirect).toBe("error");
+		expect(inits[1]?.redirect).toBeUndefined();
+	});
+
 	it("fences the Google forced-tool-choice corrective resend with redirects disabled", async () => {
 		const inits: RequestInit[] = [];
 		let fetchCalls = 0;

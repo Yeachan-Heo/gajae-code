@@ -19,6 +19,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
 import { captureUnicodeEscapeEvidence, isCompleteJson, parseStreamingJson } from "../utils/json-parse";
+import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import { flattenToolRootCombinators, toolWireSchema } from "../utils/schema";
 import {
@@ -438,19 +439,33 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 				body,
 			};
 			options?.onStreamCreated?.();
-			let response = await fetchWithRetry(`${baseUrl}/api/chat`, {
+			const requestUrl = `${baseUrl}/api/chat`;
+			const requestHeaders = {
+				...model.headers,
+				...options.headers,
+				Authorization: `Bearer ${apiKey}`,
+				"Content-Type": "application/json",
+			};
+			const requestBody = JSON.stringify(body);
+			let response = await fetchWithRetry(requestUrl, {
 				method: "POST",
-				headers: {
-					...model.headers,
-					...options.headers,
-					Authorization: `Bearer ${apiKey}`,
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify(body),
+				headers: requestHeaders,
+				body: requestBody,
 				signal: options.signal,
 				maxAttempts: resolveRetryBudget(options.requestMaxRetries, 4) + 1,
 				defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 				fetch: options.fetch,
+				...(options.onProviderDispatch ? { redirect: "error" as const } : {}),
+				prepareInit: async () => {
+					await invokeProviderDispatch(options.onProviderDispatch, {
+						api: model.api,
+						url: requestUrl,
+						method: "POST",
+						headers: new Headers(requestHeaders),
+						body: requestBody,
+					});
+					return {};
+				},
 			});
 			if (!response.ok && sentForcedToolChoice) {
 				const error = new Error(
@@ -478,19 +493,26 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 					delete (body as { tool_choice?: unknown }).tool_choice;
 					rawRequestDump = { ...rawRequestDump, body };
 					options?.onStreamCreated?.();
-					response = await fetchWithRetry(`${baseUrl}/api/chat`, {
+					const retryBody = JSON.stringify(body);
+					response = await fetchWithRetry(requestUrl, {
 						method: "POST",
-						headers: {
-							...model.headers,
-							...options.headers,
-							Authorization: `Bearer ${apiKey}`,
-							"Content-Type": "application/json",
-						},
-						body: JSON.stringify(body),
+						headers: requestHeaders,
+						body: retryBody,
 						signal: options.signal,
 						maxAttempts: 1,
 						defaultDelayMs: OLLAMA_RETRY_DELAYS_MS,
 						fetch: options.fetch,
+						...(options.onProviderDispatch ? { redirect: "error" as const } : {}),
+						prepareInit: async () => {
+							await invokeProviderDispatch(options.onProviderDispatch, {
+								api: model.api,
+								url: requestUrl,
+								method: "POST",
+								headers: new Headers(requestHeaders),
+								body: retryBody,
+							});
+							return {};
+						},
 					});
 				} else {
 					throw error;
@@ -648,6 +670,7 @@ export const streamOllama: StreamFunction<"ollama-chat"> = (
 				}
 			}
 			output.stopReason = options.signal?.aborted ? "aborted" : "error";
+			markLocalDispatchRefusal(output, error);
 			output.errorStatus = extractHttpStatusFromError(error);
 			output.transportFailure = transportFailureFacts(error);
 			output.errorMessage = await finalizeErrorMessage(error, rawRequestDump);

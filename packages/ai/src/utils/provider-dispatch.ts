@@ -132,7 +132,9 @@ export function wrapFetchForProviderDispatch(
 				onReject?.(error);
 				throw error;
 			}
-			return baseFetch(input, init);
+			// Following a provider-controlled redirect would replay the admitted body to an
+			// unobserved destination; fail redirects while dispatch admission is installed.
+			return baseFetch(input, { ...(init ?? {}), redirect: "error" });
 		},
 		baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {},
 	);

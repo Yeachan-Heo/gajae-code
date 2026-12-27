@@ -20,6 +20,7 @@ import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import { invokeProviderDispatch, markLocalDispatchRefusal } from "../utils/provider-dispatch";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { toolWireSchema } from "../utils/schema";
 import { classifyGoogleInteractionsError } from "./google-interactions-errors";
@@ -159,11 +160,19 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 					let res: Response;
 					try {
 						options?.onStreamCreated?.();
+						await invokeProviderDispatch(options?.onProviderDispatch, {
+							api: model.api,
+							url,
+							method: "POST",
+							headers: new Headers(headers),
+							body,
+						});
 						res = await (options?.fetch ?? globalThis.fetch)(url, {
 							method: "POST",
 							headers,
 							body,
 							signal: AbortSignal.any([signal, headerTimeout.signal]),
+							...(options?.onProviderDispatch ? { redirect: "error" as const } : {}),
 						});
 					} finally {
 						clearTimeout(timer);
@@ -210,6 +219,7 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 		} catch (error) {
 			output.stopReason = signal.aborted ? "aborted" : "error";
 			output.errorMessage = error instanceof Error ? error.message : String(error);
+			markLocalDispatchRefusal(output, error);
 			if (error instanceof GoogleInteractionsResponseError) {
 				output.errorStatus = error.status;
 				output.transportFailure = transportFailureFacts(error);

@@ -1474,6 +1474,37 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 			const targetUrl = new URL(baseUrl);
 			const proxyUrl = getProxyForUrl(model.provider, targetUrl);
 			remainingFirstEventTimeoutMs = assertFirstEventBudget();
+			const requestHeaders = {
+				":method": "POST",
+				":path": "/agent.v1.AgentService/Run",
+				"content-type": "application/connect+proto",
+				"connect-protocol-version": "1",
+				te: "trailers",
+				authorization: `Bearer ${apiKey}`,
+				"x-ghost-mode": "true",
+				"x-cursor-client-version": CURSOR_CLIENT_VERSION,
+				"x-cursor-client-type": "cli",
+				"x-request-id": crypto.randomUUID(),
+			};
+			const dispatchProviderSend = async (): Promise<void> => {
+				if (!options?.onProviderDispatch) return;
+				const dispatchHeaders = new Headers();
+				for (const [name, value] of Object.entries(requestHeaders)) {
+					if (name.startsWith(":")) continue;
+					dispatchHeaders.set(name, value);
+				}
+				await invokeProviderDispatch(options.onProviderDispatch, {
+					api: model.api,
+					url: `${targetUrl.origin}/agent.v1.AgentService/Run`,
+					method: "POST",
+					headers: dispatchHeaders,
+					body: new Uint8Array(requestBytes),
+				});
+				if (options?.signal?.aborted) throw cursorAbortError(options.signal);
+			};
+			// Refuse a stale send before opening a proxy tunnel or direct HTTP/2 session.
+			await dispatchProviderSend();
+			remainingFirstEventTimeoutMs = assertFirstEventBudget();
 
 			// Cursor owns the first-event watchdog, so its budget starts before
 			// history/blob/protobuf serialization. Synchronous setup cannot be
@@ -1577,32 +1608,8 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 
 			options?.onStreamCreated?.();
 			if (options?.signal?.aborted) throw cursorAbortError(options.signal);
-			const requestHeaders = {
-				":method": "POST",
-				":path": "/agent.v1.AgentService/Run",
-				"content-type": "application/connect+proto",
-				"connect-protocol-version": "1",
-				te: "trailers",
-				authorization: `Bearer ${apiKey}`,
-				"x-ghost-mode": "true",
-				"x-cursor-client-version": CURSOR_CLIENT_VERSION,
-				"x-cursor-client-type": "cli",
-				"x-request-id": crypto.randomUUID(),
-			};
 			if (options?.onProviderDispatch) {
-				const dispatchHeaders = new Headers();
-				for (const [name, value] of Object.entries(requestHeaders)) {
-					if (name.startsWith(":")) continue;
-					dispatchHeaders.set(name, value);
-				}
-				await invokeProviderDispatch(options.onProviderDispatch, {
-					api: model.api,
-					url: `${targetUrl.origin}/agent.v1.AgentService/Run`,
-					method: "POST",
-					headers: dispatchHeaders,
-					body: new Uint8Array(requestBytes),
-				});
-				if (options?.signal?.aborted) throw cursorAbortError(options.signal);
+				await dispatchProviderSend();
 				if (h2Settled) {
 					await h2Completion.promise;
 					return;
