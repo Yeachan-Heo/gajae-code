@@ -2005,6 +2005,7 @@ function scanTranscriptLinesBounded(
 }
 
 export type DefaultModelSelectionStage = {
+	readonly persistenceBarrier: Promise<void> | undefined;
 	readonly entryRevision: number;
 	readonly leafRevision: number;
 	readonly headerExportRevision: number;
@@ -8542,6 +8543,7 @@ export const SessionManagerTestHooks: {
 	beforePersistPatchFence?: (attempt: number) => void;
 	beforeTitlePatchPersistence?: () => Promise<void>;
 	beforeTitleRewriteFence?: () => Promise<void>;
+	beforeRewriteFence?: () => Promise<void>;
 	beforeLivePickerStarFence?: () => void;
 	beforeStrictMissingCheck?: (filePath: string, storage: SessionStorage) => void;
 	beforeManagedResumeAcceptance?: (filePath: string, storage: SessionStorage) => void;
@@ -19129,6 +19131,7 @@ export class SessionManager {
 						prepareEntryForPersistence(entry, this.#blobStore),
 					),
 				);
+				if (SessionManagerTestHooks.beforeRewriteFence) await SessionManagerTestHooks.beforeRewriteFence();
 				if (options?.check) await SessionManagerTestHooks.beforeTitleRewriteFence?.();
 				written = this.#withSessionPersistenceFenceSync(() => {
 					options?.check?.();
@@ -19199,6 +19202,14 @@ export class SessionManager {
 		options?: DefaultModelSelectionEntriesOptions,
 	): Promise<DefaultModelSelectionStage> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+		// A rewrite can temporarily hydrate the cold view. Drain it before deciding
+		// how to stage: a published exact replacement that fails directory sync
+		// does not advance resident revisions, so its predecessor token could survive.
+		const persistenceBarrier = this.persist && this.destination.kind !== "managed" ? this.#persistChain : undefined;
+		if (persistenceBarrier) {
+			await persistenceBarrier;
+			if (this.#persistError) throw this.#persistError;
+		}
 		this.#assertColdRecoveryHydrationAllowed();
 		const sessionFile = this.#sessionFile;
 		const persistsToExistingFile = this.persist && sessionFile !== undefined && this.#storage.existsSync(sessionFile);
@@ -19314,6 +19325,7 @@ export class SessionManager {
 				: undefined;
 		const sourceSha256 = boundedStage?.sourceSha256;
 		return {
+			persistenceBarrier,
 			entryRevision,
 			leafRevision,
 			headerExportRevision,
@@ -19334,6 +19346,8 @@ export class SessionManager {
 	promoteDefaultModelSelection(stage: DefaultModelSelectionStage): DefaultModelSelectionPromotion {
 		this.#assertColdRecoveryHydrationAllowed();
 		if (
+			// A task queued during asynchronous staging may already be preparing old bytes.
+			(stage.boundedCold && stage.persistenceBarrier && stage.persistenceBarrier !== this.#persistChain) ||
 			stage.entryRevision !== this.#entryRevision ||
 			stage.leafRevision !== this.#leafRevision ||
 			stage.headerExportRevision !== this.#headerExportRevision ||

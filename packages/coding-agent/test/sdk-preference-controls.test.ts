@@ -1965,9 +1965,26 @@ describe("SDK preference controls", () => {
 		}
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"reports a cold file preserved selection as committed-unapplied when directory fsync fails after exact replacement",
-		async () => {
+	it.skipIf(process.platform === "win32")("refuses a cold promotion when a rewrite queues after staging", async () => {
+		const f = await fixture(true);
+		await activateCold(f);
+		const owner = f.session.sessionManager;
+		const stage = await owner.stageDefaultModelSelection("fixture/nested/second", undefined);
+		const rewrite = owner.rewriteEntries();
+		try {
+			// No await: the queue changed, but the resident revisions and inode have not.
+			expect(stage.boundedCold).toBe(true);
+			expect(owner.promoteDefaultModelSelection(stage)).toEqual({ kind: "not_promoted" });
+		} finally {
+			await Promise.all([rewrite, owner.discardDefaultModelSelectionStage(stage)]);
+		}
+	});
+
+	it
+		.skipIf(process.platform === "win32")
+		.each(["directory fsync", "queued rewrite and directory fsync", "detached predecessor mutation"] as const)(
+		"reports a cold file preserved selection as committed-unapplied after %s failure",
+		async failure => {
 			const f = await fixture(true);
 			await f.controls.writeModelDefaults({
 				roles: [{ target: "modelRoles", role: "default", chain: ["fixture/first"] }],
@@ -1976,18 +1993,66 @@ describe("SDK preference controls", () => {
 			const sessionFile = f.session.sessionFile;
 			if (!sessionFile) throw new Error("Expected durable session file");
 			const directory = fsSync.statSync(path.dirname(sessionFile), { bigint: true });
-			using discard = vi.spyOn(f.session.sessionManager, "discardDefaultModelSelectionStage");
+			const owner = f.session.sessionManager;
+			using discard = vi.spyOn(owner, "discardDefaultModelSelectionStage");
+			const originalStage = owner.stageDefaultModelSelection.bind(owner);
+			using stage = vi.spyOn(owner, "stageDefaultModelSelection");
+			let rewritePrepared = false;
+			if (failure === "queued rewrite and directory fsync") {
+				stage.mockImplementationOnce(async (...args) => {
+					const prepared = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const previous = SessionManagerTestHooks.beforeRewriteFence;
+					SessionManagerTestHooks.beforeRewriteFence = async () => {
+						rewritePrepared = true;
+						prepared.resolve();
+						await release.promise;
+					};
+					const rewrite = owner.rewriteEntries();
+					const timeout = setTimeout(() => prepared.reject(new Error("Rewrite did not prepare")), 2_000);
+					try {
+						await Promise.race([prepared.promise, rewrite]);
+						// Start staging while the rewrite has temporarily hydrated the cold
+						// view. It must snapshot the new inode after retirement, not before.
+						const staging = originalStage(...args);
+						release.resolve();
+						return await staging;
+					} finally {
+						clearTimeout(timeout);
+						SessionManagerTestHooks.beforeRewriteFence = previous;
+						release.resolve();
+						await rewrite;
+					}
+				});
+			}
+			const before = await Bun.file(sessionFile).text();
+			let detached: string | undefined;
 			const realExactReplace = native.exactReplacePath;
 			const realFsyncSync = fsSync.fsyncSync;
 			let replaced = false;
 			let failedDirectoryFsync = false;
 			const replaceSpy = vi.spyOn(native, "exactReplacePath").mockImplementation((source, target, from, to) => {
+				if (target === sessionFile && failure === "detached predecessor mutation") {
+					// An existing writer holds the predecessor open across the exchange.
+					const fd = fsSync.openSync(target, "a");
+					try {
+						fsSync.renameSync(target, `${source}.previous`);
+						fsSync.renameSync(source, target);
+						fsSync.renameSync(`${source}.previous`, source);
+						fsSync.writeSync(fd, "foreign suffix\n");
+					} finally {
+						fsSync.closeSync(fd);
+					}
+					detached = source;
+					replaced = true;
+					return { ok: false, code: "identity_mismatch", detachedPath: source, retainedUnknownPath: target };
+				}
 				const outcome = realExactReplace(source, target, from, to);
 				if (target === sessionFile && outcome.ok) replaced = true;
 				return outcome;
 			});
 			const fsyncSpy = vi.spyOn(fsSync, "fsyncSync").mockImplementation((fd: number) => {
-				if (replaced && !failedDirectoryFsync) {
+				if (replaced && !failedDirectoryFsync && failure !== "detached predecessor mutation") {
 					const stat = fsSync.fstatSync(fd, { bigint: true });
 					if (stat.isDirectory() && stat.dev === directory.dev && stat.ino === directory.ino) {
 						failedDirectoryFsync = true;
@@ -2008,7 +2073,13 @@ describe("SDK preference controls", () => {
 					replaceSpy.mockRestore();
 				});
 			expect(replaced).toBe(true);
-			expect(failedDirectoryFsync).toBe(true);
+			if (failure === "queued rewrite and directory fsync") expect(rewritePrepared).toBe(true);
+			if (failure === "detached predecessor mutation") {
+				expect(failedDirectoryFsync).toBe(false);
+				if (!detached) throw new Error("Expected the detached predecessor");
+				expect(await Bun.file(detached).text()).toBe(`${before}foreign suffix\n`);
+				expect(await Bun.file(sessionFile).text()).not.toContain("foreign suffix");
+			} else expect(failedDirectoryFsync).toBe(true);
 			expect(discard).not.toHaveBeenCalled();
 			expect(result).toMatchObject({
 				provider: "fixture",
