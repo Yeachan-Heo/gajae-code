@@ -175,8 +175,10 @@ describe("Broker ephemeral session propagation and filtering", () => {
 						},
 					});
 					for (const name of [mcp, plugins, secret]) expect(launch.inheritedEnv).not.toHaveProperty(name);
-					expect(launch.env[mcp]).toBe(consent === "1" ? "1" : undefined);
-					expect(launch.env[plugins]).toBe(disable === "1" ? "1" : undefined);
+					if (consent === "1") expect(launch.env[mcp]).toBe("1");
+					else expect(launch.env).not.toHaveProperty(mcp);
+					if (disable === "1") expect(launch.env[plugins]).toBe("1");
+					else expect(launch.env).not.toHaveProperty(plugins);
 					expect(launch.env).not.toHaveProperty(secret);
 					expect(launch.env).toMatchObject({ GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" });
 				}
