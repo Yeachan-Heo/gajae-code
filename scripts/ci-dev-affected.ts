@@ -260,6 +260,8 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	// The broker lifecycle e2e suite is not named after lifecycle.ts, so basename
 	// mapping misses its Linux-only regressions on lifecycle changes (#6145 review).
 	"packages/coding-agent/src/sdk/broker/lifecycle.ts": ["packages/coding-agent/test/sdk-broker-lifecycle-e2e.test.ts"],
+	// Client reconnect changes broke the chat daemon in dev run 52072795153 (fixed in b9198d5868).
+	"packages/coding-agent/src/sdk/client/client.ts": ["packages/coding-agent/test/chat-daemon-session-reconnect.test.ts"],
 	"packages/coding-agent/src/session/session-ownership.ts": [SESSION_OWNER_ATTACH_TEST],
 	// The holder text and SessionHeldError moved out of session-ownership.ts; keep the suites that cover them.
 	"packages/coding-agent/src/session/session-owner-holder.ts": [
