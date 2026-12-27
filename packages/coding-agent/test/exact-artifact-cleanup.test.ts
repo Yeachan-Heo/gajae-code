@@ -175,7 +175,13 @@ describe("exact managed artifact cleanup", () => {
 					remove.mock.calls.some(([name, expected]) => name.endsWith(".staging") && expected.retirePublication),
 				).toBe(true);
 				expect(
-					fs.readdirSync(manager.dir).filter(name => name.endsWith(".staging") || name.startsWith(".gjc-remove-")),
+					fs
+						.readdirSync(manager.dir, { withFileTypes: true })
+						.filter(
+							entry =>
+								(entry.name.endsWith(".staging") && !(entry.isDirectory() && entry.name === ".staging")) ||
+								entry.name.startsWith(".gjc-remove-"),
+						),
 				).toEqual([]);
 			} finally {
 				remove.mockRestore();
