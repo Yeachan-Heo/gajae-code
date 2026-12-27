@@ -220,6 +220,46 @@ describe("AgentSession ephemeral context", () => {
 		expect(snapshots).toEqual([]);
 	});
 
+	it("revalidates a credential changed during background message preparation", async () => {
+		let credential = "synthetic-old-key";
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, model } = createHarness({
+			getApiKey: async () => credential,
+			onConvert: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+		});
+		const turn = session.runEphemeralTurn({ promptText: "credential race" });
+		await entered.promise;
+		credential = "synthetic-new-key";
+		release.resolve();
+		await turn;
+
+		expect(model.calls).toHaveLength(1);
+		expect(model.calls[0]?.options?.apiKey).toBe("synthetic-new-key");
+	});
+
+	it("refuses when the credential disappears during background message preparation", async () => {
+		let credential = "synthetic-old-key";
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { session, model } = createHarness({
+			getApiKey: async () => credential,
+			onConvert: async () => {
+				entered.resolve();
+				await release.promise;
+			},
+		});
+		const turn = session.runEphemeralTurn({ promptText: "credential removal" });
+		await entered.promise;
+		credential = "";
+		release.resolve();
+		await expect(turn).rejects.toThrow("No API key");
+		expect(model.calls).toHaveLength(0);
+	});
+
 	it("marks tool-result images on a background ephemeral request and leaves user images", async () => {
 		const { session, providerContexts } = createHarness();
 		const image = { type: "image" as const, data: "aW1hZ2U=", mimeType: "image/png" };

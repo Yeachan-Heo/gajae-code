@@ -7987,13 +7987,7 @@ export class AgentSession {
 		>();
 		this.yieldQueue = new YieldQueue({
 			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
-			retainRejectedIdleBatch: messages =>
-				!this.#idleYieldAccepted &&
-				!this.#isDisposed &&
-				(this.#awaitedResultPending ||
-					messages.some(
-						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
-					)),
+			retainRejectedIdleBatch: () => !this.#idleYieldAccepted && !this.#isDisposed,
 			onPermanentIdleFailure: (messages, error) => this.#surfaceUnadmittedAwaitedOutcomes(messages, error),
 			onEntriesRetained: (kind, entries) => {
 				if (kind !== "async-result") return;
@@ -9887,6 +9881,7 @@ export class AgentSession {
 
 	async #surfaceUnadmittedAwaitedOutcomes(messages: readonly AgentMessage[], error: unknown): Promise<void> {
 		const settledGeneration = this.#awaitedResultGeneration;
+		const awaitedBatch = messages.some(message => this.yieldQueue.isBuiltFromAwaitedResult(message));
 		const ids: string[] = [];
 		let persistenceFailure: string | undefined;
 		for (const message of messages) {
@@ -9923,10 +9918,16 @@ export class AgentSession {
 		if (this.#awaitedResultGeneration === settledGeneration) this.#awaitedResultPending = false;
 		this.#settleDeliveredOwnedRegistrations(messages);
 		const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
+		const subject =
+			ids.length > 0
+				? `Awaited jobs ${ids.join(", ")}`
+				: awaitedBatch
+					? "Awaited jobs (background batch)"
+					: "Background batch";
 		this.emitNotice(
 			"warning",
-			`Awaited jobs ${ids.join(", ") || "(background batch)"}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
-			"awaited-jobs",
+			`${subject}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
+			ids.length > 0 || awaitedBatch ? "awaited-jobs" : "session-ownership",
 		);
 	}
 	get isDisposed(): boolean {
@@ -39443,13 +39444,14 @@ export class AgentSession {
 		const prependMessagesValid = () => rosterClaimIsCurrent() && args.prependMessagesValid?.() !== false;
 		const rosterMessage = !callerOwnsRosterClaim && rosterClaimIsCurrent() ? rosterClaim?.message : undefined;
 		let sideAttempt: { scope: AttemptScope; dispose: () => void } | undefined;
+		let releaseProviderDispatch: (() => void) | undefined;
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const initialApiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
-			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+			if (!initialApiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 			sideAttempt = this.agent.mintSideAttemptScope();
 			const sideScope = sideAttempt.scope;
 			this.#attemptRecordStore.register(sideScope);
@@ -39471,6 +39473,13 @@ export class AgentSession {
 				messages: normalizeMessagesForProvider(llmMessages, model),
 				tools: [],
 			};
+			// Message preparation yields to extension and context transforms. Re-resolve the
+			// credential for this unchanged selection right before dispatch so a credential
+			// saved during preparation is used by the request instead of the preflight key.
+			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 			const ephemeralSessionId = crypto.randomUUID();
 			const options = this.prepareSimpleStreamOptions(
 				{
@@ -39498,6 +39507,14 @@ export class AgentSession {
 			args.signal?.throwIfAborted();
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
+			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
+				releaseProviderDispatch = this.#modelRegistry.reserveModelDispatch();
+				if (!releaseProviderDispatch) {
+					throw new Error(
+						"Provider configuration changed or is being saved; retry this background request after the active request finishes.",
+					);
+				}
+			}
 			let assistantMessage: AssistantMessage | undefined;
 			for await (const event of streamSimple(
 				model,
@@ -39526,6 +39543,7 @@ export class AgentSession {
 			}
 			return { replyText: replyText.trim(), assistantMessage, snapshotClearRootId: snapshot.clearRootId };
 		} finally {
+			releaseProviderDispatch?.();
 			if (sideAttempt) {
 				sideAttempt.dispose();
 				this.#attemptRecordStore.retire(sideAttempt.scope);

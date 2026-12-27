@@ -3334,6 +3334,146 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(hosts.seen).toEqual([]);
 		});
 
+		test("a commit reload waiting on a stalled holder is bounded without publishing over the lease", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 40,
+			});
+			const writeBounded = (host: string) => {
+				fs.writeFileSync(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			try {
+				writeBounded(OLD);
+				await bounded.refresh("offline");
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+
+				const releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
+				try {
+					const written = Promise.withResolvers<void>();
+					const reload = bounded.refresh("offline", commitScope, written.promise);
+					writeBounded(NEW);
+					written.resolve();
+					await expect(reload).rejects.toThrow(/timed out after 40ms.*not published to the model catalog/);
+					expect(bounded.hasPendingSavedModelCommit()).toBe(false);
+					expect(bounded.hasFailedSavedModelCommit()).toBe(true);
+					expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+					await expect(bounded.reserveSavedModelRestore(commitScope)).rejects.toThrow("could not be reloaded");
+				} finally {
+					releaseHolder();
+				}
+				// The timed-out reload does not publish late once the holder releases.
+				await Bun.sleep(20);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				// A later successful reload clears the failed commit and publishes the saved configuration.
+				await bounded.refresh("offline");
+				expect(bounded.hasFailedSavedModelCommit()).toBe(false);
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				await bounded.dispose();
+			}
+		});
+
+		test("a commit reload waiting on a held dispatch lease is bounded and recovers after release", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-dispatch-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 40,
+			});
+			const writeBounded = (host: string) => {
+				fs.writeFileSync(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			try {
+				writeBounded(OLD);
+				await bounded.refresh("offline");
+				const releaseDispatch = bounded.reserveModelDispatch();
+				expect(releaseDispatch).toBeDefined();
+				try {
+					const written = Promise.withResolvers<void>();
+					const reload = bounded.refresh("offline", commitScope, written.promise);
+					writeBounded(NEW);
+					written.resolve();
+					await expect(reload).rejects.toThrow(/timed out after 40ms/);
+					expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+					expect(bounded.reserveModelDispatch()).toBeUndefined();
+				} finally {
+					releaseDispatch?.();
+				}
+				await bounded.refresh("offline");
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				await bounded.dispose();
+			}
+		});
+
+		test("a commit reload wait is cancellable without publishing over the live holder", async () => {
+			const boundedModelsPath = path.join(tempDir, "bounded-cancel-models.yml");
+			const bounded = new ModelRegistry(authStorage, boundedModelsPath, Settings.isolated(), {
+				automaticRefresh: false,
+				commitReloadWaitTimeoutMs: 5_000,
+			});
+			const writeBounded = (host: string) => {
+				fs.writeFileSync(
+					boundedModelsPath,
+					JSON.stringify({
+						providers: {
+							"fixture-bounded": {
+								baseUrl: `https://${host}`,
+								api: "openai-responses",
+								auth: "none",
+								models: [{ id: commitModel }],
+							},
+						},
+					}),
+				);
+			};
+			try {
+				writeBounded(OLD);
+				await bounded.refresh("offline");
+				const releaseHolder = await bounded.reserveSavedModelRestore(commitScope);
+				try {
+					const controller = new AbortController();
+					const written = Promise.withResolvers<void>();
+					const reload = bounded.refresh("offline", commitScope, written.promise, controller.signal);
+					writeBounded(NEW);
+					written.resolve();
+					controller.abort();
+					await expect(reload).rejects.toThrow(/cancelled.*not published to the model catalog/);
+					expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(OLD);
+				} finally {
+					releaseHolder();
+				}
+				await bounded.refresh("offline");
+				expect(bounded.find("fixture-bounded", commitModel)?.baseUrl).toContain(NEW);
+			} finally {
+				await bounded.dispose();
+			}
+		});
+
 		test("without a restore, a refresh started right before a settings swap runs under the swapped settings", async () => {
 			await seedProviders({ "fixture-commit-a": OLD, "fixture-commit-b": NEW });
 			using hosts = recordHosts();

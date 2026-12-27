@@ -774,7 +774,7 @@ export class ProviderSetupControls {
 		return {
 			hold: () => {
 				if (queued) return;
-				queued = registry.refresh("offline", this.#credentialSessionId, written.promise);
+				queued = registry.refresh("offline", this.#credentialSessionId, written.promise, this.#abort.signal);
 				queued.catch(() => undefined);
 			},
 			release: () => written.resolve(),
