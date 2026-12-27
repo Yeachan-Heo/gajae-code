@@ -116,6 +116,7 @@ export const probeFileLock = nativeBindings.probeFileLock;
 export const probeWindowsJobMemory = nativeBindings.probeWindowsJobMemory;
 export const pruneFileLock = nativeBindings.pruneFileLock;
 export const ptyTimeoutCount = nativeBindings.ptyTimeoutCount;
+export const publishLinkedFileNoReplace = nativeBindings.publishLinkedFileNoReplace;
 export const publishLinkedFileNoReplaceAsync = nativeBindings.publishLinkedFileNoReplaceAsync;
 export const putResidentCacheBlob = nativeBindings.putResidentCacheBlob;
 export const rasterizeSvg = nativeBindings.rasterizeSvg;

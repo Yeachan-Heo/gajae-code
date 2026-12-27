@@ -126,7 +126,8 @@ describe("exact managed artifact cleanup", () => {
 					for (const target of targets) expect(fs.existsSync(target)).toBe(false);
 					const ordinary = path.join(manager.dir, "ordinary.md");
 					await publishManagedFileNoReplace(ordinary, Buffer.from("ordinary"));
-					expect(link).toHaveBeenCalledTimes(1);
+					expect(link).not.toHaveBeenCalled();
+					expect(receipt).toHaveBeenCalledTimes(2);
 					expect(await Bun.file(ordinary).text()).toBe("ordinary");
 					expect(fs.statSync(ordinary).nlink).toBe(1);
 				} finally {
@@ -137,6 +138,51 @@ describe("exact managed artifact cleanup", () => {
 			},
 		);
 	}
+	it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+		"compensates a linked file on a later collision without exchange or deleting the winner",
+		async () => {
+			const { root } = makeArtifactFixture();
+			const manager = new ArtifactManager(path.join(root, "explicit"));
+			const attempt = await manager.createAttemptStaging("terminal");
+			await attempt.replaceNamed("one.md", "one");
+			await attempt.replaceNamed("two.md", "two");
+			const targets: string[] = [];
+			const rename = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (_, target) => {
+				targets.push(target);
+				if (targets.length === 2) await Bun.write(target, "winner");
+				return {
+					ok: false,
+					code: "invalid_request",
+					reason: "invalid_request",
+					primitive: "renameat2_noreplace",
+					mutationState: "not_committed",
+					durabilityState: "not_attempted",
+					phase: "preflight",
+					diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+				};
+			});
+			const unlink = native.exactUnlink;
+			const remove = vi.spyOn(native, "exactUnlink").mockImplementation((name, expected) => {
+				if (!expected.retirePublication) throw new Error("exchange unsupported");
+				return unlink(name, expected);
+			});
+			try {
+				await expect(manager.commitAttemptStaging(attempt, "terminal")).rejects.toThrow("destination_conflict");
+				expect(targets).toHaveLength(2);
+				expect(fs.existsSync(targets[0])).toBe(false);
+				expect(await Bun.file(targets[1]).text()).toBe("winner");
+				expect(
+					remove.mock.calls.some(([name, expected]) => name.endsWith(".staging") && expected.retirePublication),
+				).toBe(true);
+				expect(
+					fs.readdirSync(manager.dir).filter(name => name.endsWith(".staging") || name.startsWith(".gjc-remove-")),
+				).toEqual([]);
+			} finally {
+				remove.mockRestore();
+				rename.mockRestore();
+			}
+		},
+	);
 	for (const fault of ["lost", "stale", "missing"] as const) {
 		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			`preserves an unproven link publication: ${fault}`,

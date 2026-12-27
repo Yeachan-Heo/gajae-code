@@ -2568,6 +2568,11 @@ export interface NativeExactFileIdentity {
   requireHardLink?: boolean
   /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
   reclaimLock?: boolean
+  /**
+   * Retire an owner-only publication through an exclusive private directory
+   * without requiring rename flags. Requires a complete single-link receipt.
+   */
+  retirePublication?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
@@ -3107,6 +3112,12 @@ export interface PtyStartOptions {
 }
 
 export declare function ptyTimeoutCount(): bigint
+
+/**
+ * Synchronous variant for publication paths that must complete before
+ * returning.
+ */
+export declare function publishLinkedFileNoReplace(sourcePath: string, destinationPath: string, expected: NativeExactFileIdentity): NativeNoReplaceResult
 
 /**
  * Publish closed staging and return authority for the final single-link
