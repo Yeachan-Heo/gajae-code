@@ -2805,7 +2805,11 @@ describe("Broker spawn close and orphan reaper", () => {
 				availability: () =>
 					available
 						? { ok: true as const }
-						: { ok: false as const, code: "substrate_unavailable" as const, message: "substrate became unavailable" },
+						: {
+								ok: false as const,
+								code: "substrate_unavailable" as const,
+								message: "substrate became unavailable",
+							},
 				launch: async () => {
 					launches += 1;
 					return {
@@ -2826,18 +2830,10 @@ describe("Broker spawn close and orphan reaper", () => {
 		});
 		await broker.start();
 		try {
-			const accepted = await broker.handleRequest(
-				"session.spawn",
-				spawnInput(),
-				"availability-replay-key",
-			);
+			const accepted = await broker.handleRequest("session.spawn", spawnInput(), "availability-replay-key");
 			expect(accepted).toMatchObject({ ok: true, result: { code: "spawn_accepted" } });
 			available = false;
-			const replay = await broker.handleRequest(
-				"session.spawn",
-				spawnInput(),
-				"availability-replay-key",
-			);
+			const replay = await broker.handleRequest("session.spawn", spawnInput(), "availability-replay-key");
 			expect(replay).toMatchObject({ ok: true, result: { code: "spawn_replayed" } });
 			const fresh = await broker.handleRequest(
 				"session.spawn",

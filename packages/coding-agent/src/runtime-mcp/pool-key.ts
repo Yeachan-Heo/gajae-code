@@ -379,11 +379,7 @@ function interpreterModuleLaunchOption(commandPath: string, args: readonly strin
 	const name = normalizedCommandName(commandPath);
 	const pythonLike = name === "python" || name.startsWith("python") || name.startsWith("pypy");
 	const nodeLike =
-		name === "node" ||
-		name.startsWith("node") ||
-		name === "bun" ||
-		name === "deno" ||
-		name === "nodejs";
+		name === "node" || name.startsWith("node") || name === "bun" || name === "deno" || name === "nodejs";
 	const moduleFlag = (arg: string, flag: string, allowAttached: boolean): boolean =>
 		arg === flag || (arg.startsWith(`${flag}=`) && flag.startsWith("--")) || (allowAttached && arg.startsWith(flag));
 	for (const arg of args) {
@@ -398,7 +394,10 @@ function interpreterModuleLaunchOption(commandPath: string, args: readonly strin
 			return arg;
 		if (name === "ruby" && (moduleFlag(arg, "-r", true) || moduleFlag(arg, "--require", false))) return arg;
 		if (name === "perl" && (moduleFlag(arg, "-M", true) || moduleFlag(arg, "-m", true))) return arg;
-		if (name === "java" && (moduleFlag(arg, "-m", false) || moduleFlag(arg, "--module", false) || moduleFlag(arg, "--add-modules", false)))
+		if (
+			name === "java" &&
+			(moduleFlag(arg, "-m", false) || moduleFlag(arg, "--module", false) || moduleFlag(arg, "--add-modules", false))
+		)
 			return arg;
 	}
 	return undefined;
