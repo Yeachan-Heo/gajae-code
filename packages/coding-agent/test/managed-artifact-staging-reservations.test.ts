@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -273,6 +274,38 @@ it("bounds retries under continuous claim conflicts without remapping", async ()
 		spy.mockRestore();
 	}
 	expect(parent.allocateId()).toBe(128);
+});
+
+it("accepts signed Windows device ids for path-backed staged artifact writes", async () => {
+	const { parent } = await fixture();
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const lstatSync = fsSync.lstatSync.bind(fsSync);
+	const explicitRoot = path.join(parent.dir, "signed-win");
+	const resolvedExplicit = path.resolve(explicitRoot);
+	const lstat = vi.spyOn(fsSync, "lstatSync").mockImplementation(((
+		target: fsSync.PathLike,
+		options?: fsSync.StatSyncOptions,
+	) => {
+		const stat = lstatSync(target, options) as fsSync.BigIntStats | undefined;
+		if (!stat || typeof stat.dev !== "bigint" || !stat.isDirectory()) return stat;
+		const resolved = path.resolve(String(target));
+		if (resolved !== resolvedExplicit && !resolved.startsWith(`${resolvedExplicit}${path.sep}`)) return stat;
+		return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fsSync.BigIntStats;
+	}) as typeof fsSync.lstatSync);
+	const applySecurity = vi.spyOn(native, "applyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+	const verifySecurity = vi.spyOn(native, "verifyOwnerOnlyPathSecurity").mockReturnValue({ ok: true });
+	try {
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		const manager = new ArtifactManager(explicitRoot);
+		const staging = await manager.createAttemptStaging("candidate");
+		await staging.replaceNamed("worker.md", "payload");
+		expect(await Bun.file(path.join(staging.dir, "worker.md")).text()).toBe("payload");
+	} finally {
+		if (platform) Object.defineProperty(process, "platform", platform);
+		lstat.mockRestore();
+		applySecurity.mockRestore();
+		verifySecurity.mockRestore();
+	}
 });
 
 it("rejects an overflowing block before claiming its safe prefix and permits the last single ID", async () => {

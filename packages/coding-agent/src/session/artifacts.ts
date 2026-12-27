@@ -226,7 +226,7 @@ export class ArtifactManager {
 		const current = fsSync.lstatSync(directory, { bigint: true });
 		if (
 			!current.isDirectory() ||
-			canonicalFileId(current.dev) !== this.#issuedPathRoot.dev ||
+			canonicalDeviceId(current.dev) !== this.#issuedPathRoot.dev ||
 			canonicalFileId(current.ino) !== this.#issuedPathRoot.ino
 		)
 			throw new Error("artifact_staging_root_changed");
@@ -736,7 +736,7 @@ export class ArtifactManager {
 			if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
 			pathRoot = {
 				canonicalPath: path.join(parentRoot.canonicalPath, attemptId),
-				dev: canonicalFileId(initial.dev),
+				dev: canonicalDeviceId(initial.dev),
 				ino: canonicalFileId(initial.ino),
 			};
 			const outcome = classifyNativePublishOutcome(
