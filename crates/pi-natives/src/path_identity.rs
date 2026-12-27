@@ -7626,6 +7626,7 @@ pub(crate) mod platform {
 	#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 	thread_local! {
 		pub(super) static BEFORE_PUBLICATION_DETACH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+		pub(super) static EXIT_AFTER_PUBLICATION_DETACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 	}
 
 	/// With no destination this is compensation, not publication. In either
@@ -7681,7 +7682,7 @@ pub(crate) mod platform {
 		// Serialize with exact replacement and managed append until the public
 		// name is detached. Check the locked inode, not only the path opened
 		// before flock waited. Release it before unlink (NFS silly rename).
-		let lock_fd = open_replace_destination_lock(fd, &staging)?;
+		let lock_fd = open_replace_destination_lock(fd, &staging, published.is_none())?;
 		// SAFETY: the successful lock open transfers its owned fd here.
 		let lock = unsafe { File::from_raw_fd(lock_fd) };
 		if !fstat(lock.as_raw_fd()).is_ok_and(|stat| read_stat_unchanged(&stat, &original)) {
@@ -7728,6 +7729,47 @@ pub(crate) mod platform {
 		} else {
 			Ok(())
 		};
+		// A process can die immediately after rename. No durable receipt permits
+		// a later reaper to scrub an arbitrary file in a private slot. Empty the
+		// locked single-link generation first, never a live publication alias.
+		// Interruption before detach may leave an empty file at the public name.
+		let scrubbed;
+		let (original, expected) = if published.is_none() {
+			let scrub = || -> Result<libc::stat, &'static str> {
+				if Some(digest_exact_file(&lock, expected.size)?) != expected.sha256
+					|| !slot_ready()
+					|| !statat(&parent.file, &staging)
+						.is_ok_and(|stat| read_stat_unchanged(&stat, &original))
+					|| !fstat(lock.as_raw_fd()).is_ok_and(|stat| read_stat_unchanged(&stat, &original))
+				{
+					return Err("identity_mismatch");
+				}
+				lock.set_len(0).map_err(|_| "retirement_unproven")?;
+				lock.sync_all().map_err(|_| "durability_not_provable")?;
+				let empty = fstat(lock.as_raw_fd()).map_err(|_| "retirement_unproven")?;
+				if !stat_same_object(&original, &empty)
+					|| empty.st_size != 0
+					|| empty.st_nlink != 1
+					|| !verify_file_security(&lock, &empty, "file").ok
+				{
+					return Err("retirement_unproven");
+				}
+				Ok(empty)
+			};
+			let empty = scrub().inspect_err(|_| {
+				remove_empty();
+			})?;
+			scrubbed = ExactFileIdentity {
+				size: 0,
+				mtime_ns: i64::try_from(stat_mtime_ns(&empty)).map_err(|_| "retirement_unproven")?,
+				ctime_ns: None,
+				sha256: Some(super::sha256(&[])),
+				..expected.clone()
+			};
+			(empty, &scrubbed)
+		} else {
+			(original, expected)
+		};
 		let links = if published.is_some() { 2 } else { 1 };
 		// Link and rename each advance ctime. Check against the original
 		// before detach, or against the other live name when there are two.
@@ -7759,6 +7801,10 @@ pub(crate) mod platform {
 			// SAFETY: both directories are retained and the component is live.
 			if unsafe { libc::renameat(fd, staging.as_ptr(), dir, staging.as_ptr()) } != 0 {
 				return None;
+			}
+			#[cfg(test)]
+			if EXIT_AFTER_PUBLICATION_DETACH.get() {
+				std::process::exit(75);
 			}
 			drop(lock);
 			let hashed = linked_generation(dir, &staging, expected, links, None).ok()?;
@@ -8267,6 +8313,7 @@ pub(crate) mod platform {
 	fn open_replace_destination_lock(
 		destination_parent: libc::c_int,
 		destination_name: &CString,
+		writable: bool,
 	) -> Result<libc::c_int, &'static str> {
 		let open = |flags: libc::c_int| {
 			// SAFETY: the retained parent descriptor and NUL-terminated name are live;
@@ -8287,7 +8334,11 @@ pub(crate) mod platform {
 				"lock_failed"
 			}
 		};
-		let descriptor = open(libc::O_RDONLY);
+		let descriptor = open(if writable {
+			libc::O_RDWR
+		} else {
+			libc::O_RDONLY
+		});
 		if descriptor < 0 {
 			return Err(open_error(std::io::Error::last_os_error().raw_os_error()));
 		}
@@ -8385,7 +8436,7 @@ pub(crate) mod platform {
 			return NativeExactUnlinkResult::failure("invalid_request");
 		}
 		let destination_lock =
-			match open_replace_destination_lock(destination_parent, &destination_name) {
+			match open_replace_destination_lock(destination_parent, &destination_name, false) {
 				Ok(descriptor) => descriptor,
 				Err(code) => {
 					unsafe {
@@ -8735,7 +8786,7 @@ pub(crate) mod platform {
 			return NativeExactUnlinkResult::failure("invalid_request");
 		}
 		let destination_lock =
-			match open_replace_destination_lock(destination_parent, &destination_name) {
+			match open_replace_destination_lock(destination_parent, &destination_name, false) {
 				Ok(descriptor) => descriptor,
 				Err(code) => {
 					unsafe {
@@ -20468,6 +20519,53 @@ mod exact_replace_path_tests {
 			terminal.ctime_ns = Some(receipt.ctime_ns.parse().unwrap());
 			platform::retire_publication(&destination, &terminal).expect("retire");
 			assert_eq!(fs::read_dir(root.0.as_path()).unwrap().count(), 0);
+		}
+
+		#[test]
+		fn linked_retirement_interrupted_after_detach_leaves_no_payload() {
+			const CHILD: &str = "GJC_TEST_INTERRUPTED_RETIREMENT";
+			if std::env::var_os(CHILD).is_some() {
+				let (_root, source, _, expected) = fixture();
+				platform::EXIT_AFTER_PUBLICATION_DETACH.set(true);
+				platform::retire_publication(&source, &expected).unwrap();
+				panic!("did not stop after rename");
+			}
+			let parent = TempDir::new();
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.arg("--exact")
+				.arg(concat!(
+					"path_identity::exact_replace_path_tests::linked_receipts::",
+					"linked_retirement_interrupted_after_detach_leaves_no_payload"
+				))
+				.env(CHILD, "1")
+				.env("TMPDIR", &parent.0)
+				.status()
+				.unwrap();
+			assert_eq!(status.code(), Some(75));
+			let root = fs::read_dir(&parent.0)
+				.unwrap()
+				.next()
+				.unwrap()
+				.unwrap()
+				.path();
+			assert!(!root.join("stage").try_exists().unwrap());
+			assert!(fs::read(root.join(".private/stage")).unwrap().is_empty());
+		}
+
+		#[test]
+		fn linked_retirement_never_scrubs_a_shared_or_stale_generation() {
+			for case in ["alias", "digest", "ctime", "occupied"] {
+				let (root, source, destination, mut expected) = fixture();
+				match case {
+					"alias" => fs::hard_link(&source, &destination).unwrap(),
+					"digest" => expected.sha256 = Some([0; 32]),
+					"ctime" => expected.ctime_ns = Some(0),
+					"occupied" => fs::create_dir(root.0.join(".private")).unwrap(),
+					_ => unreachable!(),
+				}
+				assert!(platform::retire_publication(&source, &expected).is_err(), "{case}");
+				assert_eq!(fs::read(&source).unwrap(), b"payload", "{case}");
+			}
 		}
 
 		#[test]
