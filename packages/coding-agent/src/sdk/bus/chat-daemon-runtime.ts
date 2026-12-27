@@ -2,11 +2,9 @@ import { randomUUID } from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import { SdkClientError, SdkPreparedDispatchError } from "../client/client";
 import { SESSION_PREPARED_EVENT } from "../host/host";
-
+import { slackProviderHumanReplyCredential } from "../provider-human-reply";
 import type { SessionRouterDeps } from "../router";
-
 import { type SessionAttachment, SessionRouter, SessionRouterError, type SessionRouterFrame } from "../router";
-
 import { createDiscordAdapter, createSlackAdapter } from "./chat-adapters";
 import {
 	type ChatOperationRequest,
@@ -16,9 +14,14 @@ import {
 } from "./chat-command-policy";
 import type { ChatDaemonCommandBindInput, ChatDaemonCommandOutcome } from "./chat-daemon-command-channel";
 import type { ChatDaemonKind } from "./chat-daemon-control";
+import {
+	isSlackComplete,
+	loadNotificationConfigFile,
+	notificationConfigFromFile,
+	resolveNotificationProvider,
+} from "./config";
 import { isControlPlaneFrameType } from "./control-plane-frames";
 import { DiscordNotificationDaemon } from "./discord-daemon";
-
 import { DiscordLiveProvider } from "./discord-live-provider";
 import type { DiscordProvider } from "./discord-provider";
 import {
@@ -97,6 +100,26 @@ function isLifecycleEvent(name: string | undefined): boolean {
 
 function isReservedIdentity(name: string | undefined): boolean {
 	return isLifecycleEvent(name) || isControlPlaneFrameType(name);
+}
+
+/** Re-read the authoritative Slack actor authorization before each inbound admission. */
+async function currentSlackAuthorizedUserId(
+	agentDir: string,
+	fallback: string | undefined,
+): Promise<string | undefined> {
+	try {
+		const loaded = loadNotificationConfigFile(agentDir);
+		if (loaded.status === "not-found") return fallback;
+		if (loaded.status === "error") return undefined;
+		const cfg = notificationConfigFromFile(loaded.value);
+		if (!cfg.enabled) return undefined;
+		const resolution = resolveNotificationProvider(cfg, "slack");
+		if (!resolution.desiredEnabled || resolution.quarantined || !resolution.configured || !isSlackComplete(cfg))
+			return undefined;
+		return cfg.slack.authorizedUserId;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -321,6 +344,14 @@ export class ChatDaemonRuntime {
 			// A lean final answer carries no messageRef, so the raw native copy of a
 			// positioned frame has no identity to collapse onto and would post twice.
 			positionedNotificationEffects: true,
+			// The adapter proves possession of its configured provider credential so
+			// the session only trusts human-blocked replies from this connection.
+			providerHumanReplyCredential:
+				input.kind === "discord"
+					? input.config.notifications.discord?.botToken
+					: input.config.notifications.slack
+						? slackProviderHumanReplyCredential(input.config.notifications.slack)
+						: undefined,
 			correlateFrame,
 			deps: {
 				...deps.routerDeps,
@@ -445,7 +476,8 @@ export class ChatDaemonRuntime {
 				teamId: config.workspaceId,
 				channelId: config.channelId,
 				provider: new SlackProvider(provider),
-				authorizeActor: async actorId => config.authorizedUserId === actorId,
+				authorizeActor: async actorId =>
+					(await currentSlackAuthorizedUserId(this.input.agentDir, config.authorizedUserId)) === actorId,
 				resolveAttachment: async sessionId => this.#router.attachment(sessionId),
 				resolveBindingAuthority: async sessionId => await this.#router.bindingAuthority(sessionId),
 				onCommand: async (sessionId, content, attachment, idempotencyKey, beforeDispatch, dispatchFence) =>

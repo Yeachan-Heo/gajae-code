@@ -80,7 +80,6 @@ const QUEUE_SELECTOR_NAVIGATION_ACTIONS = [
  * binding now dispatches instead of only being rendered by the selector.
  */
 export const AVAILABILITY_GATED_NAV_PALETTE_ACTIONS = [
-	"app.session.dashboard",
 	"app.transcript.browse",
 	"app.transcript.prevTurn",
 	"app.transcript.nextTurn",
@@ -222,17 +221,15 @@ export class InputController {
 			"app.session.observe": async () => {
 				await this.ctx.showSessionObserver();
 			},
-			"app.session.dashboard": () => this.ctx.showSessionsDashboard(),
 			"app.transcript.browse": () => this.ctx.showTranscriptViewer(),
-			"app.jobs.open": () => this.ctx.showJobsOverlay(),
 			"app.plan.toggle": () => this.ctx.planModeController.handleCommand(),
 			"app.mode.cycle": () => this.ctx.planModeController.handleCommand(),
 			"app.history.search": () => this.ctx.showHistorySearch(),
 			"app.stt.toggle": () => this.ctx.handleSTTToggle(),
-			"app.irc.sidebar.toggle": () => this.ctx.toggleIrcSidebar(),
+			"app.hub.irc.open": () => this.ctx.showSessionObserver("IRC"),
 			"app.transcript.prevTurn": () => this.#jumpTranscriptTurn(-1),
 			"app.transcript.nextTurn": () => this.#jumpTranscriptTurn(1),
-			"app.tasks.toggle": () => this.ctx.showTasksPane(),
+			"app.tasks.toggle": () => this.ctx.showSessionObserver("Jobs"),
 			"app.todo.toggle": () => this.ctx.toggleTodoExpansion(),
 			"app.queue.togglePane": () => this.toggleQueuePane(),
 			"app.message.sendNow": () => this.sendNow(),
@@ -981,9 +978,13 @@ export class InputController {
 		// Wire up extension shortcuts
 		this.registerExtensionShortcuts();
 
-		for (const key of this.ctx.keybindings.getKeys("app.irc.sidebar.toggle")) {
+		for (const action of ["app.session.observe", "app.tasks.toggle", "app.hub.irc.open"] as const)
+			this.#registerCommandPaletteAction(action, async () => {
+				await this.actionRegistry.executeFresh(action);
+			});
+		for (const key of this.ctx.keybindings.getKeys("app.hub.irc.open")) {
 			this.ctx.editor.setCustomKeyHandler(key, () => {
-				this.#executeAction("app.irc.sidebar.toggle");
+				this.#executeAction("app.hub.irc.open");
 				return true;
 			});
 		}
@@ -1039,7 +1040,7 @@ export class InputController {
 				return true;
 			});
 		}
-		// Six navigation actions that shipped with a registry callback and an
+		// Five navigation actions that shipped with a registry callback and an
 		// availability predicate but no curated palette entry and no key dispatch.
 		// The palette handler routes through `#executeAction` so the registry's
 		// availability check is enforced on selection as well as on listing, and
@@ -1075,11 +1076,6 @@ export class InputController {
 		for (const key of this.ctx.keybindings.getKeys("app.session.observe")) {
 			this.ctx.editor.setCustomKeyHandler(key, () => {
 				this.#executeAction("app.session.observe");
-			});
-		}
-		for (const key of this.ctx.keybindings.getKeys("app.jobs.open")) {
-			this.ctx.editor.setCustomKeyHandler(key, () => {
-				this.#executeAction("app.jobs.open");
 			});
 		}
 		for (const key of this.ctx.keybindings.getKeys("app.tasks.toggle")) {
@@ -3298,6 +3294,11 @@ export class InputController {
 			return;
 		}
 
+		if (name === "hub" || name === "jobs" || name === "monitors") {
+			restoreComposer();
+			this.ctx.showSessionObserver(name === "hub" ? "Sessions" : "Jobs");
+			return;
+		}
 		if (this.ctx.editor.getText() || this.ctx.pendingImages.length > 0) {
 			this.ctx.showStatus("Send or clear the draft before running a palette command.");
 			return;
