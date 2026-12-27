@@ -36,6 +36,75 @@ function recover(publish: (snapshot: Readonly<Record<string, unknown>>, enabledM
 	return withAtomicYamlConfigTransaction(globalPath, global => settings.withRecoveryModelPolicy(global, publish));
 }
 
+test("publishes once without creating an absent project settings directory", async () => {
+	const dir = path.dirname(projectPath);
+	await fs.rmdir(dir);
+	const published: string[][] = [];
+	await recover((_, models) => {
+		expect(syncFs.existsSync(dir)).toBe(false);
+		expect(syncFs.existsSync(projectPath)).toBe(false);
+		published.push(models);
+	});
+	expect(published).toEqual([[]]);
+	expect(syncFs.existsSync(dir)).toBe(false);
+	expect(syncFs.existsSync(projectPath)).toBe(false);
+	expect(syncFs.existsSync(`${dir}.lock`)).toBe(false);
+});
+
+test("refuses an absent snapshot when a writer creates the project directory before lock acquisition", async () => {
+	const dir = path.dirname(projectPath);
+	await fs.rmdir(dir);
+	FileLockTestHooks.afterParentMkdir = async candidate => {
+		if (candidate === `${dir}.lock`) await Bun.write(projectPath, JSON.stringify(policy));
+	};
+	const published: string[][] = [];
+	await expect(recover((_, models) => published.push(models))).rejects.toThrow("Project directory changed");
+	expect(published).toEqual([]);
+	expect(syncFs.existsSync(`${dir}.lock`)).toBe(false);
+	await recover((_, models) => published.push(models));
+	expect(published).toEqual([policy.enabledModels]);
+});
+
+test("blocks the first project writer until recovery publishes the absent policy", async () => {
+	const dir = path.dirname(projectPath);
+	await fs.rmdir(dir);
+	// Run outside the process-local YAML queue. Abort on retry so the synchronous
+	// publisher never waits for the child to acquire a lock it holds itself.
+	const writer = `
+		import { withAtomicYamlConfigTransaction } from "../src/config/atomic-yaml-patch";
+		import { FileLockTestHooks } from "../src/config/file-lock";
+		const contended = new Error("project creation lock contended");
+		let attempts = 0;
+		FileLockTestHooks.afterParentMkdir = candidate => {
+			if (candidate === ${JSON.stringify(`${dir}.lock`)} && ++attempts === 2) throw contended;
+		};
+		try {
+			await withAtomicYamlConfigTransaction(${JSON.stringify(projectPath)}, tx =>
+				tx.applyPatches([{ path: "enabledModels", op: "set", value: ${JSON.stringify(policy.enabledModels)} }])
+			);
+			process.stdout.write("committed");
+		} catch (error) {
+			if (error !== contended) throw error;
+			process.stdout.write("contended");
+		}
+	`;
+	function writePolicy() {
+		const child = Bun.spawnSync([process.execPath, "-e", writer], { cwd: import.meta.dir, timeout: 5000 });
+		expect(child.exitCode, child.stderr.toString()).toBe(0);
+		return child.stdout.toString().trim();
+	}
+	const published: string[][] = [];
+	await recover((_, models) => {
+		expect(writePolicy()).toBe("contended");
+		expect(syncFs.existsSync(projectPath)).toBe(false);
+		published.push(models);
+	});
+	expect(published).toEqual([[]]);
+	expect(writePolicy()).toBe("committed");
+	await recover((_, models) => published.push(models));
+	expect(published).toEqual([[], policy.enabledModels]);
+});
+
 test.skipIf(process.platform === "win32")("refuses a redirected global lock in a confined session", async () => {
 	await settings.close();
 	const agentDir = path.dirname(globalPath);

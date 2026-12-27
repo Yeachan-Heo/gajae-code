@@ -1246,8 +1246,34 @@ export class Settings implements NotificationSettingsReader {
 			}
 			throw new Error("Settings changed during profile recovery");
 		};
-		// Never create a project configuration directory just to store a lock.
-		if (!directory || !directoryPath || !projectTarget) return refresh();
+		if (!directoryPath || !projectTarget) return refresh();
+		if (!directory) {
+			// Do not create .gjc just to take config.yml.lock. First writers check
+			// this sibling lock after mkdir; a writer already past that check must
+			// have created the directory, which we reject under the lock.
+			const cwd = fs.realpathSync(this.#cwd);
+			if (
+				directoryEntry ||
+				directoryPath !== path.join(cwd, ".gjc") ||
+				projectTarget !== path.join(directoryPath, "config.yml") ||
+				!(await this.#projectConfigDirIsUsable(cwd))
+			)
+				throw new Error("Cannot verify the absent project configuration directory during recovery");
+			const expectedParent = fs.lstatSync(cwd, { bigint: true });
+			await enqueueAtomicYamlOperation(projectTarget, async target => {
+				if (target !== projectTarget) throw new Error("Project settings redirected during recovery");
+				return withFileLock(
+					directoryPath,
+					async () => {
+						if (projectTargetFor(dir) !== directoryPath || fs.lstatSync(dir, { throwIfNoEntry: false }))
+							throw new Error("Project directory changed during recovery");
+						return refresh();
+					},
+					{ expectedParent },
+				);
+			});
+			return;
+		}
 		const parentPath = path.dirname(projectTarget);
 		const parent = fs.lstatSync(parentPath, { bigint: true });
 		if (!parent.isDirectory() || fs.realpathSync(parentPath) !== parentPath)
