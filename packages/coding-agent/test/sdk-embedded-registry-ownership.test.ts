@@ -111,6 +111,23 @@ test.each([
 			await expect(pending).rejects.toThrow("Ordinary startup failed");
 			await manager.close();
 		}
+		// Unlike ordinary SDK recovery, an embedded root must not be returned
+		// without the IRC address it reserved for this host.
+		let replacement: AgentRef | undefined;
+		const unsubscribe = agentRegistry.onChange(event => {
+			if (event.type !== "registered" || event.ref.id !== "0-Main") return;
+			unsubscribe();
+			replacement = agentRegistry.register({ ...event.ref, displayName: "replacement" });
+		});
+		try {
+			await expect(createEmbeddedAgentSession(options)).rejects.toThrow(duplicate);
+			expect(replacement).toBeDefined();
+			expect(agentRegistry.get("0-Main")).toBe(replacement);
+			expect(replacement?.session).toBeNull();
+		} finally {
+			unsubscribe();
+			if (replacement && agentRegistry.get("0-Main") === replacement) agentRegistry.unregister("0-Main");
+		}
 		const first = await createEmbeddedAgentSession(options);
 		try {
 			expect(agentRegistry.get("0-Main")?.session).toBe(first.session);

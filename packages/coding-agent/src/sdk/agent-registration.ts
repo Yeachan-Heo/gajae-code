@@ -23,9 +23,11 @@ export class AgentRegistration {
 	readonly registry: AgentRegistry;
 	readonly id: string;
 	readonly #shared: boolean;
+	readonly #embeddedRoot: boolean;
 	#ref?: AgentRef;
 
-	constructor(options: CreateAgentSessionOptions) {
+	constructor(options: CreateAgentSessionOptions, origin: "sdk" | "embedded") {
+		this.#embeddedRoot = origin === "embedded";
 		this.registry = options.agentRegistry ?? AgentRegistry.global();
 		this.id = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
 		this.#shared = options.agentRegistry !== undefined;
@@ -65,7 +67,9 @@ export class AgentRegistration {
 
 	attach(session: CreateAgentSessionResult["session"], file: string | null): void {
 		if (this.registry.get(this.id) === this.#ref) this.registry.attachSession(this.id, session, file);
-		else if (this.#shared) this.#duplicate();
+		// A direct registry replacement must not abort ordinary SDK recovery after
+		// publication. An embedded root, however, requires its reserved IRC address.
+		else if (this.#embeddedRoot) this.#duplicate();
 	}
 
 	unregister(): void {
@@ -79,7 +83,7 @@ export async function startEmbeddedRoot(
 	options: CreateAgentSessionOptions,
 	createSession: (options: CreateAgentSessionOptions) => Promise<CreateAgentSessionResult>,
 ): Promise<CreateAgentSessionResult> {
-	const registration = new AgentRegistration(options);
+	const registration = new AgentRegistration(options, "embedded");
 	handoffs.set(options, registration);
 	try {
 		return await createSession(options);
@@ -90,7 +94,7 @@ export async function startEmbeddedRoot(
 
 export function beginAgentRegistration(options: CreateAgentSessionOptions): AgentRegistration {
 	const registration = handoffs.get(options);
-	if (!registration) return new AgentRegistration(options);
+	if (!registration) return new AgentRegistration(options, "sdk");
 	handoffs.delete(options);
 	return registration;
 }
