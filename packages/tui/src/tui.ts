@@ -3306,9 +3306,12 @@ export class TUI extends Container {
 			// Keep the committed scrollback untouched. The owned viewport rows are
 			// retained in memory and re-emitted after whatever the foreground command
 			// leaves at the bottom, so host reflow/clipping cannot shift a repaint onto
-			// history or duplicate the previous frame.
-			this.#writeTerminal("\x1b[H\x1b[0J");
-			this.#hardwareCursorRow = 0;
+			// history or duplicate the previous frame. Park the cursor on the bottom
+			// row so a host height growth reveals prior scrollback rows instead of
+			// opening blank rows below the cleared viewport.
+			const bottomRow = Math.max(1, this.terminal.rows);
+			this.#writeTerminal(bottomRow > 1 ? `\x1b[H\x1b[0J\x1b[${bottomRow};1H` : "\x1b[H\x1b[0J");
+			this.#hardwareCursorRow = bottomRow - 1;
 		} else if (displayedFrameLines > 0 && (this.#manualViewportTop !== undefined || this.#liveTailActive)) {
 			// The manual viewport's logical row is not a physical screen coordinate, and
 			// a live tail's unsettled rows must never scroll into native scrollback.
@@ -5283,6 +5286,37 @@ export class TUI extends Container {
 		return this.#resolveManualAnchor(frame);
 	}
 
+	#appendAnchoredHistoryAdmission(buffer: string, rows: string[], height: number): string {
+		// Paint a chunk at the top of the viewport and scroll it into native
+		// history with linefeeds at the bottom margin. Only the chunk rows are
+		// pushed to scrollback, never the cleared screen rows above the tail.
+		for (let index = 0; index < rows.length; index += height) {
+			const chunk = rows.slice(index, index + height);
+			buffer += "\x1b[1;1H";
+			for (let row = 0; row < chunk.length; row++) {
+				if (row > 0) buffer += "\r\x1b[1B";
+				const line = chunk[row] ?? "";
+				if (!TERMINAL.isImageLine(line)) buffer += "\x1b[2K";
+				buffer += line;
+			}
+			buffer += `\x1b[${height};1H`;
+			buffer += "\n".repeat(chunk.length);
+		}
+		return buffer;
+	}
+
+	#appendAnchoredTailRows(buffer: string, rows: string[], firstScreenRow: number): string {
+		if (rows.length === 0) return buffer;
+		buffer += `\x1b[${Math.max(1, firstScreenRow + 1)};1H`;
+		for (let index = 0; index < rows.length; index++) {
+			if (index > 0) buffer += "\r\x1b[1B";
+			const line = rows[index] ?? "";
+			if (!TERMINAL.isImageLine(line)) buffer += "\x1b[2K";
+			buffer += line;
+		}
+		return buffer;
+	}
+
 	#appendManualAnchoredResumeTail(liveLines: string[], height: number): void {
 		const pending = this.#manualAnchoredResume;
 		if (!pending) return;
@@ -5294,11 +5328,14 @@ export class TUI extends Container {
 			mapping.suffix !== undefined
 				? [mapping.suffix, ...liveLines.slice(mapping.start + 1)]
 				: liveLines.slice(mapping.start);
-		let buffer = `\x1b[H\x1b[0J\x1b[${height};1H\r\n`;
-		for (let index = 0; index < tail.length; index++) {
-			if (index > 0) buffer += "\r\n";
-			buffer += tail[index] ?? "";
+		const viewportTop = Math.max(0, liveLines.length - height);
+		const tailHeadCount = Math.max(0, viewportTop - mapping.start);
+		if (tailHeadCount === 0) {
+			this.#scrollbackResumeViewportTop = undefined;
+			this.#suffixContractionFrontier = false;
+			return;
 		}
+		let buffer = this.#appendAnchoredHistoryAdmission("", tail.slice(0, tailHeadCount), height);
 		buffer += "\x1b[?25l";
 		buffer = this.#frameSynchronizedOutput(buffer);
 		if (this.#writeRenderBufferAndReanchorImeCursor(buffer, null, liveLines.length)) {
@@ -5334,7 +5371,7 @@ export class TUI extends Container {
 				const codePoint = plain.codePointAt(end);
 				const char = codePoint === undefined ? "" : String.fromCodePoint(codePoint);
 				const step = char.length || 1;
-				if (!/\s/u.test(char)) skipped += 1;
+				if (!/\s/u.test(char)) skipped += step;
 				end += step;
 			}
 			if (skipped !== prefixPart.length) return null;
@@ -5362,7 +5399,10 @@ export class TUI extends Container {
 				newLines,
 			);
 			this.#manualViewportTop = mapped === null ? handoff.manualViewportTop : mapped.start;
-			this.#manualAnchoredResume = handoff;
+			// Retain the original committed prefix across repeated manual suspends;
+			// a later suspension must not replace it with a frontier that includes
+			// rows that were never admitted to native history.
+			this.#manualAnchoredResume ??= handoff;
 			this.#anchoredHandoff = undefined;
 			this.#scrollbackResumeViewportTop = undefined;
 			this.#suffixContractionFrontier = false;
@@ -5377,13 +5417,27 @@ export class TUI extends Container {
 			mapping.suffix !== undefined
 				? [mapping.suffix, ...newLines.slice(mapping.start + 1)]
 				: newLines.slice(mapping.start);
-		let buffer = `\x1b[${height};1H\r\n`;
-		for (let index = 0; index < tail.length; index++) {
-			if (index > 0) buffer += "\r\n";
-			buffer += tail[index] ?? "";
+		const viewportTop = Math.max(0, newLines.length - height);
+		let buffer = "";
+		if (tail.length > height) {
+			// The tail overflows the viewport: scrolling the tail from the bottom
+			// admits its head to native history while leaving the last viewport
+			// rows on screen.
+			buffer += `\x1b[${height};1H\r\n`;
+			for (let index = 0; index < tail.length; index++) {
+				if (index > 0) buffer += "\r\n";
+				buffer += tail[index] ?? "";
+			}
+		} else {
+			// The tail fits in the viewport. Rows above it are either already
+			// pulled into the viewport by a host height growth or remain in native
+			// history, so restore only the tail without scrolling blank rows into
+			// history.
+			buffer = this.#appendAnchoredTailRows(buffer, tail, height - tail.length);
 		}
 		const lastRow = Math.max(0, newLines.length - 1);
-		const cursor = this.#cursorControlSequence(cursorPos, newLines.length, lastRow);
+		const cursorFromRow = viewportTop + height - 1;
+		const cursor = this.#cursorControlSequence(cursorPos, newLines.length, cursorFromRow);
 		buffer += cursor.seq;
 		buffer = this.#frameSynchronizedOutput(buffer);
 		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {

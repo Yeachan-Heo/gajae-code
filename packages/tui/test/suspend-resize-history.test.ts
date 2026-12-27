@@ -26,7 +26,7 @@ function assertSafeNativeWrites(term: VirtualTerminal): void {
 	}
 }
 
-function createAnchoredTui(wide: number, height: number, options: { windowsMode?: boolean } = {}) {
+function createAnchoredTui(wide: number, height: number, options: { windowsMode?: boolean; textRows?: string[] } = {}) {
 	const term = new VirtualTerminal(wide, height, {
 		isProcessTerminal: true,
 		reflowCursorLine: false,
@@ -34,7 +34,7 @@ function createAnchoredTui(wide: number, height: number, options: { windowsMode?
 	});
 	const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 	const body = new Container();
-	const textRows = makeRows(wide);
+	const textRows = options.textRows ?? makeRows(wide);
 	const replyRows: string[] = [];
 	body.addChild({
 		render: (width: number) => wrapRows([...textRows, ...replyRows], width),
@@ -202,6 +202,133 @@ describe("suspend and pane resize history handoff", () => {
 			expect(joined()).toBe(expected());
 			expect(visible(term).slice(-2)).toEqual(FOOTER);
 			assertSafeNativeWrites(term);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("paints every visible row after same-width height growth", async () => {
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			term.resize(80, 28);
+			tui.start();
+			await settleRender(term);
+			expect(visible(term)).toEqual([...makeRows(80).slice(46), ...FOOTER]);
+			expect(joined()).toBe(expected());
+			expect(term.getScrollBuffer()).toHaveLength(1 + 72 + 2);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps native history unchanged across repeated unchanged-frame handoffs", async () => {
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24, { textRows: makeRows(80, 22) });
+		try {
+			await startAnchored(term, tui);
+			const history = ["prior-shell"];
+			expect(
+				term
+					.getScrollBuffer()
+					.slice(0, -24)
+					.map(line => line.trimEnd()),
+			).toEqual(history);
+			for (let cycle = 0; cycle < 3; cycle++) {
+				tui.suspend();
+				await term.flush();
+				tui.start();
+				await settleRender(term);
+				expect(
+					term
+						.getScrollBuffer()
+						.slice(0, -24)
+						.map(line => line.trimEnd()),
+				).toEqual(history);
+				expect(term.getScrollBuffer()).toHaveLength(25);
+				expect(visible(term).slice(-2)).toEqual(FOOTER);
+				expect(joined()).toBe(expected());
+			}
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves the pending manual handoff frontier across repeated suspensions", async () => {
+		const { term, tui, replyRows, expected, joined } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+
+			tui.suspend();
+			await term.flush();
+			term.resize(40, 22);
+			tui.start();
+			await settleRender(term);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+
+			tui.suspend();
+			await term.flush();
+			term.resize(40, 16);
+			tui.start();
+			await settleRender(term);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+
+			expect(tui.followLiveViewport()).toBe(true);
+			await term.flush();
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+
+			replyRows.push("R72:reply".padEnd(80, "y"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			assertSafeNativeWrites(term);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves appended text after a supplementary Unicode boundary on resume", async () => {
+		const textRows = makeRows(80);
+		textRows[49] = "A😀";
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24, { textRows });
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			textRows[49] = "A😀X";
+			tui.start();
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(term.getScrollBuffer().some(line => line.trimEnd() === "X")).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves appended text after a supplementary Unicode boundary on manual follow", async () => {
+		const textRows = makeRows(80);
+		textRows[49] = "A😀";
+		const { term, tui, expected, joined } = createAnchoredTui(80, 24, { textRows });
+		try {
+			await startAnchored(term, tui);
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await term.flush();
+			tui.suspend();
+			await term.flush();
+			textRows[49] = "A😀X";
+			tui.start();
+			await settleRender(term);
+			expect(tui.followLiveViewport()).toBe(true);
+			await term.flush();
+			expect(joined()).toBe(expected());
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(term.getScrollBuffer().some(line => line.trimEnd() === "X")).toBe(true);
 		} finally {
 			tui.stop();
 		}
