@@ -5348,6 +5348,28 @@ export class TUI extends Container {
 		return text.length > 0 ? text : "\n";
 	}
 
+	#anchoredHandoffStyledSuffix(line: string, plain: string, end: number): string {
+		const suffixPlain = plain.slice(end).trimEnd();
+		const startColumn = visibleWidth(plain.slice(0, end));
+		const suffixWidth = visibleWidth(suffixPlain);
+		const styled = suffixWidth > 0 ? sliceByColumn(line, startColumn, suffixWidth, false) : "";
+		const terminator = line.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET;
+		return styled.length > 0 ? styled + terminator : suffixPlain;
+	}
+
+	#anchoredHandoffPlainIndexAt(plain: string, skippedTarget: number): number | null {
+		let skipped = 0;
+		let end = 0;
+		while (end < plain.length && skipped < skippedTarget) {
+			const codePoint = plain.codePointAt(end);
+			const char = codePoint === undefined ? "" : String.fromCodePoint(codePoint);
+			const step = char.length || 1;
+			if (!/\s/u.test(char)) skipped += step;
+			end += step;
+		}
+		return skipped === skippedTarget ? end : null;
+	}
+
 	#findAnchoredHandoffResumeStart(
 		prefixLines: string[],
 		newLines: string[],
@@ -5369,27 +5391,40 @@ export class TUI extends Container {
 			if (!text.startsWith(prefixPart)) return null;
 			if (text === "\n") return null;
 			const plain = Bun.stripANSI(line).replace(/[ \t]+$/g, "");
-			let skipped = 0;
-			let end = 0;
-			while (end < plain.length && skipped < prefixPart.length) {
-				const codePoint = plain.codePointAt(end);
-				const char = codePoint === undefined ? "" : String.fromCodePoint(codePoint);
-				const step = char.length || 1;
-				if (!/\s/u.test(char)) skipped += step;
-				end += step;
-			}
-			if (skipped !== prefixPart.length) return null;
-			const suffixPlain = plain.slice(end).trimEnd();
-			const startColumn = visibleWidth(plain.slice(0, end));
-			const suffixWidth = visibleWidth(suffixPlain);
-			const styled = suffixWidth > 0 ? sliceByColumn(line, startColumn, suffixWidth, false) : "";
-			const terminator = line.includes("\x1b]8;") ? LINE_TERMINATOR : SEGMENT_RESET;
-			return {
-				start: index,
-				suffix: styled.length > 0 ? styled + terminator : suffixPlain,
-			};
+			const end = this.#anchoredHandoffPlainIndexAt(plain, prefixPart.length);
+			if (end === null) return null;
+			return { start: index, suffix: this.#anchoredHandoffStyledSuffix(line, plain, end) };
 		}
 		return null;
+	}
+
+	#recoverAnchoredHandoffTailStart(
+		tailLines: string[],
+		newLines: string[],
+	): { start: number; suffix?: string } | null {
+		// Prefix mapping can fail when a committed row changes or a width-dependent
+		// decoration invalidates the match. Locate the captured uncommitted tail in
+		// the new frame so the erased viewport rows are still restored.
+		const target = tailLines.map(line => this.#anchoredHandoffRowText(line)).join("");
+		if (target.length === 0) return null;
+		const rowTexts = newLines.map(line => this.#anchoredHandoffRowText(line));
+		const rowStarts: number[] = [];
+		let stream = "";
+		for (const text of rowTexts) {
+			rowStarts.push(stream.length);
+			stream += text;
+		}
+		const offset = stream.indexOf(target);
+		if (offset < 0) return null;
+		let row = rowStarts.length - 1;
+		while (row > 0 && (rowStarts[row] ?? 0) > offset) row -= 1;
+		const tokenOffset = offset - (rowStarts[row] ?? 0);
+		if (tokenOffset === 0) return { start: row };
+		const line = newLines[row] ?? "";
+		const plain = Bun.stripANSI(line).replace(/[ \t]+$/g, "");
+		const end = this.#anchoredHandoffPlainIndexAt(plain, tokenOffset);
+		if (end === null) return null;
+		return { start: row, suffix: this.#anchoredHandoffStyledSuffix(line, plain, end) };
 	}
 
 	#tryCompleteAnchoredHandoffResume(
@@ -5421,7 +5456,10 @@ export class TUI extends Container {
 			this.#suffixContractionFrontier = false;
 			return "continue";
 		}
-		const mapping = this.#findAnchoredHandoffResumeStart(prefixLines, newLines);
+		let mapping = this.#findAnchoredHandoffResumeStart(prefixLines, newLines);
+		if (mapping === null) {
+			mapping = this.#recoverAnchoredHandoffTailStart(handoff.frameLines.slice(handoff.frontier), newLines);
+		}
 		if (mapping === null) {
 			this.#anchoredHandoff = undefined;
 			return "fallback";

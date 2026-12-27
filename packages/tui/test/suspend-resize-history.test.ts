@@ -533,4 +533,28 @@ describe("suspend and pane resize history handoff", () => {
 			}
 		});
 	}
+
+	it("recovers the captured uncommitted tail when a committed row changes while suspended", async () => {
+		const { term, tui, textRows } = createAnchoredTui(80, 24);
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			textRows[0] = "CHANGED-0".padEnd(80, "c");
+			term.resize(40, 22);
+			const blankHistoryBeforeResume = scrollbackBlankCount(term);
+			tui.start();
+			await settleRender(term);
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.join(""),
+			).toBe(["prior-shell", ...makeRows(80), ...FOOTER].join(""));
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+			expect(scrollbackBlankCount(term)).toBe(blankHistoryBeforeResume);
+		} finally {
+			tui.stop();
+		}
+	});
 });
