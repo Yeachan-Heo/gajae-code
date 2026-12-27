@@ -202,8 +202,7 @@ export const CLOUDFLARE_FALLBACK_MODEL: ApiModel<"anthropic-messages"> = {
 	maxTokens: 64000,
 };
 
-const kEnrichedModel = Symbol("model-thinking.enrichedModel");
-type ModelWithEnriched = ApiModel<Api> & { [kEnrichedModel]?: ApiModel<Api> };
+const enrichedModelCache = new WeakMap<object, ApiModel<Api>>();
 
 export function isGroqCompoundReasoningUnsupported(model: Pick<ApiModel<Api>, "provider" | "id">): boolean {
 	return model.provider === "groq" && (model.id === "groq/compound" || model.id === "groq/compound-mini");
@@ -216,8 +215,7 @@ export function isGroqCompoundReasoningUnsupported(model: Pick<ApiModel<Api>, "p
  * trust `model.thinking` and avoid inferring capabilities on demand.
  */
 export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): ApiModel<TApi> {
-	const tagged = model as ModelWithEnriched;
-	const cached = tagged[kEnrichedModel];
+	const cached = enrichedModelCache.get(model);
 	if (cached !== undefined) {
 		return cached as ApiModel<TApi>;
 	}
@@ -237,17 +235,11 @@ export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): Ap
 		const thinking = normalizedThinking ?? thinkingFromReasoningEffortMap(model) ?? inferModelThinking(model);
 		result = thinkingsEqual(normalizedThinking, thinking) ? model : { ...model, thinking };
 	}
-	// Stash the enriched copy on a non-enumerable slot so callers that hand us
-	// the same reference twice skip the work. `enumerable: false` is critical:
-	// many call sites build derived models via `{ ...model, ...overrides }`,
-	// which would otherwise copy this cache slot and trick us into returning
-	// the *original* enriched model — silently discarding the overrides.
-	Object.defineProperty(tagged, kEnrichedModel, {
-		value: result,
-		enumerable: false,
-		configurable: true,
-		writable: true,
-	});
+	// Keyed by object identity in a WeakMap so callers handing us the same
+	// reference twice skip recomputation without mutating hidden classes, and
+	// derived copies built via `{ ...model, ...overrides }` never inherit stale
+	// cached enrichment.
+	enrichedModelCache.set(model, result);
 	return result;
 }
 

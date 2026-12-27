@@ -1,5 +1,5 @@
-import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "@gajae-code/ai";
 import * as z from "zod/v4";
+import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "../../provider-models/openai-compat";
 import type { Api, FetchImpl, Model, Provider } from "../../types";
 import { toNumber } from "../../utils";
 import { fetchDiscovery, isLoopbackHost } from "../loopback-transport";
