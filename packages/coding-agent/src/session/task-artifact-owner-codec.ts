@@ -455,8 +455,7 @@ export function sameTaskArtifactOwnerDeletionEvidence(
 	right: TaskArtifactOwnerDeletionEvidence,
 ): boolean {
 	if (util.isDeepStrictEqual(left, right)) return true;
-	if (left.volumeGuid !== undefined && right.volumeGuid !== undefined && left.volumeGuid !== right.volumeGuid)
-		return false;
+	if (left.volumeGuid !== right.volumeGuid) return false;
 	if (left.treeSnapshot.entries.length === right.treeSnapshot.entries.length) {
 		for (let index = 0; index < left.treeSnapshot.entries.length; index++) {
 			const leftEntry = left.treeSnapshot.entries[index]!;
@@ -469,25 +468,16 @@ export function sameTaskArtifactOwnerDeletionEvidence(
 				return false;
 		}
 	}
-	const stripVolumeGuid = (left.volumeGuid === undefined) !== (right.volumeGuid === undefined);
-	const comparable = (value: TaskArtifactOwnerDeletionEvidence): Record<string, unknown> => {
-		const base: Record<string, unknown> = stripVolumeGuid
-			? (() => {
-					const { volumeGuid: _volumeGuid, ...rest } = value;
-					return rest;
-				})()
-			: { ...value };
-		return {
-			...base,
-			treeSnapshot: {
-				...value.treeSnapshot,
-				entries: value.treeSnapshot.entries.map(entry => {
-					const { quarantineDev: _quarantineDev, ...rest } = entry;
-					return rest;
-				}),
-			},
-		};
-	};
+	const comparable = (value: TaskArtifactOwnerDeletionEvidence): Record<string, unknown> => ({
+		...value,
+		treeSnapshot: {
+			...value.treeSnapshot,
+			entries: value.treeSnapshot.entries.map(entry => {
+				const { quarantineDev: _quarantineDev, ...rest } = entry;
+				return rest;
+			}),
+		},
+	});
 	return util.isDeepStrictEqual(comparable(left), comparable(right));
 }
 

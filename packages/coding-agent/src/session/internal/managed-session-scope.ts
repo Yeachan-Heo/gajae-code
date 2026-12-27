@@ -3623,7 +3623,10 @@ function managedGcProtocolDirectorySnapshot(
 	const before = managedGcProtocolDirectoryStat(pathname);
 	managedGcReserveInventoryWork(operation);
 	const retained = store.captureDirectoryIdentity(relativePath);
-	if (retained.dev !== before.dev.toString() || retained.ino !== before.ino.toString())
+	if (
+		retained.dev !== canonicalDeviceId(before.dev).toString() ||
+		retained.ino !== canonicalFileId(before.ino).toString()
+	)
 		throw new Error("managed_gc_protocol_directory_identity_mismatch");
 	const inventory = managedGcStreamDirectoryInventory(
 		pathname,
@@ -3666,7 +3669,7 @@ function managedGcProtocolFileSnapshot(
 	const native = nativeScope();
 	const security = validateNativeSecurityResult(
 		process.platform === "win32"
-			? native.verifyOwnerOnlyPathSecurityExpected(pathname, "file", before.dev, before.ino)
+			? native.verifyOwnerOnlyPathSecurityExpected(pathname, "file", canonicalDeviceId(before.dev), before.ino)
 			: native.verifyOwnerOnlyPathSecurity(pathname, "file"),
 		"verify",
 		"file",
@@ -3710,8 +3713,8 @@ function managedGcProtocolFileSnapshot(
 		before.mtimeNs !== after.mtimeNs ||
 		before.ctimeNs !== after.ctimeNs ||
 		before.mode !== after.mode ||
-		snapshot.identity.dev !== before.dev ||
-		snapshot.identity.ino !== before.ino ||
+		snapshot.identity.dev !== canonicalDeviceId(before.dev) ||
+		snapshot.identity.ino !== canonicalFileId(before.ino) ||
 		snapshot.identity.nlink !== before.nlink ||
 		snapshot.identity.size !== Number(before.size) ||
 		snapshot.identity.mtimeNs !== before.mtimeNs ||
@@ -6225,6 +6228,7 @@ interface MigrationReceiptSourceRecord {
 	readonly state: unknown;
 	readonly policy: unknown;
 	readonly scope: unknown;
+	readonly sourceVolumeGuid?: unknown;
 	readonly source: {
 		readonly path?: unknown;
 		readonly sessionId?: unknown;
@@ -6287,27 +6291,32 @@ function verifiedWindowsSerialRebinding(
 	source: ManagedCandidate,
 	persistedDev: bigint,
 	platform: NodeJS.Platform,
+	persistedVolumeGuid?: string,
 ): boolean {
 	if (platform !== "win32") return false;
 	const scopeIdentity = managedDirectoryIdentities.get(scope);
 	if (scopeIdentity?.volumeGuid === undefined) return false;
 	const liveDev = canonicalPersistedDeviceId(source.identity.dev, platform);
 	if (canonicalPersistedDeviceId(scopeIdentity.dev, platform) !== liveDev) return false;
-	const transitions = verifiedWindowsSerialRenumberings.get(scope) ?? [];
-	if (
-		!transitions.some(
-			transition =>
-				transition.volumeGuid === scopeIdentity.volumeGuid &&
-				canonicalPersistedDeviceId(transition.previousDev, platform) === persistedDev &&
-				canonicalPersistedDeviceId(transition.currentDev, platform) === liveDev,
-		)
-	)
-		return false;
 	const transcriptVolumeGuid = windowsVolumeGuidForDirectory(
 		path.dirname(source.path),
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
-	return transcriptVolumeGuid === scopeIdentity.volumeGuid;
+	if (transcriptVolumeGuid !== scopeIdentity.volumeGuid) return false;
+	if (persistedVolumeGuid !== undefined) return persistedVolumeGuid === scopeIdentity.volumeGuid;
+	const transitions = verifiedWindowsSerialRenumberings.get(scope) ?? [];
+	return transitions.some(
+		transition =>
+			transition.volumeGuid === scopeIdentity.volumeGuid &&
+			canonicalPersistedDeviceId(transition.previousDev, platform) === persistedDev &&
+			canonicalPersistedDeviceId(transition.currentDev, platform) === liveDev,
+	);
+}
+
+function parseMigrationReceiptVolumeGuid(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const normalized = windowsVolumeGuidFromCanonicalPath(value);
+	return normalized !== undefined && normalized.length === value.length ? normalized : undefined;
 }
 
 function discoverReboundMigrationReceipt(
@@ -6323,7 +6332,12 @@ function discoverReboundMigrationReceipt(
 		if (hasFsCode(error, "ENOENT")) return undefined;
 		throw new Error("durability_failed", { cause: error });
 	}
-	const matches: Array<{ pathname: string; state: "prepared" | "detached"; persistedDev: bigint }> = [];
+	const matches: Array<{
+		pathname: string;
+		state: "prepared" | "detached";
+		persistedDev: bigint;
+		persistedVolumeGuid?: string;
+	}> = [];
 	for (const name of names) {
 		const nameMatch = /^[a-f0-9]{64}\.(prepared|detached)\.json$/u.exec(name);
 		if (!nameMatch) continue;
@@ -6335,13 +6349,25 @@ function discoverReboundMigrationReceipt(
 		const persistedDev = canonicalMigrationReceiptDevice(record.source.identity?.dev, platform);
 		if (persistedDev === undefined) continue;
 		if (persistedDev === canonicalPersistedDeviceId(source.identity.dev, platform)) continue;
-		matches.push({ pathname, state: nameMatch[1] as "prepared" | "detached", persistedDev });
+		const persistedVolumeGuid =
+			record.sourceVolumeGuid === undefined ? undefined : parseMigrationReceiptVolumeGuid(record.sourceVolumeGuid);
+		if (record.sourceVolumeGuid !== undefined && persistedVolumeGuid === undefined)
+			throw new Error("durability_failed");
+		matches.push({
+			pathname,
+			state: nameMatch[1] as "prepared" | "detached",
+			persistedDev,
+			...(persistedVolumeGuid === undefined ? {} : { persistedVolumeGuid }),
+		});
 	}
 	if (matches.length === 0) return undefined;
 	const persistedDevices = new Set(matches.map(match => match.persistedDev.toString()));
 	if (persistedDevices.size !== 1) throw new Error("durability_failed");
+	const persistedVolumeGuids = new Set(matches.map(match => match.persistedVolumeGuid ?? ""));
+	if (persistedVolumeGuids.size !== 1) throw new Error("durability_failed");
 	const persistedDev = matches[0]!.persistedDev;
-	if (!verifiedWindowsSerialRebinding(scope, source, persistedDev, platform)) throw new Error("durability_failed");
+	if (!verifiedWindowsSerialRebinding(scope, source, persistedDev, platform, matches[0]!.persistedVolumeGuid))
+		throw new Error("durability_failed");
 	const preferred =
 		matches.find(match => match.state === "detached") ?? matches.find(match => match.state === "prepared");
 	if (!preferred) throw new Error("durability_failed");
@@ -6697,8 +6723,15 @@ function migrationReceipt(
 					sessionId: destination.sessionId,
 					header: { id: destination.sessionId, cwd: destination.cwd },
 				};
+	const sourceVolumeGuid =
+		managedScopePlatform(scope) === "win32"
+			? windowsVolumeGuidForDirectory(
+					path.dirname(source.path),
+					ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+				)
+			: undefined;
 	return new TextEncoder().encode(
-		`${JSON.stringify({ schemaVersion: 2, state, policy: "copy-retain", attemptId: lock.attemptId, scope: scopeDigest(scope.platform, scope.canonicalCwd), source: { path: source.path, sessionId: source.sessionId, header: { id: source.sessionId, cwd: source.cwd }, identity: source.identity, sha256: source.identity.sha256 }, destination: destinationRecord, artifactManifest: manifest, ...(sourceArtifactQuarantine ? { sourceArtifactQuarantine } : {}), ...(sourceArtifactCleanup ? { sourceArtifactCleanup } : {}), ...(detachOutcome ? { detachOutcome } : {}) }, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value))}\n`,
+		`${JSON.stringify({ schemaVersion: 2, state, policy: "copy-retain", attemptId: lock.attemptId, scope: scopeDigest(scope.platform, scope.canonicalCwd), source: { path: source.path, sessionId: source.sessionId, header: { id: source.sessionId, cwd: source.cwd }, identity: source.identity, sha256: source.identity.sha256 }, ...(sourceVolumeGuid === undefined ? {} : { sourceVolumeGuid }), destination: destinationRecord, artifactManifest: manifest, ...(sourceArtifactQuarantine ? { sourceArtifactQuarantine } : {}), ...(sourceArtifactCleanup ? { sourceArtifactCleanup } : {}), ...(detachOutcome ? { detachOutcome } : {}) }, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value))}\n`,
 	);
 }
 

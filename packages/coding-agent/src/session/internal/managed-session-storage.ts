@@ -24,6 +24,7 @@ import {
 	captureManagedFileNoFollowBounded,
 	captureManagedFileNoFollowLimit,
 	captureManagedFilePrefixNoFollow,
+	type DirectoryIdentityResolver,
 	I64_ABS_MIN,
 	identity,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
@@ -37,6 +38,7 @@ import {
 	validateManagedDirectoryIdentity,
 	validateNativeSecurityResult,
 } from "../../sdk/session-readonly/inspection";
+import { ManagedSessionScopeTestHooks } from "../../sdk/session-readonly/scope";
 import type { SessionStorageRangeSnapshot, SessionStorageStat } from "../../sdk/session-readonly/storage";
 import {
 	classifyNativePublishOutcome,
@@ -89,6 +91,14 @@ function applyIncludesVerifyOnPosix(native: NativeManagedSessionStorage): boolea
 
 function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
+}
+
+function managedStoragePlatform(): NodeJS.Platform {
+	return ManagedSessionScopeTestHooks.platform ?? process.platform;
+}
+
+function managedStorageIdentityResolver(): DirectoryIdentityResolver | undefined {
+	return ManagedSessionScopeTestHooks.resolveDirectoryIdentity as DirectoryIdentityResolver | undefined;
 }
 
 const REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES = 64 * 1024;
@@ -1762,7 +1772,8 @@ export class ManagedSessionDescendantStore {
 	readonly #authorityBaseDir: string;
 	/** Logical profile root inherited by nested managed session destinations. */
 	readonly #profileAgentDir: string;
-	readonly #subtreeRoot: ManagedDirectoryRoot;
+	#subtreeRoot: ManagedDirectoryRoot;
+	readonly #verifiedSerialRebindings: Array<{ previousDev: bigint; currentDev: bigint }> = [];
 
 	constructor(
 		root: ManagedDirectoryRoot,
@@ -1879,16 +1890,24 @@ export class ManagedSessionDescendantStore {
 			ensureManagedDirectory(this.#baseDir, root, this.#policy);
 		}
 		const subtreeStat = fs.lstatSync(this.#baseDir, { bigint: true });
+		const subtreePlatform = managedStoragePlatform();
 		if (
 			expectedSubtreeRoot &&
-			(canonicalDeviceId(subtreeStat.dev) !== expectedSubtreeRoot.dev ||
+			(canonicalDeviceId(subtreeStat.dev, subtreePlatform) !== expectedSubtreeRoot.dev ||
 				canonicalFileId(subtreeStat.ino) !== expectedSubtreeRoot.ino)
 		)
 			throw new Error("Managed subtree authority changed during establishment");
+		const subtreeIdentity = captureManagedDirectoryIdentity(
+			this.#baseDir,
+			subtreeStat,
+			subtreePlatform,
+			managedStorageIdentityResolver(),
+		);
 		this.#subtreeRoot = Object.freeze({
 			canonicalPath: this.#baseDir,
-			dev: canonicalDeviceId(subtreeStat.dev),
-			ino: canonicalFileId(subtreeStat.ino),
+			dev: subtreeIdentity.dev,
+			ino: subtreeIdentity.ino,
+			...(subtreeIdentity.volumeGuid === undefined ? {} : { volumeGuid: subtreeIdentity.volumeGuid }),
 		});
 		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
 			const before = fs.lstatSync(this.#baseDir, { bigint: true });
@@ -1906,6 +1925,15 @@ export class ManagedSessionDescendantStore {
 			this.#authority = authority;
 			this.#ownsAuthority = true;
 		}
+	}
+
+	/** Map a device ID through verified same-volume Windows serial rebindings this store accepted. */
+	reconcileVerifiedSerialDevice(dev: bigint): bigint {
+		let current = dev;
+		for (const rebinding of this.#verifiedSerialRebindings) {
+			if (rebinding.previousDev === current) current = rebinding.currentDev;
+		}
+		return current;
 	}
 
 	get dir(): string {
@@ -2054,14 +2082,38 @@ export class ManagedSessionDescendantStore {
 
 	#assertBound(): void {
 		if (!this.#authority) {
+			const platform = managedStoragePlatform();
 			const named = fs.lstatSync(this.#baseDir, { bigint: true });
 			if (
 				!named.isDirectory() ||
 				named.isSymbolicLink() ||
-				canonicalDeviceId(named.dev) !== this.#subtreeRoot.dev ||
+				canonicalDeviceId(named.dev, platform) !== this.#subtreeRoot.dev ||
 				canonicalFileId(named.ino) !== this.#subtreeRoot.ino
-			)
-				throw new Error("Managed descendant root binding changed");
+			) {
+				if (!named.isDirectory() || named.isSymbolicLink())
+					throw new Error("Managed descendant root binding changed");
+				const validation = validateManagedDirectoryIdentity(
+					this.#baseDir,
+					named,
+					{
+						dev: this.#subtreeRoot.dev,
+						ino: this.#subtreeRoot.ino,
+						...(this.#subtreeRoot.volumeGuid === undefined ? {} : { volumeGuid: this.#subtreeRoot.volumeGuid }),
+					},
+					platform,
+					managedStorageIdentityResolver(),
+				);
+				if (validation.match !== "volume_renumbered") throw new Error("Managed descendant root binding changed");
+				const previousDev = this.#subtreeRoot.dev;
+				const volumeGuid = validation.identity.volumeGuid ?? this.#subtreeRoot.volumeGuid;
+				this.#subtreeRoot = Object.freeze({
+					canonicalPath: this.#subtreeRoot.canonicalPath,
+					dev: validation.identity.dev,
+					ino: validation.identity.ino,
+					...(volumeGuid === undefined ? {} : { volumeGuid }),
+				});
+				this.#verifiedSerialRebindings.push({ previousDev, currentDev: validation.identity.dev });
+			}
 			return;
 		}
 		const named = fs.lstatSync(this.#baseDir, { bigint: true });

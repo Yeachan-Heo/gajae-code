@@ -120,15 +120,22 @@ describe("task artifact owner codec", () => {
 		expect(parseTaskArtifactOwnerLocator(undefined)).toBeUndefined();
 	});
 
-	it("accepts additive volume GUID legacy evidence without masking identity changes", () => {
+	it("requires matching volume GUID provenance without masking identity changes", () => {
 		const parsed = parseTaskArtifactOwnerDeletionEvidence(evidence);
 		const withGuid = parseTaskArtifactOwnerDeletionEvidence({
 			...evidence,
 			volumeGuid: "\\\\?\\volume{11111111-2222-3333-4444-555555555555}",
 		});
+		const otherGuid = parseTaskArtifactOwnerDeletionEvidence({
+			...evidence,
+			volumeGuid: "\\\\?\\volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+		});
 		expect(withGuid.volumeGuid).toBeDefined();
-		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, withGuid)).toBe(true);
-		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, parsed)).toBe(true);
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, parsed)).toBe(true);
+		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, withGuid)).toBe(true);
+		expect(sameTaskArtifactOwnerDeletionEvidence(parsed, withGuid)).toBe(false);
+		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, parsed)).toBe(false);
+		expect(sameTaskArtifactOwnerDeletionEvidence(withGuid, otherGuid)).toBe(false);
 		const changedParent = parseTaskArtifactOwnerDeletionEvidence({
 			...evidence,
 			parentIdentity: { ...parentIdentity, ino: "22" },
