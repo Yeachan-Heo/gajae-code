@@ -3042,6 +3042,8 @@ export class ModelRegistry {
 	#catalogRefreshGeneration = 0;
 	#providerRefreshGenerations = new Map<string, number>();
 	#pendingProviderRefreshes = new Map<string, Promise<void>>();
+	#fullListingGeneration = 0;
+	#pendingFullListing: Promise<void> | undefined;
 	// Resumed scopes validating and selecting saved models; other contexts' discovery waits.
 	#savedModelRestoreReservations = new Map<string, { count: number; released: PromiseWithResolvers<void> }>();
 	// Synchronous static reloads requested during a restore; applied when the last reservation releases.
@@ -4116,7 +4118,20 @@ export class ModelRegistry {
 			if (!configFailed && this.#savedModelCommit?.failed) this.#savedModelCommit = undefined;
 		});
 		if (commitGate) this.#trackSavedModelCommit(run, () => configFailed);
-		await run;
+		if (strategy === "offline") return run;
+		// Fence at queue admission, not when discovery starts: earlier mutations may still be running.
+		this.#fullListingGeneration++;
+		this.#pendingFullListing = run;
+		try {
+			await run;
+		} catch (error) {
+			// A rejected full discovery may leave every provider's previous listing published.
+			this.#configuredDiscoveryEvidence.clear();
+			this.#descriptorDiscoveryEvidence.clear();
+			throw error;
+		} finally {
+			if (this.#pendingFullListing === run) this.#pendingFullListing = undefined;
+		}
 	}
 
 	/**
@@ -4222,15 +4237,20 @@ export class ModelRegistry {
 	async waitForSavedModelListings(primary: string, successor: string): Promise<() => boolean> {
 		for (;;) {
 			if (this.#disposed) throw new Error("Model registry is disposed");
-			const pending = this.#pendingProviderRefreshes.get(primary) ?? this.#pendingProviderRefreshes.get(successor);
+			const pending =
+				this.#pendingFullListing ??
+				this.#pendingProviderRefreshes.get(primary) ??
+				this.#pendingProviderRefreshes.get(successor);
 			if (pending) {
 				await this.#untilDisposed(pending);
 				continue;
 			}
+			const fullGeneration = this.#fullListingGeneration;
 			const primaryGeneration = this.#providerRefreshGenerations.get(primary);
 			const successorGeneration = this.#providerRefreshGenerations.get(successor);
 			return () =>
 				!this.#disposed &&
+				this.#fullListingGeneration === fullGeneration &&
 				this.#providerRefreshGenerations.get(primary) === primaryGeneration &&
 				this.#providerRefreshGenerations.get(successor) === successorGeneration;
 		}
@@ -4496,8 +4516,7 @@ export class ModelRegistry {
 		}
 		const descriptor = this.#descriptorDiscoveryEvidence.get(provider);
 		return (
-			descriptor !== undefined &&
-			descriptor.fresh &&
+			descriptor?.fresh === true &&
 			descriptor.authGeneration === expectedAuthGeneration &&
 			descriptor.endpoint === expectedEndpoint &&
 			!descriptor.modelIds.has(model.id)

@@ -3196,7 +3196,15 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				expect(servedRefresh).toBe(true);
 			});
 
-		for (const result of ["restored", "overlapping", "503", "excluded"] as const)
+		for (const result of [
+			"restored",
+			"overlapping",
+			"503",
+			"excluded",
+			"full restored",
+			"full 503",
+			"full rejected",
+		] as const)
 			test(`a primary listing held past final successor exclusion: ${result}`, async () => {
 				const primary = "fixture-commit-a";
 				const successor = "fixture-commit-b";
@@ -3206,6 +3214,8 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				const release = Promise.withResolvers<void>();
 				const waiting = Promise.withResolvers<void>();
 				const refreshes: Promise<void>[] = [];
+				const rejection = new Error("fixture discovery preflight failed");
+				using preflight = vi.spyOn(modelRegistry.authStorage, "getProviderOAuthRefreshGeneration");
 				let requests = 0;
 				using _fetch = hookFetch(async input => {
 					const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
@@ -3215,7 +3225,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 					requests++;
 					entered.resolve();
 					await release.promise;
-					if (result === "503") return new Response("unavailable", { status: 503 });
+					if (result === "503" || result === "full 503") return new Response("unavailable", { status: 503 });
 					const excluded = result === "excluded" || (result === "overlapping" && requests === 1);
 					return Response.json({ data: [{ id: excluded ? "other-model" : commitModel }] });
 				});
@@ -3229,8 +3239,17 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						const removed = await excluded(model, scope);
 						// The second exclusion is the final async check, after successor authentication.
 						if (removed && model.provider === primary && scope === commitScope && ++exclusions === 2) {
-							refreshes.push(modelRegistry.refreshProvider(primary, "online", commitScope));
-							await Promise.race([entered.promise, ...refreshes]);
+							if (result === "full rejected") {
+								// Hold the real queue slot, then reject before discovery can replace old evidence.
+								refreshes.push(modelRegistry.refresh("online", commitScope, release.promise));
+							} else {
+								refreshes.push(
+									result.startsWith("full ")
+										? modelRegistry.refresh("online", commitScope)
+										: modelRegistry.refreshProvider(primary, "online", commitScope),
+								);
+								await Promise.race([entered.promise, ...refreshes]);
+							}
 							if (result === "overlapping")
 								refreshes.push(modelRegistry.refreshProvider(primary, "online", commitScope));
 						}
@@ -3259,14 +3278,20 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						startup.then(() => "admitted"),
 					]);
 					expect(first).toBe("waiting");
+					if (result === "full rejected") {
+						preflight.mockImplementationOnce(() => {
+							throw rejection;
+						});
+					}
 					release.resolve();
-					await Promise.all(refreshes);
-					if (result === "503") {
+					if (result === "full rejected") await expect(Promise.all(refreshes)).rejects.toBe(rejection);
+					else await Promise.all(refreshes);
+					if (result === "503" || result === "full 503" || result === "full rejected") {
 						await expect(startup).rejects.toThrow(`Model ${primary}/${commitModel} is no longer available`);
 					} else {
 						expect((await startup).session.model?.provider).toBe(result === "excluded" ? successor : primary);
 					}
-					expect(requests).toBe(result === "overlapping" ? 2 : 1);
+					if (result !== "full rejected") expect(requests).toBe(result === "overlapping" ? 2 : 1);
 				} finally {
 					entered.resolve();
 					waiting.resolve();
@@ -3275,7 +3300,7 @@ describe("createAgentSession deferred model pattern resolution", () => {
 						({ session }) => session.dispose(),
 						() => undefined,
 					);
-					await Promise.all(refreshes);
+					await Promise.allSettled(refreshes);
 				}
 			});
 
