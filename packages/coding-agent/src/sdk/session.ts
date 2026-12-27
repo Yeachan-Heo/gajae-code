@@ -238,6 +238,12 @@ import {
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
 import { type CustomMessage, convertToLlm, wrapUntrustedContent } from "../session/messages";
 import { isInteractiveParent, primaryControlSurfaceFor } from "../session/primary-control-surface";
+import {
+	captureProviderSendCredentialSnapshot,
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+	type ProviderSendCredentialSnapshot,
+} from "../session/provider-send-freshness";
 import { assertConfinementSupported } from "../session/session-confinement";
 import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
@@ -6846,18 +6852,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const hasExplicitScopePolicy =
 				modelRegistry.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
 				modelRegistry.authStorage.hasSessionCredentialAuto(provider, credentialSessionId);
-			const resolution = await lookupSessionApiKey(
-				modelRegistry,
-				provider,
-				credentialSessionId,
-				liveModel,
-				!hasExplicitScopePolicy,
-				signal,
-			);
-			resolvedCredentialScopes.set(provider, resolution.credentialSessionId);
-			return resolution.credentialRowId === undefined
-				? { apiKey: resolution.apiKey }
-				: { apiKey: resolution.apiKey, credentialId: resolution.credentialRowId };
+			const resolveOnce = async () => {
+				modelRegistry.synchronizeProviderCredential(provider);
+				const snapshot = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				const resolution = await lookupSessionApiKey(
+					modelRegistry,
+					provider,
+					credentialSessionId,
+					liveModel,
+					!hasExplicitScopePolicy,
+					signal,
+				);
+				const current = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				return { resolution, generation: snapshot.generation, stable: current.generation === snapshot.generation };
+			};
+			let resolved = await resolveOnce();
+			if (!resolved.stable) resolved = await resolveOnce();
+			resolvedCredentialScopes.set(provider, resolved.resolution.credentialSessionId);
+			return {
+				apiKey: resolved.resolution.apiKey,
+				credentialGeneration: resolved.generation,
+				...(resolved.resolution.credentialRowId === undefined
+					? {}
+					: { credentialId: resolved.resolution.credentialRowId }),
+			};
 		};
 		const resolvedCredentialType = (provider: string): "api_key" | "oauth" | undefined => {
 			const scope = resolvedCredentialScopes.has(provider)
@@ -6975,9 +6993,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									};
 								})()
 							: {};
+					const credentialScope = resolvedCredentialScopes.has(streamModel.provider)
+						? resolvedCredentialScopes.get(streamModel.provider)
+						: credentialSessionId;
+					const credentialSnapshot: ProviderSendCredentialSnapshot = {
+						...(providerOptions.credentialGeneration === undefined
+							? {}
+							: { generation: providerOptions.credentialGeneration }),
+					};
+					const freshness = createProviderSendFreshness(
+						modelRegistry,
+						streamModel,
+						credentialScope,
+						credentialSnapshot,
+						providerOptions.signal ?? streamOptions?.signal,
+					);
+					const onProviderDispatch = composeProviderDispatchCallbacks(
+						providerOptions.onProviderDispatch,
+						freshness,
+					);
 					return streamSimple(providerModel, context, {
 						...scopedOptions,
 						...antigravityAcpOptions,
+						...(onProviderDispatch ? { onProviderDispatch } : {}),
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
 								? resolvedCredentialScopes.get(provider)
@@ -7002,6 +7040,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								)
 							) {
 								return undefined;
+							}
+							// The replacement credential is the one the retried dispatch will send; refresh
+							// the freshness capture so its own deliberate rotation passes this attempt.
+							if (replacement.credentialGeneration !== undefined) {
+								credentialSnapshot.generation = replacement.credentialGeneration;
 							}
 							// The retry re-dispatches this same model object, so its generated header must
 							// follow the replacement row. streamSimple permits one auth replacement on

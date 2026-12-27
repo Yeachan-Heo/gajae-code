@@ -36,6 +36,7 @@ import {
 	iterateWithIdleTimeout,
 	resolveOpenAISdkRequestTimeoutMs,
 } from "../utils/idle-iterator";
+import { markLocalDispatchRefusal, wrapFetchForProviderDispatch } from "../utils/provider-dispatch";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import { flattenToolRootCombinators, sanitizeSchemaForOpenAIResponses, toolWireSchema } from "../utils/schema";
 import { wrapFetchForSseDebug } from "../utils/sse-debug";
@@ -139,7 +140,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 		try {
 			// Create Azure OpenAI client
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider, options?.endpointConfiguration) || "";
-			const client = createClient(model, apiKey, options);
+			const client = createClient(model, apiKey, options, error => abortTracker.abortLocally(error));
 			const { baseUrl } = resolveAzureConfig(model, options);
 			let params = buildParams(model, context, options, deploymentName, baseUrl);
 			const idleTimeoutMs = options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs();
@@ -239,6 +240,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 		} catch (error) {
 			for (const block of output.content) delete (block as { index?: number }).index;
 			const firstEventTimeoutError = abortTracker.getLocalAbortReason();
+			markLocalDispatchRefusal(output, firstEventTimeoutError);
 			const normalizedError =
 				!streamConnected && error instanceof APIConnectionTimeoutError
 					? new FirstEventTimeoutError(AZURE_OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE)
@@ -339,7 +341,12 @@ function resolveAzureClientApiKey(apiKey: string): string | undefined {
 export function resolveAzureClientApiKeyForTest(apiKey: string): string | undefined {
 	return resolveAzureClientApiKey(apiKey);
 }
-function createClient(model: Model<"azure-openai-responses">, apiKey: string, options?: AzureOpenAIResponsesOptions) {
+function createClient(
+	model: Model<"azure-openai-responses">,
+	apiKey: string,
+	options?: AzureOpenAIResponsesOptions,
+	onDispatchReject?: (error: Error) => void,
+) {
 	const resolvedApiKey = resolveAzureClientApiKey(apiKey);
 	if (!resolvedApiKey) {
 		throw new Error(
@@ -356,7 +363,10 @@ function createClient(model: Model<"azure-openai-responses">, apiKey: string, op
 
 	const { baseUrl, apiVersion } = resolveAzureConfig(model, options);
 
-	const baseFetch = wrapOpenAIFetchForBoundedRateLimits(options?.fetch ?? fetch, options?.maxRetryDelayMs);
+	const dispatchFetch = options?.onProviderDispatch
+		? wrapFetchForProviderDispatch(options?.fetch ?? fetch, model.api, options.onProviderDispatch, onDispatchReject)
+		: (options?.fetch ?? fetch);
+	const baseFetch = wrapOpenAIFetchForBoundedRateLimits(dispatchFetch, options?.maxRetryDelayMs);
 	const onSseEvent = options?.onSseEvent;
 	// Bound HTTP request timeout to the first-event window so a stalled-before-headers
 	// fetch cannot wait the SDK's 10-minute default before the transport watchdog arms.
