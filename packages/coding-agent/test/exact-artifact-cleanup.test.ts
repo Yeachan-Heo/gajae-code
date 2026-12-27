@@ -175,7 +175,13 @@ describe("exact managed artifact cleanup", () => {
 					remove.mock.calls.some(([name, expected]) => name.endsWith(".staging") && expected.retirePublication),
 				).toBe(true);
 				expect(
-					fs.readdirSync(manager.dir).filter(name => name.endsWith(".staging") || name.startsWith(".gjc-remove-")),
+					fs
+						.readdirSync(manager.dir, { withFileTypes: true })
+						.filter(
+							entry =>
+								(entry.name.endsWith(".staging") && !(entry.isDirectory() && entry.name === ".staging")) ||
+								entry.name.startsWith(".gjc-remove-"),
+						),
 				).toEqual([]);
 			} finally {
 				remove.mockRestore();
@@ -228,6 +234,37 @@ describe("exact managed artifact cleanup", () => {
 			},
 		);
 	}
+	it.skipIf(process.platform !== "linux")(
+		"preserves a rewritten retained staging file after a collision",
+		async () => {
+			const { manager, root } = makeArtifactFixture();
+			await manager.publishNamedNoReplace("collision.md", Buffer.from("winner"));
+			const rename = native.RecoveryFsRoot.prototype.renameManagedFileNoReplace;
+			let source = "";
+			const hook = vi
+				.spyOn(native.RecoveryFsRoot.prototype, "renameManagedFileNoReplace")
+				.mockImplementation(function (this: native.RecoveryFsRoot, ...args) {
+					const outcome = rename.apply(this, args);
+					if (!outcome.ok && args[1] === "collision.md") {
+						source = path.join(root, args[0]);
+						const before = fs.statSync(source, { bigint: true });
+						fs.writeFileSync(source, "racer");
+						expect(fs.statSync(source, { bigint: true }).ino).toBe(before.ino);
+					}
+					return outcome;
+				});
+			try {
+				await expect(manager.publishNamedNoReplace("collision.md", Buffer.from("loser"))).rejects.toThrow(
+					"managed_publish_reconcile_failed",
+				);
+				expect(await Bun.file(source).text()).toBe("racer");
+				expect(await Bun.file(path.join(root, "collision.md")).text()).toBe("winner");
+			} finally {
+				hook.mockRestore();
+			}
+		},
+	);
+
 	it.skipIf(process.platform !== "linux")("never refreshes a retained receipt after native publication", async () => {
 		const { manager, root } = makeArtifactFixture();
 		const attempt = await manager.createAttemptStaging("terminal");
