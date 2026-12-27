@@ -618,9 +618,17 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});
 
-	for (const failureKind of ["rpc_agent_end_pending", "rpc_agent_completed"]) {
+	for (const failureKind of ["rpc_agent_end_pending", "rpc_agent_completed", "previous-preflight"]) {
 		it(`stops operate when a completed turn cannot append ${failureKind}`, async () => {
 			const transport = new FrameTransport();
+			const preflight = failureKind === "previous-preflight";
+			if (preflight) {
+				await writeSessionState(root, { ...seed(root), promptCommandId: "c" });
+				transport.getState = async () => {
+					transport.emit({ type: "agent_end", commandId: "c" });
+					throw new Error("preflight failed");
+				};
+			}
 			transport.sendPrompt = async () => {
 				transport.emit({ type: "agent_start", commandId: "c" });
 				transport.emit({ type: "agent_end", commandId: "c" });
@@ -633,7 +641,8 @@ describe("owner frame -> observability", () => {
 				transport,
 				framePersistence: {
 					async appendEvent(dir, sessionId, event) {
-						if (event.kind === failureKind) throw new Error("terminal append failed");
+						if (event.kind === (preflight ? "rpc_agent_end_pending" : failureKind))
+							throw new Error("terminal append failed");
 						await storage.appendEvent(dir, sessionId, event);
 					},
 				},
@@ -652,6 +661,8 @@ describe("owner frame -> observability", () => {
 			const next = await owner.start();
 			// An unrelated terminal on the replacement owner cannot repair the missing event.
 			restarted.emit({ type: "agent_end" });
+			restarted.emit({ type: "agent_end", commandId: "other" });
+			restarted.emit({ type: "agent_end", commandId: "c" });
 			for (const maxIterations of [0, 1]) {
 				const retry = await callEndpoint(next.socketPath, {
 					verb: "operate",
@@ -660,7 +671,7 @@ describe("owner frame -> observability", () => {
 				expect(retry).toMatchObject({ ok: false, error: "frame-persistence-failed" });
 			}
 			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
-			expect((await readEvents(root, SID, 0)).map(event => event.kind)).toContain("rpc_agent_completed");
+			expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
 		});
 	}
 

@@ -411,9 +411,14 @@ export class RuntimeOwner {
 		if (mapped.kind === "rpc_agent_completed") {
 			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-				if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return true;
-				if (state.promptCommandId !== undefined && (!state.promptCommandId || state.promptCommandId !== commandId))
-					return false;
+				if (!state) return false;
+				if (state.promptCommandId !== undefined) {
+					// Only the original terminal may conclude this command. A later
+					// event must not repair missing evidence for offline observers.
+					if (!state.promptCommandId || state.promptCommandId !== commandId) return false;
+					if (state.lifecycle === "finalizing" || isTerminal(state.lifecycle)) return false;
+				}
+				if (state.lifecycle === "finalizing" || isTerminal(state.lifecycle)) return true;
 				state.lifecycle = "finalizing";
 				state.completionEventId = eventId;
 				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
