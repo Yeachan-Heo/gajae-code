@@ -182,7 +182,7 @@ import {
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
-import { getVideoMediaBudget } from "@gajae-code/ai/video-limits";
+import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
@@ -17480,6 +17480,7 @@ export class AgentSession {
 		sources: readonly AudioFileReference[] | undefined,
 		mentionPaths: readonly string[],
 		signal?: AbortSignal,
+		admissionBudget?: VideoMediaBudget,
 	): Promise<PreparedAudioInput> {
 		const explicitSources = sources ?? [];
 		if (explicitSources.length === 0 && mentionPaths.length === 0) {
@@ -17499,7 +17500,7 @@ export class AgentSession {
 		this.#assertPromptAdmissionFence(fence);
 		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
 		// attachments on the wire, so reserve their bytes first and restore prompt order below.
-		const budget = getVideoMediaBudget(this.messages, "audio-admission");
+		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
 		const mentioned: AudioAttachment[] = [];
 		const diagnostics: string[] = [];
 		if (mentionPaths.length > 0) {
@@ -21866,14 +21867,6 @@ export class AgentSession {
 				const attached = videoReferences
 					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
 					: undefined;
-				const attachedAudio = audioAttachments
-					? await this.#prepareAudioInputs(audioAttachments, [], admissionSignal)
-					: undefined;
-				if (attachedAudio?.diagnostics.length) {
-					for (const diagnostic of attachedAudio.diagnostics) {
-						userContent.push({ type: "text", text: diagnostic });
-					}
-				}
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -21884,7 +21877,6 @@ export class AgentSession {
 					: {
 							role: "user" as const,
 							...(attached ? { videoReferences: attached } : {}),
-							...(attachedAudio?.attachments.length ? { audioAttachments: attachedAudio.attachments } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -21902,6 +21894,7 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						audioAttachments,
 						originalInputText,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
 						admissionLease: admission,
@@ -22248,6 +22241,7 @@ export class AgentSession {
 		options?: Pick<
 			PromptOptions,
 			| "holdAwaitedJobs"
+			| "audioAttachments"
 			| "originalInputText"
 			| "toolChoice"
 			| "images"
@@ -22535,6 +22529,13 @@ export class AgentSession {
 					const allFileMentions = extractFileMentions(effectivePrompt);
 					const fileMentions = this.sessionManager.isFilesystemConfined() ? [] : allFileMentions;
 					const genuineUserPrompt = promptMessage.role === "user" && promptMessage.attribution !== "agent";
+					// Mentions follow the prompt on the wire. Let the approved mentions claim space
+					// first, then prepare explicit inputs once under the same admission fence.
+					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
+					const audioBudget =
+						explicitAudio?.length && this.canReadAudio()
+							? getVideoMediaBudget(this.messages, "audio-admission")
+							: undefined;
 					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
 						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
 						if (confinedAudioMentions.length > 0) {
@@ -22585,6 +22586,7 @@ export class AgentSession {
 											? undefined
 											: new Set(extractFileMentions(options?.originalInputText ?? "")),
 									supportsAudioInput: genuineUserPrompt && this.canReadAudio(),
+									audioBudget,
 									signal: preflightSignal,
 								},
 								genuineUserPrompt && this.#canAttachVideo(),
@@ -22603,6 +22605,10 @@ export class AgentSession {
 								}
 							}
 						}
+					}
+					if (explicitAudio?.length && promptMessage.role === "user") {
+						const prepared = await this.#prepareAudioInputs(explicitAudio, [], preflightSignal, audioBudget);
+						this.#applyPreparedAudioToUserMessage(promptMessage, prepared);
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and

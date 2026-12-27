@@ -343,6 +343,47 @@ test("queued audio attachments and @audio mentions preserve FIFO and cancellatio
 	}
 });
 
+test("a prompt budgets its later audio mention before explicit recordings, keeping smaller files that still fit", async () => {
+	using tmp = TempDir.createSync("gjc-mixed-audio-");
+	const cwd = tmp.path();
+	const model = getBundledModel("openai-codex", "gpt-6.3-astra") as Model<"openai-codex-responses">;
+	const refs = [];
+	for (const name of ["a", "b", "c", "d", "mention"]) {
+		const file = path.join(cwd, `${name}.mp3`);
+		await Bun.write(file, name);
+		const ref = await audioUtils.createAudioReference(file);
+		if (!ref) throw new Error("expected audio reference");
+		refs.push(ref);
+	}
+	const { authStorage, session } = await createSessionFixture(cwd, model);
+	const requests: string[] = [];
+	installStream(session, requests, () => undefined);
+	const mib = 1024 * 1024;
+	const small = `data:audio/mpeg;base64,${"A".repeat(4 * Math.floor((14 * mib) / 3))}`;
+	const large = `data:audio/mpeg;base64,${"B".repeat(4 * Math.floor((17 * mib) / 3))}`;
+	using prepare = spyOn(audioUtils, "prepareAudio").mockImplementation(async ref => ({
+		audio_url: ["a.mp3", "mention.mp3"].includes(path.basename(ref.sourcePath)) ? small : large,
+		durationSeconds: 100,
+	}));
+	try {
+		await session.prompt("Compare @mention.mp3", { audioAttachments: refs.slice(0, 4) });
+		const body = requests.at(-1) ?? "";
+		expect(body.match(/"type":"input_audio"/g)).toHaveLength(4);
+		const message = session.messages.findLast(m => m.role === "user");
+		expect(message?.role === "user" && message.audioAttachments?.[0]?.audio_url === small).toBe(true);
+		expect(prepare).toHaveBeenCalledTimes(5);
+		expect(Array.from(body.matchAll(/data:audio\/mpeg;base64,(.)/g), match => match[1])).toEqual([
+			"A",
+			"B",
+			"B",
+			"A",
+		]);
+	} finally {
+		await session.dispose();
+		authStorage.close();
+	}
+}, 20_000);
+
 test("new explicit audio evicts the oldest near-cap standalone recording on the wire without mutating history", async () => {
 	using tmp = TempDir.createSync("gjc-audio-evict-");
 	const cwd = tmp.path();
@@ -394,4 +435,4 @@ test("new explicit audio evicts the oldest near-cap standalone recording on the 
 		await session.dispose();
 		authStorage.close();
 	}
-});
+}, 20_000);
