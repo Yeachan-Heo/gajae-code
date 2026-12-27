@@ -202,6 +202,12 @@ function removeDispatchBlockers(blockers: string[]): string[] {
 	return blockers.filter(blocker => blocker !== DISPATCH_UNKNOWN_BLOCKER && blocker !== DISPATCH_TARGET_BLOCKER);
 }
 
+function isRecoveryBlocker(blocker: string): boolean {
+	return (
+		blocker === DISPATCH_TARGET_BLOCKER || blocker === DISPATCH_UNKNOWN_BLOCKER || blocker === PROMPT_FAILED_BLOCKER
+	);
+}
+
 function dispatchFenceReason(state: SessionState): string | null {
 	if (state.blockers.includes(DISPATCH_TARGET_BLOCKER)) return DISPATCH_TARGET_BLOCKER;
 	if (state.blockers.includes(DISPATCH_UNKNOWN_BLOCKER)) return DISPATCH_UNKNOWN_BLOCKER;
@@ -1022,7 +1028,7 @@ export class RuntimeOwner {
 			}
 			state.lifecycle = lifecycle;
 			if (lifecycle === "completed" || lifecycle === "retired") delete state.pendingDispatch;
-			if (blockers) state.blockers = blockers;
+			if (blockers) state.blockers = addBlockers(blockers, state.blockers.filter(isRecoveryBlocker));
 			state.schemaVersion = SESSION_SCHEMA_VERSION;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);

@@ -1005,6 +1005,34 @@ describe("durable harness dispatch reconciliation", () => {
 		expect(transport.reconcileCalls).toBeGreaterThanOrEqual(2);
 	});
 
+	it("preserves a failed prompt fence across an empty operate observation window", async () => {
+		const transport = new DurableHostTransport();
+		transport.terminalOutcomeBeforeAck = { kind: "failed", code: "prompt_failed", message: "provider failed" };
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const operated = (await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "failing work", maxIterations: 0 },
+		})) as Record<string, unknown>;
+		expect(operated.ok).toBe(false);
+		const state = await readSessionState(root, SID);
+		expect(state?.blockers).toContain("prompt-failed");
+
+		const submitted = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must stay fenced" },
+		})) as Record<string, unknown>;
+		expect(submitted.ok).toBe(false);
+		expect(submitted.evidence).toMatchObject({ reason: "prompt-failed" });
+		const finalized = (await callEndpoint(info.socketPath, {
+			verb: "finalize",
+			input: {},
+		})) as Record<string, unknown>;
+		expect(finalized.ok).toBe(false);
+		expect(finalized.evidence).toMatchObject({ reason: "prompt-failed" });
+	});
+
 	it("serializes an uncorrelated agent_end against a concurrent dispatch intent", async () => {
 		const transport = new DurableHostTransport();
 		const terminalWriteStarted = Promise.withResolvers<void>();
