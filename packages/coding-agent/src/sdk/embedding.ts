@@ -418,7 +418,8 @@ export function isEmbeddedAncestor(
  * the transcript to continue.
  */
 export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["session"], "sessionManager">): boolean {
-	return session.sessionManager.getAppendIdentityMismatch() !== undefined;
+	const { sessionManager } = session;
+	return sessionManager.getAppendIdentityMismatch() !== undefined && !sessionManager.hasUncertainTranscriptWrite();
 }
 
 /**
@@ -429,5 +430,5 @@ export function isEmbeddedAppendRefused(session: Pick<CreateAgentSessionResult["
 export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
-	return session.sessionManager.hasUncertainTranscriptWrite() && !isEmbeddedAppendRefused(session);
+	return session.sessionManager.hasUncertainTranscriptWrite();
 }

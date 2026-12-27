@@ -18839,9 +18839,12 @@ export class SessionManager {
 							capBytes: MANAGED_ARTIFACT_MAX_FILE_BYTES,
 						});
 					}
-					// Another writer changed the transcript under this rewrite: stop as every fence
-					// refusal does.
-					if (isPreWriteIdentityRefusal(err)) throw new ManagedAppendIdentityMismatchError(relativePath);
+					// Only a refusal from the replacement itself proves no publication.
+					// A mismatch during read-back below happens after the replacement.
+					if (isPreWriteIdentityRefusal(err)) {
+						if (write) write.handedOff = false;
+						throw new ManagedAppendIdentityMismatchError(relativePath);
+					}
 					throw err;
 				}
 				const descriptor = store.descriptorExpected(relativePath);
@@ -21819,32 +21822,31 @@ export class SessionManager {
 			const relativePath = path.basename(sessionFile);
 			const bytes = Buffer.from(`${records.map(record => JSON.stringify(record)).join("\n")}\n`, "utf8");
 			let receipt: ManagedAppendReceipt;
+			const expected = this.#managedPersistExpectedIdentity;
 			write.handedOff = true;
 			try {
-				if (this.#managedPersistExpectedIdentity) {
-					try {
-						receipt = store.appendExpectedIdentitySync(relativePath, bytes, this.#managedPersistExpectedIdentity);
-					} catch (err) {
-						let predecessorMissing = false;
-						try {
-							predecessorMissing = store.descriptorExpected(relativePath) === null;
-						} catch (descriptorError) {
-							// A transcript still changing under the read is present, not missing.
-							if (!isPreWriteIdentityRefusal(descriptorError)) throw descriptorError;
-						}
-						if (!isEnoent(err) && (!isPreWriteIdentityRefusal(err) || !predecessorMissing)) throw err;
-						// Appending only the new records would create a truncated transcript.
-						// Recreate the missing file from the complete resident entry set instead.
-						this.#managedPersistExpectedIdentity = undefined;
-						this.#rewriteFileSync();
-						return;
-					}
-				} else receipt = store.appendSync(relativePath, bytes);
+				receipt = expected
+					? store.appendExpectedIdentitySync(relativePath, bytes, expected)
+					: store.appendSync(relativePath, bytes);
 			} catch (err) {
-				// The one conversion for a managed append: a refusal before writing (another process
-				// changed the transcript) stops the writer as every fence refusal does. A failure after
-				// the write keeps the uncertain committed-append handling.
-				throw isPreWriteIdentityRefusal(err) ? new ManagedAppendIdentityMismatchError(relativePath) : err;
+				// Never reinterpret a post-write failure based on a later descriptor lookup.
+				const missing = expected && isEnoent(err);
+				if (!missing && !isPreWriteIdentityRefusal(err)) throw err;
+				write.handedOff = false;
+				if (!expected) throw new ManagedAppendIdentityMismatchError(relativePath);
+				let predecessorMissing = false;
+				try {
+					predecessorMissing = store.descriptorExpected(relativePath) === null;
+				} catch (descriptorError) {
+					// A transcript still changing under the read is present, not missing.
+					if (!isPreWriteIdentityRefusal(descriptorError)) throw descriptorError;
+				}
+				if (!predecessorMissing) throw new ManagedAppendIdentityMismatchError(relativePath);
+				// The refused append wrote nothing. A recovery rewrite can fail before
+				// publication or encounter a different writer after its own replacement.
+				this.#managedPersistExpectedIdentity = undefined;
+				this.#rewriteFileSync(write);
+				return;
 			}
 			this.#managedPersistExpectedIdentity = receipt.identity;
 			this.#publishSessionCommitMarkerSync(receipt.descriptor);

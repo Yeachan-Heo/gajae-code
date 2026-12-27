@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -131,7 +132,46 @@ test.each([
 	}
 });
 
-test("keeps an unconfirmed queued replacement uncertain across subsequent flushes", async () => {
+test("a refused append followed by failed recovery preparation never reaches replacement", async () => {
+	const { cwd, destination } = await store();
+	const sessionManager = SessionManager.create(cwd, destination);
+	sessionManager.appendMessage(user("first"));
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	const file = sessionManager.getSessionFile()!;
+	const artifacts = sessionManager.getArtifactManager()!;
+	await fs.unlink(file);
+	const failure = new Error("recovery relocation failed");
+	const prototype = ManagedSessionDescendantStore.prototype;
+	const append = prototype.appendExpectedIdentitySync;
+	let unregister: (() => void) | undefined;
+	const spy = vi.spyOn(prototype, "appendExpectedIdentitySync").mockImplementationOnce(function (
+		this: ManagedSessionDescendantStore,
+		...args
+	) {
+		unregister = sessionManager.registerManagedTranscriptRelocationResolver(() => {
+			if (unregister) throw failure;
+			return artifacts;
+		});
+		return append.apply(this, args);
+	});
+	const replace = vi.spyOn(prototype, "replaceSync");
+	try {
+		expect(() => sessionManager.appendMessage(user("not published"))).toThrow(failure.message);
+		expect(replace).not.toHaveBeenCalled();
+		expect(await Bun.file(file).exists()).toBe(false);
+		await expect(sessionManager.flush()).rejects.toBe(failure);
+		expect(isEmbeddedAppendRefused({ sessionManager })).toBe(false);
+		expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(false);
+	} finally {
+		spy.mockRestore();
+		replace.mockRestore();
+		unregister?.();
+		await expect(sessionManager.close()).rejects.toBe(failure);
+	}
+});
+
+test.each(["confirmation failure", "peer append"])("keeps a queued replacement uncertain after %s", async cause => {
 	const { cwd, destination } = await store();
 	const sessionManager = SessionManager.create(cwd, destination);
 	sessionManager.appendMessage(user("first"));
@@ -145,16 +185,27 @@ test("keeps an unconfirmed queued replacement uncertain across subsequent flushe
 		...args
 	) {
 		replace.apply(this, args);
-		throw failure;
+		if (cause === "confirmation failure") throw failure;
+		fsSync.appendFileSync(
+			sessionManager.getSessionFile()!,
+			`${JSON.stringify({ type: "custom", id: "foreign", parentId: null, timestamp: "0", customType: "peer" })}\n`,
+		);
 	});
 	try {
-		await expect(sessionManager.rewriteEntries()).rejects.toBe(failure);
-		await expect(sessionManager.flush()).rejects.toBe(failure);
+		const message = cause === "confirmation failure" ? failure.message : "managed_append_identity_mismatch";
+		await expect(sessionManager.rewriteEntries()).rejects.toThrow(message);
+		expect(isEmbeddedAppendRefused({ sessionManager })).toBe(false);
+		expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
+		await expect(sessionManager.flush()).rejects.toThrow(message);
+		expect(isEmbeddedAppendRefused({ sessionManager })).toBe(false);
 		expect(isEmbeddedWriteUncertain({ sessionManager })).toBe(true);
 		expect(spy).toHaveBeenCalledTimes(1);
+		if (cause === "peer append")
+			expect(await Bun.file(sessionManager.getSessionFile()!).text()).toContain('"id":"foreign"');
+		else expect(sessionManager.getLatchedPersistenceFailure()).toBe(failure);
 	} finally {
 		spy.mockRestore();
-		await expect(sessionManager.close()).rejects.toBe(failure);
+		await expect(sessionManager.close()).rejects.toBe(sessionManager.getLatchedPersistenceFailure());
 	}
 });
 
