@@ -652,6 +652,31 @@ describe("owner frame -> observability", () => {
 		expect(result).toMatchObject({ ok: false });
 	});
 
+	for (const failed of [false, true]) {
+		it(`preserves the first ${failed ? "failure" : "completion"} after validation starts`, async () => {
+			const transport = new FrameTransport();
+			transport.waitForAgentStart = async () => ({ cursor: 1 });
+			owner = new RuntimeOwner({ root, sessionId: SID, transport });
+			const { socketPath } = await owner.start();
+			expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "run" } })).toMatchObject({
+				ok: true,
+			});
+			expect(await callEndpoint(socketPath, { verb: "validate", input: {} })).toMatchObject({
+				state: { lifecycle: "validating" },
+			});
+			transport.emit({ type: "agent_end", commandId: "c", ...(failed ? { outcome: { kind: "failed" } } : {}) });
+			await callEndpoint(socketPath, { verb: "observe", input: {} });
+			const stored = await readSessionState(root, SID);
+			if (failed) expect(stored?.blockers).toContain("prompt-terminal-failed");
+			else expect(stored?.lifecycle).toBe("finalizing");
+			const ends = (await readEvents(root, SID, 0)).filter(
+				e => e.kind === (failed ? "rpc_agent_failed" : "rpc_agent_completed"),
+			);
+			expect(ends).toHaveLength(1);
+			if (!failed) expect(stored?.completionEventId).toBe(ends[0]?.eventId);
+		});
+	}
+
 	it("drains a queued prompt failure before writing receipts", async () => {
 		await bindTurn("c");
 		const transport = new FrameTransport();

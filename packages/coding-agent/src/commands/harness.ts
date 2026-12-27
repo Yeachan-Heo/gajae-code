@@ -288,6 +288,7 @@ function pushUnique(out: string[], value: unknown): void {
 function isCurrentCompletion(state: SessionState, event: EventEnvelope): boolean {
 	if (!state.promptCommandId) return event.kind === "rpc_agent_completed" || event.evidence?.signal === "completed";
 	return (
+		(state.lifecycle === "finalizing" || state.lifecycle === "completed") &&
 		event.kind === "rpc_agent_completed" &&
 		event.eventId === state.completionEventId &&
 		event.evidence?.commandId === state.promptCommandId

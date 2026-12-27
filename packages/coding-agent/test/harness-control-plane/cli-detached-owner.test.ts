@@ -5,7 +5,13 @@ import * as path from "node:path";
 import { type PlanRequest, planTmuxOwnerIsolationSync } from "../../src/gjc-runtime/tmux-owner-isolation";
 import { resolveOwner } from "../../src/harness-control-plane/owner";
 import { acquireLease } from "../../src/harness-control-plane/session-lease";
-import { readEvents, readSessionState, sessionPaths, writeSessionState } from "../../src/harness-control-plane/storage";
+import {
+	appendEvent,
+	readEvents,
+	readSessionState,
+	sessionPaths,
+	writeSessionState,
+} from "../../src/harness-control-plane/storage";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 import { createHarnessCliEnvWithFixtureBroker, type HarnessCliBrokerFixture } from "./cli-workspace-env";
 
@@ -448,6 +454,43 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		},
 		60_000,
 	);
+	it("restores submit after observing an owner death before the first prompt", async () => {
+		gitInit(workspace);
+		const started = await runHarness([
+			"start",
+			"--input",
+			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+		]);
+		expect(started.code).toBe(0);
+		const { lease } = await acquireLease(root, SID, {
+			ownerId: "owner-dead",
+			pid: 2_147_483_646,
+			endpoint: { kind: "unix-socket", path: path.join(root, "dead.sock") },
+			eventsPath: sessionPaths(root, SID).events,
+			ttlMs: 30_000,
+		});
+		await appendEvent(root, SID, {
+			eventId: "owner-started",
+			cursor: 1,
+			createdAt: new Date().toISOString(),
+			severity: "info",
+			kind: "owner_started",
+			state: { sessionId: SID, lifecycle: "started", harness: "gajae-code", ownerLive: true, blockers: [] },
+			evidence: {},
+			nextAllowedActions: [],
+			writer: { ownerId: lease.ownerId, leaseEpoch: lease.leaseEpoch },
+		});
+		await runHarness(["observe", "--session", SID]);
+		expect((await readSessionState(root, SID))?.blockers).toContain("owner-died-before-first-prompt");
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.code).toBe(0);
+		expect(recovered.json?.state).toMatchObject({ lifecycle: "observing", blockers: [] });
+		completeBeforeAck = true;
+		const submit = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "go" })]);
+		expect(submit.json?.evidence).toMatchObject({ accepted: true });
+		expect(controlRequests).toBe(1);
+	}, 60_000);
+
 	for (const outcome of ["failed", "completed"]) {
 		it(`recover preserves a replayed ${outcome} prompt when restoring a dead owner`, async () => {
 			gitInit(workspace);

@@ -27,7 +27,7 @@ import {
 	ValidationObservationUncertainError,
 	type ValidationRun,
 } from "./finalize";
-import { isOwnerLivenessBlocker } from "./lifecycle-reconciliation";
+import { isOwnerLivenessBlocker, OWNER_STARTUP_BLOCKER } from "./lifecycle-reconciliation";
 import { type OperateResult, operate } from "./operate";
 import { preserveDirtyWorktree } from "./preserve";
 import { RECEIPT_SPOOL_DIR_ENV, withReceiptSpoolDir } from "./receipt-spool";
@@ -158,7 +158,7 @@ const FAILED_PROMPT = "prompt-terminal-failed";
 
 function pendingCommand(state: SessionState): string | undefined {
 	if (state.completionEventId || state.blockers.includes(FAILED_PROMPT)) return undefined;
-	if (state.lifecycle !== "observing" && state.lifecycle !== "submitted") return undefined;
+	if (isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return undefined;
 	return state.promptCommandId ?? undefined;
 }
 
@@ -321,7 +321,9 @@ export class RuntimeOwner {
 			state.handle.ownerHandle.endpoint = this.#socketPath;
 			state.handle.ownerHandle.heartbeatAt = lease.heartbeatAt;
 			state.handle.viewportHandle.tmuxSessionName = restore.tmuxSessionName;
-			state.blockers = state.blockers.filter(blocker => !isOwnerLivenessBlocker(blocker));
+			state.blockers = state.blockers.filter(
+				blocker => !isOwnerLivenessBlocker(blocker) && blocker !== OWNER_STARTUP_BLOCKER,
+			);
 			if (state.lifecycle === "started" || (state.lifecycle === "blocked" && !state.blockers.length))
 				state.lifecycle = state.promptStartPending ? "submitted" : "observing";
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
@@ -699,8 +701,9 @@ export class RuntimeOwner {
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
+			// Validation can start either side of agent_end. Keep its consumption
+			// marker until the next ACK so replay cannot settle the same turn twice.
 			state.lifecycle = lifecycle;
-			if (lifecycle !== "finalizing") delete state.completionEventId;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
@@ -848,7 +851,11 @@ export class RuntimeOwner {
 		// Sticky completion is useful to observers, but cannot authorize a new turn.
 		const observedSignals = this.#aggregateSignals(recent)
 			.filter(
-				signal => signal !== "completed" || (!forOperate && !!state.promptCommandId && !!state.completionEventId),
+				signal =>
+					signal !== "completed" ||
+					(!forOperate &&
+						(state.lifecycle === "finalizing" || state.lifecycle === "completed") &&
+						hasCommandCompletion(state, recent)),
 			)
 			.slice(0, 7);
 		observedSignals.push(streaming ? "streaming" : "idle");
