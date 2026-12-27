@@ -5467,6 +5467,11 @@ export class TelegramNotificationDaemon {
 				this.#runWithNotificationFrameWork(control, work),
 			callPublicationBotApiClassified: (publicationId: string | undefined, method: string, body: unknown) =>
 				this.#callPublicationBotApiClassified(publicationId, method, body),
+			deliverFrame: (
+				subscription: NotificationSubscription,
+				frame: SessionRouterFrame,
+				control?: NotificationFrameWorkControl,
+			) => this.#onRouterFrame(subscription, frame, control),
 		};
 	}
 
@@ -9668,11 +9673,9 @@ export class TelegramNotificationDaemon {
 	 */
 	private flushChain: Promise<void> = Promise.resolve();
 	private flushPool(): Promise<void> {
-		return this.#withProviderWait(() => {
-			const next = this.flushChain.then(() => this.flushPoolInner());
-			this.flushChain = next.catch(() => {});
-			return next;
-		});
+		const next = this.flushChain.then(() => this.flushPoolInner());
+		this.flushChain = next.catch(() => {});
+		return next;
 	}
 
 	/** Drain the shared rate-limit pool and deliver each granted send to its topic. */
