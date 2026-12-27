@@ -2304,7 +2304,7 @@ export class SelectorController {
 									chainState?.origin ?? "profile-activation",
 									chainState?.identity ?? this.ctx.session.getActiveModelProfile?.(),
 									chainState?.explicitHead ?? true,
-									chainState?.preserveGlobalProfile,
+									...(chainState?.preserveGlobalProfile ? [true as const] : []),
 								);
 							}
 						}

@@ -28514,6 +28514,8 @@ export class AgentSession {
 			get: <P extends SettingPath>(settingPath: P) => candidate.get(settingPath),
 			getGlobal: <P extends SettingPath>(settingPath: P) => candidate.getGlobal(settingPath),
 			getOverride: <P extends SettingPath>(settingPath: P) => this.settings.getOverride(settingPath),
+			getOverrideRevision: (settingPath: SettingPath) => this.settings.getOverrideRevision(settingPath),
+			getOverrideEntryRevisions: (settingPath: SettingPath) => this.settings.getOverrideEntryRevisions(settingPath),
 			getStorage: () => this.settings.getStorage(),
 		};
 	}
