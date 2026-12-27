@@ -3113,6 +3113,39 @@ describe("createAgentSession deferred model pattern resolution", () => {
 				}
 			});
 
+		test("a catalog row excluded by the current listing allows its saved successor", async () => {
+			const provider = "fixture-commit";
+			const successor = "successor-model";
+			await seedProviders({ [provider]: NEW });
+			let ids = [commitModel, successor];
+			using _hook = hookFetch(() => Response.json({ data: ids.map(id => ({ id })) }));
+			await modelRegistry.refreshProvider(provider, "online", commitScope);
+			const { session } = await createAgentSession({
+				...sharedRegistrySessionOptions(commitSession(`${provider}/${commitModel}`, `${provider}/${successor}`)),
+				extensions: [
+					async () => {
+						await queueCommit({ [provider]: NEW });
+						ids = [successor];
+						await modelRegistry.refreshProvider(provider, "online", commitScope);
+						// The stale row survives the commit; only the fresh listing excludes it.
+						expect(modelRegistry.find(provider, commitModel, commitScope)).toBeDefined();
+						expect(
+							await modelRegistry.isModelExcludedByCurrentEndpoint(
+								modelRegistry.find(provider, commitModel, commitScope)!,
+								commitScope,
+							),
+						).toBe(true);
+					},
+				],
+			});
+			try {
+				expect(session.model).toMatchObject({ provider, id: successor });
+				expect(session.model?.baseUrl).toContain(NEW);
+			} finally {
+				await session.dispose();
+			}
+		});
+
 		for (const result of [
 			"restored",
 			"503",
