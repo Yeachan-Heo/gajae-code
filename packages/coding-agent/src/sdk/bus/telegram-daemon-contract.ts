@@ -336,7 +336,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 253 keeps Telegram notification subscriptions attached across slow
  * frames and lets an idle host re-attach without displacing a live attachment.
  */
-export const DAEMON_GENERATION = 253;
+export const DAEMON_GENERATION = 254;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
