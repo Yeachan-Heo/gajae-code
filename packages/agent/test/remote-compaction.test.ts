@@ -564,6 +564,56 @@ describe("Codex inline remote compaction", () => {
 		expect(input.filter(item => item.type === "compaction_trigger")).toHaveLength(1);
 	});
 
+	test("keeps Astra video previews in live turns but out of the compaction request and checkpoint", async () => {
+		const model = codexParityModel("gpt-6.3-astra");
+		const preview = "data:image/jpeg;base64,YQ==";
+		const context = parityContext();
+		context.tools?.push({
+			name: "video_read",
+			description: "Inspect video",
+			parameters: { type: "object", properties: {} },
+		});
+		context.messages = [
+			{
+				role: "user",
+				content: "Inspect the clip",
+				timestamp: 1,
+				videoReferences: [
+					{
+						type: "video",
+						videoId: "clip",
+						mimeType: "video/mp4",
+						sourcePath: "/private/clip.mp4",
+						codexPreview: {
+							durationSeconds: 1,
+							width: 64,
+							height: 48,
+							frames: [{ timestamp_seconds: 0, image_url: preview }],
+						},
+					},
+				],
+			},
+		];
+		const live = await captureCodexNormalTurnBody(model, context, undefined, "video-session");
+		expect(JSON.stringify(live.input)).toContain(preview);
+
+		let request: Record<string, unknown> | undefined;
+		using _hook = hookFetch(async (_input, init) => {
+			request = JSON.parse(String(init?.body));
+			return codexCompactionStream(CODEX_COMPACTION_EVENTS);
+		});
+		const result = await requestOpenAiRemoteCompaction(model, "test-key", [], "ignored", undefined, {
+			providerContext: context,
+			sessionId: "video-session",
+		});
+		for (const history of [result.replacementHistory, request?.input]) {
+			const serialized = JSON.stringify(history);
+			expect(serialized).toContain("Inspect the clip");
+			expect(serialized).not.toMatch(/input_image|data:image|private\/clip\.mp4/);
+		}
+		expect(request?.tools).toEqual([expect.objectContaining({ name: "live_tool" })]);
+	});
+
 	test("serializes a live provider context with the live system prompt and tools", async () => {
 		let body: Record<string, unknown> | undefined;
 		using _hook = hookFetch(async (_input, init) => {
