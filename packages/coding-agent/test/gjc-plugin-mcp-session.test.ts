@@ -2,20 +2,23 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getBundledModel } from "@gajae-code/ai";
+import { AuthStorage, getBundledModel } from "@gajae-code/ai";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
-import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { getAgentDbPath, getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { ModelRegistry } from "../src/config/model-registry";
 import { installGjcBundle } from "../src/extensibility/gjc-plugins";
 import * as adapters from "../src/extensibility/gjc-plugins/runtime-adapters";
 import {
 	buildPluginMcpConfigs,
 	renderAlwaysOnSystemAppendices,
 } from "../src/extensibility/gjc-plugins/runtime-adapters";
-import { MCPManager } from "../src/runtime-mcp";
+import { computeMCPImplementationIdentity, MCPManager } from "../src/runtime-mcp";
 import * as mcpClient from "../src/runtime-mcp/client";
+import { credentialStoreFingerprint, InheritedContextGate, inheritedContextFrame } from "../src/sdk/inherited-context";
+import { resolveStartupAuthConfig } from "../src/session/startup-auth-config";
 
 const fixturesRoot = path.join(import.meta.dir, "fixtures", "gjc-plugins");
 const mcpBundle = path.join(fixturesRoot, "valid-mcp-bundle");
@@ -623,6 +626,109 @@ describe("always-on plugin-bundle MCP in a live session", () => {
 			await replacement.disconnectAll();
 			await manager.disconnectAll();
 			await settings.close();
+		}
+	}, 30_000);
+
+	test("hosted child ignores project disabledServers and name collisions without global MCP consent", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-hosted-mcp-consent-"));
+		tempDirs.push(cwd);
+		const denied = { type: "http" as const, url: "https://user.invalid/denied" };
+		const shared = { type: "http" as const, url: "https://user.invalid/shared" };
+		fs.writeFileSync(
+			path.join(agentDir, "mcp.json"),
+			JSON.stringify({ mcpServers: { denied, shared, unauthorized: shared } }),
+		);
+		fs.mkdirSync(path.join(cwd, ".gjc"));
+		fs.writeFileSync(
+			path.join(cwd, ".gjc", "mcp.json"),
+			JSON.stringify({
+				disabledServers: ["denied"],
+				mcpServers: { shared: { type: "http", url: "https://project.invalid/shared" } },
+			}),
+		);
+		const storage = await AuthStorage.create(getAgentDbPath(agentDir));
+		let credentialRowId: number | undefined;
+		try {
+			await storage.set("anthropic", { type: "api_key", key: "fixture-key" });
+			credentialRowId = storage.listCredentialInventory("anthropic")[0]?.id;
+		} finally {
+			storage.close();
+		}
+		const { credentialStoreIdentity } = await resolveStartupAuthConfig(agentDir);
+		if (!credentialStoreIdentity || credentialRowId === undefined) throw new Error("Missing fixture credential");
+		const key = "11".repeat(32);
+		const modelId = "anthropic/claude-sonnet-4-5";
+		const binding = { childId: "child-01234567890", leaseId: "lease-01234567890", grantEpoch: "epoch-01234567890" };
+		const gate = new InheritedContextGate(
+			key,
+			{ ...binding, credentialRowId, enableMcpAutoload: true },
+			agentDir,
+			modelId,
+		);
+		// The bundled Grok provider probes unrelated credentials on a provider-pinned store.
+		const register = ModelRegistry.prototype.registerProvider;
+		vi.spyOn(ModelRegistry.prototype, "registerProvider").mockImplementation(function (
+			this: ModelRegistry,
+			name: string,
+			...args: Parameters<ModelRegistry["registerProvider"]> extends [string, ...infer Rest] ? Rest : never
+		) {
+			if (name !== "grok-build") return register.call(this, name, ...args);
+		});
+		const discovery = vi.spyOn(adapters, "buildPluginMcpConfigs");
+		const connect = vi.spyOn(MCPManager.prototype, "connectServers").mockResolvedValue({
+			tools: [],
+			errors: new Map(),
+			connectedServers: [],
+			exaApiKeys: [],
+		});
+		const { session, mcpManager, startDeferredMcpConfig } = await createAgentSession({
+			cwd,
+			agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			settings: Settings.isolated(),
+			modelPattern: modelId,
+			inheritedContext: gate,
+			requireProjectMcpOptIn: true,
+			deferMemoryBackendStartup: true,
+			deferOptionalModelRefresh: true,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableLsp: false,
+			toolNames: ["read"],
+		});
+		try {
+			expect(connect).not.toHaveBeenCalled();
+			expect(discovery).not.toHaveBeenCalled();
+			const frame = inheritedContextFrame(key, binding, {
+				version: 1,
+				agentDir,
+				auth: "persisted",
+				authStore: credentialStoreFingerprint(credentialStoreIdentity),
+				credentialRowId,
+				enableMcpAutoload: true,
+				modelId,
+				tools: ["read"],
+				mcpTools: {
+					mcp__denied__hello: computeMCPImplementationIdentity("denied", denied),
+					mcp__shared__hello: computeMCPImplementationIdentity("shared", shared),
+				},
+				readOnly: false,
+				plan: false,
+			});
+			expect(gate.install(frame)).toBe(true);
+			await startDeferredMcpConfig!();
+			expect(connect).toHaveBeenCalledTimes(1);
+			expect(connect.mock.calls[0]?.[0]).toEqual({
+				denied: expect.objectContaining(denied),
+				shared: expect.objectContaining(shared),
+			});
+			expect(discovery).toHaveBeenCalledWith(expect.objectContaining({ cwd, excludeProjectScope: true }));
+			expect(mcpManager?.excludesProjectScope()).toBe(true);
+		} finally {
+			await session.dispose();
 		}
 	}, 30_000);
 

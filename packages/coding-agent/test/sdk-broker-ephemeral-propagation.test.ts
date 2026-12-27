@@ -149,6 +149,45 @@ describe("Broker ephemeral session propagation and filtering", () => {
 			}
 		});
 
+		it("forwards only restrictive project policy values explicitly to parent-backed hosted children", () => {
+			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
+			const mcp = "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN";
+			const plugins = "GJC_DISABLE_PROJECT_PLUGINS";
+			const secret = "GJC_TEST_HOSTED_SECRET";
+			const previous = new Map([mcp, plugins, secret].map(name => [name, process.env[name]]));
+			try {
+				process.env[secret] = "1";
+				for (const [consent, disable] of [
+					["1", "1"],
+					["1", "0"],
+					["true", "1"],
+					["0", "01"],
+				] as const) {
+					process.env[mcp] = consent;
+					process.env[plugins] = disable;
+					const launch = prepareSpawnChildHostLaunch(broker, {
+						cwd: tmpDir,
+						inheritedContext: {
+							leaseId: "lease-01234567890ab",
+							grantEpoch: "epoch-01234567890ab",
+							credentialRowId: 3,
+							enableMcpAutoload: true,
+						},
+					});
+					for (const name of [mcp, plugins, secret]) expect(launch.inheritedEnv).not.toHaveProperty(name);
+					expect(launch.env[mcp]).toBe(consent === "1" ? "1" : undefined);
+					expect(launch.env[plugins]).toBe(disable === "1" ? "1" : undefined);
+					expect(launch.env).not.toHaveProperty(secret);
+					expect(launch.env).toMatchObject({ GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" });
+				}
+			} finally {
+				for (const [name, value] of previous) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		});
+
 		it("preserves COMSPEC for parent-backed hosted children while filtering secrets", async () => {
 			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
 			const previousComspec = process.env.COMSPEC;

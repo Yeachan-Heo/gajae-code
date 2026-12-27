@@ -2006,8 +2006,17 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
-			// The Broker's ambient opt-ins cannot authorize delivery for a parent-backed child.
-			...(input.inheritedContext ? { GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" } : {}),
+			// Forward only restrictions from the filtered broker environment, never ambient opt-ins.
+			...(input.inheritedContext
+				? {
+						GJC_NOTIFY: "off",
+						GJC_NOTIFICATIONS: "0",
+						...(inherited.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN === "1"
+							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
+							: {}),
+						...(inherited.GJC_DISABLE_PROJECT_PLUGINS === "1" ? { GJC_DISABLE_PROJECT_PLUGINS: "1" } : {}),
+					}
+				: {}),
 			GJC_AGENT_DIR: broker.settings.agentDir,
 			GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 			GJC_SESSION_ID: childId,

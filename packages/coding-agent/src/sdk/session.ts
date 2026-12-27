@@ -4721,10 +4721,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return result;
 		};
+		// Deferred discovery and the manager enforcing it must use the same consent snapshot.
+		const confinedMcp = sessionManager.isFilesystemConfined();
+		const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 		const discoverHostedChildMcp = async (gate: InheritedContextGate) => {
 			const identities = gate.authorizedMcpToolIdentities();
 			if (!identities) throw new Error("Inherited MCP authority is not installed.");
-			const projectMcp = nativeProjectMcpAutoload(settings, sessionManager.isFilesystemConfined());
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (enableMcpAutoload) {
@@ -4732,6 +4734,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const loaded = await loadAllMCPConfigs(cwd, {
 						agentDir,
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
+						confined: confinedMcp,
 						autoloadOnly: true,
 						nativeOnly: true,
 						settings,
@@ -4752,7 +4756,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			let pluginConfigs: Record<string, MCPServerConfig> = {};
 			let pluginMcpProvenance: ReadonlyMap<string, GjcPluginMcpServerProvenance> = new Map();
 			try {
-				const pluginResult = await buildPluginMcpConfigs({ cwd });
+				const pluginResult = loadInstalledPlugins
+					? await buildPluginMcpConfigs({
+							cwd,
+							includeProject: includeProjectPlugins,
+							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+						})
+					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				pluginConfigs = pluginResult.configs;
 				pluginMcpProvenance = pluginResult.serverProvenance;
 				for (const q of pluginResult.quarantine) {
@@ -4785,7 +4795,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				...Object.fromEntries(
 					Object.keys(pluginConfigs).map(name => [
 						name,
-						{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+						{
+							provider: "gjc-plugins",
+							providerName: "GJC plugin bundle",
+							level: projectMcp.excludeProjectScope ? "user" : "project",
+						},
 					]),
 				),
 			} as Record<string, SourceMeta>;
@@ -4862,6 +4876,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// signed inherited context installs the parent-authorized identities.
 			const owned = new MCPManager(cwd, null, {
 				sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
+				allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+				enableProjectConfig: projectMcp.enableProjectConfig,
+				excludeProjectScope: projectMcp.excludeProjectScope,
+				confined: confinedMcp,
 			});
 			owned.setAuthStorage(authStorage);
 			const cleanupOwned = registerOwnedMcpManagerCleanup(owned);
@@ -4888,8 +4906,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const confinedMcp = sessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (enableMcpAutoload) {
