@@ -147,6 +147,16 @@ export class GoalModeController {
 		return this.#completedExit;
 	}
 
+	#canSubmitContinuation(scheduleId: number): boolean {
+		if (scheduleId !== this.#continuationScheduleId) return false;
+		if (this.#goalStopConfirmationPending) return false;
+		if (this.ctx.session.isAwaitingJobs) return false;
+		if (this.ctx.planModeActive || !this.ctx.inputCallback || !this.#enabled || this.#paused) return false;
+		if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return false;
+		const state = this.ctx.session.getGoalModeState();
+		return Boolean(state?.enabled && state.goal.status === "active");
+	}
+
 	async scheduleContinuation(): Promise<void> {
 		this.cancelContinuation();
 		const scheduleId = this.#continuationScheduleId;
@@ -166,21 +176,25 @@ export class GoalModeController {
 		this.#continuationTimer = setTimeout(() => {
 			this.#continuationTimer = undefined;
 			void (async () => {
-				if (scheduleId !== this.#continuationScheduleId) return;
-				if (this.#goalStopConfirmationPending) return;
-				if (this.ctx.session.isAwaitingJobs) return;
-				if (!this.ctx.inputCallback || !this.#enabled || this.#paused) return;
-				if (this.ctx.hasPendingSubmission || this.ctx.editorText.trim() || this.ctx.hasPendingImages) return;
+				if (!this.#canSubmitContinuation(scheduleId)) return;
 				if (this.ctx.session.isStreaming || this.ctx.session.isCompacting) {
 					void this.scheduleContinuation();
 					return;
 				}
-				const latestState = this.ctx.session.getGoalModeState();
-				if (!latestState?.enabled || latestState.goal.status !== "active") return;
-				if (!(await this.ctx.session.goalRuntime.buildContinuationPromptIfAllowed())) return;
-				if (scheduleId !== this.#continuationScheduleId) return;
+				const prompt = await this.ctx.session.goalRuntime.buildContinuationPromptIfAllowed();
+				if (!prompt) return;
+				// Composer state, admission, or session state can change while the
+				// continuation prompt checks filesystem gates. Revalidate immediately
+				// before handing the prompt to the interactive submission path.
+				if (!this.#canSubmitContinuation(scheduleId)) return;
+				if (this.ctx.session.isStreaming || this.ctx.session.isCompacting) {
+					void this.scheduleContinuation();
+					return;
+				}
+				const inputCallback = this.ctx.inputCallback;
+				if (!inputCallback) return;
 				this.#continuationTurnInFlight = true;
-				this.ctx.inputCallback?.(
+				inputCallback(
 					this.ctx.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
 				);
 			})();

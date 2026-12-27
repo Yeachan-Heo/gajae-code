@@ -195,6 +195,96 @@ describe("GoalModeController", () => {
 		expect(controller.enabled).toBe(false);
 	});
 
+	test("rechecks composer guards after awaiting continuation admission", async () => {
+		for (const guard of ["editorText", "hasPendingImages", "hasPendingSubmission"] as const) {
+			const composer = { editorText: "", hasPendingImages: false, hasPendingSubmission: false };
+			const promptEntered = Promise.withResolvers<void>();
+			const promptRelease = Promise.withResolvers<string | undefined>();
+			let promptCalls = 0;
+			let started = 0;
+			const state: GoalModeState = {
+				enabled: true,
+				mode: "active",
+				goal: {
+					id: "goal",
+					objective: "Finish",
+					status: "active",
+					tokensUsed: 0,
+					timeUsedSeconds: 0,
+					createdAt: 1,
+					updatedAt: 1,
+				},
+			};
+			const session = {
+				settings: {
+					get: (key: string) => (key === "goal.continuationModes" ? ["interactive"] : undefined),
+				},
+				isAwaitingJobs: false,
+				isStreaming: false,
+				isCompacting: false,
+				getGoalModeState: () => state,
+				goalRuntime: {
+					buildContinuationPromptIfAllowed: () => {
+						promptCalls++;
+						if (promptCalls === 1) return Promise.resolve("Continue");
+						promptEntered.resolve();
+						return promptRelease.promise;
+					},
+				},
+			} as unknown as AgentSession;
+			const controller = new GoalModeController({
+				session,
+				sessionManager: {} as SessionManager,
+				modeGate: new ModeGate(),
+				planModeActive: false,
+				get inputCallback() {
+					return () => {
+						started++;
+					};
+				},
+				get hasPendingSubmission() {
+					return composer.hasPendingSubmission;
+				},
+				get hasPendingImages() {
+					return composer.hasPendingImages;
+				},
+				get editorText() {
+					return composer.editorText;
+				},
+				startPendingSubmission: input => ({ ...input, cancelled: false, started: true }),
+				showStatus: () => {},
+				showWarning: () => {},
+				showError: () => {},
+				showHookConfirm: async () => true,
+				showHookSelector: async () => undefined,
+				showHookEditor: async () => undefined,
+				updateGoalModeStatus: () => {},
+			});
+			controller.setEnabledForCompatibility(true);
+			const schedule = spyOn(globalThis, "setTimeout");
+			try {
+				await controller.scheduleContinuation();
+				expect(promptCalls, guard).toBe(1);
+				expect(schedule, guard).toHaveBeenCalledTimes(1);
+				const timerCallback = schedule.mock.calls[0]?.[0] as unknown as (() => void) | undefined;
+				expect(typeof timerCallback, guard).toBe("function");
+				timerCallback?.();
+				await promptEntered.promise;
+				if (guard === "editorText") composer.editorText = "draft";
+				else if (guard === "hasPendingImages") composer.hasPendingImages = true;
+				else composer.hasPendingSubmission = true;
+				promptRelease.resolve("Continue");
+				await Promise.resolve();
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(started, guard).toBe(0);
+			} finally {
+				schedule.mockRestore();
+				controller.cancelContinuation();
+			}
+		}
+	});
+
 	function restoreGoal(id: string, objective: string): Goal {
 		return {
 			id,
