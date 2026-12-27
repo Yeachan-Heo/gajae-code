@@ -952,7 +952,10 @@ function hasTrustedHostSessionStorageModuleRejection(
 	return false;
 }
 
-function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
+function hostSessionStorageModuleLaunchState(
+	environment: NodeJS.ProcessEnv,
+	sourceEnvironment?: NodeJS.ProcessEnv,
+): {
 	specifier?: string;
 	rejected: boolean;
 } {
@@ -979,7 +982,13 @@ function hostSessionStorageModuleLaunchState(environment: NodeJS.ProcessEnv): {
 		const value = environment[name];
 		if (value) candidates.push({ name, value });
 	}
-	if (candidates.length === 0) return { rejected: false };
+	if (candidates.length === 0) {
+		// The inherited-environment filter drops a module it cannot prove operator-supplied. With
+		// incomplete dotenv provenance the removal may hide an operator value, and an unset module
+		// would let session.create fall back to file storage: fail closed.
+		if (sourceEnvironment !== undefined && hasConfiguredHostSessionStorageModule(sourceEnvironment)) getSnapshots();
+		return { rejected: false };
+	}
 	const trustedValues = new Set<string>();
 	for (const candidate of candidates) {
 		let trustedValue: string | undefined;
@@ -1688,7 +1697,7 @@ function brokerSpawnLaunch(
 			? { specifier: verifiedHostSessionStorageModule, rejected: false }
 			: override === undefined && defaultBrokerLaunchEnvironment?.hostStorageModuleRejected
 				? { rejected: true }
-				: hostSessionStorageModuleLaunchState(environment);
+				: hostSessionStorageModuleLaunchState(environment, override === undefined ? command.env : undefined);
 	for (const name of Object.keys(environment)) {
 		const normalizedName = name.toUpperCase();
 		if (

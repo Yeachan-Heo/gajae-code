@@ -554,3 +554,21 @@ test("an incomplete launch capture never verifies filtering and fails closed", (
 		}),
 	).toEqual({ PATH: "/usr/bin" });
 });
+
+test("an operator host storage module is not treated as unset when dotenv provenance is incomplete", async () => {
+	if (process.platform === "win32") return;
+	const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "broker-host-storage-incomplete-"));
+	const previousCwd = process.cwd();
+	try {
+		// A directory named .env cannot be parsed, so the project dotenv snapshot is incomplete.
+		await fs.mkdir(path.join(cwd, ".env"));
+		process.chdir(cwd);
+		const env = { PATH: "/usr/bin", GJC_SESSION_STORAGE_MODULE: "/operator/store.ts" };
+		expect(() => brokerSpawnEnvironmentForTest({ ...command, env })).toThrow(/provenance is incomplete/);
+		// With no configured module the incomplete snapshot is irrelevant to storage selection.
+		expect(() => brokerSpawnEnvironmentForTest({ ...command, env: { PATH: "/usr/bin" } })).not.toThrow();
+	} finally {
+		process.chdir(previousCwd);
+		await fs.rm(cwd, { recursive: true, force: true });
+	}
+});

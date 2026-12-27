@@ -666,6 +666,20 @@ describe("broker session.resume with a host-supplied session store", () => {
 		).toMatchObject({ ok: false });
 	});
 
+	it("refuses an oversized host-store transcript before snapshotting it", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "oversize");
+		// Sparse: grows the stored file past the transcript cap without writing the bytes.
+		await fs.truncate(
+			path.join(vault, path.relative(path.join(agentDir, "sessions"), sessionPath)),
+			128 * 1024 * 1024 + 1,
+		);
+		expect(await broker.handleRequest("session.resume", { cwd: root, sessionId, sessionPath }, "big")).toMatchObject({
+			ok: false,
+			error: { code: "not_found" },
+		});
+	});
+
 	it("fails closed when the configured store cannot load", async () => {
 		const { root, agentDir, broker } = await fixture(path.join(import.meta.dir, "fixtures", "does-not-exist.ts"));
 		// A valid transcript at the managed path would satisfy the file-backed fallback, so the

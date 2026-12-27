@@ -105,7 +105,7 @@ import {
 	type ManagedSessionScope,
 	resolveManagedSessionScope,
 } from "../session-directory";
-import { validateManagedArtifactTree } from "../session-readonly/inspection";
+import { MANAGED_ARTIFACT_MAX_FILE_BYTES, validateManagedArtifactTree } from "../session-readonly/inspection";
 import { identityFor, type ManagedScope } from "../session-readonly/scope";
 import type { SessionStorageSnapshot } from "../session-readonly/storage";
 import {
@@ -1759,6 +1759,10 @@ async function validateHostStoredTranscript(
 	let snapshot: SessionStorageSnapshot;
 	try {
 		if (!storage.readSnapshotSync) throw new Error("readSnapshotSync is not implemented");
+		// Bound the file before the full snapshot: an oversized or unrelated transcript must not be
+		// materialized in broker memory (the session host applies the same cap before its own read).
+		const stat = storage.statSync(canonicalPath);
+		if (!stat.isFile || stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("transcript_unbounded");
 		snapshot = storage.readSnapshotSync(canonicalPath);
 	} catch {
 		return fail("not_found", "Requested saved session does not exist in the host-supplied session store.");
