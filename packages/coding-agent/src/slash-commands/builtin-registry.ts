@@ -856,8 +856,8 @@ function parseChangelogCommandArgs(args: string): ChangelogCommandArgs {
 	return { error: "Usage: /changelog [full|--full]" };
 }
 
-function buildChangelogCommandOutput(showFull: boolean): string {
-	const allEntries = getDisplayChangelogEntries();
+async function buildChangelogCommandOutput(showFull: boolean): Promise<string> {
+	const allEntries = await getDisplayChangelogEntries();
 	const entriesToShow = showFull ? allEntries : allEntries.slice(0, 3);
 	const changelogMarkdown =
 		entriesToShow.length > 0
@@ -1895,7 +1895,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			const parsed = parseChangelogCommandArgs(command.args);
 			if ("error" in parsed) return usage(parsed.error, runtime);
-			await runtime.output(buildChangelogCommandOutput(parsed.showFull));
+			await runtime.output(await buildChangelogCommandOutput(parsed.showFull));
 			return commandConsumed();
 		},
 		handleTui: async (command, runtime) => {

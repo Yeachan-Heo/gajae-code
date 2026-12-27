@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { isEnoent, logger } from "@gajae-code/utils";
 import changelogFilePath from "../../CHANGELOG.md" with { type: "file" };
 
@@ -83,32 +82,35 @@ export async function parseChangelog(changelogPath: string): Promise<ChangelogEn
 /**
  * Return changelog entries from the CHANGELOG.md that shipped with this binary.
  *
- * The text is embedded at build time via `with { type: "text" }`, so the
+ * The file path is embedded at build time via `with { type: "file" }`, so the
  * displayed changelog is deterministic across compiled binaries, source-tree
  * dev runs, and `GJC_PACKAGE_DIR` / `PI_PACKAGE_DIR` overrides (which scope to
  * optional package assets like docs/examples and do not influence the
- * binary-identity changelog).
+ * binary-identity changelog). The file is read lazily through Bun.file() on
+ * first request, after startup, so the 1.4 MB changelog is not parsed eagerly.
  *
- * Parsed once per process and cached: the embedded text is immutable, and the
+ * Parsed once per process and cached: the embedded file is immutable, and the
  * parse runs on the interactive startup path plus every /changelog invocation.
  */
-let displayChangelogEntriesCache: ChangelogEntry[] | undefined;
+let displayChangelogEntriesCache: Promise<ChangelogEntry[]> | undefined;
 
-function readEmbeddedChangelogText(): string {
+async function readEmbeddedChangelogText(): Promise<string> {
 	const resource = changelogFilePath as unknown;
-	if (typeof resource === "string") {
-		try {
-			return readFileSync(resource, "utf8");
-		} catch (error) {
-			if (isEnoent(error)) return "";
-			throw error;
-		}
+	if (typeof resource !== "string") return "";
+	try {
+		return await Bun.file(resource).text();
+	} catch (error) {
+		if (isEnoent(error)) return "";
+		throw error;
 	}
-	return "";
 }
 
-export function getDisplayChangelogEntries(): ChangelogEntry[] {
-	displayChangelogEntriesCache ??= parseChangelogContent(readEmbeddedChangelogText());
+async function loadDisplayChangelogEntries(): Promise<ChangelogEntry[]> {
+	return parseChangelogContent(await readEmbeddedChangelogText());
+}
+
+export function getDisplayChangelogEntries(): Promise<ChangelogEntry[]> {
+	displayChangelogEntriesCache ??= loadDisplayChangelogEntries();
 	return displayChangelogEntriesCache;
 }
 

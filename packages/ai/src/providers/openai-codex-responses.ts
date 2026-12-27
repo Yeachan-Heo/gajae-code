@@ -76,7 +76,11 @@ import {
 } from "../utils/idle-iterator";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
 import { finalizeVideoInput } from "../utils/openai-responses-video";
-import { CODEX_NON_RETRYABLE_EVENT_MESSAGE, isExplicitCodexTerminalVeto } from "../utils/provider-session-helpers";
+import {
+	CODEX_NON_RETRYABLE_EVENT_MESSAGE,
+	isExplicitCodexTerminalVeto,
+	normalizeOpenAIResponsesPromptCacheKey,
+} from "../utils/provider-session-helpers";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
 	adaptSchemaForStrict,
@@ -107,7 +111,6 @@ import {
 	withCodexRoutingFieldsFirst,
 } from "./openai-codex/request-transformer";
 import { parseCodexError } from "./openai-codex/response-handler";
-import { normalizeOpenAIResponsesPromptCacheKey } from "./openai-responses";
 import {
 	appendResponsesToolResultMessages,
 	convertResponsesAssistantMessage,

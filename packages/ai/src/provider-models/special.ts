@@ -1,6 +1,7 @@
 import { once, sanitizeText } from "@gajae-code/utils";
 
 import type { ModelManagerOptions } from "../model-manager";
+import { buildZCodeSourceHeaders, resolveGlmZcodeAnthropicBaseUrl } from "../providers/glm-zcode-helpers";
 import {
 	fetchKiroApiModels,
 	fetchKiroOAuthModels,
@@ -8,31 +9,18 @@ import {
 	kiroApiStaticModels,
 	kiroOAuthStaticModels,
 } from "../providers/kiro-api-key";
+import { fetchOpenCodexModels, OPENCODEX_MODEL_CACHE_TTL_MS } from "../providers/openai-opencodex-responses";
 import type { Model } from "../types";
 import { fetchCodexModels } from "../utils/discovery/codex";
 import { fetchOpenAICompatibleModels } from "../utils/discovery/openai-compatible";
 import { createBundledReferenceMap } from "./bundled-references";
 import { UNK_CONTEXT_WINDOW, UNK_MAX_TOKENS } from "./openai-compat";
 
-interface OpenCodexDiscoveryModule {
-	fetchOpenCodexModels: () => Promise<readonly Model<"openai-responses">[] | null>;
-	OPENCODEX_MODEL_CACHE_TTL_MS: number;
-}
-const openCodexDiscovery = once(() => require("../providers/openai-opencodex-responses") as OpenCodexDiscoveryModule);
-
-interface GlmZcodeAnthropicHelpersModule {
-	buildZCodeSourceHeaders: () => Record<string, string>;
-	resolveGlmZcodeAnthropicBaseUrl: () => string;
-}
-const glmZcodeAnthropicHelpers = once(() => require("../providers/anthropic") as GlmZcodeAnthropicHelpersModule);
-
-const OPENCODEX_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
-
 export function openCodexModelManagerOptions(): ModelManagerOptions<"openai-responses"> {
 	return {
 		providerId: "opencodex",
 		cacheTtlMs: OPENCODEX_MODEL_CACHE_TTL_MS,
-		fetchDynamicModels: () => openCodexDiscovery().fetchOpenCodexModels(),
+		fetchDynamicModels: fetchOpenCodexModels,
 	};
 }
 
@@ -187,7 +175,7 @@ export function glmZcodeModelManagerOptions(
 	config: GlmZcodeModelManagerConfig = {},
 ): ModelManagerOptions<"anthropic-messages"> {
 	const apiKey = config.apiKey;
-	const baseUrl = glmZcodeAnthropicHelpers().resolveGlmZcodeAnthropicBaseUrl();
+	const baseUrl = resolveGlmZcodeAnthropicBaseUrl();
 	const providerRefs = createBundledReferenceMap<"anthropic-messages">("glm-zcode");
 	// Same-family GLM references: the thin `glm-zcode` slice bundles only the
 	// newest model, while the `zai` slice carries the rest of the GLM family
@@ -209,7 +197,7 @@ export function glmZcodeModelManagerOptions(
 							baseUrl: baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`,
 							apiKey,
 							headers: {
-								...glmZcodeAnthropicHelpers().buildZCodeSourceHeaders(),
+								...buildZCodeSourceHeaders(),
 								"anthropic-version": "2023-06-01",
 								"anthropic-dangerous-direct-browser-access": "true",
 							},

@@ -62,3 +62,15 @@ export const PROVIDER_RESERVED_TOOL_NAMES: Record<string, readonly string[]> = {
 export function resolveReservedToolNames(model: Model<"openai-responses">): readonly string[] {
 	return model.compat?.reservedToolNames ?? PROVIDER_RESERVED_TOOL_NAMES[model.provider] ?? [];
 }
+
+/**
+ * Normalize a session id into a Responses API prompt cache key, hashing ids longer
+ * than the 64-character limit. Kept SDK-free so both Responses providers can use it
+ * without pulling the OpenAI client runtime into shared/lightweight modules.
+ */
+export function normalizeOpenAIResponsesPromptCacheKey(sessionId: string | undefined): string | undefined {
+	if (!sessionId || sessionId.length === 0) return undefined;
+	const wellFormed = sessionId.toWellFormed();
+	if (wellFormed.length <= 64) return wellFormed;
+	return `pc_${Bun.hash(wellFormed).toString(36)}`;
+}

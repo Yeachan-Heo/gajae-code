@@ -45,6 +45,7 @@ import { processFileArguments } from "./cli/file-processor";
 import { fetchGithubChannelRelease } from "./cli/github-release";
 import { buildInitialMessage } from "./cli/initial-message";
 import { resolveLaunchDisposition } from "./cli/launch-disposition";
+import { runListModelsCommand } from "./cli/list-models";
 import { promptHeldSession, selectSession } from "./cli/session-picker";
 import { FILE_LOCK_CLOUD_SYNC_HINT, FileLockAcquireError, FileLockStagingCleanupError } from "./config/file-lock";
 import { ConfigDirectoryError } from "./config/machine-identity";
@@ -71,6 +72,7 @@ import { resolveMachineLocalUpdateChannel, type UpdateChannel } from "./config/u
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "./defaults/gjc-grok-cli";
 import { initializeWithSettings } from "./discovery";
 import { findExactMCPConfigPathSymlink, formatExactMCPConfigSymlinkWarning } from "./discovery/mcp-json";
+import { exportFromFile } from "./export/html";
 import type { ExtensionUIContext } from "./extensibility/extensions/types";
 import { parseLaunchWorktreeMode } from "./gjc-runtime/launch-worktree";
 import { releaseLaunchWorktreeReservationAfterRegistration } from "./gjc-runtime/launch-worktree-reservation";
@@ -1694,7 +1696,7 @@ export async function getChangelogForDisplay(parsed: Args): Promise<string | und
 		return undefined;
 	}
 
-	const entries = getDisplayChangelogEntries();
+	const entries = await getDisplayChangelogEntries();
 	if (entries.length === 0) {
 		return undefined;
 	}
@@ -3012,7 +3014,6 @@ export async function runRootCommand(
 	if (parsedArgs.listModels !== undefined) {
 		await modelRegistry.refresh("online-if-uncached");
 		const searchPattern = typeof parsedArgs.listModels === "string" ? parsedArgs.listModels : undefined;
-		const { runListModelsCommand } = await import("./cli/list-models");
 		await runListModelsCommand({
 			modelRegistry,
 			cwd: getProjectDir(),
@@ -3034,7 +3035,6 @@ export async function runRootCommand(
 	if (parsedArgs.export) {
 		let result: string;
 		try {
-			const { exportFromFile } = await import("./export/html");
 			const outputPath = parsedArgs.messages.length > 0 ? parsedArgs.messages[0] : undefined;
 			result = await exportFromFile(parsedArgs.export, outputPath);
 		} catch (error: unknown) {

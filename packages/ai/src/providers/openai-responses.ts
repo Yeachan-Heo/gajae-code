@@ -73,7 +73,7 @@ import {
 } from "../utils/openai-responses-video";
 import { isLoopbackHostname } from "../utils/parse-bind";
 import { notifyProviderResponse } from "../utils/provider-response";
-import { resolveReservedToolNames } from "../utils/provider-session-helpers";
+import { normalizeOpenAIResponsesPromptCacheKey, resolveReservedToolNames } from "../utils/provider-session-helpers";
 import { callWithCopilotModelRetry } from "../utils/retry";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
@@ -150,12 +150,7 @@ function getPromptCacheRetention(baseUrl: string | undefined, cacheRetention: Ca
 	return undefined;
 }
 
-export function normalizeOpenAIResponsesPromptCacheKey(sessionId: string | undefined): string | undefined {
-	if (!sessionId || sessionId.length === 0) return undefined;
-	const wellFormed = sessionId.toWellFormed();
-	if (wellFormed.length <= 64) return wellFormed;
-	return `pc_${Bun.hash(wellFormed).toString(36)}`;
-}
+export { normalizeOpenAIResponsesPromptCacheKey };
 
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {

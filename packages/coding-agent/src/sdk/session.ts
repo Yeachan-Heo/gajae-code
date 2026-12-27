@@ -101,7 +101,8 @@ import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "../config/prompt-templates";
 import { Settings, type SkillsSettings } from "../config/settings";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
-import type { CursorExecHandlers } from "../cursor";
+import { CursorExecHandlers } from "../cursor";
+import { EditTool } from "../edit";
 import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
 import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
@@ -285,6 +286,7 @@ import {
 } from "../tools";
 import { ToolContextStore } from "../tools/context";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
+import { SearchTool } from "../tools/search";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
@@ -6026,7 +6028,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		}
 		let rawCursorReplaceEditTool: AgentTool | undefined;
 		if (toolRegistry.has("edit")) {
-			const { EditTool } = await import("../edit");
 			rawCursorReplaceEditTool = captureCursorEditTool(toolRegistry, () => new EditTool(toolSession, "replace")) as
 				| AgentTool
 				| undefined;
@@ -6087,11 +6088,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let cursorExecHandlersInstance: CursorExecHandlers | undefined;
 		const getCursorExecHandlers = async (): Promise<CursorExecHandlers> => {
 			if (!cursorExecHandlersInstance) {
-				const [{ CursorExecHandlers: CursorExecHandlersImpl }, { SearchTool }] = await Promise.all([
-					import("../cursor"),
-					import("../tools/search"),
-				]);
-				cursorExecHandlersInstance = new CursorExecHandlersImpl({
+				cursorExecHandlersInstance = new CursorExecHandlers({
 					cwd,
 					tools: toolRegistry,
 					getEditReplaceTool: () => cursorReplaceEditTool,

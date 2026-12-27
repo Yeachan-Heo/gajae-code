@@ -380,8 +380,9 @@ import { previewPatch } from "../edit/modes/patch";
 import { normalizeToLF, stripBom } from "../edit/normalize";
 import { MAX_EDIT_FILE_BYTES } from "../edit/read-file";
 import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
-import type { PythonResult } from "../eval/py/executor";
+import { executePython as executePythonCommand, type PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
+import { exportSessionToHtml } from "../export/html";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -38416,22 +38417,19 @@ export class AgentSession {
 				result = hookResult?.result;
 			}
 
-			if (!result) {
-				const { executePython: executePythonCommand } = await import("../eval/py/executor");
-				result = await executePythonCommand(code, {
-					cwd,
-					sessionId: kernelSessionId,
-					kernelOwnerId,
-					kernelMode,
-					settings,
-					onChunk: onChunk
-						? chunk => {
-								if (ownsSession()) onChunk(chunk);
-							}
-						: undefined,
-					signal,
-				});
-			}
+			result ??= await executePythonCommand(code, {
+				cwd,
+				sessionId: kernelSessionId,
+				kernelOwnerId,
+				kernelMode,
+				settings,
+				onChunk: onChunk
+					? chunk => {
+							if (ownsSession()) onChunk(chunk);
+						}
+					: undefined,
+				signal,
+			});
 			// Keep tracking the backend until it settles, but never publish its
 			// result into a successor session or expose stale completion output.
 			if (!ownsSession()) return cancelledResult();
@@ -42035,7 +42033,6 @@ export class AgentSession {
 	 */
 	async exportToHtml(outputPath?: string): Promise<string> {
 		const themeName = getCurrentThemeName();
-		const { exportSessionToHtml } = await import("../export/html");
 		return exportSessionToHtml(this.sessionManager, this.state, { outputPath, themeName });
 	}
 

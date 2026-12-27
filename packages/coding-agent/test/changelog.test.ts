@@ -80,8 +80,8 @@ describe("parseChangelogContent", () => {
 });
 
 describe("getDisplayChangelogEntries", () => {
-	it("returns the embedded coding-agent changelog whose top entry matches VERSION", () => {
-		const entries = getDisplayChangelogEntries();
+	it("returns the embedded coding-agent changelog whose top entry matches VERSION", async () => {
+		const entries = await getDisplayChangelogEntries();
 
 		expect(entries.length).toBeGreaterThanOrEqual(1);
 		const top = entries[0];
@@ -111,7 +111,7 @@ describe("getDisplayChangelogEntries", () => {
 			process.env.GJC_PACKAGE_DIR = tempDir;
 			process.env.PI_PACKAGE_DIR = tempDir;
 
-			const entries = getDisplayChangelogEntries();
+			const entries = await getDisplayChangelogEntries();
 
 			expect(entries.length).toBeGreaterThanOrEqual(1);
 			const top = entries[0];
@@ -129,8 +129,8 @@ describe("getDisplayChangelogEntries", () => {
 });
 
 describe("first-run changelog display", () => {
-	it("uses only the current embedded changelog entry on first launch", () => {
-		const entries = getDisplayChangelogEntries();
+	it("uses only the current embedded changelog entry on first launch", async () => {
+		const entries = await getDisplayChangelogEntries();
 		expect(entries.length).toBeGreaterThanOrEqual(2);
 
 		const firstRunEntry = getInstalledVersionChangelogEntry(entries, VERSION);

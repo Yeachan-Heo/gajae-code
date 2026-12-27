@@ -33,7 +33,10 @@ import {
 	moveCodexInstructionsToInput,
 	transformRequestBody,
 } from "@gajae-code/ai/providers/openai-codex/request-transformer";
-import type * as OpenAICodexResponsesProvider from "@gajae-code/ai/providers/openai-codex-responses";
+import {
+	buildTransformedCodexRequestBody,
+	classifyCodexFailureEventRetryable,
+} from "@gajae-code/ai/providers/openai-codex-responses";
 import { parseTextSignature } from "@gajae-code/ai/providers/openai-responses-shared";
 import { transformMessages } from "@gajae-code/ai/providers/transform-messages";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@gajae-code/ai/types";
@@ -1080,7 +1083,6 @@ async function serializeCodexRetainedUserMessages(
 	sessionId: string | undefined,
 	entryIds?: Array<string | undefined>,
 ): Promise<CodexRetainedCandidate[]> {
-	const { buildTransformedCodexRequestBody } = await import("@gajae-code/ai/providers/openai-codex-responses");
 	const serializerOptions = sessionId ? { sessionId } : undefined;
 	const candidates: CodexRetainedCandidate[] = [];
 	for (let messageIndex = 0; messageIndex < messages.length; messageIndex++) {
@@ -1162,7 +1164,6 @@ async function requestCodexInlineCompactionWithContext(
 	options: OpenAiRemoteCompactionOptions,
 	signal: AbortSignal | undefined,
 ): Promise<OpenAiRemoteCompactionResponse> {
-	const { buildTransformedCodexRequestBody } = await import("@gajae-code/ai/providers/openai-codex-responses");
 	const codexModel = model as Model<"openai-codex-responses">;
 	const reasoning = resolveCodexCompactionReasoning(model, options.turnReasoning);
 	const serializerOptions = {
@@ -1294,8 +1295,6 @@ function isCodexCompactionContextOverflowEvent(event: Record<string, unknown>): 
 
 function isCodexCompactionEventRetryable(event: Record<string, unknown>): boolean {
 	if (isCodexCompactionContextOverflowEvent(event)) return false;
-	const { classifyCodexFailureEventRetryable } =
-		require("@gajae-code/ai/providers/openai-codex-responses") as typeof OpenAICodexResponsesProvider;
 	return classifyCodexFailureEventRetryable(event);
 }
 
