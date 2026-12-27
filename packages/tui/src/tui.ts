@@ -955,6 +955,19 @@ function safeRenderComponent(component: Component, width: number, where: string)
 	}
 }
 
+function renderFailureResult(component: Component, where: string, err: unknown): ViewportAnchorRender {
+	const lines = renderFailure(component, where, err);
+	const result: ViewportAnchorRender = { lines, anchors: lines.map(() => null) };
+	if (component.isTranscriptSettled && component.isTranscriptSettled !== Container.prototype.isTranscriptSettled) {
+		result.alignTail = true;
+	}
+	if (component.isTranscriptSettled?.() === false) {
+		// A failed live tail is a transient diagnostic until the component recovers.
+		result.preview = { start: 0, compact: lines, backed: false };
+	}
+	return result;
+}
+
 function safeRenderComponentWithViewportAnchors(
 	component: Component,
 	width: number,
@@ -964,8 +977,7 @@ function safeRenderComponentWithViewportAnchors(
 		return renderComponentWithViewportAnchors(component, width);
 	} catch (err) {
 		viewportAnchorRenderFailureCount += 1;
-		const lines = renderFailure(component, where, err);
-		return { lines, anchors: lines.map(() => null) };
+		return renderFailureResult(component, where, err);
 	}
 }
 
@@ -979,8 +991,7 @@ function safeRenderComponentWithViewportAnchorSource(
 		return renderComponentWithViewportAnchorSource(component, width, source);
 	} catch (err) {
 		viewportAnchorRenderFailureCount += 1;
-		const lines = renderFailure(component, where, err);
-		return { lines, anchors: lines.map(() => null) };
+		return renderFailureResult(component, where, err);
 	}
 }
 
@@ -2176,10 +2187,11 @@ export class TUI extends Container {
 				if (this.#pendingHostOffset !== undefined) {
 					// Preserve a queued wheel delta, not a guessed absolute offset.
 					// Zero is an explicit return to live and always wins.
-					if (this.#pendingHostOffset && actual !== undefined) {
+					if (!this.#pendingHostOffset) continue;
+					if (actual !== undefined) {
 						this.#moveHostHistory(Math.max(0, this.#pendingHostOffset + actual - offset));
+						continue;
 					}
-					continue;
 				}
 				if (actual !== undefined && (offset !== 0 || actual === 0)) {
 					// Rebase at acknowledgment. A preview can move the live screen
@@ -2189,11 +2201,16 @@ export class TUI extends Container {
 				}
 				// A lost reply does not mean the host did not move. Restore its
 				// live viewport before handing the page back to the local pager.
+				// A queued absolute target was based on the optimistic request,
+				// so replay it locally at that row instead of sending it blind.
+				const localTarget = this.#pendingHostOffset ?? offset;
+				this.#pendingHostOffset = undefined;
+				this.#inFlightHostOffset = 0;
 				this.#hostScrollNeedsReset = (await this.#sendHostOffset(0)) !== 0;
 				if (this.#pendingHostOffset !== undefined) continue;
 				this.#hostHistoryTop = undefined;
 				this.#hostScrollUnavailable = true;
-				if (!this.#stopped && offset) this.#scrollLocalViewportBy(-offset);
+				if (!this.#stopped && localTarget) this.#scrollLocalViewportBy(-localTarget);
 			}
 		} finally {
 			this.#inFlightHostOffset = undefined;
@@ -3483,7 +3500,10 @@ export class TUI extends Container {
 
 	#stop(temporary: boolean): void {
 		this.#hostInput = [];
-		if (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined) this.#moveHostHistory(0);
+		const alreadyReturningLive =
+			this.#pendingHostOffset === 0 || (this.#pendingHostOffset === undefined && this.#inFlightHostOffset === 0);
+		if (!alreadyReturningLive && (this.#hostScrollNeedsReset || this.#hostHistoryTop !== undefined))
+			this.#moveHostHistory(0);
 		this.#invalidatePreparations();
 		// Invalidate every raster-queue body captured under the running epoch
 		// before any teardown: nothing queued before stop may write after

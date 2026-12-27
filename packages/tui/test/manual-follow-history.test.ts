@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Container, Text, TUI } from "@gajae-code/tui";
+import { Container, Text, TUI, type ViewportAnchorRender, type ViewportAnchorSource } from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 class OutputCard extends Text {
@@ -8,6 +8,22 @@ class OutputCard extends Text {
 	isTranscriptSettled(): boolean {
 		return this.settled;
 	}
+}
+
+class BrokenRenderCard extends OutputCard {
+	fail = true;
+
+	override render(width: number): string[] {
+		if (this.fail) throw new Error("broken render");
+		return super.render(width);
+	}
+
+	override renderWithViewportAnchorSource(width: number, source: ViewportAnchorSource): ViewportAnchorRender {
+		if (this.fail) throw new Error("broken render");
+		return super.renderWithViewportAnchorSource(width, source);
+	}
+
+	moveToTranscriptTail(): void {}
 }
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
@@ -863,6 +879,189 @@ describe("host paging across a transcript rewind", () => {
 		} finally {
 			pending.resolve(9);
 			if (tui.isRunning) tui.stop();
+		}
+	});
+});
+
+describe("host paging and initial paint regressions", () => {
+	it.each([
+		"follow",
+		"stop",
+		"suspend",
+	] as const)("does not send another return to live while one is in flight: %s", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const live = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				return offsets.length === 1 ? offset : live.promise;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9]);
+
+			expect(tui.followLiveViewport()).toBe(true);
+			expect(offsets).toEqual([9, 0]);
+			if (action === "follow") expect(tui.followLiveViewport()).toBe(true);
+			else if (action === "stop") tui.stop();
+			else tui.suspend();
+			expect(offsets).toEqual([9, 0]);
+
+			live.resolve(0);
+			await Bun.sleep(0);
+			await term.flush();
+			expect(offsets).toEqual([9, 0]);
+			expect(tui.manualViewportActive).toBe(false);
+		} finally {
+			live.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it.each([
+		"stop",
+		"suspend",
+	] as const)("does not resend a lost page's return to live while it is in flight: %s", async action => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const reset = Promise.withResolvers<number | undefined>();
+		const offsets: number[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				return offsets.length === 1 ? undefined : reset.promise;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+
+			if (action === "stop") tui.stop();
+			else tui.suspend();
+			expect(offsets).toEqual([9, 0]);
+			reset.resolve(0);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+		} finally {
+			reset.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it("falls back locally instead of sending a queued wheel target after a lost host reply", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const page = Promise.withResolvers<number | undefined>();
+		const offsets: number[] = [];
+		let host = 0;
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				host = Math.min(offset, 4);
+				if (offsets.length === 1) return page.promise;
+				return host;
+			},
+		});
+		const body = new Container();
+		const text = rows("row", 60);
+		body.addChild(new Text(text.join("\n"), 0, 0));
+		const footer = new Text("status\neditor", 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		tui.addInputListener(data => {
+			if (data === "\x1b[5~") return { consume: tui.scrollViewportPages(-1) };
+			return undefined;
+		});
+		try {
+			tui.start();
+			await term.waitForRender();
+			term.sendInput("\x1b[5~");
+			term.sendInput("\x1b[<65;1;1M"); // Wheel down three rows before PageUp settles.
+			expect(offsets).toEqual([9]);
+
+			page.resolve(undefined);
+			await Bun.sleep(0);
+			await term.flush();
+			expect(offsets).toEqual([9, 0]);
+			expect(host).toBe(0);
+			// The queued wheel delta lands on its local row instead of a clamped host row.
+			expect(visible(term)).toEqual([...text.slice(44, 54), "status", "editor"]);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9, 0]);
+		} finally {
+			page.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it.each([
+		{ full: false, clearOnShrink: false, source: false },
+		{ full: true, clearOnShrink: false, source: false },
+		{ full: false, clearOnShrink: true, source: false },
+		{ full: true, clearOnShrink: true, source: false },
+		{ full: true, clearOnShrink: false, source: true },
+	])("keeps initial render errors out of scrollback: %o", async ({ full, clearOnShrink, source }) => {
+		const term = new VirtualTerminal(48, 6, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		if (clearOnShrink) tui.setClearOnShrink(true);
+		const body = new Container();
+		const card = new BrokenRenderCard("in progress", 0, 0);
+		const prefix = rows("message", 18);
+		body.addChild(card);
+		body.addChild(new Text(prefix.join("\n"), 0, 0));
+		if (source) body.setViewportAnchorSource(card, { id: "card" });
+		const footer = new Text(rows("footer", full ? 6 : 2).join("\n"), 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().slice(0, -term.rows).join("")).not.toContain("render error");
+			if (!full) expect(visible(term).join("")).toContain("render error");
+
+			footer.setText("footer");
+			card.fail = false;
+			card.settled = true;
+			card.setText("done");
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.requestRender();
+			await term.waitForRender();
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.filter(Boolean),
+			).toEqual([...prefix, "done", "footer"]);
+		} finally {
+			tui.stop();
 		}
 	});
 });
