@@ -580,6 +580,108 @@ describe("attached session model", () => {
 		await attached.stop();
 	});
 
+	test("coalesced snapshot reads wait for the dirty retry after a generation replacement", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		await attached.start();
+		attached.receiveAttachment(7, false);
+		await attached.read(attached.handle);
+
+		let afterReplacement = false;
+		let transcriptAttempts = 0;
+		const firstAttemptStarted = Promise.withResolvers<void>();
+		const releaseFirstAttempt = Promise.withResolvers<void>();
+		transport.queryHandler = query => {
+			if (!afterReplacement || query !== "transcript.list") return undefined;
+			transcriptAttempts += 1;
+			if (transcriptAttempts === 1) {
+				firstAttemptStarted.resolve();
+				return releaseFirstAttempt.promise.then(() => {
+					throw new SdkClientError("timeout", "transient snapshot timeout");
+				});
+			}
+			return {
+				ok: true,
+				page: {
+					items: [{ id: "g8", type: "message", role: "assistant", body: "replacement", ts: "t8" }],
+					complete: true,
+					revision: "rev-2",
+				},
+			};
+		};
+		try {
+			afterReplacement = true;
+			attached.receiveAttachment(8, false);
+			await firstAttemptStarted.promise;
+			const readPromise = attached.read(attached.handle);
+			await flush();
+			releaseFirstAttempt.resolve();
+			const snapshot = await readPromise;
+			expect(transcriptAttempts).toBeGreaterThanOrEqual(2);
+			expect(snapshot.entries.map(entry => entry.id)).toEqual(["g8"]);
+			expect(snapshot.truncated).toBe(false);
+			expect(snapshot.retentionGap).toBe(false);
+		} finally {
+			await attached.stop().catch(() => {});
+		}
+	});
+
+	test("reports an incomplete replacement transcript and refreshes active focus when a background snapshot succeeds", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			transport,
+		});
+		await attached.start();
+		attached.receiveAttachment(7, false);
+		await attached.read(attached.handle);
+
+		let failSnapshots = true;
+		let transcriptAttempts = 0;
+		transport.queryHandler = query => {
+			if (query !== "transcript.list") return undefined;
+			transcriptAttempts += 1;
+			if (failSnapshots) throw new SdkClientError("unavailable", "snapshot host unavailable");
+			return {
+				ok: true,
+				page: {
+					items: [{ id: "g8", type: "message", role: "assistant", body: "replacement", ts: "t8" }],
+					complete: true,
+					revision: "rev-2",
+				},
+			};
+		};
+		try {
+			attached.receiveAttachment(8, false);
+			await waitFor(() => transcriptAttempts >= 1, "replacement snapshot was not attempted");
+			const incomplete = await attached.read(attached.handle);
+			expect(incomplete.entries).toEqual([]);
+			expect(incomplete.truncated).toBe(true);
+			expect(incomplete.retentionGap).toBe(true);
+			expect(attached.historyGap).toBe(false);
+
+			await flush();
+			const focusEvents: Array<AgentEvent | undefined> = [];
+			attached.subscribeFocus(attached.target, event => focusEvents.push(event));
+			failSnapshots = false;
+			await attached.refreshSnapshot({ throwOnFailure: false });
+			expect(focusEvents.length).toBeGreaterThan(0);
+			const complete = await attached.read(attached.handle);
+			expect(complete.entries.map(entry => entry.id)).toEqual(["g8"]);
+			expect(complete.truncated).toBe(false);
+			expect(complete.retentionGap).toBe(false);
+		} finally {
+			await attached.stop().catch(() => {});
+		}
+	});
+
 	test("competing human prompts from two attach views reach the host control without local suppression", async () => {
 		const transport = new FakeTransport();
 		transport.info = { ...transport.info, streaming: true };
@@ -1178,6 +1280,143 @@ describe("attached session model", () => {
 			await expect(attached.start()).rejects.toMatchObject({ code: "session_unavailable" });
 			expect(attached.connectionState).toBe("unavailable");
 			expect(connectAttempts).toBe(0);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("rebinds initial attach when the same hosted child re-registers before the first index refresh", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-initial-rebind-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "initial-rebind-session";
+		const endpointMtimeMsB = await writeAttachEndpoint(repo, sessionId);
+		const indexState = { generation: 2, endpointMtimeMs: endpointMtimeMsB };
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs: Math.max(1, endpointMtimeMsB - 1), pid: process.pid },
+			sessionId,
+		)!;
+		const incarnationB = endpointIncarnation(
+			{ endpointGeneration: 2, endpointMtimeMs: endpointMtimeMsB, pid: process.pid },
+			sessionId,
+		)!;
+		const relation = hostedChildRelation(repo, sessionId);
+		let lookups = 0;
+		const lifecycle = {
+			list: async () => {
+				lookups += 1;
+				const current =
+					lookups === 1
+						? { generation: 1, incarnation: incarnationA }
+						: { generation: 2, incarnation: incarnationB };
+				return {
+					ok: true,
+					operation: "session.list",
+					result: {
+						indexSeq: current.generation,
+						warnings: [],
+						sessions: [
+							{
+								sessionId,
+								live: true,
+								endpointGeneration: current.generation,
+								endpointIncarnation: current.incarnation,
+								spawnRelation: relation,
+							},
+						],
+					},
+				};
+			},
+		} as unknown as SessionLifecycleService;
+		let clientsConnected = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle,
+			routerDeps: {
+				createIndex: () => dynamicRouterIndex(repo, sessionId, indexState),
+				createClient: async () => {
+					clientsConnected += 1;
+					return attachRouterClientForGeneration(sessionId, repo, () => indexState.generation);
+				},
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await attached.start();
+			expect(attached.connectionState).toBe("attached");
+			expect(attached.attachmentGeneration).toBe(2);
+			expect(lookups).toBe(2);
+			expect(clientsConnected).toBe(1);
+		} finally {
+			await attached.stop().catch(() => {});
+			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses initial rebind when the re-registered authority changes the hosted relation", async () => {
+		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-initial-rebind-relation-"));
+		const agentDir = path.join(repo, ".gjc", "agent");
+		const sessionId = "initial-rebind-relation-session";
+		const endpointMtimeMsB = await writeAttachEndpoint(repo, sessionId);
+		const indexState = { generation: 2, endpointMtimeMs: endpointMtimeMsB };
+		const incarnationA = endpointIncarnation(
+			{ endpointGeneration: 1, endpointMtimeMs: Math.max(1, endpointMtimeMsB - 1), pid: process.pid },
+			sessionId,
+		)!;
+		const incarnationB = endpointIncarnation(
+			{ endpointGeneration: 2, endpointMtimeMs: endpointMtimeMsB, pid: process.pid },
+			sessionId,
+		)!;
+		const relation = hostedChildRelation(repo, sessionId);
+		let lookups = 0;
+		const lifecycle = {
+			list: async () => {
+				lookups += 1;
+				const first = lookups === 1;
+				return {
+					ok: true,
+					operation: "session.list",
+					result: {
+						indexSeq: first ? 1 : 2,
+						warnings: [],
+						sessions: [
+							{
+								sessionId,
+								live: true,
+								endpointGeneration: first ? 1 : 2,
+								endpointIncarnation: first ? incarnationA : incarnationB,
+								spawnRelation: first ? relation : { ...relation, relationId: "relation-changed" },
+							},
+						],
+					},
+				};
+			},
+		} as unknown as SessionLifecycleService;
+		let clientsConnected = 0;
+		const attached = new AttachedSession({
+			agentDir,
+			sessionId,
+			pollIntervalMs: 0,
+			lifecycle,
+			routerDeps: {
+				createIndex: () => dynamicRouterIndex(repo, sessionId, indexState),
+				createClient: async () => {
+					clientsConnected += 1;
+					return attachRouterClientForGeneration(sessionId, repo, () => indexState.generation);
+				},
+				startupAttachBudgetMs: 250,
+				setInterval: (() => 0) as unknown as typeof setInterval,
+				clearInterval: (() => {}) as unknown as typeof clearInterval,
+			},
+		});
+		try {
+			await expect(attached.start()).rejects.toMatchObject({ code: "not_hosted_child" });
+			expect(attached.connectionState).toBe("unavailable");
+			expect(clientsConnected).toBe(0);
 		} finally {
 			await attached.stop().catch(() => {});
 			await fs.rm(repo, { recursive: true, force: true });

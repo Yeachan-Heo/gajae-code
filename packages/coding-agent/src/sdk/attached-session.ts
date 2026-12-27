@@ -156,6 +156,7 @@ const MAX_TRANSCRIPT_PAGES = 64;
 const MAX_PENDING_PAGES = 64;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_ATTACHMENT_READY_TIMEOUT_MS = 15_000;
+const MAX_INITIAL_HOSTED_REBINDS = 3;
 const INITIAL_SNAPSHOT_RETRY_INITIAL_MS = 200;
 const HOST_RECOVERY_RETRY_INITIAL_MS = 100;
 const RECOVERY_RETRY_MAX_MS = 2_000;
@@ -634,8 +635,12 @@ export class AttachedSession {
 	#historyGap = false;
 	#historyGapReason: string | undefined;
 	#snapshotInFlight = false;
+	#snapshotFlight: Promise<void> | undefined;
 	#snapshotDirty = false;
+	#snapshotDirtyThrowOnFailure = false;
 	#snapshotSelection = 0;
+	#snapshotLoaded = false;
+	#focusAfterSnapshot = false;
 	#bufferedFrames: BufferedFrame[] = [];
 	#lastRingGeneration: number | undefined;
 	#lastRingSeq = 0;
@@ -777,34 +782,7 @@ export class AttachedSession {
 				if (this.#router) await this.#router.start();
 				this.#routerStarted = this.#router !== undefined;
 				if (this.#router) {
-					let attachment = this.#router.attachment(this.sessionId);
-					if (!attachment) {
-						if (this.#router.attachmentState(this.sessionId) === "absent") {
-							this.#connectionState = "unavailable";
-							throw this.#unavailableError();
-						}
-						const ready = await this.#waitForRouterAttachment(this.#router);
-						if (ready === "absent") {
-							this.#connectionState = "unavailable";
-							throw this.#unavailableError();
-						}
-						if (ready === "timeout") {
-							const late = this.#router.attachment(this.sessionId);
-							if (late) {
-								attachment = late;
-							} else if (this.#router.attachmentState(this.sessionId) === "absent") {
-								this.#connectionState = "unavailable";
-								throw this.#unavailableError();
-							} else {
-								throw new AttachedSessionError(
-									"timeout",
-									`Timed out waiting for SDK session ${this.sessionId} to attach; background retries continue.`,
-								);
-							}
-						} else {
-							attachment = ready;
-						}
-					}
+					const attachment = await this.#awaitInitialRouterAttachment();
 					this.#attachmentGeneration = attachment.generation;
 				}
 				this.#connectionState = "attached";
@@ -836,7 +814,7 @@ export class AttachedSession {
 					error instanceof AttachedSessionError &&
 					error.code === "timeout" &&
 					this.#router?.attachmentState(this.sessionId) === "pending";
-				this.#connectionState = this.#connectionState === "unavailable" ? "unavailable" : "connecting";
+				this.#recordStartFailureState();
 				if (this.#routerStarted && !keepRouter) {
 					await this.#router?.stop().catch(() => {});
 					this.#routerStarted = false;
@@ -846,6 +824,105 @@ export class AttachedSession {
 		} finally {
 			this.#startInFlight = false;
 		}
+	}
+
+	async #awaitInitialRouterAttachment(): Promise<SessionAttachment> {
+		let rebinds = 0;
+		for (;;) {
+			const router = this.#router;
+			if (!router) throw this.#unavailableError();
+			let attachment = router.attachment(this.sessionId);
+			if (!attachment) {
+				if (router.attachmentState(this.sessionId) !== "absent") {
+					const ready = await this.#waitForRouterAttachment(router);
+					if (ready === "timeout") {
+						const late = router.attachment(this.sessionId);
+						if (late) {
+							attachment = late;
+						} else if (router.attachmentState(this.sessionId) !== "absent") {
+							throw new AttachedSessionError(
+								"timeout",
+								`Timed out waiting for SDK session ${this.sessionId} to attach; background retries continue.`,
+							);
+						}
+					} else if (ready !== "absent") {
+						attachment = ready;
+					}
+				}
+			}
+			if (attachment) return attachment;
+			if (this.#router !== router || this.#isInactive()) {
+				this.#connectionState = "unavailable";
+				throw this.#unavailableError();
+			}
+			if (rebinds >= MAX_INITIAL_HOSTED_REBINDS) {
+				this.#connectionState = "unavailable";
+				throw this.#unavailableError();
+			}
+			const rebound = await this.#rebindInitialHostedRouter(router);
+			if (!rebound) {
+				this.#connectionState = "unavailable";
+				throw this.#unavailableError();
+			}
+			rebinds += 1;
+		}
+	}
+
+	/**
+	 * Recover the initial startup race where the durable hosted child re-registers
+	 * between the authority read and the Router's first index refresh. The Router is
+	 * pinned to the incarnation authority proved; only a fresh authority read for
+	 * the same durable relation may move that pin.
+	 */
+	async #rebindInitialHostedRouter(previousRouter: SessionRouter): Promise<boolean> {
+		const pinned = this.#authorizedHostedChild;
+		const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
+		let authority: { relationId: string; endpointGeneration: number; endpointIncarnation: string };
+		try {
+			authority = await this.#requireHostedChildAuthority(lifecycle);
+		} catch (error) {
+			if (
+				error instanceof AttachedSessionError &&
+				(error.code === "session_unavailable" || error.code === "not_hosted_child")
+			)
+				this.#connectionState = "unavailable";
+			throw error;
+		}
+		if (!pinned || authority.relationId !== pinned.relationId) {
+			this.#connectionState = "unavailable";
+			throw new AttachedSessionError(
+				"not_hosted_child",
+				`Session ${this.sessionId} has a conflicting Broker hosted-child relation; attach is refused.`,
+			);
+		}
+		if (authority.endpointIncarnation === pinned.endpointIncarnation) return false;
+		this.#router = undefined;
+		this.#routerStarted = false;
+		await previousRouter
+			.stop()
+			.catch(error => logger.warn(`Attached session initial rebind stop failed: ${String(error)}`));
+		if (this.#isInactive()) return false;
+		this.#authorizedHostedChild = {
+			relationId: authority.relationId,
+			endpointIncarnation: authority.endpointIncarnation,
+		};
+		this.#closeAuthority = undefined;
+		this.#closeAuthorityStale = false;
+		const router = this.#createHostedRouter(authority);
+		this.#router = router;
+		try {
+			await router.start();
+		} catch (error) {
+			if (this.#router === router) {
+				this.#router = undefined;
+				this.#routerStarted = false;
+				await router.stop().catch(() => {});
+			}
+			throw error;
+		}
+		if (this.#router !== router) return false;
+		this.#routerStarted = true;
+		return true;
 	}
 
 	#createHostedRouter(hostedChild: {
@@ -883,6 +960,10 @@ export class AttachedSession {
 			},
 		});
 		return router;
+	}
+
+	#recordStartFailureState(): void {
+		if (this.#connectionState !== "unavailable") this.#connectionState = "connecting";
 	}
 
 	#isInactive(): boolean {
@@ -1162,6 +1243,8 @@ export class AttachedSession {
 			this.#generation += 1;
 			this.#snapshotSelection += 1;
 			this.#transcript = [];
+			this.#snapshotLoaded = false;
+			this.#focusAfterSnapshot = true;
 			this.#lastRingGeneration = undefined;
 			this.#lastRingSeq = 0;
 			this.#bufferedFrames = [];
@@ -1558,10 +1641,12 @@ export class AttachedSession {
 		if (this.#transcript.length === 0 && this.#connectionState === "unavailable") {
 			throw new AttachedSessionError("session_unavailable", "The attached session is unavailable.");
 		}
+		const incomplete =
+			!this.#snapshotLoaded && (this.#connectionState === "attached" || this.#connectionState === "reconnecting");
 		return {
 			entries: this.#transcript,
-			truncated: this.#historyGap,
-			retentionGap: this.#historyGap,
+			truncated: this.#historyGap || incomplete,
+			retentionGap: this.#historyGap || incomplete,
 		};
 	}
 
@@ -1836,35 +1921,61 @@ export class AttachedSession {
 		}
 	}
 
-	async refreshSnapshot(options: { throwOnFailure: boolean }): Promise<void> {
-		if (this.#disposed) return;
-		if (
-			this.#connectionState !== "attached" &&
-			this.#connectionState !== "connecting" &&
-			this.#connectionState !== "reconnecting"
-		)
-			return;
-		if (this.#snapshotInFlight) {
+	#canRefreshSnapshot(): boolean {
+		return (
+			!this.#disposed &&
+			(this.#connectionState === "attached" ||
+				this.#connectionState === "connecting" ||
+				this.#connectionState === "reconnecting")
+		);
+	}
+
+	refreshSnapshot(options: { throwOnFailure: boolean }): Promise<void> {
+		if (!this.#canRefreshSnapshot()) return Promise.resolve();
+		if (this.#snapshotFlight) {
 			this.#snapshotDirty = true;
-			return;
+			if (options.throwOnFailure) this.#snapshotDirtyThrowOnFailure = true;
+			return this.#snapshotFlight;
 		}
-		this.#snapshotInFlight = true;
-		try {
-			await this.#readSnapshotOnce(options.throwOnFailure);
-		} finally {
-			this.#snapshotInFlight = false;
-			const buffered = this.#bufferedFrames;
-			this.#bufferedFrames = [];
-			for (const entry of buffered) {
-				if (!entry.current || entry.generation !== this.#attachmentGeneration) continue;
-				this.#applyFrame(entry.frame, entry.generation);
-			}
-			if (this.#snapshotDirty) {
-				this.#snapshotDirty = false;
-				if (!this.#disposed && this.#connectionState === "attached") {
-					void this.refreshSnapshot({ throwOnFailure: false }).catch(() => {});
+		const flight = this.#drainSnapshotRefresh(options.throwOnFailure).finally(() => {
+			if (this.#snapshotFlight === flight) this.#snapshotFlight = undefined;
+		});
+		this.#snapshotFlight = flight;
+		return flight;
+	}
+
+	async #drainSnapshotRefresh(throwOnFailure: boolean): Promise<void> {
+		let shouldThrow = throwOnFailure;
+		for (;;) {
+			this.#snapshotDirty = false;
+			this.#snapshotDirtyThrowOnFailure = false;
+			let failure: unknown;
+			let failed = false;
+			this.#snapshotInFlight = true;
+			try {
+				await this.#readSnapshotOnce(shouldThrow);
+			} catch (error) {
+				failed = true;
+				failure = error;
+			} finally {
+				this.#snapshotInFlight = false;
+				const buffered = this.#bufferedFrames;
+				this.#bufferedFrames = [];
+				for (const entry of buffered) {
+					if (!entry.current || entry.generation !== this.#attachmentGeneration) continue;
+					this.#applyFrame(entry.frame, entry.generation);
 				}
 			}
+			if (failed) {
+				if (this.#snapshotDirty && this.#canRefreshSnapshot()) {
+					this.#snapshotDirty = false;
+					this.#snapshotDirtyThrowOnFailure = false;
+					void this.refreshSnapshot({ throwOnFailure: false }).catch(() => {});
+				}
+				throw failure;
+			}
+			if (!this.#snapshotDirty || !this.#canRefreshSnapshot()) return;
+			if (this.#snapshotDirtyThrowOnFailure) shouldThrow = true;
 		}
 	}
 
@@ -1958,7 +2069,11 @@ export class AttachedSession {
 		if (!complete) gap = true;
 		if (this.#disposed || selection !== this.#snapshotSelection) return;
 		if (generation !== this.#attachmentGeneration) return;
-		this.#transcript = [...entries.values()];
+		const transcript = [...entries.values()];
+		const transcriptChanged = !sameTranscript(this.#transcript, transcript);
+		const previousGap = this.#historyGap;
+		this.#transcript = transcript;
+		this.#snapshotLoaded = true;
 		if (gap) this.#markHistoryGap("Some earlier session transcript was unavailable.");
 		else {
 			this.#historyGap = false;
@@ -1973,6 +2088,10 @@ export class AttachedSession {
 			}
 		}
 		this.#emitChange();
+		if (this.#focusAfterSnapshot || transcriptChanged || previousGap !== this.#historyGap) {
+			this.#focusAfterSnapshot = false;
+			this.#emitFocus(undefined);
+		}
 	}
 
 	#applyFrame(frame: SessionRouterFrame, generation: number): void {
@@ -2178,6 +2297,19 @@ class SnapshotRetentionGap extends Error {
 		super(message);
 		this.name = "SnapshotRetentionGap";
 	}
+}
+
+function sameTranscript(
+	previous: readonly { id: string; text: string }[],
+	next: readonly { id: string; text: string }[],
+): boolean {
+	if (previous.length !== next.length) return false;
+	for (let index = 0; index < previous.length; index += 1) {
+		const before = previous[index];
+		const after = next[index];
+		if (!before || !after || before.id !== after.id || before.text !== after.text) return false;
+	}
+	return true;
 }
 
 function sameInteractions(previous: readonly AttachedInteraction[], next: readonly AttachedInteraction[]): boolean {

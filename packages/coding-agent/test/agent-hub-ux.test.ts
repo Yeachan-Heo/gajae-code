@@ -1,7 +1,11 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
-import { formatAttachCommand, formatAttachCommandAffordance } from "../src/modes/attach-command";
+import {
+	formatAttachCommand,
+	formatAttachCommandAffordance,
+	resolveAttachCommandLauncher,
+} from "../src/modes/attach-command";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -614,6 +618,54 @@ test("windows attach commands default to cmd.exe quoting and offer PowerShell qu
 	}
 	expect(formatAttachCommand("alpha", "C:\\Users\\a!USERNAME!\\gjc agent", "win32", "powershell")).toBe(
 		"gjc attach 'alpha' --agent-dir 'C:\\Users\\a!USERNAME!\\gjc agent'",
+	);
+});
+
+test("source-run attach commands use the active Bun launcher", () => {
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"],
+			execPath: "/opt/bun/bin/bun",
+			compiled: false,
+		}),
+	).toEqual(["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "src/cli.ts"],
+			execPath: "/opt/bun/bin/bun",
+			cwd: "/repo/packages/coding-agent",
+			compiled: false,
+		}),
+	).toEqual(["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "/repo/packages/coding-agent/test/attach.test.ts"],
+			execPath: "/opt/bun/bin/bun",
+			compiled: false,
+		}),
+	).toEqual(["gjc"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["gjc"],
+			execPath: "/home/user/.local/bin/gjc",
+			compiled: true,
+		}),
+	).toEqual(["gjc"]);
+	expect(
+		formatAttachCommand("alpha", "/tmp/gjc agent", "linux", undefined, [
+			"/opt/my bun/bun",
+			"/repo/with space/cli.ts",
+		]),
+	).toBe("'/opt/my bun/bun' '/repo/with space/cli.ts' attach alpha --agent-dir '/tmp/gjc agent'");
+	const percentLauncher = formatAttachCommand("alpha", "C:\\gjc agent", "win32", undefined, [
+		"C:\\Users\\%USERNAME%\\bun.exe",
+		"C:\\repo\\cli.ts",
+	]);
+	expect(percentLauncher).not.toContain("%");
+	const prefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+	expect(percentLauncher.startsWith(prefix)).toBe(true);
+	expect(Buffer.from(percentLauncher.slice(prefix.length), "base64").toString("utf16le")).toBe(
+		"'C:\\Users\\%USERNAME%\\bun.exe' 'C:\\repo\\cli.ts' attach 'alpha' --agent-dir 'C:\\gjc agent'",
 	);
 });
 
