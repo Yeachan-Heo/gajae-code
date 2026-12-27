@@ -6760,13 +6760,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
 
 		// Keep the built-in registered for model switches, but out of the active prompt and tools elsewhere.
-		if (
-			!modelSupportsVideoAttachments(model) ||
+		const baseToolNames = initialToolNames;
+		const toolNamesForModel = (candidate: Model<Api> | undefined): string[] =>
+			!modelSupportsVideoAttachments(candidate) ||
 			sessionManager.isFilesystemConfined() ||
 			settings.get("images.blockImages")
-		) {
-			initialToolNames = initialToolNames.filter(name => name !== "video_read");
-		}
+				? baseToolNames.filter(name => name !== "video_read")
+				: [...baseToolNames];
+		initialToolNames = toolNamesForModel(model);
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
@@ -6910,18 +6911,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			toolContextStore.setUIContext(uiContext, hasUI);
 		};
 
-		const initialTools = initialToolNames
-			.map(name => toolRegistry.get(name))
-			.filter((tool): tool is AgentTool => tool !== undefined)
-			// AgentSession tool wrapping is not installed until after Agent construction.
-			.map(tool =>
-				guardToolForUltragoalAsk(
-					tool,
-					() => sessionManager.getCwd(),
-					() => ({ sessionId: sessionManager.getSessionId?.() ?? null }),
-					() => session?.getSessionAgentDir(),
-				),
-			);
+		const materializeInitialTools = (toolNames: readonly string[]) =>
+			toolNames
+				.map(name => toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => tool !== undefined)
+				// AgentSession tool wrapping is not installed until after Agent construction.
+				.map(tool =>
+					guardToolForUltragoalAsk(
+						tool,
+						() => sessionManager.getCwd(),
+						() => ({ sessionId: sessionManager.getSessionId?.() ?? null }),
+						() => session?.getSessionAgentDir(),
+					),
+				);
+		let initialTools = materializeInitialTools(initialToolNames);
 
 		const openaiWebsocketSetting = settings.get("providers.openaiWebsockets") ?? "off";
 		const preferOpenAICodexWebsockets =
@@ -7194,14 +7197,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						`Model ${failedModelLabel} is no longer available after its provider configuration changed.`,
 					);
 				}
-				// Tool metadata uses the model selector, and even same-API models can differ on intent.
+				// Tool metadata uses the model selector, and even same-API models can differ on intent or tools.
+				const reboundToolNames = toolNamesForModel(rebound);
+				const toolNamesChanged =
+					reboundToolNames.length !== initialToolNames.length ||
+					reboundToolNames.some((name, index) => name !== initialToolNames[index]);
 				let reboundPrompt = systemPrompt;
 				if (
+					toolNamesChanged ||
 					rebound.provider !== provider ||
 					rebound.id !== id ||
 					supportsIntentField(rebound) !== supportsIntentField(selected)
 				) {
-					const rebuilt = await rebuildSystemPrompt(initialToolNames, toolRegistry, rebound);
+					const rebuilt = await rebuildSystemPrompt(reboundToolNames, toolRegistry, rebound);
 					// A commit during prompt construction must retry from the original chain position.
 					if (commitSinceSelection()) continue;
 					reboundPrompt = rebuilt.systemPrompt;
@@ -7226,6 +7234,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					}
 				}
 				if (commitSinceSelection()) continue;
+				if (toolNamesChanged) {
+					initialToolNames = reboundToolNames;
+					initialTools = materializeInitialTools(reboundToolNames);
+				}
 				systemPrompt = reboundPrompt;
 				restoredSavedSelector = reboundSelector;
 				model = rebound;
