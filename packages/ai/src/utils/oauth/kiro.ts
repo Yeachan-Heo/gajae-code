@@ -474,55 +474,6 @@ export async function loginKiro(options: KiroLoginOptions): Promise<OAuthCredent
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SSO cache import (reuse existing ~/.aws/sso/cache/*.json pattern)
-// ─────────────────────────────────────────────────────────────────────────────
-
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { getTrustedHomeDir } from "@gajae-code/utils";
-
-interface SsoCachedAccessToken {
-	accessToken: string;
-	expiresAt?: number;
-	startUrl?: string;
-	region?: string;
-}
-
-/**
- * Attempt to import a cached SSO access token from `~/.aws/sso/cache/`.
- * Returns the token if a valid (non-expired) one exists, otherwise undefined.
- *
- * This reuses the documented AWS CLI SSO cache location, not any third-party
- * credential store.
- */
-export function importSsoCacheToken(): OAuthCredentials | undefined {
-	const homeDir = getTrustedHomeDir();
-	const cacheDir = path.join(homeDir, ".aws", "sso", "cache");
-
-	let files: string[];
-	try {
-		files = fs.readdirSync(cacheDir).filter(f => f.endsWith(".json"));
-	} catch {
-		return undefined;
-	}
-
-	for (const file of files) {
-		try {
-			const raw = fs.readFileSync(path.join(cacheDir, file), "utf8");
-			const cached = JSON.parse(raw) as SsoCachedAccessToken;
-			if (!cached.accessToken) continue;
-			if (cached.expiresAt && cached.expiresAt * 1000 < Date.now()) continue;
-			return {
-				access: cached.accessToken,
-				refresh: "",
-				expires: cached.expiresAt ? cached.expiresAt * 1000 : Date.now() + 3600_000,
-			};
-		} catch {}
-	}
-	return undefined;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 

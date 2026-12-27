@@ -31,7 +31,7 @@ import {
 	isCanonicalGjcWorkflowSkillFilesystemAlias,
 } from "../skill-state/canonical-skills";
 import { wrapUntrustedContent } from "../tools/fetch";
-import { expandTilde } from "../tools/path-utils";
+import { expandTilde } from "../utils/expand-tilde";
 import type { LoadedSubskillActivation } from "./gjc-plugins";
 import { buildSubskillInjection } from "./gjc-plugins/injection";
 import { renderSkillAdvertisement } from "./gjc-plugins/runtime-adapters";

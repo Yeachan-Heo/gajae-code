@@ -18,6 +18,7 @@ import {
 	resolveRalplanMaxIterations,
 	resolveRalplanMaxReviewPassesPerLane,
 	runNativeRalplanCommand,
+	scrubRalplanPersistedBody,
 } from "@gajae-code/coding-agent/gjc-runtime/ralplan-runtime";
 import {
 	GJC_RALPLAN_ARTIFACT_ENV,
@@ -36,6 +37,7 @@ import {
 	STATE_CLEAR_PRECONDITION_FAILED_STATUS,
 } from "@gajae-code/coding-agent/gjc-runtime/state-runtime";
 import * as stateWriter from "@gajae-code/coding-agent/gjc-runtime/state-writer";
+import { projectLatestRalplanRun } from "@gajae-code/coding-agent/gjc-runtime/workflow-recovery-projection";
 import { ensureWorkflowSkillActivationSeed } from "@gajae-code/coding-agent/hooks/skill-state";
 import { readVisibleSkillActiveState } from "@gajae-code/coding-agent/skill-state/active-state";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
@@ -3240,6 +3242,75 @@ describe("Ralplan final replay projection ownership", () => {
 });
 
 describe("ralplan crash-gap dedupe repair", () => {
+	it("replays an older-format Critic file before fresh-lane generation at the default budget", async () => {
+		const root = await tempDir();
+		const init = Bun.spawn(["git", "init", "--quiet", root], { stdout: "pipe", stderr: "pipe" });
+		expect(await init.exited).toBe(0);
+		const commit = Bun.spawn(
+			[
+				"git",
+				"-c",
+				"user.email=test@gjc.local",
+				"-c",
+				"user.name=gjc-test",
+				"commit",
+				"--allow-empty",
+				"-m",
+				"init",
+			],
+			{ cwd: root, stdout: "pipe", stderr: "pipe" },
+		);
+		expect(await commit.exited).toBe(0);
+		const runId = "older-critic-recovery";
+		const seed = await runNativeRalplanCommand(
+			["--worktree-root", root, "--session-id", TEST_SESSION_ID, "--run-id", runId, "--json", "review recovery"],
+			root,
+		);
+		expect(seed).toMatchObject({ status: 0 });
+		const planner = await writeRalplanArtifact(root, runId, "planner", 1, "# Plan");
+		expect(planner.status).toBe(0);
+		const plannerReceipt = JSON.parse(planner.stdout ?? "{}");
+		const artifactPath = ralplanPlanPath(root, runId, "stage-02-critic.md");
+		const original = scrubRalplanPersistedBody(
+			"critic",
+			`# Verdict\nOKAY\n\n# Claim Checks\nReviewed ${plannerReceipt.path} (${plannerReceipt.sha256}), stage_n 1.\n\n# Required Changes\nNone.\n`,
+		);
+		await Bun.write(artifactPath, original);
+		const args = [
+			"--write",
+			"--worktree-root",
+			root,
+			"--session-id",
+			TEST_SESSION_ID,
+			"--run-id",
+			runId,
+			"--stage",
+			"critic",
+			"--stage_n",
+			"2",
+			"--artifact",
+			artifactPath,
+			"--json",
+		];
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const recovery = await runNativeRalplanCommand(args, root);
+			expect(recovery).toMatchObject({ status: 0 });
+			expect(JSON.parse(recovery.stdout ?? "{}")).toMatchObject({
+				stage: "critic",
+				stage_n: 2,
+				path: artifactPath,
+				sha256: createHash("sha256").update(original).digest("hex"),
+				deduplicated: true,
+			});
+		}
+		expect(await Bun.file(artifactPath).text()).toBe(original);
+		const rows = Bun.JSONL.parse(await Bun.file(ralplanPlanPath(root, runId, "index.jsonl")).text());
+		expect(rows).toHaveLength(2);
+		const extraPass = await writeRalplanArtifact(root, runId, "critic", 3, "# Verdict\nOKAY\n# Analysis\nClean");
+		expect(extraPass.status).toBe(3);
+		expect(extraPass.stdout).toContain(PLANNING_STUCK_MARKER);
+	});
+
 	it("repairs an identical on-disk retry without consuming a second lane pass", async () => {
 		const root = await tempDir();
 		const runId = "repair-identical";
@@ -3862,16 +3933,357 @@ describe("ralplan review lane budget rigor and receipts", () => {
 });
 
 describe("ralplan HUD lane verdict carriage", () => {
+	it("returns same-stage sibling verdicts without overwriting the latest projection", async () => {
+		for (const firstLane of ["architect", "critic"] as const) {
+			const root = await tempDir();
+			const runId = "sibling-replay";
+			const secondLane = firstLane === "architect" ? "critic" : "architect";
+			const content = { architect: "## Architectural Status\n**CLEAR**", critic: "## Verdict\n**OKAY**" };
+			const verdict = { architect: "CLEAR", critic: "OKAY" };
+			expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+			for (const lane of [firstLane, secondLane] as const) {
+				expect(
+					(await writeRalplanLaneVerdictArtifact(root, runId, lane, 2, content[lane], verdict[lane])).status,
+				).toBe(0);
+			}
+			const before = await fs.readFile(ralplanStatePath(root), "utf-8");
+			const replay = await writeRalplanLaneVerdictArtifact(
+				root,
+				runId,
+				firstLane,
+				2,
+				content[firstLane],
+				verdict[firstLane],
+			);
+			expect(replay.status).toBe(0);
+			expect(JSON.parse(replay.stdout ?? "{}").lane_verdict).toEqual({
+				lane: firstLane,
+				verdict: verdict[firstLane],
+			});
+			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(before);
+		}
+	});
+
+	it("replays a distinct-stage orphan Architect receipt without replacing the newer Critic projection", async () => {
+		const root = await tempDir();
+		const runId = "distinct-stage-orphan-architect";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+		const criticContent = "## Verdict\n**OKAY**";
+		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, criticContent, "OKAY")).status).toBe(0);
+		const runDir = ralplanRunDir(root, runId);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**\n";
+		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), architectContent, "utf-8");
+		const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+		const replay = await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, architectContent, "CLEAR");
+		expect(replay.status, replay.stderr).toBe(0);
+		expect(JSON.parse(replay.stdout ?? "{}")).toMatchObject({
+			deduplicated: true,
+			lane_verdict: { lane: "architect", verdict: "CLEAR" },
+		});
+		expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+		const indexRows = (await fs.readFile(path.join(runDir, "index.jsonl"), "utf-8"))
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { stage?: string; stage_n?: number });
+		expect(indexRows.some(row => row.stage === "architect" && row.stage_n === 2)).toBe(true);
+	});
+
+	it("replays an unindexed Critic receipt through the shell-independent env route with an apostrophe workspace path", async () => {
+		const root = await tempDir();
+		const workspace = path.join(root, "apostrophe's workspace");
+		await fs.mkdir(workspace, { recursive: true });
+		const runId = "apostrophe-env-run";
+		expect((await writeRalplanArtifact(workspace, runId, "planner", 1, "# plan")).status).toBe(0);
+		const runDir = ralplanRunDir(workspace, runId);
+		const content = "## Verdict\n**OKAY**\n";
+		await fs.writeFile(path.join(runDir, "stage-02-critic.md"), content, "utf-8");
+		const previousRunId = process.env.GJC_RALPLAN_RUN_ID;
+		const previousArtifact = process.env[GJC_RALPLAN_ARTIFACT_ENV];
+		try {
+			process.env.GJC_RALPLAN_RUN_ID = runId;
+			process.env[GJC_RALPLAN_ARTIFACT_ENV] = content;
+			const replay = await runNativeRalplanCommand(
+				[
+					"--write",
+					"--stage",
+					"critic",
+					"--stage_n",
+					"2",
+					"--artifact-env",
+					GJC_RALPLAN_ARTIFACT_ENV,
+					"--lane-verdict",
+					"OKAY",
+					"--json",
+				],
+				workspace,
+			);
+			expect(replay.status, replay.stderr).toBe(0);
+			const receipt = JSON.parse(replay.stdout ?? "{}");
+			expect(receipt.path).toBe(path.join(runDir, "stage-02-critic.md"));
+			expect(receipt.path).toContain("apostrophe's workspace");
+			expect(receipt.lane_verdict).toEqual({ lane: "critic", verdict: "OKAY" });
+		} finally {
+			if (previousRunId === undefined) delete process.env.GJC_RALPLAN_RUN_ID;
+			else process.env.GJC_RALPLAN_RUN_ID = previousRunId;
+			if (previousArtifact === undefined) delete process.env[GJC_RALPLAN_ARTIFACT_ENV];
+			else process.env[GJC_RALPLAN_ARTIFACT_ENV] = previousArtifact;
+		}
+	});
+
+	it("does not rewind a newer verdict or repair an obsolete indexed stage", async () => {
+		for (const newerVerdict of [true, false]) {
+			const root = await tempDir();
+			const runId = "older-indexed-replay";
+			const oldContent = "## Verdict\n**ITERATE**";
+			expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+			expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 4, oldContent, "ITERATE")).status).toBe(
+				0,
+			);
+			expect((await writeRalplanArtifact(root, runId, "revision", 5, "# revised plan")).status).toBe(0);
+			const newer = newerVerdict
+				? await writeRalplanLaneVerdictArtifact(root, runId, "critic", 6, "## Verdict\n**OKAY**", "OKAY")
+				: await writeRalplanArtifact(root, runId, "critic", 6, "## Verdict\n**OKAY**");
+			expect(newer.status).toBe(0);
+			const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+			const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 4, oldContent, "ITERATE");
+			expect(replay.status).toBe(0);
+			expect(JSON.parse(replay.stdout ?? "{}").lane_verdict).toBeUndefined();
+			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+		}
+	});
+
+	it("rejects conflicting indexed verdict replays and preserves the original review route", async () => {
+		for (const verdict of ["REJECT", "ITERATE"]) {
+			const root = await tempDir();
+			const runId = "conflicting-indexed-verdict";
+			const content = `## Verdict\n**${verdict}**`;
+			expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+			expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, content, verdict)).status).toBe(0);
+			const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+			const conflict = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, content, "OKAY");
+			expect(conflict.status).toBe(2);
+			expect(conflict.stderr).toContain("conflicting lane verdict");
+			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+			const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, content, verdict);
+			expect(replay.status).toBe(0);
+			expect(JSON.parse(replay.stdout ?? "{}").lane_verdict).toEqual({ lane: "critic", verdict });
+		}
+	});
+
+	it("refuses unbound and conflicting artifact verdicts during indexed and crash-gap repair", async () => {
+		for (const indexed of [true, false]) {
+			for (const content of [
+				"# review",
+				"## Verdict\n**REJECT**",
+				"## Verdict\n**ITERATE**",
+				"## Verdict\n**OKAY**\n## Verdict\n**REJECT**",
+			]) {
+				const root = await tempDir();
+				const runId = "unbound-verdict-repair";
+				expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+				if (indexed) {
+					expect((await writeRalplanArtifact(root, runId, "critic", 2, content)).status).toBe(0);
+				} else {
+					await fs.writeFile(path.join(ralplanRunDir(root, runId), "stage-02-critic.md"), `${content}\n`);
+				}
+				const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+				const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, content, "OKAY");
+				expect(replay.status).toBe(2);
+				expect(replay.stderr).toContain("artifact-bound lane verdict");
+				expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+			}
+		}
+	});
+
+	it("restores indexed replay verdicts without leaking them into another run", async () => {
+		const root = await tempDir();
+		const runId = "indexed-verdict-recovery";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+		for (const [lane, stageN, verdict] of [
+			["architect", 2, "CLEAR"],
+			["critic", 3, "ITERATE"],
+		] as const) {
+			const content = `## ${lane === "critic" ? "Verdict" : "Architectural Status"}\n**${verdict}**`;
+			expect((await writeRalplanArtifact(root, runId, lane, stageN, content)).status).toBe(0);
+			const replay = await writeRalplanLaneVerdictArtifact(root, runId, lane, stageN, content, verdict);
+			expect(replay.status).toBe(0);
+			expect(JSON.parse(replay.stdout ?? "{}")).toMatchObject({
+				deduplicated: true,
+				lane_verdict: { lane, verdict },
+			});
+			expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
+				last_review_verdict: verdict,
+				last_review_verdict_lane: lane,
+				last_review_verdict_stage_n: stageN,
+			});
+		}
+		expect((await writeRalplanArtifact(root, "other-run", "planner", 1, "# other plan")).status).toBe(0);
+		const stale = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"critic",
+			3,
+			"## Verdict\n**ITERATE**",
+			"ITERATE",
+		);
+		expect(stale.status).toBe(0);
+		expect(JSON.parse(stale.stdout ?? "{}").lane_verdict).toBeUndefined();
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8")).last_review_verdict).toBeUndefined();
+	});
+
+	it("joins a replayed lower-stage orphan Critic with a preserved newer Architect verdict", async () => {
+		const root = await tempDir();
+		const runId = "orphan-critic-preserved-architect";
+		const planContent = "Fix widget parser.\n\n## Accepted Scope\n- parser/lookahead.ts\n";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, planContent)).status).toBe(0);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**";
+		const architect = await writeRalplanLaneVerdictArtifact(root, runId, "architect", 3, architectContent, "CLEAR");
+		expect(architect.status).toBe(0);
+		const criticContent = "## Verdict\n**OKAY**";
+		await fs.writeFile(ralplanPlanPath(root, runId, "stage-02-critic.md"), `${criticContent}\n`, "utf-8");
+		await fs.writeFile(
+			path.join(ralplanRunDir(root, runId), "stage-02-critic.planner.json"),
+			JSON.stringify({
+				stage: "planner",
+				stage_n: 1,
+				path: ralplanPlanPath(root, runId, "stage-01-planner.md"),
+				sha256: createHash("sha256").update(planContent).digest("hex"),
+			}),
+			"utf-8",
+		);
+		const before = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(before?.nextAction.actionClass).toBe("run-plan-review");
+		expect(before?.nextAction.detail).toContain("Recover the unindexed Critic receipt");
+		expect(before?.nextAction.detail).toContain("--stage_n 2");
+		const replay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, criticContent, "OKAY");
+		expect(replay.status).toBe(0);
+		expect(JSON.parse(replay.stdout ?? "{}")).toMatchObject({
+			deduplicated: true,
+			lane_verdict: { lane: "critic", verdict: "OKAY" },
+		});
+		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
+			last_review_verdict: "CLEAR",
+			last_review_verdict_lane: "architect",
+			last_review_verdict_stage_n: 3,
+		});
+		const after = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(after?.nextAction.actionClass).toBe("reconcile-intent");
+	});
+
+	it("restores the Planner binding for a replayed legacy indexed review row before a clean join", async () => {
+		const root = await tempDir();
+		const runId = "legacy-indexed-review-join";
+		const planContent = "Fix widget parser.\n\n## Accepted Scope\n- parser/lookahead.ts\n";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, planContent)).status).toBe(0);
+		const runDir = ralplanRunDir(root, runId);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**";
+		const criticContent = "## Verdict\n**OKAY**";
+		const architectBody = `${architectContent}\n`;
+		const criticBody = `${criticContent}\n`;
+		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), architectBody, "utf-8");
+		await fs.writeFile(path.join(runDir, "stage-03-critic.md"), criticBody, "utf-8");
+		// Base-era review rows recorded stage/path/digest without a Planner binding
+		// or sidecar. Replaying them must persist the verifiable binding the current
+		// review join gate requires.
+		const indexPath = path.join(runDir, "index.jsonl");
+		const baseRows = (await fs.readFile(indexPath, "utf-8"))
+			.trim()
+			.split("\n")
+			.filter(line => line.trim().length > 0);
+		baseRows.push(
+			JSON.stringify({
+				stage: "architect",
+				stage_n: 2,
+				path: ralplanPlanPath(root, runId, "stage-02-architect.md"),
+				created_at: new Date().toISOString(),
+				sha256: createHash("sha256").update(architectBody).digest("hex"),
+			}),
+			JSON.stringify({
+				stage: "critic",
+				stage_n: 3,
+				path: ralplanPlanPath(root, runId, "stage-03-critic.md"),
+				created_at: new Date().toISOString(),
+				sha256: createHash("sha256").update(criticBody).digest("hex"),
+			}),
+		);
+		await fs.writeFile(indexPath, `${baseRows.join("\n")}\n`, "utf-8");
+
+		const architectReplay = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"architect",
+			2,
+			architectContent,
+			"CLEAR",
+		);
+		expect(architectReplay.status, architectReplay.stderr).toBe(0);
+		expect(JSON.parse(architectReplay.stdout ?? "{}").deduplicated).toBe(true);
+		const criticReplay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, criticContent, "OKAY");
+		expect(criticReplay.status, criticReplay.stderr).toBe(0);
+		expect(JSON.parse(criticReplay.stdout ?? "{}").deduplicated).toBe(true);
+
+		const projected = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(projected?.nextAction.actionClass).toBe("reconcile-intent");
+	});
+
+	it("repairs an unindexed base-era review artifact with an indexed Planner binding and joins cleanly", async () => {
+		const root = await tempDir();
+		const runId = "legacy-orphan-review-join";
+		const planContent = "Fix widget parser.\n\n## Accepted Scope\n- parser/lookahead.ts\n";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, planContent)).status).toBe(0);
+		const runDir = ralplanRunDir(root, runId);
+		const architectContent = "## Architectural Status\n**CLEAR**\n## Code Review Recommendation\n**APPROVE**";
+		const criticContent = "## Verdict\n**OKAY**";
+		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), `${architectContent}\n`, "utf-8");
+		await fs.writeFile(path.join(runDir, "stage-03-critic.md"), `${criticContent}\n`, "utf-8");
+
+		const architectReplay = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"architect",
+			2,
+			architectContent,
+			"CLEAR",
+		);
+		expect(architectReplay.status, architectReplay.stderr).toBe(0);
+		const criticReplay = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, criticContent, "OKAY");
+		expect(criticReplay.status, criticReplay.stderr).toBe(0);
+
+		const rows = (await fs.readFile(path.join(runDir, "index.jsonl"), "utf-8"))
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as Record<string, unknown>);
+		for (const stage of ["architect", "critic"]) {
+			expect(rows.some(row => row.stage === stage && row.planner_receipt !== undefined)).toBe(true);
+		}
+		const projected = await projectLatestRalplanRun({ cwd: root, sessionId: TEST_SESSION_ID });
+		expect(projected?.nextAction.actionClass).toBe("reconcile-intent");
+	});
+
 	it("composes current-lane pass counts and the latest lane verdict", async () => {
 		const root = await tempDir();
 		const runId = "hud-composition";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 
-		const architect = await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "BLOCK");
+		const architect = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"architect",
+			2,
+			"## Architectural Status\n**BLOCK**",
+			"BLOCK",
+		);
 		expect(architect.status).toBe(0);
 		expect(JSON.parse(architect.stdout ?? "{}").lane_verdict).toEqual({ lane: "architect", verdict: "BLOCK" });
 
-		const critic = await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, "# critique", "iterate");
+		const critic = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"critic",
+			3,
+			"## Verdict\n**ITERATE**",
+			"iterate",
+		);
 		expect(critic.status).toBe(0);
 		expect(JSON.parse(critic.stdout ?? "{}").lane_verdict).toEqual({ lane: "critic", verdict: "ITERATE" });
 		expect(JSON.parse(await fs.readFile(ralplanStatePath(root), "utf-8"))).toMatchObject({
@@ -3892,9 +4304,16 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runDir = ralplanRunDir(root, runId);
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 		await fs.mkdir(runDir, { recursive: true });
-		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), "# architecture\n", "utf-8");
+		await fs.writeFile(path.join(runDir, "stage-02-architect.md"), "## Architectural Status\n`WATCH`\n", "utf-8");
 
-		const repaired = await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "WATCH");
+		const repaired = await writeRalplanLaneVerdictArtifact(
+			root,
+			runId,
+			"architect",
+			2,
+			"## Architectural Status\n`WATCH`",
+			"WATCH",
+		);
 		expect(repaired.status).toBe(0);
 		expect(JSON.parse(repaired.stdout ?? "{}")).toMatchObject({
 			deduplicated: true,
@@ -3913,7 +4332,11 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const activeRunId = "hud-active-run";
 		const staleRunDir = ralplanRunDir(root, staleRunId);
 		expect((await writeRalplanArtifact(root, staleRunId, "planner", 1, "# stale plan")).status).toBe(0);
-		await fs.writeFile(path.join(staleRunDir, "stage-02-architect.md"), "# stale architecture\n", "utf-8");
+		await fs.writeFile(
+			path.join(staleRunDir, "stage-02-architect.md"),
+			"## Architectural Status\n**BLOCK**\n",
+			"utf-8",
+		);
 		expect((await writeRalplanArtifact(root, activeRunId, "planner", 1, "# active plan")).status).toBe(0);
 
 		const repaired = await writeRalplanLaneVerdictArtifact(
@@ -3921,7 +4344,7 @@ describe("ralplan HUD lane verdict carriage", () => {
 			staleRunId,
 			"architect",
 			2,
-			"# stale architecture",
+			"## Architectural Status\n**BLOCK**",
 			"BLOCK",
 		);
 		expect(repaired.status).toBe(0);
@@ -3950,7 +4373,16 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runId = "hud-state-then-artifact";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "BLOCK")).status,
+			(
+				await writeRalplanLaneVerdictArtifact(
+					root,
+					runId,
+					"architect",
+					2,
+					"## Architectural Status\n**BLOCK**",
+					"BLOCK",
+				)
+			).status,
 		).toBe(0);
 		expect(
 			(
@@ -3970,7 +4402,9 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const root = await tempDir();
 		const runId = "state-after-artifact";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
-		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "# critique", "ITERATE")).status).toBe(0);
+		expect(
+			(await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "## Verdict\n**ITERATE**", "ITERATE")).status,
+		).toBe(0);
 		expect(
 			(
 				await runNativeStateCommand(
@@ -3994,7 +4428,9 @@ describe("ralplan HUD lane verdict carriage", () => {
 				)
 			).status,
 		).toBe(0);
-		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "# critique", "OKAY")).status).toBe(0);
+		expect(
+			(await writeRalplanLaneVerdictArtifact(root, runId, "critic", 2, "## Verdict\n**OKAY**", "OKAY")).status,
+		).toBe(0);
 		expect(
 			(
 				await runNativeStateCommand(
@@ -4022,7 +4458,16 @@ describe("ralplan HUD lane verdict carriage", () => {
 		);
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "CLEAR")).status,
+			(
+				await writeRalplanLaneVerdictArtifact(
+					root,
+					runId,
+					"architect",
+					2,
+					"## Architectural Status\n**CLEAR**",
+					"CLEAR",
+				)
+			).status,
 		).toBe(0);
 		expect((await readRalplanHudChips(root)).find(chip => chip.label === "arch")?.value).toBe("1/3");
 	});
@@ -4032,9 +4477,20 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runId = "hud-chip-cap";
 		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runId, "architect", 2, "# architecture", "CLEAR")).status,
+			(
+				await writeRalplanLaneVerdictArtifact(
+					root,
+					runId,
+					"architect",
+					2,
+					"## Architectural Status\n**CLEAR**",
+					"CLEAR",
+				)
+			).status,
 		).toBe(0);
-		expect((await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, "# critique", "OKAY")).status).toBe(0);
+		expect(
+			(await writeRalplanLaneVerdictArtifact(root, runId, "critic", 3, "## Verdict\n**OKAY**", "OKAY")).status,
+		).toBe(0);
 		const reviewChips = await readRalplanHudChips(root);
 		expect(reviewChips).toHaveLength(6);
 		expect(reviewChips.map(chip => chip.label)).toEqual(["stage", "iter", "stages", "arch", "crit", "verdict"]);
@@ -4050,6 +4506,28 @@ describe("ralplan HUD lane verdict carriage", () => {
 		expect(finalChips.length).toBeLessThanOrEqual(6);
 		expect(finalChips.map(chip => chip.label)).toEqual(["pending", "stage", "iter", "stages", "verdict", "handoff"]);
 		expect(finalChips.find(chip => chip.label === "handoff")?.value).toBe("off→off");
+	});
+
+	it("rejects a fresh artifact-bound lane verdict that disagrees with the artifact before persisting", async () => {
+		const root = await tempDir();
+		const runId = "fresh-lane-verdict-mismatch";
+		expect((await writeRalplanArtifact(root, runId, "planner", 1, "# plan")).status).toBe(0);
+		const stateBefore = await fs.readFile(ralplanStatePath(root), "utf-8");
+		for (const [label, content, verdict] of [
+			["missing-section", "# review", "OKAY"],
+			["critic-reject", "## Verdict\n**REJECT**\n", "OKAY"],
+			["critic-iterate", "## Verdict\n**ITERATE**\n", "OKAY"],
+			["architect-block", "## Architectural Status\n**BLOCK**\n", "CLEAR"],
+		] as const) {
+			const stage = label.startsWith("architect") ? "architect" : "critic";
+			const result = await writeRalplanLaneVerdictArtifact(root, runId, stage, 2, content, verdict);
+			expect(result.status).toBe(2);
+			expect(result.stderr).toContain("artifact-bound lane verdict");
+			expect(await fs.readFile(ralplanStatePath(root), "utf-8")).toBe(stateBefore);
+			expect(
+				await fs.stat(ralplanPlanPath(root, runId, `stage-02-${stage}.md`)).catch(() => undefined),
+			).toBeUndefined();
+		}
 	});
 
 	it("rejects invalid, wrong-lane, and non-lane --lane-verdict values", async () => {
@@ -4089,7 +4567,8 @@ describe("ralplan HUD lane verdict carriage", () => {
 		const runTwo = "hud-reset-two";
 		expect((await writeRalplanArtifact(root, runOne, "planner", 1, "# plan one")).status).toBe(0);
 		expect(
-			(await writeRalplanLaneVerdictArtifact(root, runOne, "critic", 2, "# critique one", "ITERATE")).status,
+			(await writeRalplanLaneVerdictArtifact(root, runOne, "critic", 2, "## Verdict\n**ITERATE**", "ITERATE"))
+				.status,
 		).toBe(0);
 		expect(
 			(

@@ -742,9 +742,13 @@ export class HookSelectorComponent extends Container {
 		const currentText = editor.getExpandedText();
 		try {
 			this.#tui.suspend();
-			const result = await openInEditor(editorCmd, currentText);
-			if (result !== null) {
-				editor.setText(result);
+			try {
+				const result = await openInEditor(editorCmd, currentText);
+				if (result !== null) {
+					editor.setText(result);
+				}
+			} catch {
+				// The external editor is unavailable, for example in a confined session.
 			}
 		} finally {
 			this.#tui.start();

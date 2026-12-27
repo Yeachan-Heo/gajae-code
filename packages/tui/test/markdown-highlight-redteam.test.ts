@@ -108,6 +108,15 @@ describe("markdown highlight cache + cap red-team", () => {
 		expect(above).toContain("[syntax highlighting skipped: code block too large]");
 		expect(above).toContain("b".repeat(64));
 		expect(above).not.toContain(`BYTE:txt:${"b".repeat(64)}`);
+
+		resetMarkdownHighlightCallCount();
+		// 70k CJK code points: < 200k UTF-16 code units, > 200k UTF-8 bytes.
+		const cjk = "中".repeat(70_000);
+		expect(cjk.length).toBeLessThan(200_000);
+		expect(Buffer.byteLength(cjk, "utf8")).toBeGreaterThan(200_000);
+		const cjkOut = joined(`\`\`\`ts\n${cjk}\n\`\`\``, theme, 120);
+		expect(getMarkdownHighlightCallCount()).toBe(0);
+		expect(cjkOut).toContain("syntax highlighting skipped");
 	});
 
 	it("only highlights an appended sixth block after a cached five-block prefix", () => {

@@ -5,10 +5,6 @@
  */
 import type { TSchema } from "@gajae-code/ai/core";
 
-/** MCP endpoint URLs */
-export const EXA_MCP_URL = "https://mcp.exa.ai/mcp";
-export const WEBSETS_MCP_URL = "https://websetsmcp.exa.ai/mcp";
-
 /** MCP tool definition from server */
 export interface MCPTool {
 	name: string;

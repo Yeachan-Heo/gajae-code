@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Fixed
+
+- Closing an autocomplete popup or clearing a multi-line draft in a long conversation no longer leaves blank rows above the editor. The end of the conversation fills the space, and native scrollback is preserved.
+
+- Budget combined live preview runs to the unpinned viewport, preserve neighboring live previews that have no compact status rows, and keep a shorter settled live tail on its retained frontier so native scrollback is never duplicated.
+
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Recognize `TERM_PROGRAM=tern` as the kitty-compatible terminal profile in `detectTerminalId` (covering SSH or wrapper environments where `KITTY_WINDOW_ID` is absent) while keeping existing multiplexer and embedder capability guards unchanged.
+
+### Changed
+
+- Allow `Component.renderTranscriptStatus` to return component-owned multi-row previews; unsettled preview boundaries are preserved even when no compact rows are supplied, and empty previews no longer splice away live content.
+
+### Fixed
+
+- Running/unsettled tool cards stay in the live viewport and only settled transcript rows are committed to native scrollback, so tool output that expands past the viewport and then contracts no longer leaves blank spacer rows above the pinned editor with `clearOnShrink` off.
+- Running tool previews are capped to the available transcript rows so transient streaming output cannot cross the scrollback frontier, while `clearOnShrink` remains the opt-in for remaining contraction compaction.
+- Settlement state propagates through transcript containers and wrapper panes so nested live tool components keep the live-tail path active.
+
 ## [0.23.4] - 2026-12-20
 
 ### Fixed

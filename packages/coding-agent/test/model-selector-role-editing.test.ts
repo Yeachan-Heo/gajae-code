@@ -81,6 +81,8 @@ function createSelector(
 		profiles?: ReadonlyMap<string, ModelProfileDefinition>;
 		roleRate?: (model: Model) => number | null;
 		configuredDefaultChain?: readonly string[];
+		currentModel?: Model;
+		sessionDefaultChain?: readonly string[];
 		/** When set, the catalog stays empty until this promise resolves. */
 		catalogGate?: Promise<void>;
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
@@ -113,7 +115,7 @@ function createSelector(
 	let cancelled = 0;
 	const selector = new ModelSelectorComponent(
 		{ requestRender() {}, requestLayoutRender() {} } as unknown as TUI,
-		models[0],
+		options.currentModel ?? models[0],
 		settings,
 		registry,
 		options.catalogGate ? [] : models.map(model => ({ model })),
@@ -130,6 +132,7 @@ function createSelector(
 			activeModelProfile: options.activeModelProfile,
 			roleRate: options.roleRate,
 			configuredDefaultChain: options.configuredDefaultChain,
+			sessionDefaultChain: options.sessionDefaultChain,
 			onRoleDefaultsChanged: change => {
 				changes.push(change);
 				options.onRoleDefaultsChanged?.(change);
@@ -146,6 +149,24 @@ function createSelector(
 	};
 	return { selector, settings, selections, changes, press, view, cancelled: () => cancelled };
 }
+
+test("role row actions edit the displayed session default chain instead of hidden settings", async () => {
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("default", id(claude));
+	const s = createSelector(settings, DEFAULT_MODELS, {
+		currentThinkingLevel: ThinkingLevel.High,
+		sessionDefaultChain: [`${id(o3)}:high`, `${id(gpt4o)}:low`],
+	});
+	await settle();
+
+	const rendered = s.view(140);
+	expect(rendered).toContain(`${id(o3)} (high)`);
+	expect(rendered).toContain("retry 1");
+	expect(rendered).toContain(`${id(gpt4o)} (low)`);
+	s.press(down, "x");
+	await settle();
+	expect(settings.getModelRole("default")).toBe(`${id(o3)}:high`);
+});
 
 test("Roles renders fallback retry rows, cycle/compaction footer, and stays bounded at narrow widths", async () => {
 	const settings = Settings.isolated();
@@ -418,7 +439,64 @@ test("image role rows use alternative labels, image-only picker filtering, and a
 	const picker = s.view(140);
 	expectAssignHeader(s.selector.render(140), "IMAGE", "mdLink", "alternative 2");
 	expect(picker).toContain("img-one");
-	expect(picker).not.toContain("gpt-4o");
+	expect(picker).not.toContain("claude-sonnet-4-5");
+});
+
+test("active preset shows the effective preset default instead of the catalog-first model", async () => {
+	const deepseek: Model = {
+		...gpt4o,
+		provider: "deepseek",
+		id: "deepseek-v3",
+		name: "DeepSeek V3",
+	};
+	const profile: ModelProfileDefinition = {
+		name: "deepseekmaxxing",
+		displayName: "DeepSeek Maxxing",
+		requiredProviders: ["deepseek"],
+		modelMapping: { default: id(deepseek) },
+		source: "user",
+	};
+	const settings = Settings.isolated({ modelRoles: { default: id(claude) } });
+	settings.override("modelRoles", { default: id(deepseek) });
+	const s = createSelector(settings, [claude, deepseek], {
+		activeModelProfile: profile.name,
+		profiles: new Map([[profile.name, profile]]),
+		configuredDefaultChain: [id(deepseek)],
+		currentModel: deepseek,
+	});
+	await settle();
+	const rendered = s.view(120);
+	expect(rendered).toContain("Preset: DeepSeek Maxxing");
+	const defaultRow = rendered.split("\n").find(line => line.includes("DEFAULT"));
+	expect(defaultRow).toContain(id(deepseek));
+	expect(defaultRow).not.toContain(id(claude));
+});
+
+test("image role picker keeps first-party OpenAI Responses image-generation models", async () => {
+	const imageOne: Model = {
+		...gpt4o,
+		id: "img-one",
+		name: "Image One",
+		output: ["image"],
+	};
+	const gpt55: Model = {
+		...gpt4o,
+		provider: "openai",
+		id: "gpt-5.5",
+		name: "GPT-5.5",
+		api: "openai-responses",
+		output: ["text"],
+	};
+	const settings = Settings.isolated();
+	settings.setGlobalModelRole("image", id(imageOne));
+	const s = createSelector(settings, [imageOne, gpt55]);
+	await settle();
+	// Move from default to the image role row, then add an alternative image model.
+	s.press(down, down, down, down, down, "f");
+	expect(s.view(140)).toContain("gpt-5.5");
+	s.press(...enterText("gpt-5.5"), enter);
+	await settle();
+	expect(settings.getModelRole("image")).toEqual([id(imageOne), id(gpt55)]);
 });
 
 test("role picker shows catalog cost, session rate, filters, pin comparison, and Esc cancels", async () => {
@@ -757,19 +835,17 @@ test("agent role chain edit atomically reconciles legacy fallback tails after pr
 	try {
 		const ids = [id(o3), id(gpt4oMini), id(claude)];
 		const options = { agentDir: dir.path(), cwd: dir.path() };
-		await Bun.write(
-			`${dir.path()}/.cursor/settings.json`,
-			JSON.stringify({ modelRoles: { default: ids[1], fast: ids[1] } }),
-		);
+		await Bun.write(`${dir.path()}/.cursor/settings.json`, JSON.stringify({ modelRoles: { fast: ids[1] } }));
 		await Bun.write(
 			`${dir.path()}/config.yml`,
 			Bun.YAML.stringify({
 				modelRoles: { default: ids[0], fast: ids[0] },
-				retry: { fallbackChains: { default: [ids[2]], fast: [ids[2]] } },
+				retry: { fallbackChains: { fast: [ids[2]] } },
 			}),
 		);
 		const settings = await Settings.loadForScope(options);
-		expect(settings.getModelRole("default")).toEqual([ids[1], ids[2]]);
+		expect(settings.getModelRole("default")).toBe(ids[0]);
+		expect(settings.getModelRole("fast")).toEqual([ids[1], ids[2]]);
 		const s = createSelector(settings, [o3, gpt4oMini, claude]);
 		await settle();
 		s.press("f", ...enterText("mini"), enter);

@@ -232,6 +232,13 @@ export declare class NotificationServer {
    */
   onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void
   /**
+   * Configure provider credentials accepted as server-side proof of provider
+   * provenance for human-blocked ask replies. May be called before or after
+   * [`Self::start`]; replacing credentials clears provenance on connections
+   * attested with a removed credential.
+   */
+  configureProviderHumanReplyCredentials(credentials: Array<string>): void
+  /**
    * Bind the loopback endpoint and start serving. Resolves with the bound
    * endpoint info once the socket is bound.
    *
@@ -431,6 +438,19 @@ export declare class Process {
    * checks exit state with a zero-timeout wait on its own handle.
    */
   static observe(pid: number): NativeProcessObservation
+  /**
+   * Kernel-reported UTC process start timestamp in milliseconds (whole-second
+   * resolution) when the platform exposes an authoritative UTC epoch matching
+   * `TZ=UTC LC_ALL=C ps -o lstart=` (macOS). Returns `null` for invalid or
+   * dead PIDs and on platforms that use other identity sources.
+   */
+  static startTimeUtcMs(pid: number): number | null
+  /**
+   * Kernel-reported UTC process start timestamp formatted identically to
+   * `TZ=UTC LC_ALL=C ps -o lstart= -p <pid>` (macOS). Returns `null` for
+   * invalid or dead PIDs and on platforms that use other identity sources.
+   */
+  static startTimeUtcLstart(pid: number): string | null
   /** Operating-system process identifier for this process reference. */
   get pid(): number
   /** Kernel-derived identity evidence for this exact process incarnation. */
@@ -572,6 +592,8 @@ export declare class RecoveryFsRoot {
    * authority.
    */
   renameManagedTreeNoReplace(sourceRelativePath: string, destinationRelativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsPublishResult
+  /** Issue a managed tree without exposing a temporary destination directory. */
+  renameManagedTreeAtomicNoReplace(sourceRelativePath: string, destinationRelativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsPublishResult
   /** Remove an exact managed directory tree through retained authority. */
   removeManagedTree(relativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsRetainedCleanupResult
   /**
@@ -674,6 +696,15 @@ export declare class TtyWriter {
 export declare function __gjcInstallTokioRuntime(): void
 
 /**
+ * Confined filesystem capability sentinel.
+ *
+ * The loader and embedder require this sentinel so a same-version artifact
+ * whose confined writes publish without the exclusive or exchange rename
+ * fails closed.
+ */
+export declare function __piNativesConfinedFsV1(): void
+
+/**
  * Publish-result wire-contract sentinel.
  *
  * The loader requires this in addition to the release sentinel, so a
@@ -706,7 +737,7 @@ export declare function __piNativesTwoPassPruneV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_23_4(): void
+export declare function __piNativesV0_24_1(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1068,33 +1099,48 @@ export declare function confinedOpenRead(root: string, rootId: string, relative:
 
 /**
  * Kill every process of the current user that runs under a confined-shell
- * profile granting `inside` but not `outside`, and return how many were
- * signalled.
+ * profile granting `inside` but not `outside`, and return how many
+ * distinct processes were signalled.
+ *
+ * On macOS each match is sent `SIGKILL` bound to the incarnation whose profile
+ * was checked (its pid and pid version). Where that primitive is unavailable,
+ * the call fails with an `Unsupported` error when a matching process exists
+ * and signals nothing.
+ *
+ * The calling process is always excluded from the sweep and must run outside
+ * the target profile; a caller that matches the target profile is left alive.
  *
  * `inside` is an existing directory only the profile grants (the container's
  * home) and `outside` an existing directory the profile denies but an
  * unsandboxed process may read (the directory that holds the container). Both
- * must be canonical. A process is checked again immediately before its
- * `SIGKILL`, and the scan repeats until a pass finds none, so children forked
- * during the sweep are caught too. Other platforms have no confined shell and
- * return zero.
+ * must be canonical. The scan repeats until a pass finds none, so children
+ * forked during the sweep are caught too. Other platforms have no confined
+ * shell and return zero.
  */
 export declare function confinedSandboxKill(inside: string, outside: string): number
 
 /**
  * Remove the file `relative` beneath `root` through the pinned parent
  * descriptor.
+ *
+ * A symlink at a parent component fails the operation. A symlink at the final
+ * component is removed itself and never followed, so its target, inside the
+ * root or not, is left untouched.
  */
 export declare function confinedUnlink(root: string, rootId: string, relative: string): void
 
 /**
  * Atomically replace or create `relative` beneath `root` with `data`.
  *
- * The bytes are staged in an exclusively created sibling temp file opened
- * through the pinned parent descriptor, synced, and published with
- * `renameat` against that same descriptor. An existing target keeps its
- * mode. A symlinked, hard-linked, or non-regular target is rejected. Missing
- * parent directories are created only when `create_parents` is set.
+ * The bytes are staged through the pinned parent descriptor, synced, and
+ * renamed into place through that same descriptor. A new file is staged
+ * beside its final name; a replacement is staged in an owner-only directory
+ * there, and keeps the target's mode, ownership, and ACL. A symlinked,
+ * hard-linked, or non-regular target is rejected. Missing parent directories
+ * are created only when `create_parents` is set. A destination that another
+ * process created or replaced while the bytes were staged is kept, and the
+ * call fails. That is checked immediately before the rename; a save that lands
+ * in between is overwritten, as with ordinary user-file writes.
  */
 export declare function confinedWriteFileAtomic(root: string, rootId: string, relative: string, data: Buffer, createParents: boolean): void
 
@@ -1327,6 +1373,13 @@ export declare function encodeSixel(bytes: Uint8Array, targetWidthPx: number, ta
  * removal never vacates the caller's path before scrubbing completes.
  */
 export declare function exactRemoveDirectoryTree(path: string, snapshot: NativeDirectoryTreeSnapshot, parentIdentity?: NativeDirectoryParentIdentity | undefined | null, detachOnly?: boolean | undefined | null): NativeExactUnlinkResult
+
+/**
+ * Unix exact replacement requiring predecessor ctime and owner-only security
+ * on the destination parent and locked predecessor immediately before
+ * exchange.
+ */
+export declare function exactReplaceOwnerOnlyPath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
 
 /**
  * Atomically replace a staged regular file only after validating the exact
@@ -1920,6 +1973,16 @@ export interface HighlightColors {
 }
 
 /**
+ * Hardware platform UUID on macOS via `gethostuuid(2)`.
+ *
+ * Matches the lowercased `IOPlatformUUID` reported by
+ * `/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice` without spawning a
+ * subprocess. Returns `null` on other platforms or if the kernel reports an
+ * all-zero/unavailable UUID.
+ */
+export declare function hostMachineUuid(): string | null
+
+/**
  * Convert HTML source to Markdown with optional preprocessing.
  *
  * # Errors
@@ -2467,6 +2530,11 @@ export interface NativeExactFileIdentity {
   size: bigint
   mtimeNs: bigint
   /**
+   * Optional POSIX metadata-change timestamp (ctime) for atomic metadata
+   * generation validation. Ignored on platforms without ctime semantics.
+   */
+  ctimeNs?: bigint
+  /**
    * When true, atomically detach a directory rather than deleting a regular
    * file.
    */
@@ -2708,6 +2776,55 @@ export interface NativePublishSyncFailure {
   parentRole: string
   osCode: number
   kind: string
+}
+
+/** Result of [`put_resident_cache_blob`]. */
+export interface NativePutResidentBlobResult {
+  ok: boolean
+  hash?: string
+  code?: string
+  osCode?: string
+  message?: string
+}
+
+/** Verification outcome for one `history` generation inside `state.json`. */
+export interface NativeRegistryGenerationVerification {
+  /**
+   * True only when every non-signature check in `validateGenerationUncached`
+   * passed verbatim.
+   */
+  ok: boolean
+  /**
+   * Optional diagnostic reason when `ok` is false (callers fall back to JS
+   * for exact error formatting).
+   */
+  reason?: string
+  /** Canonical JSON of `manifest.signed` for Ed25519 signature verification. */
+  manifestSignedCanonicalJson?: string
+}
+
+/** Verification outcome for an entire `state.json` buffer. */
+export interface NativeRegistryStateVerification {
+  /** True when the top-level JSON and `history` array were parsed cleanly. */
+  ok: boolean
+  /** Per-generation verification outcomes matching `state.history` indices. */
+  generations: Array<NativeRegistryGenerationVerification>
+}
+
+/** Result of [`remove_tree_no_follow`]. */
+export interface NativeRemoveTreeResult {
+  ok: boolean
+  code?: string
+  message?: string
+}
+
+/** Result of [`sweep_resident_cache_root`]. */
+export interface NativeSweepResidentCacheResult {
+  ok: boolean
+  examined: number
+  reaped: number
+  code?: string
+  message?: string
 }
 
 /** Bound endpoint info returned from [`NotificationServer::start`]. */
@@ -2991,6 +3108,13 @@ export interface PtyStartOptions {
 export declare function ptyTimeoutCount(): bigint
 
 /**
+ * Write a content-addressed resident-cache blob under `dir` with owner-only
+ * `0600` permissions and `O_NOFOLLOW`, or verify an existing `EEXIST` blob in
+ * place without copying bytes back into JavaScript.
+ */
+export declare function putResidentCacheBlob(dir: string, data: Uint8Array, expectedUid: number): NativePutResidentBlobResult
+
+/**
  * Rasterize bounded SVG/SVGZ bytes into a PNG without resolving local files.
  *
  * DTD/entity declarations and SVG image elements are rejected rather than
@@ -3120,6 +3244,12 @@ export interface RecoveryFsRetainedCleanupResult {
 }
 
 /**
+ * Recursively remove a directory tree or single entry without following
+ * symlinks, using descriptor-relative `openat`/`unlinkat` on Unix.
+ */
+export declare function removeTreeNoFollow(pathname: string): NativeRemoveTreeResult
+
+/**
  * Publish a staged directory under a destination name that must not already
  * exist.
  *
@@ -3188,6 +3318,11 @@ export interface ReplyEvent {
   idempotencyKey?: string
   /** One-shot receipt binding this callback to the atomically claimed reply. */
   replyReceiptId: string
+  /**
+   * True only when the claiming connection supplied server-verified provider
+   * provenance for human-blocked replies.
+   */
+  providerHumanReply: boolean
 }
 
 /**
@@ -3436,6 +3571,12 @@ export interface SummarySegment {
  */
 export declare function supportsLanguage(lang: string): boolean
 
+/**
+ * Best-effort native sweep of abandoned resident-cache instance directories
+ * under a verified owner-only root.
+ */
+export declare function sweepResidentCacheRoot(root: string, expectedUid: number, ownedNames: Array<string>, maxDirectories: number, maxDurationMs: number): NativeSweepResidentCacheResult
+
 /** Truncate many strings to a visible width, preserving ANSI codes. */
 export declare function truncateLinesToWidth(lines: Array<string>, maxWidth: number, ellipsisKind: Ellipsis | undefined | null, pad: boolean | undefined | null, tabWidth: number): Array<string>
 
@@ -3469,6 +3610,15 @@ export declare function verifyOwnerOnlyPathSecurity(path: string, kind: "directo
  * no-follow handle identifies the expected object before and after inspection.
  */
 export declare function verifyOwnerOnlyPathSecurityExpected(path: string, kind: "directory" | "file", expectedDev: bigint, expectedIno: bigint): NativeOwnerOnlySecurityResult
+
+/**
+ * Verify all `history` generations in a raw `state.json` UTF-8 buffer.
+ *
+ * Returns per-generation structural/hash/safety/identity verification results
+ * plus each generation's canonical `manifest.signed` JSON for Ed25519
+ * verification against the caller's live `trustedKeys`.
+ */
+export declare function verifyRegistryStateBytes(bytes: Buffer): NativeRegistryStateVerification
 
 /**
  * Calculate visible width of text, excluding ANSI escape sequences.

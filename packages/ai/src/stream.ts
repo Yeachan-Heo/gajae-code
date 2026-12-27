@@ -172,6 +172,7 @@ const serviceProviderMap: Record<string, KeyResolver> = {
 	sofya: "SOFYA_API_KEY",
 	contextdev: "CONTEXT_DEV_API_KEY",
 	tinyfish: "TINYFISH_API_KEY",
+	searchapi: "SEARCHAPI_API_KEY",
 	// Kiro API keys use the ksk_ prefix; preserve the AWS bearer fallback for OAuth.
 	kiro: () => {
 		const apiKey = $credentialEnv("KIRO_API_KEY");
@@ -1277,7 +1278,8 @@ function resolveOpenAiReasoningEffort<TApi extends Api>(
 	options?: SimpleStreamOptions,
 ): Effort | undefined {
 	const reasoning = options?.reasoning;
-	if (!reasoning || !model.reasoning) return undefined;
+	if (!reasoning || !model.reasoning || (model.provider === "github-copilot" && options?.disableReasoning))
+		return undefined;
 	return requireSupportedEffort(model, reasoning);
 }
 
@@ -1530,6 +1532,7 @@ function mapOptionsForApi<TApi extends Api>(
 			return castApi<"openai-responses">({
 				...base,
 				reasoning: resolveOpenAiReasoningEffort(model, options),
+				disableReasoning: options?.disableReasoning,
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				reasoningSummary: options?.hideThinkingSummary ? null : undefined,

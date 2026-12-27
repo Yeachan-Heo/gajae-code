@@ -55,6 +55,15 @@ describe("Container spread-safe composition (W1a / F2)", () => {
 
 		expect(out).toEqual(expected);
 	});
+
+	it("renders empty containers and handles zero/negative widths", () => {
+		expect(new Container().render(80)).toEqual([]);
+
+		const container = new Container();
+		container.addChild(new FixedLines(["a", "b"]));
+		expect(container.render(0)).toEqual(["a", "b"]);
+		expect(container.render(-5)).toEqual(["a", "b"]);
+	});
 });
 
 describe("render line-count metrics (W1a foundation for F1)", () => {

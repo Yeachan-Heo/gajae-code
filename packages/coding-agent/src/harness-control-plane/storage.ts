@@ -570,10 +570,6 @@ export async function writeSessionState(root: string, state: SessionState): Prom
 	await writeJsonAtomic(paths.state, state);
 }
 
-export async function sessionExists(root: string, sessionId: string): Promise<boolean> {
-	return (await readSessionState(root, sessionId)) !== null;
-}
-
 /** Append a single severity envelope to events.jsonl. Single-writer discipline is the owner's job (M3). */
 export async function appendEvent(root: string, sessionId: string, envelope: EventEnvelope): Promise<void> {
 	const paths = sessionPaths(root, sessionId);

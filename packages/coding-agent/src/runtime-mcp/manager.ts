@@ -41,6 +41,7 @@ import {
 	MCPPoolLeaseObsoleteError,
 	MCPPoolLeaseReleaseError,
 } from "./pool";
+import { computeMCPImplementationIdentity } from "./pool-key";
 import {
 	decideUntrustedProjectConfigValue,
 	isProjectMcpFileSource,
@@ -2993,6 +2994,17 @@ export class MCPManager {
 						.find((error): error is MCPConnectionCleanupFailure => error !== undefined)
 				: undefined)
 		);
+	}
+
+	/** Implementation identity of a configured or connected server. */
+	getServerImplementationIdentity(name: string): string | undefined {
+		const config = this.#connections.get(name)?.config ?? this.#serverConfigs.get(name);
+		if (!config) return undefined;
+		try {
+			return computeMCPImplementationIdentity(name, config);
+		} catch {
+			return undefined;
+		}
 	}
 
 	/**

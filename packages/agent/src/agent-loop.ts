@@ -1146,6 +1146,7 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<any>; malform
 	// aggregator that catches per-entry errors and synthesizes a combined
 	// result). Preserve the flag so agent-loop can surface it on the wire.
 	const explicitError = Boolean(rawObj && "isError" in rawObj && rawObj.isError);
+	const providerMetadata = coerceToolResultProviderMetadata(rawObj?.providerMetadata);
 
 	if (!Array.isArray(rawContent)) {
 		return {
@@ -1171,7 +1172,31 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<any>; malform
 			content.push(block as { type: "image"; data: string; mimeType: string });
 		}
 	}
-	return { result: { content, details, ...(explicitError ? { isError: true } : {}) }, malformed: false };
+	return {
+		result: {
+			content,
+			details,
+			...(explicitError ? { isError: true } : {}),
+			...(providerMetadata ? { providerMetadata } : {}),
+		},
+		malformed: false,
+	};
+}
+
+/** Keep only recognized client media results for provider replay. */
+function coerceToolResultProviderMetadata(raw: unknown): AgentToolResult["providerMetadata"] | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const meta = raw as { type?: unknown; execution?: unknown; output?: unknown };
+	if (meta.execution !== "client") return undefined;
+	if (meta.type === "audio_read") {
+		const output = meta.output;
+		if (!output || typeof output !== "object" || !("audio_url" in output) || typeof output.audio_url !== "string")
+			return undefined;
+		return raw as AgentToolResult["providerMetadata"];
+	}
+	if (meta.type !== "video_metadata" && meta.type !== "video_read") return undefined;
+	if (typeof meta.output !== "string" && (!meta.output || typeof meta.output !== "object")) return undefined;
+	return raw as AgentToolResult["providerMetadata"];
 }
 
 /**
@@ -4830,9 +4855,29 @@ async function runLoopBody(
 			let attemptAdmission: AttemptToolAdmission | undefined;
 			let submittedPayloadTools: SubmittedPayloadTools | undefined;
 			let submittedPayloadToolChoice: unknown;
-			const captureSubmittedPayload = (payload: unknown): void => {
-				submittedPayloadTools = extractSubmittedPayloadTools(payload);
-				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(payload);
+			const captureSubmittedPayload: NonNullable<AgentLoopConfig["onPayloadObserved"]> = (
+				wirePayload,
+				_model,
+				_scope,
+				_signal,
+				admission,
+			) => {
+				if (admission) {
+					// The provider has already decoded canonical names. An unrelated custom
+					// wire alias must not claim a declaration or make it ambiguous.
+					submittedPayloadTools = {
+						names: new Set(admission.canonicalNames),
+						declarations: admission.canonicalNames.map(name => ({
+							kind: "exact",
+							canonicalName: name,
+							names: [name],
+						})),
+					};
+					submittedPayloadToolChoice = admission.toolChoice;
+					return;
+				}
+				submittedPayloadTools = extractSubmittedPayloadTools(wirePayload);
+				submittedPayloadToolChoice = extractSubmittedPayloadToolChoice(wirePayload);
 			};
 			const attemptTransaction = managedTransaction;
 			const recoveryAttempt = pendingRecovery;
@@ -5813,6 +5858,10 @@ function collectPayloadToolDeclarations(entry: unknown, declarations: SubmittedT
 		declarations.push({ kind: record.type === "custom" ? "custom" : "function", names: [recordName] });
 	} else if (customWireName) {
 		declarations.push({ kind: "exact", names: [customWireName], customWireName });
+	} else if (record.type === "video_read") {
+		// Responses native client tool declaration: `{ type: "video_read", execution: "client" }`.
+		// Its wire calls use the same canonical name, so admit the active video_read tool.
+		declarations.push({ kind: "generic", names: ["video_read"] });
 	}
 	const nested = record.functionDeclarations ?? record.function_declarations;
 	if (Array.isArray(nested)) {
@@ -6041,7 +6090,7 @@ async function streamAssistantResponse(
 	toolChoiceOverride?: { value: ToolChoice | undefined },
 	managedAttemptTransaction?: ManagedAttemptTransaction,
 	resolveIntentRepairAdmission?: () => AttemptToolAdmission,
-	observeSubmittedPayload?: (payload: unknown) => void,
+	observeSubmittedPayload?: AgentLoopConfig["onPayloadObserved"],
 ): Promise<AssistantMessage> {
 	const managedDegradedFieldDiagnostics = new Set<string>();
 	const managedStagedBytesCap = config.fallbackManaged ? currentStagedBytesCap() : undefined;
@@ -7002,6 +7051,7 @@ async function executeToolCalls(
 			content: result.content,
 			details: result.details,
 			isError,
+			...(result.providerMetadata && !isError ? { providerMetadata: result.providerMetadata } : {}),
 			timestamp: Date.now(),
 		};
 		record.result = result;
@@ -7344,6 +7394,7 @@ async function executeToolCalls(
 							content: after.content ?? result.content,
 							details: after.details ?? result.details,
 							isError: after.isError ?? result.isError,
+							...(result.providerMetadata ? { providerMetadata: result.providerMetadata } : {}),
 						};
 						isError = after.isError ?? isError;
 					}

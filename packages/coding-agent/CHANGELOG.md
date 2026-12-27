@@ -2,6 +2,285 @@
 
 ## [Unreleased]
 
+## [0.24.1] - 2026-12-26
+
+### Fixed
+
+- Show an operator-facing notice when another process changes the active transcript, and release the persistence observer when its owning session is disposed or replaces its manager.
+
+- Codex inline compaction now receives the live agent system prompt and tools, keeps the local summary and recent kept turns after compaction, and retains only user-authored messages from remote replacement history (#8669).
+
+- A persisted numeric credential pin now fails closed when the active broker identity omits its incarnation. Previously the pin was discarded and session startup could silently fall back to AUTO and select a different account; the surviving broker authority is now treated as the same pinned authority, while different broker URLs and known mismatched incarnations remain discarded.
+
+- Telegram setup again excludes a concurrent pre-upgrade client pairing the same bot: besides its per-user lease directory it also takes the legacy `gjc-telegram-setup` lease when that directory is owned by the current user, keeping it owner-writable but cross-user searchable (0711) so other users can inspect it without a persistent permission denial. A legacy directory owned by another user is probed for an active legacy lock without writing through it; an observed lock fails closed, and an absent or uninspectable lock fails closed by default because a pre-upgrade client can create the legacy lock between the probe and setup starting. An existing legacy path that cannot be safely validated also fails closed.
+- By default, a foreign-owned legacy directory with no visible lock, or one that cannot be inspected, still blocks setup with an explicit error. A second user who cannot remove that sticky-temp legacy directory can proceed only through an explicit operator acknowledgment (`GJC_TELEGRAM_SETUP_LEGACY_RECOVERY=1`). This recovery is a manual fail-open tradeoff, not mixed-version exclusion: after one best-effort legacy-lock probe it runs under the user's per-user lease without a fence, so a pre-upgrade client that creates the legacy lock after the probe can still poll concurrently. Removing the stale legacy directory as its owner or an administrator after confirming no pre-upgrade setup is active is the actual recovery; normalizing a foreign 0700 directory to 0711 only permits inspection and does not by itself unblock setup.
+- Telegram setup recovers an aged empty ownerless legacy lock left by an interrupted pre-upgrade publisher, using fenced publication so a paused legacy publisher cannot enter the successor's lock.
+- Telegram setup refuses a shared, non-sticky temp parent for its lease directories, where another user could swap a validated directory before the lock file is created.
+
+- Keep pending and streaming tool previews intact across argument completion, resize, and Vim navigation, clip preview output within the renderer's card chrome, and normalize Write paths and streaming preview caching.
+- Keep rejected loop failure envelopes to the generic error status and reason instead of duplicating tool call headers.
+
+### Bug Fixes
+
+- migrate: Rewrite agent frontmatter when renaming protected roles to prevent shadowing of bundled agents
+- migrate: Reject agents with unsupported-only tool restrictions instead of silently importing as unrestricted
+- migrate: Preserve customized prompts and metadata during non-force legacy identity repairs, publish repairs atomically, and report persisted protected-role overrides even when their source is rejected. Invalid partial destinations require restoring the document or explicitly replacing it with `--force`.
+- migrate: Reject empty legacy prompts and intervening destination edits during non-force repairs. Open the parent directory before publishing repairs and retry its durability barrier on already-repaired destinations.
+- migrate: Publish new agent files atomically with no-clobber semantics, reject empty protected-agent retries, parse legacy repair metadata with the shared tab-normalizing frontmatter contract, and preserve POSIX ACLs across atomic agent replacements.
+- migrate: Restrict legacy identity repair to the candidate's own protected role, treat strict-prefix legacy prompts as ambiguous and require `--force`, recover retained predecessors after interrupted replacement transactions, preserve native Windows DACLs and Darwin ACLs across atomic replacements, and re-sync directory durability on failed-create retries.
+- migrate: Reject ambiguous legacy protected-role repairs when the persisted content no longer matches the complete current source, reconcile posix hex-PID scrubbed replacement quarantines before marker removal, and preserve Windows named data streams across atomic agent replacement.
+- migrate: Publish staged agent files and transaction markers without hard links, durably flush marker publication and transaction cleanup barriers before retiring recovery state on Windows, and use a short destination-independent staging basename so long valid agent names migrate.
+- migrate: Bound agent transaction marker reads and decimal identity fields to the supported u64 width, reconcile provenance-bound native cleanup placeholders on retry, and preserve destination Windows owner, group, and SACL metadata across atomic agent replacements.
+- migrate: Derive Windows agent transaction marker identity and ownership from the directory's actual case semantics, reject non-regular marker files without blocking on POSIX FIFOs, and preflight Windows SACL access with an explicit SeSecurityPrivilege error before staging any replacement.
+
+## [0.24.0] - 2026-12-25
+
+### Added
+
+- Curated `anthropic/claude-opus-5-6` as rank-1 `strong` (high effort) and `anthropic/claude-sonnet-5-6` as rank-1 `balanced` in the autorouting tier map; the documented Bedrock global rows are recorded as uncurated skips (#8720).
+
+- `gjc setup provider --preset aigrow` (alias: `aigrow-gg`): OpenAI-compatible custom provider for AIGROW (`AIGROW_API_KEY`, live model discovery).
+
+- Autoresearch asks only when a live answer channel is available, pauses its matching goal for the post-verdict handoff, records non-interactive assumptions, and advertises `--assumption` only on supported intake/write commands.
+- Conclusive autoresearch artifacts retire after a successful canonical handoff, without masking an already-dispatched handoff if cleanup fails.
+- Same-mission autoresearch rewrites retain critic and verdict identity; passive workflow-gate observers no longer qualify as answer channels.
+- Autoresearch handoffs bind Ralplan to plan-only or explicit-approval admission, overriding automatic execution handoff for that run.
+- Clearing a bounded Ralplan run expires its execution boundary so a later seed starts a fresh run.
+- Conclusive legacy autoresearch handoffs without mission identity surface cleanup failure and block successor intake until explicit clear.
+- Artifact-only crash-gap repair preserves a bounded Ralplan run's execution boundary without enabling automatic handoff.
+- Verdict-handoff Ask selections are recorded in trusted mission state and carried through the autoresearch-to-Ralplan handoff; conflicting or missing boundaries are rejected before final admission.
+- Same-slug conclusive autoresearch intake and slugless legacy conclusive receipts require explicit clear before reuse, and interrupted retirement recovers dotted-prefix mission slugs.
+- Slugless base-era conclusive verdicts stay handoff-conclusive across generation upgrades, and every conclusive autoresearch handoff requires a persisted post-verdict choice authorizing the requested target before dispatch.
+
+- `gjc setup provider --preset bf16` (alias: `bf16-ai`): OpenAI-compatible custom provider for BF16 (`BF16_API_KEY`, live `/v1/models` discovery with advertised per-token pricing and reasoning metadata).
+
+- Added `--confine`, which keeps a session inside its cwd and descendants and out of ordinary `--continue`/`--resume`. On macOS the shell runs like a fresh container that shares only that directory: a cleared environment, a private home and temp directory, no host git configuration, and no access to host user files, the keychain, or launchd. Confined transcripts are written as session version 6, so older binaries refuse them instead of resuming them unconfined. `eval`, `python`, and interactive `pty` bash are unavailable in a confined session.
+
+- Added an optional Context.dev `web_search` provider. Select it with `providers.webSearch = "contextdev"` or list it in `web_search.fallback`, and set `CONTEXT_DEV_API_KEY`. It requires a user-provided key, is never picked in `auto`, and leaves provider order and the DuckDuckGo terminal fallback unchanged.
+
+- `/modelpreset` switches the current session to a saved model preset from a compact keyboard picker. It is TUI-only and explicitly unavailable over ACP.
+
+- Report interactive lifecycle status (`idle`, `working`, `blocked:kind=question`, and `clear` on exit) via OSC 7501 when running directly in a Tern terminal (`TERM_PROGRAM=tern`) outside multiplexers, reusing the existing herdr-core reporter and adding `GJC_OSC7501`/`PI_OSC7501` opt-out (`0`, `false`, `off`).
+
+- Added the opt-in `persistent` thinking level to `--thinking`, `/effort`, `/reasoning`, ACP/telegram reasoning controls, model metadata schemas, and the coding-agent UI for supported `gpt-6.3-astra` models.
+
+- Terminal SDK `turn.abort` accepts optional `expectedTurnId` and `expectedHoldGeneration` conditions. When either no longer matches at effect admission, the abort returns `turn: "no_effect"` / `terminal: "terminal_no_effect"` and leaves the current turn running.
+
+- Exposed the sessionless read-only model selector preflight as the public SDK API `resolveModelSelectorPreflight` (`MODEL_SELECTOR_PREFLIGHT_API_VERSION`), sharing the `gjc sdk model resolve` semantics, cancellation, static availability, and explicit unverified/rejected outcomes without creating a session, opening credentials, contacting providers, or writing GJC state.
+
+- SDK sessions now have durable, identity-bound exit receipts that survive broker and client restarts; clients can query `session.exit_receipt` and acknowledge them with `session.acknowledge_exit_receipt` instead of inferring session end from heartbeat age
+
+- Skill discovery now refuses skills whose frontmatter carries an `Action-Required` install instruction or whose folder contains a recognizable install-loader script. Folders that vendor `node_modules` without a recognized loader emit a warning. The global `skills.refuseInstallLoaders` setting (default `true`) opts out of these checks. The scan fails closed and refuses the skill when a bounded scan (file count, directory depth, file size, unreadable path, or uninspected symlink) cannot examine every eligible file. Normal skill loading, the public `loadSkillsFromDir` SDK entrypoint, and Claude/Codex convention-skill scans honor the resolved global opt-out, and convention import previews surface refusal diagnostics instead of hiding refused skills. Project and runtime settings layers cannot disable the guard.
+
+- Documented registering `gjc acp` as a custom stdio agent in Tern and verifying a native chat turn (#8697).
+
+- Added an optional TinyFish `web_search` provider. Select it with `providers.webSearch = "tinyfish"` or list it in `web_search.fallback`, and set `TINYFISH_API_KEY`. It requires a user-provided key, is never picked in `auto`, and leaves provider order and the DuckDuckGo terminal fallback unchanged.
+
+- Added an opt-in `xindu` provider preset (alias: `xindu-xyz`) via `gjc setup provider --preset xindu` or `/provider add --preset xindu`, referencing `XINDU_API_KEY` and discovering chat models live from `https://xindu.xyz/v1/models`. Claude-prefixed rows stay on Chat Completions unless the row advertises Anthropic Messages and no Chat Completions endpoint (such as `["anthropic"]` or `["openai-responses", "anthropic"]`), in which case it routes to `anthropic-messages`.
+
+### Changed
+
+- Built-in Claude profiles (`claude-opus`, `claude-fable`, `opus-codex`, `fable-opus-codex`, and `astra-fable-opus`) now prefer `anthropic/claude-opus-5-6` and `anthropic/claude-sonnet-5-6`. Explicit user pins remain untouched (#8720).
+
+- Manual and automatic compaction pass the live system prompt and tools only to the active session model, so supported Anthropic models can summarize the native conversation server-side. Credential fallbacks use transcript summaries. The remote-compaction health log now reads "Remote compaction failed, falling back to local summarization" for every provider instead of naming OpenAI.
+
+- System prompt now frames the intent argument as a parameter inside tool-call arguments rather than a tool-like field, hides it when `PI_NO_INTENT=1`, and omits it for DeepSeek models.
+- JS/Python eval preludes and HTML exports read/write the renamed `intent` field.
+
+- The `uberllm` provider preset is now labelled MartLLM (the service's new name) and points at `https://api.martllm.com/v1`; `martllm` is a new alias. The preset id, the `uberllm` provider name and `UBERLLM_API_KEY` are unchanged, so existing `models.yml` entries keep working.
+
+- Open `/model` on Roles and press Enter to edit one assignment, or F2 for presets. Browse providers and recent models, search by display name or `@role`, and adjust session thinking effort with Alt+Left/Right in the Alt+P picker.
+- Edit role fallback chains, thinking effort, cycle membership, compaction limit, and custom roles inline from Roles (`f`, `t`, `x`, `c`, `l`, `n`, `[`/`]`); use Ctrl+V/Ctrl+R/Ctrl+P in the picker for image-input, reasoning, and pinned comparison details.
+
+- The SDK reverse lease API (`ReverseLeaseRuntime.registerProvider`, `release`, `disconnect`, and `dispose`) documents that callers must handle both synchronous leases and Promises when provider definition installation or removal is asynchronous.
+- Host-tool providers can stream `reverse_update` progress frames that renew the SDK prompt deadline during long-running tool invocations.
+
+- `loadSlashCommands` now accepts optional `agentDir` and `settings` inputs so SDK callers can scope slash-command discovery to an explicit profile directory and apply the session's provider policy. Omitted options keep the existing ambient agent directory and default settings behavior.
+
+- Defer subagent progress formatting until publication and avoid retaining superseded fallback output.
+
+### Fixed
+
+- `/resume` and bare `gjc --resume` no longer list sessions that never started a conversation: an unnamed, unstarred transcript that holds only its header and startup controls (model, thinking level, service tier, configured model chain) is left out of the picker. Header-only, handoff, named, and starred sessions still appear, as do sessions with a thinking level the operator chose (including legacy unmarked records), as does any transcript that cannot be fully checked within 64 KiB. `SessionManager.list()`, `--resume <id>`, and session recovery still see every session (#8028).
+
+- Bound stored API keys to the provider origin committed in `models.yml`, preserving unrelated live model discoveries and selector retry cooldowns during the credential-time reload and refusing retired authorization controls before writing a credential.
+
+- AskTool accepts strict-provider `null` optional option fields by normalizing `handoff_choice` alongside `is_approval_option`, so round-trip validation no longer rejects the wire payload.
+
+- `gjc -p` now captures an unowned baseline-to-snapshot worktree delta before session teardown when the run ends on exhausted HTTP 429 retries, so benchmark callers receive the partial edits instead of an empty patch while the 429 failure status is preserved. The artifact explicitly identifies this attribution and is not proof of per-run edit provenance; external edits made between baseline capture and collection may be included.
+- Collection enforces the per-file and aggregate untracked snapshot budgets before reading, returning an explicit collection failure for oversized new or grown files. Default Windows artifacts get a verified current-user-only DACL and fail closed when privacy cannot be established. Guessed read-only shell-command paths no longer become required recovery scopes.
+
+- ACP `session/new` now binds the configured `modelRoles.default` when the session starts without an active model, so the model config option is exposed and prompts are admitted instead of failing with `model_not_selected`.
+- ACP `session/new` keeps an explicit startup `--thinking` level when that default model is bound instead of replacing it with the default role's level suffix or the model's own default level.
+- ACP automatic startup binding is now a server-side one-shot startup-only path that honors `enabledModels`, rejects non-default models, is prohibited on the generic ACP control surface, and leaves required explicit startup options their own deadline window before the bounded state tail.
+- ACP automatic startup binding resolves the first enabledModels-allowed default-chain fallback and propagates a host-side deadline so timed-out validation releases session admission and remains retryable.
+
+- SDK queued steer/follow-up submissions that cannot be withdrawn after a preflight refusal now report a distinct `delivery_uncertain` outcome through reconciliation, the control response, and Coordinator retry handling instead of `busy` or a definite rejection, so clients only resend on refusals that left nothing queued. The Coordinator seals a settled host uncertainty in its idempotency receipt so retries, including after the turn ends, replay that uncertainty instead of replacing it with `turn_not_active`. Confirmed preflight-abort withdrawals of custom messages also preserve the original `busy` refusal.
+- Legacy rejected steer reconciliation rows without proof of a pre-send refusal are conservatively migrated to `uncertain` on upgrade so they are never replayed as terminal rejections; newly settled pre-send refusals persist versioned provenance.
+- Pre-admission transition refusals now propagate `admitted:false` through control error responses, clientRef results, Coordinator projections, and ACP error data.
+
+- The Bash shell guardian now exits by itself after a graceful close, so one-shot commands no longer wait out the cleanup deadline before returning.
+
+- Keep Bash and Monitor responsive during recursive deletion checks. Cancelled, stalled or excessively complex checks stop before the command runs.
+
+- Bash refuses `rule://` paths containing `*`, `?`, or `[` in environment values because an unquoted variable expansion could select a different file.
+- Bash `rule://` expansion stays in the session directory, the repository root, the agent directory, a non-Git ancestor `.agent` or `.agents` rules directory under the trusted home (matched by physical path, so a symlinked home works), or a discovered user rule under `.agent/rules`, `.agents/rules`, or the agent directory. A `rule://` URL expands as its own shell word segment; a URL inside an argument the command already quotes, or a multi-line command, or a command that uses command substitution, backticks, heredocs, parameter or arithmetic expansion, or brackets, is refused instead of spliced into that context. A resolved rule path containing shell syntax is also refused. Bash no longer expands `memory://`: the memory store folds project paths such as `/work/acme-api/server` and `/work/acme/api-server` to one memory root, so the URL is rejected before resolution and stays on the internal reader.
+- A Windows drive-qualified `rule://` path expands with forward-slash separators instead of being refused as shell syntax; a backslash that is not a separator, and a UNC path, is still refused. Like every other internal URL, the expanded path assumes the bash-compatible shell this tool starts: a non-POSIX shell configured by hand is outside that contract.
+- A `rule://` URL inside an `env` value expands even when the value is multiline. The same session and path authorization applies. Resolved paths containing `*`, `?`, `[`, `{`, or `}` are refused because Bash can expand them again when the command consumes the value. Structured values keep their delimiters and reject paths that require escaping a quote, backslash, or control character.
+- `rule://` name lookup resolves against the requesting session's rules instead of the process-global snapshot the last top-level session installed, so two sessions with different rule sets cannot see or borrow each other's rules. A session with no rule list resolves no rule rather than falling back to that snapshot; the `read` tool's `rule://` route is unchanged.
+- A `rule://` path carrying a glob, tilde, or whitespace character is refused when the command invokes `eval`, whose own parse removes the substituted quoting and can expand the path outside the authorized root. `source` and `.` are refused the same way as a conservative policy margin even though they parse the file's contents, not the substituted operand. The same path still expands in a command parsed once, including a project directory whose name legally contains `[`, `{`, or `*`.
+- A shell name in ordinary argument position (for example `printf '%s' sh -c rule://deploy`) is treated as data, not as a child-shell invocation, so the rule URL expands normally. A shell name in command position still refuses a rule URL inside its `-c` script word when the literal command-position scan locates that invocation. A redirection is read as one run of operator bytes (`&>`, `&>>`, `>|`, `<>`, `>&`, `<&`) with a target that is not argv, a `&` after a completed target is the background separator, and `-o` consumes an operand only inside its own simple command, so those spellings neither hide a real `-c` script nor invent one.
+
+- gjc no longer keeps replacing its SDK broker when the project's `.env` repeats a value from your own env files, as it always does when gjc starts in your home directory and `~/.env` exists. The broker took values it had read from those files itself for project values passed on by the launcher, so it was stopped about 30 seconds after it started and sessions logged `sdk broker registration unavailable`. A value that the launcher did pass on is still refused.
+
+- Confined sessions now keep that boundary on Cursor file callbacks, edits through in-root symlinks, lifecycle forks, and persistent task children.
+- Confined file reads, writes, and patch deletes now go through a descriptor-pinned walk beneath the session root, so a parent directory swapped for a symlink after the path check cannot redirect them outside it.
+- Confined task children no longer fail to start when their managed transcript was already persisted, and an explicit child transcript path is created confined instead of being rejected.
+- Confined `--continue` no longer stops at a newer, oversized opposite-scope transcript before reaching an older matching one.
+- The welcome screen's recent sessions skip a v6 transcript whose header lacks the confined scope, as listing and resume already do.
+- Resolving a write conflict in a confined session, one at a time or all at once with `conflict://*`, re-checks and reads the target through the confined path.
+- Confined sessions disable automatic project context discovery and language servers, including project plugins.
+- Confined directory reads, `search`, `find`, `ast_grep`, and `ast_edit` require the sandboxed walk worker and are unavailable without it. A confined `read` of a missing path looks for a suffix match only through that worker.
+- `--confine --resume <id>` keeps the session confined when session memory is enabled or auto.
+- A rejected opposite-scope `--resume <path>` no longer rewrites the transcript before it is refused.
+- Autorouted task children of a confined session start instead of failing on the confinement guard.
+- A confined shell command no longer creates or loads the shell snapshot outside the sandbox.
+- A confined shell no longer reads the host `~/.gitconfig` or `~/.config/git`, or inherits the gjc process environment.
+- The TUI `!` shortcut and SDK operator controls run in the confined shell sandbox, and `$` is refused, in a confined session.
+- Cursor deletes in a confined session are checked against the root and go through the pinned walk.
+- A confined task child no longer migrates or rewrites an unconfined legacy transcript it refuses to adopt.
+- Confined `search` and `find` on macOS walk in a worker sandboxed to the session root, so a path swapped for an outside symlink after the check is not followed.
+- Confined `ast_grep` and `ast_edit` on macOS run in the same sandboxed worker, so they neither read nor rewrite a file outside the session root through an in-root symlink.
+- Confined `read` of images, converted documents, archives, and `:conflicts`, `vim` buffer loads, archive rewrites through `write`, `generate_image` input images, and `telegram_send` read and write through the pinned walk instead of reopening the checked path by name.
+- SQLite reads and writes are refused in a confined session, because SQLite reopens the database by path outside the sandbox; `sqlite3` in the confined shell still works.
+- `--confine` is refused on any system without macOS `sandbox-exec`, Linux included, where the confined shell and file walks cannot run, and cannot be combined with `--worktree` or `--mode acp` on any platform. Launch rejects these before creating a worktree or a session.
+- A confined transcript whose long cwd pushes its scope past the session-list prefix is still listed as confined, so confined `--continue` and `--resume` find it.
+- Confined `search` streams matches from the sandboxed worker as they are found instead of after the walk ends.
+- Shell container directories a killed gjc process left in the temp directory are removed when the next process creates its own.
+- A rejected sandbox profile in the confined walk worker reports the reason `sandbox_init` gave.
+- A confined session offers only audited built-in tools. `bisect`, `browser`, `computer`, `debug`, `eval`, `github`, `irc`, `lsp`, `move_session`, `python`, `recipe`, `skill`, `skill_discovery`, `ssh`, and future tools are withheld, because they run host processes or reach state outside the root.
+- `memory://`, `local://`, `issue://`, and `pr://` are refused in a confined session, and `rule://` serves only rules that a session confined to the same root loaded.
+- A confined session can no longer write, delete, or create anything under `.gjc` at any depth, through file tools or the shell, so it cannot plant a symlink that redirects gjc's own state writes or forge project configuration.
+- A confined launch ignores the project settings layer, project and ancestor rules, skills, prompt templates, slash commands, and task agents, and removes values the project `.env` supplied; it is refused when the project `.env` cannot be read in full.
+- gjc no longer runs host git inside a confined root, where the model can change `.git/config`: the status line skips git status and the pull request lookup, isolated tasks are refused, the exit postmortem and prompt-deadline autosave skip git, and gjc's git helpers refuse any directory beneath a confined root. gjc also parses no `.git`, `HEAD`, or ref file there, so the status line shows no branch and a task's repository binding names only the root.
+- A confined `bash` call with an outside working directory is refused before gjc checks whether that directory exists, and the tmux self-injection guard no longer runs host `tmux` for it.
+- A git ref name read from `HEAD` or passed to gjc's ref lookups must be a `refs/` path without `..`, so a crafted `HEAD` cannot make gjc read a file outside the git directory.
+- A confined session no longer scans the workspace tree or inlines `@file` mentions on the host, and its `read` and `write` no longer go through a client fs bridge, all of which opened paths by name outside the sandbox.
+- A confined session can no longer move to another directory: `move_session` is withheld and `/move`, extension, and SDK moves are refused, because a move re-resolved the root from a name that a background job in the confined shell could swap for a symlink outside it.
+- While a confined `edit` call streams in, the host no longer runs the generated-file pre-check, read-ahead, or early abort, which opened the model's path by name; the TUI edit preview reads through the pinned walk.
+- A confined edit's existence, size, and generated-file checks and its patch reads go through the pinned walk, and confined edits no longer create cross-process `<path>.lock` files by name on the host.
+- `/fresh-audit` is refused in a confined session, because its critic runs outside the confinement.
+- A session host (SDK or ACP) refuses to resume or fork a confined transcript; resume it with `gjc --confine --resume`.
+- A confined session can no longer create or change `bunfig.toml` at any depth, through file tools or the shell, and a source-run `--confine` launch is refused in a root that has one, because Bun runs the code it preloads on the host before a source-run gjc starts.
+- Shipped source entrypoints (`bin/gjc.js`, `bin/gajaessi.js`, and `src/cli.ts`) start Bun with `--config=/dev/null`, so a root `bunfig.toml` preload cannot execute with host authority before a source-run `--confine` launch refuses it.
+- A confined path through an outside symlink is refused with the same message whether or not its target exists: the lexical root check no longer follows the path, the realpath check reports `ENOTDIR`, `EACCES`, and other lookup errors as the escape, multi-path `search`/`find` no longer list an outside entry as skipped, and `read` picks between path spellings only beneath the root.
+- In a confined session, `read`'s size check, the `search`/`find`/`ast_grep`/`ast_edit` base lookups, the `bash` working-directory check, patch deletes and directory creation, and the planning-phase workflow guard look paths up through the pinned walk instead of by name, and `bash` reports every working-directory failure with one message.
+- A source-run gjc starts its confined shell supervisor, shell worker, and walk worker with `--no-env-file`, so a project `.env` can no longer make them load native code from the root before the sandbox applies.
+- The confined shell can no longer open `/dev/ptmx` or another terminal's device, and can no longer write the `xcrun` cache that the `/usr/bin` developer tool shims trust; the selected developer tools directory is on its `PATH` instead.
+- The model's environment no longer reaches the launcher that starts the confined shell sandbox.
+- `--confine` is refused, before a session is opened, when the session directory or agent directory is inside the root, outside its `.gjc`, including an in-root link to an outside session directory, because the model could redirect gjc's own transcript and state writes with symlinks there.
+- A confined Cursor delete outside the root is refused with one message whether or not the path exists.
+- Confined writes of a file whose name is near the 255-byte limit no longer fail on the temp name, and a name such as `..foo` beneath the root is no longer refused as an escape.
+- A confined `read` refuses a file with another hard link, which may name a file outside the root; confined writes already refused one.
+- `restoreState` refuses a snapshot captured under another filesystem scope or, for a confined session, another root.
+- The SDK refuses a confined session on Windows (`SessionManager.create`, confined opens, `confineToCwd`, and `createAgentSession` with a supplied confined manager) before anything is written, as the CLI already did.
+- The prebuilt binary refuses `--confine` in a root whose `bunfig.toml` has a top-level `preload`, is a link, or cannot be parsed, because a later source-run gjc there would run the preloaded files, which the confined model could change, on the host.
+- A staged task child transcript of a confined session is created at the child's cwd instead of the process project directory, so durable autorouting preflight works for an SDK host rooted elsewhere.
+- A confined session no longer loads or connects project MCP servers (`.gjc/mcp.json`, a root `mcp.json`), including HTTP/SSE servers that `mcp.enableProjectConfig` would admit, and `--confine` refuses an `--mcp-config` file inside the root outside its `.gjc`, as `createAgentSession` does for a confined session's `mcpConfigPath` and `additionalExtensionPaths`.
+- `SessionManager.open(..., "create")` into a managed session directory creates the missing transcript confined at the given cwd, instead of publishing an unconfined transcript and then refusing the open, and a confined resume of a missing managed path creates nothing.
+- The confined shell can no longer rename, remove, or replace the session root or its private home and temp directory, which let one command put a link to `/` in their place and give the next command the whole disk. The root and those directories are pinned when the session starts, the shell and walk-worker profiles are built from the pinned paths, and a command or walk is refused when one is no longer the directory pinned.
+- `sandbox-exec` starts with an empty environment; the command's variables, including model-chosen `DYLD_*` and `Malloc*` ones, are applied by a second `env -i` inside the sandbox.
+- Source-run helper processes (shell supervisor, runtime, worker, and walk worker) start with `--config=/dev/null`, so a root `bunfig.toml`, or a name the volume folds to it such as one spelled with the `ﬁ` ligature, cannot preload code into them before they sandbox themselves. The file tools compare `.gjc` and `bunfig.toml` after canonical decomposition and full case folding.
+- A confined session hosts no SDK endpoint, and the file tools, the shell, and the walk worker cannot list or read anything beneath `.gjc` at any depth: it holds the control tokens of gjc sessions started beneath the root, and the transcripts, artifacts, and workflow state of earlier sessions, which may include files from outside the root.
+- The walk worker's sandbox is closed by default: it reaches no service, network, or other process.
+- The shell guardian bounds what it reads from the shell ownership ledger, which every command inherits a descriptor for, and stops the shell when the ledger floods.
+- `--confine` resumes a session only in the root it is confined to, checking a transcript named by path from its header before opening it, and refuses a launch whose agent directory or user-wide gjc storage lies inside the root, `.gjc` included. A confined launch is never moved out of the home directory.
+- `--confine` under an inherited lifecycle environment (`GJC_LIFECYCLE_REQUEST_ID`, `GJC_SESSION_ID`) creates a confined session instead of silently running an ordinary one, and a launch that opens no confined session is refused.
+- `/resume` and `switchSession` refuse a transcript confined to another root, or a missing one, and the picker lists only the current root's sessions.
+- A confined task child of a parent without a session store keeps its transcript in memory instead of writing it to the managed store.
+- `ssh` cannot be added to a confined session by `/ssh` reloads, and a withheld built-in that reaches a confined registry is refused when it runs.
+- User and plugin stdio MCP servers, and `!command` config values, run in the agent directory (or the home directory) instead of the model-writable root in a confined session, and a server whose `cwd` or command path is relative or inside the root is refused. The MCP manager refuses a project-sourced server at every entry point, and `/mcp` reads no project MCP file in a confined session.
+- A confined session ignores project plugin overrides (`.gemini/plugin-overrides.json`), which could enable or disable user-installed plugins.
+- Capability files are read only when they are regular files, opened without blocking, so a FIFO planted at a rule or `SYSTEM.md` path no longer hangs gjc.
+- A confined patch is checked against the write rules for every entry before it writes, so a move out of `.gjc` leaves no copy, and `telegram_send` reports every outside path, and every link that leaves the root, as missing whether or not its target exists.
+- The confined shell refuses to run while a file beneath the root is hard-linked to a name outside it, or a file under `.gjc` or a `bunfig.toml` has a second name inside the root, naming the linked files, and cannot read `/System/Volumes/Data`.
+- Creating a confined session manager or SDK session refuses a session directory, transcript, or agent directory placed where the model could redirect it, and `setSessionFile` refuses a transcript of the other scope before adopting it.
+- The workflow command guard no longer runs host `git rev-parse` in a confined root to match a `--worktree-root` selector; only the root itself matches there.
+- The confined shell has no IP network by default. `--confine-network internet` (or `confineNetwork` for `createAgentSession`) allows IPv4 connections to other hosts and DNS but no IPv6, listening socket, or connection to this host; `--confine-network open` keeps the previous unrestricted reach. The choice is made per launch, never read from settings or a transcript, and a confined task child inherits it.
+- A confined session loads only operator grants named for the launch (`--mcp-config`, and explicit SDK options): the user's MCP config, settings-listed and discovered extensions, hooks (an SDK caller's `hookPaths` too), and user-installed plugins no longer load, since their tools run on the host outside the sandbox.
+- Processes a confined command detached from the shell are killed when gjc exits, found by the sandbox profile they run under; ones left by a killed gjc, or by a sweep that failed, are killed by the next gjc process that runs a confined command, even when the killed gjc's pid has been reused.
+- The SDK broker and its session host (also used by `gjc acp`) refuse a confined resume or fork target before starting a host process in the root or reading its project settings and `.env`.
+- Confined `search`, `ast_grep`, and `ast_edit` skip a file beneath the root that has another hard link, checked on the opened file, so they no longer read or rewrite a file shared with a name outside the root.
+
+- Crash record loading now verifies persisted crash fingerprints under version 3 and still recovers version 1 and 2 records after redaction changes.
+- Crash reports and HTML exports no longer leak multiline quoted credentials or unterminated credential tails when sanitizing crash diagnostics.
+
+- Treat absent `cycleOrder`, `modelRoles`, and `modelTags` settings collections as empty when enumerating known roles, so legacy or partial settings no longer crash the model selector before it renders (#8711).
+
+- Saved-model restore after a provider-setup commit no longer silently starts on a different model id; a commit that interrupts the restore now fails closed on the saved selector.
+- Setup provider onboarding retries a rejected lazy `model-registry` import instead of memoizing the failure, now covered through a testable retry loader.
+
+- Rebuilding the transcript after compaction no longer replays expired IRC observations into the inline chat. Transcript-only rows now follow the same ledger expiry gate as live rows, and a bounded-ledger eviction retains the observed inline lifetime so an evicted row is not mistaken for a cold-resumed one, while the IRC sidebar keeps the expired observations (#8677).
+
+- File locks inside a cloud-synced folder (OneDrive, Dropbox, Google Drive including the Linux `GoogleDrive` root, iCloud Drive) now get three extra access-denied publication attempts for access-denied failures, also when reached through a symlink, and access-denied failures carry a sync-folder hint without hiding the lock-failure identity (#6417).
+
+- Running tool previews keep multi-line SIXEL image sequences atomic when clipped to the live transcript budget, never emitting only part of a DCS block.
+- Transcript settlement state propagates through nested transcript containers and the IRC split view so running tool cards keep the live-tail scrollback and contraction path in the real `InteractiveMode` component tree.
+
+- Fixed a turn stopping silently when context maintenance (pruning, compaction or model promotion) ran between its tool calls while an awaited background job was still running. The turn now resumes, and transient provider errors in such a turn are retried again.
+- Fixed SDK steers and follow-ups staying queued until the job finished when the session was idle and waiting for an awaited job.
+- Fixed an SDK prompt staying `in_flight` after its turn could not resume from context maintenance. The run now ends with a terminal, also when the prompt deadline expires or the submitting client has disconnected.
+
+- `/model` now uses a single cursor, a stable scrolling frame and focus-specific key hints. Press Left to browse categories, presets and providers, then Right or Enter to return to the list. Unavailable presets stay dimmed and can be inspected.
+
+- Overriding the default model or a non-default model role after applying a session-scoped model preset now keeps the active preset model and role assignments instead of restoring stale pre-preset defaults, without copying project-scoped or unrelated runtime roles into global config or overwriting concurrent role-only updates.
+
+- `/model` Roles now shows and edits the active preset's effective assignments instead of stale global defaults. Inline role edits materialize the preset into concrete custom settings and display `Preset: custom`; preset switches and restarts keep the session preset and saved default in sync.
+- A role picker opened while the model catalog is still loading keeps its assigned-model preselection, so confirming cannot overwrite the role with the first catalog row.
+- Resume discards a stale `modelRoles` session chain when a crash interrupted profile materialization between the durable settings commit and the chain append.
+- The removed role-editor component subpaths are explicitly blocked in the package export map instead of resolving through the component wildcard.
+- The cheatsheet points at F2 presets for saved profiles, matching the roles-first `/model` flow.
+
+- Interrupted model-profile materialization recovery now rechecks the durable receipt and target chain before persisting the recovered default, so a newer default write from another process during SDK startup or `switchSession` is not overwritten by a stale recovery chain.
+- Profile recovery respects enabled models and chat capabilities. Returning to an older branch after a completed recovery no longer reapplies the recovered default.
+- Recovery receipts now persist and verify the default-role generation they were bound to, and are bound to the source transcript file so a copied session cannot authorize recovery. A ledger written before receipts existed cannot prove an interruption and retains the saved chain. The generic settings fallback also stays inside the enabled chat set instead of installing an excluded model when the committed default is rejected.
+
+- Role cycling with an active durable profile keeps durable provider-qualified model pins instead of leaking equivalent unprefixed runtime aliases.
+
+- Keep long replies accessible in terminal scrollback while tools are running. Under screen pressure, tool previews shrink to a status line instead of hiding earlier conversation rows.
+
+- Disable `mcp-only` tool discovery (omitting the unused `search_tool_bm25` schema) when no MCP catalog can reach the session: conventional autoload is off (`enableMcpAutoload: false`, `--no-mcp`), no explicit `--mcp-config` path is given, and no MCP manager is supplied or inherited. Task children inherit the parent's `--no-mcp` setting. `tools.discoveryMode: "all"`, explicit `--mcp-config`, caller-owned and inherited managers, and built-in `search`/`find` tools are unaffected.
+- Keep `mcp-only` tool discovery when MCP bridge tools are passed inline through `customTools`, so they stay deferred behind `search_tool_bm25` under `--no-mcp`.
+- Stop a `move_session` rescope from autoloading the target directory's conventional MCP configs in a `--no-mcp` session.
+
+- `/login` now prompts you to sign in again instead of pinning a local OAuth account when refresh cannot safely be retried after expiry or an early 401 response.
+
+- The background model preset refresh no longer parses and verifies the same cached registry state several times, which shortens the UI stall about 30 seconds after startup.
+
+- Role cycling now republishes a session-scope role selector with the configured durable spelling only when both resolve to the same model chain. Equivalent provider-qualified and canonical coalescing selectors no longer shadow each other, and a cycle no longer invents a provider pin or a comma-split fallback chain. Equivalence is checked against the complete ordered effective chain and the role consumer's post-publication resolution intent under the final role map, so a cycle that changes a role alias target or resolves differently for a non-profile role retains the runtime selector.
+
+- Fixed concurrent sessions in the same project on macOS stopping with a false transcript identity mismatch when another session published or retired a cleanup receipt (#8182). A change to the session's own transcript still stops the write.
+
+- `auth.accounts.list` now marks an account `active: true` only when it is the enabled stored credential requests for the current session would use at the provider's current address; wrong-address, shadowed, and overridden rows report `active: false` (#8492).
+
+- SDK `host_tools.register` now installs registered host tools into the owning session so providers can expose model-callable tools with invoke/cancel round-trips, disconnect cleanup, and collision checks against existing model-facing tool names.
+
+- Session Observer now orders tracked sessions by stable registration sequence instead of last-update recency, so the `(N/M)` header position and agent cycling stay fixed while a focused subagent streams updates. Recency is still used when choosing the initial focus target.
+
+- The `/tree` selector and the HTML export now honor the silent-abort marker. A silently retried or silently aborted assistant message is no longer labelled `(aborted)` or `Aborted`, and an empty retried attempt is hidden from the tree and left out of the exported transcript.
+
+- Report `done` when a turn completes in a Tern terminal, instead of the resting `idle` herdr-core uses, and keep herdr-core precedence when both detections match (#8697).
+
+- Keep pending tool cards visible in long transcripts instead of replacing them with a synthesized `running…` row.
+- Bound streaming tool previews to the renderer's settled-safe card shape while keeping live tail output and card chrome visible, so tool settlement no longer leaves frontier gaps.
+- Match Write/SSH/Eval/Vim preview heights and boundaries across streaming, resize, expand, and settled states, preserve failure-envelope results in settled error card grammar, and avoid shrinking an Eval result card to an empty component.
+
+- On Windows, the `gjc` and `gajaessi` CLI launchers now resolve `bun.exe` through `PATH` and exit with status 127 when Bun is missing, instead of invoking a bare `bun` that could run a project-local executable. The package `bin` entries remain shebang-bearing POSIX executables (`bin/gjc.js`, `bin/gajaessi.js`) for direct Unix execution, while Windows shim resolution targets the shipped `.cmd` launchers.
+
+- OpenAI `/v1/models` setup probes and runtime discovery enforce same-origin HTTP redirects (`redirect: "manual"`), refusing cross-origin, port-change, and HTTPS-to-HTTP downgrade redirects before forwarding bearer credentials or custom provider headers.
+- OpenAI `/v1/models` discovery filters rows advertising a non-empty `supported_endpoint_types` array to chat-compatible endpoints (including Anthropic Messages routes) and retires stale dynamic chat entries when a refreshed catalog excludes them, including catalogs left with no chat rows for every provider that shares the models-list parser.
+- Discovery caches written before the chat-only endpoint-type admission policy are invalidated on upgrade and refused by offline recovery.
+
 ## [0.23.4] - 2026-12-20
 
 ## [0.23.3] - 2026-12-19

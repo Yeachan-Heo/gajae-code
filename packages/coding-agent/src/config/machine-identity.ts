@@ -227,6 +227,34 @@ function legacyMachineIdentity(rawId: string): string {
 		.digest("hex");
 }
 
+let cachedDarwinHostUuid: string | undefined;
+let lazyHostMachineUuid: (() => string | null) | null | undefined;
+
+function readNativeDarwinHostUuid(): string | undefined {
+	if (cachedDarwinHostUuid !== undefined) return cachedDarwinHostUuid;
+	if (lazyHostMachineUuid === undefined) {
+		try {
+			const natives = require("@gajae-code/natives") as { hostMachineUuid?: () => string | null };
+			lazyHostMachineUuid = typeof natives.hostMachineUuid === "function" ? natives.hostMachineUuid : null;
+		} catch {
+			lazyHostMachineUuid = null;
+		}
+	}
+	if (!lazyHostMachineUuid) return undefined;
+	try {
+		const raw = lazyHostMachineUuid();
+		if (!raw) return undefined;
+		const validated = normalizedMachineIdentity(
+			raw,
+			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
+		);
+		if (validated) cachedDarwinHostUuid = validated;
+		return validated;
+	} catch {
+		return undefined;
+	}
+}
+
 async function loadRawMachineIdentity(deps: MachineIdentityDeps): Promise<string> {
 	const platform = deps.platform ?? process.platform;
 	const readFile = deps.readFile ?? (async (file: string) => await fs.readFile(file, "utf8"));
@@ -251,11 +279,16 @@ async function loadRawMachineIdentity(deps: MachineIdentityDeps): Promise<string
 		const result = runCommand("reg", ["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"]);
 		if (result.exitCode === 0) rawId = parseWindowsMachineGuid(new TextDecoder().decode(result.stdout));
 	} else if (platform === "darwin") {
-		try {
-			const result = runCommand("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"]);
-			if (result.exitCode === 0) rawId = parseMacPlatformUuid(new TextDecoder().decode(result.stdout));
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		if (!deps.runCommand) {
+			rawId = readNativeDarwinHostUuid();
+		}
+		if (!rawId) {
+			try {
+				const result = runCommand("/usr/sbin/ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"]);
+				if (result.exitCode === 0) rawId = parseMacPlatformUuid(new TextDecoder().decode(result.stdout));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			}
 		}
 	} else {
 		throw new Error(`machine-local identity is unsupported on ${platform}`);

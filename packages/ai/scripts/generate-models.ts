@@ -29,6 +29,7 @@ import {
 	PROVIDER_DESCRIPTORS,
 } from "../src/provider-models/descriptors";
 import {
+	applyReviewedGithubCopilotCapabilities,
 	MODELS_DEV_PROVIDER_DESCRIPTORS,
 	type ModelsDevModel,
 	mapModelsDevToModels,
@@ -1064,6 +1065,7 @@ export async function generateModels(args: string[], catalogPath = path.join(pac
 	// This protects against transient failures (unavailable models.dev, network issues) that
 	// would otherwise overwrite known limits with unknown markers.
 	allModels = restoreSeedLimits(allModels, seedLimits);
+	applyReviewedGithubCopilotCapabilities(allModels);
 	applyGeneratedModelPolicies(allModels);
 	// Persistent reasoning is an opt-in catalog capability derived by the policy
 	// source. Fail generation if a supported first-party model omits the level.

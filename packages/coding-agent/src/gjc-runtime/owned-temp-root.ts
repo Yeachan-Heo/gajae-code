@@ -84,3 +84,34 @@ export function resolveTempRoot(env: NodeJS.ProcessEnv, platform: NodeJS.Platfor
 	}
 	return env.TMPDIR || os.tmpdir();
 }
+
+/**
+ * Resolve a POSIX temp root and require every ancestor to be protected against
+ * cross-user replacement: owned by root or the current user, and group/other
+ * writable ancestors must carry the sticky bit (as `/tmp` does). Under a shared
+ * non-sticky parent another user could rename a validated child and substitute
+ * their own. Returns the canonical path. `label` prefixes the error message.
+ */
+export async function assertOwnerProtectedPosixTempParent(tempRoot: string, label: string): Promise<string> {
+	const canonical = await fs.promises.realpath(tempRoot);
+	const uid = typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
+	let current = canonical;
+	while (true) {
+		const stat = await fs.promises.lstat(current, { bigint: true });
+		if (!stat.isDirectory() || stat.isSymbolicLink()) {
+			throw new Error(`${label} temp parent is not a directory`);
+		}
+		if (uid !== undefined && stat.uid !== 0n && stat.uid !== uid) {
+			throw new Error(`${label} temp parent is not owner-protected`);
+		}
+		const writable = (stat.mode & 0o022n) !== 0n;
+		const sticky = (stat.mode & 0o1000n) !== 0n;
+		if (writable && !sticky) {
+			throw new Error(`${label} temp parent is not owner-protected`);
+		}
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return canonical;
+}

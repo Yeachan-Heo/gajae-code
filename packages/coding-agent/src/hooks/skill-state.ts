@@ -240,10 +240,6 @@ export function detectPrimarySkillKeyword(text: string): SkillKeywordMatch | nul
 	return detectSkillKeywords(text)[0] ?? null;
 }
 
-export function resolveGjcStateDir(cwd: string, stateDir?: string): string {
-	return stateDir ? path.resolve(cwd, stateDir) : path.join(cwd, GJC_STATE_DIR);
-}
-
 async function resolveBoundarySessionId(cwd: string, sessionId?: string): Promise<string> {
 	const normalizedSessionId = sessionId?.trim();
 	if (normalizedSessionId) return normalizedSessionId;

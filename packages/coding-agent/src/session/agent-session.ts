@@ -60,12 +60,17 @@ import {
 	type StablePrefixSnapshot,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
-import { ESCAPED_NONASCII_RECOVERY_PROMPT, normalizeMessagesForProvider } from "@gajae-code/agent-core/agent-loop";
+import {
+	ESCAPED_NONASCII_RECOVERY_PROMPT,
+	normalizeMessagesForProvider,
+	normalizeTools,
+} from "@gajae-code/agent-core/agent-loop";
 import type { AttemptRunHandle, AttemptScope, AttemptScopeAuthority } from "@gajae-code/agent-core/attempt-scope";
 import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
 	CompactionCancelledError,
 	type CompactionPreparation,
+	type CompactionProviderContext,
 	type CompactionResult,
 	type CompactionSettings,
 	calculateContextTokens,
@@ -105,9 +110,11 @@ import {
 	type ToolOutputPruneEvictionHandle,
 } from "@gajae-code/agent-core/compaction/pruning";
 import type {
+	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AttemptScopeRef,
+	AudioAttachment,
 	Context,
 	DeveloperMessage,
 	Effort,
@@ -130,31 +137,36 @@ import type {
 	Usage,
 	UsageReport,
 	UserMessage,
+	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	clearAnthropicFastModeFallback,
 	codexToolCanonicalName,
 	codexToolWireName,
 	getSupportedEfforts,
 	isContextOverflow,
+	isExplicitCodexTerminalVeto,
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
 	isSqliteError,
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
+	modelSupportsAudioInput,
+	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
+	modelSupportsVideoAttachments,
 	modelsAreEqual,
+	normalizeAnthropicBaseUrl,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
+	resolveReservedToolNames,
 	resolveServiceTier,
 	shouldSendServiceTier,
 	streamSimple,
 } from "@gajae-code/ai/core";
-import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
-import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
-import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -172,6 +184,7 @@ import {
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
+import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
@@ -303,6 +316,10 @@ import {
 	validateModelProfileName,
 } from "../config/model-profile-contract";
 import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
+import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
@@ -322,7 +339,6 @@ import {
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
-	withMaterializationEvidence,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
@@ -340,6 +356,7 @@ import {
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	managedCursorFallbackUnavailableReason,
 	parseModelString,
 	type ResolvedModelRoleValue,
@@ -365,16 +382,14 @@ import { getDefault, SETTINGS_SCHEMA, type SettingPath } from "../config/setting
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { loadCapability } from "../discovery";
-import { expandApplyPatchToEntries, normalizeDiff, normalizeToLF, ParseError, previewPatch, stripBom } from "../edit";
+import { normalizeDiff, ParseError } from "../edit/diff";
+import { expandApplyPatchToEntries } from "../edit/modes/apply-patch";
+import { previewPatch } from "../edit/modes/patch";
+import { normalizeToLF, stripBom } from "../edit/normalize";
 import { MAX_EDIT_FILE_BYTES } from "../edit/read-file";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import {
-	disposeKernelSessionsByOwner,
-	executePython as executePythonCommand,
-	type PythonResult,
-} from "../eval/py/executor";
+import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
+import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
-import { exportSessionToHtml } from "../export/html";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -522,6 +537,9 @@ import {
 import { getCurrentThemeName, theme } from "../modes/theme/theme";
 import { type PlanModeState, restoredPlanFilePath } from "../plan-mode/state";
 import autoContinuePrompt from "../prompts/system/auto-continue.md" with { type: "text" };
+import readOnlyCompactionReminderTemplate from "../prompts/system/compaction-readonly-reminder.md" with {
+	type: "text",
+};
 import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import ircPeerRosterTemplate from "../prompts/system/irc-peer-roster.md" with { type: "text" };
@@ -530,6 +548,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with {
 	type: "text",
 };
+import reviewRecoveryOverflowPrompt from "../prompts/system/ralplan-review-recovery-overflow.md" with { type: "text" };
 import responseLanguageReminderTemplate from "../prompts/system/response-language-reminder.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrToolBlockedReminderTemplate from "../prompts/system/ttsr-tool-blocked-reminder.md" with { type: "text" };
@@ -541,9 +560,11 @@ import type { WorkspaceTreeRuntime } from "../runtime/workspace-tree-service";
 import { type ExactMcpServerControlResult, MCPManager, type PreparedExactMcpCatalog } from "../runtime-mcp/manager";
 import { omitPluginMcpNameShadows, retainPluginMcpMandatoryNames } from "../runtime-mcp/plugin-mcp-name-filter";
 import { type ExactMcpControls, getExactMcpControls, revokeExactMcpControls } from "../runtime-mcp/redaction";
+import { resolveMCPToolImplementationIdentity } from "../runtime-mcp/tool-bridge";
 import type { MCPServerConfig } from "../runtime-mcp/types";
 import type { NotificationSessionController } from "../sdk/bus/session-control";
 import { hostToolNameValidationError } from "../sdk/host/host-tools";
+import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
@@ -568,7 +589,12 @@ import { invalidateHostMetadata } from "../ssh/connection-manager";
 import { buildVolatileProjectContext } from "../system-prompt";
 import { DelegationHintController } from "../task/delegation-hint";
 import { SessionTaskPool } from "../task/task-pool";
-import { modelSupportsThinkingOff, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
+import {
+	modelSupportsThinkingOff,
+	resolveThinkingLevelForModel,
+	toReasoningEffort,
+	toReasoningOptions,
+} from "../thinking";
 import {
 	buildDiscoverableToolSearchIndex,
 	collectDiscoverableTools,
@@ -587,7 +613,10 @@ import {
 	notifyWorkflowGateEmitterChanged,
 } from "../tools/ask-answer-registry";
 import { assertEditableFile } from "../tools/auto-generated-guard";
-import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
+import {
+	expireBrowserReleaseForOwnerIfLoaded as expireBrowserReleaseForOwner,
+	releaseTabsForOwnerIfLoaded as releaseTabsForOwner,
+} from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { githubPermissionIntent } from "../tools/github-side-effect";
@@ -600,6 +629,7 @@ import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { WorkspaceConfinement } from "../tools/workspace-confine";
+import { type AudioFileReference, audioMimeType, prepareAudio } from "../utils/audio";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
@@ -607,6 +637,7 @@ import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { prepareCodexVideo } from "../utils/video-read";
 import {
 	buildWorkflowIntentDiff,
 	WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
@@ -633,6 +664,7 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
+import { markManagedAppendIdentityMismatchNoticed } from "./internal/managed-session-storage";
 import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
@@ -804,7 +836,31 @@ interface CompactionStateSnapshot {
 }
 
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch", "ast_edit"]);
+const READ_ONLY_COMPACTION_REMINDER_TYPE = "read-only-compaction-reminder";
 const MAX_RECENT_FILE_MUTATIONS = 12;
+
+/**
+ * Tools that cannot mutate workspace files, session state, or external state. Any active tool
+ * outside this allowlist -- including custom, MCP, and newly added tools -- is treated as
+ * mutation-capable so the read-only reminder never terminates a session that can still act.
+ * Discovery tools that can activate other tools (for example `search_tool_bm25`) are excluded.
+ */
+const READ_ONLY_TOOLS = new Set([
+	"read",
+	"search",
+	"find",
+	"ast_grep",
+	"web_search",
+	"calc",
+	"skill_discovery",
+	"yield",
+	"report_finding",
+	"report_metric",
+]);
+
+function isReadOnlyCompactionReminder(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === READ_ONLY_COMPACTION_REMINDER_TYPE;
+}
 
 function collectFileMutationPaths(toolName: string, args: unknown): string[] {
 	if (!FILE_MUTATION_TOOLS.has(toolName) || !args || typeof args !== "object" || Array.isArray(args)) return [];
@@ -915,6 +971,20 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		? fenceClippedCompactionText(recovery.nextAction.goalId, RECOVERY_GOAL_ID_MAX)
 		: "";
 	lines.push(`Next action: ${recovery.nextAction.actionClass}${nextGoalId ? ` (${nextGoalId})` : ""}`);
+	if (recovery.nextAction.detail) {
+		const raw = recovery.nextAction.detail;
+		const limit = 2400;
+		// Reserve the full escaped size, but keep shell arguments literal in the prompt.
+		const escaped = sanitizeCompactionStateText(raw, limit + 1);
+		let detail = escaped;
+		if (recovery.skill === "ralplan" && raw !== escaped) {
+			detail = `<![CDATA[${raw}]]>`;
+		}
+		if (escaped.length > limit || detail.length > limit || (detail !== escaped && /]]>|\r|\n/.test(raw))) {
+			detail = prompt.render(reviewRecoveryOverflowPrompt).trim();
+		}
+		lines.push(`Recovery procedure: ${detail}`);
+	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);
 	return lines;
 }
@@ -1209,6 +1279,7 @@ export interface AgentSessionLifecycleState {
 }
 
 export interface AgentSessionConfig {
+	inheritedContext?: InheritedContextGate;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -1315,10 +1386,18 @@ export interface AgentSessionConfig {
 	/** Rebuild the SSH tool from current capability discovery results. */
 	reloadSshTool?: () => Promise<AgentTool | null>;
 	requestedToolNames?: ReadonlySet<string>;
+	/**
+	 * Exact tool-name allowlist. When set, every tool source (custom, plugin/extension,
+	 * inherited/owned MCP, discovery, built-in) is confined to these names at
+	 * registration, selection, and dispatch time, including later catalog updates.
+	 */
+	strictToolAllowlist?: readonly string[];
 	/** Optional per-session allowlist for tools exposed through search_tool_bm25. */
 	discoverableToolAllowedNames?: readonly string[];
 	/** Optional accessor for live MCP server instructions, injected as untrusted user-role request data. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
+	/** Resolve the live implementation identity of an MCP server from its owning manager. */
+	resolveMcpServerIdentity?: (serverName: string) => string | undefined;
 
 	/** Enable hidden-by-default MCP tool discovery for this session. */
 	mcpDiscoveryEnabled?: boolean;
@@ -1457,6 +1536,12 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Explicit local video attachments, separate from provider-independent content. */
+	videoReferences?: VideoReferenceContent[];
+	/** Explicit local references; the session verifies and decodes them before admission. */
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
 	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
 	inputRewritten?: true;
 	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
@@ -2808,7 +2893,16 @@ interface BackgroundIrcExchange {
 	readonly snapshotClearRootId?: string | null;
 }
 type QueuedFollowUpOwner = { cancel(): boolean };
+type PreparedAudioInput = { attachments: AudioAttachment[]; diagnostics: string[] };
+const AUDIO_UNAVAILABLE_DIAGNOSTIC = "(audio not attached: native audio input is unavailable for this request)";
+const AUDIO_PREPARATION_FAILED_DIAGNOSTIC = "(audio not attached: audio preparation failed)";
+const AUDIO_INLINE_LIMIT_DIAGNOSTIC = "(audio not attached: audio exceeds the inline media limit)";
 type QueueFollowUpOptions = {
+	videoReferences?: VideoReferenceContent[];
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
+	audioPrepared?: boolean;
 	forceOneAtATime?: boolean;
 	claimsGenuineUserIntent?: boolean;
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
@@ -3766,6 +3860,7 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 }
 
 export class AgentSession {
+	readonly #inheritedContext: InheritedContextGate | undefined;
 	#provisionalStreamingToolCallIds = new Set<string>();
 	readonly agent: Agent;
 	sessionManager: SessionManager;
@@ -5456,8 +5551,10 @@ export class AgentSession {
 		  ) => Promise<{ systemPrompt: string[] }>)
 		| undefined;
 	#getMcpServerInstructions: (() => Map<string, string> | undefined) | undefined;
+	#resolveMcpServerIdentity: ((serverName: string) => string | undefined) | undefined;
 	#reloadSshTool: (() => Promise<AgentTool | null>) | undefined;
 	#requestedToolNames: ReadonlySet<string> | undefined;
+	#videoReadExplicitlyDisabled = false;
 	#baseSystemPrompt: string[];
 	#initialWorkspaceTree: WorkspaceTree | undefined;
 	#skipIgnoreFiles: boolean;
@@ -5502,6 +5599,7 @@ export class AgentSession {
 	#committedExplicitMCPToolSelectionPersistsForContext = true;
 	#mcpCatalogGeneration = 0;
 	#baselineDiscoveredBuiltinToolNames = new Set<string>();
+	#strictToolAllowlist: ReadonlySet<string> | undefined;
 	#discoverableToolAllowedNames: ReadonlySet<string> | undefined;
 	#gjcSubskillToolNames = new Set<string>();
 	#gjcSubskillToolSignature: string | undefined;
@@ -7534,6 +7632,7 @@ export class AgentSession {
 	}
 
 	constructor(config: AgentSessionConfig) {
+		this.#inheritedContext = config.inheritedContext;
 		this.agent = config.agent;
 		this.agent.setProvisionalAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
 			const contentIndex = assistantMessageEvent.contentIndex ?? 0;
@@ -7564,6 +7663,7 @@ export class AgentSession {
 		this.agent.bindRunCancellationDomainBridge(this.#runCancellationDomains, this.#agentSessionClaimKey);
 		this.sessionManager = config.sessionManager;
 		this.sessionManager.bindAgentSession();
+		this.#installPersistErrorObserver();
 		this.#confineNetworkMode = config.confineNetworkMode;
 		this.settings = config.settings;
 		this.#requestedAgentDir = config.agentDir ? path.resolve(config.agentDir) : undefined;
@@ -7783,6 +7883,9 @@ export class AgentSession {
 		}
 		this.#scopedModels = config.scopedModels ?? [];
 		this.#thinkingLevel = config.thinkingLevel;
+		if (this.#thinkingLevel !== undefined) {
+			this.agent.disableReasoning = this.#thinkingLevel === ThinkingLevel.Off;
+		}
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
@@ -8058,10 +8161,17 @@ export class AgentSession {
 				const identity = manager.getSessionIdentityGeneration();
 				const branch = this.#yieldBranchGeneration();
 				const transition = this.#sessionTransitionCompletion;
+				// An awaited batch already taken from the queue owns its delivery: an abort's
+				// queue drop must not clear it or cancel its ownership-gate wait before the
+				// gate settles (see awaited-jobs-held-host).
 				const deliverySignal = AbortSignal.any([
-					signal ?? this.#postPromptTasksAbortController.signal,
+					...(awaitedBatch
+						? []
+						: [
+								signal ?? this.#postPromptTasksAbortController.signal,
+								this.#promptPreflightAbortController.signal,
+							]),
 					this.#disposeAbortController.signal,
-					this.#promptPreflightAbortController.signal,
 				]);
 				// Mandated boundary comment (corrected turn semantics): same origin
 				// split as the streaming injector — an allowed owned-completion
@@ -8289,6 +8399,7 @@ export class AgentSession {
 			),
 		);
 		this.agent.setBeforeModelRequest(async context => {
+			this.#reconcileReadOnlyCompactionReminder(context);
 			this.#deliverQueuedResponseLanguageReminder(context);
 			this.#requestThinkingPrefixDurable = !context.messages.some(
 				message => this.#requestScopedType(message) !== undefined,
@@ -8297,6 +8408,7 @@ export class AgentSession {
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
+		this.#resolveMcpServerIdentity = config.resolveMcpServerIdentity;
 		this.#reloadSshTool = config.reloadSshTool;
 		this.#baseSystemPrompt = this.agent.state.systemPrompt;
 		this.#trustedPromptOnly = config.trustedPromptOnly === true;
@@ -8312,6 +8424,14 @@ export class AgentSession {
 		this.#discoveryMode =
 			config.discoveryMode ??
 			(configuredDiscoveryMode !== "off" ? configuredDiscoveryMode : this.#mcpDiscoveryEnabled ? "mcp-only" : "off");
+		this.#strictToolAllowlist = config.strictToolAllowlist
+			? new Set(config.strictToolAllowlist.map(name => name.toLowerCase()))
+			: undefined;
+		if (this.#strictToolAllowlist) {
+			for (const name of Array.from(this.#toolRegistry.keys())) {
+				if (!this.#isStrictToolNameAllowed(name)) this.#toolRegistry.delete(name);
+			}
+		}
 		this.#discoverableToolAllowedNames = config.discoverableToolAllowedNames
 			? new Set(config.discoverableToolAllowedNames.map(name => name.toLowerCase()))
 			: undefined;
@@ -8333,7 +8453,7 @@ export class AgentSession {
 		this.#mandatoryMCPToolNames = new Set(
 			(config.mandatoryMCPToolNames ?? [])
 				.map(name => name.toLowerCase())
-				.filter(name => this.#isRegisteredMcpTool(name)),
+				.filter(name => this.#isStrictToolNameAllowed(name) && this.#isRegisteredMcpTool(name)),
 		);
 		this.#constructorMCPToolSelection =
 			config.initialMCPToolSelectionIsExplicit === true
@@ -8441,6 +8561,13 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
+			this.#assertInheritedTool(ctx.toolCall.name);
+			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
+				return {
+					block: true,
+					reason: `Tool "${ctx.toolCall.name}" is not permitted by this session's strict tool allowlist.`,
+				};
+			}
 			const lineageIdHash = this.#turnLineageIdHash;
 			if (lineageIdHash) {
 				bindToolLineage(ctx.toolCall.id, {
@@ -8813,6 +8940,29 @@ export class AgentSession {
 		await replacement;
 	}
 
+	/** Whether `name` is inside the session's strict tool allowlist (always true when unset). */
+	#isStrictToolNameAllowed(name: string): boolean {
+		const allowlist = this.#strictToolAllowlist;
+		return allowlist === undefined || allowlist.has(name.toLowerCase());
+	}
+
+	/**
+	 * Dispatch-time allowlist check. Accepts either the registry name or a model-facing
+	 * wire name, but only when it resolves to an allowlisted registered tool.
+	 */
+	#isStrictToolInvocationAllowed(name: string): boolean {
+		const allowlist = this.#strictToolAllowlist;
+		if (allowlist === undefined) return true;
+		const normalized = name.toLowerCase();
+		if (allowlist.has(normalized)) return true;
+		const direct = this.#toolRegistry.get(normalized);
+		if (direct && allowlist.has(direct.name.toLowerCase())) return true;
+		for (const tool of this.#toolRegistry.values()) {
+			if (tool.customWireName?.toLowerCase() === normalized) return allowlist.has(tool.name.toLowerCase());
+		}
+		return false;
+	}
+
 	/** A mandatory MCP name counts only while an MCP tool is the registered object for it. */
 	#isRegisteredMcpTool(name: string): boolean {
 		const tool = this.#toolRegistry.get(name);
@@ -8883,6 +9033,7 @@ export class AgentSession {
 		const getCustomToolContext = () => this.#getCustomToolContext();
 		const added: string[] = [];
 		for (const customTool of omitPluginMcpNameShadows(nextTools)) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
@@ -8892,9 +9043,9 @@ export class AgentSession {
 			added.push(finalTool.name);
 		}
 		const requestedMandatory = options?.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
-		const retainedMandatory = retainPluginMcpMandatoryNames(nextTools, requestedMandatory).map(name =>
-			name.toLowerCase(),
-		);
+		const retainedMandatory = retainPluginMcpMandatoryNames(nextTools, requestedMandatory)
+			.map(name => name.toLowerCase())
+			.filter(name => this.#isStrictToolNameAllowed(name));
 		this.#mandatoryMCPToolNames = new Set(
 			options?.mandatoryMCPToolNames !== undefined
 				? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
@@ -9130,7 +9281,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = scope.thinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(scope.thinkingLevel));
+		this.#syncAgentThinking(scope.thinkingLevel);
 	}
 
 	/** Promote a temporary scope. The suspended provider state is permanently closed. */
@@ -10071,6 +10222,33 @@ export class AgentSession {
 	}
 
 	/**
+	 * Warn the operator when the transcript stops accepting writes. The append
+	 * fence rejects pre-write, so a managed ownership loss otherwise leaves the
+	 * session running with no persisted record and no visible reason.
+	 */
+	#persistErrorObserverDisposers = new WeakMap<SessionManager, () => void>();
+
+	#detachPersistErrorObserver(manager: SessionManager): void {
+		this.#persistErrorObserverDisposers.get(manager)?.();
+		this.#persistErrorObserverDisposers.delete(manager);
+	}
+
+	#installPersistErrorObserver(): void {
+		this.#detachPersistErrorObserver(this.sessionManager);
+		const detach = this.sessionManager.setPersistErrorObserver(error => {
+			// Structural check: this callback can run before the error class binding is
+			// usable in every entry path, and the typed code is the published contract.
+			const rejection = error as { code?: unknown; operatorMessage?: unknown };
+			if (rejection.code !== "managed_append_identity_mismatch") return false;
+			if (typeof rejection.operatorMessage !== "string") return false;
+			this.emitNotice("error", rejection.operatorMessage, "session-persistence");
+			markManagedAppendIdentityMismatchNoticed(error);
+			return true;
+		});
+		this.#persistErrorObserverDisposers.set(this.sessionManager, detach);
+	}
+
+	/**
 	 * Turn start's ownership gate (single-owner design §2.7, §13.1), before the turn writes anything:
 	 * a current session whose claim was not taken (another process held it, or the lock timed out or
 	 * failed) is claimed again, with backoff. Under enforce, a turn on a session another process now
@@ -10079,25 +10257,35 @@ export class AgentSession {
 	 * new cleanup work or a verified receipt after opening, so check again before admission.
 	 */
 	#sessionTurnAdmissionGate(signal?: AbortSignal): Promise<void> | undefined {
+		this.#inheritedContext?.assertTurn();
 		const manager = this.sessionManager;
 		const generation = manager.getSessionIdentityGeneration();
 		const current = () =>
 			!signal?.aborted && this.sessionManager === manager && manager.getSessionIdentityGeneration() === generation;
-		const recover = () => {
+		const assertCurrent = () => {
+			if (signal?.aborted) throw promptPreflightCancelledError();
+			return current();
+		};
+		const recover = (): Promise<void> | undefined => {
+			if (signal?.aborted) return Promise.reject(promptPreflightCancelledError());
 			if (!current()) return;
-			return this.#checkRestartCleanup("turn")?.then(async changed => {
-				if (!current()) return;
+			const cleanup = this.#checkRestartCleanup("turn");
+			if (!cleanup) return;
+			return awaitPromptInvocationPreflight(cleanup, signal).then(async changed => {
+				if (!assertCurrent()) return;
 				this.#assertTranscriptAcceptsTurn();
-				if (await this.#needsTurnWorkflowGateRehydration(changed)) {
-					if (!current()) return;
-					await this.#attachAskToolIfWorkflowActive(undefined, true);
+				if (await this.#needsTurnWorkflowGateRehydration(changed, signal)) {
+					if (!assertCurrent()) return;
+					const attach = this.#attachAskToolIfWorkflowActive(undefined, true);
+					await (signal ? awaitPromptInvocationPreflight(attach, signal) : attach);
+					if (signal?.aborted) throw promptPreflightCancelledError();
 				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
 		if (!reclaim) return recover();
-		return reclaim.then(result => {
-			if (signal?.aborted) return;
+		return reclaim.then(async result => {
+			if (!assertCurrent()) return;
 			if (result.refusal) throw result.refusal;
 			const ownership = manager.ownershipDecision;
 			if (result.status === "timed_out" && ownership !== "exempt" && ownership.mode === "enforce")
@@ -10106,7 +10294,7 @@ export class AgentSession {
 					"gjc could not check whether another process has this session open (the lock timed out), so this turn runs without a claim. It tries again on a later turn.",
 					"session-ownership",
 				);
-			return recover();
+			return await recover();
 		});
 	}
 
@@ -10120,10 +10308,16 @@ export class AgentSession {
 	 * external deactivation or replacement invalidates it without a full hydration
 	 * on unchanged turns.
 	 */
-	async #needsTurnWorkflowGateRehydration(changed: boolean): Promise<boolean> {
+	async #needsTurnWorkflowGateRehydration(changed: boolean, signal?: AbortSignal): Promise<boolean> {
 		if (changed) return true;
 		const sessionId = this.sessionManager.getSessionId();
 		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		const canPublish = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager.getSessionId() === sessionId &&
+			this.sessionManager.getSessionIdentityGeneration() === identityGeneration;
 		if (this.#workflowHydrationRetrySessionId === sessionId) return true;
 		const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
 		if (confirmedEmpty?.sessionId === sessionId && confirmedEmpty.identityGeneration === identityGeneration)
@@ -10134,25 +10328,27 @@ export class AgentSession {
 			if (cached?.sessionId !== sessionId || cached.identityGeneration !== identityGeneration) return true;
 			let currentSignature: ActiveStateSignature | undefined;
 			try {
-				currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
-			} catch {
+				const probe = computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				currentSignature = signal ? await awaitPromptInvocationPreflight(probe, signal) : await probe;
+			} catch (error) {
+				if (isPromptPreflightCancelledError(error)) throw error;
 				currentSignature = undefined;
 			}
-			if (
-				this.#isDisposed ||
-				this.#sessionAdmissionClosing ||
-				this.sessionManager.getSessionId() !== sessionId ||
-				this.sessionManager.getSessionIdentityGeneration() !== identityGeneration
-			)
-				return true;
-			return !currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature);
+			if (signal?.aborted) throw promptPreflightCancelledError();
+			if (!canPublish()) return true;
+			if (!currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature)) return true;
+			// Reconcile a tool reset that removed ask while the durable workflow signature is unchanged.
+			this.#attachAskTool();
+			return false;
 		}
 		const activeSkillState = this.#activeSkillState;
 		const inMemoryActive =
 			activeSkillState &&
 			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
 			isCanonicalGjcWorkflowSkill(activeSkillState.skill);
-		return !inMemoryActive;
+		if (!inMemoryActive) return true;
+		if (canPublish()) this.#attachAskTool();
+		return false;
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -10754,6 +10950,8 @@ export class AgentSession {
 
 	async #spillOversizedToolResultBeforeAdmission(message: ToolResultMessage): Promise<void> {
 		if (!this.settings.get("tools.preAdmissionArtifactSpill")) return;
+		// A failed spill already replaced the original with an excerpt. Never advertise that excerpt as the full output.
+		if (message.details?.meta?.truncation?.artifactFailureDiagnostic) return;
 
 		const textParts = message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
 		if (textParts.length === 0) return;
@@ -15613,8 +15811,8 @@ export class AgentSession {
 				"Detaching retained Python kernel ownership during dispose while Python execution is still active",
 			);
 		}
-		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwner(this.#evalKernelOwnerId));
-		await awaitDisposeStep("VM contexts", disposeVmContextsByOwner(this.#evalKernelOwnerId));
+		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwnerIfLoaded(this.#evalKernelOwnerId));
+		await awaitDisposeStep("VM contexts", disposeVmContextsByOwnerIfLoaded(this.#evalKernelOwnerId));
 		this.#releasePowerAssertion();
 		// Disconnect the agent event listener BEFORE closing session resources so a late
 		// provider/tool message_end cannot append to the closing SessionManager.
@@ -15633,6 +15831,8 @@ export class AgentSession {
 			logger.warn("Session manager close failed during dispose; continuing independent cleanup", {
 				error: String(error),
 			});
+		} finally {
+			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
 		const hindsightState = this.getHindsightSessionState();
@@ -15738,10 +15938,10 @@ export class AgentSession {
 			releaseTabsForOwner(sessionId, { kill: true }).catch((error: unknown) =>
 				logger.warn("signal teardown: releaseTabsForOwner failed", { error }),
 			),
-			disposeKernelSessionsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeKernelSessionsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeKernelSessionsByOwner failed", { error }),
 			),
-			disposeVmContextsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeVmContextsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeVmContextsByOwner failed", { error }),
 			),
 			// Tool-owned resources (e.g. the python tool's persistent per-session
@@ -16120,7 +16320,9 @@ export class AgentSession {
 	}
 
 	#setDiscoverableMCPTools(discoverableMCPTools: Map<string, DiscoverableTool>): void {
-		this.#discoverableMCPTools = discoverableMCPTools;
+		this.#discoverableMCPTools = this.#strictToolAllowlist
+			? new Map(Array.from(discoverableMCPTools).filter(([name]) => this.#isStrictToolNameAllowed(name)))
+			: discoverableMCPTools;
 		this.#mcpCatalogGeneration += 1;
 		this.#invalidateDiscoveryCaches();
 	}
@@ -16133,7 +16335,10 @@ export class AgentSession {
 	}
 
 	#filterSelectableMCPToolNames(toolNames: Iterable<string>): string[] {
-		return Array.from(toolNames).filter(name => this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name));
+		return Array.from(toolNames).filter(
+			name =>
+				this.#isStrictToolNameAllowed(name) && this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name),
+		);
 	}
 
 	#getConfiguredDefaultSelectedMCPToolNames(): string[] {
@@ -16307,13 +16512,13 @@ export class AgentSession {
 	 */
 	getToolByName(name: string): AgentTool | undefined {
 		const direct = this.#toolRegistry.get(name);
-		if (direct) return direct;
+		if (direct) return this.#isStrictToolNameAllowed(direct.name) ? direct : undefined;
 		// Fall back to the model-facing wire name: some tools expose a customWireName
 		// that differs from their internal registry key (e.g. `edit` presents as
 		// `apply_patch` to GPT-5 in apply_patch mode), so a lookup by the wire name a
 		// tool call actually carried must still resolve to the registered tool.
 		for (const tool of this.#toolRegistry.values()) {
-			if (tool.customWireName === name) return tool;
+			if (tool.customWireName === name) return this.#isStrictToolNameAllowed(tool.name) ? tool : undefined;
 		}
 		return undefined;
 	}
@@ -16324,8 +16529,9 @@ export class AgentSession {
 	 * also applies tool-scoped TTSR rules before it runs.
 	 */
 	getToolForExecution(name: string, options?: { nestedToolScope?: NestedToolScope }): AgentTool | undefined {
+		if (!this.#isStrictToolInvocationAllowed(name)) return undefined;
 		const tool = this.getToolByName(name);
-		if (!tool) return undefined;
+		if (!tool || (name === "video_read" && !this.#canAttachVideo())) return undefined;
 		const prepared = this.#prepareToolForExecution(tool);
 		const scope = options?.nestedToolScope;
 		return scope ? this.#wrapNestedToolForTtsr(prepared, scope, name) : prepared;
@@ -17079,15 +17285,20 @@ export class AgentSession {
 
 	#restoreExactMcpSessionState(snapshot: ExactMcpSessionStateSnapshot): void {
 		this.#toolRegistry.clear();
-		for (const [name, tool] of snapshot.toolRegistry) this.#toolRegistry.set(name, tool);
+		for (const [name, tool] of snapshot.toolRegistry) {
+			if (this.#isStrictToolNameAllowed(name)) this.#toolRegistry.set(name, tool);
+		}
 		this.#discoverableMCPTools = snapshot.discoverableMCPTools;
 		this.#mcpCatalogGeneration += 1;
 		this.#selectedMCPToolNames = snapshot.selectedMCPToolNames;
 		this.#selectedDiscoveredToolNames = snapshot.selectedDiscoveredToolNames;
 		// These are the already-prepared predecessor objects from agent.state;
 		// re-preparing them would stack execution guards and break identity.
-		this.agent.setTools(snapshot.tools);
-		this.#onToolNamesChanged?.(snapshot.tools.map(tool => tool.name));
+		const restoredTools = this.#strictToolAllowlist
+			? snapshot.tools.filter(tool => this.#isStrictToolNameAllowed(tool.name))
+			: snapshot.tools;
+		this.agent.setTools(restoredTools);
+		this.#onToolNamesChanged?.(restoredTools.map(tool => tool.name));
 		this.#baseSystemPrompt = snapshot.baseSystemPrompt;
 		this.agent.setSystemPrompt(snapshot.systemPrompt);
 		this.#lastAppliedToolSignature = snapshot.lastAppliedToolSignature;
@@ -17226,10 +17437,215 @@ export class AgentSession {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
+	#allowsVideoRead(model: Model | undefined): boolean {
+		const tool = this.#toolRegistry.get("video_read");
+		return (
+			!!tool &&
+			this.#builtinToolIdentities.has(tool) &&
+			(this.#requestedToolNames?.has(tool.name) ?? true) &&
+			modelSupportsVideoAttachments(model) &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined()
+		);
+	}
+
+	#canAttachVideo(): boolean {
+		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
+	}
+
+	canReadAudio(): boolean {
+		const model = this.model;
+		return (
+			!this.#trustedPromptOnly &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined() &&
+			modelSupportsAudioInput(model, model && this.#modelRegistry.getProviderBaseUrl?.(model.provider))
+		);
+	}
+
+	#isAudioMentionPath(mention: string): boolean {
+		return audioMimeType(mention) !== undefined || /\.webm$/i.test(mention);
+	}
+
+	#queuedAudioMentionPaths(text: string, originalInputText = text): string[] {
+		const mentions = extractFileMentions(text).filter(mention => this.#isAudioMentionPath(mention));
+		if (!mentions.length || text === originalInputText) return mentions;
+		const approved = new Set(extractFileMentions(originalInputText));
+		return mentions.filter(mention => approved.has(mention));
+	}
+
+	#safeAudioDiagnostic(diagnostic: string, sources: readonly AudioFileReference[]): string {
+		const trimmed = diagnostic.trim();
+		if (
+			!trimmed ||
+			trimmed.length > 300 ||
+			/[\r\n]/.test(trimmed) ||
+			trimmed.includes("/") ||
+			trimmed.includes("\\") ||
+			/data:|base64|sourcePath|sourceIdentity/i.test(trimmed) ||
+			sources.some(source => trimmed.includes(source.sourcePath))
+		)
+			return AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+		return trimmed;
+	}
+
+	async #prepareAudioInputs(
+		sources: readonly AudioFileReference[] | undefined,
+		mentionPaths: readonly string[],
+		signal?: AbortSignal,
+		admissionBudget?: VideoMediaBudget,
+	): Promise<PreparedAudioInput> {
+		const explicitSources = sources ?? [];
+		if (explicitSources.length === 0 && mentionPaths.length === 0) {
+			return { attachments: [], diagnostics: [] };
+		}
+		if (this.#trustedPromptOnly) return { attachments: [], diagnostics: [] };
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		this.#assertPromptAdmissionFence(fence);
+		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
+		// attachments on the wire, so reserve their bytes first and restore prompt order below.
+		const budget = admissionBudget ?? getVideoMediaBudget(this.messages, "audio-admission");
+		const mentioned: AudioAttachment[] = [];
+		const diagnostics: string[] = [];
+		if (mentionPaths.length > 0) {
+			let mentionMessages: AgentMessage[] = [];
+			try {
+				mentionMessages = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					generateFileMentionMessages(
+						[...mentionPaths],
+						this.sessionManager.getCwd(),
+						{
+							autoResizeImages: this.settings.get("images.autoResize"),
+							supportsAudioInput: true,
+							audioBudget: budget,
+							signal: fence.signal,
+						},
+						false,
+					),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+			}
+			this.#assertPromptAdmissionFence(fence);
+			for (const mention of mentionMessages) {
+				if (mention.role !== "fileMention") continue;
+				for (const file of mention.files) {
+					if (file.audio) {
+						mentioned.push(file.audio);
+						continue;
+					}
+					if (file.content.startsWith("(audio not attached:")) {
+						const reason = file.content.slice("(audio not attached:".length).split(";", 1)[0]?.trim();
+						if (reason)
+							diagnostics.push(`(audio not attached: ${this.#safeAudioDiagnostic(reason, explicitSources)})`);
+					}
+				}
+			}
+		}
+		const attachments: AudioAttachment[] = [];
+		for (let index = explicitSources.length - 1; index >= 0; index--) {
+			const source = explicitSources[index];
+			this.#assertPromptAdmissionFence(fence);
+			if (!source?.sourcePath || !source.sourceIdentity) {
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+				continue;
+			}
+			let prepared: AudioAttachment | string;
+			try {
+				prepared = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					prepareAudio(source, {
+						signal: fence.signal,
+						remainingAudioBytes: budget.remainingAudioBytes,
+						remainingInlineBytes: budget.remainingInlineBytes,
+					}),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				prepared = AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+			}
+			this.#assertPromptAdmissionFence(fence);
+			if (typeof prepared === "string") {
+				diagnostics.push(this.#safeAudioDiagnostic(prepared, [source]));
+				continue;
+			}
+			if (!budget.consume(prepared.audio_url, true)) {
+				diagnostics.push(AUDIO_INLINE_LIMIT_DIAGNOSTIC);
+				continue;
+			}
+			attachments.push(prepared);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		return { attachments: attachments.reverse().concat(mentioned), diagnostics };
+	}
+
+	#applyPreparedAudioToUserMessage(message: UserMessage, prepared: PreparedAudioInput): void {
+		if (prepared.attachments.length > 0) {
+			message.audioAttachments = [...(message.audioAttachments ?? []), ...prepared.attachments];
+		}
+		if (prepared.diagnostics.length > 0) {
+			const content: (TextContent | ImageContent)[] =
+				typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+			for (const diagnostic of prepared.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+			message.content = content;
+		}
+	}
+
+	// Select the transport only after the model-selection fence and admission. In
+	// particular a slow first decode must not let a later follow-up start the run.
+	async #prepareVideoAttachments(
+		refs: VideoReferenceContent[],
+		signal?: AbortSignal,
+	): Promise<VideoReferenceContent[] | undefined> {
+		if (!this.#canAttachVideo()) return undefined;
+		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		const prepared: VideoReferenceContent[] = [];
+		for (const ref of refs) {
+			this.#assertPromptAdmissionFence(fence);
+			prepared.push(
+				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareCodexVideo(ref, fence.signal)),
+			);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
+	#toolNamesForModel(model: Model | undefined): string[] {
+		const names = this.getActiveToolNames().filter(name => name !== "video_read");
+		if (!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model)) names.push("video_read");
+		return names;
+	}
+
 	async #prepareDefaultModelSelectionPrompt(model: Model): Promise<string[] | undefined> {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		if (!this.getActiveToolNames().includes("edit")) return undefined;
-		const built = await this.#rebuildSystemPrompt(this.getActiveToolNames(), this.#toolRegistry, model);
+		const names = this.#toolNamesForModel(model);
+		if (!names.includes("edit") && !names.includes("video_read") && !this.#canAttachVideo()) return undefined;
+		const built = await this.#rebuildSystemPrompt(names, this.#toolRegistry, model);
 		return built.systemPrompt;
 	}
 
@@ -17275,7 +17691,8 @@ export class AgentSession {
 				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
 				tools: omittedHostTools,
 			});
-		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
+		if (this.getActiveToolNames().includes("edit") || this.#toolRegistry.has("video_read"))
+			await this.refreshBaseSystemPrompt();
 	}
 
 	/** Whether the current context has committed persisted, constructor, or caller MCP selection authority. */
@@ -17342,6 +17759,7 @@ export class AgentSession {
 		const activeNames = new Set(this.getActiveToolNames());
 		const result: DiscoverableTool[] = [];
 		for (const tool of this.#toolRegistry.values()) {
+			if (!this.#isStrictToolNameAllowed(tool.name)) continue;
 			if (tool.loadMode !== "discoverable") continue;
 			if (activeNames.has(tool.name)) continue;
 			if (this.#discoverableToolAllowedNames && !this.#discoverableToolAllowedNames.has(tool.name)) continue;
@@ -17417,6 +17835,7 @@ export class AgentSession {
 			const nextSelectedDiscoveredBuiltinToolNames = new Set(this.#selectedDiscoveredToolNames);
 			const activated: string[] = [];
 			for (const name of new Set(toolNames)) {
+				if (!this.#isStrictToolNameAllowed(name)) continue;
 				if (this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name)) {
 					if (!nextActiveNameSet.has(name)) {
 						nextActiveToolNames.push(name);
@@ -17751,6 +18170,23 @@ export class AgentSession {
 		].join("|");
 	}
 
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
+		if (!this.#inheritedContext) return;
+		this.#inheritedContext.assertTool(name, mcpServerIdentity);
+		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
+		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
+		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
+		if (!isMCPBridgeTool(tool)) return undefined;
+		const identity = resolveMCPToolImplementationIdentity(
+			tool as AgentTool & { mcpServerName?: unknown; mcpServerImplementationIdentity?: unknown },
+			serverName => this.#resolveMcpServerIdentity?.(serverName),
+		);
+		return identity ?? null;
+	}
+
 	#prepareToolForExecution<T extends AgentTool>(tool: T): T {
 		const cacheKey = this.#guardedToolWrapperCacheKey();
 		let wrappersByVersion = this.#guardedToolWrapperCache.get(tool);
@@ -17776,7 +18212,20 @@ export class AgentSession {
 			),
 			this.#builtinToolIdentities.has(tool),
 		);
-		const wrapped = (this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded) as T;
+		const extensionWrapped = (
+			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
+		) as T;
+		const wrapped = this.#inheritedContext
+			? new Proxy(extensionWrapped, {
+					get: (target, prop) => {
+						if (prop !== "execute") return Reflect.get(target, prop, target);
+						return (...args: Parameters<AgentTool["execute"]>) => {
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
+							return target.execute(...args);
+						};
+					},
+				})
+			: extensionWrapped;
 		// The object published into `agent.state.tools` — and therefore the object the
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
@@ -17792,11 +18241,68 @@ export class AgentSession {
 
 	#setGuardedAgentTools(tools: AgentTool[], onPublished?: () => void): void {
 		this.#activeToolSelectionRevision++;
-		this.agent.setTools(tools.map(tool => this.#prepareToolForExecution(tool)));
+		const allowedTools = this.#strictToolAllowlist
+			? tools.filter(tool => this.#isStrictToolNameAllowed(tool.name))
+			: tools;
+		this.agent.setTools(allowedTools.map(tool => this.#prepareToolForExecution(tool)));
+		if (!this.#isReadOnlyActiveToolSet()) this.#removeReadOnlyCompactionReminderFromLiveMessages();
 		// Anchor ownership before observers run: a throwing observer must not leave
 		// the published tool set unattributed to this operation.
 		onPublished?.();
-		this.#onToolNamesChanged?.(tools.map(tool => tool.name));
+		this.#onToolNamesChanged?.(allowedTools.map(tool => tool.name));
+	}
+
+	/**
+	 * Every active tool must be an allowlisted built-in by identity provenance. A custom or
+	 * extension tool that shadows an allowlisted name is not read-only.
+	 */
+	#isReadOnlyActiveToolSet(): boolean {
+		return this.agent.state.tools.every(
+			tool => READ_ONLY_TOOLS.has(tool.name) && this.#builtinToolIdentities.has(tool),
+		);
+	}
+
+	#removeReadOnlyCompactionReminderFromLiveMessages(): void {
+		const messages = this.agent.state.messages;
+		if (!messages.some(isReadOnlyCompactionReminder)) return;
+		this.agent.replaceMessages(messages.filter(message => !isReadOnlyCompactionReminder(message)));
+	}
+
+	#activeCompactionCount(): number {
+		return this.sessionManager.getActivePathEntriesCanonical().filter(entry => entry.type === "compaction").length;
+	}
+
+	#createReadOnlyCompactionReminder(compactionCount: number): CustomMessage {
+		return {
+			role: "custom",
+			customType: READ_ONLY_COMPACTION_REMINDER_TYPE,
+			content: prompt.render(readOnlyCompactionReminderTemplate, { compactionCount }),
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+	}
+
+	#reconcileReadOnlyCompactionReminder(context: AgentContext): void {
+		if (!this.#isReadOnlyActiveToolSet()) {
+			for (let i = context.messages.length - 1; i >= 0; i--) {
+				if (isReadOnlyCompactionReminder(context.messages[i]!)) context.messages.splice(i, 1);
+			}
+			this.#removeReadOnlyCompactionReminderFromLiveMessages();
+			return;
+		}
+		const contextReminder = context.messages.find(isReadOnlyCompactionReminder);
+		const liveReminder = this.agent.state.messages.find(isReadOnlyCompactionReminder);
+		if (contextReminder || liveReminder) {
+			if (!contextReminder && liveReminder) context.messages.push(liveReminder);
+			if (!liveReminder && contextReminder) this.agent.appendMessage(contextReminder);
+			return;
+		}
+		const compactionCount = this.#activeCompactionCount();
+		if (compactionCount < 2) return;
+		const reminder = this.#createReadOnlyCompactionReminder(compactionCount);
+		context.messages.push(reminder);
+		this.agent.appendMessage(reminder);
 	}
 
 	/** Returns the committed selection revision, or undefined when this candidate was superseded. */
@@ -17825,13 +18331,16 @@ export class AgentSession {
 			(options?.explicitActiveToolSelectionGeneration === undefined ||
 				options.explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration);
 		const mcpCatalogGeneration = this.#mcpCatalogGeneration;
-		toolNames = [...new Set([...toolNames.map(name => name.toLowerCase()), ...this.#mandatoryMCPToolNames])];
+		toolNames = [...new Set([...toolNames.map(name => name.toLowerCase()), ...this.#mandatoryMCPToolNames])].filter(
+			name => this.#isStrictToolNameAllowed(name),
+		);
 		const previousSelectedMCPToolNames = options?.previousSelectedMCPToolNames ?? this.getSelectedMCPToolNames();
 		const previousSelectedDiscoveredBuiltinToolNames =
 			options?.previousSelectedDiscoveredBuiltinToolNames ?? this.#getSelectedDiscoveredBuiltinToolNames();
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const name of toolNames) {
+			if (name === "video_read" && !this.#allowsVideoRead(this.model)) continue;
 			const tool = this.#toolRegistry.get(name);
 			if (tool) {
 				tools.push(tool);
@@ -17987,7 +18496,9 @@ export class AgentSession {
 			}
 		}
 		await invalidateHostMetadata(candidateHostNames);
-		const sshAllowed = this.#requestedToolNames === undefined || this.#requestedToolNames.has("ssh");
+		const sshAllowed =
+			(this.#requestedToolNames === undefined || this.#requestedToolNames.has("ssh")) &&
+			this.#isStrictToolNameAllowed("ssh");
 		const refreshedTool = await this.#reloadSshTool();
 		if (refreshedTool) {
 			this.#toolRegistry.set(refreshedTool.name, refreshedTool);
@@ -18090,8 +18601,10 @@ export class AgentSession {
 				}
 			}
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
-				if (appliedRevision !== undefined) this.#commitExplicitMCPToolSelectionAuthority();
-				else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
+				if (appliedRevision !== undefined) {
+					this.#videoReadExplicitlyDisabled = !toolNames.some(name => name.toLowerCase() === "video_read");
+					this.#commitExplicitMCPToolSelectionAuthority();
+				} else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
 			}
 		} catch (error) {
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
@@ -18288,6 +18801,7 @@ export class AgentSession {
 		});
 
 		for (const customTool of omitPluginMcpNameShadows(mcpTools)) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
@@ -18298,9 +18812,9 @@ export class AgentSession {
 
 		this.#setDiscoverableMCPTools(this.#collectDiscoverableMCPToolsFromRegistry());
 		const requestedMandatory = options.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
-		const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory).map(name =>
-			name.toLowerCase(),
-		);
+		const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory)
+			.map(name => name.toLowerCase())
+			.filter(name => this.#isStrictToolNameAllowed(name));
 		this.#mandatoryMCPToolNames = new Set(
 			options.mandatoryMCPToolNames !== undefined
 				? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
@@ -18598,14 +19112,28 @@ export class AgentSession {
 	 */
 	async refreshGjcSubskillTools(): Promise<void> {
 		if (this.#trustedPromptOnly) return;
+		const manager = this.sessionManager;
+		const startSessionId = manager.getSessionId();
+		const startIdentityGeneration = manager.getSessionIdentityGeneration();
+		const startPromptGeneration = this.#promptGeneration;
+		const startActiveSkillState = this.#activeSkillState;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === startSessionId &&
+			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
+			this.#promptGeneration === startPromptGeneration &&
+			this.#activeSkillState === startActiveSkillState;
+		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
 		// Retry failed restoration during turn preflight, not the cancellation-sensitive terminal path.
-		if (this.#workflowHydrationRetrySessionId === this.sessionManager.getSessionId()) {
+		if (this.#workflowHydrationRetrySessionId === startSessionId) {
 			await this.#attachAskToolIfWorkflowActive();
+			if (!isCurrent()) return;
 		}
-		const activeState = await readVisibleSkillActiveState(
-			this.sessionManager.getCwd(),
-			this.sessionManager.getSessionId(),
-		);
+		const activeState = await readVisibleSkillActiveState(manager.getCwd(), startSessionId);
+		if (!isCurrent()) return;
 		const activeSkill =
 			this.#activeSkillState?.skill ??
 			activeState?.skill ??
@@ -18622,16 +19150,18 @@ export class AgentSession {
 			this.#invalidateDiscoveryCaches();
 			await this.#applyActiveToolsByName(
 				previousActiveToolNames.filter(name => !previousGjcSubskillToolNames.has(name)),
+				{ fence },
 			);
 			return;
 		}
 
-		const cwd = this.sessionManager.getCwd();
-		const sessionId =
-			this.#activeSkillState?.sessionId ?? activeState?.session_id ?? this.sessionManager.getSessionId();
+		const cwd = manager.getCwd();
+		const sessionId = this.#activeSkillState?.sessionId ?? activeState?.session_id ?? startSessionId;
 		if (this.#gjcSubskillToolNames.size === 0 && !(await this.#hasActiveGjcSubskillTools(parent, sessionId))) return;
+		if (!isCurrent()) return;
 
 		const phase = await resolveCurrentPhaseForParent({ cwd, sessionId, parent });
+		if (!isCurrent()) return;
 		const reservedToolNames = Array.from(this.#toolRegistry.keys()).filter(
 			name => !this.#gjcSubskillToolNames.has(name),
 		);
@@ -18641,8 +19171,9 @@ export class AgentSession {
 			parent,
 			phase,
 			reservedToolNames,
-			includeProject: !this.sessionManager.isFilesystemConfined(),
+			includeProject: !manager.isFilesystemConfined(),
 		});
+		if (!isCurrent()) return;
 		const nextToolNames = customTools.map(tool => tool.name);
 		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) {
@@ -18664,6 +19195,7 @@ export class AgentSession {
 
 		const getCustomToolContext = () => this.#getCustomToolContext();
 		for (const customTool of customTools) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
 				this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
@@ -18681,7 +19213,10 @@ export class AgentSession {
 			name => previousGjcSubskillToolNames.has(name) && this.#gjcSubskillToolNames.has(name),
 		);
 		const autoActivatedGjcSubskillToolNames = customTools
-			.filter(tool => !tool.hidden && !previousGjcSubskillToolNames.has(tool.name))
+			.filter(
+				tool =>
+					this.#isStrictToolNameAllowed(tool.name) && !tool.hidden && !previousGjcSubskillToolNames.has(tool.name),
+			)
 			.map(tool => tool.name);
 		await this.#applyActiveToolsByName(
 			Array.from(
@@ -18691,6 +19226,7 @@ export class AgentSession {
 					...autoActivatedGjcSubskillToolNames,
 				]),
 			),
+			{ fence },
 		);
 	}
 
@@ -18952,7 +19488,7 @@ export class AgentSession {
 		await this.#withSessionAdmission(
 			"prompt",
 			async () => {
-				const admissionGate = this.#sessionTurnAdmissionGate();
+				const admissionGate = this.#sessionTurnAdmissionGate(preflightSignal);
 				if (admissionGate) await admissionGate;
 			},
 			preflightSignal,
@@ -19801,7 +20337,7 @@ export class AgentSession {
 				onUnresolved: (intent, _outcome, cleanupCwd) =>
 					this.publishRestartCleanupWarning(identity, intent, assertCurrent, cleanupCwd),
 			});
-			if (recoveries.length > 0) changed = true;
+			if (recoveries.some(recovery => recovery.status !== "uncommitted")) changed = true;
 			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
 				assertCurrent();
@@ -19818,18 +20354,30 @@ export class AgentSession {
 				this.#restartCleanupCheckedOpen.warning = undefined;
 				changed = true;
 			}
+			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
+			return true;
 		}
-		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
-		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
-		const sessionId = this.sessionManager.getSessionId();
-		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		const manager = this.sessionManager;
+		const sessionId = manager.getSessionId();
+		const identityGeneration = manager.getSessionIdentityGeneration();
 		const promptGeneration = this.#promptGeneration;
 		const activeSkillState = this.#activeSkillState;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === sessionId &&
+			manager.getSessionIdentityGeneration() === identityGeneration &&
+			this.#promptGeneration === promptGeneration &&
+			this.#activeSkillState === activeSkillState &&
+			(!fence || fence.isCurrent());
+		if (!isCurrent()) return;
 		const inMemoryActiveSkill =
 			activeSkillState &&
 			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
@@ -19853,14 +20401,7 @@ export class AgentSession {
 				} catch {
 					currentSignature = undefined;
 				}
-				if (
-					this.#isDisposed ||
-					this.#sessionAdmissionClosing ||
-					this.sessionManager.getSessionId() !== sessionId ||
-					this.#promptGeneration !== promptGeneration ||
-					this.#activeSkillState !== activeSkillState
-				)
-					return;
+				if (!isCurrent()) return;
 				if (currentSignature && activeStateSignaturesEqual(confirmedEmpty.durableSignature, currentSignature))
 					return;
 				this.#workflowHydrationConfirmedEmpty = undefined;
@@ -19870,6 +20411,7 @@ export class AgentSession {
 			} catch {
 				signatureBeforeRead = undefined;
 			}
+			if (!isCurrent()) return;
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19893,19 +20435,14 @@ export class AgentSession {
 				});
 				retryHydration = true;
 			}
-			if (fence && !fence.isCurrent()) return;
+			if (!isCurrent()) return;
 			// Fence the async read against session, prompt, and skill-marker changes.
 			// Helper prompt start/end can leave promptGeneration unchanged, so accepting
 			// a read against a replaced marker could resurrect a cleared workflow.
 			if (
-				this.#isDisposed ||
-				this.#sessionAdmissionClosing ||
-				this.sessionManager.getSessionId() !== sessionId ||
-				this.#promptGeneration !== promptGeneration ||
-				this.#activeSkillState !== activeSkillState ||
-				(this.#activeSkillState &&
-					(!this.#activeSkillState.sessionId || this.#activeSkillState.sessionId === sessionId) &&
-					isCanonicalGjcWorkflowSkill(this.#activeSkillState.skill))
+				this.#activeSkillState &&
+				(!this.#activeSkillState.sessionId || this.#activeSkillState.sessionId === sessionId) &&
+				isCanonicalGjcWorkflowSkill(this.#activeSkillState.skill)
 			)
 				return;
 			if (retryHydration && !activeSkill) {
@@ -19914,39 +20451,29 @@ export class AgentSession {
 				return;
 			}
 		}
-		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			const resolvedSkill = activeSkill.trim();
+			let verifiedSignature: ActiveStateSignature | undefined;
+			if (!inMemoryActiveSkill && signatureBeforeRead) {
+				let signatureAfterRead: ActiveStateSignature | undefined;
+				try {
+					signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					signatureAfterRead = undefined;
+				}
+				if (!isCurrent()) return;
+				if (signatureAfterRead && activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead)) {
+					verifiedSignature = signatureBeforeRead;
+				}
+			}
+			if (!isCurrent()) return;
+			this.#workflowHydrationRetrySessionId = undefined;
 			this.#workflowHydrationConfirmedEmpty = undefined;
 			if (!inMemoryActiveSkill) {
-				const resolvedSkill = activeSkill.trim();
 				this.#durableWorkflowSkillState = { skill: resolvedSkill, sessionId };
-				this.#durableWorkflowSignature = undefined;
-				if (signatureBeforeRead) {
-					let signatureAfterRead: ActiveStateSignature | undefined;
-					try {
-						signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
-					} catch {
-						signatureAfterRead = undefined;
-					}
-					if (
-						signatureAfterRead &&
-						activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
-						!this.#isDisposed &&
-						!this.#sessionAdmissionClosing &&
-						this.sessionManager.getSessionId() === sessionId &&
-						this.sessionManager.getSessionIdentityGeneration() === identityGeneration &&
-						this.#promptGeneration === promptGeneration &&
-						this.#activeSkillState === activeSkillState &&
-						this.#durableWorkflowSkillState?.skill === resolvedSkill &&
-						this.#durableWorkflowSkillState?.sessionId === sessionId
-					) {
-						this.#durableWorkflowSignature = {
-							sessionId,
-							identityGeneration,
-							durableSignature: signatureBeforeRead,
-						};
-					}
-				}
+				this.#durableWorkflowSignature = verifiedSignature
+					? { sessionId, identityGeneration, durableSignature: verifiedSignature }
+					: undefined;
 			}
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
@@ -19959,15 +20486,13 @@ export class AgentSession {
 						persistMCPSelection: false,
 						fence,
 					});
-					if (applied === undefined || !fence.isCurrent())
+					if (applied === undefined || !isCurrent())
 						throw Object.assign(new Error("Session view changed."), { code: "resource_gone" });
 				}
 			} else {
 				this.#attachAskTool();
 			}
 		} else {
-			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
-			if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 			if (!inMemoryActiveSkill) {
 				let signatureAfterRead: ActiveStateSignature | undefined;
 				try {
@@ -19975,30 +20500,33 @@ export class AgentSession {
 				} catch {
 					signatureAfterRead = undefined;
 				}
+				if (!isCurrent()) return;
+				this.#workflowHydrationRetrySessionId = undefined;
+				if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+				if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 				if (
 					signatureBeforeRead &&
 					signatureAfterRead &&
-					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
-					!this.#isDisposed &&
-					!this.#sessionAdmissionClosing &&
-					this.sessionManager.getSessionId() === sessionId &&
-					this.#promptGeneration === promptGeneration &&
-					this.#activeSkillState === activeSkillState
+					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead)
 				) {
 					this.#workflowHydrationConfirmedEmpty = {
 						sessionId,
-						identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+						identityGeneration,
 						durableSignature: signatureBeforeRead,
 					};
 				} else {
 					this.#workflowHydrationConfirmedEmpty = undefined;
 				}
+				return;
 			}
+			if (!isCurrent()) return;
+			this.#workflowHydrationRetrySessionId = undefined;
 		}
 	}
 
 	#attachAskTool(): void {
 		if (this.#explicitEmptyToolSelection) return;
+		if (!this.#isStrictToolNameAllowed("ask")) return;
 		const askTool = this.#toolRegistry.get("ask");
 		if (!askTool || this.getActiveToolNames().includes(askTool.name)) return;
 		this.#setGuardedAgentTools([...this.agent.state.tools, askTool]);
@@ -20471,7 +20999,8 @@ export class AgentSession {
 		return (
 			customType === "volatile-project-context" ||
 			customType === "untrusted-mcp-server-instructions" ||
-			customType === RESPONSE_LANGUAGE_REMINDER_TYPE
+			customType === RESPONSE_LANGUAGE_REMINDER_TYPE ||
+			customType === READ_ONLY_COMPACTION_REMINDER_TYPE
 		);
 	}
 
@@ -21024,6 +21553,16 @@ export class AgentSession {
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
+		const videoReferences =
+			!options?.synthetic && options?.attribution !== "agent" && options?.videoReferences?.length
+				? options.videoReferences
+				: undefined;
+		const audioAttachments =
+			!options?.synthetic && options?.attribution !== "agent" && options?.audioAttachments?.length
+				? options.audioAttachments
+				: undefined;
+		if (videoReferences && !text.trim()) text = "[Video]";
+		else if (audioAttachments && !text.trim()) text = "[Audio]";
 		const hasUsableImage =
 			options?.images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
 		if (typeof text !== "string" || (text.trim().length === 0 && !hasUsableImage))
@@ -21036,14 +21575,16 @@ export class AgentSession {
 		if (owner && !owner.released) throw this.#sessionAdmissionBusyError();
 		const expandPromptTemplates = !this.#trustedPromptOnly && (options?.expandPromptTemplates ?? true);
 		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
+		const originalInputText = options?.inputRewritten ? (options.originalInputText ?? "") : text;
 
 		// Every prompt path can mutate Agent state, regardless of expansion or attribution.
 		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
-			const invocation = claimsGenuineUserIntent
-				? this.resolvePromptSkillInvocation(text, options?.images)
-				: undefined;
+			const invocation =
+				claimsGenuineUserIntent && !videoReferences && !audioAttachments
+					? this.resolvePromptSkillInvocation(text, options?.images)
+					: undefined;
 			if (invocation) {
 				const sessionId = this.sessionManager.getSessionId();
 				let promptAdmissionFence: PromptAdmissionFence = {
@@ -21188,6 +21729,9 @@ export class AgentSession {
 				let queued: QueuedFollowUpOwner;
 				try {
 					queued = await this.#queueSteer(expandedText, options?.images, {
+						videoReferences,
+						audioAttachments,
+						originalInputText,
 						claimsGenuineUserIntent,
 						forceOneAtATime: true,
 						expectedPromptHandle: pending.forcedRun,
@@ -21225,6 +21769,9 @@ export class AgentSession {
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
 			const queued = await this.#queueSteer(expandedText, options?.images, {
+				videoReferences,
+				audioAttachments,
+				originalInputText,
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
 				reservationSignal: pending ? admissionSignal : options.preflightSignal,
@@ -21255,12 +21802,18 @@ export class AgentSession {
 			const queued =
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+							videoReferences,
+							audioAttachments,
+							originalInputText,
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
 							reservationSignal,
 							onQueuedAfterAdmission,
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
+							videoReferences,
+							audioAttachments,
+							originalInputText,
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
 							reservationSignal,
@@ -21294,12 +21847,18 @@ export class AgentSession {
 					const queued =
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+									videoReferences,
+									audioAttachments,
+									originalInputText,
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
 									reservationSignal,
 									onQueuedAfterAdmission,
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
+									videoReferences,
+									audioAttachments,
+									originalInputText,
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
 									reservationSignal,
@@ -21321,6 +21880,9 @@ export class AgentSession {
 				}
 
 				const promptAttribution = options?.attribution ?? (options?.synthetic ? "agent" : "user");
+				const attached = videoReferences
+					? await this.#prepareVideoAttachments(videoReferences, admissionSignal)
+					: undefined;
 				const message = options?.synthetic
 					? {
 							role: "developer" as const,
@@ -21330,6 +21892,7 @@ export class AgentSession {
 						}
 					: {
 							role: "user" as const,
+							...(attached ? { videoReferences: attached } : {}),
 							content: userContent,
 							attribution: promptAttribution,
 							timestamp: Date.now(),
@@ -21347,8 +21910,11 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						audioAttachments,
+						originalInputText,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
 						admissionLease: admission,
+						admissionSignal,
 						resetRetryReplaySafety: true,
 						workflowIntentDiff: workflowIntentDiff ?? undefined,
 					});
@@ -21661,6 +22227,7 @@ export class AgentSession {
 						onPreflightAccepted: undefined,
 						onPreflightAcceptCommit: commitAcceptance,
 						admissionLease: admission,
+						admissionSignal,
 						resetRetryReplaySafety: true,
 						skipCompactionCheck: options?.skipCompactionCheck,
 					});
@@ -21692,6 +22259,8 @@ export class AgentSession {
 		options?: Pick<
 			PromptOptions,
 			| "holdAwaitedJobs"
+			| "audioAttachments"
+			| "originalInputText"
 			| "toolChoice"
 			| "images"
 			| "skipCompactionCheck"
@@ -21708,6 +22277,8 @@ export class AgentSession {
 			skipPostPromptRecoveryWait?: boolean;
 			predecessorAgentEndHold?: symbol;
 			admissionLease?: SessionAdmissionLease;
+			/** Original admission cancellation captured before internal awaits. */
+			admissionSignal?: AbortSignal;
 			skipInitialSteeringPoll?: boolean;
 			onRunAccepted?: (handle: AttemptRunHandle) => void;
 			onFinalPreflight?: (context: { hasPendingNextTurnMessages: boolean }) => Promise<boolean>;
@@ -21721,13 +22292,19 @@ export class AgentSession {
 		if (this.#parkAwaitedAutonomousPrompt(message)) return;
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertNoHandoffTransition();
-		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
-		await awaitPromptInvocationPreflight(this.#agentEndPublicationPromise, options?.preflightSignal);
-		const admissionGate = this.#sessionTurnAdmissionGate();
-		if (admissionGate) {
-			await admissionGate;
-			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
-		}
+		const admissionSignal = options?.admissionSignal
+			? options.preflightSignal
+				? AbortSignal.any([options.admissionSignal, options.preflightSignal])
+				: options.admissionSignal
+			: options?.preflightSignal
+				? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
+				: this.#promptPreflightAbortController.signal;
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
+		await awaitPromptInvocationPreflight(this.#agentEndPublicationPromise, admissionSignal);
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
+		const admissionGate = this.#sessionTurnAdmissionGate(admissionSignal);
+		if (admissionGate) await admissionGate;
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
 		// Re-check after the publication await: a handoff can engage during that
 		// window, and #beginInFlight below would otherwise start a turn against the
 		// session being handed off.
@@ -21967,9 +22544,31 @@ export class AgentSession {
 					}
 					// Mentions are read by pathname on the host after a realpath check; in a confined
 					// session the model reads mentioned files with its tools instead.
-					const fileMentions = this.sessionManager.isFilesystemConfined()
-						? []
-						: extractFileMentions(effectivePrompt);
+					const allFileMentions = extractFileMentions(effectivePrompt);
+					const fileMentions = this.sessionManager.isFilesystemConfined() ? [] : allFileMentions;
+					const genuineUserPrompt = promptMessage.role === "user" && promptMessage.attribution !== "agent";
+					// Mentions follow the prompt on the wire. Let the approved mentions claim space
+					// first, then prepare explicit inputs once under the same admission fence.
+					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
+					const audioBudget =
+						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
+							? getVideoMediaBudget(this.messages, "audio-admission")
+							: undefined;
+					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
+						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
+						if (confinedAudioMentions.length > 0) {
+							fileMentionMessages = [
+								{
+									role: "fileMention",
+									files: confinedAudioMentions.map(mention => ({
+										path: mention,
+										content: AUDIO_UNAVAILABLE_DIAGNOSTIC,
+									})),
+									timestamp: Date.now(),
+								},
+							];
+						}
+					}
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
 						// Collect resolved paths already shown (read or mentioned) in the
@@ -21990,11 +22589,44 @@ export class AgentSession {
 									recentlyShownPaths.add(resolveReadPath(resolved, cwd));
 							}
 						}
-						fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
-							autoResizeImages: this.settings.get("images.autoResize"),
-							maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
-							recentlyShownPaths,
-						});
+						fileMentionMessages = await this.#awaitPromptPreflight(
+							generation,
+							preflightSignal,
+							generateFileMentionMessages(
+								fileMentions,
+								cwd,
+								{
+									autoResizeImages: this.settings.get("images.autoResize"),
+									maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
+									recentlyShownPaths,
+									approvedMediaMentions:
+										options?.originalInputText === effectivePrompt
+											? undefined
+											: new Set(extractFileMentions(options?.originalInputText ?? "")),
+									supportsAudioInput: genuineUserPrompt && this.canReadAudio(),
+									audioBudget,
+									signal: preflightSignal,
+								},
+								genuineUserPrompt && this.#canAttachVideo(),
+							),
+						);
+						if (modelSupportsCodexVideoFrames(this.model)) {
+							for (const mention of fileMentionMessages) {
+								if (mention.role !== "fileMention") continue;
+								for (const file of mention.files) {
+									if (file.video)
+										file.video = await this.#awaitPromptPreflight(
+											generation,
+											preflightSignal,
+											prepareCodexVideo(file.video, preflightSignal),
+										);
+								}
+							}
+						}
+					}
+					if (explicitAudio?.length && promptMessage.role === "user") {
+						const prepared = await this.#prepareAudioInputs(explicitAudio, [], preflightSignal, audioBudget);
+						this.#applyPreparedAudioToUserMessage(promptMessage, prepared);
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and
@@ -22496,6 +23128,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueSteer(expandedText, images, {
+			originalInputText: text,
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
 		});
@@ -22507,7 +23140,7 @@ export class AgentSession {
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: Pick<PromptOptions, "followUpQueuePolicy">,
+		options?: Pick<PromptOptions, "followUpQueuePolicy" | "inputRewritten" | "originalInputText">,
 	): Promise<void> {
 		const hasUsableImage =
 			images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
@@ -22526,6 +23159,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueFollowUpTextAfterReservation(expandedText, images, {
+			originalInputText: options?.inputRewritten ? (options.originalInputText ?? "") : text,
 			forceOneAtATime: options?.followUpQueuePolicy === "sequential",
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
@@ -22572,10 +23206,16 @@ export class AgentSession {
 		}
 	}
 
+	#videoSteerTail?: Promise<void>;
+
 	async #queueSteer(
 		text: string,
 		images?: ImageContent[],
 		options?: {
+			videoReferences?: VideoReferenceContent[];
+			audioAttachments?: AudioFileReference[];
+			/** @internal Original user input before any rewrite, used to authorize media mentions. */
+			originalInputText?: string;
 			claimsGenuineUserIntent?: boolean;
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -22603,9 +23243,63 @@ export class AgentSession {
 		});
 		assertImagePlaceholdersHavePayload(text, images);
 		const displayText = text || (images && images.length > 0 ? "[Image]" : "");
+		// Keep steer order while an earlier video or audio attachment is decoding. Steers must still be
+		// able to interrupt the current run independently of the follow-up queue.
+		let videoReferences: VideoReferenceContent[] | undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		const needsAudioPreparation = Boolean(audioSources?.length || audioMentionPaths.length);
+		const prior = this.#videoSteerTail;
+		if (prior || options?.videoReferences || needsAudioPreparation) {
+			const ready = Promise.withResolvers<void>();
+			this.#videoSteerTail = ready.promise;
+			const sessionId = this.sessionId;
+			const cancellation = this.#promptPreflightCancellationGeneration;
+			try {
+				if (prior) await prior;
+				if (
+					options?.reservationSignal?.aborted ||
+					sessionId !== this.sessionId ||
+					cancellation !== this.#promptPreflightCancellationGeneration
+				)
+					throw promptPreflightCancelledError();
+				if (options?.videoReferences)
+					videoReferences = await this.#prepareVideoAttachments(
+						options.videoReferences,
+						options.reservationSignal,
+					);
+				if (needsAudioPreparation)
+					preparedAudio = await this.#prepareAudioInputs(
+						audioSources,
+						audioMentionPaths,
+						options?.reservationSignal,
+					);
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: options?.allowDuringSessionTransition,
+					allowCancelAndSubmit: options?.allowCancelAndSubmit,
+				});
+			} finally {
+				if (this.#videoSteerTail === ready.promise) this.#videoSteerTail = undefined;
+				ready.resolve();
+			}
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
+		const message = {
+			role: "user" as const,
+			content,
+			...(videoReferences ? { videoReferences } : {}),
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -22621,6 +23315,7 @@ export class AgentSession {
 			(expectedPromptHandle !== undefined && this.activePromptHandle !== expectedPromptHandle)
 		)
 			throw Object.assign(new Error("The expected run is not active."), { code: "turn_not_active" });
+		if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
 		const admission = this.agent.steer(message, options?.forceOneAtATime ? { forceOneAtATime: true } : undefined);
 		if (!admission.admitted) {
 			if (options?.expectedSdkRunToken !== undefined || expectedPromptHandle !== undefined)
@@ -22628,6 +23323,7 @@ export class AgentSession {
 			const queuedFollowUp = await this.#queueFollowUpAfterReservation(message, displayText, {
 				forceOneAtATime: options?.forceOneAtATime,
 				claimsGenuineUserIntent: options?.claimsGenuineUserIntent,
+				audioPrepared: true,
 				onPromoted: options?.onPromoted,
 				onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 				sdkRunToken: options?.sdkRunToken,
@@ -22755,10 +23451,36 @@ export class AgentSession {
 			allowCancelAndSubmit: options?.allowCancelAndSubmit,
 		});
 		assertImagePlaceholdersHavePayload(text, images);
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		if (audioSources?.length || audioMentionPaths.length) {
+			preparedAudio = await this.#prepareAudioInputs(audioSources, audioMentionPaths, options?.reservationSignal);
+			if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
+			this.#assertExternalSessionIngress({
+				allowTrackedSuccessor: options?.allowDuringSessionTransition,
+				allowCancelAndSubmit: options?.allowCancelAndSubmit,
+			});
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
-		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), options);
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
+		const message = {
+			role: "user" as const,
+			content,
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
+		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
+			...options,
+			audioPrepared: true,
+		});
 	}
 
 	async #queueFollowUpTextAfterReservation(
@@ -22773,7 +23495,12 @@ export class AgentSession {
 		assertImagePlaceholdersHavePayload(text, images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		return this.#queueFollowUpAfterReservation(
 			message,
 			text || (images && images.length > 0 ? "[Image]" : ""),
@@ -22912,6 +23639,25 @@ export class AgentSession {
 					undefined,
 					transitionGeneration,
 				);
+			}
+			if (options?.videoReferences && message.role === "user") {
+				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
+				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				if (refs) message.videoReferences = refs;
+			}
+			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
+				// Audio preparation runs inside the follow-up FIFO reservation as well.
+				const messageText = this.#getUserMessageText(message);
+				const mentionPaths = this.#queuedAudioMentionPaths(messageText, options.originalInputText);
+				if (options.audioAttachments?.length || mentionPaths.length) {
+					const preparedAudio = await this.#prepareAudioInputs(
+						options.audioAttachments,
+						mentionPaths,
+						reservationSignal,
+					);
+					if (reservationSignal?.aborted) throw promptPreflightCancelledError();
+					this.#applyPreparedAudioToUserMessage(message, preparedAudio);
+				}
 			}
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
@@ -24045,6 +24791,7 @@ export class AgentSession {
 				}
 				const queuedFollowUp = await this.#queueFollowUp(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					forceOneAtATime: Boolean(options?.queuedAtDispatch || options?.queuePolicy === "sequential"),
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
@@ -24081,6 +24828,7 @@ export class AgentSession {
 				}
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
@@ -24128,6 +24876,7 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				const queuedSteer = await this.#queueSteer(text, images, {
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
@@ -24879,11 +25628,16 @@ export class AgentSession {
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
 		this.#assertRecoveryPublicationSafe();
+		const compactionCount = this.#activeCompactionCount();
+		const shouldAddReadOnlyReminder = compactionCount >= 2 && this.#isReadOnlyActiveToolSet();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
 		this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});
+		if (shouldAddReadOnlyReminder) {
+			this.agent.appendMessage(this.#createReadOnlyCompactionReminder(compactionCount));
+		}
 		// Compaction can evict a previously injected goal/plan-mode-context copy from
 		// live context; clear the static-once signatures so the next prompt re-injects.
 		this.#resetInjectedContextSignatures();
@@ -25348,6 +26102,15 @@ export class AgentSession {
 		}
 		return [...ids];
 	}
+	/** Internal hosted-child seam. Comparison and cancellation are synchronous; never adopt a successor. */
+	abortInheritedSeed(expectedSdkRunToken: string): boolean {
+		if (!this.#inheritedContext?.installed || this.#activeSdkRunToken !== expectedSdkRunToken) return false;
+		const handle = this.agent.activeResourceRunId;
+		if (!handle || !this.#runCancellationDomains.abort(handle).ok) return false;
+		if (handle === this.agent.activeResourceRunId) this.agent.abort();
+		return true;
+	}
+
 	async abortPromptAndWait(
 		handle: string,
 		options: {
@@ -26514,7 +27277,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = inheritedThinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(inheritedThinkingLevel));
+		this.#syncAgentThinking(inheritedThinkingLevel);
 		this.sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
 		if (this.model) {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
@@ -26976,6 +27739,7 @@ export class AgentSession {
 						throw new Error("Exact MCP control retirement changed before session adoption");
 					forkedManager.bindAgentSession();
 					this.sessionManager = forkedManager;
+					this.#installPersistErrorObserver();
 					adopted = true;
 					if (!exactRetirement) revokeExactMcpControls(this);
 					await exactRetirement?.commit();
@@ -26987,10 +27751,16 @@ export class AgentSession {
 					try {
 						await exactRetirement?.abort();
 					} catch (abortError) {
-						if (adopted) revokeExactMcpControls(this);
+						if (adopted) {
+							revokeExactMcpControls(this);
+							this.#detachPersistErrorObserver(previousManager);
+						}
 						throw abortError;
 					}
-					if (adopted) this.sessionManager = previousManager;
+					if (adopted) {
+						this.sessionManager = previousManager;
+						this.#installPersistErrorObserver();
+					}
 					const forkedFile = forkedManager.getSessionFile();
 					const cleanupErrors: unknown[] = [];
 					try {
@@ -27001,6 +27771,8 @@ export class AgentSession {
 						logger.warn("Bounded fork successor close failed after initialization failure", {
 							error: closeError instanceof Error ? closeError.message : String(closeError),
 						});
+					} finally {
+						this.#detachPersistErrorObserver(forkedManager);
 					}
 					if (forkedFile) {
 						try {
@@ -27029,6 +27801,8 @@ export class AgentSession {
 					logger.warn("Previous session close failed after bounded fork adoption", {
 						error: error instanceof Error ? error.message : String(error),
 					});
+				} finally {
+					this.#detachPersistErrorObserver(previousManager);
 				}
 				await this.#runToolSessionTransitionCleanups();
 			} else {
@@ -28370,6 +29144,7 @@ export class AgentSession {
 			previousChain: ModelProfileMaterializationChainSnapshot | undefined;
 			previousChainEntryId: string | undefined;
 			sessionId: string;
+			transcriptIdentity: string | undefined;
 			writesChain: boolean;
 		},
 	): SettingsAtomicPatch[] {
@@ -28380,7 +29155,7 @@ export class AgentSession {
 		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
 		const receiptDigest = createModelProfileMaterializationReceiptDigest({
 			sessionId: input.sessionId,
-			transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			transcriptIdentity: input.transcriptIdentity,
 			previousChainEntryId: input.previousChainEntryId,
 			ownershipVersion: input.ownershipVersion,
 			previousChain: input.previousChain,
@@ -29003,6 +29778,9 @@ export class AgentSession {
 				? this.sessionManager.getModelProfileMaterializationKey()
 				: undefined;
 			const materializationSessionId = this.sessionManager.getSessionId();
+			const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+				this.sessionManager.getSessionFile(),
+			);
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 				this.#concreteDefaultModelSelectionPatches(
 					model,
@@ -29025,6 +29803,7 @@ export class AgentSession {
 							previousChain: materializationPreviousChain,
 							previousChainEntryId: materializationPreviousChainEntryId,
 							sessionId: materializationSessionId,
+							transcriptIdentity: materializationTranscriptIdentity,
 							writesChain: materializationWritesChain,
 						}),
 					assertCurrent,
@@ -29498,7 +30277,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = thinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(thinkingLevel));
+		this.#syncAgentThinking(thinkingLevel);
 		if (thinkingLevelChanged) {
 			const event: AgentSessionEvent = { type: "thinking_level_changed", thinkingLevel };
 			// Selection admission must not leak into subscriber continuations: a
@@ -29737,6 +30516,9 @@ export class AgentSession {
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 					const materializationSessionId = this.sessionManager.getSessionId();
+					const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+						this.sessionManager.getSessionFile(),
+					);
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -29803,6 +30585,7 @@ export class AgentSession {
 											previousChain: materializationPreviousChain,
 											previousChainEntryId: materializationPreviousChainEntryId,
 											sessionId: materializationSessionId,
+											transcriptIdentity: materializationTranscriptIdentity,
 											writesChain: selectionEntries.configuredDefaultChain !== undefined,
 										})
 								: patches;
@@ -30152,6 +30935,11 @@ export class AgentSession {
 		this.#applyThinkingLevel(level, persist, false);
 	}
 
+	#syncAgentThinking(level: ThinkingLevel | undefined): void {
+		this.agent.setThinkingLevel(toReasoningEffort(level));
+		this.agent.disableReasoning = level === ThinkingLevel.Off;
+	}
+
 	/**
 	 * `operatorIntent` marks the appended branch entry as operator-chosen session
 	 * effort (issue #4695): only control surfaces may pass true, so model-default
@@ -30176,7 +30964,7 @@ export class AgentSession {
 
 		this.#thinkingLevel = effectiveLevel;
 		onApplied?.(this.#thinkingLevelLiveMutationRevision);
-		this.agent.setThinkingLevel(toReasoningEffort(effectiveLevel));
+		this.#syncAgentThinking(effectiveLevel);
 		if (isChanging) this.#defaultModelSelectionMutationRevision++;
 
 		if (persist) {
@@ -32883,6 +33671,17 @@ export class AgentSession {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
 		this.agent.setModel(model);
+		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
+		if (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		) {
+			const tools = this.#toolNamesForModel(model)
+				.map(name => this.#toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => !!tool);
+			this.#setGuardedAgentTools(tools);
+			this.#invalidateDiscoveryCaches();
+		}
 	}
 
 	#setModelWithProviderSessionReset(model: Model | undefined): void {
@@ -32995,6 +33794,9 @@ export class AgentSession {
 				return {
 					role: message.role,
 					content: this.#normalizeProviderReplayValue(message.content),
+					...(message.role === "user" && message.audioAttachments
+						? { audioAttachments: this.#normalizeProviderReplayValue(message.audioAttachments) }
+						: {}),
 					providerPayload: message.providerPayload,
 				};
 			case "assistant": {
@@ -33105,6 +33907,7 @@ export class AgentSession {
 						path: file.path,
 						content: file.content,
 						image: file.image,
+						...(file.audio ? { audio: this.#normalizeProviderReplayValue(file.audio) } : {}),
 					})),
 				};
 			default:
@@ -33648,6 +34451,7 @@ export class AgentSession {
 		preferWebsockets: boolean | undefined;
 		remoteCompactionFallbackHealth: RemoteCompactionFallbackHealthHooks;
 		maintenanceCall: boolean;
+		onPayload: SimpleStreamOptions["onPayload"] | undefined;
 	} {
 		const providerSessionId = this.agent.providerSessionId ?? this.agent.sessionId;
 		return {
@@ -33657,6 +34461,7 @@ export class AgentSession {
 			preferWebsockets: this.agent.preferWebsockets,
 			remoteCompactionFallbackHealth: this.#remoteCompactionFallbackHealth,
 			maintenanceCall: true,
+			onPayload: this.#onPayload,
 		};
 	}
 
@@ -33782,11 +34587,163 @@ export class AgentSession {
 		return true;
 	}
 
+	/** Builds the live provider context only when the candidate is the active session model. */
+	#compactionProviderContextForCandidate(
+		candidate: Model,
+	): NonNullable<SummaryOptions["buildProviderContext"]> | undefined {
+		const live = this.agent.state.model;
+		// Credential fallbacks may receive the summary transcript, not live turn context.
+		if (!live || !modelsAreEqual(candidate, live)) return undefined;
+		return (summarized, retained, sig, compactModel, messageEntryIds) =>
+			this.#buildCompactionProviderContext(summarized, retained, sig, compactModel, messageEntryIds);
+	}
+
 	#summaryConvertToLlm(messages: AgentMessage[]): Message[] {
 		const converted = convertToLlm(messages);
 		const obfuscator = this.#obfuscator;
 		if (!obfuscator?.hasSecrets()) return converted;
 		return obfuscateMessages(obfuscator, converted);
+	}
+
+	/** Build the live provider context a normal turn would send for remote compaction. */
+	async #buildCompactionProviderContext(
+		summarized: AgentMessage[],
+		retained: AgentMessage[],
+		signal: AbortSignal | undefined,
+		model: Model,
+		messageEntryIds?: ReadonlyMap<AgentMessage, string>,
+	): Promise<CompactionProviderContext> {
+		const messages = retained.length > 0 ? [...summarized, ...retained] : summarized;
+		const provenanceSymbol = Symbol("gjcCompactionSourceEntryId");
+		const sourceIdByMessage = new Map<AgentMessage, string>();
+		const sourceIdBySignature = new Map<string, string | null>();
+		const sourceIdByTimestamp = new Map<string, string | null>();
+		const sourceIdByContentSignature = new Map<string, string | null>();
+		const timestampKey = (message: AgentMessage): string | undefined => {
+			const timestamp = (message as { timestamp?: unknown }).timestamp;
+			return typeof timestamp === "number" && Number.isFinite(timestamp)
+				? `${message.role}:${timestamp}`
+				: undefined;
+		};
+		const contentKey = (message: AgentMessage): string | undefined => {
+			const content = (message as { content?: unknown }).content;
+			return content === undefined ? undefined : JSON.stringify({ role: message.role, content });
+		};
+		const messagesWithProvenance = messages.map(message => {
+			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
+			const key = timestampKey(message);
+			if (key) {
+				const existing = sourceIdByTimestamp.get(key);
+				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			const contentSignature = contentKey(message);
+			if (contentSignature) {
+				const existing = sourceIdByContentSignature.get(contentSignature);
+				sourceIdByContentSignature.set(contentSignature, existing === undefined ? (entryId ?? null) : null);
+			}
+			if (!entryId) return message;
+			sourceIdByMessage.set(message, entryId);
+			const signature = JSON.stringify(message);
+			const existing = sourceIdBySignature.get(signature);
+			sourceIdBySignature.set(signature, existing === undefined ? entryId : null);
+			// Carry the source entry id on an enumerable symbol so context handlers that clone
+			// via spread (`{ ...message, content }`) preserve provenance across rewrites.
+			const stamped = { ...message } as AgentMessage;
+			Object.defineProperty(stamped, provenanceSymbol, {
+				value: entryId,
+				enumerable: true,
+				configurable: true,
+				writable: true,
+			});
+			sourceIdByMessage.set(stamped, entryId);
+			associateSessionMessageEntryId(stamped, entryId);
+			return stamped;
+		});
+		const transformedMessages = await this.#transformContext(messagesWithProvenance, signal);
+		const carriedEntryIds = new Map<AgentMessage, string>();
+		for (const message of transformedMessages) {
+			const carried = (message as unknown as Record<symbol, unknown>)[provenanceSymbol];
+			if (typeof carried !== "string") continue;
+			carriedEntryIds.set(message, carried);
+			delete (message as unknown as Record<symbol, unknown>)[provenanceSymbol];
+		}
+		const converted = await this.#convertToLlm(transformedMessages);
+		// Retained Codex history is serialized from these transformed messages, so a context
+		// handler that rewrote or redacted a kept user turn is what later replay restores.
+		const retainedSourceMessages: AgentMessage[] = [];
+		const retainedSourceIndices: number[] = [];
+		for (let index = 0; index < transformedMessages.length; index++) {
+			const message = transformedMessages[index];
+			if (!message || !isUserAuthoredQueuedMessage(message)) continue;
+			retainedSourceMessages.push(message);
+			retainedSourceIndices.push(index);
+		}
+		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
+		// Carry source entry identity with the transformed messages: object identity survives
+		// reordering (including the built-in no-op), carried symbols survive spread clones,
+		// and a unique source timestamp covers security-boundary deep clones (such as function
+		// hooks) that drop symbols. A role/content match is only used when the transformed turn
+		// still occupies its source slot and its content is unique, covering fresh clones that
+		// change only their timestamp without letting a rewritten turn borrow another turn's
+		// content match. Strong matches reserve their entry ids first, so two transformed turns
+		// can never share one source id; ambiguous, conflicting, or rewritten turns omit
+		// provenance instead of guessing by content or position alone.
+		const retainedUserEntryIds: Array<string | undefined> = retainedSourceMessages.map(() => undefined);
+		const reservedEntryIds = new Set<string>();
+		const contentFallbackIndices: number[] = [];
+		for (let index = 0; index < retainedSourceMessages.length; index++) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
+			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
+			if (direct) {
+				if (reservedEntryIds.has(direct)) continue;
+				reservedEntryIds.add(direct);
+				retainedUserEntryIds[index] = direct;
+				continue;
+			}
+			const signature = JSON.stringify(message);
+			const matched = sourceIdBySignature.get(signature);
+			if (matched !== undefined) {
+				if (matched && !reservedEntryIds.has(matched)) {
+					reservedEntryIds.add(matched);
+					retainedUserEntryIds[index] = matched;
+				}
+				continue;
+			}
+			const key = timestampKey(message);
+			const matchedTimestamp = key ? sourceIdByTimestamp.get(key) : undefined;
+			if (matchedTimestamp !== undefined) {
+				if (matchedTimestamp && !reservedEntryIds.has(matchedTimestamp)) {
+					reservedEntryIds.add(matchedTimestamp);
+					retainedUserEntryIds[index] = matchedTimestamp;
+				}
+				continue;
+			}
+			contentFallbackIndices.push(index);
+		}
+		for (const index of contentFallbackIndices) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
+			const transformedIndex = retainedSourceIndices[index];
+			const sourceMessage = transformedIndex === undefined ? undefined : messagesWithProvenance[transformedIndex];
+			if (!sourceMessage) continue;
+			const contentSignature = contentKey(message);
+			if (!contentSignature || contentSignature !== contentKey(sourceMessage)) continue;
+			const matchedContent = sourceIdByContentSignature.get(contentSignature);
+			if (!matchedContent || matchedContent !== sourceIdByMessage.get(sourceMessage)) continue;
+			if (reservedEntryIds.has(matchedContent)) continue;
+			reservedEntryIds.add(matchedContent);
+			retainedUserEntryIds[index] = matchedContent;
+		}
+		return {
+			context: {
+				systemPrompt: [...this.agent.state.systemPrompt],
+				messages: normalizeMessagesForProvider(converted, model),
+				tools: normalizeTools(this.agent.state.tools, this.agent.intentTracing),
+			},
+			retainedUserMessages,
+			...(retainedUserMessages.length === retainedUserEntryIds.length ? { retainedUserEntryIds } : {}),
+		};
 	}
 
 	async #compactWithFallbackModel(
@@ -33844,10 +34801,14 @@ export class AgentSession {
 
 			attemptedCredentials.push(apiKey);
 			try {
+				const liveProviderContext =
+					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
 				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
 					...options,
 					...this.#maintenanceProviderTransport(),
 					...this.#nativeCompactionRequestOptions(candidate),
+					...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
 					metadata: this.agent.metadataForProvider(candidate.provider),
 					convertToLlm: messages => this.#summaryConvertToLlm(messages),
 					telemetry,
@@ -34430,8 +35391,11 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
+							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
 							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
 								...this.#maintenanceProviderTransport(),
+								...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+								isUserAuthored: isUserAuthoredQueuedMessage,
 								promptOverride: compactionPrep.hookPrompt,
 								extraContext: compactionPrep.hookContext,
 								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
@@ -35399,10 +36363,12 @@ export class AgentSession {
 			// Match it against the history just before each subsequent append, not just the root.
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
 			const ownership = readDurableModelProfileOwnership(this.settings);
-			const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+			const transcriptIdentity = modelProfileMaterializationTranscriptIdentity(this.sessionManager.getSessionFile());
+			const legacyTranscriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 			const validationKey = JSON.stringify([
 				this.sessionManager.getSessionId(),
 				transcriptIdentity ?? null,
+				legacyTranscriptIdentity ?? null,
 				this.sessionManager.getBranchGeneration(),
 				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
 				materializationReceiptDigest.digest,
@@ -35427,6 +36393,7 @@ export class AgentSession {
 				const evidence = {
 					sessionId: this.sessionManager.getSessionId(),
 					transcriptIdentity,
+					legacyTranscriptIdentity,
 					persistedChain: configuredChain,
 					ownership,
 					receiptDigest: materializationReceiptDigest,
@@ -35932,12 +36899,12 @@ export class AgentSession {
 			const previousEditMode = this.#resolveActiveEditMode();
 			this.#setModelAuthoritatively(previousModel, "fallback-switch");
 			this.#thinkingLevel = previousThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+			this.#syncAgentThinking(previousThinkingLevel);
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 		}
 		if (previousModel && this.model === previousModel && this.thinkingLevel !== previousThinkingLevel) {
 			this.#thinkingLevel = previousThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+			this.#syncAgentThinking(previousThinkingLevel);
 		}
 	}
 
@@ -36189,7 +37156,7 @@ export class AgentSession {
 				this.model,
 				this.#thinkingLevelForResolvedFallback(resolved.explicitThinkingLevel, resolved.thinkingLevel),
 			);
-			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+			this.#syncAgentThinking(this.#thinkingLevel);
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 			if (
 				cancellationSignal.aborted ||
@@ -37778,19 +38745,22 @@ export class AgentSession {
 				result = hookResult?.result;
 			}
 
-			result ??= await executePythonCommand(code, {
-				cwd,
-				sessionId: kernelSessionId,
-				kernelOwnerId,
-				kernelMode,
-				settings,
-				onChunk: onChunk
-					? chunk => {
-							if (ownsSession()) onChunk(chunk);
-						}
-					: undefined,
-				signal,
-			});
+			if (!result) {
+				const { executePython: executePythonCommand } = await import("../eval/py/executor");
+				result = await executePythonCommand(code, {
+					cwd,
+					sessionId: kernelSessionId,
+					kernelOwnerId,
+					kernelMode,
+					settings,
+					onChunk: onChunk
+						? chunk => {
+								if (ownsSession()) onChunk(chunk);
+							}
+						: undefined,
+					signal,
+				});
+			}
 			// Keep tracking the backend until it settles, but never publish its
 			// result into a successor session or expose stale completion output.
 			if (!ownsSession()) return cancelledResult();
@@ -38547,7 +39517,7 @@ export class AgentSession {
 						// Optional for the same reason as the main metadata resolver above.
 						this.#modelRegistry.getAuthStorageOwner?.(),
 					),
-					reasoning: toReasoningEffort(this.thinkingLevel),
+					...toReasoningOptions(this.thinkingLevel),
 					hideThinkingSummary: this.agent.hideThinkingSummary,
 					serviceTier: this.serviceTier,
 					signal: args.signal,
@@ -38796,7 +39766,7 @@ export class AgentSession {
 				apiKey,
 				sessionId: scope.sideSessionId,
 				providerSessionId: scope.sideSessionId,
-				reasoning: toReasoningEffort(scope.thinkingLevel),
+				...toReasoningOptions(scope.thinkingLevel),
 				hideThinkingSummary: scope.hideThinkingSummary,
 				serviceTier: scope.serviceTier,
 				signal: requestSignal,
@@ -39363,7 +40333,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
-			let pendingRecoveredDefaultChain: readonly string[] | undefined;
+			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -39508,14 +40478,19 @@ export class AgentSession {
 				// sessions preserve keepSessionModel.
 				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
 				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
-				const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+				const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+					this.sessionManager.getSessionFile(),
+				);
+				const materializationLegacyTranscriptIdentity =
+					this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
-					transcriptIdentity,
+					transcriptIdentity: materializationTranscriptIdentity,
+					legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
 					ownership:
@@ -39530,7 +40505,8 @@ export class AgentSession {
 					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 					persistedChainIsStale = isInterruptedModelProfileMaterialization({
 						sessionId: this.sessionManager.getSessionId(),
-						transcriptIdentity,
+						transcriptIdentity: materializationTranscriptIdentity,
+						legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
 						ownership:
@@ -39604,7 +40580,7 @@ export class AgentSession {
 						!this.#recoveryPublicationBlocked() &&
 						!this.sessionManager.isReadOnlySnapshot()
 					) {
-						pendingRecoveredDefaultChain = [...defaultEntries];
+						pendingRecoveredDefaultChain = { entries: [...defaultEntries], model: resolvedModel };
 					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
@@ -39726,7 +40702,7 @@ export class AgentSession {
 				this.#pendingThinkingVisibilityControlSuccess = undefined;
 				this.#pendingThinkingVisibilityControlFailure = undefined;
 				this.#thinkingLevel = nextThinkingLevel;
-				this.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
+				this.#syncAgentThinking(nextThinkingLevel);
 				this.agent.serviceTier = hasServiceTierEntry
 					? sessionContext.serviceTier
 					: configuredServiceTier === "none"
@@ -39759,6 +40735,103 @@ export class AgentSession {
 							throw new Error("Exact MCP control retirement changed before session switch commit");
 						assertStagedAuditSource();
 					}
+				}
+				const persistRecoveredDefaultChain = async (recovered: {
+					entries: readonly string[];
+					model: Model<Api>;
+				}): Promise<void> => {
+					const { entries, model: recoveredModel } = recovered;
+					const targetSessionId = this.sessionManager.getSessionId();
+					let recoveryValidated = false;
+					let recoveryFailure = "unavailable";
+					pendingRecoveredDefaultChain = undefined;
+					await withMaterializationEvidence(
+						this.settings,
+						(durableSnapshot, enabledPatterns, disabledProviders) => {
+							assertStagedAuditSource();
+							if (
+								this.sessionManager.getSessionId() !== targetSessionId ||
+								this.#recoveryPublicationBlocked() ||
+								this.sessionManager.isReadOnlySnapshot()
+							)
+								return;
+							// Recovery resolution awaits can outlive a newer durable default write,
+							// chain append, or enabledModels narrowing. Re-read the receipt, persisted
+							// target chain, and current durable enabledModels policy before publishing.
+							const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+							if (currentDefaultEntries.length !== entries.length) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (
+								!isCurrentInterruptedModelProfileMaterialization({
+									durableSnapshot,
+									settings: this.settings,
+									sessionId: this.sessionManager.getSessionId(),
+									transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+										this.sessionManager.getSessionFile(),
+									),
+									legacyTranscriptIdentity:
+										this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+									persistedChain: this.getConfiguredModelChainState("default"),
+									persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+									currentDefaultEntries,
+								})
+							) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (disabledProviders.includes(recoveredModel.provider)) {
+								throw new Error(
+									"Recovered session model is prohibited by the durable disabledProviders policy before session switch publication.",
+								);
+							}
+							if (
+								!isModelAllowedByEnabledPatternsSync(
+									recoveredModel,
+									enabledPatterns,
+									this.#modelRegistry,
+									{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+									this.credentialSessionId,
+								)
+							) {
+								recoveryFailure = "policy";
+								return;
+							}
+							this.setConfiguredModelChain("default", entries, "modelRoles");
+							recoveryValidated = true;
+						},
+					);
+					if (!recoveryValidated) {
+						if (recoveryFailure === "policy") {
+							throw new Error(
+								"Recovered session model is no longer allowed by the durable enabledModels policy before session switch publication.",
+							);
+						}
+						if (recoveryFailure === "stale") {
+							throw new Error(
+								"Recovered session model evidence was invalidated by a newer durable default write before session switch publication.",
+							);
+						}
+						throw new Error(
+							"Recovered session model evidence could not be validated before session switch publication.",
+						);
+					}
+				};
+				// Validate and publish recovered-model evidence before exact MCP control
+				// retirement commits. A rejected recovery must roll back with the
+				// predecessor grant intact.
+				if (pendingRecoveredDefaultChain) {
+					assertStagedAuditTranscript();
+					await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
+				}
+				if (exactOwnershipChanged) {
+					if (!conventionalRetirement && exactRetirement && !exactRetirement.canCommit())
+						throw new Error("Exact MCP control retirement changed before session switch commit");
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
 					if (exactRetirement) {
@@ -39770,41 +40843,9 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
-				const persistRecoveredDefaultChain = (entries: readonly string[]): Promise<void> => {
-					const targetSessionId = this.sessionManager.getSessionId();
-					pendingRecoveredDefaultChain = undefined;
-					return withMaterializationEvidence(this.settings, durableSnapshot => {
-						assertStagedAuditSource();
-						if (
-							this.sessionManager.getSessionId() !== targetSessionId ||
-							this.#recoveryPublicationBlocked() ||
-							this.sessionManager.isReadOnlySnapshot()
-						)
-							return;
-						// Recovery resolution awaits can outlive a newer durable default write or chain append.
-						// Re-read both the receipt and the persisted target chain before publishing.
-						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
-						if (currentDefaultEntries.length !== entries.length) return;
-						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
-						if (
-							!isCurrentInterruptedModelProfileMaterialization({
-								durableSnapshot,
-								settings: this.settings,
-								sessionId: this.sessionManager.getSessionId(),
-								transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
-								persistedChain: this.getConfiguredModelChainState("default"),
-								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
-								currentDefaultEntries,
-							})
-						)
-							return;
-						this.setConfiguredModelChain("default", entries, "modelRoles");
-					});
-				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -39891,8 +40932,6 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
-				} else {
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {
@@ -40132,7 +41171,7 @@ export class AgentSession {
 				this.#pendingThinkingVisibilityControlSuccess = undefined;
 				this.#pendingThinkingVisibilityControlFailure = undefined;
 				this.#thinkingLevel = previousThinkingLevel;
-				this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+				this.#syncAgentThinking(previousThinkingLevel);
 				this.agent.serviceTier = previousServiceTier;
 				this.#syncTodoPhasesFromBranch();
 				let reconcileMcpError: unknown;
@@ -41394,6 +42433,7 @@ export class AgentSession {
 	 */
 	async exportToHtml(outputPath?: string): Promise<string> {
 		const themeName = getCurrentThemeName();
+		const { exportSessionToHtml } = await import("../export/html");
 		return exportSessionToHtml(this.sessionManager, this.state, { outputPath, themeName });
 	}
 

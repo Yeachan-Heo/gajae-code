@@ -68,6 +68,18 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("«redacted");
 	});
 
+	it("redacts a lower-case padded Basic continuation and keeps following prose", () => {
+		const token = "ajphajphajphajp=";
+
+		const output = sanitized(`Basic\n${token} keep`);
+		expect(output).not.toContain(token);
+		expect(output).toBe("«redacted-auth»\n keep");
+
+		const escaped = sanitized(`{"detail":"Basic\\n${token} keep"}`);
+		expect(escaped).not.toContain(token);
+		expect(escaped).toContain("«redacted-auth» keep");
+	});
+
 	it("redacts unterminated multiline credentials before egress", () => {
 		for (const input of [
 			'password="first-secret\nsecret-continuation',
@@ -228,6 +240,14 @@ describe("sanitizeExternalCrashV1 — hostile inputs", () => {
 		expect(output).toContain("npm install express");
 		expect(output).toContain("hf_ prefix");
 		expect(output).toContain("glpat-short");
+	});
+
+	it("masks multiline credential continuations with adjacent closing-quote suffixes", () => {
+		const output = sanitized(
+			'Error: auth failed\npassword="first\ncorrect-horse-battery-staple"suffix\n    at main (app.ts:1:1)',
+		);
+		expect(output).not.toContain("correct-horse-battery-staple");
+		expect(output).toContain("at main");
 	});
 });
 
