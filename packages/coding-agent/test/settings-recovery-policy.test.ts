@@ -8,7 +8,7 @@ import { settingsCapability } from "../src/capability/settings";
 import { withAtomicYamlConfigTransaction } from "../src/config/atomic-yaml-patch";
 import { FileLockTestHooks } from "../src/config/file-lock";
 import { Settings } from "../src/config/settings";
-import { isRecoveryProjectPath } from "../src/discovery/helpers";
+import { isRecoveryProjectPath } from "../src/discovery/recovery-project-files";
 
 let temp: TempDir;
 let settings: Settings;

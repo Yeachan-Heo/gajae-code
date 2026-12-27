@@ -32,6 +32,7 @@ import type { LoadContext, LoadResult, LoadResultRefusal, SourceMeta } from "../
 import { resolveRefuseInstallLoadersPolicy } from "../config/skill-settings-defaults";
 import type { ForkContextPolicy, UrlReadsPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
+import { recoveryProjectReader } from "./recovery-project-files";
 
 type DiscoveryNativeModule = {
 	FileType: typeof FileTypeEnum;
@@ -203,33 +204,8 @@ export function getProjectPath(ctx: LoadContext, source: SourceId, subpath: stri
 	return path.join(ctx.cwd, paths.projectDir, subpath);
 }
 
-/** Both paths are canonical and absolute. Windows path.relative folds even
- * case-sensitive siblings, so require the exact root spelling and boundary. */
-export function isRecoveryProjectPath(root: string, target: string, separator: string = path.sep): boolean {
-	return target === root || target.startsWith(root.endsWith(separator) ? root : root + separator);
-}
-
-type ProjectSettingsReader = (file: string) => Promise<string | null>;
-
-// Only the unpublished recovery view pins settings inputs. User settings,
-// isolated-home discovery and other capabilities use the normal reader.
-const recoveryReaders = new WeakMap<NonNullable<LoadContext["settings"]>, ProjectSettingsReader>();
-
-export async function withRecoveryProjectFiles<T>(
-	view: NonNullable<LoadContext["settings"]>,
-	read: ProjectSettingsReader,
-	load: () => Promise<T>,
-): Promise<T> {
-	recoveryReaders.set(view, read);
-	try {
-		return await load();
-	} finally {
-		recoveryReaders.delete(view);
-	}
-}
-
 export function readProjectSettingsFile(ctx: LoadContext, file: string): Promise<string | null> {
-	const reader = !ctx.isolatedHome && ctx.settings ? recoveryReaders.get(ctx.settings) : undefined;
+	const reader = recoveryProjectReader(ctx);
 	return reader ? reader(path.resolve(file)) : readFile(file, getReadOptions(ctx, "project"));
 }
 

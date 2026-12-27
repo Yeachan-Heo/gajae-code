@@ -35,7 +35,7 @@ import { YAML } from "bun";
 import { findRepoRoot } from "../capability/fs";
 import { type Settings as SettingsCapabilityItem, settingsCapability } from "../capability/settings";
 import type { ModelRole } from "../config/model-registry";
-import { isRecoveryProjectPath, withRecoveryProjectFiles } from "../discovery/helpers";
+import { isRecoveryProjectPath, withRecoveryProjectFiles } from "../discovery/recovery-project-files";
 import { extractWorkflowSetting, type WorkflowSettingKey } from "../gjc-runtime/workflow-settings";
 import { isLightTheme, setAutoThemeMapping, setColorBlindMode, setSymbolPreset } from "../modes/theme/theme";
 import {
