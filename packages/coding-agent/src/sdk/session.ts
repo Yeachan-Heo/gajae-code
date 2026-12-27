@@ -5281,10 +5281,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						session.credentialSessionId,
 						modelRegistry.getAuthStorageOwner(),
 					);
-					const credentialRowId = authStorage.getEffectivePersistedCredentialRowId(
-						session.model.provider,
+					const credentialRowId = modelRegistry.getTransferableCredentialRowId(
+						session.model,
 						session.credentialSessionId,
-						{ owner: modelRegistry.getAuthStorageOwner() },
 					);
 					if (credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
@@ -5355,11 +5354,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					credentialSessionId,
 					modelRegistry.getAuthStorageOwner(),
 				);
-				if (
-					authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
-						owner: modelRegistry.getAuthStorageOwner(),
-					}) === undefined
-				)
+				if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
 					throw new Error("Hosted children require a bound persisted credential row.");
 			} catch {
 				parentCapabilityGrant.revoke();

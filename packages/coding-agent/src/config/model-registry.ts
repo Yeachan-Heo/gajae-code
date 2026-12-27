@@ -9605,6 +9605,19 @@ export class ModelRegistry {
 		return override !== undefined && toPositiveNumberOrUndefined(override.contextWindow) !== undefined;
 	}
 
+	/** Preview the parent's stored account at the active model's dispatch destination. */
+	getTransferableCredentialRowId(model: Model<Api>, sessionId: string): number | undefined {
+		const provider = model.provider;
+		const row = this.authStorage.getProspectiveCredentialRowId(provider, sessionId, {
+			owner: this.getAuthStorageOwner(),
+			baseUrl: this.#credentialBaseUrlForProvider(provider, modelCredentialBaseUrl(model), sessionId),
+		});
+		// A new destination may admit another account. Never transfer it in place
+		// of the parent's existing session selection.
+		const current = this.authStorage.getSessionCredentialRowId(provider, sessionId);
+		return current === undefined || current === row ? row : undefined;
+	}
+
 	/** Preview one stored row per destination without choosing an arbitrary provider-wide URL. */
 	getProspectiveCredentialRowIds(provider: string, sessionId: string): Set<number> {
 		// Match dispatch: an unpinned provider follows the current apiKeyEnv value.
