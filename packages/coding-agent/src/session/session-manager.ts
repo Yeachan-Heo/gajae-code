@@ -3886,12 +3886,12 @@ function projectSessionContext(
 			if (entry.type === "message") return entry.message.role === "user";
 			return entry.type === "custom_message";
 		};
-		const userContentSignature = (content: unknown): string | undefined => {
-			if (typeof content === "string") {
-				return JSON.stringify([{ type: "input_text", text: content }]);
-			}
+		const normalizeUserContentBlocks = (
+			content: unknown,
+		): Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> | undefined => {
+			if (typeof content === "string") return [{ type: "input_text", text: content }];
 			if (!Array.isArray(content)) return undefined;
-			const normalized: Array<Record<string, unknown>> = [];
+			const normalized: Array<{ type: "input_text"; text: string } | { type: "input_image"; image_url: string }> = [];
 			for (const block of content) {
 				if (!block || typeof block !== "object") return undefined;
 				const record = block as Record<string, unknown>;
@@ -3909,7 +3909,55 @@ function projectSessionContext(
 					return undefined;
 				}
 			}
-			return normalized.length > 0 ? JSON.stringify(normalized) : undefined;
+			return normalized.length > 0 ? normalized : undefined;
+		};
+		const userContentSignature = (content: unknown): string | undefined => {
+			const blocks = normalizeUserContentBlocks(content);
+			return blocks ? JSON.stringify(blocks) : undefined;
+		};
+		// Truncation only keeps a prefix of the source turn's text and appends the marker, so an
+		// ID-less shortened copy can be matched to its full kept turn only when the kept content
+		// extends that prefix with the same images. Without such a full source, a legacy ID-less
+		// message whose literal text ends with the marker must be preserved.
+		const isTruncatedReplacementDerivedFrom = (truncatedContent: unknown, fullContent: unknown): boolean => {
+			const truncatedBlocks = normalizeUserContentBlocks(truncatedContent);
+			const fullBlocks = normalizeUserContentBlocks(fullContent);
+			if (!truncatedBlocks || !fullBlocks) return false;
+			let markerIndex = -1;
+			for (let index = 0; index < truncatedBlocks.length; index++) {
+				const block = truncatedBlocks[index];
+				if (block?.type === "input_text" && block.text.endsWith(CODEX_RETAINED_TRUNCATION_MARKER)) {
+					if (markerIndex !== -1) return false;
+					markerIndex = index;
+				}
+			}
+			if (markerIndex === -1) return false;
+			for (let index = markerIndex + 1; index < truncatedBlocks.length; index++) {
+				if (truncatedBlocks[index]?.type === "input_text") return false;
+			}
+			const markerBlock = truncatedBlocks[markerIndex];
+			if (!markerBlock || markerBlock.type !== "input_text") return false;
+			const rawPrefix = markerBlock.text.slice(0, -CODEX_RETAINED_TRUNCATION_MARKER.length);
+			const prefix = rawPrefix.endsWith("\n") ? rawPrefix.slice(0, -1) : rawPrefix;
+			let truncatedText = "";
+			for (let index = 0; index < truncatedBlocks.length; index++) {
+				const block = truncatedBlocks[index];
+				if (!block || block.type !== "input_text") continue;
+				truncatedText += index === markerIndex ? prefix : block.text;
+			}
+			if (truncatedText.length === 0) return false;
+			let fullText = "";
+			const fullImages: string[] = [];
+			for (const block of fullBlocks) {
+				if (block.type === "input_text") fullText += block.text;
+				else fullImages.push(block.image_url);
+			}
+			if (fullText.length <= truncatedText.length || !fullText.startsWith(truncatedText)) return false;
+			const truncatedImages = truncatedBlocks.flatMap(block =>
+				block.type === "input_image" ? [block.image_url] : [],
+			);
+			if (truncatedImages.length !== fullImages.length) return false;
+			return truncatedImages.every((image, index) => image === fullImages[index]);
 		};
 		const isTruncatedReplacementContent = (content: unknown): boolean => {
 			if (!Array.isArray(content)) return false;
@@ -3970,7 +4018,7 @@ function projectSessionContext(
 			);
 			const entryIds = new Set<string>();
 			const truncatedReplacementIndicesByEntryId = new Map<string, number[]>();
-			const idlessTruncatedReplacementIndices: number[] = [];
+			const idlessTruncatedReplacementItems: Array<{ index: number; content: unknown }> = [];
 			const unmatchedContentCounts = new Map<string, number>();
 			const legacyToolImageIndicesByKey = new Map<string, number[]>();
 			for (let index = 0; index < remoteReplacementHistory.length; index++) {
@@ -3990,11 +4038,10 @@ function projectSessionContext(
 					}
 					continue;
 				}
-				// A shortened item without an id cannot be matched to a session turn; drop it
-				// instead of replaying beside the full kept turn it was shortened from.
+				// A shortened item without an id cannot be matched by entry id; keep it as a
+				// candidate for full-source correlation during kept-tail replay.
 				if (truncated) {
-					idlessTruncatedReplacementIndices.push(index);
-					continue;
+					idlessTruncatedReplacementItems.push({ index, content: record.content });
 				}
 				// Legacy ID-less items have no turn identity; only an exact content correspondence
 				// establishes that a kept entry is already present in replacement history.
@@ -4011,13 +4058,13 @@ function projectSessionContext(
 			return {
 				entryIds,
 				truncatedReplacementIndicesByEntryId,
-				idlessTruncatedReplacementIndices,
+				idlessTruncatedReplacementItems,
 				unmatchedContentCounts,
 				legacyToolImageIndicesByKey,
 			};
 		})();
 		const suppressedKeptEntryIds = new Set<string>();
-		const droppedRemoteReplacementIndices = new Set<number>(codexRetained?.idlessTruncatedReplacementIndices ?? []);
+		const droppedRemoteReplacementIndices = new Set<number>();
 		if (codexRetained) {
 			const keptWireUserEntries: SessionEntry[] = [];
 			let collectingKept = false;
@@ -4029,6 +4076,12 @@ function projectSessionContext(
 			for (let index = keptWireUserEntries.length - 1; index >= 0; index--) {
 				const entry = keptWireUserEntries[index];
 				if (!entry) continue;
+				const content =
+					entry.type === "message"
+						? (entry.message as { content?: unknown }).content
+						: entry.type === "custom_message"
+							? entry.content
+							: undefined;
 				const truncatedIndices = codexRetained.truncatedReplacementIndicesByEntryId.get(entry.id);
 				if (truncatedIndices) {
 					// The kept entry replays the full turn, so drop the shortened replacement copy
@@ -4041,12 +4094,14 @@ function projectSessionContext(
 					suppressedKeptEntryIds.add(entry.id);
 					continue;
 				}
-				const content =
-					entry.type === "message"
-						? (entry.message as { content?: unknown }).content
-						: entry.type === "custom_message"
-							? entry.content
-							: undefined;
+				const idlessTruncatedIndex = codexRetained.idlessTruncatedReplacementItems.findIndex(item =>
+					isTruncatedReplacementDerivedFrom(item.content, content),
+				);
+				if (idlessTruncatedIndex >= 0) {
+					const [matched] = codexRetained.idlessTruncatedReplacementItems.splice(idlessTruncatedIndex, 1);
+					if (matched) droppedRemoteReplacementIndices.add(matched.index);
+					continue;
+				}
 				const signature = codexRetained.unmatchedContentCounts.size > 0 ? userContentSignature(content) : undefined;
 				const remaining = signature ? (codexRetained.unmatchedContentCounts.get(signature) ?? 0) : 0;
 				if (signature && remaining > 0) {

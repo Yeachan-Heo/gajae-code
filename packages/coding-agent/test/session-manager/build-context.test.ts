@@ -575,6 +575,47 @@ describe("buildSessionContext", () => {
 			expect(summary.providerPayload.items).toEqual([{ type: "compaction", encrypted_content: "enc_123" }]);
 		});
 
+		it("preserves a legacy ID-less retained turn whose literal text ends with the truncation marker", () => {
+			const literal = "legacy request ends with [truncated to fit the Codex retained-message budget]";
+			const remoteCompaction: CompactionEntry = {
+				...compaction("5", "4", "Remote summary", "3"),
+				preserveData: {
+					openaiRemoteCompaction: {
+						provider: "openai-codex",
+						replacementHistory: [
+							{ type: "message", role: "user", content: [{ type: "input_text", text: literal }] },
+							{ type: "compaction", encrypted_content: "enc_123" },
+						],
+						compactionItem: { type: "compaction", encrypted_content: "enc_123" },
+					},
+				},
+			};
+			const entries: SessionEntry[] = [
+				msg("1", null, "user", literal),
+				msg("2", "1", "assistant", "old response"),
+				msg("3", "2", "user", "kept recent request"),
+				msg("4", "3", "assistant", "kept response"),
+				remoteCompaction,
+				msg("6", "5", "user", "after compact"),
+			];
+			const ctx = buildSessionContext(entries);
+
+			expect(ctx.messages.map(message => message.role)).toEqual([
+				"compactionSummary",
+				"user",
+				"assistant",
+				"user",
+			]);
+			expect((ctx.messages[1] as { content: string }).content).toBe("kept recent request");
+			const summary = ctx.messages[0];
+			if (summary?.role !== "compactionSummary") throw new Error("Expected compaction summary");
+			if (summary.providerPayload?.type !== "openaiResponsesHistory") throw new Error("Expected provider payload");
+			expect(summary.providerPayload.items).toEqual([
+				{ type: "message", role: "user", content: [{ type: "input_text", text: literal }] },
+				{ type: "compaction", encrypted_content: "enc_123" },
+			]);
+		});
+
 		it("keeps a shortened retained turn in replacement history when it is not in the kept tail", () => {
 			const remoteCompaction: CompactionEntry = {
 				...compaction("3", "2", "Remote summary", "2"),
