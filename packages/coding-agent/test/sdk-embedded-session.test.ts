@@ -16,6 +16,7 @@ import {
 	SessionHeldError,
 } from "../src/sdk";
 import * as sessionRuntime from "../src/sdk/host/session-runtime";
+import { InheritedContextGate } from "../src/sdk/inherited-context";
 import { AuthStorage } from "../src/session/auth-storage";
 import { primaryControlSurfaceFor, setPrimaryControlSurface } from "../src/session/primary-control-surface";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
@@ -315,6 +316,48 @@ test("a missing explicit transcript is created under the requested cwd", async (
 		createEmbeddedAgentSession({ cwd, agentDir, storage: { directory, file }, createSession }),
 	).rejects.toBe(stopped);
 	expect(constructed).toBe(2);
+});
+
+test("a missing inherited credential row closes discovered auth storage but not caller settings", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	const settings = Settings.isolated();
+	const storage = await AuthStorage.create(path.join(root, "auth.db"));
+	const create = vi.spyOn(AuthStorage, "create").mockResolvedValueOnce(storage);
+	const closeStorage = vi.spyOn(storage, "close");
+	const closeSettings = vi.spyOn(settings, "close");
+	cleanups.push(async () => {
+		create.mockRestore();
+		const needsClose = closeStorage.mock.calls.length === 0;
+		closeStorage.mockRestore();
+		closeSettings.mockRestore();
+		if (needsClose) storage.close();
+		await settings.close();
+	});
+	const modelPattern = "openai/gpt-4o";
+	const inheritedContext = new InheritedContextGate(
+		"key",
+		{ childId: "child", leaseId: "lease", grantEpoch: "epoch", credentialRowId: 1, enableMcpAutoload: false },
+		agentDir,
+		modelPattern,
+	);
+	await expect(
+		createAgentSession({
+			cwd,
+			agentDir,
+			settings,
+			modelPattern,
+			inheritedContext,
+			startupAuthConfig: {
+				broker: null,
+				credentialStoreIdentity: "local-test",
+				credentialRankingMode: "balanced",
+				credentialPins: {},
+				credentialPreferences: {},
+			},
+		}),
+	).rejects.toThrow("Hosted children require the parent's persisted credential row.");
+	expect(closeStorage).toHaveBeenCalledTimes(1);
+	expect(closeSettings).not.toHaveBeenCalled();
 });
 
 test("a confined manager disables project settings while an unconfined manager keeps them", async () => {

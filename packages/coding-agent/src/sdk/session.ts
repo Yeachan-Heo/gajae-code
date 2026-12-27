@@ -2074,8 +2074,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
-	if (inheritedModel)
-		authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -2131,6 +2129,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// probe credentials. Embedder handlers disable AuthStorage's no-listener
 	// buffer, so the SDK listener must already be present before any startup probe.
 	try {
+		if (inheritedModel)
+			authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 		unsubscribeCredentialDisabled = authStorage.onCredentialDisabled(event => {
 			if (credentialDisabledTarget) {
 				void credentialDisabledTarget.emitCredentialDisabled(event);
@@ -2139,15 +2139,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		});
 	} catch (error) {
-		const settingsAfterSubscriptionFailure = await settingsOutcome;
-		if (!settingsAfterSubscriptionFailure.ok)
+		const settingsAfterCredentialFailure = await settingsOutcome;
+		if (!settingsAfterCredentialFailure.ok)
 			return await failInitialSetup(
 				new AggregateError(
-					[error, settingsAfterSubscriptionFailure.error],
-					"Credential listener registration and scoped settings initialization both failed.",
+					[error, settingsAfterCredentialFailure.error],
+					"Credential setup and scoped settings initialization both failed.",
 				),
 			);
-		return await failInitialSetup(error, settingsAfterSubscriptionFailure.value);
+		return await failInitialSetup(error, settingsAfterCredentialFailure.value);
 	}
 	const settingsResult = await settingsOutcome;
 	if (!settingsResult.ok) return await failInitialSetup(settingsResult.error);
