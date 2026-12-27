@@ -19207,7 +19207,17 @@ export class SessionManager {
 		// does not advance resident revisions, so its predecessor token could survive.
 		const persistenceBarrier = this.persist && this.destination.kind !== "managed" ? this.#persistChain : undefined;
 		if (persistenceBarrier) {
+			// Rewrites may rebuild resident revisions, but must not retarget the selection.
+			const identity = this.getSessionIdentityGeneration();
+			const branch = this.getBranchGeneration();
+			const leaf = this.#leafId;
 			await persistenceBarrier;
+			if (
+				identity !== this.getSessionIdentityGeneration() ||
+				branch !== this.getBranchGeneration() ||
+				leaf !== this.#leafId
+			)
+				throw new Error("Default model selection target changed before staging");
 			if (this.#persistError) throw this.#persistError;
 		}
 		this.#assertColdRecoveryHydrationAllowed();

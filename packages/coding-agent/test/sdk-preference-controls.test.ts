@@ -1965,6 +1965,28 @@ describe("SDK preference controls", () => {
 		}
 	});
 
+	it("does not retarget a pending default selection to a prepared successor", async () => {
+		const f = await fixture(true);
+		const owner = f.session.sessionManager;
+		owner.resetLeaf();
+		const successor = await owner.prepareNewSession();
+		const pending = owner.stageDefaultModelSelection("fixture/nested/second", undefined);
+		owner.commitPreparedNewSession(successor);
+		await expect(pending).rejects.toThrow("Default model selection target changed before staging");
+		expect(owner.getLeafId()).toBeNull();
+	});
+
+	it("does not retarget a pending default selection to a reset root", async () => {
+		const f = await fixture(true);
+		const owner = f.session.sessionManager;
+		owner.appendMessage({ role: "user", content: "before reset", timestamp: 2 });
+		await owner.flush();
+		const pending = owner.stageDefaultModelSelection("fixture/nested/second", undefined);
+		owner.resetLeaf();
+		await expect(pending).rejects.toThrow("Default model selection target changed before staging");
+		expect(owner.getLeafId()).toBeNull();
+	});
+
 	it.skipIf(process.platform === "win32")("refuses a cold promotion when a rewrite queues after staging", async () => {
 		const f = await fixture(true);
 		await activateCold(f);
