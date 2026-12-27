@@ -405,11 +405,9 @@ export async function signHostEvidence(
 }
 
 /**
- * Verify host-owned evidence. A signature that does not match the current
- * installation key is invalid; evidence whose key cannot be established
- * (missing/unreadable secret, malformed key id, or a key id from another
- * config root) is unverifiable so callers can fail closed instead of treating
- * it as absent.
+ * Verify host-owned evidence. A signature or key id that does not match the
+ * current installation key is invalid. Only a key that cannot be established
+ * at all (missing/unreadable installation secret) is unverifiable.
  */
 export async function verifyHostEvidenceStatus(
 	domain: string,
@@ -428,17 +426,15 @@ export async function verifyHostEvidenceStatus(
 	if (installationSecret === undefined) return "unverifiable";
 	if (!/^[0-9a-f]{64}$/.test(installationSecret)) return "unverifiable";
 	if (keyId !== undefined) {
-		if (typeof keyId !== "string" || !/^[0-9a-f]{32}$/.test(keyId)) return "unverifiable";
-		if (keyId !== hostEvidenceKeyId(installationSecret)) return "unverifiable";
+		if (typeof keyId !== "string" || !/^[0-9a-f]{32}$/.test(keyId)) return "invalid";
+		if (keyId !== hostEvidenceKeyId(installationSecret)) return "invalid";
 		const expected = hostEvidenceHmac(installationSecret, domain, payload);
 		return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex")) ? "valid" : "invalid";
 	}
 	// A marker without a key id cannot distinguish a different installation key
 	// from tampering; only an exact current-key match is trusted.
 	const expected = hostEvidenceHmac(installationSecret, domain, payload);
-	return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex"))
-		? "valid"
-		: "unverifiable";
+	return crypto.timingSafeEqual(Buffer.from(signature, "hex"), Buffer.from(expected, "hex")) ? "valid" : "invalid";
 }
 
 /** Verify host-owned evidence; unreadable or invalid evidence is never trusted. */

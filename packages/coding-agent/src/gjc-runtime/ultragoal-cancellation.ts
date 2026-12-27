@@ -263,39 +263,31 @@ async function scanAuthenticatedInlineMarkers(
 		return { entries: [], unreadable: true };
 	}
 	const entries: Array<{ file: string; marker: InlineGoalCancellationMarker }> = [];
-	let unreadable = false;
 	for (const entry of dirents) {
 		if (!entry.name.startsWith(INLINE_CANCELLATION_PREFIX) || !entry.name.endsWith(".json")) continue;
 		if (!entry.isFile()) continue;
 		const file = path.join(dir, entry.name);
 		const result = await readAuthenticatedInlineMarker(cwd, sessionId, file);
 		if (result.state === "trusted") entries.push({ file, marker: result.marker });
-		// A marker present but unverifiable (unknown config-root secret) cannot be
-		// treated as absent without reopening a stopped run.
-		else if (result.state === "unverifiable") unreadable = true;
 	}
-	return { entries, unreadable };
+	return { entries, unreadable: false };
 }
 
 /** Read the identity carried by an authenticated shared fence without following symlinks. */
 export async function readHumanCancellationGoalId(cwd: string, sessionId: string): Promise<string | undefined> {
 	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
-	if (result.state === "absent") return undefined;
-	// Preserve the identity claimed by an unverifiable fence so a restart under
-	// another config root cannot rewrite the hold as an identity-less marker.
+	if (result.state !== "trusted") return undefined;
 	return "goalId" in result.marker ? result.marker.goalId : undefined;
 }
 
 /**
  * User-provenance goals may bypass the Ultragoal run hold so fresh ordinary
- * goals remain admissible after a stop. The shared fence can still identify
- * the interrupted user goal. Unauthenticated workspace markers never hold;
- * a fence whose installation key cannot be established fails closed.
+ * goals remain admissible after a stop. Unauthenticated or unverifiable
+ * workspace markers never hold.
  */
 export async function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): Promise<boolean> {
 	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
-	if (result.state === "absent") return false;
-	if (result.state === "unverifiable") return true;
+	if (result.state !== "trusted") return false;
 	return "goalId" in result.marker ? result.marker.goalId === goalId : false;
 }
 
@@ -349,7 +341,7 @@ export async function readPublicationGeneration(cwd: string, sessionId: string):
 
 /** Project files can veto continuation only when they carry authenticated host evidence. */
 export async function isUltragoalRunHeld(cwd: string, sessionId: string): Promise<boolean> {
-	return (await readAuthenticatedHumanMarker(cwd, sessionId)).state !== "absent";
+	return (await readAuthenticatedHumanMarker(cwd, sessionId)).state === "trusted";
 }
 
 export async function inlineGoalCancellationEvidenceExists(
@@ -358,7 +350,7 @@ export async function inlineGoalCancellationEvidenceExists(
 	goalId: string,
 ): Promise<boolean> {
 	const file = inlineGoalCancellationPath(cwd, sessionId, goalId);
-	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)).state !== "absent";
+	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)).state === "trusted";
 }
 
 export async function cancellationEvidenceExists(file: string): Promise<boolean> {

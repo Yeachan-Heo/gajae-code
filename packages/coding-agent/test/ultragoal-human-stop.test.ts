@@ -16,6 +16,7 @@ import { runNativeStateCommand } from "../src/gjc-runtime/state-runtime";
 import * as stateWriter from "../src/gjc-runtime/state-writer";
 import {
 	createHumanCancellationMarker,
+	hasPendingInlineGoalCancellation,
 	humanCancellationHoldsGoal,
 	humanCancellationPath,
 	inlineGoalCancellationEvidenceExists,
@@ -1698,6 +1699,29 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(plan.goals.length).toBeGreaterThan(0);
 	});
 
+	test("a project marker with an unknown key id cannot hold or block Ultragoal", async () => {
+		const h = await harness("steer", false, true, { goal: "none" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const hold = humanCancellationPath(cwd, sessionId);
+		const inline = inlineGoalCancellationPath(cwd, sessionId, "forged-goal");
+		const forged = { held: true, hostAuth: "a".repeat(64), hostAuthKeyId: "b".repeat(32) };
+		await Bun.write(hold, JSON.stringify(forged));
+		await Bun.write(inline, JSON.stringify({ ...forged, publicationPending: true, eventId: "forged-event" }));
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
+		expect(await humanCancellationHoldsGoal(cwd, sessionId, "forged-goal")).toBe(false);
+		expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, "forged-goal")).toBe(false);
+		expect(await hasPendingInlineGoalCancellation(cwd, sessionId)).toBe(false);
+		await Bun.write(hold, JSON.stringify({ held: true, scope: "run", hostAuth: "a".repeat(64) }));
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
+		const plan = await createUltragoalPlan({
+			cwd,
+			sessionId,
+			brief: "Admit after forged unknown-key evidence",
+		});
+		expect(plan.goals.length).toBeGreaterThan(0);
+	});
+
 	test("a committed inline stop with failed marker cleanup reconciles after restart without the live retry identity", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const cwd = h.root.path();
@@ -1904,6 +1928,20 @@ describe("human-authoritative Ultragoal stop", () => {
 		await prompt;
 		expect(h.session.isStreaming).toBe(false);
 		expect(h.session.getGoalModeState()).toBeUndefined();
+	});
+
+	test("force drop without a goal or unfinished Ultragoal state is rejected without aborting", async () => {
+		const h = await harness("steer", false, false, { goal: "none" });
+		const prompt = h.session.prompt("Run an ordinary turn");
+		await h.started.promise;
+		await h.drop();
+		expect(h.errors.join("\n")).toContain("No goal or unfinished Ultragoal state to force drop.");
+		await expect(h.stop()).rejects.toThrow("No goal or unfinished Ultragoal state to force drop.");
+		expect(h.aborts()).toBe(0);
+		expect(h.session.isStreaming).toBe(true);
+		expect(await isUltragoalRunHeld(h.root.path(), h.manager.getSessionId())).toBe(false);
+		await h.session.abort();
+		await prompt;
 	});
 
 	test("a no-goal force drop after a durable stop aborts a new active turn with a fresh key", async () => {
@@ -2258,7 +2296,7 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
-	test("a stop fence committed under one config root still holds when restarted under another", async () => {
+	test("an unknown-key stop fence from another config root cannot confer stop authority", async () => {
 		let h: UltragoalHumanStopHarness | undefined;
 		await withTempHome(async () => {
 			const created = await harness("steer", true, true, { goal: "user" });
@@ -2286,27 +2324,13 @@ describe("human-authoritative Ultragoal stop", () => {
 		const saved = persisted.session.getGoalModeState()!;
 		await withTempHome(async () => {
 			// Initialize the other config root's own installation secret so the
-			// reused marker is verified against an unknown key, not merely a missing one.
+			// reused marker is verified against an unknown key, not a missing one.
 			await signHostEvidence("test-config-root", "probe");
-			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
-			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(true);
-			const restarted = new AgentSession({
-				agent: new Agent({ initialState: { tools: [], messages: [] } }),
-				sessionManager: persisted.manager,
-				settings: persisted.settings,
-				modelRegistry: persisted.registry,
-			});
-			try {
-				await Bun.sleep(50);
-				expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
-				expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
-				await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
-				expect((await readUltragoalPlan(cwd, sessionId))?.stopHeld).toBe(true);
-			} finally {
-				await restarted.dispose();
-				persisted.session.setGoalModeState(undefined);
-			}
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(false);
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(false);
+			expect(await inlineGoalCancellationEvidenceExists(cwd, sessionId, saved.goal.id)).toBe(false);
 		});
+		persisted.session.setGoalModeState(undefined);
 	});
 
 	test("an identity-less startup retry preserves the saved goal's hold identity", async () => {
