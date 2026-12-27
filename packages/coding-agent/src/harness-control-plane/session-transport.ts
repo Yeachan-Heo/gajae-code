@@ -55,28 +55,29 @@ export async function singleFlightAccept(
 	transport: HarnessSessionTransport,
 	prompt: string,
 	timeoutMs: number,
-	beforeDispatch?: () => void,
+	beforeDispatch?: () => Promise<void>,
 	onAcknowledged?: (commandId: string, preSubmitCursor: number) => Promise<void>,
 ): Promise<AcceptanceResult> {
 	const busy = accepting.has(transport);
 	if (!busy) accepting.add(transport);
 	try {
 		const pre = await transport.getState();
-		const preSubmitCursor = transport.eventCursor();
 		if (busy || pre.isStreaming || pre.steeringQueueDepth > 0 || pre.followupQueueDepth > 0) {
 			return {
 				accepted: false,
 				reason: "pre-state-not-idle",
 				commandId: null,
-				preSubmitCursor,
+				preSubmitCursor: transport.eventCursor(),
 				agentStartCursor: null,
 				preSubmitState: pre,
 			};
 		}
-		// Recheck after the asynchronous idle snapshot, without yielding before send.
-		beforeDispatch?.();
+		// The owner must commit its uncertainty marker before the SDK can have an effect.
+		// Frames arriving during that write cannot belong to this request.
+		if (beforeDispatch) await beforeDispatch();
+		const preSubmitCursor = transport.eventCursor();
 		const { commandId, ack } = await transport.sendPrompt(prompt);
-		if (ack !== true || !commandId) {
+		if (ack === false) {
 			return {
 				accepted: false,
 				reason: "no-ack",
@@ -86,6 +87,7 @@ export async function singleFlightAccept(
 				preSubmitState: pre,
 			};
 		}
+		if (ack !== true || typeof commandId !== "string" || !commandId.trim()) throw new Error("invalid-prompt-ack");
 		// The SDK owns this command even when provider preflight never starts a turn.
 		if (onAcknowledged) await onAcknowledged(commandId, preSubmitCursor);
 		const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs, commandId);

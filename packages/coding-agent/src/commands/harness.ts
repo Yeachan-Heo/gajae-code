@@ -287,6 +287,7 @@ function pushUnique(out: string[], value: unknown): void {
 }
 
 function isCurrentCompletion(state: SessionState, event: EventEnvelope): boolean {
+	if (state.promptDispatchPending) return false;
 	const terminal = state.lifecycle === "finalizing" || state.lifecycle === "completed";
 	if (!state.promptCommandId)
 		return (
@@ -508,7 +509,8 @@ async function buildOwnerExitEvidence(root: string, state: SessionState): Promis
 	// Missing acceptance events in a legacy observing record do not prove a startup death.
 	const beforePrompt =
 		state.lifecycle === "started" || state.promptCommandId === null || state.blockers.includes(OWNER_STARTUP_BLOCKER);
-	const startupBlocker = beforePrompt && terminal && ownerStarted && !promptAcceptedSeen && !completedSeen;
+	const startupBlocker =
+		beforePrompt && !state.promptDispatchPending && terminal && ownerStarted && !promptAcceptedSeen && !completedSeen;
 	if (startupBlocker) reason = "owner-died-before-first-prompt";
 	if (currentWatchdogReason) reason = currentWatchdogReason;
 	return {
@@ -578,8 +580,6 @@ async function reconcileLifecycle(
 	startupBlocked = false,
 	ownerLossEstablished = true,
 ): Promise<SessionState> {
-	// Preserve pre-prompt evidence before changing a legacy started record to blocked.
-	if (startupBlocked && state.lifecycle === "started") state.promptCommandId ??= null;
 	return reconcileOwnerLifecycle({
 		state,
 		observation,
@@ -902,11 +902,10 @@ export default class Harness extends Command {
 			else process.env[SPAWN_PROVENANCE_ENV] = previousSpawnProvenance;
 		}
 		const owner = new RuntimeOwner({ root, sessionId, transport });
-		const info = await owner.start(
-			input.restore === true
-				? { tmuxSessionName: input.tmux === true ? deterministicHarnessTmuxSessionName(sessionId) : null }
-				: undefined,
-		);
+		const info = await owner.start({
+			restore: input.restore === true,
+			tmuxSessionName: input.tmux === true ? deterministicHarnessTmuxSessionName(sessionId) : null,
+		});
 		writeJson({ ok: true, owner: info });
 		// Publish watchdog evidence only after verified child and endpoint teardown so
 		// callers can treat the generation marker as proof of quiescence.
@@ -922,7 +921,7 @@ export default class Harness extends Command {
 	#buildOwnerCommand(sessionId: string, restore: boolean, tmux: boolean): string[] {
 		const argv1 = process.argv[1];
 		const command = [process.execPath, ...(argv1 ? [argv1] : []), "harness", "__owner", "--session", sessionId];
-		if (restore) command.push("--input", JSON.stringify({ restore, tmux }));
+		command.push("--input", JSON.stringify({ restore, tmux }));
 		return command;
 	}
 
@@ -1405,7 +1404,7 @@ export default class Harness extends Command {
 			startedAt,
 			updatedAt: startedAt,
 		};
-		const state: SessionState = {
+		let state: SessionState = {
 			schemaVersion: SESSION_SCHEMA_VERSION,
 			sessionId,
 			lifecycle: "started",
@@ -1438,21 +1437,9 @@ export default class Harness extends Command {
 				tmuxSessionName: ownerSpawn.tmuxSessionName,
 				viewOnly: true,
 			};
-			if (ownerLive) {
-				const resolved = await resolveOwner(root, sessionId);
-				handle.processHandle = {
-					kind: "runtime-owner",
-					ownerId: resolved.lease?.ownerId ?? null,
-					pid: resolved.lease?.pid ?? null,
-				};
-				handle.ownerHandle = {
-					leasePath,
-					endpoint: resolved.socketPath,
-					heartbeatAt: resolved.lease?.heartbeatAt ?? null,
-				};
-				state.handle = handle;
-				await writeSessionState(root, state);
-			}
+			// The owner has already published its handles before listening. Never
+			// overwrite a concurrent admission with the launcher's initial snapshot.
+			if (ownerLive) state = await loadState(root, sessionId);
 		}
 		// A live endpoint never proves a failed tmux launch safe: preserve the isolation/provenance blocker.
 		if (ownerBlockerReason) {
@@ -1473,7 +1460,7 @@ export default class Harness extends Command {
 				state,
 				ownerLive,
 				{
-					handle,
+					handle: state.handle,
 					ownerRuntime,
 					preflight,
 					...(ownerSocketKey ? { tmuxOwnerSocketKey: ownerSocketKey } : {}),

@@ -41,6 +41,7 @@ let cliEnv: HarnessCliBrokerFixture;
 let sdkServer: ReturnType<typeof Bun.serve>;
 let disableSdkHost = false;
 let completeBeforeAck = false;
+let holdAck: (() => void) | undefined;
 let replayEvents: Record<string, unknown>[] = [];
 let controlRequests = 0;
 let completeTurn: (() => void) | undefined;
@@ -97,6 +98,7 @@ async function startSdkFixture(): Promise<void> {
 						emit("agent_start");
 						emit("tool_execution_start");
 						emit("agent_end");
+						if (holdAck) return holdAck();
 					}
 					ws.send(
 						JSON.stringify({
@@ -454,10 +456,82 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 		},
 		60_000,
 	);
+	async function expectUnknownPromptAfterRecovery(expectedRequests = 0) {
+		const recovered = await runHarness(["recover", "--session", SID]);
+		expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
+		for (const verb of ["submit", "validate", "finalize", "recover"]) {
+			expect(recovered.json?.nextAllowedActions).toContainEqual({
+				verb,
+				available: false,
+				reason: "prompt-identity-unknown",
+			});
+		}
+		const attempt = await runHarness([
+			"operate",
+			"--session",
+			SID,
+			"--input",
+			JSON.stringify({ goal: "again", maxIterations: 0 }),
+		]);
+		expect(attempt.code).toBe(1);
+		expect(attempt.json?.evidence).toMatchObject({ reason: "prompt-identity-unknown" });
+		const submit = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "again" })]);
+		expect(submit.json?.evidence).toMatchObject({
+			accepted: false,
+			submitted: false,
+			reason: "prompt-identity-unknown",
+		});
+		expect(controlRequests).toBe(expectedRequests);
+	}
+
+	for (const retained of [true, false]) {
+		it(`does not repeat a control effect after owner death before ACK (retained: ${retained})`, async () => {
+			gitInit(workspace);
+			const started = await runHarness([
+				"start",
+				"--input",
+				JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
+			]);
+			expect(started.code).toBe(0);
+			const child = Bun.spawn(["bun", cliEntry, "harness", "__owner", "--session", SID], {
+				cwd: workspace,
+				env: { ...cliEnv.env, GJC_HARNESS_STATE_ROOT: root },
+				stdout: "pipe",
+				stderr: "inherit",
+			});
+			const executed = Promise.withResolvers<void>();
+			const timer = setTimeout(() => executed.reject(new Error("SDK control did not arrive")), 15_000);
+			let attempt: Promise<unknown> | undefined;
+			try {
+				const ready = child.stdout.getReader().read();
+				await Promise.race([ready, executed.promise]);
+				expect((await resolveOwner(root, SID)).lease?.pid).toBe(child.pid);
+				completeBeforeAck = true;
+				holdAck = executed.resolve;
+				attempt = runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "again" })]);
+				await executed.promise;
+				expect((await readSessionState(root, SID))?.promptDispatchPending).toBe(true);
+			} finally {
+				clearTimeout(timer);
+				holdAck = undefined;
+				if (child.exitCode === null) child.kill("SIGKILL");
+				await child.exited;
+				await attempt;
+			}
+			if (retained)
+				replayEvents = [
+					{ type: "event", payload: { type: "agent_end", sessionId: SID, commandId: "fixture-command" } },
+				];
+			await expectUnknownPromptAfterRecovery(1);
+			expect((await readEvents(root, SID, 0)).some(event => event.kind === "rpc_agent_completed")).toBe(false);
+		}, 60_000);
+	}
+
 	it.each([
-		false,
-		true,
-	])("restores submit after observing an owner death before the first prompt (legacy: %s)", async legacy => {
+		"explicit idle after observe",
+		"legacy after observe",
+		"legacy direct",
+	])("recovers a dead started owner: %s", async scenario => {
 		gitInit(workspace);
 		const started = await runHarness([
 			"start",
@@ -465,9 +539,12 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			JSON.stringify({ harness: "gajae-code", workspace, sessionId: SID }),
 		]);
 		expect(started.code).toBe(0);
+		const state = await readSessionState(root, SID);
+		if (!state) throw new Error("Missing started session");
+		expect(state.promptCommandId).toBeNull();
+		const legacy = scenario !== "explicit idle after observe";
 		if (legacy) {
-			const state = await readSessionState(root, SID);
-			if (!state) throw new Error("Missing started session");
+			// Legacy owners could dispatch before recording acceptance.
 			delete state.promptCommandId;
 			await writeSessionState(root, state);
 		}
@@ -489,8 +566,13 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 			nextAllowedActions: [],
 			writer: { ownerId: lease.ownerId, leaseEpoch: lease.leaseEpoch },
 		});
-		await runHarness(["observe", "--session", SID]);
-		expect((await readSessionState(root, SID))?.blockers).toContain("owner-died-before-first-prompt");
+		if (scenario !== "legacy direct") {
+			await runHarness(["observe", "--session", SID]);
+			const observed = await readSessionState(root, SID);
+			expect(observed?.lifecycle).toBe("blocked");
+			if (!legacy) expect(observed?.blockers).toContain("owner-died-before-first-prompt");
+		}
+		if (legacy) return expectUnknownPromptAfterRecovery();
 		const recovered = await runHarness(["recover", "--session", SID]);
 		expect(recovered.code).toBe(0);
 		expect(recovered.json?.state).toMatchObject({ lifecycle: "observing", blockers: [] });
@@ -535,31 +617,7 @@ describe("gjc harness start --detach (detached owner lifecycle, B1)", () => {
 				writer: { ownerId: lease.ownerId, leaseEpoch: lease.leaseEpoch },
 			});
 			if (!legacyBlock) await runHarness(["observe", "--session", SID]);
-			const recovered = await runHarness(["recover", "--session", SID]);
-			expect(recovered.json?.evidence).toMatchObject({ restoredOwner: true });
-			for (const verb of ["submit", "validate", "finalize", "recover"]) {
-				expect(recovered.json?.nextAllowedActions).toContainEqual({
-					verb,
-					available: false,
-					reason: "prompt-identity-unknown",
-				});
-			}
-			const attempt = await runHarness([
-				"operate",
-				"--session",
-				SID,
-				"--input",
-				JSON.stringify({ goal: "again", maxIterations: 0 }),
-			]);
-			expect(attempt.code).toBe(1);
-			expect(attempt.json?.evidence).toMatchObject({ reason: "prompt-identity-unknown" });
-			const submit = await runHarness(["submit", "--session", SID, "--input", JSON.stringify({ prompt: "again" })]);
-			expect(submit.json?.evidence).toMatchObject({
-				accepted: false,
-				submitted: false,
-				reason: "prompt-identity-unknown",
-			});
-			expect(controlRequests).toBe(0);
+			await expectUnknownPromptAfterRecovery();
 		}, 60_000);
 	}
 

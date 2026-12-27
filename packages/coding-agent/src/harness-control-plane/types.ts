@@ -170,7 +170,9 @@ export interface SessionState {
 	lifecycle: HarnessLifecycle;
 	harness: Harness;
 	handle: SessionHandle;
-	/** Only this acknowledged command may conclude the submitted turn. */
+	/** Persisted before dispatch; until a definite response arrives the effect is unknown. */
+	promptDispatchPending?: true;
+	/** Only this acknowledged command may conclude the submitted turn. Null denotes known idle. */
 	promptCommandId?: string | null;
 	/** The SDK owns the command, but no matching start or terminal has been observed. */
 	promptStartPending?: true;

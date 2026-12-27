@@ -6,7 +6,12 @@ import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { createSdkSessionTransport, ownedHarnessSessionForTest } from "../../src/harness-control-plane/sdk-transport";
 import { singleFlightAccept } from "../../src/harness-control-plane/session-transport";
-import { readEvents, readSessionState, writeSessionState } from "../../src/harness-control-plane/storage";
+import {
+	readEvents,
+	readReceiptIndex,
+	readSessionState,
+	writeSessionState,
+} from "../../src/harness-control-plane/storage";
 import { SESSION_SCHEMA_VERSION, type SessionHandle } from "../../src/harness-control-plane/types";
 import type { SdkClient } from "../../src/sdk/client";
 
@@ -217,6 +222,137 @@ describe("SDK harness prompt acceptance", () => {
 				expect((await readEvents(root, sessionId, 0)).filter(e => e.kind === "rpc_agent_completed")).toHaveLength(
 					legacy ? 0 : 1,
 				);
+			} finally {
+				try {
+					await owner?.stop();
+				} finally {
+					await rm(root, { recursive: true, force: true });
+				}
+			}
+		});
+	}
+
+	for (const scenario of ["matching", "empty", "foreign", "failed"]) {
+		it(`restores finalizing without its durable completion event: ${scenario} replay`, async () => {
+			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const sessionId = "session";
+			const commandId = "previous";
+			const completionEventId = "missing-end";
+			const input = { goal: "finish", prompt: "finish", maxIterations: 0 };
+			let owner: RuntimeOwner | undefined;
+			let sends = 0;
+			let emit!: (frame: Record<string, unknown>) => void;
+			const startOwner = async () => {
+				const sdk = await transport({
+					...client,
+					onFrame: listener => {
+						emit = listener;
+					},
+					control: async () => {
+						sends++;
+						return responses.control;
+					},
+				});
+				owner = new RuntimeOwner({
+					root,
+					sessionId,
+					transport: sdk,
+					acceptanceTimeoutMs: 5,
+					validationCommands: [{ name: "test", command: "fixture-test" }],
+					finalizeChecks: {
+						runValidation: async spec => ({ exactCommand: spec.command, cwd: ".", exitStatus: 0, pass: true }),
+						resolveCommit: async () => "abc123",
+						commitOnBranch: async () => true,
+						prOrIssue: async () => ({ prUrl: "https://example.invalid/pr/1", issueArtifact: null }),
+					},
+				});
+				return (await owner.start()).socketPath;
+			};
+			const ends = async () =>
+				(await readEvents(root, sessionId, 0)).filter(
+					event => event.kind === "rpc_agent_completed" || event.kind === "rpc_agent_failed",
+				);
+			try {
+				const now = new Date().toISOString();
+				await writeSessionState(root, {
+					schemaVersion: SESSION_SCHEMA_VERSION,
+					sessionId,
+					lifecycle: "finalizing",
+					promptCommandId: commandId,
+					completionEventId,
+					harness: "gajae-code",
+					handle: { sessionId, harness: "gajae-code", workspace: root, branch: "feat/test" } as SessionHandle,
+					retries: {},
+					blockers: [],
+					createdAt: now,
+					updatedAt: now,
+				});
+				const end = {
+					type: "event",
+					payload: {
+						type: "agent_end",
+						sessionId,
+						commandId,
+						...(scenario === "failed" ? { outcome: { kind: "failed" } } : {}),
+					},
+				};
+				const foreign = { type: "event", payload: { type: "agent_end", sessionId, commandId: "other" } };
+				const events = scenario === "empty" ? [] : scenario === "foreign" ? [foreign] : [end, end];
+				responses = validResponses();
+				responses.replay = {
+					type: "event_replay_result",
+					id: "r",
+					ok: true,
+					generation: 0,
+					lastSeq: events.length,
+					events,
+				};
+				let socketPath = await startOwner();
+				if (scenario === "empty" || scenario === "foreign") {
+					for (const verb of ["submit", "operate"]) {
+						expect(await callEndpoint(socketPath, { verb, input })).toMatchObject({
+							ok: false,
+							evidence: { reason: "prompt-terminal-pending" },
+						});
+					}
+					expect(sends).toBe(0);
+					expect(await ends()).toHaveLength(0);
+					expect(await readReceiptIndex(root, sessionId, "completion")).toHaveLength(0);
+					emit(end);
+					await callEndpoint(socketPath, { verb: "observe", input: {} });
+				}
+				if (scenario === "failed") {
+					expect(await callEndpoint(socketPath, { verb: "operate", input })).toMatchObject({
+						ok: false,
+						evidence: { reason: "prompt-terminal-failed" },
+					});
+					expect((await readSessionState(root, sessionId))?.lifecycle).toBe("blocked");
+					const failures = await ends();
+					expect(failures).toHaveLength(1);
+					expect(failures[0]).toMatchObject({ kind: "rpc_agent_failed", evidence: { commandId } });
+					expect(await readReceiptIndex(root, sessionId, "completion")).toHaveLength(0);
+					expect(sends).toBe(0);
+					return;
+				}
+				const repaired = await ends();
+				expect(repaired).toHaveLength(1);
+				expect(repaired[0]).toMatchObject({
+					kind: "rpc_agent_completed",
+					eventId: completionEventId,
+					evidence: { commandId },
+				});
+				if (scenario === "matching") {
+					await owner?.stop();
+					socketPath = await startOwner();
+				}
+				expect(await callEndpoint(socketPath, { verb: "operate", input })).toMatchObject({
+					ok: true,
+					evidence: { operate: { completed: true } },
+				});
+				expect((await readSessionState(root, sessionId))?.lifecycle).toBe("completed");
+				expect(await readReceiptIndex(root, sessionId, "completion")).toHaveLength(1);
+				expect(await ends()).toEqual(repaired);
+				expect(sends).toBe(0);
 			} finally {
 				try {
 					await owner?.stop();

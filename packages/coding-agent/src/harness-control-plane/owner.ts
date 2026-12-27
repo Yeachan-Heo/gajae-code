@@ -92,7 +92,6 @@ function reconcileLiveOwnerState(state: SessionState): { state: SessionState; re
 	return {
 		state: {
 			...state,
-			...(lifecycle !== state.lifecycle ? { promptCommandId: state.promptCommandId ?? null } : {}),
 			lifecycle,
 			blockers,
 			updatedAt: new Date().toISOString(),
@@ -158,6 +157,7 @@ const MAX_RETAINED_CLEANUP_FAILURES = 32;
 const FAILED_PROMPT = "prompt-terminal-failed";
 
 function missingPromptIdentity(state: SessionState, events: EventEnvelope[]): boolean {
+	if (state.promptDispatchPending) return true;
 	if (state.promptCommandId || isTerminal(state.lifecycle)) return false;
 	if (state.lifecycle === "submitted" || state.promptStartPending || state.completionEventId) return true;
 	// Legacy review-only sessions can finalize an already finished review without dispatch.
@@ -166,12 +166,13 @@ function missingPromptIdentity(state: SessionState, events: EventEnvelope[]): bo
 	// acceptance event outweighs it, but a missing event does not prove idle.
 	if (events.some(event => event.kind === "prompt_accepted" || event.evidence?.signal === "prompt-accepted"))
 		return true;
-	if (state.promptCommandId === null || state.lifecycle === "started" || state.lifecycle === "new") return false;
-	return state.lifecycle !== "blocked" || !state.blockers.some(isStartupLivenessBlocker);
+	// Legacy owners could reach SDK dispatch while the record still said started.
+	return state.promptCommandId !== null && state.lifecycle !== "new";
 }
 
 function pendingCommand(state: SessionState): string | undefined {
-	if (state.completionEventId || state.blockers.includes(FAILED_PROMPT)) return undefined;
+	if (state.promptDispatchPending || state.completionEventId || state.blockers.includes(FAILED_PROMPT))
+		return undefined;
 	if (isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return undefined;
 	return state.promptCommandId ?? undefined;
 }
@@ -228,6 +229,7 @@ export class RuntimeOwner {
 	#lifecycleMutation: Promise<void> = Promise.resolve();
 	#activeRetirementSensitiveWork = new Set<Promise<void>>();
 	#promptOperationActive = false;
+	#missingCompletion?: { commandId: string; eventId: string };
 	#recoveryFence?: "prompt-identity-unknown" | "prompt-replay-gap" | "prompt-terminal-pending";
 	#activeValidationWork = new Set<{
 		controller: AbortController;
@@ -269,9 +271,9 @@ export class RuntimeOwner {
 		);
 	}
 
-	async start(restore?: { tmuxSessionName: string | null }): Promise<OwnerStartInfo> {
+	async start(launch?: { restore: boolean; tmuxSessionName: string | null }): Promise<OwnerStartInfo> {
 		try {
-			return await this.#startOnce(restore);
+			return await this.#startOnce(launch);
 		} catch (startError) {
 			try {
 				await this.stop();
@@ -291,11 +293,9 @@ export class RuntimeOwner {
 		}
 	}
 
-	async #startOnce(restore?: { tmuxSessionName: string | null }): Promise<OwnerStartInfo> {
+	async #startOnce(launch?: { restore: boolean; tmuxSessionName: string | null }): Promise<OwnerStartInfo> {
 		const { root, sessionId } = this.#opts;
 		const eventsPath = sessionPaths(root, sessionId).events;
-		const existing = await readEvents(root, sessionId, 0);
-		this.#cursor = existing.reduce((max, e) => Math.max(max, e.cursor), 0);
 		const { lease } = await acquireLease(root, sessionId, {
 			ownerId: this.ownerId,
 			pid: process.pid,
@@ -333,30 +333,41 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
-		// Only the new lease holder may publish recovery. Do it before subscribing
-		// or accepting requests so the launcher cannot overwrite replay results.
-		if (restore) {
+		// Only the lease holder publishes handles, before exposing the endpoint.
+		if (launch) {
 			const state = await this.#loadState();
 			state.handle.processHandle = { kind: "runtime-owner", ownerId: this.ownerId, pid: lease.pid };
 			state.handle.ownerHandle.endpoint = this.#socketPath;
 			state.handle.ownerHandle.heartbeatAt = lease.heartbeatAt;
-			state.handle.viewportHandle.tmuxSessionName = restore.tmuxSessionName;
-			// Old observers inferred OWNER_STARTUP_BLOCKER even after an accepted
-			// prompt. Only an actual started state proves this owner was pre-prompt.
-			if (state.lifecycle === "started") state.promptCommandId ??= null;
-			state.blockers = state.blockers.filter(
-				blocker => !isOwnerLivenessBlocker(blocker) && blocker !== OWNER_STARTUP_BLOCKER,
-			);
-			if (state.lifecycle === "started" || (state.lifecycle === "blocked" && !state.blockers.length))
-				state.lifecycle = state.promptStartPending ? "submitted" : "observing";
+			state.handle.viewportHandle.tmuxSessionName = launch.tmuxSessionName;
+			if (launch.restore) {
+				state.blockers = state.blockers.filter(
+					blocker => !isOwnerLivenessBlocker(blocker) && blocker !== OWNER_STARTUP_BLOCKER,
+				);
+				if (state.lifecycle === "started" || (state.lifecycle === "blocked" && !state.blockers.length))
+					state.lifecycle = state.promptStartPending ? "submitted" : "observing";
+			}
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await this.#framePersistence.writeSessionState(root, state);
 		}
+		// Inspect the log only after acquiring the lease: the previous writer may
+		// have appended its terminal between the state rename and our takeover.
+		const existing = await readEvents(root, sessionId, 0);
+		this.#cursor = existing.reduce((max, e) => Math.max(max, e.cursor), 0);
 		const previous = await readSessionState(root, sessionId);
-		const resumeCommand = previous ? pendingCommand(previous) : undefined;
+		if (
+			previous?.lifecycle === "finalizing" &&
+			previous.promptCommandId &&
+			previous.completionEventId &&
+			!previous.promptDispatchPending &&
+			!existing.some(event => event.eventId === previous.completionEventId)
+		) {
+			this.#missingCompletion = { commandId: previous.promptCommandId, eventId: previous.completionEventId };
+		}
+		const resumeCommand = this.#missingCompletion?.commandId ?? (previous ? pendingCommand(previous) : undefined);
 		const replay = this.#opts.transport.initialReplay;
 		if (previous && missingPromptIdentity(previous, existing)) this.#recoveryFence = "prompt-identity-unknown";
-		else if (resumeCommand && replay)
+		else if (resumeCommand && (replay || this.#missingCompletion))
 			this.#recoveryFence = replay === "gap" ? "prompt-replay-gap" : "prompt-terminal-pending";
 		if (this.#opts.transport.onEventFrame) {
 			this.#unsubscribeFrames = this.#opts.transport.onEventFrame(frame => this.#handleFrame(frame), resumeCommand);
@@ -458,13 +469,28 @@ export class RuntimeOwner {
 				transport,
 				prompt,
 				timeout,
-				() => {
+				async () => {
 					if (promptCommandId && ends.has(promptCommandId)) throw new Error("lifecycle-not-idle:finalizing");
 					// An idle snapshot can precede delivery of the prior end. Never open a
 					// successor ACK window until the persisted command has settled.
 					if (pendingCommand(prior)) throw new Error("prompt-terminal-pending");
 					if (this.#framePumpFailure !== null)
 						throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
+					await this.#withLifecycleMutation(async () => {
+						const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+						if (
+							!state ||
+							state.promptDispatchPending ||
+							pendingCommand(state) ||
+							state.blockers.includes(FAILED_PROMPT) ||
+							isTerminal(state.lifecycle) ||
+							state.lifecycle === "finalizing"
+						)
+							throw new Error("prompt-dispatch-unavailable");
+						state.promptDispatchPending = true;
+						await this.#framePersistence.writeSessionState(this.#opts.root, state);
+						this.#recoveryFence = "prompt-identity-unknown";
+					});
 				},
 				async (commandId, cursor) => {
 					// From this point the frame pump knows the command. Never defer
@@ -476,6 +502,7 @@ export class RuntimeOwner {
 							this.#withLifecycleMutation(async () => {
 								const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 								if (!state || isTerminal(state.lifecycle)) return;
+								delete state.promptDispatchPending;
 								state.promptCommandId = commandId;
 								state.promptDigest = createHash("sha256").update(prompt).digest("hex");
 								state.promptStartPending = true;
@@ -483,6 +510,7 @@ export class RuntimeOwner {
 								delete state.completionEventId;
 								state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 								await this.#framePersistence.writeSessionState(this.#opts.root, state);
+								this.#recoveryFence = undefined;
 							}),
 						"admission",
 					);
@@ -501,6 +529,11 @@ export class RuntimeOwner {
 				const commandId = await this.#withLifecycleMutation(async () => {
 					const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 					if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return;
+					if (result?.reason === "no-ack" && state.promptDispatchPending) {
+						delete state.promptDispatchPending;
+						await this.#framePersistence.writeSessionState(this.#opts.root, state);
+						this.#recoveryFence = undefined;
+					}
 					if (result?.accepted && state.promptCommandId === result.commandId) {
 						delete state.promptStartPending;
 						if (state.lifecycle === "submitted") state.lifecycle = "observing";
@@ -516,11 +549,27 @@ export class RuntimeOwner {
 	}
 
 	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: unknown, failed: boolean): Promise<void> {
-		const eventId = randomUUID();
+		let eventId: string = randomUUID();
 		if (mapped.kind === "rpc_agent_completed") {
 			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-				if (!state || typeof commandId !== "string" || pendingCommand(state) !== commandId) return false;
+				if (!state || typeof commandId !== "string") return false;
+				const missing = this.#missingCompletion;
+				if (
+					missing &&
+					missing.commandId === commandId &&
+					state.lifecycle === "finalizing" &&
+					state.promptCommandId === commandId &&
+					state.completionEventId === missing.eventId
+				) {
+					// Replay repairs only the reserved event, never a different command or a duplicate.
+					this.#missingCompletion = undefined;
+					if (!failed) {
+						eventId = missing.eventId;
+						return true;
+					}
+					delete state.completionEventId;
+				} else if (pendingCommand(state) !== commandId) return false;
 				delete state.promptStartPending;
 				if (failed) {
 					state.lifecycle = "blocked";
@@ -734,7 +783,11 @@ export class RuntimeOwner {
 				return { state, persisted: false };
 			}
 			if (state.lifecycle === "completed") return { state, persisted: lifecycle === "completed" };
-			if (state.blockers.includes(FAILED_PROMPT) || (state.promptStartPending && lifecycle !== "submitted"))
+			if (
+				state.promptDispatchPending ||
+				state.blockers.includes(FAILED_PROMPT) ||
+				(state.promptStartPending && lifecycle !== "submitted")
+			)
 				return { state, persisted: false };
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
@@ -763,6 +816,7 @@ export class RuntimeOwner {
 				signal.aborted ||
 				this.#retiring ||
 				this.#stopPromise ||
+				state.promptDispatchPending ||
 				state.promptStartPending ||
 				state.blockers.includes(FAILED_PROMPT) ||
 				state.lifecycle === "retired" ||
@@ -1006,7 +1060,7 @@ export class RuntimeOwner {
 
 	async #recover(): Promise<PrimitiveResponse> {
 		const obs = await this.#observeGit();
-		const state = await this.#loadState();
+		let state = await this.#loadState();
 		const recoveringPriorVanish = state.blockers.some(isOwnerVanishedBlocker);
 		const recoveryObservation: Observation = recoveringPriorVanish
 			? { ...obs, ownerLive: false, risk: obs.gitDelta === "dirty" ? "vanished-dirty" : obs.risk }
@@ -1045,10 +1099,21 @@ export class RuntimeOwner {
 			vanishReceiptId = receipt.receiptId;
 		}
 		if (vanishReceiptId) {
-			state.blockers = state.blockers.filter(blocker => !isOwnerVanishedBlocker(blocker));
-			state.lifecycle = state.blockers.length === 0 ? "observing" : state.lifecycle;
-			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
-			await writeSessionState(this.#opts.root, state);
+			state = await this.#withLifecycleMutation(async () => {
+				const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+				if (!current) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+				if (
+					current.lifecycle !== "blocked" ||
+					current.promptDispatchPending ||
+					!current.blockers.some(isOwnerVanishedBlocker)
+				)
+					return current;
+				current.blockers = current.blockers.filter(blocker => !isOwnerVanishedBlocker(blocker));
+				if (!current.blockers.length) current.lifecycle = current.promptStartPending ? "submitted" : "observing";
+				current.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+				await writeSessionState(this.#opts.root, current);
+				return current;
+			});
 		}
 		await this.#emit(decision.severity, "recover_classified", { classification: decision.classification });
 		return this.#response(state, { decision, observation: recoveryObservation, vanishReceiptId });

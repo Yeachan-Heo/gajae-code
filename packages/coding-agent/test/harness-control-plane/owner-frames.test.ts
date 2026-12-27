@@ -263,6 +263,7 @@ describe("owner frame -> observability", () => {
 			transport,
 			framePersistence: {
 				writeSessionState: async (dir, state) => {
+					if (state.lifecycle !== "finalizing") return writeSessionState(dir, state);
 					writing.resolve();
 					await release.promise;
 					await writeSessionState(dir, state);
@@ -788,6 +789,69 @@ describe("owner frame -> observability", () => {
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});
 
+	for (const initialVerb of ["submit", "operate"]) {
+		it(`fences both owners when ${initialVerb} loses the SDK response after dispatch`, async () => {
+			const transport = new FrameTransport();
+			let sends = 0;
+			transport.sendPrompt = async () => {
+				expect((await readSessionState(root, SID))?.promptDispatchPending).toBe(true);
+				sends++;
+				throw new Error("missing SDK response");
+			};
+			owner = finishingOwner(transport);
+			const first = await owner.start();
+			const input = { goal: "finish", prompt: "finish", maxIterations: 1 };
+			expect(await callEndpoint(first.socketPath, { verb: initialVerb, input })).toMatchObject({ ok: false });
+			expect(sends).toBe(1);
+
+			async function assertFenced(socketPath: string) {
+				const reason = "prompt-identity-unknown";
+				expect(await callEndpoint(socketPath, { verb: "observe", input: {} })).toMatchObject({
+					evidence: { observation: { readyForSubmit: false, submitUnavailableReason: reason } },
+				});
+				for (const verb of ["submit", "operate", "validate", "finalize"]) {
+					const result = await callEndpoint(socketPath, { verb, input });
+					expect(result).toMatchObject({ ok: false, evidence: { reason } });
+				}
+				expect((await readSessionState(root, SID))?.promptDispatchPending).toBe(true);
+			}
+
+			await assertFenced(first.socketPath);
+			expect(sends).toBe(1);
+			await owner.stop();
+			const restarted = new FrameTransport();
+			const retry = spyOn(restarted, "sendPrompt");
+			owner = finishingOwner(restarted);
+			await assertFenced((await owner.start()).socketPath);
+			expect(retry).not.toHaveBeenCalled();
+			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+		});
+	}
+
+	it("does not dispatch when the pre-dispatch marker cannot be persisted", async () => {
+		const transport = new FrameTransport();
+		const send = spyOn(transport, "sendPrompt");
+		const write = storage.writeSessionState;
+		let failedMarker = false;
+		const persist = spyOn(storage, "writeSessionState").mockImplementation(async (dir, state) => {
+			if (state.promptDispatchPending === true) {
+				failedMarker = true;
+				throw new Error("injected dispatch marker write failure");
+			}
+			await write(dir, state);
+		});
+		try {
+			owner = finishingOwner(transport);
+			const { socketPath } = await owner.start();
+			const result = await callEndpoint(socketPath, { verb: "submit", input: { prompt: "finish" } });
+			expect(failedMarker).toBe(true);
+			expect(send).not.toHaveBeenCalled();
+			expect(result).toMatchObject({ ok: false });
+		} finally {
+			persist.mockRestore();
+		}
+	});
+
 	it("does not reinject an ACKed operate when neither start nor end arrives", async () => {
 		const transport = new FrameTransport();
 		const send = spyOn(transport, "sendPrompt");
@@ -796,7 +860,9 @@ describe("owner frame -> observability", () => {
 		const input = { goal: "finish", maxIterations: 3 };
 		expect(await callEndpoint(info.socketPath, { verb: "operate", input })).toMatchObject({ ok: false });
 		expect(send).toHaveBeenCalledTimes(1);
-		expect((await readSessionState(root, SID))?.promptCommandId).toBe("c");
+		const acknowledged = await readSessionState(root, SID);
+		expect(acknowledged?.promptCommandId).toBe("c");
+		expect(acknowledged?.promptDispatchPending).not.toBe(true);
 		await owner.stop();
 		const restarted = new FrameTransport();
 		const retry = spyOn(restarted, "sendPrompt");
@@ -817,6 +883,7 @@ describe("owner frame -> observability", () => {
 		const info = await owner.start();
 		const submit = await callEndpoint(info.socketPath, { verb: "submit", input: { prompt: "finish" } });
 		expect(submit).toMatchObject({ ok: false, evidence: { accepted: false } });
+		expect((await readSessionState(root, SID))?.promptDispatchPending).not.toBe(true);
 		transport.emit({ type: "agent_end", commandId: "rejected" });
 		await callEndpoint(info.socketPath, { verb: "observe", input: {} });
 		expect((await readSessionState(root, SID))?.promptCommandId).toBeFalsy();
@@ -1030,16 +1097,21 @@ describe("owner frame -> observability", () => {
 			// An unrelated terminal on the replacement owner cannot repair the missing event.
 			restarted.emit({ type: "agent_end" });
 			restarted.emit({ type: "agent_end", commandId: "other" });
-			restarted.emit({ type: "agent_end", commandId: "c" });
 			for (const maxIterations of [0, 1]) {
 				const retry = await callEndpoint(next.socketPath, {
 					verb: "operate",
 					input: { goal: "quick", maxIterations },
 				});
-				expect(retry).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+				expect(retry).toMatchObject({ ok: false, evidence: { reason: "prompt-terminal-pending" } });
 			}
 			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 			expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
+			const reserved = (await readSessionState(root, SID))?.completionEventId;
+			if (!reserved) throw new Error("Missing reserved terminal ID");
+			restarted.emit({ type: "agent_end", commandId: "c" });
+			await callEndpoint(next.socketPath, { verb: "observe", input: {} });
+			const repaired = (await readEvents(root, SID, 0)).filter(event => event.kind === "rpc_agent_completed");
+			expect(repaired.map(event => event.eventId)).toEqual([reserved]);
 		});
 	}
 
