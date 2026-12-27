@@ -2331,6 +2331,7 @@ describe("SDK model-profile materialization recovery", () => {
 			"legacy-project",
 			"project-native-reenabled",
 			"global-during-project-lock",
+			"clear-overrides-during-project-lock",
 		] as const) {
 			it(`fails closed when enabledModels is narrowed during ${surface} recovery (${write} write)`, async () => {
 				const oldHead = model("old-head");
@@ -2341,7 +2342,11 @@ describe("SDK model-profile materialization recovery", () => {
 				const reenableNative = write === "project-native-reenabled";
 				const projectWrite = write === "project-only" || write === "legacy-project" || reenableNative;
 				const directWrite = write === "global-during-project-lock";
-				const rejection = directWrite ? /could not be validated|enabledModels policy/ : /enabledModels policy/;
+				const clearOverrides = write === "clear-overrides-during-project-lock";
+				const duringProjectLock = directWrite || clearOverrides;
+				const rejection = duringProjectLock
+					? /could not be validated|enabledModels policy/
+					: /enabledModels policy/;
 				const projectPath = path.join(
 					tempDir.path(),
 					".gjc",
@@ -2353,28 +2358,41 @@ describe("SDK model-profile materialization recovery", () => {
 						disabledProviders: reenableNative ? ["native"] : undefined,
 					};
 					await Bun.write(projectPath, JSON.stringify(policy));
+				} else if (clearOverrides) {
+					await Bun.write(projectPath, JSON.stringify({ enabledModels: oldChain }));
 				} else if (directWrite) {
 					await Bun.write(projectPath, "{}");
 				}
 				const { settings, configPath } = await loadDurableRecoverySettings();
 				try {
 					const target = await createInterruptedTarget({ settings, oldModel: oldHead, oldChain, newChain });
-					if (!projectWrite) settings.set("enabledModels", initialPolicy);
+					if (clearOverrides) {
+						expect(settings.get("enabledModels")).toEqual(oldChain);
+						settings.override("enabledModels", initialPolicy);
+						settings.override("disabledProviders", ["native"]);
+					} else if (!projectWrite) {
+						settings.set("enabledModels", initialPolicy);
+					}
 					await settings.flushOrThrow();
 					expect(settings.get("enabledModels")).toEqual(initialPolicy);
-					if (reenableNative) expect(settings.get("disabledProviders")).toContain("native");
+					if (reenableNative || clearOverrides) expect(settings.get("disabledProviders")).toContain("native");
 					const configBefore = await Bun.file(configPath).text();
 					const targetBefore = await Bun.file(target.file).text();
 					let raced = false;
-					let editedGlobal = false;
+					let projectLockReached = false;
 					const narrowEnabledModels = async (): Promise<void> => {
-						if (directWrite) {
+						if (duringProjectLock) {
 							const projectLock = durableConfigLockPath(projectPath);
 							FileLockTestHooks.afterParentMkdir = async candidate => {
-								if (candidate !== projectLock || editedGlobal) return;
+								if (candidate !== projectLock || projectLockReached) return;
+								projectLockReached = true;
+								if (clearOverrides) {
+									settings.clearOverride("disabledProviders");
+									settings.clearOverride("enabledModels");
+									return;
+								}
 								const global = YAML.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
 								fs.writeFileSync(configPath, YAML.stringify({ ...global, enabledModels: oldChain }, null, 2));
-								editedGlobal = true;
 							};
 							return;
 						}
@@ -2449,11 +2467,15 @@ describe("SDK model-profile materialization recovery", () => {
 					}
 					expect(raced).toBe(true);
 					expect(await Bun.file(target.file).text()).toBe(targetBefore);
-					if (projectWrite) {
+					if (duringProjectLock) expect(projectLockReached).toBe(true);
+					if (clearOverrides) {
+						expect(settings.get("enabledModels")).toEqual(oldChain);
+						expect(settings.get("disabledProviders")).not.toContain("native");
+					}
+					if (projectWrite || clearOverrides) {
 						expect(await Bun.file(configPath).text()).toBe(configBefore);
 						expect(await Bun.file(projectPath).json()).toEqual({ enabledModels: oldChain });
 					} else if (directWrite) {
-						expect(editedGlobal).toBe(true);
 						expect(YAML.parse(await Bun.file(configPath).text())).toMatchObject({ enabledModels: oldChain });
 					} else {
 						expect(await Bun.file(configPath).text()).toContain(selector(oldHead));

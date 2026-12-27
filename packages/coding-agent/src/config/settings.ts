@@ -1099,8 +1099,9 @@ export class Settings implements NotificationSettingsReader {
 		// Discover against the durable global layer, not a project which might have
 		// disabled its own provider. Never publish a partial reload to other consumers.
 		const view = new Settings({ cwd: this.#cwd, agentDir: this.#agentDir, inMemory: true });
+		const runtimeGeneration = this.#runtimeGeneration;
 		view.#global = snapshot as RawSettings;
-		view.#overrides = this.#overrides;
+		view.#overrides = structuredClone(this.#overrides);
 		view.#rebuildMerged();
 		if (!this.#projectSettings) return publish(snapshot, view.get("enabledModels"));
 
@@ -1122,6 +1123,9 @@ export class Settings implements NotificationSettingsReader {
 			const verifyProject = watch(projectPath);
 			const verifyLegacy = watch(path.join(dir, "settings.json"));
 			view.#project = await view.#loadProjectSettings(true);
+			// Provider discovery and model filtering must observe the same runtime overrides.
+			if (runtimeGeneration !== this.#runtimeGeneration)
+				throw new Error("Runtime settings changed during profile recovery");
 			view.#rebuildMerged();
 			verifyGlobal();
 			verifyProject();
