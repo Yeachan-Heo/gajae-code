@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
 import { Input, matchesKey, truncateToWidth } from "@gajae-code/tui";
-import { formatDuration, formatNumber, sanitizeText } from "@gajae-code/utils";
+import { formatDuration, formatNumber, sanitizeDisplayLine } from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
 import type { HostedFocusTarget, HostedSessionSummary } from "../../sdk/subsession-service";
@@ -294,7 +294,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#assertRecipient(recipient);
 				const { target } = recipient;
 				const status = await recipient.steer(text);
-				this.#assertRecipient(recipient);
 				this.#notice = `Steer ${status} for ${target.sessionId}${status === "queued" ? "; takes effect at its next steering boundary." : "."}`;
 			} else {
 				if (!this.#intervene || task?.status !== "active")
@@ -309,12 +308,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#notice = error instanceof Error ? error.message : String(error);
 		} finally {
 			this.#sending = false;
+			this.#refreshCurrentSource();
 			this.#requestRender();
 		}
 	}
 	override render(width: number): string[] {
-		const line = (text: string) =>
-			truncateToWidth(sanitizeText(Bun.stripANSI(text)).replace(/[\r\n\t]/g, " "), width);
+		const line = (text: string) => truncateToWidth(sanitizeDisplayLine(text).replace(/\t/g, " "), width);
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const selected = sessions.findIndex(row => row.key === this.#rosterKey);
@@ -362,30 +361,38 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#refreshCurrentSource();
 	}
 	#refreshCurrentSource(): void {
+		if (this.#sending) return;
 		const child = this.#child();
 		if (this.#detail) {
-			if (
+			const sameTarget = Boolean(
 				child &&
-				"handle" in child &&
-				child.hostState === "open" &&
-				child.turn.clientRef === this.#detail.target.turn.clientRef
-			)
-				return;
-			this.#detail.dispose();
-			this.#detail.running = false;
-			this.#detail.status = "Child or run unavailable";
-			this.#notice = "Child or run unavailable; draft retained.";
-			if (!this.#sending) {
-				this.#composing = false;
-				this.#recipient = undefined;
+					"handle" in child &&
+					child.hostState === "open" &&
+					child.turn.clientRef === this.#detail.target.turn.clientRef,
+			);
+			if (sameTarget && this.#detail.active) return;
+			if (sameTarget) {
+				this.#detail.dispose();
+				this.#detail = undefined;
+			} else {
+				this.#detail.dispose();
+				this.#detail.running = false;
+				this.#detail.status = "Child or run unavailable";
+				if (this.#composing || this.#composer.getValue().length > 0)
+					this.#notice = "Child or run unavailable; draft retained.";
+				if (!this.#sending) {
+					this.#composing = false;
+					this.#recipient = undefined;
+				}
+				if (child?.hostState !== "open" || this.#sending) return;
 			}
-			if (child?.hostState !== "open" || this.#sending) return;
 		}
 		if (child && "handle" in child && child.hostState === "open" && this.#service) {
 			const view = this.#views.get(hostedKey(child));
+			const previousRecipient = this.#recipient;
 			let restored = false;
 			this.refresh();
-			this.#detail = new HostedFocus(this.#service, child, output => {
+			const detail = new HostedFocus(this.#service, child, output => {
 				if (output && !this.followingTail) this.#newOutput = true;
 				this.refresh();
 				if (
@@ -399,9 +406,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				}
 				this.#requestRender();
 			});
-			const pending = this.#detail.pendingSteerDraft();
+			this.#detail = detail;
+			if (previousRecipient && !previousRecipient.active) this.#recipient = detail;
+			const pending = detail.pendingSteerDraft();
 			if (pending !== undefined && this.#composer.getValue() === "") this.#composer.setValue(pending);
-			this.#detail.start();
+			detail.start();
 			return;
 		}
 
@@ -517,7 +526,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return [
 				`[GJC] [${this.#child()?.hostState ?? "unavailable"}] ${child.label} (${child.sessionId})`,
 				`${this.#detail.status} · cwd: ${child.cwd}`,
-			].map(text => Bun.stripANSI(text).replace(/[\r\n\t]/g, " "));
+			].map(text => sanitizeDisplayLine(text).replace(/\t/g, " "));
 		}
 
 		const session = this.#task();

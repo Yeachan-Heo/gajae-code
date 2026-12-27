@@ -368,7 +368,7 @@ class RouterSubsessionChild implements SubsessionChild {
 		);
 		const status = String(response.status);
 		if (status === "unknown") return undefined;
-		if (!["accepted", "in_flight", "terminal_ok", "failed"].includes(status))
+		if (!["admitted", "accepted", "in_flight", "terminal_ok", "failed"].includes(status))
 			throw new SubsessionError("unavailable", "Invalid child prompt reconciliation status.");
 		if (response.clientRef !== undefined && string(response.clientRef) !== wireRef)
 			throw new SubsessionError("unavailable", "Child prompt reconciliation correlation mismatch.");
@@ -459,8 +459,11 @@ class RouterSubsessionChild implements SubsessionChild {
 			),
 		);
 		if (response.accepted !== true) {
-			if (response.status === "uncertain")
-				throw new SubsessionError("uncertain", "Child steer delivery is uncertain; retry the same draft.");
+			if (response.status === "uncertain" || response.status === "unknown")
+				throw new SubsessionError(
+					"uncertain",
+					"Child steer outcome is uncertain; retry the same request to reconcile.",
+				);
 			throw new SubsessionError("unavailable", "Child steer was not accepted.");
 		}
 		return response.status === "acknowledged" ? "acknowledged" : "queued";

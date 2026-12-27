@@ -559,7 +559,7 @@ export type SpawnPromptDispatch =
 	| { kind: "uncertain" };
 
 export type SpawnQ26Reconciliation = {
-	status: "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
+	status: "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
 	clientRef?: string;
 	commandId?: string;
 	turnId?: string;
@@ -1148,7 +1148,11 @@ function q26FromResponse(value: unknown): SpawnQ26Reconciliation {
 	const result = objectRecord(outer?.result) ?? outer;
 	const rawStatus = result?.status;
 	const status =
-		rawStatus === "accepted" || rawStatus === "in_flight" || rawStatus === "terminal_ok" || rawStatus === "failed"
+		rawStatus === "admitted" ||
+		rawStatus === "accepted" ||
+		rawStatus === "in_flight" ||
+		rawStatus === "terminal_ok" ||
+		rawStatus === "failed"
 			? rawStatus
 			: "unknown";
 	return {
@@ -3704,7 +3708,16 @@ export class Broker {
 					argv: prep.argv,
 					inheritedEnv: prep.inheritedEnv,
 					env: admission.parent
-						? { ...prep.env, GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId }
+						? {
+								...prep.env,
+								GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId,
+								GJC_SPAWNED_BY_STATE_ROOT: admission.parent.lease.host.ownerStateRoot,
+								GJC_PARENT_SDK_ENDPOINT: path.join(
+									admission.parent.lease.host.ownerStateRoot,
+									"sdk",
+									`${admission.parent.lease.host.ownerSessionId}.json`,
+								),
+							}
 						: prep.env,
 				});
 				if (launched.ok) launchedProof = launched.proof;

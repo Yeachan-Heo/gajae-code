@@ -2998,7 +2998,9 @@ export class MCPManager {
 
 	/** Implementation identity of a configured or connected server. */
 	getServerImplementationIdentity(name: string): string | undefined {
-		const config = this.#connections.get(name)?.config ?? this.#serverConfigs.get(name);
+		const connection = this.#connections.get(name);
+		if (connection && Object.hasOwn(connection, "implementationIdentity")) return connection.implementationIdentity;
+		const config = connection?.config ?? this.#serverConfigs.get(name);
 		if (!config) return undefined;
 		try {
 			return computeMCPImplementationIdentity(name, config);

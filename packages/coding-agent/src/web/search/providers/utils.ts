@@ -68,12 +68,19 @@ export const SEARCH_API_TIMEOUT_MS = 15_000;
  */
 export const SEARCH_LLM_TIMEOUT_MS = 120_000;
 
+/**
+ * Hard ceiling for providers that run an external CLI (webrouter). A search takes
+ * a few seconds, but the first one also downloads the tool.
+ */
+export const SEARCH_CLI_TIMEOUT_MS = 60_000;
+
 /** Timeout class a provider declares for its outbound round-trips. */
-export type SearchTimeoutClass = "api" | "llm";
+export type SearchTimeoutClass = "api" | "llm" | "cli";
 
 const TIMEOUT_CLASS_MS: Record<SearchTimeoutClass, number> = {
 	api: SEARCH_API_TIMEOUT_MS,
 	llm: SEARCH_LLM_TIMEOUT_MS,
+	cli: SEARCH_CLI_TIMEOUT_MS,
 };
 
 /**

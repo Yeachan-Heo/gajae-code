@@ -3865,7 +3865,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipPythonPreflight: options.skipPythonPreflight,
 			enableMcpAutoload: options.enableMcpAutoload,
 			mcpCatalogSourceAvailable,
-			credentialBoundary: options.inheritedContext ? createHostedChildCredentialBoundary(agentDir) : undefined,
+			credentialBoundary: options.inheritedContext
+				? createHostedChildCredentialBoundary(agentDir, { cwd })
+				: undefined,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -4804,7 +4806,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						continue;
 					}
 					if (!identities.has(identity)) continue;
-					filteredConfigs[name] = config;
+					let guarded = config;
+					if ("command" in config) {
+						const existingSpawnGuard = config.spawnGuard;
+						guarded = {
+							...config,
+							spawnGuard: async launch => {
+								if (existingSpawnGuard) await existingSpawnGuard(launch);
+								let current: string;
+								try {
+									current = computeMCPImplementationIdentity(name, config);
+								} catch {
+									throw new Error(
+										`MCP server "${name}" launch artifact identity could not be established at spawn.`,
+									);
+								}
+								if (!identities.has(current)) {
+									throw new Error(`MCP server "${name}" launch artifact changed before spawn.`);
+								}
+							},
+						};
+					}
+					filteredConfigs[name] = guarded;
 					const source = sources[name];
 					if (source) filteredSources[name] = source;
 				}

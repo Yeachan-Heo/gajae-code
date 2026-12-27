@@ -1,6 +1,6 @@
 /** Canonical MCP connection-pool identity (contract C5). */
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { type BigIntStats, closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { resolveMCPProtocolPreference } from "./protocol";
@@ -16,7 +16,8 @@ export class MCPPoolConfigError extends Error {
 		| "MCP_INVALID_ENDPOINT"
 		| "MCP_SESSION_ID_REQUIRED"
 		| "MCP_DUPLICATE_HEADER"
-		| "MCP_AUTH_BINDING_REQUIRED";
+		| "MCP_AUTH_BINDING_REQUIRED"
+		| "MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE";
 
 	constructor(code: MCPPoolConfigError["code"], message: string) {
 		super(message);
@@ -37,6 +38,8 @@ const MCP_IDENTITY_LIFECYCLE_ENV_NAMES = new Set([
 	"GJC_NOTIFICATIONS",
 	"GJC_STATE_ROOT",
 	"GJC_SPAWNED_BY_SESSION",
+	"GJC_SPAWNED_BY_STATE_ROOT",
+	"GJC_PARENT_SDK_ENDPOINT",
 	"TMUX",
 	"TMUX_PANE",
 ]);
@@ -84,6 +87,210 @@ function environmentFingerprint(environment: Record<string, string>): string {
 	return sha256(JSON.stringify(entries));
 }
 
+const LAUNCH_ARTIFACT_FRESH_HASH_LIMIT_BYTES = 4 * 1024 * 1024;
+const LAUNCH_ARTIFACT_DIGEST_CACHE_LIMIT = 64;
+const launchArtifactDigests = new Map<string, { stamp: string; digest: string }>();
+const SCRIPT_ARTIFACT_EXTENSIONS = new Set([
+	".js",
+	".mjs",
+	".cjs",
+	".ts",
+	".mts",
+	".cts",
+	".jsx",
+	".tsx",
+	".py",
+	".sh",
+	".bash",
+	".zsh",
+	".fish",
+	".rb",
+	".pl",
+	".php",
+	".lua",
+	".ps1",
+	".bat",
+	".cmd",
+	".jar",
+]);
+
+function environmentValue(environment: Record<string, string>, name: string): string | undefined {
+	if (Object.hasOwn(environment, name)) return environment[name];
+	const key = Object.keys(environment).find(candidate => candidate.toUpperCase() === name.toUpperCase());
+	return key === undefined ? undefined : environment[key];
+}
+
+function realpathOrResolved(target: string): string {
+	try {
+		return realpathSync.native(target);
+	} catch {
+		return path.resolve(target);
+	}
+}
+
+function isRegularFile(target: string): boolean {
+	try {
+		return statSync(target, { bigint: true }).isFile();
+	} catch {
+		return false;
+	}
+}
+
+function launchCommandCandidates(command: string, cwd: string, environment: Record<string, string>): string[] {
+	const hasPathSeparator = command.includes("/") || (process.platform === "win32" && command.includes("\\"));
+	if (path.isAbsolute(command) || hasPathSeparator) return [path.resolve(cwd, command)];
+	const pathValue = environmentValue(environment, "PATH") ?? "";
+	if (pathValue.length === 0) return [];
+	const extensions =
+		process.platform === "win32" && path.extname(command).length === 0
+			? (environmentValue(environment, "PATHEXT") ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+			: [""];
+	const candidates: string[] = [];
+	for (const rawDir of pathValue.split(path.delimiter)) {
+		const dir = rawDir.length === 0 ? cwd : path.resolve(cwd, rawDir);
+		for (const extension of extensions) candidates.push(path.join(dir, `${command}${extension}`));
+	}
+	return candidates;
+}
+
+function resolveLaunchCommand(command: string, cwd: string, environment: Record<string, string>): string {
+	for (const candidate of launchCommandCandidates(command, cwd, environment)) {
+		if (isRegularFile(candidate)) return realpathOrResolved(candidate);
+	}
+	throw new MCPPoolConfigError(
+		"MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+		`MCP launch command cannot be resolved to a readable file: ${command}`,
+	);
+}
+
+function hashLaunchFile(target: string): string {
+	let stat: BigIntStats;
+	try {
+		stat = statSync(target, { bigint: true });
+	} catch {
+		throw new MCPPoolConfigError(
+			"MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+			`MCP launch artifact is unavailable: ${target}`,
+		);
+	}
+	if (!stat.isFile()) {
+		throw new MCPPoolConfigError(
+			"MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+			`MCP launch artifact is not a regular file: ${target}`,
+		);
+	}
+	const stamp = `${String(stat.dev)}:${String(stat.ino)}:${String(stat.size)}:${String(stat.mtimeNs)}:${String(stat.ctimeNs)}`;
+	const cacheLargeFile = stat.size > BigInt(LAUNCH_ARTIFACT_FRESH_HASH_LIMIT_BYTES);
+	if (cacheLargeFile) {
+		const cached = launchArtifactDigests.get(target);
+		if (cached?.stamp === stamp) return cached.digest;
+	}
+	const hash = createHash("sha256");
+	let descriptor: number | undefined;
+	try {
+		descriptor = openSync(target, "r");
+		const chunk = Buffer.allocUnsafe(1024 * 1024);
+		for (;;) {
+			const read = readSync(descriptor, chunk, 0, chunk.length, null);
+			if (read <= 0) break;
+			hash.update(chunk.subarray(0, read));
+		}
+	} catch {
+		throw new MCPPoolConfigError(
+			"MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+			`MCP launch artifact cannot be read: ${target}`,
+		);
+	} finally {
+		if (descriptor !== undefined) closeSync(descriptor);
+	}
+	const digest = hash.digest("hex");
+	if (cacheLargeFile) {
+		if (launchArtifactDigests.size >= LAUNCH_ARTIFACT_DIGEST_CACHE_LIMIT) launchArtifactDigests.clear();
+		launchArtifactDigests.set(target, { stamp, digest });
+	}
+	return digest;
+}
+
+const SCRIPT_INTERPRETER_COMMANDS = new Set([
+	"node",
+	"nodejs",
+	"bun",
+	"deno",
+	"python",
+	"python3",
+	"ruby",
+	"perl",
+	"php",
+	"sh",
+	"bash",
+	"zsh",
+	"dash",
+	"fish",
+	"pwsh",
+	"powershell",
+	"java",
+	"dotnet",
+]);
+
+function isScriptInterpreterCommand(commandPath: string): boolean {
+	const basename = path.basename(commandPath).toLowerCase();
+	if (SCRIPT_INTERPRETER_COMMANDS.has(basename)) return true;
+	return basename.startsWith("python") || basename.startsWith("pypy") || basename.startsWith("node");
+}
+
+function isScriptArtifactPath(target: string): boolean {
+	if (SCRIPT_ARTIFACT_EXTENSIONS.has(path.extname(target).toLowerCase())) return true;
+	try {
+		const stat = statSync(target);
+		if ((stat.mode & 0o111) !== 0) return true;
+	} catch {
+		return false;
+	}
+	try {
+		const descriptor = openSync(target, "r");
+		try {
+			const header = Buffer.allocUnsafe(2);
+			return readSync(descriptor, header, 0, 2, 0) === 2 && header[0] === 0x23 && header[1] === 0x21;
+		} finally {
+			closeSync(descriptor);
+		}
+	} catch {
+		return false;
+	}
+}
+
+function collectLaunchArtifacts(
+	config: MCPServerConfig,
+	commandPath: string,
+	cwd: string,
+): Array<{ role: string; path: string; digest: string }> {
+	const artifacts: Array<{ role: string; path: string; digest: string }> = [
+		{ role: "command", path: commandPath, digest: hashLaunchFile(commandPath) },
+	];
+	if (config.type === "http" || config.type === "sse") return artifacts;
+	const includeInterpreterFileArgs = isScriptInterpreterCommand(commandPath);
+	const args = config.args ?? [];
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index];
+		if (typeof arg !== "string" || arg.length === 0) continue;
+		const values = [arg];
+		if (arg.startsWith("-")) {
+			const assignment = arg.indexOf("=");
+			if (assignment > 0) values.push(arg.slice(assignment + 1));
+			else values.length = 0;
+		}
+		for (const value of values) {
+			if (value.length === 0 || value.startsWith("-") || value.includes("://")) continue;
+			const candidate = path.resolve(cwd, value);
+			if (!isRegularFile(candidate) || (!includeInterpreterFileArgs && !isScriptArtifactPath(candidate))) continue;
+			const resolved = realpathOrResolved(candidate);
+			artifacts.push({ role: `arg:${index}`, path: resolved, digest: hashLaunchFile(resolved) });
+			break;
+		}
+	}
+	return artifacts;
+}
+
 export function computeMCPImplementationIdentity(serverName: string, config: MCPServerConfig): string {
 	if (config.type === "http" || config.type === "sse") {
 		const headers = Object.entries(config.headers ?? {})
@@ -114,9 +321,13 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 	const env = Object.entries(config.env ?? {})
 		.map(([name, value]) => [name, sha256(value)] as const)
 		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+	const spawnEnvironment = stdioSpawnEnvironment(config);
+	const cwd = path.resolve(config.cwd ?? process.cwd());
+	const commandPath = resolveLaunchCommand(config.command, cwd, spawnEnvironment);
+	const launchArtifacts = collectLaunchArtifacts(config, commandPath, cwd);
 	return sha256(
 		JSON.stringify({
-			schemaVersion: 4,
+			schemaVersion: 5,
 			serverName,
 			transport: "stdio",
 			command: config.command,
@@ -124,7 +335,8 @@ export function computeMCPImplementationIdentity(serverName: string, config: MCP
 			cwd: config.cwd ?? "",
 			env,
 			noInheritEnv: config.noInheritEnv === true,
-			spawnEnvironmentFingerprint: environmentFingerprint(stdioSpawnEnvironment(config)),
+			spawnEnvironmentFingerprint: environmentFingerprint(spawnEnvironment),
+			launchArtifacts,
 		}),
 	);
 }
