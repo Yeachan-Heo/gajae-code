@@ -245,6 +245,42 @@ describe("Broker ephemeral session propagation and filtering", () => {
 			}
 		});
 
+		it.each([
+			["win32", true],
+			["linux", false],
+		] as const)("reads lowercase project restrictions for hosted children on %s: %p", (platform, forwarded) => {
+			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
+			const names = ["GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN", "GJC_DISABLE_PROJECT_PLUGINS"];
+			const spellings = names.flatMap(name => [name, name.toLowerCase()]);
+			const previous = new Map(spellings.map(name => [name, process.env[name]]));
+			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			try {
+				for (const name of spellings) delete process.env[name];
+				for (const name of names) process.env[name.toLowerCase()] = "1";
+				Object.defineProperty(process, "platform", { ...originalPlatform, value: platform });
+				const launch = prepareSpawnChildHostLaunch(broker, {
+					cwd: tmpDir,
+					inheritedContext: {
+						leaseId: "lease-01234567890ab",
+						grantEpoch: "epoch-01234567890ab",
+						credentialRowId: 3,
+						enableMcpAutoload: true,
+					},
+				});
+				for (const name of names) {
+					if (forwarded) expect(launch.env[name]).toBe("1");
+					else expect(launch.env).not.toHaveProperty(name);
+					expect(launch.inheritedEnv).not.toHaveProperty(name.toLowerCase());
+				}
+			} finally {
+				Object.defineProperty(process, "platform", originalPlatform);
+				for (const [name, value] of previous) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		});
+
 		it("preserves COMSPEC for parent-backed hosted children while filtering secrets", async () => {
 			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
 			const previousComspec = process.env.COMSPEC;
