@@ -1,3 +1,7 @@
+### Breaking Changes
+
+- `Component.deferTranscriptResult(appendResult)` has been removed. Components that opt into relocation should implement `moveToTranscriptTail(): void` instead. Keep rendering the original card and report completion via `isTranscriptSettled()`. The container moves the card before calling the hook; remove any callback that appended a marker or a second result component.
+
 ### Fixed
 
 - Live transcript redraws no longer alternate between blank spacer rows and the transcript tail after rewinding or when a running tool shrinks. The viewport stays stable across repeated frames while native scrollback rows remain unique.
