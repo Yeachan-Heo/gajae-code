@@ -2606,7 +2606,12 @@ interface ConfiguredDiscoveryResult {
 
 type ProviderRefreshFence = { providerId: string; generation: number } | { generations: ReadonlyMap<string, number> };
 /** A queued commit reload; `settled` never rejects, a failure is recorded instead. */
-type SavedModelCommit = { pending: boolean; failed: boolean; readonly settled: Promise<void> };
+type SavedModelCommit = {
+	readonly generation: number;
+	pending: boolean;
+	failed: boolean;
+	readonly settled: Promise<void>;
+};
 
 interface StagedConfigApiKey {
 	readonly apiKey: string;
@@ -2798,6 +2803,8 @@ export interface ModelRegistryDependencies extends ModelPresetRegistryDependenci
 }
 
 const DEFAULT_COMMIT_RELOAD_WAIT_TIMEOUT_MS = 30_000;
+const COMMIT_RELOAD_CANCELLED_MESSAGE =
+	"Provider configuration reload was cancelled while waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.";
 
 interface ModelRegistryInternalOptions {
 	readonly configFile: ConfigFile<ModelsConfig>;
@@ -4087,8 +4094,12 @@ export class ModelRegistry {
 		signal?: AbortSignal,
 	): Promise<void> {
 		if (this.#disposed) return;
-		const commitGate =
-			strategy === "offline" && after !== undefined ? this.#commitReloadGate(after, signal) : undefined;
+		let commitGateAdmitted: PromiseWithResolvers<void> | undefined;
+		let commitGate: Promise<void> | undefined;
+		if (strategy === "offline" && after !== undefined) {
+			commitGateAdmitted = Promise.withResolvers<void>();
+			commitGate = this.#commitReloadGate(after, commitGateAdmitted.promise, signal);
+		}
 		// Observe the gate immediately: if a catalog mutation is still ahead of this reload,
 		// its timeout/cancellation must not become an unhandled rejection or wait for that mutation.
 		const commitGateOutcome = commitGate?.then(
@@ -4105,6 +4116,9 @@ export class ModelRegistry {
 		// models.yml read/parse failures do not throw: they leave a config error instead.
 		let configFailed = false;
 		const run = this.#enqueueCatalogMutation(async () => {
+			// Mark queue admission: the commit wait, its timeout and its abort listener stay active
+			// until the reload's queue slot is actually entered, not merely until prerequisites settle.
+			commitGateAdmitted?.resolve();
 			if (commitGateOutcome) {
 				const outcome = await commitGateOutcome;
 				if (!outcome.ok) return;
@@ -4114,6 +4128,10 @@ export class ModelRegistry {
 				if (commitGate) configFailed = true;
 				return;
 			}
+			if (commitGate && signal?.aborted) throw new Error(COMMIT_RELOAD_CANCELLED_MESSAGE);
+			// Only a reload that started after a failed commit can clear that failure; an older
+			// refresh that loaded the previous configuration must not admit work over the old catalog.
+			const observedSavedModelCommitGeneration = this.#savedModelCommitGeneration;
 			const refreshGeneration = ++this.#catalogRefreshGeneration;
 			const providerRefreshFence: ProviderRefreshFence = {
 				generations: new Map(this.#providerRefreshGenerations),
@@ -4139,7 +4157,12 @@ export class ModelRegistry {
 				this.#resumeRebuild();
 			}
 			// A later complete reload republished the config a failed commit reload left unapplied.
-			if (!configFailed && this.#savedModelCommit?.failed) this.#savedModelCommit = undefined;
+			if (
+				!configFailed &&
+				this.#savedModelCommit?.failed &&
+				observedSavedModelCommitGeneration >= this.#savedModelCommit.generation
+			)
+				this.#savedModelCommit = undefined;
 		});
 		const committed = commitGateOutcome
 			? commitGateOutcome.then(outcome => {
@@ -4154,31 +4177,30 @@ export class ModelRegistry {
 	/**
 	 * A config commit's reload takes its queue slot synchronously, without waiting for restores, so
 	 * discovery started after the commit resolves the committed descriptor. It runs once `after`
-	 * settles and every restore holder admitted before it has released, or once the registry is
-	 * disposed; holders admitted later wait for it (see {@link reserveSavedModelRestore}).
-	 * The wait is bounded: a stalled holder or cancellation rejects the reload with an actionable
-	 * outcome instead of publishing over the live lease.
+	 * settles, every restore holder admitted before it has released, no earlier dispatch protects
+	 * the old catalog, and its queue slot is actually entered, or once the registry is disposed;
+	 * holders admitted later wait for it (see {@link reserveSavedModelRestore}). The wait is
+	 * bounded: a stalled holder, an earlier catalog mutation, or cancellation rejects the reload
+	 * with an actionable outcome instead of publishing over the live lease.
 	 */
-	#commitReloadGate(after: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+	#commitReloadGate(after: Promise<unknown>, admitted: Promise<unknown>, signal?: AbortSignal): Promise<void> {
 		const holders = [...this.#savedModelRestoreReservations.values()].map(
 			reservation => reservation.released.promise,
 		);
 		const dispatches = [...this.#modelDispatchLeases].map(lease => lease.promise);
-		const settled = Promise.all([after.catch(() => undefined), ...holders, ...dispatches]);
+		const settled = Promise.all([after.catch(() => undefined), ...holders, ...dispatches, admitted]);
 		return this.#waitForCommitReloadGate(settled, signal);
 	}
 
 	#waitForCommitReloadGate(settled: Promise<unknown>, signal?: AbortSignal): Promise<void> {
 		if (this.#disposed) return Promise.resolve();
-		const cancelledMessage =
-			"Provider configuration reload was cancelled while waiting for active saved-model restores or dispatches to release; the saved configuration was not published to the model catalog. Retry after active requests finish.";
-		if (signal?.aborted) return Promise.reject(new Error(cancelledMessage));
+		if (signal?.aborted) return Promise.reject(new Error(COMMIT_RELOAD_CANCELLED_MESSAGE));
 		const disposeWaiters = this.#disposeWaiters;
 		const { promise, resolve, reject } = Promise.withResolvers<void>();
 		let finished = false;
 		let timer: NodeJS.Timeout | undefined;
 		const onDisposed = () => finish();
-		const onAborted = () => finish(new Error(cancelledMessage));
+		const onAborted = () => finish(new Error(COMMIT_RELOAD_CANCELLED_MESSAGE));
 		function finish(error?: Error): void {
 			if (finished) return;
 			finished = true;
@@ -4223,8 +4245,9 @@ export class ModelRegistry {
 	}
 
 	#trackSavedModelCommit(run: Promise<void>, configFailed: () => boolean): void {
-		this.#savedModelCommitGeneration++;
+		const generation = ++this.#savedModelCommitGeneration;
 		const commit: SavedModelCommit = {
+			generation,
 			pending: true,
 			failed: false,
 			settled: run.then(
