@@ -1,8 +1,38 @@
 import { describe, expect, it } from "bun:test";
-import { Container, TUI } from "@gajae-code/tui";
+import { Container, ProcessTerminal, TUI } from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 const rows = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}-${index}`);
+
+function appleTerminalReflow() {
+	const saved = new Map(
+		[
+			"TERM_PROGRAM",
+			"TERM",
+			"COLORTERM",
+			"TMUX",
+			"STY",
+			"KITTY_WINDOW_ID",
+			"GHOSTTY_RESOURCES_DIR",
+			"WEZTERM_PANE",
+			"ITERM_SESSION_ID",
+			"VSCODE_PID",
+			"ALACRITTY_WINDOW_ID",
+			"PASEO_TERMINAL_ID",
+		].map(key => [key, Bun.env[key]] as const),
+	);
+	try {
+		for (const key of saved.keys()) delete Bun.env[key];
+		Bun.env.TERM_PROGRAM = "Apple_Terminal";
+		Bun.env.TERM = "xterm-256color";
+		return new ProcessTerminal().resizeReflow;
+	} finally {
+		for (const [key, value] of saved) {
+			if (value === undefined) delete Bun.env[key];
+			else Bun.env[key] = value;
+		}
+	}
+}
 
 describe("rewind admission", () => {
 	for (const mode of [
@@ -160,9 +190,14 @@ describe("anchored conversation during normal CLI interaction", () => {
 		[120, 60],
 		[40, 17],
 	]) {
-		for (const manual of [false, true]) {
-			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (manual: ${manual})`, async () => {
-				const term = new VirtualTerminal(wide, 24, { isProcessTerminal: true });
+		for (const mode of ["live", "manual", "Apple Terminal"]) {
+			it(`keeps full-width rows once across ${wide} → ${narrow} → ${wide} (${mode})`, async () => {
+				const manual = mode === "manual";
+				class AppleProfileTerminal extends VirtualTerminal {
+					override readonly resizeReflow = appleTerminalReflow();
+				}
+				const Host = mode === "Apple Terminal" ? AppleProfileTerminal : VirtualTerminal;
+				const term = new Host(wide, 24, { isProcessTerminal: true });
 				const tui = new TUI(term, undefined, { widthSettleMs: 10 });
 				const body = new Container();
 				const text = rows("row", 72).map(line => `${line}:`.padEnd(wide, "x"));

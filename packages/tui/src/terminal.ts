@@ -321,7 +321,7 @@ type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 function detectResizeReflow(): Terminal["resizeReflow"] {
 	// A multiplexer, not the enclosing terminal, owns the pane's history.
 	if ($env.TMUX || $env.STY) return "none";
-	if ($env.TERM_PROGRAM === "herdr") return "all";
+	if (isAppleTerminal() || $env.TERM_PROGRAM === "herdr") return "all";
 	const id = detectTerminalId();
 	if (isPaseoEmbedder() || id === "vscode") return "except-cursor";
 	// Do not skip rows based on color support or TERM=xterm alone: neither
