@@ -536,8 +536,8 @@ describe("managed task-artifact owner cleanup", () => {
 		expect(result.kind).not.toBe("error");
 		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
 		const receipt = await ownerReceipt(fixture);
-		expect(receipt).toBeDefined();
-		expect(["owner_pending", "owner_retired"]).toContain(receipt?.state);
+		if (!receipt) throw new Error("legacy_windows_receipt_missing");
+		expect(["owner_pending", "owner_retired"]).toContain(receipt.state);
 	});
 
 	it("establishes async writer authority for an owner-bearing cold scope", async () => {

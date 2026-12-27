@@ -828,8 +828,8 @@ describe("owner-aware disk session retirement", () => {
 			)
 				throw new Error(`legacy ${phase} continuation was refused: ${outcome.reason}`);
 			const receipt = await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath);
-			expect(receipt).toBeDefined();
-			expect(["owner_pending", "owner_retired"]).toContain(receipt?.state);
+			if (!receipt) throw new Error("legacy_continuation_receipt_missing");
+			expect(["owner_pending", "owner_retired"]).toContain(receipt.state);
 		});
 
 		it(`replays ${phase} through actual GC with persisted phase authority`, async () => {
