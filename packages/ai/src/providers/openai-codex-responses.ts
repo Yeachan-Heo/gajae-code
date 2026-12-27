@@ -1105,6 +1105,7 @@ async function buildCodexRequestContext(
 			...transformedBody,
 			input: finalizeVideoInput(transformedBody.input, false, {
 				sampledFrames: withVideo,
+				messages: context.messages,
 				audio: transformedBody.model === "gpt-6.3-astra" && modelSupportsAudioInput(model, url),
 			}),
 		};
@@ -4357,7 +4358,7 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	flushPendingToolResults();
 
 	return repairOrphanResponsesToolOutputs(
-		finalizeVideoInput(messages, false, { audio: modelSupportsAudioInput(model) }),
+		finalizeVideoInput(messages, false, { audio: modelSupportsAudioInput(model), messages: context.messages }),
 	);
 }
 

@@ -1,11 +1,13 @@
 // Client wire shapes adapted from oh-my-pi (MIT), 180c1f056c8d. Never serialize sourcePath.
 import type {
+	Message,
 	ToolCallProviderMetadata,
 	ToolResultProviderMetadata,
 	VideoReadMediaWireOutput,
 	VideoReferenceContent,
 } from "../types";
 import { VIDEO_LIMIT_DIAGNOSTIC, VideoMediaBudget } from "../video-limits";
+import { clampDecodedAudio } from "./decoded-audio-budget";
 import { filterResponsesAudio } from "./openai-responses-audio";
 
 type Item = Record<string, unknown>;
@@ -122,7 +124,7 @@ function adaptPart(part: Item, budget: VideoMediaBudget, enabled: boolean): Item
 export function finalizeVideoInput<T>(
 	items: T[],
 	enabled: boolean,
-	options?: { sampledFrames?: boolean; audio?: boolean },
+	options?: { sampledFrames?: boolean; audio?: boolean; messages?: readonly Message[] },
 ): T[] {
 	const filtered = filterResponsesAudio(items, options?.audio === true);
 	if (!enabled && !options?.sampledFrames && filtered === items && !hasResponsesVideoItems(items)) return items;
@@ -197,5 +199,5 @@ export function finalizeVideoInput<T>(
 		result.push(adapted);
 	}
 	flushSummaries();
-	return result as T[];
+	return clampDecodedAudio(result as T[], options?.messages);
 }

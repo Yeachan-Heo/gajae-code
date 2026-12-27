@@ -41,7 +41,7 @@ const CODEX_FOLLOWUP_MAX_INLINE_BYTES = 8 * 1024 * 1024;
 const CODEX_PREVIEW_UNAVAILABLE = "The video preview is unavailable. Attach the video again.";
 const CODEX_FRAME_LIMIT =
 	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
-const CODEX_AUDIO_LIMIT = "The Codex audio reader supports at most 20 minutes of audio. Use a shorter interval.";
+const AUDIO_LIMIT = "The video reader supports at most 20 minutes of audio. Use a shorter interval.";
 // Never let a file masquerade as a playlist, concat script or network stream.
 const VIDEO_FORMATS = "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf";
 
@@ -391,6 +391,8 @@ export function readCodexVideoFrames(
 		if (!modalities.length || modalities.length !== Number(wantsFrames) + Number(wantsAudio))
 			throw new MediaDiagnostic("Invalid modalities or frame options.");
 		if (wantsFrames !== !!frames) throw new MediaDiagnostic("Invalid modalities or frame options.");
+		if (wantsAudio && info.metadata.has_audio && end - start > MAX_AUDIO_DURATION_SECONDS)
+			throw new MediaDiagnostic(AUDIO_LIMIT);
 		let remainingInline = Math.min(options?.remainingInlineBytes ?? MAX_VIDEO_INLINE_BYTES, MAX_VIDEO_INLINE_BYTES);
 		if (!Number.isFinite(remainingInline) || remainingInline <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 		const output: VideoReadMediaWireOutput = {};
@@ -415,7 +417,6 @@ export function readCodexVideoFrames(
 			remainingInline -= sampled.reduce((sum, frame) => sum + frame.image_url.length, 0);
 		}
 		if (wantsAudio) {
-			if (end - start > MAX_AUDIO_DURATION_SECONDS) throw new MediaDiagnostic(CODEX_AUDIO_LIMIT);
 			if (info.metadata.has_audio) {
 				const audioBudget = Math.min(options?.remainingAudioBytes ?? MAX_VIDEO_MEDIA_BYTES, MAX_VIDEO_MEDIA_BYTES);
 				if (!Number.isFinite(audioBudget) || audioBudget <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
@@ -504,6 +505,8 @@ export function executeVideoRead(
 			wantsFrames !== !!frames
 		)
 			throw new MediaDiagnostic("Invalid modalities or frame options.");
+		if (wantsAudio && info.metadata.has_audio && end - start > MAX_AUDIO_DURATION_SECONDS)
+			throw new MediaDiagnostic(AUDIO_LIMIT);
 		let remaining = Math.min(options?.remainingInlineBytes ?? MAX_VIDEO_INLINE_BYTES, MAX_VIDEO_INLINE_BYTES);
 		if (!Number.isFinite(remaining) || remaining <= 0) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 		const output: VideoReadMediaWireOutput = {};

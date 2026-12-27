@@ -408,6 +408,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 					canSendVideo(model, context, baseUrl);
 				if (Array.isArray(params.input))
 					params.input = finalizeVideoInput(params.input, videoReadOffered, {
+						messages: context.messages,
 						audio: params.model === "gpt-6.3-astra" && modelSupportsAudioInput(model, baseUrl),
 					});
 				videoReadOffered = videoReadOffered && Array.isArray(params.input) && hasResponsesVideoItems(params.input);
@@ -766,7 +767,7 @@ export function buildParams(
 		finalizeVideoInput(
 			convertConversationMessages(model, context, strictResponsesPairing, providerSessionState),
 			videoEnabled,
-			{ audio: modelSupportsAudioInput(model, resolvedBaseUrl) },
+			{ audio: modelSupportsAudioInput(model, resolvedBaseUrl), messages: context.messages },
 		),
 	);
 	const messages: ResponseInput = neutralizeResponsesInputControlTokens(conversationMessages);

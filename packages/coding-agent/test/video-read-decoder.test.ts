@@ -435,6 +435,36 @@ describe("video_read decoder", () => {
 			).resolves.toBe("This video has no audio track.");
 		});
 
+		it("rejects a soundtrack request over 20 minutes on both routes before extracting audio", async () => {
+			const file = path.join(testDir.path(), "long-gap.mp4");
+			// Two frames separated by a timestamp gap avoid encoding a twenty-minute fixture.
+			runFfmpeg([
+				"-f",
+				"lavfi",
+				"-i",
+				"color=black:size=16x16:rate=1:duration=2",
+				"-f",
+				"lavfi",
+				"-i",
+				"anullsrc=r=8000:cl=mono:d=1",
+				"-vf",
+				"setpts=PTS*1202",
+				"-fps_mode",
+				"vfr",
+				"-c:v",
+				"mpeg4",
+				"-c:a",
+				"aac",
+				file,
+			]);
+			const reference = await prepareCodexVideo(await attach(file));
+			for (const read of [executeVideoRead, readCodexVideoFrames]) {
+				await expect(
+					read(reference, { startSeconds: 0, endSeconds: 1201, modalities: ["audio"] }),
+				).resolves.toContain("20 minutes");
+			}
+		});
+
 		it("enforces frame-count and inline-budget limits", async () => {
 			await expect(
 				executeVideoRead(video, {

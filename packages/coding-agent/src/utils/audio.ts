@@ -9,6 +9,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AudioAttachment } from "@gajae-code/ai/core";
+import { parseWav, type WavInfo } from "@gajae-code/ai/utils/audio-duration";
 import { MAX_AUDIO_DURATION_SECONDS, MAX_VIDEO_MEDIA_BYTES } from "@gajae-code/ai/video-limits";
 import { TempDir } from "@gajae-code/utils/temp";
 import { $which } from "@gajae-code/utils/which";
@@ -125,17 +126,6 @@ interface AudioInfo {
 	hasVideo: boolean;
 }
 
-interface WavInfo {
-	duration?: number;
-	codec?: string;
-	sampleRate?: number;
-	channels?: number;
-	audioFormat?: number;
-	bitsPerSample?: number;
-	dataOffset?: number;
-	dataSize?: number;
-}
-
 /** Pure extension lookup for standalone audio files; `.webm` is handled explicitly. */
 export function audioMimeType(filePath: string): string | undefined {
 	const extension = path.extname(filePath).toLowerCase();
@@ -248,66 +238,6 @@ async function readHandleBytes(handle: fs.FileHandle, size: number, position = 0
 	return buffer.subarray(0, offset);
 }
 
-function parseWav(bytes: Uint8Array, fileSize = bytes.byteLength): WavInfo | undefined {
-	if (bytes.byteLength < 12) return undefined;
-	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	if (view.getUint32(0, false) !== 0x52494646 || view.getUint32(8, false) !== 0x57415645) return undefined;
-	if (view.getUint32(4, true) + 8 !== fileSize) return undefined;
-	const info: WavInfo = {};
-	let offset = 12;
-	let blockAlign = 0;
-	let byteRate = 0;
-	let sawFormat = false;
-	while (offset + 8 <= bytes.byteLength) {
-		const chunkId = view.getUint32(offset, false);
-		const chunkSize = view.getUint32(offset + 4, true);
-		const payload = offset + 8;
-		const next = payload + chunkSize + (chunkSize & 1);
-		if (next > fileSize) return undefined;
-		if (chunkId === 0x666d7420) {
-			if (sawFormat || chunkSize < 16 || payload + 16 > bytes.byteLength) return undefined;
-			const audioFormat = view.getUint16(payload, true);
-			const channels = view.getUint16(payload + 2, true);
-			const sampleRate = view.getUint32(payload + 4, true);
-			const declaredByteRate = view.getUint32(payload + 8, true);
-			const declaredBlockAlign = view.getUint16(payload + 12, true);
-			const bitsPerSample = view.getUint16(payload + 14, true);
-			if (
-				(audioFormat !== 1 && audioFormat !== 3) ||
-				channels === 0 ||
-				sampleRate === 0 ||
-				bitsPerSample === 0 ||
-				bitsPerSample % 8 !== 0 ||
-				bitsPerSample > 32 ||
-				(audioFormat === 3 && bitsPerSample !== 32)
-			) {
-				return undefined;
-			}
-			const frameBytes = channels * (bitsPerSample / 8);
-			const expectedByteRate = sampleRate * frameBytes;
-			if (declaredBlockAlign !== frameBytes || declaredByteRate !== expectedByteRate) return undefined;
-			sawFormat = true;
-			blockAlign = frameBytes;
-			byteRate = expectedByteRate;
-			info.audioFormat = audioFormat;
-			info.channels = channels;
-			info.sampleRate = sampleRate;
-			info.bitsPerSample = bitsPerSample;
-			info.codec = audioFormat === 1 ? (bitsPerSample === 8 ? "pcm_u8" : `pcm_s${bitsPerSample}le`) : "pcm_f32le";
-		} else if (chunkId === 0x64617461) {
-			if (!sawFormat || info.dataOffset !== undefined || chunkSize === 0 || chunkSize % blockAlign !== 0)
-				return undefined;
-			info.dataOffset = payload;
-			info.dataSize = chunkSize;
-			info.duration = chunkSize / byteRate;
-		}
-		offset = next;
-	}
-	// A prefix can estimate duration, but only the full scan can authorize native bytes.
-	if (bytes.byteLength === fileSize && offset !== fileSize) return undefined;
-	return info.dataOffset !== undefined ? info : undefined;
-}
-
 function computeWaveformPeaks(
 	samples: (index: number) => number,
 	frames: number,
@@ -346,15 +276,15 @@ function computeWaveformPeaks(
 }
 
 function wavPcm16Waveform(bytes: Uint8Array, info: WavInfo, bins = AUDIO_WAVEFORM_BINS): number[] | undefined {
-	if (info.audioFormat !== 1 || info.bitsPerSample !== 16 || !info.channels || info.dataOffset === undefined) {
+	if (info.audioFormat !== 1 || info.bitsPerSample !== 16) {
 		return undefined;
 	}
-	const available = Math.min(info.dataSize ?? 0, bytes.byteLength - info.dataOffset);
+	const available = Math.min(info.dataSize, bytes.byteLength - info.dataOffset);
 	if (available < 2) return undefined;
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	const sampleCount = Math.floor(available / 2);
 	const frames = Math.floor(sampleCount / info.channels);
-	return computeWaveformPeaks(index => view.getInt16(info.dataOffset! + index * 2, true), frames, info.channels, bins);
+	return computeWaveformPeaks(index => view.getInt16(info.dataOffset + index * 2, true), frames, info.channels, bins);
 }
 
 function pcm16Waveform(bytes: Uint8Array, bins = AUDIO_WAVEFORM_BINS): number[] | undefined {

@@ -6,6 +6,7 @@ import { transformMessages } from "../src/providers/transform-messages";
 import type { AudioAttachment, Context, Model, ToolResultMessage, UserMessage } from "../src/types";
 import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "../src/utils";
 import { filterResponsesAudio } from "../src/utils/openai-responses-audio";
+import { finalizeVideoInput } from "../src/utils/openai-responses-video";
 import { clearToolChoiceIncapabilityRegistryForTests } from "../src/utils/tool-choice-capability";
 import { getVideoMediaBudget, MAX_AUDIO_BYTES } from "../src/video-limits";
 
@@ -31,7 +32,7 @@ function read(id: string): ToolResultMessage {
 		timestamp: 2,
 		isError: false,
 		content: [{ type: "text", text: "Audio attached" }],
-		providerMetadata: { type: "audio_read", execution: "client", output: { audio_url: wav } },
+		providerMetadata: { type: "audio_read", execution: "client", output: { audio_url: wav, durationSeconds: 2 } },
 	};
 }
 
@@ -135,6 +136,87 @@ describe("Astra inline audio", () => {
 		expect(result[0].content[0].type).toBe("input_text");
 		expect(result[1].content[0].audio_url === audio_url).toBe(true);
 		expect(item.content[0].type).toBe("input_audio");
+	});
+	test("charges probed seconds for tiny compressed files on both routes without modifying history", async () => {
+		const clips = ["first", "middle", "last"].map(name => ({
+			audio_url: `data:audio/mpeg;base64,${Buffer.from(name).toBase64()}`,
+			durationSeconds: 600,
+		}));
+		const source = { messages: [{ ...user, audioAttachments: clips }] };
+		for (const request of [
+			await buildTransformedCodexRequestBody(codex, source, undefined),
+			buildParams(native, source, undefined, undefined, "none").params,
+		]) {
+			const text = JSON.stringify(request.input);
+			expect(text).not.toContain(clips[0]!.audio_url);
+			expect(text).toContain(clips[1]!.audio_url);
+			expect(text).toContain(clips[2]!.audio_url);
+			expect(text).toContain("decoded audio limit");
+			expect(text).not.toContain("durationSeconds");
+		}
+		expect(source.messages[0]?.audioAttachments.map(clip => clip.durationSeconds)).toEqual([600, 600, 600]);
+	});
+	test("preserves the latest recording at the exact 60 MiB boundary and removes only older video sound", () => {
+		const audio_url = "data:audio/mpeg;base64,YWJj";
+		const frames = [{ timestamp_seconds: 0, image_url: "data:image/jpeg;base64,YWJj" }];
+		const build = (seconds: number) =>
+			finalizeVideoInput(
+				[
+					{
+						type: "video_read_call",
+						execution: "client",
+						video_id: "v",
+						status: "completed",
+						call_id: "c",
+						start_seconds: 0,
+						end_seconds: seconds,
+					},
+					{
+						type: "video_read_call_output",
+						execution: "client",
+						call_id: "c",
+						output: { frames, audio: { start_seconds: 0, audio_url: wav } },
+					},
+					{ role: "user", content: [{ type: "input_audio", audio_url }] },
+				],
+				true,
+				{ audio: true, messages: [{ ...user, audioAttachments: [{ audio_url, durationSeconds: 1200 }] }] },
+			);
+		expect(build(110.72)[1]?.output?.audio?.audio_url).toBe(wav);
+		const over = build(110.721);
+		expect(over[1]?.output?.frames).toEqual(frames);
+		expect(over[1]?.output).not.toHaveProperty("audio");
+		expect(over[2]?.content?.[0]?.audio_url).toBe(audio_url);
+	});
+	test("rechecks cloned and unprobed compressed audio introduced by a payload hook", async () => {
+		let sent = "";
+		const files = ["YQ==", "Yg=="].map(data => `data:audio/mpeg;base64,${data}`);
+		await streamOpenAICodexResponses(
+			codex,
+			{ messages: [{ ...user, audioAttachments: files.map(audio_url => ({ audio_url, durationSeconds: 1 })) }] },
+			{
+				apiKey: "test-key",
+				preferWebsockets: false,
+				requestMaxRetries: 0,
+				onPayload: body => ({
+					...structuredClone(body as object),
+					input: [
+						{
+							role: "user",
+							content: [...files, "data:audio/mpeg;base64,Yw==", "data:audio/mpeg;base64,ZA=="].map(
+								audio_url => ({ type: "input_audio", audio_url }),
+							),
+						},
+					],
+				}),
+				fetch: (async (_url: unknown, init?: RequestInit) => {
+					sent = String(init?.body);
+					return new Response("stop", { status: 400 });
+				}) as typeof fetch,
+			},
+		).result();
+		expect(sent.match(/data:audio/g)).toHaveLength(1);
+		expect(sent).toContain("data:audio/mpeg;base64,ZA==");
 	});
 	test("sanitizes structured tool-output audio before replay stringification and preserves nonaudio data", () => {
 		const args = JSON.stringify({ audio_url: "keep-argument" });
