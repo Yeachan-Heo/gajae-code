@@ -594,38 +594,41 @@ pub struct NativePermissionRepairResult {
 
 #[napi(object)]
 pub struct NativeExactFileIdentity {
-	pub dev:               BigInt,
-	pub ino:               BigInt,
-	pub nlink:             Option<BigInt>,
-	pub parent_dev:        Option<BigInt>,
-	pub parent_ino:        Option<BigInt>,
-	pub size:              BigInt,
-	pub mtime_ns:          BigInt,
+	pub dev:                BigInt,
+	pub ino:                BigInt,
+	pub nlink:              Option<BigInt>,
+	pub parent_dev:         Option<BigInt>,
+	pub parent_ino:         Option<BigInt>,
+	pub size:               BigInt,
+	pub mtime_ns:           BigInt,
 	/// Optional POSIX metadata-change timestamp (ctime) for atomic metadata
 	/// generation validation. Ignored on platforms without ctime semantics.
-	pub ctime_ns:          Option<BigInt>,
+	pub ctime_ns:           Option<BigInt>,
 	/// When true, atomically detach a directory rather than deleting a regular
 	/// file.
-	pub directory:         Option<bool>,
+	pub directory:          Option<bool>,
 	/// Keep a regular file in quarantine after its identity has been verified
 	/// instead of unlinking it. This makes cross-device retirement recoverable.
-	pub detach_only:       Option<bool>,
+	pub detach_only:        Option<bool>,
 	/// A caller-persisted, single-component no-replace quarantine destination.
 	/// Required for every exact deletion so authority survives a post-detach
 	/// crash.
-	pub quarantine_name:   Option<String>,
+	pub quarantine_name:    Option<String>,
 	/// SHA-256 of regular-file bytes. Required for regular-file deletion and
 	/// verified from the detached object before unlinking it.
-	pub sha256:            Option<String>,
+	pub sha256:             Option<String>,
 	/// Permit removing exactly this authorized pathname when the inode has other
 	/// hard links. Remaining links are retained after exact quarantine cleanup.
-	pub allow_hard_link:   Option<bool>,
+	pub allow_hard_link:    Option<bool>,
 	/// Require the authorized regular file to retain at least two hard links at
 	/// every identity check. This is used by cleanup paths that remove only a
 	/// surplus alias while preserving the live transcript link.
-	pub require_hard_link: Option<bool>,
+	pub require_hard_link:  Option<bool>,
 	/// Best-effort Unix cleanup of receipt-free append locks after scrubbing.
-	pub reclaim_lock:      Option<bool>,
+	pub reclaim_lock:       Option<bool>,
+	/// Retire an owner-only publication through an exclusive private directory
+	/// without requiring rename flags. Requires a complete single-link receipt.
+	pub retire_publication: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -2194,12 +2197,21 @@ pub fn exact_unlink(path: String, identity: NativeExactFileIdentity) -> NativeEx
 	}
 	#[cfg(unix)]
 	let reclaim_lock = identity.reclaim_lock.unwrap_or(false);
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	let retire_publication = identity.retire_publication.unwrap_or(false);
 	let Some(identity) = exact_file_identity(&identity) else {
 		return NativeExactUnlinkResult::failure("identity_mismatch");
 	};
 	#[cfg(unix)]
 	if reclaim_lock {
 		return platform::unlink_append_lock(Path::new(&path), &identity);
+	}
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	if retire_publication {
+		return match platform::retire_publication(Path::new(&path), &identity) {
+			Ok(()) => NativeExactUnlinkResult::success(),
+			Err(code) => NativeExactUnlinkResult::failure(code),
+		};
 	}
 	platform::exact_unlink(Path::new(&path), &identity)
 }
@@ -7568,9 +7580,28 @@ pub(crate) mod platform {
 		destination: &Path,
 		expected: &ExactFileIdentity,
 	) -> Result<super::RecoveryFsIdentity, &'static str> {
+		retire_or_publish(source, Some(destination), expected)?.ok_or("destination_identity_changed")
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) fn retire_publication(
+		source: &Path,
+		expected: &ExactFileIdentity,
+	) -> Result<(), &'static str> {
+		retire_or_publish(source, None, expected).map(|_| ())
+	}
+
+	/// With no destination this is compensation, not publication. In either
+	/// case, detach the verified name before removing it: an unlink at the
+	/// public name could delete a racing writer's replacement.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	fn retire_or_publish(
+		source: &Path,
+		destination: Option<&Path>,
+		expected: &ExactFileIdentity,
+	) -> Result<Option<super::RecoveryFsIdentity>, &'static str> {
 		let parent_path = source.parent().ok_or("invalid_request")?;
-		if destination.parent() != Some(parent_path)
-			|| source == destination
+		if destination.is_some_and(|path| path.parent() != Some(parent_path) || source == path)
 			|| expected.directory
 			|| expected.detach_only
 			|| expected.allow_hard_link
@@ -7588,14 +7619,14 @@ pub(crate) mod platform {
 			CString::new(name).map_err(|_| "invalid_request")
 		};
 		let staging = component(source)?;
-		let published = component(destination)?;
+		let published = destination.map(component).transpose()?;
 		let private = expected
 			.quarantine_name
 			.as_deref()
 			.ok_or("invalid_request")?;
 		let quarantine = component(Path::new(private))?;
 		if quarantine == staging
-			|| quarantine == published
+			|| published.as_ref() == Some(&quarantine)
 			|| quarantine.as_bytes() != private.as_bytes()
 		{
 			return Err("invalid_request");
@@ -7609,19 +7640,29 @@ pub(crate) mod platform {
 		}
 		let fd = parent.file.as_raw_fd();
 		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns)?;
-		link_no_replace(fd, &staging, fd, &published)?;
-
-		// From this point no failure may authorize another publication or cleanup
-		// by the caller. Both names must agree even though link and rename can
-		// each advance ctime.
-		let finish = || -> Option<super::RecoveryFsIdentity> {
-			let pair_matches = |other_fd, other: &CString| {
-				let published_stat = published_source_stat(fd, &published, &original)?;
-				let other_stat = published_source_stat(other_fd, other, &original)?;
-				(published_stat.st_nlink == 2 && read_stat_unchanged(&published_stat, &other_stat))
-					.then_some(other_stat)
+		if let Some(target) = &published {
+			link_no_replace(fd, &staging, fd, target)?;
+		}
+		let links = if published.is_some() { 2 } else { 1 };
+		// Link and rename each advance ctime. Check against the original
+		// before detach, or against the other live name when there are two.
+		let finish = || -> Option<()> {
+			let matches = |other_fd, other: &CString| {
+				let stat = published_source_stat(other_fd, other, &original)?;
+				if stat.st_nlink != links {
+					return None;
+				}
+				if let Some(target) = &published {
+					let live = published_source_stat(fd, target, &original)?;
+					if !read_stat_unchanged(&live, &stat) {
+						return None;
+					}
+				} else if other_fd == fd && !read_stat_unchanged(&original, &stat) {
+					return None;
+				}
+				Some(stat)
 			};
-			pair_matches(fd, &staging)?;
+			matches(fd, &staging)?;
 			// A private directory lets us detach without rename flags on NFS. A
 			// substituted staging generation is retained, never unlinked in place.
 			let claimed = create_exchange_placeholder(fd, &quarantine, true).ok()?;
@@ -7641,13 +7682,13 @@ pub(crate) mod platform {
 			) {
 				return None;
 			}
-			pair_matches(fd, &staging)?;
+			matches(fd, &staging)?;
 			// SAFETY: both directories are retained and the component is live.
 			if unsafe { libc::renameat(fd, staging.as_ptr(), dir, staging.as_ptr()) } != 0 {
 				return None;
 			}
-			let hashed = linked_generation(dir, &staging, expected, 2, None).ok()?;
-			if !read_stat_unchanged(&hashed, &pair_matches(dir, &staging)?) {
+			let hashed = linked_generation(dir, &staging, expected, links, None).ok()?;
+			if !read_stat_unchanged(&hashed, &matches(dir, &staging)?) {
 				return None;
 			}
 			// SAFETY: dir retains the private directory and staging is NUL-terminated.
@@ -7661,6 +7702,24 @@ pub(crate) mod platform {
 			if unsafe { libc::unlinkat(fd, quarantine.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
 				return None;
 			}
+			Some(())
+		};
+		finish().ok_or(if published.is_some() {
+			"destination_identity_changed"
+		} else {
+			"retirement_unproven"
+		})?;
+		let Some(published) = published else {
+			parent
+				.file
+				.sync_all()
+				.map_err(|_| "durability_not_provable")?;
+			if !verify_authority(&parent, "directory").ok {
+				return Err("identity_mismatch");
+			}
+			return Ok(None);
+		};
+		let receipt = || {
 			let stat = linked_generation(fd, &published, expected, 1, None).ok()?;
 			if !verify_authority(&parent, "directory").ok
 				|| !read_stat_unchanged(&stat, &published_source_stat(fd, &published, &original)?)
@@ -7677,7 +7736,7 @@ pub(crate) mod platform {
 				sha256:   Some(hex_digest(expected.sha256?)),
 			})
 		};
-		finish().ok_or("destination_identity_changed")
+		receipt().map(Some).ok_or("destination_identity_changed")
 	}
 
 	fn link_no_replace(
@@ -20264,6 +20323,33 @@ mod exact_replace_path_tests {
 				receipt.sha256.as_deref(),
 				Some("239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5")
 			);
+		}
+
+		#[test]
+		fn linked_receipt_compensates_without_exchange_or_no_replace_flags() {
+			let (root, source, destination, expected) = fixture();
+			let receipt =
+				platform::publish_linked_file(&source, &destination, &expected).expect("publish");
+			let mut terminal = expected;
+			terminal.ctime_ns = Some(receipt.ctime_ns.parse().unwrap());
+			platform::retire_publication(&destination, &terminal).expect("retire");
+			assert_eq!(fs::read_dir(root.0.as_path()).unwrap().count(), 0);
+		}
+
+		#[test]
+		fn linked_receipt_cleanup_preserves_changed_generation_and_occupied_quarantine() {
+			let (root, source, _, expected) = fixture();
+			let private = root.0.join(".private");
+			fs::create_dir(&private).unwrap();
+			fs::write(private.join("peer"), b"evidence").unwrap();
+			assert!(platform::retire_publication(&source, &expected).is_err());
+			assert_eq!(fs::read(private.join("peer")).unwrap(), b"evidence");
+			fs::rename(private, root.0.join("old")).unwrap();
+			fs::rename(&source, root.0.join("original")).unwrap();
+			fs::write(&source, b"payload").unwrap();
+			fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+			assert_eq!(platform::retire_publication(&source, &expected), Err("identity_mismatch"));
+			assert_eq!(fs::read(&source).unwrap(), b"payload");
 		}
 
 		#[test]

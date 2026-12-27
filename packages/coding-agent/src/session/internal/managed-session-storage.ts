@@ -4625,6 +4625,7 @@ export function removePublishedFileExpected(pathname: string, expected: ManagedF
 		throw new Error("source_changed");
 	// exactUnlink checks the digest itself; do not rehash the whole file here.
 	const removed = nativeSessionStorage().exactUnlink(pathname, {
+		retirePublication: true,
 		dev: expected.dev,
 		ino: expected.ino,
 		nlink: expected.nlink,
@@ -4787,24 +4788,23 @@ export async function publishManagedFileNoReplace(
 		}
 
 		if (stagingIdentity && (linkPublished || !renameAttempted || (outcome && mayCleanCurrentStaging(outcome)))) {
-			await fsp
-				.lstat(staging, { bigint: true })
-				.then(async stat => {
-					if (
-						stat.dev !== stagingIdentity?.dev ||
-						stat.ino !== stagingIdentity.ino ||
-						(receiptParent && !sameIdentity(identity(stat), identity(stagingIdentity)))
-					)
-						throw new Error("staging_identity_changed");
-					if (receiptParent) assertManagedDirectoryRoot(receiptParent);
-					await fsp.unlink(staging);
-					// A link-fallback publication is complete only once the staging name is
-					// durably gone; otherwise a crash can restore it and leave nlink=2.
-					if (linkPublished && failure === undefined) await fsyncDirectoryAsync(parent);
-				})
-				.catch(error => {
-					if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
-				});
+			try {
+				if (receiptParent && expectedDigest) {
+					assertManagedDirectoryRoot(receiptParent);
+					removePublishedFileExpected(staging, identity(stagingIdentity, expectedDigest));
+				} else {
+					const stat = await fsp.lstat(staging, { bigint: true });
+					if (stat.dev !== stagingIdentity.dev || stat.ino !== stagingIdentity.ino) {
+						failure ??= new Error("staging_identity_changed");
+					} else {
+						await fsp.unlink(staging);
+						// Sync the ordinary fallback's staging unlink to prevent nlink=2 after a crash.
+						if (linkPublished && failure === undefined) await fsyncDirectoryAsync(parent);
+					}
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") failure ??= error;
+			}
 		}
 	}
 	if (failure !== undefined) throw failure;

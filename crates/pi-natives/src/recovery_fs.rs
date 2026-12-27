@@ -320,8 +320,20 @@ fn linkat_no_replace(
 	source_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	expected: Option<&RecoveryFsIdentity>,
 	release_source_authority: impl FnOnce(),
 ) -> Result<(), FileNoReplaceError> {
+	let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
+	let source = open_owner_only_link(source_parent, source_name)
+		.map_err(|_| FileNoReplaceError::PreMutation(stale()))?;
+	let original =
+		statat(source_parent, source_name).map_err(|_| FileNoReplaceError::PreMutation(stale()))?;
+	let pinned = regular_identity(&source).map_err(|_| FileNoReplaceError::PreMutation(stale()))?;
+	if !stat_matches_regular_identity(&original, &pinned)
+		|| expected.is_some_and(|identity| !stat_matches_regular_identity(&original, identity))
+	{
+		return Err(FileNoReplaceError::PreMutation(stale()));
+	}
 	// SAFETY: both parents own valid fds and both names are live NUL-terminated
 	// strings for this syscall; flags are 0, so a symlink source is linked as-is.
 	let linked = unsafe {
@@ -336,21 +348,109 @@ fn linkat_no_replace(
 	if linked != 0 {
 		return Err(FileNoReplaceError::PreMutation(std::io::Error::last_os_error()));
 	}
-	// Publication has committed: the destination is an independent link to the
-	// verified inode. Only now may the staged descriptor be released, and it must
-	// be released before the unlink below (see the note above).
+	let verify_pair = |parent: &File, name: &CString| -> std::io::Result<()> {
+		let alias = statat(parent, name).map_err(|_| stale())?;
+		let published = statat(destination_parent, destination_name).map_err(|_| stale())?;
+		// Both link and rename may change ctime. Compare it across the two
+		// names within each observation, not against the pre-link timestamp.
+		for stat in [&alias, &published] {
+			if stat.st_dev != original.st_dev
+				|| stat.st_ino != original.st_ino
+				|| stat.st_mode != original.st_mode
+				|| stat.st_uid != original.st_uid
+				|| stat.st_gid != original.st_gid
+				|| stat.st_size != original.st_size
+				|| stat_mtime_ns(stat) != stat_mtime_ns(&original)
+				|| stat_ctime_ns(stat) != stat_ctime_ns(&published)
+				|| stat.st_nlink != 2
+			{
+				return Err(stale());
+			}
+		}
+		Ok(())
+	};
+	verify_pair(source_parent, source_name).map_err(FileNoReplaceError::PostMutation)?;
+	drop(source);
 	release_source_authority();
 	#[cfg(test)]
 	if let Some(code) = take_post_link_unlink_fault() {
 		return Err(FileNoReplaceError::PostMutation(std::io::Error::from_raw_os_error(code)));
 	}
-	// SAFETY: the source parent fd and name remain valid; the destination now
-	// owns an independent hard link to the same inode.
-	let unlinked = unsafe { libc::unlinkat(source_parent.as_raw_fd(), source_name.as_ptr(), 0) };
-	if unlinked != 0 {
-		return Err(FileNoReplaceError::PostMutation(std::io::Error::last_os_error()));
+	// Make the surviving name durable before retiring the staged link. Leave
+	// the caller's final parent-sync evidence and fault queue independent.
+	destination_parent
+		.sync_all()
+		.map_err(FileNoReplaceError::PostMutation)?;
+	let private = format!(
+		".gjc-link-alias-{}-{}",
+		std::process::id(),
+		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed)
+	);
+	retire_private_file(source_parent, source_name, &private, verify_pair)
+		.map_err(FileNoReplaceError::PostMutation)?;
+	let terminal = statat(destination_parent, destination_name)
+		.map_err(|_| FileNoReplaceError::PostMutation(stale()))?;
+	if !stat_matches_regular_identity_after_rename(&terminal, &pinned) {
+		return Err(FileNoReplaceError::PostMutation(stale()));
 	}
 	Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn retire_private_file(
+	parent: &File,
+	name: &CString,
+	private: &str,
+	verify: impl Fn(&File, &CString) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+	let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
+	let directory = CString::new(private)?;
+	let alias = CString::new("alias")?;
+	verify(parent, name)?;
+	// SAFETY: the retained parent and generated single component are live.
+	if unsafe { libc::mkdirat(parent.as_raw_fd(), directory.as_ptr(), 0o700) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	let isolated = open_existing_directory(parent, private).map_err(|_| stale())?;
+	let metadata = isolated.metadata()?;
+	// SAFETY: geteuid takes no arguments.
+	if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o7777 != 0o700 {
+		return Err(stale());
+	}
+	// Only this operation uses the newly claimed directory. Plain renameat
+	// needs neither rename flag. Never unlink through the public source name:
+	// a racing replacement must survive, even if moved into isolation.
+	if !tree_names(isolated.as_raw_fd())
+		.map_err(|_| stale())?
+		.is_empty()
+	{
+		return Err(stale());
+	}
+	// SAFETY: both retained directories and single-component names are live.
+	if unsafe {
+		libc::renameat(parent.as_raw_fd(), name.as_ptr(), isolated.as_raw_fd(), alias.as_ptr())
+	} != 0
+	{
+		return Err(std::io::Error::last_os_error());
+	}
+	isolated.sync_all()?;
+	parent.sync_all()?;
+	verify(&isolated, &alias)?;
+	// SAFETY: only the proven alias inside the retained private directory is
+	// removed.
+	if unsafe { libc::unlinkat(isolated.as_raw_fd(), alias.as_ptr(), 0) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	isolated.sync_all()?;
+	let named = statat(parent, &directory).map_err(|_| stale())?;
+	if named.st_dev != metadata.dev() || named.st_ino != metadata.ino() {
+		return Err(stale());
+	}
+	// SAFETY: the retained parent's child was checked against the private fd.
+	if unsafe { libc::unlinkat(parent.as_raw_fd(), directory.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	parent.sync_all()
 }
 
 #[cfg(target_os = "linux")]
@@ -623,6 +723,7 @@ fn rename_file_no_replace(
 	source_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	expected: Option<&RecoveryFsIdentity>,
 	release_source_authority: impl FnOnce(),
 ) -> Result<NoReplacePrimitive, FileNoReplaceError> {
 	match renameat2_no_replace(source_parent, source_name, destination_parent, destination_name) {
@@ -632,6 +733,7 @@ fn rename_file_no_replace(
 			source_name,
 			destination_parent,
 			destination_name,
+			expected,
 			release_source_authority,
 		)
 		.map(|()| NoReplacePrimitive::Linkat),
@@ -852,7 +954,14 @@ fn rename_reaper_quarantine_no_replace(
 		return Err(FileNoReplaceError::PreMutation(std::io::Error::from_raw_os_error(libc::EIO)));
 	}
 	let expected_inode = (source_stat.st_dev, source_stat.st_ino);
-	match rename_file_no_replace(recovery, source_name, recovery, quarantine_name, || {}) {
+	match rename_file_no_replace(
+		recovery,
+		source_name,
+		recovery,
+		quarantine_name,
+		Some(expected_identity),
+		|| {},
+	) {
 		Err(FileNoReplaceError::PostMutation(error)) => {
 			if rollback_owner_only_link_pair(
 				recovery,
@@ -3883,7 +3992,7 @@ fn reap_managed_recovery_candidate(
 	{
 		// Restore an unexpected object when the original name remains free; if it
 		// does not, preserve it under the fresh managed-family quarantine name.
-		let _ = rename_file_no_replace(recovery, &quarantine, recovery, name, || {});
+		let _ = rename_file_no_replace(recovery, &quarantine, recovery, name, None, || {});
 		return ReaperCandidateResult::Preserved;
 	}
 	let Ok(final_named_stat) = statat(recovery, &quarantine) else {
@@ -4114,6 +4223,12 @@ fn rename_managed_file_no_replace_inner(
 	}
 	let (source_parent, source_name) = open_parent(root, source)?;
 	let (destination_parent, destination_name) = open_parent(root, destination)?;
+	let source_identity = regular_identity(&source_file)?;
+	if source_identity.ctime_ns != ctime_ns
+		|| !stat_matches_regular_identity(&statat(&source_parent, &source_name)?, &source_identity)
+	{
+		return Err("identity_mismatch".into());
+	}
 	// The staged descriptor stays open across publication and is released only
 	// between the fallback's link and its staging unlink, so NFS removes the
 	// staging name instead of silly-renaming it. See `linkat_no_replace`.
@@ -4122,6 +4237,7 @@ fn rename_managed_file_no_replace_inner(
 		&source_name,
 		&destination_parent,
 		&destination_name,
+		Some(&source_identity),
 		move || drop(source_file),
 	);
 	let primitive = result.map_err(retained_file_publish_error)?;
@@ -4233,10 +4349,14 @@ fn remove_managed(
 	// than silly-renamed. Keeping it open past the unlink would leave the detached
 	// object double-linked on NFS, and every subsequent proof below would fail as
 	// `rollback_unavailable` even though the detach committed correctly.
-	if let Err(error) =
-		rename_file_no_replace(&source_parent, &name, &recovery_parent, &quarantine, move || {
-			drop(authorized);
-		}) {
+	if let Err(error) = rename_file_no_replace(
+		&source_parent,
+		&name,
+		&recovery_parent,
+		&quarantine,
+		Some(&authorized_identity),
+		move || drop(authorized),
+	) {
 		if error.committed() {
 			return Err("rollback_unavailable");
 		}
@@ -4741,6 +4861,7 @@ fn replace_managed(
 		&candidate_name,
 		&candidate_parent,
 		&completed_candidate_name,
+		Some(&terminal_displaced_identity),
 		move || drop(displaced),
 	)
 	.is_err()
@@ -4813,6 +4934,7 @@ fn install_inner(
 		&source_name,
 		&destination_parent,
 		&destination_name,
+		Some(&source_identity),
 		move || drop(source_file),
 	);
 	let primitive = result.map_err(retained_file_publish_error)?;
@@ -6735,15 +6857,16 @@ mod tests {
 		let destination_name = CString::new("destination").expect("destination name");
 
 		fs::write(dir.join("source"), b"payload").expect("seed source");
-		linkat_no_replace(&parent, &source_name, &parent, &destination_name, || ())
+		linkat_no_replace(&parent, &source_name, &parent, &destination_name, None, || ())
 			.expect("link publish on the real filesystem");
 		assert_eq!(fs::read(dir.join("destination")).expect("published destination"), b"payload");
 		assert!(!dir.join("source").exists(), "staging source removed after publish");
 
 		fs::write(dir.join("collision"), b"other").expect("seed collision source");
 		let collision_name = CString::new("collision").expect("collision name");
-		let error = linkat_no_replace(&parent, &collision_name, &parent, &destination_name, || ())
-			.expect_err("no-replace must refuse an existing destination");
+		let error =
+			linkat_no_replace(&parent, &collision_name, &parent, &destination_name, None, || ())
+				.expect_err("no-replace must refuse an existing destination");
 		assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
 		assert!(dir.join("collision").exists(), "source is untouched on collision");
 		assert_eq!(
@@ -6752,6 +6875,71 @@ mod tests {
 		);
 
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn retained_link_preserves_source_replaced_after_publication() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").expect("source name");
+		let destination = CString::new("destination").expect("destination name");
+		let original = managed_file(&parent, "source", b"A");
+		let replacement = managed_file(&parent, "replacement", b"B");
+		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EINVAL)]);
+		let result =
+			rename_file_no_replace(&parent, &source, &parent, &destination, Some(&original), || {
+				fs::rename(temporary.0.join("replacement"), temporary.0.join("source"))
+					.expect("replace the source after linkat");
+			});
+		assert!(matches!(result, Err(FileNoReplaceError::PostMutation(_))));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &source).expect("replacement source"),
+			&replacement
+		));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &destination).expect("original destination"),
+			&original
+		));
+	}
+
+	#[test]
+	fn retained_alias_preserves_a_replacement_moved_into_isolation() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").expect("source name");
+		let dir = &temporary.0;
+		fs::write(dir.join("source"), b"A").expect("seed source");
+		fs::hard_link(dir.join("source"), dir.join("destination")).expect("publish A");
+		fs::write(dir.join("replacement"), b"B").expect("seed replacement");
+		let original = statat(&parent, &source).expect("initial pair");
+		let result = retire_private_file(&parent, &source, "private", |directory, name| {
+			let named = statat(directory, name).expect("observe current alias");
+			if named.st_ino != original.st_ino || named.st_nlink != 2 {
+				return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+			}
+			// Replace A just after observing the public pair, before renameat.
+			fs::rename(dir.join("replacement"), dir.join("source"))
+		});
+		assert_eq!(result.expect_err("reject isolated B").raw_os_error(), Some(libc::ESTALE));
+		assert_eq!(fs::read(dir.join("private/alias")).expect("preserved evidence"), b"B");
+		assert_eq!(fs::read(dir.join("destination")).expect("published file"), b"A");
+	}
+
+	#[test]
+	fn retained_alias_collision_does_not_reuse_a_private_directory() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").expect("source name");
+		let dir = &temporary.0;
+		fs::write(dir.join("source"), b"A").expect("seed source");
+		fs::hard_link(dir.join("source"), dir.join("destination")).expect("publish A");
+		fs::create_dir(dir.join("occupied")).expect("claim directory");
+		fs::write(dir.join("occupied/alias"), b"B").expect("seed collision");
+		let error = retire_private_file(&parent, &source, "occupied", |_, _| Ok(()))
+			.expect_err("refuse to enter occupied directory");
+		assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+		assert_eq!(fs::read(dir.join("occupied/alias")).expect("read collision"), b"B");
+		assert_eq!(statat(&parent, &source).expect("untouched source").st_nlink, 2);
 	}
 
 	/// The staged descriptor must be released between the publishing link and
@@ -6768,7 +6956,7 @@ mod tests {
 		fs::write(temporary.0.join("source"), b"payload").expect("seed source");
 
 		let observed = Cell::new(None);
-		linkat_no_replace(&parent, &source_name, &parent, &destination_name, || {
+		linkat_no_replace(&parent, &source_name, &parent, &destination_name, None, || {
 			observed.set(Some((
 				temporary.0.join("destination").exists(),
 				temporary.0.join("source").exists(),
@@ -6783,6 +6971,17 @@ mod tests {
 			 name is unlinked"
 		);
 		assert!(!temporary.0.join("source").exists(), "staging name removed after release");
+		assert_eq!(
+			statat(&parent, &destination_name)
+				.expect("destination")
+				.st_nlink,
+			1
+		);
+		assert_eq!(
+			fs::read_dir(&temporary.0).expect("parent").count(),
+			1,
+			"private directory retired"
+		);
 	}
 
 	/// Opt-in end-to-end regression for the managed publish path on a filesystem
