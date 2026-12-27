@@ -145,6 +145,10 @@ function seed(workspace: string): SessionState {
 	};
 }
 
+async function bindTurn(commandId: string): Promise<void> {
+	await writeSessionState(root, { ...seed(root), promptCommandId: commandId });
+}
+
 beforeEach(async () => {
 	root = await mkdtemp(path.join(tmpdir(), "h"));
 	await writeSessionState(root, seed(root));
@@ -165,7 +169,8 @@ describe("owner frame -> observability", () => {
 		const transport = new FrameTransport();
 		owner = new RuntimeOwner({ root, sessionId: SID, transport });
 		const info = await owner.start();
-		transport.emit({ type: "agent_start" });
+		await bindTurn("tools");
+		transport.emit({ type: "agent_start", commandId: "tools" });
 		transport.emit({
 			type: "tool_execution_start",
 			toolCallId: "t1",
@@ -178,7 +183,7 @@ describe("owner frame -> observability", () => {
 			toolName: "bash",
 			result: { details: { status: "ok" } },
 		});
-		transport.emit({ type: "agent_end" });
+		transport.emit({ type: "agent_end", commandId: "tools" });
 		const events = await waitForEventKind("rpc_agent_completed");
 		const kinds = events.map(e => e.kind);
 		expect(kinds).toContain("rpc_tool_started");
@@ -326,10 +331,12 @@ describe("owner frame -> observability", () => {
 		owner = new RuntimeOwner({ root, sessionId: SID, transport });
 		const info = await owner.start();
 		for (let turn = 0; turn < 8; turn++) {
-			transport.emit({ type: "agent_start" });
+			const commandId = `turn-${turn}`;
+			await bindTurn(commandId);
+			transport.emit({ type: "agent_start", commandId });
 			for (let i = 0; i < 500; i++)
 				transport.emit({ type: "message_update", messageId: `m${turn}`, delta: "noise" });
-			transport.emit({ type: "agent_end" });
+			transport.emit({ type: "agent_end", commandId });
 			const obs = obsOf(
 				(await callEndpoint(info.socketPath, { verb: "observe", input: {} })) as Record<string, unknown>,
 			);
@@ -347,6 +354,8 @@ describe("owner frame -> observability", () => {
 		owner = new RuntimeOwner({ root, sessionId: SID, transport });
 		const info = await owner.start();
 		for (let turn = 0; turn < 8; turn++) {
+			const commandId = `turn-${turn}`;
+			await bindTurn(commandId);
 			// Every frame sequence lands between observe polls.
 			transport.emit({
 				type: "tool_execution_start",
@@ -360,7 +369,7 @@ describe("owner frame -> observability", () => {
 				toolName: "read",
 				result: { details: { status: "ok" } },
 			});
-			transport.emit({ type: "agent_end" });
+			transport.emit({ type: "agent_end", commandId });
 			const obs = obsOf(
 				(await callEndpoint(info.socketPath, { verb: "observe", input: {} })) as Record<string, unknown>,
 			);
@@ -504,6 +513,156 @@ describe("owner frame -> observability", () => {
 		});
 	}
 
+	for (const terminal of [{ type: "agent_end" }, { type: "agent_end", commandId: "foreign" }]) {
+		for (const restart of [false, true]) {
+			it(`dispatches first operate despite ${terminal.commandId ?? "unbound"} end (restart=${restart})`, async () => {
+				let transport = new FrameTransport();
+				owner = finishingOwner(transport);
+				let info = await owner.start();
+				transport.emit(terminal);
+				if (restart) {
+					await owner.stop();
+					transport = new FrameTransport();
+					owner = finishingOwner(transport);
+					info = await owner.start();
+				}
+				let sends = 0;
+				transport.sendPrompt = async () => {
+					sends++;
+					transport.emit({ type: "agent_start", commandId: "requested" });
+					return { commandId: "requested", ack: true };
+				};
+				transport.waitForAgentStart = async () => ({ cursor: transport.eventCursor() });
+				const result = await callEndpoint(info.socketPath, {
+					verb: "operate",
+					input: { goal: "requested", maxIterations: 1 },
+				});
+				expect(sends).toBe(1);
+				expect(result).toMatchObject({ ok: false, state: { lifecycle: "observing" } });
+				expect((await readSessionState(root, SID))?.promptCommandId).toBe("requested");
+				expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+			});
+		}
+	}
+
+	for (const timing of ["before timeout", "after timeout", "after restart"]) {
+		it(`retains an ACK without start until its end ${timing}`, async () => {
+			let transport = new FrameTransport();
+			let sends = 0;
+			const send = async () => {
+				sends++;
+				return { commandId: "acked", ack: true };
+			};
+			transport.sendPrompt = send;
+			transport.waitForAgentStart = async () => {
+				if (timing === "before timeout") transport.emit({ type: "agent_end", commandId: "acked" });
+				return null;
+			};
+			owner = finishingOwner(transport);
+			let info = await owner.start();
+			const submit = { verb: "submit", input: { prompt: "finish" } } as const;
+			const operate = { verb: "operate", input: { goal: "finish", maxIterations: 2 } } as const;
+			expect(await callEndpoint(info.socketPath, submit)).toMatchObject({
+				ok: false,
+				evidence: { accepted: false, commandId: "acked" },
+			});
+			expect((await readSessionState(root, SID))?.promptCommandId).toBe("acked");
+			if (timing === "after restart") {
+				await owner.stop();
+				transport = new FrameTransport();
+				transport.sendPrompt = send;
+				owner = finishingOwner(transport);
+				info = await owner.start();
+				transport.emit({ type: "agent_end" });
+				transport.emit({ type: "agent_end", commandId: "foreign" });
+				expect(await callEndpoint(info.socketPath, submit)).toMatchObject({ ok: false });
+				expect(await callEndpoint(info.socketPath, operate)).toMatchObject({ ok: false });
+				expect(sends).toBe(1);
+				expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+				expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
+			}
+			if (timing !== "before timeout") transport.emit({ type: "agent_end", commandId: "acked" });
+			await callEndpoint(info.socketPath, { verb: "observe", input: {} });
+			const ends = (await readEvents(root, SID, 0)).filter(event => event.kind === "rpc_agent_completed");
+			expect(ends).toHaveLength(1);
+			expect(await readSessionState(root, SID)).toMatchObject({
+				lifecycle: "finalizing",
+				promptCommandId: "acked",
+				completionEventId: ends[0]?.eventId,
+			});
+			expect(await callEndpoint(info.socketPath, operate)).toMatchObject({
+				ok: true,
+				state: { lifecycle: "completed" },
+			});
+			expect(sends).toBe(1);
+			expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+		});
+	}
+
+	it("records the ACK before waiting for start and never finalizes a preflight failure", async () => {
+		const transport = new FrameTransport();
+		const send = spyOn(transport, "sendPrompt");
+		let waiting: SessionState | null | undefined;
+		transport.waitForAgentStart = async () => {
+			waiting = await readSessionState(root, SID);
+			transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed", phase: "pre_start" } });
+			return null;
+		};
+		owner = finishingOwner(transport);
+		const info = await owner.start();
+		const request = { verb: "operate", input: { goal: "finish", maxIterations: 2 } } as const;
+		expect(await callEndpoint(info.socketPath, request)).toMatchObject({ ok: false });
+		expect(waiting).toMatchObject({ lifecycle: "submitted", promptCommandId: "c" });
+		transport.emit({ type: "agent_end", commandId: "c" });
+		expect(await callEndpoint(info.socketPath, request)).toMatchObject({
+			ok: false,
+			state: { lifecycle: "blocked" },
+		});
+		expect(send).toHaveBeenCalledTimes(1);
+		expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+	});
+
+	it("does not reinject an ACKed operate when neither start nor end arrives", async () => {
+		const transport = new FrameTransport();
+		const send = spyOn(transport, "sendPrompt");
+		owner = finishingOwner(transport);
+		const info = await owner.start();
+		const input = { goal: "finish", maxIterations: 3 };
+		expect(await callEndpoint(info.socketPath, { verb: "operate", input })).toMatchObject({ ok: false });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect((await readSessionState(root, SID))?.promptCommandId).toBe("c");
+		await owner.stop();
+		const restarted = new FrameTransport();
+		const retry = spyOn(restarted, "sendPrompt");
+		owner = finishingOwner(restarted);
+		const next = await owner.start();
+		expect(await callEndpoint(next.socketPath, { verb: "operate", input })).toMatchObject({ ok: false });
+		expect(retry).not.toHaveBeenCalled();
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+	});
+
+	it("does not bind an early or late terminal for a command without ACK", async () => {
+		const transport = new FrameTransport();
+		transport.sendPrompt = async () => {
+			transport.emit({ type: "agent_end", commandId: "rejected" });
+			return { commandId: "rejected", ack: false };
+		};
+		owner = finishingOwner(transport);
+		const info = await owner.start();
+		const submit = await callEndpoint(info.socketPath, { verb: "submit", input: { prompt: "finish" } });
+		expect(submit).toMatchObject({ ok: false, evidence: { accepted: false } });
+		transport.emit({ type: "agent_end", commandId: "rejected" });
+		await callEndpoint(info.socketPath, { verb: "observe", input: {} });
+		expect((await readSessionState(root, SID))?.promptCommandId).toBeFalsy();
+		expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("rpc_agent_completed");
+		const send = spyOn(transport, "sendPrompt").mockResolvedValue({ commandId: "retry", ack: true });
+		await callEndpoint(info.socketPath, { verb: "operate", input: { goal: "finish", maxIterations: 0 } });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect((await readSessionState(root, SID))?.promptCommandId).toBe("retry");
+	});
+
 	it("classifies a new zero-budget turn that finishes before ACK without submitting twice", async () => {
 		const transport = new FrameTransport();
 		let sends = 0;
@@ -548,6 +707,12 @@ describe("owner frame -> observability", () => {
 		const obs = await callEndpoint(next.socketPath, { verb: "observe", input: {} });
 		expect(obs).toMatchObject({ state: { lifecycle: "observing" } });
 		restarted.emit({ type: "agent_end", commandId: "c" });
+		const different = await callEndpoint(next.socketPath, {
+			verb: "operate",
+			input: { ...input, goal: "different goal" },
+		});
+		expect(different).toMatchObject({ ok: false });
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 		const retry = await callEndpoint(next.socketPath, { verb: "operate", input });
 		expect(retry).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
@@ -556,8 +721,9 @@ describe("owner frame -> observability", () => {
 	it("resumes a matching durable completion after restart without resubmission", async () => {
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);
+		await bindTurn("durable");
 		await owner.start();
-		transport.emit({ type: "agent_end" });
+		transport.emit({ type: "agent_end", commandId: "durable" });
 		await owner.stop();
 		const restarted = new FrameTransport();
 		restarted.sendPrompt = async () => {
@@ -571,6 +737,37 @@ describe("owner frame -> observability", () => {
 		});
 		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
+	it.each([
+		"absent",
+		"different",
+	])("rejects inherited finalizing with a durable event but %s command binding", async binding => {
+		await bindTurn("prior");
+		const transport = new FrameTransport();
+		owner = finishingOwner(transport);
+		await owner.start();
+		transport.emit({ type: "agent_end", commandId: "prior" });
+		await owner.stop();
+		const state = await readSessionState(root, SID);
+		if (!state?.completionEventId) throw new Error("missing fixture completion");
+		expect(await readEvents(root, SID, 0)).toContainEqual(
+			expect.objectContaining({ eventId: state.completionEventId, kind: "rpc_agent_completed" }),
+		);
+		if (binding === "absent") delete state.promptCommandId;
+		else state.promptCommandId = "different";
+		await writeSessionState(root, state);
+		const restarted = new FrameTransport();
+		const send = spyOn(restarted, "sendPrompt");
+		owner = finishingOwner(restarted);
+		const info = await owner.start();
+		const result = await callEndpoint(info.socketPath, {
+			verb: "operate",
+			input: { goal: "finish", maxIterations: 1 },
+		});
+		expect(result).toMatchObject({ ok: false });
+		expect(send).not.toHaveBeenCalled();
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
 	});
 
 	it("does not credit an unrelated terminal to inherited unmarked finalizing state", async () => {
@@ -605,8 +802,11 @@ describe("owner frame -> observability", () => {
 		const transport = new FrameTransport();
 		owner = finishingOwner(transport);
 		const info = await owner.start();
-		transport.emit({ type: "agent_end" });
-		await callEndpoint(info.socketPath, { verb: "observe", input: {} });
+		await bindTurn("prior");
+		transport.emit({ type: "agent_end", commandId: "prior" });
+		expect(obsOf(await callEndpoint(info.socketPath, { verb: "observe", input: {} })).observedSignals).toContain(
+			"completed",
+		);
 		await writeSessionState(root, seed(root));
 		transport.sendPrompt = async () => {
 			transport.emit({ type: "agent_start" });
@@ -842,7 +1042,8 @@ describe("owner frame -> observability", () => {
 		});
 		owner = runtime;
 		const info = await runtime.start();
-		transport.emit({ type: "agent_end" });
+		await bindTurn("write-failure");
+		transport.emit({ type: "agent_end", commandId: "write-failure" });
 
 		const response = (await callEndpoint(info.socketPath, { verb: "observe", input: {} })) as Record<string, any>;
 		expect(response.ok).toBe(false);

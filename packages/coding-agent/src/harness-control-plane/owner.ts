@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { AgentWireOwnerObservation } from "../modes/shared/agent-wire/event-contract";
@@ -153,6 +153,20 @@ const DEFAULT_HEARTBEAT_MS = 10_000;
 const DEFAULT_ACCEPT_TIMEOUT_MS = 60_000;
 const DEFAULT_CLEANUP_RETRY_MS = 500;
 const MAX_RETAINED_CLEANUP_FAILURES = 32;
+const FAILED_PROMPT = "prompt-terminal-failed";
+
+function hasCommandCompletion(state: SessionState, events: EventEnvelope[]): boolean {
+	return (
+		!!state.promptCommandId &&
+		!!state.completionEventId &&
+		events.some(
+			event =>
+				event.eventId === state.completionEventId &&
+				event.kind === "rpc_agent_completed" &&
+				event.evidence.commandId === state.promptCommandId,
+		)
+	);
+}
 
 export class RuntimeOwner {
 	readonly ownerId: string;
@@ -179,8 +193,7 @@ export class RuntimeOwner {
 	#unsubscribeFrames: (() => void) | null = null;
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
-	#inheritedFinalizing = false;
-	#pendingEnds?: Map<string, { cursor: number; mapped: AgentWireOwnerObservation }>;
+	#pendingEnds?: Map<string, { cursor: number; mapped: AgentWireOwnerObservation; failed: boolean }>;
 	#coalesced = new Map<string, true>();
 	#stopPromise: Promise<void> | null = null;
 	#preserveUnreadableLease = false;
@@ -293,7 +306,6 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
-		this.#inheritedFinalizing = (await readSessionState(root, sessionId))?.lifecycle === "finalizing";
 		await this.#server.listen();
 		await this.#emit("info", "owner_started", { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch });
 		if (this.#opts.transport.onEventFrame) {
@@ -325,16 +337,23 @@ export class RuntimeOwner {
 			const payload = frame.payload;
 			const event = payload && typeof payload === "object" && "event" in payload ? payload.event : frame;
 			const commandId = event && typeof event === "object" && "commandId" in event ? event.commandId : undefined;
+			const outcome = event && typeof event === "object" && "outcome" in event ? event.outcome : undefined;
+			const failed =
+				!!outcome &&
+				typeof outcome === "object" &&
+				(("kind" in outcome && outcome.kind === "failed") ||
+					("reason" in outcome && outcome.reason === "cancelled"));
 			const pending = this.#pendingEnds;
 			if (mapped.kind === "rpc_agent_completed" && pending) {
 				if (typeof commandId !== "string") return;
-				pending.set(commandId, { cursor: this.#opts.transport.eventCursor(), mapped });
+				if (pending.has(commandId)) return;
+				pending.set(commandId, { cursor: this.#opts.transport.eventCursor(), mapped, failed });
 				// An offline observer treats rpc_agent_completed as terminal. Never
 				// publish that signal until the ACK identifies the owning command.
 				this.#enqueueFrame(() => this.#emit("info", "rpc_agent_end_pending", {}, true));
 				return;
 			}
-			this.#enqueueFrame(() => this.#emitMapped(mapped, commandId));
+			this.#enqueueFrame(() => this.#emitMapped(mapped, commandId, failed));
 		} else if (mapped.coalesceKey) {
 			// Coalesce progress-noise by key; never enqueues a per-frame emit, so a message_update
 			// storm cannot starve semantic frames. Bound memory.
@@ -370,19 +389,46 @@ export class RuntimeOwner {
 	}
 
 	async #acceptPrompt(transport: HarnessSessionTransport, prompt: string, timeout: number): Promise<AcceptanceResult> {
-		const ends = new Map<string, { cursor: number; mapped: AgentWireOwnerObservation }>();
+		const ends = new Map<string, { cursor: number; mapped: AgentWireOwnerObservation; failed: boolean }>();
 		this.#pendingEnds = ends;
 		let result: AcceptanceResult | undefined;
+		let acknowledgedAt: number | undefined;
 		try {
 			// A prior turn may have finished while operate_started was being recorded.
 			await this.#drainOperateFrames();
-			const { lifecycle, promptCommandId } = await this.#loadState();
+			const { lifecycle, promptCommandId, promptStartPending, blockers } = await this.#loadState();
+			if (blockers.includes(FAILED_PROMPT)) throw new Error(FAILED_PROMPT);
+			if (promptStartPending) throw new Error("prompt-start-pending");
 			if (isTerminal(lifecycle) || lifecycle === "finalizing") throw new Error(`lifecycle-not-idle:${lifecycle}`);
-			result = await singleFlightAccept(transport, prompt, timeout, () => {
-				if (promptCommandId && ends.has(promptCommandId)) throw new Error("lifecycle-not-idle:finalizing");
-				if (this.#framePumpFailure !== null)
-					throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
-			});
+			result = await singleFlightAccept(
+				transport,
+				prompt,
+				timeout,
+				() => {
+					if (promptCommandId && ends.has(promptCommandId)) throw new Error("lifecycle-not-idle:finalizing");
+					if (this.#framePumpFailure !== null)
+						throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
+				},
+				async (commandId, cursor) => {
+					acknowledgedAt = cursor;
+					this.#enqueueFrame(
+						() =>
+							this.#withLifecycleMutation(async () => {
+								const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+								if (!state || isTerminal(state.lifecycle)) return;
+								state.promptCommandId = commandId;
+								state.promptDigest = createHash("sha256").update(prompt).digest("hex");
+								state.promptStartPending = true;
+								state.lifecycle = "submitted";
+								delete state.completionEventId;
+								state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+								await this.#framePersistence.writeSessionState(this.#opts.root, state);
+							}),
+						"admission",
+					);
+					await this.#drainOperateFrames();
+				},
+			);
 			return result;
 		} finally {
 			this.#pendingEnds = undefined;
@@ -392,45 +438,58 @@ export class RuntimeOwner {
 				const commandId = await this.#withLifecycleMutation(async () => {
 					const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
 					if (!state || isTerminal(state.lifecycle) || state.lifecycle === "finalizing") return;
-					const command = result?.accepted ? result.commandId : (state.promptCommandId ?? null);
-					if (state.promptCommandId !== command) {
-						state.promptCommandId = command;
+					if (result?.accepted && state.promptCommandId === result.commandId) {
+						delete state.promptStartPending;
+						if (state.lifecycle === "submitted") state.lifecycle = "observing";
 						await this.#framePersistence.writeSessionState(this.#opts.root, state);
 					}
-					return command;
+					return state.promptCommandId;
 				});
 				const end = commandId && ends.get(commandId);
-				if (end && end.cursor > (result?.agentStartCursor ?? -1)) await this.#emitMapped(end.mapped, commandId);
+				if (end && end.cursor > (result?.agentStartCursor ?? acknowledgedAt ?? -1))
+					await this.#emitMapped(end.mapped, commandId, end.failed);
 			}, "admission");
 			await this.#drainOperateFrames();
 		}
 	}
 
-	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: unknown): Promise<void> {
+	async #emitMapped(mapped: AgentWireOwnerObservation, commandId: unknown, failed: boolean): Promise<void> {
 		const eventId = randomUUID();
 		if (mapped.kind === "rpc_agent_completed") {
 			const applicable = await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-				if (!state) return false;
-				if (state.promptCommandId !== undefined) {
-					// Only the original terminal may conclude this command. A later
-					// event must not repair missing evidence for offline observers.
-					if (!state.promptCommandId || state.promptCommandId !== commandId) return false;
-					if (state.lifecycle === "finalizing" || isTerminal(state.lifecycle)) return false;
+				if (!state?.promptCommandId || state.promptCommandId !== commandId) return false;
+				if (
+					state.lifecycle === "finalizing" ||
+					isTerminal(state.lifecycle) ||
+					state.blockers.includes(FAILED_PROMPT)
+				)
+					return false;
+				delete state.promptStartPending;
+				if (failed) {
+					state.lifecycle = "blocked";
+					state.blockers.push(FAILED_PROMPT);
+				} else {
+					state.lifecycle = "finalizing";
+					state.completionEventId = eventId;
 				}
-				if (state.lifecycle === "finalizing" || isTerminal(state.lifecycle)) return true;
-				state.lifecycle = "finalizing";
-				state.completionEventId = eventId;
 				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 				await this.#framePersistence.writeSessionState(this.#opts.root, state);
 				return true;
 			});
 			if (!applicable || this.#framePumpFailure !== null) return;
+			if (failed) return this.#emit("critical", "rpc_agent_failed", { signal: "error", commandId }, true, eventId);
 		}
 		await this.#emit(
 			mapped.severity,
 			mapped.kind,
-			mapped.signal ? { ...mapped.evidence, signal: mapped.signal } : mapped.evidence,
+			mapped.signal
+				? {
+						...mapped.evidence,
+						signal: mapped.signal,
+						...(mapped.kind === "rpc_agent_completed" ? { commandId } : {}),
+					}
+				: mapped.evidence,
 			true,
 			eventId,
 		);
@@ -610,6 +669,8 @@ export class RuntimeOwner {
 				return { state, persisted: false };
 			}
 			if (state.lifecycle === "completed") return { state, persisted: lifecycle === "completed" };
+			if (state.blockers.includes(FAILED_PROMPT) || (state.promptStartPending && lifecycle !== "submitted"))
+				return { state, persisted: false };
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
@@ -752,22 +813,13 @@ export class RuntimeOwner {
 		// Sticky semantic signals come from the persisted owner event log -> survive polling gaps.
 		if (forOperate) await this.#drainOperateFrames();
 		const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
-		if (forOperate && state.lifecycle === "finalizing") {
-			// A manual transition by the current operator has no frame. Inherited
-			// state without an event identity cannot prove which turn finished.
-			const id = state.completionEventId;
-			const durable = id
-				? events.some(event => event.eventId === id && event.kind === "rpc_agent_completed")
-				: !this.#inheritedFinalizing;
-			if (!durable) throw new Error("frame-persistence-failed");
-		}
+		if (forOperate && state.lifecycle === "finalizing" && !hasCommandCompletion(state, events))
+			throw new Error("frame-persistence-failed");
 		const recent = events.slice(-200);
 		// Sticky completion is useful to observers, but cannot authorize a new turn.
 		const observedSignals = this.#aggregateSignals(recent)
 			.filter(
-				signal =>
-					signal !== "completed" ||
-					(!forOperate && (state.promptCommandId === undefined || state.completionEventId !== undefined)),
+				signal => signal !== "completed" || (!forOperate && !!state.promptCommandId && !!state.completionEventId),
 			)
 			.slice(0, 7);
 		observedSignals.push(streaming ? "streaming" : "idle");
@@ -934,6 +986,21 @@ export class RuntimeOwner {
 		if (this.#framePumpFailure !== null)
 			return this.#response(state, { reason: "frame-persistence-failed" }, false, "frame-persistence-failed");
 		if (!goal) return this.#response(state, { error: "empty-goal" }, false);
+		if (state.blockers.includes(FAILED_PROMPT))
+			return this.#response(state, { reason: FAILED_PROMPT }, false, FAILED_PROMPT);
+		if (
+			state.lifecycle === "finalizing" &&
+			!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
+		)
+			throw new Error("frame-persistence-failed");
+		if (state.promptStartPending)
+			return this.#response(state, { reason: "prompt-start-pending" }, false, "prompt-start-pending");
+		if (
+			state.lifecycle === "finalizing" &&
+			state.promptDigest &&
+			state.promptDigest !== createHash("sha256").update(goal).digest("hex")
+		)
+			return this.#response(state, { reason: "prompt-goal-mismatch" }, false, "prompt-goal-mismatch");
 		if (isTerminal(state.lifecycle))
 			return this.#response(state, { reason: `lifecycle-terminal:${state.lifecycle}` }, false);
 		const baseChecks = this.#finalizeChecks ?? defaultFinalizeChecks(state.handle.workspace);
@@ -966,6 +1033,7 @@ export class RuntimeOwner {
 			workspace: state.handle.workspace,
 			branch: state.handle.branch ?? "",
 			transport: this.#opts.transport,
+			acceptanceTimeoutMs: this.#opts.acceptanceTimeoutMs,
 			acceptPrompt: (transport, prompt, timeout) => this.#acceptPrompt(transport, prompt, timeout),
 			finalizing: state.lifecycle === "finalizing",
 			isFinalizing: async () => {
@@ -998,6 +1066,10 @@ export class RuntimeOwner {
 
 	async #finalizeOwned(input: Record<string, unknown>, signal: AbortSignal): Promise<PrimitiveResponse> {
 		const state = await this.#loadState();
+		if (state.promptStartPending || state.blockers.includes(FAILED_PROMPT)) {
+			const reason = state.promptStartPending ? "prompt-start-pending" : FAILED_PROMPT;
+			return this.#response(state, { reason }, false, reason);
+		}
 		const workspace = state.handle.workspace;
 		const checks = this.#finalizeChecksForOwner(this.#finalizeChecks ?? defaultFinalizeChecks(workspace), signal);
 		const reviewOnly = state.handle.mode === "review";
@@ -1066,7 +1138,11 @@ export class RuntimeOwner {
 		const lifecycleGate = submitUnavailableReason(
 			state.lifecycle,
 			true,
-			this.#framePumpFailure === null ? null : "frame-persistence-failed",
+			this.#framePumpFailure !== null
+				? "frame-persistence-failed"
+				: state.promptStartPending
+					? "prompt-start-pending"
+					: null,
 		);
 		if (lifecycleGate) {
 			return this.#response(
@@ -1095,6 +1171,7 @@ export class RuntimeOwner {
 				agentStartCursor: result.agentStartCursor,
 			});
 		} else {
+			state = await this.#loadState();
 			await this.#emit("warn", "prompt_not_accepted", { reason: result.reason });
 		}
 		const submitGateReason =

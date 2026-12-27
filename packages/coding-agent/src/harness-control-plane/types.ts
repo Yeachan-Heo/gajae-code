@@ -170,8 +170,12 @@ export interface SessionState {
 	lifecycle: HarnessLifecycle;
 	harness: Harness;
 	handle: SessionHandle;
-	/** Only this accepted command can finish a submitted turn; null means no admission. */
+	/** Only this acknowledged command may conclude the submitted turn. */
 	promptCommandId?: string | null;
+	/** The SDK owns the command, but no matching start or terminal has been observed. */
+	promptStartPending?: true;
+	/** Bind a resumed operation to the same goal without storing another copy of the prompt. */
+	promptDigest?: string;
 	/** Exact event required to resume a frame-driven finalizing transition. */
 	completionEventId?: string;
 	/** Per-classification retry counters consumed by the recovery policy. */

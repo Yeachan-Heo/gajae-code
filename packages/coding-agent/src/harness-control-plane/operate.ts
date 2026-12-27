@@ -128,6 +128,9 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 		await emit(acc.accepted ? "info" : "warn", acc.accepted ? "prompt_accepted" : "prompt_not_accepted", {
 			reason: acc.reason,
 		});
+		// A missing start does not undo the SDK ACK. Yield to observation;
+		// the recovery loop must not re-inject an already owned command.
+		if (acc.reason === "no-agent-start-within-timeout") maxIterations = 0;
 		return acc.accepted;
 	};
 

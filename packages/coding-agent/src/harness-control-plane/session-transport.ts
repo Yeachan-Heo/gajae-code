@@ -54,6 +54,7 @@ export async function singleFlightAccept(
 	prompt: string,
 	timeoutMs: number,
 	beforeDispatch?: () => void,
+	onAcknowledged?: (commandId: string, preSubmitCursor: number) => Promise<void>,
 ): Promise<AcceptanceResult> {
 	const busy = accepting.has(transport);
 	if (!busy) accepting.add(transport);
@@ -73,7 +74,7 @@ export async function singleFlightAccept(
 		// Recheck after the asynchronous idle snapshot, without yielding before send.
 		beforeDispatch?.();
 		const { commandId, ack } = await transport.sendPrompt(prompt);
-		if (!ack) {
+		if (ack !== true || !commandId) {
 			return {
 				accepted: false,
 				reason: "no-ack",
@@ -83,6 +84,8 @@ export async function singleFlightAccept(
 				preSubmitState: pre,
 			};
 		}
+		// The SDK owns this command even when provider preflight never starts a turn.
+		if (onAcknowledged) await onAcknowledged(commandId, preSubmitCursor);
 		const started = await transport.waitForAgentStart(preSubmitCursor, timeoutMs, commandId);
 		if (!started) {
 			return {
