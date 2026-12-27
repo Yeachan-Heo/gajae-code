@@ -215,6 +215,11 @@ export class ModelBindingsApplier {
 			if (value === undefined) delete nextOverrides[key];
 			else nextOverrides[key] = this.#clone(value)!;
 		}
+		// Keys this applier owned that are absent from the new map are removals it must claim.
+		const removedAppliedKeys: string[] = [];
+		for (const key of lastApplied.keys()) {
+			if (!Object.hasOwn(nextOverrides, key)) removedAppliedKeys.push(key);
+		}
 		lastApplied.clear();
 		for (const [key, value] of Object.entries(configured)) {
 			if (manualOverrides.has(key)) continue;
@@ -224,7 +229,7 @@ export class ModelBindingsApplier {
 		}
 
 		// Only keys whose values changed receive fresh entry ownership; untouched keys keep their tokens.
-		const claimedKeys: string[] = [];
+		const claimedKeys: string[] = [...removedAppliedKeys];
 		for (const key of Object.keys(nextOverrides)) {
 			if (!Object.hasOwn(runtime, key) || !this.#equal(runtime[key], nextOverrides[key])) claimedKeys.push(key);
 		}
