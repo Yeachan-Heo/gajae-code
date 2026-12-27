@@ -2372,14 +2372,8 @@ function collectPythonSystemWrites(
 			continue;
 		}
 		const nested = extractBashTargets({ command: payload }, depth + 1, perlStartupConfigured);
-		for (const nestedPath of nested.paths) addPath(targets, nestedPath);
-		if (nested.unknown) {
-			targets.explicitMutation = true;
-			targets.unknown = true;
-		}
-		if (nested.explicitMutation) targets.explicitMutation = true;
-		if (nested.unresolved) targets.unresolved = true;
-		for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
+		if (nested.unknown) nested.explicitMutation = true;
+		mergeExtractedTargets(targets, nested);
 	}
 }
 
@@ -2602,11 +2596,7 @@ function collectInterpreterOneLinerWrites(
 					return;
 				}
 				const nested = extractBashTargets({ command: script }, depth + 1, perlStartupConfigured);
-				for (const nestedPath of nested.paths) addPath(targets, nestedPath);
-				if (nested.unknown) targets.unknown = true;
-				if (nested.explicitMutation) targets.explicitMutation = true;
-				if (nested.unresolved) targets.unresolved = true;
-				for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
+				mergeExtractedTargets(targets, nested);
 				continue;
 			}
 			const language = /^(?:python|pypy)/.test(binary)
@@ -4282,11 +4272,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			break;
 		}
 		const nested = extractBashTargets({ command: match[2] ?? match[4] ?? "" }, depth + 1, perlStartupConfigured);
-		for (const nestedPath of nested.paths) addPath(targets, nestedPath);
-		if (nested.unknown) targets.unknown = true;
-		if (nested.explicitMutation) targets.explicitMutation = true;
-		if (nested.unresolved) targets.unresolved = true;
-		for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
+		mergeExtractedTargets(targets, nested);
 	}
 	// `$(...)` / backticks are a nested command list, exactly like `sh -c`: the
 	// statement anchors below (`^`, `;`, `&`, `|`, newline) never see inside one,
@@ -4300,11 +4286,7 @@ function extractBashTargets(args: unknown, depth = 0, perlStartupConfigured = fa
 			break;
 		}
 		const nested = extractBashTargets({ command: substitution.body }, depth + 1, perlStartupConfigured);
-		for (const nestedPath of nested.paths) addPath(targets, nestedPath);
-		if (nested.unknown) targets.unknown = true;
-		if (nested.explicitMutation) targets.explicitMutation = true;
-		if (nested.unresolved) targets.unresolved = true;
-		for (const recursivePath of nested.recursivePaths ?? []) addRecursivePath(targets, recursivePath);
+		mergeExtractedTargets(targets, nested);
 	}
 	// Heredoc bodies fed to data consumers are inert document payloads; mask them
 	// so spec/plan text cannot fake redirections. Script-consumer bodies survive

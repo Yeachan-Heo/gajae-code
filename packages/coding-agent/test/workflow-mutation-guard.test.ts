@@ -1211,6 +1211,8 @@ describe("workflow mutation guard", () => {
 			`ln -s ${marker} /tmp/gjc-marker-alias && printf '{}' > /tmp/gjc-marker-alias`,
 			`ln ${marker} /tmp/gjc-marker-hardlink && printf '{}' > /tmp/gjc-marker-hardlink`,
 			`ln -s ${marker} /tmp/gjc-marker-alias; echo '{}' >> /tmp/gjc-marker-alias`,
+			`sh -c 'ln -s ${path.join(cwd, marker)} /tmp/gjc-marker-nested-alias' && printf '{}' > /tmp/gjc-marker-nested-alias`,
+			`echo "$(ln -s ${marker} /tmp/gjc-marker-sub-alias)"; printf '{}' > /tmp/gjc-marker-sub-alias`,
 			`cp -s ${marker} /tmp/gjc-marker-copy-link && printf '{}' > /tmp/gjc-marker-copy-link`,
 			`cp -l ${marker} /tmp/gjc-marker-copy-hardlink && printf '{}' > /tmp/gjc-marker-copy-hardlink`,
 			`mv ${marker} /tmp/gjc-marker-moved`,
