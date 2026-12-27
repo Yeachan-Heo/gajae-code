@@ -336,6 +336,32 @@ describe("owner frame -> observability", () => {
 		}
 	});
 
+	it("stops operate when a completed turn cannot append its terminal evidence", async () => {
+		const transport = new FrameTransport();
+		transport.sendPrompt = async () => {
+			transport.emit({ type: "agent_start" });
+			transport.emit({ type: "agent_end" });
+			return { commandId: "c", ack: true };
+		};
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		owner = new RuntimeOwner({
+			root,
+			sessionId: SID,
+			transport,
+			framePersistence: {
+				async appendEvent(_dir, _sessionId, event) {
+					if (event.kind === "rpc_agent_completed") throw new Error("terminal append failed");
+				},
+			},
+		});
+		const info = await owner.start();
+		const result = await callEndpoint(info.socketPath, { verb: "operate", input: { goal: "quick" } });
+		expect(result).toMatchObject({ ok: false, error: "frame-persistence-failed" });
+		expect((await readEvents(root, SID, 0)).map(event => event.kind)).not.toContain("operate_finalized");
+		await expect(owner.stop()).rejects.toThrow("terminal append failed");
+		owner = null;
+	});
+
 	it("latches append failure as blocking observation evidence and rejects shutdown", async () => {
 		const transport = new FrameTransport();
 		const runtime = new RuntimeOwner({

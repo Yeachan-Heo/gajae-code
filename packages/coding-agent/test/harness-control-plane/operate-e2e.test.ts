@@ -166,6 +166,15 @@ describe("operate() autonomous lifecycle (AC-9 e2e + data-loss + red-team)", () 
 		expect(res.completed).toBe(true);
 	});
 
+	it("checks a deleted worktree even when a completed turn needs no resubmission", async () => {
+		const opts = baseOpts(scriptedObserver([obs({ lifecycle: "finalizing", risk: "deleted-worktree" })]));
+		const result = await operate("finish", { ...opts, finalizing: true });
+		expect(opts.transport.cursor).toBe(0);
+		expect(result.classifications).toEqual(["human-check"]);
+		expect(result.lifecycle).toBe("blocked");
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+	});
+
 	it("red-team: a deleted worktree halts at human-check and never finalizes", async () => {
 		const observer = scriptedObserver([obs({ ownerLive: false, gitDelta: "dirty", risk: "deleted-worktree" })]);
 		const res = await operate("dangerous", baseOpts(observer));

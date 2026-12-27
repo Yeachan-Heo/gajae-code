@@ -871,6 +871,8 @@ export class RuntimeOwner {
 			finalizing: state.lifecycle === "finalizing",
 			observe: async () => {
 				await this.#framePump;
+				if (this.#framePumpFailure !== null)
+					throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
 				return this.#observeGit();
 			},
 			finalizeChecks,

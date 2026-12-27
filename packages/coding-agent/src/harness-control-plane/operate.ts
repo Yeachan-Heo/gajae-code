@@ -129,10 +129,10 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 
 	await emit("info", "operate_started", { goal });
 	let accepted = opts.finalizing || (await submit());
-	lifecycle = opts.finalizing ? "finalizing" : accepted ? "observing" : "submitted";
+	lifecycle = accepted ? "observing" : "submitted";
 	let iterations = 0;
 
-	while (lifecycle !== "finalizing" && iterations < maxIterations) {
+	while (iterations < maxIterations) {
 		iterations++;
 		const obs = await opts.observe();
 		const decision = classifyRecoveryLocal(obs, budget, accepted);
