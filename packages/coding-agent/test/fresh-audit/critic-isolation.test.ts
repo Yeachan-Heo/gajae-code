@@ -324,10 +324,19 @@ describe("critic provider prompt isolation", () => {
 
 	it("does not dispatch to a fallback model when forced compaction fails on the pinned critic model", async () => {
 		const { primaryCalls, fallbackCalls } = await runChild(true, false, { pinned: true, failPrimary: true });
-		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([false, false, true, false]);
+		// A split-turn compaction summarizes the history and turn prefix in parallel; both
+		// sibling maintenance calls fail on the pinned model and must not reach a fallback.
+		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([
+			false,
+			false,
+			true,
+			true,
+			false,
+		]);
 		expect(fallbackCalls).toHaveLength(0);
 		expect(JSON.stringify(primaryCalls[2].context.messages)).toContain("Verify the export");
-		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain("Verify the export");
+		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain("Your last turn ended without a tool call");
+		expect(JSON.stringify(primaryCalls[4].context.messages)).toContain("Verify the export");
 	}, 30_000);
 
 	it("keeps forced compaction local for a pinned critic even with a remote endpoint configured", async () => {
@@ -366,8 +375,16 @@ describe("critic provider prompt isolation", () => {
 
 	it("falls back to the configured role model when forced compaction fails without a pin", async () => {
 		const { primaryCalls, fallbackCalls } = await runChild(true, false, { pinned: false, failPrimary: true });
-		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([false, false, true, false]);
-		expect(fallbackCalls.map(call => call.options?.maintenanceCall === true)).toEqual([true]);
-		expect(JSON.stringify(primaryCalls[3].context.messages)).toContain(FALLBACK_SUMMARY);
+		// Both split-turn siblings fail on the primary model before the configured role model
+		// serves the pair of local summaries, then the critic resumes on the primary model.
+		expect(primaryCalls.map(call => call.options?.maintenanceCall === true)).toEqual([
+			false,
+			false,
+			true,
+			true,
+			false,
+		]);
+		expect(fallbackCalls.map(call => call.options?.maintenanceCall === true)).toEqual([true, true]);
+		expect(JSON.stringify(primaryCalls[4].context.messages)).toContain(FALLBACK_SUMMARY);
 	}, 30_000);
 });
