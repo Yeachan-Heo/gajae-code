@@ -837,6 +837,112 @@ describe("SessionRouter dispatch authority", () => {
 		}
 	});
 
+	test("retries a replacement cancelled by the provider during readiness setup", async () => {
+		const subscriptions: NotificationSubscription[] = [];
+		const delivered: string[] = [];
+		let cancelNextReplacement = true;
+		const fixture = await routerFixture({
+			onNotificationSubscription: subscription => {
+				subscriptions.push(subscription);
+			},
+			onNotificationSubscriptionReady: subscription => {
+				if (subscription === subscriptions[0]) return;
+				if (cancelNextReplacement) {
+					cancelNextReplacement = false;
+					subscription.cancel("handshake_failed");
+				}
+			},
+			onNotificationFrame: (_subscription, frame) => {
+				if (String(frame.name).startsWith("fail-")) throw new Error("refused");
+				delivered.push(String(frame.name));
+			},
+		});
+		try {
+			for (let index = 0; index < 5; index++)
+				fixture.clients[0]?.emit({ type: `fail-${index}`, sessionId: fixture.sessionId });
+			await waitFor(
+				() => subscriptions.length >= 3,
+				"The provider-cancelled replacement did not retry within the attempt budget.",
+			);
+			expect(subscriptions[0]?.isActive()).toBe(false);
+			expect(subscriptions[1]?.isActive()).toBe(false);
+			expect(subscriptions[2]?.isActive()).toBe(true);
+			fixture.clients[0]?.emit({ type: "after-readiness-retry", sessionId: fixture.sessionId });
+			await waitFor(
+				() => delivered.includes("after-readiness-retry"),
+				"The retried subscription did not deliver frames.",
+			);
+			expect(fixture.router.attachment(fixture.sessionId)?.isCurrent()).toBe(true);
+		} finally {
+			await fixture.router.stop();
+		}
+	});
+
+	test("bounds provider-cancelled replacement readiness retries", async () => {
+		const subscriptions: NotificationSubscription[] = [];
+		const warnings: string[] = [];
+		const warnSpy = spyOn(logger, "warn").mockImplementation(message => {
+			warnings.push(String(message));
+		});
+		const fixture = await routerFixture({
+			onNotificationSubscription: subscription => {
+				subscriptions.push(subscription);
+			},
+			onNotificationSubscriptionReady: subscription => {
+				if (subscription === subscriptions[0]) return;
+				subscription.cancel("handshake_failed");
+			},
+			onNotificationFrame: () => {
+				throw new Error("refused");
+			},
+		});
+		try {
+			for (let index = 0; index < 5; index++)
+				fixture.clients[0]?.emit({ type: `fail-${index}`, sessionId: fixture.sessionId });
+			await waitFor(
+				() => warnings.some(message => message.includes("resubscription attempt limit")),
+				"Repeated readiness cancellations were not bounded.",
+			);
+			await Bun.sleep(20);
+			expect(subscriptions).toHaveLength(6);
+			expect(fixture.router.attachment(fixture.sessionId)?.isCurrent()).toBe(true);
+		} finally {
+			warnSpy.mockRestore();
+			await fixture.router.stop();
+		}
+	});
+
+	test("does not drop frames while outstanding callbacks are paused for provider waits", async () => {
+		const subscriptions: NotificationSubscription[] = [];
+		const delivered: string[] = [];
+		const release = Promise.withResolvers<void>();
+		const fixture = await routerFixture({
+			notificationWorkTimeoutMs: 20,
+			onNotificationSubscription: subscription => {
+				subscriptions.push(subscription);
+			},
+			onNotificationFrame: async (_subscription, frame, control) => {
+				delivered.push(String(frame.name));
+				const resume = control.pauseTimeout();
+				try {
+					await release.promise;
+				} finally {
+					resume();
+				}
+			},
+		});
+		try {
+			for (let index = 0; index < 7; index++)
+				fixture.clients[0]?.emit({ type: `waiting-${index}`, sessionId: fixture.sessionId });
+			await waitFor(() => delivered.length === 7, "Healthy provider-wait callbacks caused frames to be dropped.");
+			expect(subscriptions).toHaveLength(1);
+			expect(subscriptions[0]?.isActive()).toBe(true);
+		} finally {
+			release.resolve();
+			await fixture.router.stop();
+		}
+	});
+
 	test("bounds outstanding notification frame work across timeout resubscriptions", async () => {
 		const subscriptions: NotificationSubscription[] = [];
 		const warnings: string[] = [];
@@ -864,7 +970,7 @@ describe("SessionRouter dispatch authority", () => {
 			await Bun.sleep(25);
 			expect(callbacks).toBe(5);
 			expect(subscriptions).toHaveLength(2);
-			expect(warnings.filter(message => message.includes("reached 5 outstanding frame callbacks"))).toHaveLength(1);
+			expect(warnings.filter(message => message.includes("reached 5 abandoned frame callbacks"))).toHaveLength(1);
 			expect(fixture.router.notificationCleanupReceipts().length).toBeLessThanOrEqual(2);
 		} finally {
 			release.resolve();

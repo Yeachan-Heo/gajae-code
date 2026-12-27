@@ -421,8 +421,10 @@ type AttachedSession = {
 	notificationCancelled: boolean;
 	/** Consecutive refused notification publications; reset by the next delivered frame. */
 	notificationFailures: number;
-	/** Provider frame callbacks that have not settled, including timed-out ones. */
+	/** Provider frame callbacks that timed out locally and have not settled yet. */
 	notificationInFlight: number;
+	/** Replacement subscription whose provider admission and readiness setup is in progress. */
+	notificationSetupSubscription?: NotificationSubscription;
 	/** Consecutive replacement-subscription setup attempts; reset by a ready replacement. */
 	notificationResubscribeAttempts: number;
 	/** Deduplicates the saturation warning while outstanding callbacks stay at the limit. */
@@ -504,7 +506,7 @@ const NOTIFICATION_WORK_TIMEOUT = Symbol("notification_work_timeout");
  * restarted. Mirrors {@link DELIVERY_ATTEMPT_LIMIT} on the ordered path.
  */
 const NOTIFICATION_LOCAL_FAILURE_LIMIT = 5;
-/** Bound on provider frame callbacks still outstanding after timeouts or resubscription. */
+/** Bound on provider frame callbacks that timed out locally and have not settled; healthy provider-wait callbacks are not counted. */
 const NOTIFICATION_WORK_IN_FLIGHT_LIMIT = NOTIFICATION_LOCAL_FAILURE_LIMIT;
 /** Bound on consecutive replacement-subscription setup failures before notification recovery stops. */
 const NOTIFICATION_RESUBSCRIBE_ATTEMPT_LIMIT = 5;
@@ -2396,7 +2398,11 @@ export class SessionRouter {
 			cancel: (reason?: string) => {
 				const attached = getAttached();
 				if (!isCurrent(attached)) return;
-				this.#detachNotification(attached, "cancelled", reason ? { detail: reason } : undefined);
+				const duringReplacementSetup = attached.notificationSetupSubscription === attached.notificationSubscription;
+				this.#detachNotification(attached, "cancelled", {
+					...(reason ? { detail: reason } : {}),
+					resubscribe: duringReplacementSetup,
+				});
 				if (reason) this.#recordNotificationReceipt(attached.notificationSubscription, "pending", reason);
 			},
 		});
@@ -2549,6 +2555,7 @@ export class SessionRouter {
 		attached.notificationSubscription = subscription;
 		attached.notificationCancelled = false;
 		attached.notificationFailures = 0;
+		attached.notificationSetupSubscription = subscription;
 		this.#recordNotificationReceipt(subscription, "pending");
 		const setup = Promise.resolve()
 			.then(async () => {
@@ -2557,6 +2564,8 @@ export class SessionRouter {
 				await this.#deps.onNotificationSubscriptionReady?.(subscription);
 			})
 			.then(() => {
+				if (attached.notificationSetupSubscription === subscription)
+					attached.notificationSetupSubscription = undefined;
 				if (
 					this.#attachmentLive(attached) &&
 					attached.notificationSubscription === subscription &&
@@ -2565,6 +2574,8 @@ export class SessionRouter {
 					attached.notificationResubscribeAttempts = 0;
 			})
 			.catch(error => {
+				if (attached.notificationSetupSubscription === subscription)
+					attached.notificationSetupSubscription = undefined;
 				if (
 					this.#attachmentLive(attached) &&
 					attached.notificationSubscription === subscription &&
@@ -2597,25 +2608,31 @@ export class SessionRouter {
 			if (!attached.notificationWorkSaturated) {
 				attached.notificationWorkSaturated = true;
 				logger.warn(
-					`SDK notification subscription ${attached.notificationSubscription.subscriptionId} for session ${attached.sessionId} reached ${NOTIFICATION_WORK_IN_FLIGHT_LIMIT} outstanding frame callbacks; dropping frames until callbacks settle.`,
+					`SDK notification subscription ${attached.notificationSubscription.subscriptionId} for session ${attached.sessionId} reached ${NOTIFICATION_WORK_IN_FLIGHT_LIMIT} abandoned frame callbacks; dropping frames until callbacks settle.`,
 				);
 			}
 			return;
 		}
-		attached.notificationInFlight += 1;
 		const subscription = attached.notificationSubscription;
 		const timeoutMs = this.#deps.notificationWorkTimeoutMs ?? NOTIFICATION_WORK_TIMEOUT_MS;
+		let abandoned = false;
 		const work = this.#boundedNotificationWork(async control => {
 			try {
 				await callback(subscription, frame, control);
 				return true;
 			} finally {
-				attached.notificationInFlight = Math.max(0, attached.notificationInFlight - 1);
-				if (attached.notificationInFlight < NOTIFICATION_WORK_IN_FLIGHT_LIMIT)
-					attached.notificationWorkSaturated = false;
+				if (abandoned) {
+					attached.notificationInFlight = Math.max(0, attached.notificationInFlight - 1);
+					if (attached.notificationInFlight < NOTIFICATION_WORK_IN_FLIGHT_LIMIT)
+						attached.notificationWorkSaturated = false;
+				}
 			}
 		}).then(
 			result => {
+				if (result === NOTIFICATION_WORK_TIMEOUT && !abandoned) {
+					abandoned = true;
+					attached.notificationInFlight += 1;
+				}
 				if (attached.notificationSubscription !== subscription || attached.notificationCancelled) return;
 				if (result === NOTIFICATION_WORK_TIMEOUT) {
 					// Treat a slow frame like a refused frame: count it, keep the
@@ -2627,7 +2644,7 @@ export class SessionRouter {
 				attached.notificationFailures = 0;
 				if (frame.seq !== undefined) subscription.advanceCursor(frame.generation ?? attached.generation, frame.seq);
 			},
-			(error: unknown) => {
+			error => {
 				if (attached.notificationSubscription !== subscription || attached.notificationCancelled) return;
 				// Concede only after a bounded consecutive run: a single refused
 				// publication drops that frame, it does not end the subscription.
