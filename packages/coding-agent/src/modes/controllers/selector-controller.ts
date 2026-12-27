@@ -143,11 +143,9 @@ import {
 	MODEL_ONBOARDING_SETUP_COMMAND,
 } from "../../setup/model-onboarding-guidance";
 import {
-	addApiCompatibleProvider,
-	assertProviderConfigLoaded,
+	addLiveApiCompatibleProvider,
 	formatProviderSetupResult,
 	probeOpenAIModelsList,
-	reloadAndRefreshDiscoveryCatalog,
 } from "../../setup/provider-onboarding";
 import { getThinkingLevelMetadata, modelSupportsThinkingOff } from "../../thinking";
 import {
@@ -930,29 +928,13 @@ export class SelectorController {
 				const generation = wizard.currentSubmitGeneration();
 				const isCurrentSubmission = (): boolean => wizard.isSubmitCurrent(generation);
 				try {
-					const result = await addApiCompatibleProvider({
-						...input,
-						authStorage: this.ctx.session.modelRegistry.authStorage,
-					});
-					let recoveryHint: string | null = null;
-					if (result.discoveryEnabled && !result.preset) {
-						// A discovery-only add has no static models and no cache yet,
-						// so an offline reload alone leaves an empty catalog. Refresh
-						// only the new provider online; a hint is surfaced instead
-						// of unconditional success when it stays unavailable.
-						recoveryHint = await reloadAndRefreshDiscoveryCatalog(
-							this.ctx.session.modelRegistry,
-							result.providerId,
-							this.ctx.session.credentialSessionId,
-						);
-					} else {
-						await this.ctx.session.modelRegistry.refresh("offline", this.ctx.session.credentialSessionId);
-					}
-					assertProviderConfigLoaded(
+					const { result, recoveryHint } = await addLiveApiCompatibleProvider(
+						{
+							...input,
+							authStorage: this.ctx.session.modelRegistry.authStorage,
+						},
 						this.ctx.session.modelRegistry,
-						result.providerId,
-						result.modelsPath,
-						result.credentialSource,
+						this.ctx.session.credentialSessionId,
 					);
 					await this.ctx.notifyConfigChanged?.();
 					// A late settle after Esc-cancel or a mid-submit revision
