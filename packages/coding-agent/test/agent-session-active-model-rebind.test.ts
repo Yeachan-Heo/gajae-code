@@ -31,6 +31,7 @@ import type { SdkFrame } from "../src/sdk/host/types";
 import { OPERATIONS } from "../src/sdk/protocol/operation-registry";
 import { AgentSession, type AgentSessionConfig, type AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
+import { createProviderSendFreshness } from "../src/session/provider-send-freshness";
 import { SessionManager } from "../src/session/session-manager";
 import {
 	registerTerminalTurnScope,
@@ -2972,7 +2973,10 @@ describe("AgentSession active model rebind after a provider configuration change
 		});
 	});
 
-	it("keeps provider admission refusal off the managed fallback budget before an idle continuation", async () => {
+	it.each([
+		"credential lookup",
+		"transport handoff",
+	] as const)("keeps a refusal at %s off the managed fallback budget before an idle continuation", async stage => {
 		const primary = `${provider}/${modelId}`;
 		const backup = `backup/${modelId}`;
 		const backupEndpoint = "http://127.0.0.1:18003/v1";
@@ -2996,29 +3000,52 @@ describe("AgentSession active model rebind after a provider configuration change
 				},
 			},
 		);
-		let gated = false;
-		session.agent.getApiKey = async () => {
-			if (!gated) {
-				gated = true;
+		session.setConfiguredModelChain("default", [primary, backup], "model_selection");
+		const nextEndpoint = stage === "transport handoff" ? endpointA : endpointB;
+		let tokenIssued = false;
+		let sends = 0;
+		using _fetch = hookFetch(() => {
+			sends++;
+			return providerSse(modelId, "unexpected", 1);
+		});
+		if (stage === "transport handoff") {
+			const original = session.agent.streamFn;
+			session.agent.streamFn = async (model, context, options) => {
+				session.agent.streamFn = original;
+				tokenIssued = options?.fallbackAttempt !== undefined;
+				const guard = createProviderSendFreshness(registry, model, session.credentialSessionId);
 				started.resolve();
 				await release.promise;
-			}
-			return undefined;
-		};
+				return streamSimple(model, context, { ...options, apiKey: "fixture-only-key", onProviderDispatch: guard });
+			};
+		} else {
+			session.agent.getApiKey = async () => {
+				started.resolve();
+				await release.promise;
+				return undefined;
+			};
+		}
 		const first = session.prompt("first turn");
-		await withTimeout(started.promise, 5_000, "first credential lookup");
-		await Bun.write(
-			modelsPath,
-			modelsText([
-				{ id: provider, baseUrl: endpointB },
-				{ id: "backup", baseUrl: backupEndpoint },
-			]),
-		);
-		await registry.refresh("offline");
-		release.resolve();
+		try {
+			await withTimeout(started.promise, 5_000, stage);
+			await Bun.write(
+				modelsPath,
+				modelsText([
+					{ id: provider, baseUrl: nextEndpoint },
+					{ id: "backup", baseUrl: backupEndpoint },
+				]),
+			);
+			const saved = registry.refresh("offline", undefined, Promise.resolve());
+			if (stage === "transport handoff") release.resolve();
+			await withTimeout(saved, 5_000, "catalog commit");
+		} finally {
+			release.resolve();
+		}
 		await first;
 		await session.waitForIdle();
 
+		expect(tokenIssued).toBe(stage === "transport handoff");
+		expect(sends).toBe(0);
 		expect(requests).toEqual([]);
 		expect(session.model?.baseUrl).toBe(endpointA);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({
@@ -3040,8 +3067,8 @@ describe("AgentSession active model rebind after a provider configuration change
 		await session.waitForIdle();
 
 		expect(requests.map(model => `${model.provider}/${model.id}@${model.baseUrl}`)).toEqual([
-			`${primary}@${endpointB}`,
-			`${primary}@${endpointB}`,
+			`${primary}@${nextEndpoint}`,
+			`${primary}@${nextEndpoint}`,
 			`${backup}@${backupEndpoint}`,
 		]);
 		expect(switches).toEqual([

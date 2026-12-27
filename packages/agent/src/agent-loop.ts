@@ -6317,11 +6317,13 @@ async function streamAssistantResponse(
 		});
 	};
 
+	let fallbackAttempt: SimpleStreamOptions["fallbackAttempt"];
+	let dispatchRefused = false;
 	let releaseProviderRequest: (() => void) | undefined;
 	let providerLifecycle: Promise<void> | undefined;
 	let providerLifecycleSettled = false;
 	try {
-		return await runInActiveSpan(chatSpan, async () => {
+		const result = await runInActiveSpan(chatSpan, async () => {
 			const providerReservation =
 				config.resourceLedger && config.resourceRunId
 					? config.resourceLedger.reserveProducer(
@@ -6339,8 +6341,7 @@ async function streamAssistantResponse(
 				await finishChat(aborted);
 				return aborted;
 			}
-			// Refused requests must not consume the managed fallback budget.
-			let fallbackAttempt: SimpleStreamOptions["fallbackAttempt"];
+			// Admission can refuse before a token is charged; transport can still veto it afterwards.
 			try {
 				const release = config.beforeProviderRequest?.(config.model);
 				if (typeof release === "function") releaseProviderRequest = release;
@@ -6889,7 +6890,10 @@ async function streamAssistantResponse(
 			await finishChat(trailing);
 			return trailing;
 		});
+		dispatchRefused = result.stopReason === "error" && isLocalDispatchRefusalMessage(result);
+		return result;
 	} catch (err) {
+		dispatchRefused = isLocalDispatchRefusalError(err);
 		failChatSpan(telemetry, chatSpan, {
 			stepNumber: chatStepNumber,
 			errorObject: err,
@@ -6906,6 +6910,9 @@ async function streamAssistantResponse(
 			if (providerLifecycle && !providerLifecycleSettled) void providerLifecycle.then(release, release);
 			else release();
 		}
+		// Managed streams disable internal retries. Only undo this invocation's charge,
+		// never a previous attempt or a provider failure with a lookalike error code.
+		if (fallbackAttempt && dispatchRefused && !capturedHeaders) config.onManagedAttemptRefused?.();
 	}
 }
 

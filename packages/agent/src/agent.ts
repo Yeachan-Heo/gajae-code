@@ -519,6 +519,8 @@ export interface AgentPromptOptions {
 	beforeProviderRequest?: AgentLoopConfig["beforeProviderRequest"];
 	/** Called once immediately before every managed upstream request. */
 	nextFallbackAttempt?: AgentLoopConfig["nextFallbackAttempt"];
+	/** Called only for a managed token refused before provider I/O. */
+	onManagedAttemptRefused?: AgentLoopConfig["onManagedAttemptRefused"];
 	/** Called after a managed upstream request is accepted and committed. */
 	onManagedAttemptAccepted?: AgentLoopConfig["onManagedAttemptAccepted"];
 	/** Receives a discarded managed attempt without exposing assistant lifecycle events. */
@@ -2318,6 +2320,7 @@ export class Agent {
 				? {
 						fallbackManaged: true,
 						nextFallbackAttempt: options?.nextFallbackAttempt,
+						onManagedAttemptRefused: options?.onManagedAttemptRefused,
 						onManagedAttemptAccepted: options?.onManagedAttemptAccepted,
 						onManagedAttemptOutcome: async outcome => {
 							managedOutcome = outcome;

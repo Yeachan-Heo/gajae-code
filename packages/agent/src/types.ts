@@ -265,6 +265,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * upstream request count, including multi-step tool turns.
 	 */
 	nextFallbackAttempt?: (model: Model) => SimpleStreamOptions["fallbackAttempt"];
+	/** Undo the provisional charge when dispatch refuses a token before sending. */
+	onManagedAttemptRefused?: () => void;
 	/** Called after a managed upstream request is accepted and committed. */
 	onManagedAttemptAccepted?: () => void | Promise<void>;
 

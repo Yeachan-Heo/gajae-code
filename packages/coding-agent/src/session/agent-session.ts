@@ -2233,12 +2233,7 @@ function sessionDispatchError(message: AssistantMessage): Error {
 }
 
 function isModelUnavailableDispatchRefusal(error: unknown): boolean {
-	return (
-		isLocalDispatchRefusalError(error) &&
-		typeof error === "object" &&
-		error !== null &&
-		(error as { code?: unknown }).code === "model_unavailable"
-	);
+	return isLocalDispatchRefusalError(error) && isLocalModelRefusal(error);
 }
 
 /** Detached copy of a provider dispatch: fresh headers and a copied body, so a hook cannot alter the original frame. */
@@ -7978,17 +7973,11 @@ export class AgentSession {
 				if (shouldCapture && modelKey) this.#managedFallbackActiveCredentialRows.delete(modelKey);
 				if (override && model && storageProvider === override.storageProvider && modelKey === override.modelKey) {
 					this.#managedFallbackNextCredentialOverride = undefined;
-					const { apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
+					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(
 						model,
-						this.credentialSessionId,
-						{ credentialSelector: { kind: "id", value: String(override.rowId) } },
+						override.credentialKind,
+						override.rowId,
 					);
-					if (isAuthenticated(apiKey)) {
-						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
-						return credentialRowId === undefined ? apiKey : { apiKey, credentialId: credentialRowId };
-					}
-					// The preselected credential is no longer available; try to resolve another one of the same kind.
-					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(model, override.credentialKind);
 					if (fallbackApiKey !== undefined) {
 						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
 						return fallbackApiKey;
@@ -36659,53 +36648,47 @@ export class AgentSession {
 		);
 	}
 
-	/**
-	 * Resolve an available, untried same-kind stored row for a managed fallback
-	 * request. With `rowId`, only that exact row is considered. Returns undefined
-	 * when no such row resolves to an authenticated key bound to this session.
-	 */
+	/** Prefer the selected row, considering untried peers only if it is unavailable. */
 	async #resolveManagedFallbackCredentialRow(
 		model: Model,
 		credentialKind: string,
-		rowId?: number,
-	): Promise<ResolvedApiKey | string | undefined> {
+		rowId: number,
+	): Promise<ResolvedApiKey | undefined> {
 		const authStorage = this.#modelRegistry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(model.provider);
 		const triedRows = this.#managedFallbackTriedRows(model, credentialKind);
 		const inventory = authStorage.listCredentialInventory(storageProvider);
-		for (const credential of inventory) {
+		const selected = inventory.find(row => row.id === rowId);
+		for (const credential of [selected, ...inventory.filter(row => row.id !== rowId)]) {
 			if (
-				(rowId !== undefined && credential.id !== rowId) ||
+				!credential ||
 				credential.provider !== storageProvider ||
 				credential.credentialKind !== credentialKind ||
-				(rowId === undefined && triedRows.has(credential.id)) ||
+				triedRows.has(credential.id) ||
 				credential.disabled
 			)
 				continue;
-			let apiKey: string | undefined;
-			let credentialRowId: number | undefined;
-			try {
-				({ apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
-					model,
-					this.credentialSessionId,
-					{ credentialSelector: { kind: "id", value: String(credential.id) } },
-				));
-			} catch (error) {
-				const currentCredential = inventory.find(row => row.id === credential.id);
-				if (!currentCredential?.disabled) throw error;
+			// A generation retry must repeat this selector, not consume another override or pick a peer.
+			let lookups = 0;
+			const { value, credentialSnapshot } = await resolveProviderSendCredential(this.#modelRegistry, model, () => {
+				lookups++;
+				return this.#modelRegistry.getApiKeyWithCredentialRowId(model, this.credentialSessionId, {
+					credentialSelector: { kind: "id", value: String(credential.id) },
+				});
+			});
+			const { apiKey, credentialRowId } = value;
+			if (!isAuthenticated(apiKey)) {
+				if (lookups > 1) return undefined;
 				continue;
 			}
-			const currentCredential = inventory.find(row => row.id === credential.id);
+			// Config overrides can leave the sticky pointer unchanged without using its row.
 			if (
-				isAuthenticated(apiKey) &&
-				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) === credential.id &&
-				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) === credentialKind &&
-				currentCredential &&
-				!currentCredential.disabled
+				credentialRowId !== credential.id ||
+				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) !== credential.id ||
+				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) !== credentialKind
 			)
-				// Attribute only when the row itself supplied the key; a runtime or
-				// config override returns early without moving the sticky pointer.
-				return credentialRowId === credential.id ? { apiKey, credentialId: credential.id } : apiKey;
+				return undefined;
+			return { apiKey, credentialId: credentialRowId, credentialGeneration: credentialSnapshot?.generation };
 		}
 		return undefined;
 	}
@@ -37021,6 +37004,7 @@ export class AgentSession {
 		contextOverflowManaged?: boolean;
 		beforeProviderRequest?: (model: Model) => (() => void) | undefined;
 		nextFallbackAttempt?: (model: Model) => FallbackAttemptToken;
+		onManagedAttemptRefused?: () => void;
 		onManagedAttemptAccepted?: () => void;
 		onManagedAttemptOutcome?: (
 			outcome: ManagedAttemptOutcome,
@@ -37037,6 +37021,12 @@ export class AgentSession {
 				controller.onAttemptStarted();
 				this.#managedFallbackProviderAttemptCount++;
 				return beginAttempt(formatModelString(model), String(++this.#fallbackInvocationId));
+			},
+			onManagedAttemptRefused: () => {
+				controller.discardStartedAttempt();
+				if (controller === this.#defaultFallbackController && this.#managedFallbackProviderAttemptCount > 0) {
+					this.#managedFallbackProviderAttemptCount--;
+				}
 			},
 			onManagedAttemptAccepted: () => {
 				const acceptedSelector = controller.currentSelector();
