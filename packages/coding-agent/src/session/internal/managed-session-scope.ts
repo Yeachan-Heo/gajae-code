@@ -477,10 +477,15 @@ export type ManagedDeleteCandidateResult =
 	  }
 	| { kind: "error"; code: ManagedOpenFailure; message: string };
 
+export interface TranscriptDeleteIdentity extends SessionStorageFileIdentity {
+	/** Digest of the authorized sidecar tree, or null for explicit absence. */
+	readonly artifacts: string | null;
+}
+
 export interface VerifiedManagedDeleteExpectation {
 	readonly path: string;
 	readonly sessionId: string;
-	readonly identity: SessionStorageFileIdentity;
+	readonly identity: TranscriptDeleteIdentity;
 	readonly assertNoLiveOwner?: () => void;
 }
 
@@ -5281,7 +5286,7 @@ function parseCleanupReceiptRecord(
 	};
 }
 
-function artifactIdentityForCleanup(target: RetiredTarget): SessionStorageFileIdentity | undefined {
+function artifactIdentityForCleanup(target: { path: string }): SessionStorageFileIdentity | undefined {
 	try {
 		const stat = fs.lstatSync(target.path.slice(0, -6), { bigint: true });
 		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("unsafe_artifacts");
@@ -5292,16 +5297,29 @@ function artifactIdentityForCleanup(target: RetiredTarget): SessionStorageFileId
 	}
 }
 
-/** Capture the artifact policy once, under the verified-delete approval, before the tombstone publishes. */
-function verifiedDeleteArtifactPolicy(
-	target: RetiredTarget,
-): Pick<RetiredTarget, "artifactsAbsentAtAuthorization" | "expectedArtifactsIdentity" | "expectedArtifactsTree"> {
+function captureArtifactPolicy(target: { path: string }) {
 	const expectedArtifactsIdentity = artifactIdentityForCleanup(target);
-	if (!expectedArtifactsIdentity) return { artifactsAbsentAtAuthorization: true };
-	return {
-		expectedArtifactsIdentity,
-		expectedArtifactsTree: snapshotArtifactTree(target.path.slice(0, -6)),
-	};
+	if (!expectedArtifactsIdentity) return { approval: null, policy: { artifactsAbsentAtAuthorization: true as const } };
+	const expectedArtifactsTree = snapshotArtifactTree(target.path.slice(0, -6));
+	if (!deepSame(expectedArtifactsIdentity, artifactIdentityForCleanup(target))) throw new Error("source_changed");
+	const { dev, ino, size, mtimeNs } = expectedArtifactsIdentity;
+	const approval = createHash("sha256")
+		.update(JSON.stringify([dev.toString(), ino.toString(), size, mtimeNs.toString(), expectedArtifactsTree]))
+		.digest("hex");
+	return { approval, policy: { expectedArtifactsIdentity, expectedArtifactsTree } };
+}
+
+/** Keep names and contents out of the caller's portable approval. */
+export function captureTranscriptArtifactApproval(file: string): string | null {
+	if (!/\.jsonl$/i.test(file)) throw new Error("source_changed");
+	return captureArtifactPolicy({ path: file }).approval;
+}
+
+/** Publish the very snapshot checked against the request, never a later observation. */
+function verifiedDeleteArtifactPolicy(target: RetiredTarget, identity: TranscriptDeleteIdentity) {
+	const { approval, policy } = captureArtifactPolicy(target);
+	if (approval !== identity.artifacts) throw new Error("source_changed");
+	return policy;
 }
 
 function snapshotArtifactTree(pathname: string): NativeDirectoryTreeSnapshot {
@@ -6211,8 +6229,8 @@ function migrationDestinationFenceName(scope: ManagedScope, destinationPath: str
 		.digest("hex");
 }
 
-/** A prepared or published migration owns the destination until its committed receipt is durable. */
-function pendingMigrationForDestination(scope: ManagedScope, candidate: ManagedCandidate): boolean {
+/** Verified deletion skips migration recovery and must protect both endpoints. */
+function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandidate, verified: boolean): boolean {
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
 	let names: string[];
 	try {
@@ -6256,7 +6274,8 @@ function pendingMigrationForDestination(scope: ManagedScope, candidate: ManagedC
 			typeof record.destination?.path !== "string"
 		)
 			continue;
-		if (!samePath(record.destination.path, candidate.path) || samePath(record.source.path, candidate.path)) continue;
+		const source = samePath(record.source.path, candidate.path);
+		if (source ? !verified : !samePath(record.destination.path, candidate.path)) continue;
 		if (
 			record.source.sessionId !== candidate.sessionId ||
 			record.destination.sessionId !== candidate.sessionId ||
@@ -7253,11 +7272,11 @@ async function deleteManagedSessionCandidateInternal(
 				throw new Error("source_changed");
 			current = lockedCurrent;
 			paired = undefined;
-			if (pendingMigrationForDestination(scope, current)) throw new Error("migration_busy");
 			if (receiptPair(scope, current)) throw new Error("source_changed");
 			assertFreshVerifiedManagedDelete(scope, current, tombstone);
 		}
-		if (current && pendingMigrationForDestination(scope, current)) throw new Error("migration_busy");
+		if (current && pendingMigrationForDelete(scope, current, expected !== undefined))
+			throw new Error("migration_busy");
 		const initialTargets = targets ?? (current ? [current, ...(paired ? [paired] : [])] : []);
 		if (initialTargets.some(target => hasUnsupportedLegacyOwnerTarget(scope, target)))
 			return finish(cleanupPending("artifacts", "task_artifact_owner_legacy_scope_unsupported"));
@@ -7277,7 +7296,7 @@ async function deleteManagedSessionCandidateInternal(
 				? [
 						{
 							...preparedTargets[0]!,
-							...verifiedDeleteArtifactPolicy(preparedTargets[0]!),
+							...verifiedDeleteArtifactPolicy(preparedTargets[0]!, expected.identity),
 						},
 					]
 				: preparedTargets;

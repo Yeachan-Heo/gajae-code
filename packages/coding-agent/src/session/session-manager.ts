@@ -213,6 +213,7 @@ import {
 	resecureOwnerOnlyManagedTree,
 	resolveManagedGcScopeForRead,
 	resolveManagedScopeForWrite,
+	type TranscriptDeleteIdentity,
 } from "./internal/managed-session-scope";
 import {
 	assertManagedDirectoryRoot,
@@ -7819,8 +7820,10 @@ export type DeleteSessionTranscriptResult =
 			readonly managedDelete?: ManagedDeleteCandidateResult;
 	  };
 
-function validateTranscriptDeleteIdentity(identity: SessionStorageFileIdentity): void {
+function validateTranscriptDeleteIdentity(identity: TranscriptDeleteIdentity): void {
 	if (
+		(identity.artifacts !== null &&
+			(typeof identity.artifacts !== "string" || !/^[0-9a-f]{64}$/.test(identity.artifacts))) ||
 		typeof identity.dev !== "bigint" ||
 		typeof identity.ino !== "bigint" ||
 		typeof identity.mtimeNs !== "bigint" ||
@@ -27638,7 +27641,7 @@ export class SessionManager {
 		sessionPath: string,
 		expected: {
 			readonly sessionId: string;
-			readonly identity: SessionStorageFileIdentity;
+			readonly identity: TranscriptDeleteIdentity;
 			readonly managed: true;
 		},
 		ownership?: SessionOwnershipDecision,
@@ -27657,12 +27660,12 @@ export class SessionManager {
 
 	static async #deleteManagedTranscriptVerified(
 		transcriptPath: string,
-		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+		expected: { readonly sessionId: string; readonly identity: TranscriptDeleteIdentity },
 	): Promise<DeleteSessionTranscriptResult> {
 		// A case-insensitive alias such as .JSONL resolves to the listed .jsonl entry.
 		// Verify the actual leaf spelling before deciding that this path is out of scope.
 		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
-		if (!verifiedTranscriptPath.endsWith(".jsonl"))
+		if (!/\.jsonl$/i.test(verifiedTranscriptPath))
 			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
 		return withManagedSessionDeleteBarrier(managedSessionDeleteBarrierKey(verifiedTranscriptPath), () =>
 			SessionManager.#deleteManagedTranscriptVerifiedUnbarriered(verifiedTranscriptPath, expected),
@@ -27671,13 +27674,15 @@ export class SessionManager {
 
 	static async #deleteManagedTranscriptVerifiedUnbarriered(
 		transcriptPath: string,
-		expected: { readonly sessionId: string; readonly identity: SessionStorageFileIdentity },
+		expected: { readonly sessionId: string; readonly identity: TranscriptDeleteIdentity },
 	): Promise<DeleteSessionTranscriptResult> {
 		const inspected = inspectTranscriptForDelete(transcriptPath, expected);
 		if (inspected.absent) return { kind: "absent", transcriptCommitted: false };
 		// The filesystem resolved a case alias to this file; match the managed listing by the
 		// actual directory-entry spelling so every downstream path comparison sees one spelling.
 		const verifiedTranscriptPath = resolveVerifiedTranscriptLeafSpelling(transcriptPath);
+		if (!verifiedTranscriptPath.endsWith(".jsonl"))
+			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
 		const projectSessionRoot = projectSessionRootForTranscript(verifiedTranscriptPath, inspected.headerCwd);
 		const refuseUnverifiedProjectPath = (): never => {
 			throw new SessionDeleteVerificationError(

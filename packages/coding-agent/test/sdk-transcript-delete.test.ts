@@ -6,7 +6,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
 import { waitForCondition } from "../../utils/test/helpers/wait-for";
-import { captureTranscriptDeleteIdentity, deleteSessionTranscript, probeSessionOwners } from "../src/sdk";
+import {
+	captureTranscriptDeleteIdentity,
+	deleteSessionTranscript,
+	probeSessionOwners,
+	type TranscriptDeleteIdentity,
+} from "../src/sdk";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
@@ -99,6 +104,10 @@ function identityOf(file: string): SessionStorageFileIdentity {
 	};
 }
 
+function transcriptOnly({ artifacts: _artifacts, ...identity }: TranscriptDeleteIdentity): SessionStorageFileIdentity {
+	return identity;
+}
+
 function isCaseInsensitive(directory: string): boolean {
 	const probe = path.join(directory, "case-probe");
 	syncFs.writeFileSync(probe, "");
@@ -160,7 +169,12 @@ function artifactTreeOf(directory: string): {
 	return result.snapshot as unknown as { entries: Array<Record<string, unknown>>; [key: string]: unknown };
 }
 
-function managedOptions(expectedSessionId: string, expectedIdentity: SessionStorageFileIdentity) {
+function expectNoTombstones(scope: ManagedScope): void {
+	const directory = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
+	expect(syncFs.existsSync(directory) ? syncFs.readdirSync(directory) : []).toEqual([]);
+}
+
+function managedOptions(expectedSessionId: string, expectedIdentity: TranscriptDeleteIdentity) {
 	return { expectedSessionId, expectedIdentity, managed: true as const, owner: { surface: "sdk" as const } };
 }
 
@@ -406,13 +420,7 @@ function expectedTombstonePath(scope: ManagedScope, file: string): string {
 	);
 }
 
-async function createPairedManagedSession(): Promise<{
-	legacyFile: string;
-	managedFile: string;
-	id: string;
-	cwd: string;
-	scope: ManagedScope;
-}> {
+async function createMigrationSource() {
 	const cwd = path.join(root, "paired-workspace");
 	const agentDir = path.join(root, "paired-agent");
 	const sessionsRoot = path.join(agentDir, "sessions");
@@ -429,6 +437,11 @@ async function createPairedManagedSession(): Promise<{
 	if (listing.kind !== "complete") throw new Error(listing.message);
 	const legacy = listing.owned.find(item => path.resolve(item.path) === path.resolve(legacyFile));
 	if (!legacy) throw new Error("Missing legacy managed candidate");
+	return { legacyFile, legacy, id, cwd, scope };
+}
+
+async function createPairedManagedSession() {
+	const { legacyFile, legacy, id, cwd, scope } = await createMigrationSource();
 	const opened = await managedSessionScope.openManagedCandidateForWrite(scope, legacy);
 	if (opened.kind !== "opened") throw new Error(`Could not migrate legacy session: ${opened.message}`);
 	return { legacyFile, managedFile: opened.path, id, cwd, scope };
@@ -438,7 +451,7 @@ describe("deleteSessionTranscript managed contract", () => {
 	it("deletes a managed transcript only when the request id, stat, and SHA match", async () => {
 		const { file, id } = await createManagedSession();
 		const identity = captureTranscriptDeleteIdentity(file);
-		expect(identity).toEqual(identityOf(file));
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 
 		SessionOwnershipTestHooks.mode = "enforce";
 		const result = await deleteSessionTranscript(file, managedOptions(id, identity));
@@ -446,6 +459,60 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(result).toEqual({ kind: "deleted", transcriptCommitted: true });
 		expect(await Bun.file(file).exists()).toBe(false);
 		expect((await probeSessionOwners([id])).get(id)).toEqual({ state: "free" });
+	});
+
+	it.each([
+		"created",
+		"replaced",
+		"edited in place",
+		"approval rewritten after dispatch",
+	] as const)("rejects a first delete with changed artifacts: %s", async change => {
+		const { file, id, cwd } = await createManagedSession();
+		const scope = managedScopeFor(file, cwd);
+		const transcript = identityOf(file);
+		const bytes = await Bun.file(file).text();
+		const directory = file.slice(0, -6);
+		const payload = path.join(directory, "nested", "payload.txt");
+		if (change !== "created") await Bun.write(payload, "A");
+		const approval = { ...captureTranscriptDeleteIdentity(file) };
+		if (change === "created") expect(approval.artifacts).toBeNull();
+		else expect(typeof approval.artifacts).toBe("string");
+		const original = path.join(root, "original");
+		if (change === "replaced") await fs.rename(directory, original);
+		await fs.mkdir(path.dirname(payload), { recursive: true });
+		await fs.writeFile(payload, "new payload B");
+		const tree = snapshotTree(directory);
+		const current = captureTranscriptDeleteIdentity(file);
+		expect(current.artifacts).not.toBe(approval.artifacts);
+		expect(identityOf(file)).toEqual(transcript);
+
+		const rejected = expectRejected(file, managedOptions(id, approval));
+		if (change === "approval rewritten after dispatch") approval.artifacts = current.artifacts;
+		await rejected;
+		expectNoTombstones(scope);
+		expect(identityOf(file)).toEqual(transcript);
+		expect(await Bun.file(file).text()).toBe(bytes);
+		expect(snapshotTree(directory)).toEqual(tree);
+		expect(await Bun.file(payload).text()).toBe("new payload B");
+		if (change === "replaced") expect(await Bun.file(path.join(original, "nested", "payload.txt")).text()).toBe("A");
+	});
+
+	it.each(["missing", "forged"] as const)("rejects %s artifact evidence before retirement", async mode => {
+		const { file, id, cwd } = await createManagedSession();
+		const scope = managedScopeFor(file, cwd);
+		const directory = file.slice(0, -6);
+		const payload = path.join(directory, "payload.txt");
+		await Bun.write(payload, "owned artifact");
+		const tree = snapshotTree(directory);
+		const transcript = identityOf(file);
+		const approval = { ...captureTranscriptDeleteIdentity(file) };
+		if (mode === "missing") Reflect.deleteProperty(approval, "artifacts");
+		else approval.artifacts = "0".repeat(64);
+		await expectRejected(file, managedOptions(id, approval));
+		expectNoTombstones(scope);
+		expect(identityOf(file)).toEqual(transcript);
+		expect(snapshotTree(directory)).toEqual(tree);
+		expect(await Bun.file(payload).text()).toBe("owned artifact");
 	});
 
 	it("persists the initial cleanup plan for a transcript with artifacts", async () => {
@@ -484,7 +551,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("refuses a late artifact directory after the SDK initial plan and preserves both trees on recovery", async () => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const transcriptBytes = await Bun.file(file).text();
 		const artifactsDir = file.slice(0, -6);
 		const scope = managedScopeFor(file, cwd);
@@ -519,13 +586,13 @@ describe("deleteSessionTranscript managed contract", () => {
 			),
 		);
 		for (const record of pendingRecords) expect(record.artifactsAbsentAtAuthorization).toBe(true);
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect((await fs.readdir(tombstones)).some(name => name.includes(".cleanup-completed-"))).toBe(false);
 
 		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
 		expect(recovered.kind).toBe("error");
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
 		expect(await Bun.file(latePayload).text()).toBe(artifactBytesBefore);
@@ -706,6 +773,78 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await fs.exists(file)).toBe(false);
 	});
 
+	it("returns absent for a missing uppercase .JSONL retry", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const scope = managedScopeFor(file, cwd);
+		const identity = captureTranscriptDeleteIdentity(file);
+		await fs.rm(file);
+		const alias = `${file.slice(0, -6)}.JSONL`;
+		expect(await deleteSessionTranscript(alias, managedOptions(id, identity))).toEqual({
+			kind: "absent",
+			transcriptCommitted: false,
+		});
+		expectNoTombstones(scope);
+	});
+
+	it("does not authorize a real uppercase-only .JSONL entry", async () => {
+		const { file, id, cwd } = await createManagedSession();
+		const scope = managedScopeFor(file, cwd);
+		const identity = captureTranscriptDeleteIdentity(file);
+		const uppercase = `${file.slice(0, -6)}.JSONL`;
+		const temporary = `${file}.tmp`;
+		await fs.rename(file, temporary);
+		await fs.rename(temporary, uppercase);
+		expect(await fs.readdir(path.dirname(file))).toContain(path.basename(uppercase));
+		await expectRejected(uppercase, managedOptions(id, identity), "containment");
+		expect(identityOf(uppercase)).toEqual(transcriptOnly(identity));
+		expectNoTombstones(scope);
+	});
+
+	it.each([
+		"source",
+		"destination",
+	] as const)("keeps the published migration %s busy after interruption", async endpoint => {
+		const { legacyFile, legacy, id, cwd, scope } = await createMigrationSource();
+		const bytes = legacyTranscript(id, cwd);
+		const realPublish = managedSessionStorage.publishManagedFileNoReplace;
+		let published: string | undefined;
+		const publish = vi
+			.spyOn(managedSessionStorage, "publishManagedFileNoReplace")
+			.mockImplementation(async (...args) => {
+				const result = await realPublish(...args);
+				// Stop after the durable publication, not the earlier destination-copy hook.
+				if (new TextDecoder().decode(args[1]).includes('"state":"published"')) {
+					published = args[0];
+					throw new Error("interrupted_after_publication");
+				}
+				return result;
+			});
+		try {
+			const opened = await managedSessionScope.openManagedCandidateForWrite(scope, legacy);
+			expect(opened).toMatchObject({ kind: "error", message: "interrupted_after_publication" });
+		} finally {
+			publish.mockRestore();
+		}
+		if (!published) throw new Error("Missing published migration receipt");
+		const receipt = await Bun.file(published).text();
+		const { destination } = JSON.parse(receipt) as { destination: { path: string } };
+		const sourceIdentity = identityOf(legacyFile);
+		const destinationIdentity = identityOf(destination.path);
+		const file = endpoint === "source" ? legacyFile : destination.path;
+		const error = await deleteSessionTranscript(
+			file,
+			managedOptions(id, captureTranscriptDeleteIdentity(file)),
+		).catch(value => value);
+		expect(error).toBeInstanceOf(SessionMigrationBusyError);
+		expect(error).toMatchObject({ code: "migration_busy" });
+		expectNoTombstones(scope);
+		expect(await Bun.file(published).text()).toBe(receipt);
+		expect(identityOf(legacyFile)).toEqual(sourceIdentity);
+		expect(identityOf(destination.path)).toEqual(destinationIdentity);
+		expect(await Bun.file(legacyFile).text()).toBe(bytes);
+		expect(await Bun.file(destination.path).text()).toBe(bytes);
+	});
+
 	it("refuses verified deletion across legacy migration publication and commit", async () => {
 		const cwd = path.join(root, "migration-race-workspace");
 		const agentDir = path.join(root, "migration-race-agent");
@@ -729,7 +868,10 @@ describe("deleteSessionTranscript managed contract", () => {
 		const attemptDeletion = async (destinationPath: string) => {
 			destination = destinationPath;
 			try {
-				await deleteSessionTranscript(destinationPath, managedOptions(id, identityOf(destinationPath)));
+				await deleteSessionTranscript(
+					destinationPath,
+					managedOptions(id, captureTranscriptDeleteIdentity(destinationPath)),
+				);
 			} catch (error) {
 				deletions.push(error);
 			}
@@ -1212,7 +1354,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("hides the transcript from v2 readers and records artifact absence before the first receipt", async () => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const transcriptBytes = await Bun.file(file).text();
 		const artifactsDir = file.slice(0, -6);
 		const scope = managedScopeFor(file, cwd);
@@ -1253,7 +1395,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		const artifactRootBefore = snapshotTree(artifactsDir);
 		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
 		expect(recovered.kind).toBe("error");
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
 		expect(await Bun.file(latePayload).text()).toBe("late artifact after tombstone");
@@ -1269,7 +1411,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("rejects a first pending receipt that drops tombstone artifact-absence authority before deleting a new tree", async () => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const transcriptBytes = await Bun.file(file).text();
 		const artifactsDir = file.slice(0, -6);
 		const scope = managedScopeFor(file, cwd);
@@ -1316,7 +1458,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
 		expect(recovered).toMatchObject({ kind: "error", code: "durability_failed" });
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
 		expect(await Bun.file(latePayload).text()).toBe("late artifact");
@@ -1330,7 +1472,6 @@ describe("deleteSessionTranscript managed contract", () => {
 		"missing",
 	] as const)("rejects a later pending receipt with %s artifact evidence and preserves the transcript and current tree", async mode => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
 		const transcriptBytes = await Bun.file(file).text();
 		const artifactsDir = file.slice(0, -6);
 		const scope = managedScopeFor(file, cwd);
@@ -1340,6 +1481,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		await fs.mkdir(tombstones, { recursive: true, mode: 0o700 });
 		await fs.mkdir(artifactsDir, { recursive: true });
 		await Bun.write(path.join(artifactsDir, "payload.txt"), "approved artifact");
+		const identity = captureTranscriptDeleteIdentity(file);
 		const approvedIdentity = artifactIdentityOf(artifactsDir);
 		const approvedTree = artifactTreeOf(artifactsDir);
 		await fs.writeFile(
@@ -1431,7 +1573,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
 		expect(recovered).toMatchObject({ kind: "error", code: "durability_failed" });
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(snapshotTree(artifactsDir)).toEqual(treeBefore);
 		expect(await Bun.file(currentPayload).text()).toBe(currentBytes);
@@ -1443,7 +1585,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		const artifactsDir = file.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
 		await Bun.write(path.join(artifactsDir, "payload.txt"), "owned artifact");
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const transcriptBytes = await Bun.file(file).text();
 		const scope = managedScopeFor(file, cwd);
 		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
@@ -1489,7 +1631,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		if (restarted.kind !== "resolved") throw new Error(`Could not resolve managed scope: ${restarted.message}`);
 		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(restarted.scope);
 		expect(recovered.kind).toBe("error");
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
 		expect(await Bun.file(latePayload).text()).toBe("late artifact after tombstone");
@@ -1510,7 +1652,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		["newer unknown schema", 4],
 	] as const)("rejects a retired tombstone with %s instead of reauthorizing artifacts", async (_label, schemaVersion) => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const transcriptBytes = await Bun.file(file).text();
 		const artifactsDir = file.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
@@ -1533,7 +1675,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		await fs.writeFile(tombstonePath, `${JSON.stringify(record)}\n`, { mode: 0o600 });
 		const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
 		expect(recovered).toMatchObject({ kind: "error", code: "durability_failed" });
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(snapshotTree(artifactsDir)).toEqual(artifactRootBefore);
 		expect(await Bun.file(latePayload).text()).toBe("late artifact");
@@ -1552,7 +1694,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("rejects an inode replacement at the same path", async () => {
 		const { file, id } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const header = (await Bun.file(file).text()).split("\n")[0];
 		await replaceFile(file, `${header}\n${messageLine("replacement")}`);
 
@@ -1563,7 +1705,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("rejects a stale request SHA even when the current stat matches", async () => {
 		const { file, id } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 
 		await expectRejected(file, managedOptions(id, { ...identity, sha256: "0".repeat(64) }));
 		expect(await Bun.file(file).exists()).toBe(true);
@@ -1571,7 +1713,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("returns absent for a missing managed transcript without an existing deletion record", async () => {
 		const { file, id } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		await fs.rm(file);
 
 		SessionOwnershipTestHooks.mode = "enforce";
@@ -1582,7 +1724,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("refuses to delete a managed transcript another writer holds", async () => {
 		const { file, id } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const heldBackend: SessionOwnerLockBackend = {
 			tryAcquire: () => Promise.resolve({ status: native.FileLockAcquireStatus.Held }),
 			probe: () => Promise.resolve({ state: native.FileLockProbeState.Held }),
@@ -1598,7 +1740,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("rejects an unapproved existing managed tombstone without deleting the transcript", async () => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const tombstonePath = await writeUnapprovedManagedTombstone(file, id, cwd, identity);
 
 		SessionOwnershipTestHooks.mode = "enforce";
@@ -1609,7 +1751,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("rejects a retirement inserted after listing without deleting the transcript", async () => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const scope = managedScopeFor(file, cwd);
 		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
 		const tombstonePath = path.join(tombstones, "late-retirement.json");
@@ -1644,7 +1786,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		const approved = await createManagedSession();
 		const pending = await createManagedSession();
 		expect(approved.id).not.toBe(pending.id);
-		const identity = identityOf(approved.file);
+		const identity = captureTranscriptDeleteIdentity(approved.file);
 		const pendingBytes = await Bun.file(pending.file).text();
 		ManagedSessionScopeTestHooks.beforeVerifiedDelete = event => {
 			if (event.flow === "direct" && event.stage === "initial") throw new Error("interrupted_pending_delete");
@@ -1695,7 +1837,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("rejects a valid paired migration receipt without deleting either transcript", async () => {
 		const { legacyFile, managedFile, id } = await createPairedManagedSession();
-		const identity = identityOf(managedFile);
+		const identity = captureTranscriptDeleteIdentity(managedFile);
 		const legacyBytes = await Bun.file(legacyFile).text();
 		const managedBytes = await Bun.file(managedFile).text();
 
@@ -1791,7 +1933,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		try {
 			const recovered = await managedSessionScope.prepareManagedSessionScopeForWrite(scope);
 			expect(recovered.kind).toBe("resolved");
-			expect(identityOf(file)).toEqual(identity);
+			expect(identityOf(file)).toEqual(transcriptOnly(identity));
 			expect(await Bun.file(file).text()).toBe(originalBytes);
 			expect((await fs.readdir(tombstones)).sort()).toEqual(beforeTombstones);
 		} finally {
@@ -1848,7 +1990,7 @@ describe("deleteSessionTranscript managed contract", () => {
 			if (failed) throw failure;
 			if (!outcome) throw new Error("Recovery settled without an outcome");
 			expect(outcome.kind).toBe("resolved");
-			expect(identityOf(file)).toEqual(identity);
+			expect(identityOf(file)).toEqual(transcriptOnly(identity));
 			expect(await Bun.file(file).text()).toBe(originalBytes);
 			const names = await fs.readdir(tombstones);
 			expect(names.some(name => name.includes(".cleanup-pending-"))).toBe(true);
@@ -1914,7 +2056,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		const artifactsDir = file.slice(0, -6);
 		await fs.mkdir(artifactsDir, { recursive: true });
 		await Bun.write(path.join(artifactsDir, "payload.txt"), "owned artifact");
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const scope = managedScopeFor(file, cwd);
 		const tombstones = path.join(scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
 		const realPublish = managedSessionStorage.publishManagedTombstone;
@@ -1949,7 +2091,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("preserves the verified unlink state when managed lock release fails", async () => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const scope = managedScopeFor(file, cwd);
 		ManagedSessionScopeTestHooks.beforeManagedLockRelease = async () => {
 			throw new Error("lock_release_failed_after_unlink");
@@ -1980,7 +2122,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		"replacement",
 	] as const)("refuses a transient %s during owner inspection before publishing retirement", async mode => {
 		const { file, id, cwd, scope, ownerDirectory } = await createOwnerJournalSession(false);
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const originalOwner = snapshotTree(ownerDirectory);
 		const alternate = path.join(root, "ownerless.jsonl");
 		await Bun.write(alternate, legacyTranscript(id, cwd));
@@ -2013,13 +2155,13 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(await fs.readdir(tombstones)).toEqual([]);
 		expect((await managedSessionScope.prepareManagedSessionScopeForWrite(scope)).kind).toBe("resolved");
 		expect(await managedSessionScope.readManagedGcSessionRetirementReceipt(scope, file)).toBeUndefined();
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(snapshotTree(ownerDirectory)).toEqual(originalOwner);
 	});
 
 	it.each([true, false])("refuses separate task owner retirement with preexisting journal: %s", async withJournal => {
 		const fixture = await createOwnerJournalSession(withJournal);
-		const identity = identityOf(fixture.file);
+		const identity = captureTranscriptDeleteIdentity(fixture.file);
 		const receipts = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "receipts");
 		const tombstones = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "tombstones");
 		const before = await managedSessionScope.readManagedGcSessionRetirementReceipt(fixture.scope, fixture.file);
@@ -2047,7 +2189,7 @@ describe("deleteSessionTranscript managed contract", () => {
 
 	it("rejects an orphan cleanup receipt keyed under another tombstone for the approved target", async () => {
 		const { file, id, cwd } = await createManagedSession();
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const scope = managedScopeFor(file, cwd);
 		const sessionsRoot = path.resolve(file, "../..");
 		const legacyFile = path.join(legacyDirectoryFor(sessionsRoot, cwd), "legacy-orphan.jsonl");
@@ -2075,7 +2217,7 @@ describe("deleteSessionTranscript managed contract", () => {
 		const { file, id } = await createManagedSession();
 		const artifact = path.join(file.slice(0, -6), "payload.txt");
 		await Bun.write(artifact, "owned artifact");
-		const identity = identityOf(file);
+		const identity = captureTranscriptDeleteIdentity(file);
 		const transcriptBytes = await Bun.file(file).text();
 		const artifactBytes = await Bun.file(artifact).text();
 		const realPublish = managedSessionStorage.publishManagedTombstone;
@@ -2106,7 +2248,7 @@ describe("deleteSessionTranscript managed contract", () => {
 				state: "artifacts_removed",
 			});
 		}
-		expect(identityOf(file)).toEqual(identity);
+		expect(identityOf(file)).toEqual(transcriptOnly(identity));
 		expect(await Bun.file(file).text()).toBe(transcriptBytes);
 		expect(await Bun.file(artifact).text()).toBe(artifactBytes);
 	});
@@ -2114,7 +2256,7 @@ describe("deleteSessionTranscript managed contract", () => {
 	it("rejects a tombstone publication conflict without adopting its targets", async () => {
 		const approved = await createManagedSession();
 		const other = await createManagedSession();
-		const identity = identityOf(approved.file);
+		const identity = captureTranscriptDeleteIdentity(approved.file);
 		const otherIdentity = identityOf(other.file);
 		const scope = managedScopeFor(approved.file, approved.cwd);
 		const tombstonePath = expectedTombstonePath(scope, approved.file);
@@ -2149,7 +2291,7 @@ describe("deleteSessionTranscript managed contract", () => {
 	] as const)("rejects a post-publication %s before cleanup", async change => {
 		const approved = await createManagedSession();
 		const other = await createManagedSession();
-		const identity = identityOf(approved.file);
+		const identity = captureTranscriptDeleteIdentity(approved.file);
 		const otherIdentity = identityOf(other.file);
 		const scope = managedScopeFor(approved.file, approved.cwd);
 		const tombstonePath = expectedTombstonePath(scope, approved.file);

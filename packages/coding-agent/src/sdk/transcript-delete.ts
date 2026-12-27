@@ -1,12 +1,17 @@
+import {
+	captureTranscriptArtifactApproval,
+	type TranscriptDeleteIdentity,
+} from "../session/internal/managed-session-scope";
 import { type DeleteSessionTranscriptResult, SessionManager } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
-import { SessionDeleteVerificationError, type SessionStorageFileIdentity } from "../session/session-storage";
+import { SessionDeleteVerificationError } from "../session/session-storage";
 import { inspectManagedFileNoFollow } from "./session-readonly/inspection";
 
 export type { SessionStorageFileIdentity } from "../session/session-storage";
+export type { TranscriptDeleteIdentity };
 
 /** Capture at the point of user intent, never again on replay. Does not grant deletion authority. */
-export function captureTranscriptDeleteIdentity(file: string): SessionStorageFileIdentity {
+export function captureTranscriptDeleteIdentity(file: string): TranscriptDeleteIdentity {
 	const { identity } = inspectManagedFileNoFollow(file, 0);
 	if (!identity.sha256 || identity.nlink !== 1n)
 		throw new SessionDeleteVerificationError("identity", "Expected a single-link transcript with a digest");
@@ -17,6 +22,7 @@ export function captureTranscriptDeleteIdentity(file: string): SessionStorageFil
 		size: identity.size,
 		mtimeNs: identity.mtimeNs,
 		sha256: identity.sha256,
+		artifacts: captureTranscriptArtifactApproval(file),
 	};
 }
 
@@ -28,8 +34,8 @@ export type {
 export interface DeleteSessionTranscriptOptions {
 	/** Session id the caller authorized independently of the transcript header. */
 	readonly expectedSessionId: string;
-	/** Exact file identity the caller authorized independently of the current path. */
-	readonly expectedIdentity: SessionStorageFileIdentity;
+	/** Transcript and artifact tree (or absence) captured together at request time. */
+	readonly expectedIdentity: TranscriptDeleteIdentity;
 	/** This contract deletes only a managed transcript through its tombstone authority. */
 	readonly managed: true;
 	/** Claim surface for refusing a session another process holds. */
