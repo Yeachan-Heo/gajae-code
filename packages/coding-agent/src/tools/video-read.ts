@@ -152,7 +152,7 @@ function sanitizeDisplayText(value: unknown, maxLength = 160): string {
 }
 
 /**
- * Client-side executor for native Responses reads and visual-only Codex reads.
+ * Client-side executor for native Responses reads and Codex preview reads.
  *
  * Declared as a native Responses tool (`{ type: "video_read", execution: "client" }`) on
  * models whose catalog compat sets `supportsVideoRead: true`. Never opens model-supplied
@@ -204,7 +204,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 			summary = details.hasAudio ? "metadata · audio" : "metadata · silent";
 		} else if (details?.action === "read") {
 			const parts: string[] = [];
-			if (details.frameCount !== undefined) {
+			if (details.frameCount) {
 				parts.push(`${details.frameCount} frame${details.frameCount === 1 ? "" : "s"}`);
 			}
 			if (details.hasAudio) parts.push("audio slice");
@@ -313,7 +313,9 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		signal?: AbortSignal,
 	): Promise<VideoReadToolResult> {
 		const modalities: readonly ("frames" | "audio")[] = params.modalities?.length ? params.modalities : ["frames"];
-		if (modalities.includes("audio")) {
+		const wantsFrames = modalities.includes("frames");
+		const wantsAudio = modalities.includes("audio");
+		if (wantsAudio && this.session.canReadAudio?.() !== true) {
 			return diagnosticResult("read", CODEX_AUDIO_DIAGNOSTIC, true);
 		}
 		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages);
@@ -323,7 +325,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 				startSeconds: params.start_seconds ?? Number.NaN,
 				endSeconds: params.end_seconds ?? Number.NaN,
 				modalities,
-				frames: params.frames ?? { fps: 1 },
+				...(wantsFrames ? { frames: params.frames ?? { fps: 1 } } : {}),
 			},
 			{ signal, remainingInlineBytes, remainingAudioBytes },
 		);
@@ -332,9 +334,12 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		}
 		const frames = output.frames ?? [];
 		const timestamps = frames.map(frame => formatSecondsPrecise(frame.timestamp_seconds));
-		const summary = frames.length
-			? `${videoId}: ${frames.length} sampled frame${frames.length === 1 ? "" : "s"} at ${timestamps.join(", ")}`
-			: `${videoId}: read complete`;
+		const parts: string[] = [];
+		if (frames.length) {
+			parts.push(`${frames.length} sampled frame${frames.length === 1 ? "" : "s"} at ${timestamps.join(", ")}`);
+		}
+		if (output.audio) parts.push("audio slice");
+		const summary = `${videoId}: ${parts.join(" + ") || "read complete"}`;
 		return {
 			content: [{ type: "text", text: summary }],
 			details: {
