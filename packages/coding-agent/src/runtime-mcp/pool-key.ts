@@ -375,17 +375,54 @@ function packageRunnerLauncherName(command: string, commandPath: string, args: r
 	return undefined;
 }
 
+function interpreterModuleLaunchOption(commandPath: string, args: readonly string[]): string | undefined {
+	const name = normalizedCommandName(commandPath);
+	const pythonLike = name === "python" || name.startsWith("python") || name.startsWith("pypy");
+	const nodeLike =
+		name === "node" ||
+		name.startsWith("node") ||
+		name === "bun" ||
+		name === "deno" ||
+		name === "nodejs";
+	const moduleFlag = (arg: string, flag: string, allowAttached: boolean): boolean =>
+		arg === flag || (arg.startsWith(`${flag}=`) && flag.startsWith("--")) || (allowAttached && arg.startsWith(flag));
+	for (const arg of args) {
+		if (typeof arg !== "string" || !arg.startsWith("-")) continue;
+		if (pythonLike && (moduleFlag(arg, "-m", true) || moduleFlag(arg, "--module", false))) return arg;
+		if (
+			nodeLike &&
+			["-r", "--require", "--import", "--loader", "--experimental-loader", "--preload"].some(flag =>
+				moduleFlag(arg, flag, flag === "-r"),
+			)
+		)
+			return arg;
+		if (name === "ruby" && (moduleFlag(arg, "-r", true) || moduleFlag(arg, "--require", false))) return arg;
+		if (name === "perl" && (moduleFlag(arg, "-M", true) || moduleFlag(arg, "-m", true))) return arg;
+		if (name === "java" && (moduleFlag(arg, "-m", false) || moduleFlag(arg, "--module", false) || moduleFlag(arg, "--add-modules", false)))
+			return arg;
+	}
+	return undefined;
+}
+
 function collectLaunchArtifacts(
 	config: MCPServerConfig,
 	commandPath: string,
 	cwd: string,
 ): Array<{ role: string; path: string; digest: string }> {
 	if (config.type !== "http" && config.type !== "sse") {
-		const runner = packageRunnerLauncherName(config.command, commandPath, config.args ?? []);
+		const args = config.args ?? [];
+		const runner = packageRunnerLauncherName(config.command, commandPath, args);
 		if (runner !== undefined) {
 			throw new MCPPoolConfigError(
 				"MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
 				`MCP package-manager launcher cannot be bound as an immutable launch artifact: ${runner}`,
+			);
+		}
+		const moduleLaunch = interpreterModuleLaunchOption(commandPath, args);
+		if (moduleLaunch !== undefined) {
+			throw new MCPPoolConfigError(
+				"MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+				`MCP interpreter module launch cannot be bound as an immutable launch artifact: ${moduleLaunch}`,
 			);
 		}
 	}

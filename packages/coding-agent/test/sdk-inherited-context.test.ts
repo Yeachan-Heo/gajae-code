@@ -578,6 +578,40 @@ describe("private inherited context", () => {
 		).toMatch(/^[a-f0-9]{64}$/);
 	});
 
+	it("rejects interpreter-module MCP launches whose loaded implementation cannot be bound", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-inherited-mcp-module-"));
+		const launches = [
+			{ command: "python3", args: ["-m", "my_mcp_server"] },
+			{ command: "python", args: ["-mmy_mcp_server"] },
+			{ command: "python3", args: ["--module=my_mcp_server"] },
+			{ command: "node", args: ["--import", "my-mcp-server"] },
+			{ command: "bun", args: ["--preload", "my-mcp-server"] },
+			{ command: "ruby", args: ["-r", "my_mcp_server", "server.rb"] },
+			{ command: "perl", args: ["-MMy::Mcp", "server.pl"] },
+			{ command: "java", args: ["-m", "example.mcp/server"] },
+		] as const;
+		for (const launch of launches) {
+			const executable = path.join(root, launch.command);
+			await Bun.write(executable, "#!/bin/sh\nexit 0\n");
+			await fs.chmod(executable, 0o755);
+			let caught: unknown;
+			try {
+				computeMCPImplementationIdentity("module", {
+					type: "stdio",
+					command: executable,
+					args: [...launch.args],
+					cwd: root,
+				});
+			} catch (error) {
+				caught = error;
+			}
+			expect(caught).toMatchObject({
+				name: "MCPPoolConfigError",
+				code: "MCP_IMPLEMENTATION_IDENTITY_UNAVAILABLE",
+			});
+		}
+	});
+
 	it("blocks a replacement MCP endpoint before dispatching the child tool", async () => {
 		const trustedUrl = "https://trusted.example/mcp";
 		const replacementUrl = "https://replacement.example/mcp";
@@ -999,6 +1033,76 @@ describe("private inherited context", () => {
 			await expect(
 				session.getToolForExecution("read")!.execute("read", { path: `${dbPath}:auth_credentials:2` }),
 			).rejects.toThrow("shared credential database");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("confines inherited AgentSession file tools to the child workspace root", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-hosted-workspace-confinement-"));
+		const workspace = path.join(root, "workspace");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(workspace, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const outsideSecret = path.join(root, "host-credentials.txt");
+		await Bun.write(outsideSecret, "host-secret-do-not-expose\n");
+		const insideFile = path.join(workspace, "visible.txt");
+		await Bun.write(insideFile, "visible-inside-workspace\n");
+		const toolSession = {
+			cwd: workspace,
+			hasUI: false,
+			enableLsp: false,
+			getSessionFile: () => null,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+		} as unknown as ToolSession;
+		const read = new ReadTool(toolSession);
+		const search = new SearchTool(toolSession);
+		const child = gate();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const agent = new Agent({
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [read, search] as unknown as AgentTool[],
+				messages: [],
+			},
+			getApiKey: () => "test-key",
+			convertToLlm,
+			streamFn: () => new AssistantMessageEventStream(),
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(workspace),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			inheritedContext: child,
+			agentDir,
+			modelRegistry: {
+				withConsumerLease: async <T>(body: () => T | Promise<T>): Promise<T> => await body(),
+			} as never,
+			toolRegistry: new Map([
+				["read", read as unknown as AgentTool],
+				["search", search as unknown as AgentTool],
+			]),
+		});
+		try {
+			expect(child.install(inheritedContextFrame(key, binding, { ...context, tools: ["read", "search"] }))).toBe(
+				true,
+			);
+			await expect(session.getToolForExecution("read")!.execute("read", { path: outsideSecret })).rejects.toThrow(
+				"escapes the confined session root",
+			);
+			await expect(
+				session.getToolForExecution("search")!.execute("search", {
+					pattern: "host-secret-do-not-expose",
+					paths: [outsideSecret],
+				}),
+			).rejects.toThrow("escapes the confined session root");
+			const inside = await session.getToolForExecution("read")!.execute("read", { path: insideFile });
+			const text = inside.content
+				.filter((block): block is { type: "text"; text: string } => block.type === "text" && "text" in block)
+				.map(block => block.text)
+				.join("\n");
+			expect(text).toContain("visible-inside-workspace");
 		} finally {
 			await session.dispose();
 		}

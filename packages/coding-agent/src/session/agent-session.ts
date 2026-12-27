@@ -18066,8 +18066,12 @@ export class AgentSession {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
 							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool), builtinProvenance);
+							// A hosted child is not OS-sandboxed, so its inherited filesystem tools
+							// stay within its own workspace root rather than the host's whole tree.
 							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
-								target.execute(...args),
+								runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+									target.execute(...args),
+								),
 							);
 						};
 					},

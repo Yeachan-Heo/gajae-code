@@ -2794,6 +2794,63 @@ describe("Broker spawn close and orphan reaper", () => {
 		return childId;
 	}
 
+	it("replays an accepted durable spawn claim when substrate availability later fails", async () => {
+		const agentDir = await temp();
+		let available = true;
+		let launches = 0;
+		const broker = new Broker({
+			agentDir,
+			masterCapabilityVerifier: verifier,
+			spawnSubstrateProvider: {
+				availability: () =>
+					available
+						? { ok: true as const }
+						: { ok: false as const, code: "substrate_unavailable" as const, message: "substrate became unavailable" },
+				launch: async () => {
+					launches += 1;
+					return {
+						ok: true as const,
+						proof: {
+							substrateKind: "headless" as const,
+							providerIdentity: "availability-provider",
+							pid: 4242,
+							processIncarnation: "inc-4242",
+						},
+					};
+				},
+				verify: async () => "verified" as const,
+				resolveLifecycleOwner: resolveFakeLifecycleOwner,
+				close: async () => ({ ok: true }),
+			},
+			spawnPromptLayer: spawnPromptLayerFake,
+		});
+		await broker.start();
+		try {
+			const accepted = await broker.handleRequest(
+				"session.spawn",
+				spawnInput(),
+				"availability-replay-key",
+			);
+			expect(accepted).toMatchObject({ ok: true, result: { code: "spawn_accepted" } });
+			available = false;
+			const replay = await broker.handleRequest(
+				"session.spawn",
+				spawnInput(),
+				"availability-replay-key",
+			);
+			expect(replay).toMatchObject({ ok: true, result: { code: "spawn_replayed" } });
+			const fresh = await broker.handleRequest(
+				"session.spawn",
+				{ ...spawnInput(), task: "fresh-task" },
+				"availability-new-key",
+			);
+			expect(fresh).toMatchObject({ ok: false, error: { code: "substrate_unavailable" } });
+			expect(launches).toBe(1);
+		} finally {
+			await broker.stop();
+		}
+	});
+
 	it("refuses ordinary spawn on Darwin without tmux before writing a durable claim", async () => {
 		const agentDir = await temp();
 		let launches = 0;

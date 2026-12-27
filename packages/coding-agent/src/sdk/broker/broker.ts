@@ -2904,8 +2904,6 @@ export class Broker {
 		admission.parent?.lease.assertCurrent(admission.parent.connection);
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
-		const availability = this.#spawnSubstrateProvider().availability?.();
-		if (availability && !availability.ok) return error("substrate_unavailable", availability.message);
 		const requestBindingMac = spawnBindingMac(
 			key,
 			admission,
@@ -2913,6 +2911,12 @@ export class Broker {
 			admission.modelPreset ?? null,
 		);
 		const existing = authority.claim(lifecycleIdentity);
+		const availability = this.#spawnSubstrateProvider().availability?.();
+		// A new idempotency key must not write a durable claim when no substrate is available,
+		// but an existing durable claim still needs its terminal result or replay reconciled first.
+		// Only a claim that has not launched yet needs current substrate availability.
+		if (availability && !availability.ok && (existing === undefined || existing.state === "prepared"))
+			return error("substrate_unavailable", availability.message);
 		const resolveModels = async (): Promise<BrokerResponse | undefined> => {
 			admission.parent?.lease.assertCurrent(admission.parent.connection);
 			if (admission.modelPreset !== undefined) {
