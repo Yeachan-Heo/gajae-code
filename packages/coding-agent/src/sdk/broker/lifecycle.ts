@@ -4,6 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
+import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
 
 let nativeLifecycleBindings: typeof import("@gajae-code/natives") | undefined;
 
@@ -107,7 +108,7 @@ import {
 } from "../session-directory";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES, validateManagedArtifactTree } from "../session-readonly/inspection";
 import { identityFor, type ManagedScope } from "../session-readonly/scope";
-import type { SessionStorageSnapshot } from "../session-readonly/storage";
+import type { SessionStorageSnapshot, SessionStorageStat } from "../session-readonly/storage";
 import {
 	lifecycleKnownSecrets,
 	normalizeSdkStartupFailure,
@@ -734,6 +735,8 @@ export interface SessionLifecycleTranscriptIdentity {
  */
 export type SessionLifecycleReadiness = "immediate" | "deferred";
 export interface SessionLifecycleLaunchRequestBase {
+	/** Private binding and pre-discovery policy only; no credentials or tool list. */
+	inheritedContext?: InheritedLaunchBinding;
 	operation: "session.create" | "session.fork" | "session.resume";
 	sessionId: string;
 	cwd: string;
@@ -928,6 +931,14 @@ export function readSessionLifecycleLaunchRequest(
 	if ("body" in parsed && parsed.body !== undefined)
 		throw new Error("Lifecycle launch body is unsupported; use session.revise for prompt edits.");
 	const request = parsed as Partial<SessionLifecycleLaunchRequest>;
+	if (
+		request.inheritedContext !== undefined &&
+		(!isInheritedLaunchBinding(request.inheritedContext) ||
+			request.inheritedContext.childId !== request.sessionId ||
+			request.operation !== "session.create" ||
+			typeof request.modelId !== "string")
+	)
+		throw new Error("Lifecycle inherited context binding is invalid.");
 	if (
 		(request.operation !== "session.create" &&
 			request.operation !== "session.fork" &&
@@ -1761,7 +1772,15 @@ async function validateHostStoredTranscript(
 		if (!storage.readSnapshotSync) throw new Error("readSnapshotSync is not implemented");
 		// Bound the file before the full snapshot: an oversized or unrelated transcript must not be
 		// materialized in broker memory (the session host applies the same cap before its own read).
-		const stat = storage.statSync(canonicalPath);
+		let stat: SessionStorageStat;
+		try {
+			stat = storage.statSync(canonicalPath);
+		} catch (error) {
+			// A store that refuses metadata-only stat can still prove the size through a
+			// descriptor-validated zero-length range read; refuse when it has neither.
+			if (typeof storage.readRangeSync !== "function") throw error;
+			stat = storage.readRangeSync(canonicalPath, 0, 0).stat;
+		}
 		if (!stat.isFile || stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("transcript_unbounded");
 		snapshot = storage.readSnapshotSync(canonicalPath);
 	} catch {
@@ -2142,10 +2161,39 @@ function brokerHostSessionStorageModule(): string | undefined {
 	);
 }
 
+const hostedChildEnvironment = new Set([
+	"PATH",
+	"PATHEXT",
+	"COMSPEC",
+	"HOME",
+	// Windows native tilde expansion reads the profile selector, not HOME.
+	"USERPROFILE",
+	"HOMEPATH",
+	"TMPDIR",
+	"TMP",
+	"TEMP",
+	"SYSTEMROOT",
+	"WINDIR",
+	"LANG",
+	"LC_ALL",
+	"TERM",
+]);
+
+function allowHostedChildVariable(name: string): boolean {
+	const key = name.toUpperCase();
+	return (
+		hostedChildEnvironment.has(process.platform === "win32" ? key : name) ||
+		key === "LOCALAPPDATA" ||
+		key === "PROGRAMFILES" ||
+		key === "PROGRAMFILES(X86)"
+	);
+}
+
 export function prepareSpawnChildHostLaunch(
 	broker: Broker,
 	input: {
 		cwd: string;
+		inheritedContext?: Omit<InheritedLaunchBinding, "childId">;
 		modelId?: string;
 		modelPreset?: string;
 		childId?: string;
@@ -2161,6 +2209,7 @@ export function prepareSpawnChildHostLaunch(
 	const hostSessionStorageModule = input.ephemeral === true ? undefined : brokerHostSessionStorageModule();
 	const request: SessionLifecycleLaunchRequest = {
 		operation: "session.create",
+		...(input.inheritedContext ? { inheritedContext: { ...input.inheritedContext, childId } } : {}),
 		sessionId: childId,
 		cwd,
 		stateRoot,
@@ -2175,7 +2224,10 @@ export function prepareSpawnChildHostLaunch(
 	const inherited = sessionHostInheritedEnv(broker, cmd);
 	const inheritedEnv = Object.fromEntries(
 		Object.entries(inherited).filter(
-			(entry): entry is [string, string] => entry[0] !== "GJC_MASTER_CAPABILITY" && typeof entry[1] === "string",
+			(entry): entry is [string, string] =>
+				entry[0] !== "GJC_MASTER_CAPABILITY" &&
+				typeof entry[1] === "string" &&
+				(!input.inheritedContext || allowHostedChildVariable(entry[0])),
 		),
 	);
 	return {
@@ -2185,6 +2237,8 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
+			// The Broker's ambient opt-ins cannot authorize delivery for a parent-backed child.
+			...(input.inheritedContext ? { GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" } : {}),
 			GJC_AGENT_DIR: broker.settings.agentDir,
 			GJC_CODING_AGENT_DIR: broker.settings.agentDir,
 			GJC_SESSION_ID: childId,
