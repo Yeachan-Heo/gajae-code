@@ -418,9 +418,10 @@ describe.skipIf(!supported)("a root session's controls after its first messages"
 			this: ManagedSessionDescendantStore,
 			...args
 		) {
-			replace.apply(this, args);
+			const terminal = replace.apply(this, args);
 			// Another writer appends between the replace and its read-back.
 			fsSync.appendFileSync(file, foreign);
+			return terminal;
 		});
 		await expect(sessionManager.rewriteEntries()).rejects.toThrow("managed_append_identity_mismatch");
 		await expect(sessionManager.rewriteEntries()).rejects.toThrow(/identity_mismatch/);

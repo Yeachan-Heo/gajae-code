@@ -73,9 +73,9 @@ for (const change of ["replacement", "ctime"] as const) {
 			return move(...args);
 		});
 		await expect(manager.commitStaged(deferred)).rejects.toThrow();
-		expect(survivor).toBeDefined();
+		if (!survivor) throw new Error("Staging mutation did not run");
 		await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
-		expect(await readFile(staged)).toEqual(survivor);
+		expect((await readFile(staged)).equals(survivor)).toBe(true);
 	});
 }
 
@@ -227,8 +227,8 @@ for (const managed of [false, true]) {
 					return outcome;
 				});
 				await expect(manager.commitStaged(deferred)).rejects.toThrow();
-				expect(survivor).toBeDefined();
-				expect(await readFile(staged)).toEqual(survivor);
+				if (!survivor) throw new Error("Staging mutation did not run");
+				expect((await readFile(staged)).equals(survivor)).toBe(true);
 				await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
 			},
 		);
@@ -248,7 +248,7 @@ for (const managed of [false, true]) {
 				await expect(manager.commitStaged(deferred)).rejects.toThrow("Staged publication and cleanup both failed");
 				if (!successor) throw new Error("Artifact remap did not run");
 				await expect(manager.discardStaged()).rejects.toThrow("Staged session cleanup failed");
-				expect(await readFile(staged)).toEqual(successor);
+				expect((await readFile(staged)).equals(successor)).toBe(true);
 				if (collision) expect(await readFile(final, "utf8")).toBe("other");
 				else await expect(readFile(final)).rejects.toMatchObject({ code: "ENOENT" });
 				expect(await payload()).toBeUndefined();

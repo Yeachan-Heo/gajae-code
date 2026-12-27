@@ -5134,7 +5134,7 @@ function replaceManagedFileGeneratedSync(
 				path: receiptPath,
 				parentDev: canonicalFileId(parentIdentity.dev),
 				parentIno: canonicalFileId(parentIdentity.ino),
-				identity: publishedReceiptIdentity,
+				identity: { ...publishedReceiptIdentity, ctimeNs: namedReceipt.identity.ctimeNs },
 				predecessor: expectedDestination,
 			};
 			// Transient Windows sharing violations (a concurrent holder denying delete
@@ -5230,6 +5230,9 @@ function replaceManagedFileGeneratedSync(
 					size: BigInt(receiptCleanup.identity.size),
 					mtimeNs: receiptCleanup.identity.mtimeNs,
 					sha256: receiptCleanup.identity.sha256,
+					// Staging has no receipt reaper. Retire the exact receipt privately
+					// instead of leaving a scrubbed exchange placeholder there.
+					...(control === "staged" && { retirePublication: true, ctimeNs: receiptCleanup.identity.ctimeNs }),
 					quarantineName: replacementReceiptRetirementName(receiptCleanup.identity, receiptCleanup.predecessor),
 				});
 				if (!exactUnlinkCompleted(removed) && removed.code !== "not_found")

@@ -8619,6 +8619,12 @@ pub(crate) mod platform {
 				source_path,
 				&source_cleanup_identity,
 			);
+			// Retiring our last alias is the final authorized ctime change. Do not
+			// adopt a later generation during predecessor cleanup or parent sync.
+			pinned_source_identity.ctime_ns = fstat(source.as_raw_fd())
+				.ok()
+				.filter(|stat| stat.st_nlink == 1)
+				.and_then(|stat| i64::try_from(stat_ctime_ns(&stat)).ok());
 			let mut destination_cleanup_identity = expected_destination.clone();
 			destination_cleanup_identity.ctime_ns = None;
 			destination_cleanup_identity.quarantine_name = Some(format!(
@@ -8646,7 +8652,7 @@ pub(crate) mod platform {
 					private_path.to_string_lossy().into_owned(),
 				);
 			}
-			if !cleanup_accepted(&source_cleanup) {
+			if !cleanup_accepted(&source_cleanup) || pinned_source_identity.ctime_ns.is_none() {
 				return NativeExactUnlinkResult::retained_successor_failure(
 					"identity_mismatch",
 					destination_path.to_string_lossy().into_owned(),
@@ -21266,6 +21272,27 @@ mod exact_replace_path_tests {
 
 	#[test]
 	fn exact_replace_path_preserves_successor_moved_before_final_verification() {
+		assert_final_verification_rejects(true, |source, destination| {
+			fs::rename(destination, source).expect("move committed successor back to staging");
+			fs::write(destination, b"attacker").expect("substitute destination name");
+		});
+	}
+
+	#[test]
+	fn exact_replace_path_rejects_ctime_drift_after_source_cleanup() {
+		use std::os::unix::fs::PermissionsExt;
+		assert_final_verification_rejects(false, |_, destination| {
+			let before = fs::metadata(destination).unwrap();
+			assert_eq!(before.nlink(), 1);
+			thread::sleep(std::time::Duration::from_millis(10));
+			fs::set_permissions(destination, fs::Permissions::from_mode(0o400)).unwrap();
+			fs::set_permissions(destination, before.permissions()).unwrap();
+			let after = fs::metadata(destination).unwrap();
+			assert_ne!((before.ctime(), before.ctime_nsec()), (after.ctime(), after.ctime_nsec()));
+		});
+	}
+
+	fn assert_final_verification_rejects(moved: bool, change: impl FnOnce(&Path, &Path)) {
 		let _guard = EXACT_REPLACE_HOOK_LOCK
 			.lock()
 			.unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -21292,8 +21319,7 @@ mod exact_replace_path_tests {
 		entered_rx
 			.recv()
 			.expect("wait for final replacement verification");
-		fs::rename(&destination, &source).expect("move committed successor back to staging");
-		fs::write(&destination, b"attacker").expect("substitute destination name");
+		change(&source, &destination);
 		resume_tx
 			.send(())
 			.expect("resume final replacement verification");
@@ -21307,8 +21333,14 @@ mod exact_replace_path_tests {
 			result.retained_unknown_path.as_deref(),
 			Some(destination.to_string_lossy().as_ref())
 		);
-		assert_eq!(fs::read(&source).expect("read retained successor"), b"successor");
-		assert_eq!(fs::read(&destination).expect("read substituted destination"), b"attacker");
+		assert!(result.identity.is_none());
+		if moved {
+			assert_eq!(fs::read(&source).expect("read retained successor"), b"successor");
+			assert_eq!(fs::read(&destination).expect("read substituted destination"), b"attacker");
+		} else {
+			assert!(!source.exists());
+			assert_eq!(fs::read(&destination).unwrap(), b"successor");
+		}
 	}
 
 	#[test]
