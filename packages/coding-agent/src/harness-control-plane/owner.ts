@@ -832,6 +832,11 @@ export class RuntimeOwner {
 				!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
 			)
 				return { state, persisted: false };
+			// A validation result does not consume the completed turn. Keep it
+			// resumable by operate, including after an owner restart.
+			if (state.lifecycle === "finalizing" && lifecycle === "validating") return { state, persisted: true };
+			if (lifecycle === "completed" && state.promptCommandId && !state.completionEventId)
+				return { state, persisted: false };
 			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
 				return { state, persisted: false };
 			}
@@ -867,6 +872,14 @@ export class RuntimeOwner {
 			) {
 				return null;
 			}
+			// A start ACK only permits validation. Once a command is bound,
+			// terminal receipts need the exact successful end under this lock.
+			if (
+				family !== "validation" &&
+				state.promptCommandId &&
+				!hasCommandCompletion(state, await readEvents(this.#opts.root, this.#opts.sessionId, 0))
+			)
+				return null;
 			return writeReceiptImmutable(this.#opts.root, this.#opts.sessionId, family, receipt.receiptId, receipt);
 		});
 	}
@@ -1258,11 +1271,10 @@ export class RuntimeOwner {
 	}
 
 	async #finalizeOwned(input: Record<string, unknown>, signal: AbortSignal): Promise<PrimitiveResponse> {
+		await this.#drainOperateFrames();
 		const state = await this.#loadState();
-		if (state.promptStartPending || state.blockers.includes(FAILED_PROMPT)) {
-			const reason = state.promptStartPending ? "prompt-start-pending" : FAILED_PROMPT;
-			return this.#response(state, { reason }, false, reason);
-		}
+		const reason = state.blockers.includes(FAILED_PROMPT) ? FAILED_PROMPT : pendingSubmitReason(state);
+		if (reason) return this.#response(state, { reason }, false, reason);
 		const workspace = state.handle.workspace;
 		const checks = this.#finalizeChecksForOwner(this.#finalizeChecks ?? defaultFinalizeChecks(workspace), signal);
 		const reviewOnly = state.handle.mode === "review";

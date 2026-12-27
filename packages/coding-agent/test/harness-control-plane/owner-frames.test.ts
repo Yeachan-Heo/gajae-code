@@ -677,8 +677,50 @@ describe("owner frame -> observability", () => {
 		});
 	}
 
+	it.each([false, true])("resumes a validated completion without resending the goal (restart=%p)", async restart => {
+		const transport = new FrameTransport();
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		const first = spyOn(transport, "sendPrompt");
+		owner = finishingOwner(transport);
+		let { socketPath } = await owner.start();
+		expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "goal" } })).toMatchObject({ ok: true });
+		transport.emit({ type: "agent_end", commandId: "c" });
+		await waitForEventKind("rpc_agent_completed");
+		expect(await callEndpoint(socketPath, { verb: "validate", input: {} })).toMatchObject({ ok: true });
+		expect(await readReceiptIndex(root, SID, "validation")).toHaveLength(1);
+		const next = new FrameTransport();
+		const resent = spyOn(next, "sendPrompt");
+		if (restart) {
+			await owner.stop();
+			owner = finishingOwner(next);
+			({ socketPath } = await owner.start());
+		}
+		const result = await callEndpoint(socketPath, { verb: "operate", input: { goal: "goal", maxIterations: 0 } });
+		expect(first).toHaveBeenCalledTimes(1);
+		expect(resent).not.toHaveBeenCalled();
+		expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(1);
+	});
+
+	it("does not certify a started command until its successful end", async () => {
+		const transport = new FrameTransport();
+		transport.waitForAgentStart = async () => ({ cursor: 1 });
+		owner = finishingOwner(transport);
+		const { socketPath } = await owner.start();
+		expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "goal" } })).toMatchObject({ ok: true });
+		expect(await callEndpoint(socketPath, { verb: "finalize", input: {} })).toMatchObject({
+			ok: false,
+			state: { lifecycle: "observing" },
+			evidence: { reason: "prompt-terminal-pending" },
+		});
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+		transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
+		await waitForEventKind("rpc_agent_failed");
+		expect((await readSessionState(root, SID))?.blockers).toContain("prompt-terminal-failed");
+		expect(await readReceiptIndex(root, SID, "completion")).toHaveLength(0);
+	});
+
 	it("does not commit a completion receipt after a concurrent prompt failure", async () => {
-		await bindTurn("c");
 		const transport = new FrameTransport();
 		owner = new RuntimeOwner({
 			root,
@@ -688,6 +730,8 @@ describe("owner frame -> observability", () => {
 			finalizeChecks: {
 				...passingChecks,
 				async resolveCommit() {
+					// Admit the command after finalize preflight to exercise the receipt fence.
+					await bindTurn("c");
 					transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
 					await waitForEventKind("rpc_agent_failed");
 					return "abc123";
@@ -727,7 +771,6 @@ describe("owner frame -> observability", () => {
 	}
 
 	it("drains a queued prompt failure before writing receipts", async () => {
-		await bindTurn("c");
 		const transport = new FrameTransport();
 		const writing = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
@@ -748,6 +791,7 @@ describe("owner frame -> observability", () => {
 			finalizeChecks: {
 				...passingChecks,
 				async resolveCommit() {
+					await bindTurn("c");
 					transport.emit({ type: "tool_execution_start", toolName: "read", toolCallId: "held" });
 					transport.emit({ type: "agent_end", commandId: "c", outcome: { kind: "failed" } });
 					return "abc123";
