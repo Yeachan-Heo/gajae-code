@@ -2621,7 +2621,10 @@ export class TUI extends Container {
 				return { status: "rejected", reason: "invalid-geometry" };
 			if (!this.#validRect(request.rect)) return { status: "rejected", reason: "invalid-geometry" };
 			if (!this.terminalAvailable) return { status: "rejected", reason: "terminal-unavailable" };
-			if (this.manualViewportActive) return { status: "rejected", reason: "manual-viewport" };
+			// Input may fail over locally after a lost reset. Raster output must
+			// still wait for proof that the host actually returned to live.
+			if (this.manualViewportActive || this.#hostScrollNeedsReset)
+				return { status: "rejected", reason: "manual-viewport" };
 			if (
 				this.#rasterLeases.has(request.ownerId) ||
 				this.#rasterCleanup.has(request.ownerId) ||
@@ -6644,21 +6647,24 @@ export class TUI extends Container {
 			// A growing preview must not cover rows that are not yet in terminal
 			// history. Reserve a row per running tool, never a screenful
 			// of temporary output that would strand spacers on contraction.
+			// On the first paint even a move-hook error is a preview. When the
+			// footer fills the screen it has no visible rows and no durable ones.
+			const initialUnbacked = initialRender && preview?.backed === false;
 			if (
 				preview &&
 				preview.compact.length > 0 &&
-				!this.#clearOnShrinkReplays() &&
+				(initialUnbacked || !this.#clearOnShrinkReplays()) &&
 				this.#manualViewportTop === undefined &&
 				newLines.length > height + this.#nativeScrollbackViewportTop &&
 				preview.start < previewEnd &&
-				suffixRowCount < height
+				(initialUnbacked || suffixRowCount < height)
 			) {
 				const start = preview.start - (preview.rewind ?? 0);
 				const count = previewEnd - start;
 				const rewindRows = Math.min(preview.compact.length, Math.max(0, preview.rewind ?? 0));
 				const rewoundRows = preview.compact.slice(0, rewindRows);
 				const livePreviewRows = preview.compact.slice(rewindRows);
-				const maxPreviewRows = Math.max(1, height - suffixRowCount);
+				const maxPreviewRows = Math.max(0, height - suffixRowCount);
 				const compactRows = rewoundRows.concat(
 					livePreviewRows.length > maxPreviewRows
 						? livePreviewRows.slice(livePreviewRows.length - maxPreviewRows)

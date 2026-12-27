@@ -263,6 +263,7 @@ describe("native history after following a manual viewport", () => {
 
 	it.each([
 		"page",
+		"unconfirmed reset",
 		"follow during erase",
 		"erase failure",
 	] as const)("gates native paging on painted raster cleanup: %s", async action => {
@@ -357,6 +358,13 @@ describe("native history after following a manual viewport", () => {
 			await Bun.sleep(0);
 			expect(offsets).toEqual([9, 0]);
 			expect(await tui.acquireRasterLease(request("returning", 5))).toEqual(blocked);
+			if (action === "unconfirmed reset") {
+				live.reject(new Error("offline"));
+				await Bun.sleep(0);
+				expect(offsets).toEqual([9, 0, 0]);
+				expect(await tui.acquireRasterLease(request("pet", 0))).toEqual(blocked);
+				return;
+			}
 			live.resolve(0);
 			await Bun.sleep(0);
 			expect((await tui.acquireRasterLease(request("pet", 0))).status).toBe("acquired");
@@ -364,6 +372,45 @@ describe("native history after following a manual viewport", () => {
 			page.resolve(9);
 			live.resolve(0);
 			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it.each([false, true])("keeps initial move errors out of scrollback (full suffix: %s)", async full => {
+		const term = new VirtualTerminal(48, 6, { isProcessTerminal: true });
+		const tui = new TUI(term);
+		const body = new Container();
+		const card = Object.assign(new OutputCard("in progress", 0, 0), {
+			moveToTranscriptTail() {
+				throw new Error("broken move");
+			},
+		});
+		const prefix = rows("message", 18);
+		body.addChild(card);
+		body.addChild(new Text(prefix.join("\n"), 0, 0));
+		const footer = new Text(rows("footer", full ? 6 : 2).join("\n"), 0, 0);
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(term.getScrollBuffer().slice(0, -term.rows).join("")).not.toContain("render error");
+			if (!full) expect(visible(term).join("")).toContain("render error");
+			footer.setText("footer");
+			card.settled = true;
+			card.setText("done");
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			await term.waitForRender();
+			expect(
+				term
+					.getScrollBuffer()
+					.map(line => line.trimEnd())
+					.filter(Boolean),
+			).toEqual([...prefix, "done", "footer"]);
+		} finally {
+			tui.stop();
 		}
 	});
 
