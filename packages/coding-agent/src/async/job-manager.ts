@@ -2985,6 +2985,7 @@ export class AsyncJobManager {
 		}
 
 		this.#outputState.set(jobId, state);
+		this.#notifyChange();
 	}
 
 	/**

@@ -885,12 +885,18 @@ export function resolveImageRoleModel(
 	return resolved.model;
 }
 
+function requiresPersistedToolCredentials(modelRegistry: ModelRegistry | undefined): boolean {
+	return modelRegistry?.authStorage?.persistedCredentialsRequired === true;
+}
+
 async function findAlibabaImageCredentials(
 	modelRegistry: ModelRegistry | undefined,
 	sessionId?: string,
 ): Promise<ImageApiKey | null> {
-	const envKey = getEnvApiKey("alibaba-token-plan");
-	if (envKey) return { provider: "alibaba", apiKey: envKey };
+	if (!requiresPersistedToolCredentials(modelRegistry)) {
+		const envKey = getEnvApiKey("alibaba-token-plan");
+		if (envKey) return { provider: "alibaba", apiKey: envKey };
+	}
 	if (!modelRegistry) return null;
 	const apiKey = await modelRegistry.getApiKeyForProvider("alibaba-token-plan", sessionId);
 	if (!isAuthenticated(apiKey)) return null;
@@ -944,6 +950,7 @@ async function resolveCredentialsForImageModel(
 	sessionId?: string,
 ): Promise<ImageApiKey | null> {
 	const provider: string = model.provider;
+	const persistedOnly = requiresPersistedToolCredentials(modelRegistry);
 
 	// OpenAI-hosted image generation. Bundled GPT Image 2.6 models use the
 	// Images API. Other hosted models, including proxies that declare output:image,
@@ -969,15 +976,15 @@ async function resolveCredentialsForImageModel(
 	if (provider === "openrouter" && model.output?.includes("image")) {
 		const openRouterKey = await modelRegistry.getApiKey(model, sessionId);
 		if (isAuthenticated(openRouterKey)) return { provider: "openrouter", apiKey: openRouterKey };
-		const envKey = getEnvApiKey("openrouter");
+		const envKey = persistedOnly ? undefined : getEnvApiKey("openrouter");
 		return envKey ? { provider: "openrouter", apiKey: envKey } : null;
 	}
 	if (provider === "google" && model.api === "google-generative-ai" && model.output?.includes("image")) {
 		const googleKey = await modelRegistry.getApiKey(model, sessionId);
 		if (isAuthenticated(googleKey)) return { provider: "gemini", apiKey: googleKey };
-		const envKey = getEnvApiKey("google");
+		const envKey = persistedOnly ? undefined : getEnvApiKey("google");
 		if (envKey) return { provider: "gemini", apiKey: envKey };
-		const fallbackKey = googleImageApiKeyFromEnv();
+		const fallbackKey = persistedOnly ? undefined : googleImageApiKeyFromEnv();
 		return fallbackKey ? { provider: "gemini", apiKey: fallbackKey } : null;
 	}
 

@@ -590,6 +590,36 @@ describe.skipIf(process.platform !== "linux")("path staging on mounts rejecting 
 	}
 });
 
+it.skipIf(process.platform !== "linux")(
+	"requires atomic retained issuance without retrying the general tree mover",
+	async () => {
+		const { attempt, root, attemptId } = await fixture(true);
+		const authority = native.RecoveryFsRoot.prototype;
+		using general = vi.spyOn(authority, "renameManagedTreeNoReplace");
+		using atomic = vi.spyOn(authority, "renameManagedTreeAtomicNoReplace").mockReturnValueOnce({
+			ok: false,
+			code: "atomic_unavailable",
+			primitive: "renameat2_noreplace",
+			mutationState: "not_committed",
+			durabilityState: "not_attempted",
+			reason: "atomic_unavailable",
+			phase: "rename",
+			diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+		});
+		await expect(attempt()).rejects.toThrow("artifact_staging_requires_atomic_directory_rename");
+		expect(atomic).toHaveBeenCalledTimes(1);
+		expect(general).not.toHaveBeenCalled();
+		const [source, destination] = atomic.mock.calls[0]!;
+		expect(destination).toBe(`.staging/${attemptId}`);
+		await expect(fs.lstat(path.join(root, destination))).rejects.toMatchObject({ code: "ENOENT" });
+		await expect(fs.lstat(path.join(root, source))).rejects.toMatchObject({ code: "ENOENT" });
+		const winner = await attempt();
+		await winner.replaceNamed("worker.md", "winner");
+		expect(await Bun.file(path.join(winner.dir, "worker.md")).text()).toBe("winner");
+		expect(general).not.toHaveBeenCalled();
+	},
+);
+
 it("does not overwrite an empty managed winner during path issuance", async () => {
 	const { attempt, root, attemptId } = await fixture(true);
 	const peer = new ArtifactManager(root);
@@ -634,10 +664,10 @@ it("rejects a successor installed immediately after path issuance", async () => 
 it("cannot adopt a path issuer that wins between managed probing and creation", async () => {
 	const { parent, attempt, attemptId, root } = await fixture(true);
 	const store = parent.getManagedStore()!;
-	const publish = store.moveTreeNoReplaceAsync.bind(store);
+	const publish = store.moveTreeAtomicNoReplaceAsync.bind(store);
 	const peer = new ArtifactManager(root);
 	let winner: ArtifactManager | undefined;
-	const race = vi.spyOn(store, "moveTreeNoReplaceAsync").mockImplementationOnce(async (...args) => {
+	const race = vi.spyOn(store, "moveTreeAtomicNoReplaceAsync").mockImplementationOnce(async (...args) => {
 		winner = await peer.createAttemptStaging(attemptId);
 		return publish(...args);
 	});
