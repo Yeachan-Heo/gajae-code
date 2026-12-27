@@ -38,7 +38,15 @@ describe("TUI bottom-pinned layout", () => {
 		return rows;
 	};
 
-	const terminalEnvironmentKeys = ["TMUX", "TMUX_PANE", "STY", "ZELLIJ", "GJC_TMUX_LAUNCHED", "TERM"] as const;
+	const terminalEnvironmentKeys = [
+		"TMUX",
+		"TMUX_PANE",
+		"PSMUX_SESSION",
+		"STY",
+		"ZELLIJ",
+		"GJC_TMUX_LAUNCHED",
+		"TERM",
+	] as const;
 	let previousTerminalEnvironment = new Map<string, string | undefined>();
 	beforeEach(() => {
 		previousTerminalEnvironment = new Map(terminalEnvironmentKeys.map(key => [key, process.env[key]]));
