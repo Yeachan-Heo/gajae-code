@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { createSdkSessionTransport, ownedHarnessSessionForTest } from "../../src/harness-control-plane/sdk-transport";
+import { singleFlightAccept } from "../../src/harness-control-plane/session-transport";
 import type { SdkClient } from "../../src/sdk/client";
 
 type Responses = {
@@ -39,11 +40,11 @@ const client = {
 	close: async (): Promise<void> => {},
 };
 
-async function transport() {
+async function transport(sdk = client) {
 	return await createSdkSessionTransport({
 		repo: "/repo",
 		sessionId: "session",
-		connect: async () => client as unknown as SdkClient,
+		connect: async () => sdk as unknown as SdkClient,
 		readEndpoint: async () => ({ url: "ws://127.0.0.1:9", token: "token", pid: process.pid }),
 	});
 }
@@ -123,6 +124,69 @@ describe("SDK harness transport response validation", () => {
 		await expect(sdkTransport.sendPrompt("hello")).resolves.toEqual({ commandId: "command-id", ack: true });
 	});
 });
+
+describe("SDK harness prompt acceptance", () => {
+	const event = (type: string) => ({ type: "event", payload: { type } });
+
+	it("retains the live start cursor when the entire turn arrives before control resolves", async () => {
+		responses = validResponses();
+		let emit!: (frame: Record<string, unknown>) => void;
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+			control: async () => {
+				emit(event("agent_start"));
+				emit(event("tool_execution_start"));
+				emit(event("agent_end"));
+				return responses.control;
+			},
+		});
+		await expect(singleFlightAccept(sdk, "hello", 50)).resolves.toMatchObject({
+			accepted: true,
+			preSubmitCursor: 0,
+			agentStartCursor: 1,
+		});
+		expect(sdk.eventCursor()).toBe(3);
+		await expect(sdk.waitForAgentStart(1, 5)).resolves.toBeNull();
+	});
+
+	it("requires a fresh live start, not replay, a previous start, or completion alone", async () => {
+		responses = validResponses();
+		responses.replay = {
+			type: "event_replay_result",
+			id: "r",
+			ok: true,
+			generation: 0,
+			lastSeq: 1,
+			events: [event("agent_start")],
+		};
+		let emit!: (frame: Record<string, unknown>) => void;
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+			control: async () => {
+				emit(event("agent_end"));
+				return responses.control;
+			},
+		});
+		await expect(sdk.waitForAgentStart(0, 5)).resolves.toBeNull();
+		emit(event("agent_start"));
+		await expect(singleFlightAccept(sdk, "hello", 5)).resolves.toMatchObject({
+			accepted: false,
+			reason: "no-agent-start-within-timeout",
+			preSubmitCursor: 2,
+			agentStartCursor: null,
+		});
+		const waiting = sdk.waitForAgentStart(sdk.eventCursor(), 1000);
+		emit(event("agent_start"));
+		await expect(waiting).resolves.toEqual({ cursor: 4 });
+	});
+});
+
 describe("SDK harness child lifecycle", () => {
 	it("awaits spawned-child cleanup before reporting discovery failure", async () => {
 		const releaseStop = Promise.withResolvers<void>();

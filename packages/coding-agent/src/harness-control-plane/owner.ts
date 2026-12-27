@@ -346,17 +346,19 @@ export class RuntimeOwner {
 
 	async #emitMapped(mapped: AgentWireOwnerObservation): Promise<void> {
 		if (mapped.kind === "rpc_agent_completed") {
-			const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
-			if (
-				state &&
-				state.lifecycle !== "completed" &&
-				state.lifecycle !== "retired" &&
-				state.lifecycle !== "finalizing"
-			) {
-				state.lifecycle = "finalizing";
-				state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
-				await this.#framePersistence.writeSessionState(this.#opts.root, state);
-			}
+			await this.#withLifecycleMutation(async () => {
+				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
+				if (
+					state &&
+					state.lifecycle !== "completed" &&
+					state.lifecycle !== "retired" &&
+					state.lifecycle !== "finalizing"
+				) {
+					state.lifecycle = "finalizing";
+					state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+					await this.#framePersistence.writeSessionState(this.#opts.root, state);
+				}
+			});
 		}
 		await this.#emit(
 			mapped.severity,
@@ -924,7 +926,7 @@ export class RuntimeOwner {
 
 	async #submit(input: Record<string, unknown>): Promise<PrimitiveResponse> {
 		const prompt = typeof input.prompt === "string" ? input.prompt : "";
-		const state = await this.#loadState();
+		let state = await this.#loadState();
 		if (!prompt) {
 			return this.#response(
 				state,
@@ -944,9 +946,16 @@ export class RuntimeOwner {
 		}
 		const result = await singleFlightAccept(this.#opts.transport, prompt, this.#opts.acceptanceTimeoutMs);
 		if (result.accepted) {
-			state.lifecycle = "observing";
-			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
-			await writeSessionState(this.#opts.root, state);
+			// Completion can already be durable by the time the ACK arrives.
+			state = await this.#withLifecycleMutation(async () => {
+				const current = await readSessionState(this.#opts.root, this.#opts.sessionId);
+				if (!current) throw new Error(`session_not_found:${this.#opts.sessionId}`);
+				if (submitUnavailableReason(current.lifecycle, true)) return current;
+				current.lifecycle = "observing";
+				current.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
+				await writeSessionState(this.#opts.root, current);
+				return current;
+			});
 			await this.#emit("info", "prompt_accepted", {
 				reason: result.reason,
 				agentStartCursor: result.agentStartCursor,

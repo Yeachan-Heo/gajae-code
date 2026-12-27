@@ -232,6 +232,7 @@ export async function createSdkSessionTransport(
 		throw error;
 	}
 	let cursor = 0;
+	let lastLiveStart: number | undefined;
 	let lastFrameAt: string | null = null;
 	let live = true;
 	const frames = new Set<(frame: Record<string, unknown>) => void>();
@@ -240,6 +241,18 @@ export async function createSdkSessionTransport(
 		cursor += 1;
 		lastFrameAt = new Date().toISOString();
 		const normalized = sdkEventToAgentWire(frame);
+		// The complete turn can arrive before the prompt ACK resumes its caller.
+		// Retain only live start evidence, never the replay or a later frame's cursor.
+		const payload = normalized.payload;
+		if (
+			normalized.type === "event" &&
+			payload &&
+			typeof payload === "object" &&
+			"event_type" in payload &&
+			payload.event_type === "agent_start"
+		) {
+			lastLiveStart = cursor;
+		}
 		for (const listener of frames) listener(normalized);
 	});
 	client.onReconnectFailed(() => {
@@ -294,25 +307,19 @@ export async function createSdkSessionTransport(
 		},
 		eventCursor: () => cursor,
 		async waitForAgentStart(afterCursor: number, timeout: number): Promise<{ cursor: number } | null> {
-			return await new Promise(resolve => {
-				const listener = (frame: Record<string, unknown>): void => {
-					const payload = frame.payload;
-					const event =
-						payload && typeof payload === "object" && !Array.isArray(payload)
-							? (payload as Record<string, unknown>)
-							: {};
-					if (cursor > afterCursor && event.event_type === "agent_start") {
-						clearTimeout(timer);
-						frames.delete(listener);
-						resolve({ cursor });
-					}
-				};
-				frames.add(listener);
-				const timer = setTimeout(() => {
-					frames.delete(listener);
-					resolve(null);
-				}, timeout);
-			});
+			if (lastLiveStart !== undefined && lastLiveStart > afterCursor) return { cursor: lastLiveStart };
+			const pending = Promise.withResolvers<{ cursor: number } | null>();
+			const listener = (): void => {
+				if (lastLiveStart !== undefined && lastLiveStart > afterCursor) pending.resolve({ cursor: lastLiveStart });
+			};
+			frames.add(listener);
+			const timer = setTimeout(() => pending.resolve(null), timeout);
+			try {
+				return await pending.promise;
+			} finally {
+				clearTimeout(timer);
+				frames.delete(listener);
+			}
 		},
 		onEventFrame(listener) {
 			frames.add(listener);
