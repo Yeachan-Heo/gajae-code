@@ -6247,13 +6247,28 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 			(scope.platform === "win32" && resolvedLeft.toLowerCase() === resolvedRight.toLowerCase())
 		);
 	};
+	type Endpoint = {
+		path?: unknown;
+		sessionId?: unknown;
+		header?: { id?: unknown; cwd?: unknown };
+		identity?: { dev?: unknown; ino?: unknown };
+	};
+	// A directory entry can change spelling while the interrupted migration
+	// still owns the exact same file. Do not follow paths from receipt data.
+	const sameFile = (endpoint: Endpoint): boolean =>
+		verified &&
+		endpoint.identity?.dev === String(candidate.identity.dev) &&
+		endpoint.identity.ino === String(candidate.identity.ino);
 	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
 	for (const name of names) {
 		if (!name.endsWith(".json")) continue;
 		let value: unknown;
 		try {
 			value = JSON.parse(captureManagedFileNoFollow(path.join(directory, name)).bytes.toString("utf8"));
-		} catch {
+		} catch (error) {
+			// A missing proof is not evidence of an independent transcript.
+			if (verified && /^[a-f0-9]{64}(?:\.(?:prepared|detached|published))?\.json$/.test(name))
+				throw new Error("migration_busy", { cause: error });
 			continue;
 		}
 		if (!value || typeof value !== "object" || Array.isArray(value)) continue;
@@ -6262,8 +6277,8 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 			state?: unknown;
 			policy?: unknown;
 			scope?: unknown;
-			source?: { path?: unknown; sessionId?: unknown; header?: { id?: unknown; cwd?: unknown } };
-			destination?: { path?: unknown; sessionId?: unknown; header?: { id?: unknown; cwd?: unknown } };
+			source?: Endpoint;
+			destination?: Endpoint;
 		};
 		if (
 			record.schemaVersion !== 2 ||
@@ -6274,8 +6289,9 @@ function pendingMigrationForDelete(scope: ManagedScope, candidate: ManagedCandid
 			typeof record.destination?.path !== "string"
 		)
 			continue;
-		const source = samePath(record.source.path, candidate.path);
-		if (source ? !verified : !samePath(record.destination.path, candidate.path)) continue;
+		const source = samePath(record.source.path, candidate.path) || sameFile(record.source);
+		const destination = samePath(record.destination.path, candidate.path) || sameFile(record.destination);
+		if (source ? !verified : !destination) continue;
 		if (
 			record.source.sessionId !== candidate.sessionId ||
 			record.destination.sessionId !== candidate.sessionId ||

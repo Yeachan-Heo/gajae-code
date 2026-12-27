@@ -12,6 +12,7 @@ import {
 	probeSessionOwners,
 	type TranscriptDeleteIdentity,
 } from "../src/sdk";
+import * as inspection from "../src/sdk/session-readonly/inspection";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
@@ -803,6 +804,8 @@ describe("deleteSessionTranscript managed contract", () => {
 	it.each([
 		"source",
 		"destination",
+		"renamed source",
+		"renamed destination",
 	] as const)("keeps the published migration %s busy after interruption", async endpoint => {
 		const { legacyFile, legacy, id, cwd, scope } = await createMigrationSource();
 		const bytes = legacyTranscript(id, cwd);
@@ -830,7 +833,14 @@ describe("deleteSessionTranscript managed contract", () => {
 		const { destination } = JSON.parse(receipt) as { destination: { path: string } };
 		const sourceIdentity = identityOf(legacyFile);
 		const destinationIdentity = identityOf(destination.path);
-		const file = endpoint === "source" ? legacyFile : destination.path;
+		const source = endpoint.endsWith("source");
+		const original = source ? legacyFile : destination.path;
+		let file = original;
+		if (endpoint.startsWith("renamed")) {
+			file = caseVariantTranscriptPath(original) ?? path.join(path.dirname(original), "renamed.jsonl");
+			await fs.rename(original, `${original}.tmp`);
+			await fs.rename(`${original}.tmp`, file);
+		}
 		const error = await deleteSessionTranscript(
 			file,
 			managedOptions(id, captureTranscriptDeleteIdentity(file)),
@@ -839,10 +849,46 @@ describe("deleteSessionTranscript managed contract", () => {
 		expect(error).toMatchObject({ code: "migration_busy" });
 		expectNoTombstones(scope);
 		expect(await Bun.file(published).text()).toBe(receipt);
-		expect(identityOf(legacyFile)).toEqual(sourceIdentity);
-		expect(identityOf(destination.path)).toEqual(destinationIdentity);
-		expect(await Bun.file(legacyFile).text()).toBe(bytes);
-		expect(await Bun.file(destination.path).text()).toBe(bytes);
+		const sourceFile = source ? file : legacyFile;
+		const destinationFile = source ? destination.path : file;
+		expect(identityOf(sourceFile)).toEqual(sourceIdentity);
+		expect(identityOf(destinationFile)).toEqual(destinationIdentity);
+		expect(await Bun.file(sourceFile).text()).toBe(bytes);
+		expect(await Bun.file(destinationFile).text()).toBe(bytes);
+	});
+
+	it("refuses a verified delete when a copied migration's prepared record cannot be read", async () => {
+		const { legacyFile, legacy, id, scope } = await createMigrationSource();
+		let copy: string | undefined;
+		ManagedSessionScopeTestHooks.afterMigrationDestinationPublished = async event => {
+			copy = event.destinationPath;
+			throw new Error("interrupted_before_publication");
+		};
+		const opened = await managedSessionScope.openManagedCandidateForWrite(scope, legacy);
+		expect(opened).toMatchObject({ kind: "error", message: "interrupted_before_publication" });
+		if (!copy) throw new Error("Missing migration copy");
+		const source = identityOf(legacyFile);
+		const approval = captureTranscriptDeleteIdentity(copy);
+		const read = inspection.captureManagedFileNoFollow;
+		let refused = false;
+		const spy = vi.spyOn(inspection, "captureManagedFileNoFollow").mockImplementation((file, ...args) => {
+			if (file.endsWith(".prepared.json")) {
+				refused = true;
+				throw Object.assign(new Error("receipt unavailable"), { code: "EIO" });
+			}
+			return read(file, ...args);
+		});
+		try {
+			await expect(deleteSessionTranscript(copy, managedOptions(id, approval))).rejects.toBeInstanceOf(
+				SessionMigrationBusyError,
+			);
+		} finally {
+			spy.mockRestore();
+		}
+		expect(refused).toBe(true);
+		expectNoTombstones(scope);
+		expect(identityOf(legacyFile)).toEqual(source);
+		expect(identityOf(copy)).toEqual(transcriptOnly(approval));
 	});
 
 	it("refuses verified deletion across legacy migration publication and commit", async () => {
