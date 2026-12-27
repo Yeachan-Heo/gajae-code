@@ -20,6 +20,7 @@ export interface HarnessSessionTransport {
 	getState(): Promise<SessionStateSnapshot>;
 	sendPrompt(prompt: string): Promise<{ commandId: string; ack: boolean }>;
 	eventCursor(): number;
+	/** Require a live start strictly after the cursor and, when supplied, an exact command ID match. */
 	waitForAgentStart(afterCursor: number, timeoutMs: number, commandId?: string): Promise<{ cursor: number } | null>;
 	/**
 	 * Await every transport-owned cleanup step. close() MUST NOT call public

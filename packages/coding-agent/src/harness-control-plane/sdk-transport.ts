@@ -233,7 +233,7 @@ export async function createSdkSessionTransport(
 	}
 	let cursor = 0;
 	// Only the outstanding control request needs to collect a batch of starts.
-	let earlyStarts: Map<string | undefined, number> | undefined;
+	let earlyStarts: Map<string, number> | undefined;
 	let awaitingCommand: string | undefined;
 	let lastLiveStart: { cursor: number; commandId: string | undefined } | undefined;
 	let lastFrameAt: string | null = null;
@@ -257,8 +257,11 @@ export async function createSdkSessionTransport(
 			const raw = frame.payload;
 			const commandId = raw && typeof raw === "object" && "commandId" in raw ? raw.commandId : frame.commandId;
 			if (commandId === undefined || typeof commandId === "string") {
-				if (earlyStarts && !earlyStarts.has(commandId)) earlyStarts.set(commandId, cursor);
-				if (awaitingCommand === undefined || commandId === undefined || commandId === awaitingCommand) {
+				// Host-originated runs can start without owning the submitted prompt.
+				if (earlyStarts && commandId !== undefined && !earlyStarts.has(commandId)) {
+					earlyStarts.set(commandId, cursor);
+				}
+				if (awaitingCommand === undefined || commandId === awaitingCommand) {
 					lastLiveStart = { cursor, commandId };
 				}
 			}
@@ -316,7 +319,7 @@ export async function createSdkSessionTransport(
 					await client.control("turn.prompt", { text: prompt }, { idempotencyKey: randomUUID() }),
 				);
 				awaitingCommand = commandId;
-				const start = earlyStarts.get(commandId) ?? earlyStarts.get(undefined);
+				const start = earlyStarts.get(commandId);
 				lastLiveStart = start === undefined ? undefined : { cursor: start, commandId };
 				return { commandId, ack: true };
 			} finally {
@@ -331,12 +334,7 @@ export async function createSdkSessionTransport(
 		): Promise<{ cursor: number } | null> {
 			const matchingStart = () => {
 				if (!lastLiveStart || lastLiveStart.cursor <= afterCursor) return null;
-				if (
-					commandId !== undefined &&
-					lastLiveStart.commandId !== undefined &&
-					lastLiveStart.commandId !== commandId
-				)
-					return null;
+				if (commandId !== undefined && lastLiveStart.commandId !== commandId) return null;
 				return { cursor: lastLiveStart.cursor };
 			};
 			const early = matchingStart();

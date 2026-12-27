@@ -127,6 +127,10 @@ describe("SDK harness transport response validation", () => {
 
 describe("SDK harness prompt acceptance", () => {
 	const event = (type: string) => ({ type: "event", payload: { type } });
+	const promptStart = () => ({
+		type: "event",
+		payload: { type: "agent_start", sessionId: "session", commandId: "command-id", turnId: "turn-id" },
+	});
 
 	it("retains the live start cursor when the entire turn arrives before control resolves", async () => {
 		responses = validResponses();
@@ -137,7 +141,8 @@ describe("SDK harness prompt acceptance", () => {
 				emit = listener;
 			},
 			control: async () => {
-				emit({ type: "event", payload: { type: "agent_start", commandId: "command-id" } });
+				emit(promptStart());
+				emit(event("agent_start"));
 				emit({ type: "event", payload: { type: "agent_start", commandId: "other-command" } });
 				emit(event("tool_execution_start"));
 				emit(event("agent_end"));
@@ -149,7 +154,7 @@ describe("SDK harness prompt acceptance", () => {
 			preSubmitCursor: 0,
 			agentStartCursor: 1,
 		});
-		expect(sdk.eventCursor()).toBe(4);
+		expect(sdk.eventCursor()).toBe(5);
 		await expect(sdk.waitForAgentStart(1, 5)).resolves.toBeNull();
 	});
 
@@ -170,7 +175,7 @@ describe("SDK harness prompt acceptance", () => {
 					sent.resolve();
 					await ack.promise;
 				} else if (calls === 2) throw new Error("control failed");
-				else if (calls === 4) emit(event("agent_start"));
+				else if (calls === 4) emit(promptStart());
 				return responses.control;
 			},
 		});
@@ -184,7 +189,7 @@ describe("SDK harness prompt acceptance", () => {
 			});
 			expect(calls).toBe(1);
 		} finally {
-			emit(event("agent_start"));
+			emit(promptStart());
 			ack.resolve();
 		}
 		await expect(first).resolves.toMatchObject({ accepted: true, agentStartCursor: 1 });
@@ -196,6 +201,52 @@ describe("SDK harness prompt acceptance", () => {
 			accepted: true,
 			agentStartCursor: 2,
 		});
+	});
+
+	it("does not credit a commandless host run that starts before the prompt ACK", async () => {
+		responses = validResponses();
+		let emit!: (frame: Record<string, unknown>) => void;
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+			control: async () => {
+				emit(event("agent_start"));
+				return responses.control;
+			},
+		});
+		await expect(singleFlightAccept(sdk, "queued", 5)).resolves.toMatchObject({
+			accepted: false,
+			commandId: "command-id",
+			reason: "no-agent-start-within-timeout",
+			agentStartCursor: null,
+		});
+	});
+
+	it("protects the matching start between ACK and wait, and ignores unrelated starts while waiting", async () => {
+		responses = validResponses();
+		let emit!: (frame: Record<string, unknown>) => void;
+		const sdk = await transport({
+			...client,
+			onFrame: listener => {
+				emit = listener;
+			},
+		});
+		const { commandId } = await sdk.sendPrompt("hello");
+		emit(promptStart());
+		emit(event("agent_start"));
+		await expect(sdk.waitForAgentStart(0, 5, commandId)).resolves.toEqual({ cursor: 1 });
+
+		const waiting = sdk.waitForAgentStart(sdk.eventCursor(), 1000, commandId);
+		emit(event("agent_start"));
+		emit({ ...event("agent_start"), commandId: "other-command" });
+		emit(promptStart());
+		await expect(waiting).resolves.toEqual({ cursor: 5 });
+
+		const unrelated = sdk.waitForAgentStart(sdk.eventCursor(), 5, commandId);
+		emit(event("agent_start"));
+		await expect(unrelated).resolves.toBeNull();
 	});
 
 	it("ignores a live start explicitly attributed to another command", async () => {
@@ -226,7 +277,7 @@ describe("SDK harness prompt acceptance", () => {
 			ok: true,
 			generation: 0,
 			lastSeq: 1,
-			events: [event("agent_start")],
+			events: [promptStart()],
 		};
 		let emit!: (frame: Record<string, unknown>) => void;
 		const sdk = await transport({
@@ -240,7 +291,7 @@ describe("SDK harness prompt acceptance", () => {
 			},
 		});
 		await expect(sdk.waitForAgentStart(0, 5)).resolves.toBeNull();
-		emit(event("agent_start"));
+		emit(promptStart());
 		await expect(singleFlightAccept(sdk, "hello", 5)).resolves.toMatchObject({
 			accepted: false,
 			reason: "no-agent-start-within-timeout",
