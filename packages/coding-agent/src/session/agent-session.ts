@@ -20140,10 +20140,11 @@ export class AgentSession {
 				this.#restartCleanupCheckedOpen.warning = undefined;
 				changed = true;
 			}
+			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
+			return true;
 		}
-		return changed;
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
