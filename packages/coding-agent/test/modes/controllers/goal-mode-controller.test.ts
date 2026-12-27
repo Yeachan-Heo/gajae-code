@@ -1,7 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import type { AssistantMessage } from "@gajae-code/ai";
 import { bindInteractiveGoalStop } from "../../../src/goals/interactive-stop";
-import type { GoalModeState } from "../../../src/goals/state";
+import type { Goal, GoalModeState } from "../../../src/goals/state";
 import { GoalModeController } from "../../../src/modes/controllers/goal-mode-controller";
 import { ModeGate } from "../../../src/modes/controllers/mode-gate";
 import type { AgentSession } from "../../../src/session/agent-session";
@@ -193,5 +193,162 @@ describe("GoalModeController", () => {
 
 		expect(warnings).toEqual(["Exit plan mode first."]);
 		expect(controller.enabled).toBe(false);
+	});
+
+	function restoreGoal(id: string, objective: string): Goal {
+		return {
+			id,
+			objective,
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+	}
+
+	function restoreContext(goal: Goal): Parameters<GoalModeController["restoreFromSession"]>[0] {
+		return { mode: "goal", modeData: { goal } } as unknown as Parameters<GoalModeController["restoreFromSession"]>[0];
+	}
+
+	function restoreSessionMock(options: {
+		goal: Goal;
+		onThreadResumed: () => Promise<{ goal: Goal; enabled: boolean }>;
+		explicitEmptyTools?: boolean;
+		setActiveToolsByName?: () => Promise<void>;
+	}): AgentSession {
+		let state: GoalModeState = { enabled: true, mode: "active", goal: options.goal };
+		return {
+			settings: {
+				get: (key: string) => {
+					if (key === "goal.enabled") return true;
+					if (key === "goal.continuationModes") return ["interactive"];
+					return undefined;
+				},
+			},
+			isGoalRunCancelled: async () => false,
+			setGoalModeState: async (next: GoalModeState) => {
+				state = next;
+			},
+			getGoalModeState: () => state,
+			goalRuntime: {
+				onThreadResumed: options.onThreadResumed,
+				buildContinuationPromptIfAllowed: async () => "Continue",
+			},
+			isAwaitingJobs: false,
+			getActiveToolNames: () => ["goal"],
+			getActiveMCPToolNames: () => [],
+			isExplicitEmptyToolSelection: () => options.explicitEmptyTools ?? true,
+			setActiveToolsByName: options.setActiveToolsByName ?? (async () => {}),
+		} as unknown as AgentSession;
+	}
+
+	function restoreHarness(getSession: () => AgentSession, getActiveId: () => string) {
+		const gate = new ModeGate();
+		const manager = {
+			getSessionId: () => `session-${getActiveId()}`,
+			getCwd: () => `/repo/${getActiveId()}`,
+		} as unknown as SessionManager;
+		const controller = new GoalModeController({
+			get session() {
+				return getSession();
+			},
+			sessionManager: manager,
+			modeGate: gate,
+			planModeActive: false,
+			inputCallback: () => {},
+			hasPendingSubmission: false,
+			hasPendingImages: false,
+			editorText: "",
+			startPendingSubmission: input => ({ ...input, cancelled: false, started: false }),
+			showStatus: () => {},
+			showWarning: () => {},
+			showError: () => {},
+			showHookConfirm: async () => true,
+			showHookSelector: async () => undefined,
+			showHookEditor: async () => undefined,
+			updateGoalModeStatus: () => {},
+		});
+		return { controller, gate };
+	}
+
+	test("a stale restore cannot clear a successor session's restored goal state", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const entered = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<{ goal: Goal; enabled: boolean }>();
+		const sessionA = restoreSessionMock({
+			goal: goalA,
+			onThreadResumed: async () => {
+				entered.resolve();
+				return resumed.promise;
+			},
+		});
+		const sessionB = restoreSessionMock({
+			goal: goalB,
+			onThreadResumed: async () => ({ goal: goalB, enabled: true }),
+		});
+		let active = "a";
+		const { controller, gate } = restoreHarness(
+			() => (active === "a" ? sessionA : sessionB),
+			() => active,
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await entered.promise;
+		active = "b";
+		expect(await controller.restoreFromSession(restoreContext(goalB))).toBe(true);
+		expect(controller.enabled).toBe(true);
+		expect(gate.activeMode).toBe("goal");
+
+		resumed.resolve({ goal: goalA, enabled: true });
+		expect(await stale).toBe(false);
+		expect(controller.enabled).toBe(true);
+		expect(controller.paused).toBe(false);
+		expect(gate.activeMode).toBe("goal");
+		expect(sessionB.getGoalModeState()?.goal.id).toBe("goal-b");
+	});
+
+	test("a stale restore cannot clear state after the awaited tool-selection update", async () => {
+		const goalA = restoreGoal("goal-a", "First");
+		const goalB = restoreGoal("goal-b", "Second");
+		const toolsEntered = Promise.withResolvers<void>();
+		const toolsRelease = Promise.withResolvers<void>();
+		const sessionA = restoreSessionMock({
+			goal: goalA,
+			onThreadResumed: async () => ({ goal: goalA, enabled: true }),
+			explicitEmptyTools: false,
+			setActiveToolsByName: async () => {
+				toolsEntered.resolve();
+				await toolsRelease.promise;
+			},
+		});
+		const sessionB = restoreSessionMock({
+			goal: goalB,
+			onThreadResumed: async () => ({ goal: goalB, enabled: true }),
+			explicitEmptyTools: true,
+		});
+		let active = "a";
+		const { controller } = restoreHarness(
+			() => (active === "a" ? sessionA : sessionB),
+			() => active,
+		);
+
+		const stale = controller.restoreFromSession(restoreContext(goalA));
+		await toolsEntered.promise;
+		active = "b";
+		expect(await controller.restoreFromSession(restoreContext(goalB))).toBe(true);
+		expect(controller.enabled).toBe(true);
+		await controller.scheduleContinuation();
+		const clearSpy = spyOn(globalThis, "clearTimeout");
+		try {
+			toolsRelease.resolve();
+			expect(await stale).toBe(false);
+			expect(controller.enabled).toBe(true);
+			expect(clearSpy).not.toHaveBeenCalled();
+		} finally {
+			clearSpy.mockRestore();
+			controller.cancelContinuation();
+		}
 	});
 });

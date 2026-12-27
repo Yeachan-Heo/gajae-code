@@ -370,8 +370,8 @@ export class GoalModeController {
 			// A confirmed stop or session switch can land while onThreadResumed awaits
 			// continuation checks or goal-update delivery. Do not adopt stale state.
 			if (!restored?.goal || !(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
-				this.#clearRestoredState();
 				if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+				this.#clearRestoredState();
 				const currentState = session.getGoalModeState();
 				if (
 					currentState?.goal &&
@@ -398,9 +398,9 @@ export class GoalModeController {
 					retryOnMcpCatalogChange: true,
 				});
 				if (!(await this.#restoreStillValid(session, sessionId, cwd, restored.goal.id))) {
-					const sameSession = this.#isSameLogicalSession(session, sessionId, cwd);
+					if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
 					const previousTools = this.#previousTools;
-					if (sameSession && previousTools) {
+					if (previousTools) {
 						await session.setActiveToolsByName(this.#restoreToolsWithCurrentMCPSelection(previousTools), {
 							explicit: false,
 							persistMCPSelection: false,
@@ -408,13 +408,9 @@ export class GoalModeController {
 						});
 					}
 					this.#clearRestoredState();
-					if (sameSession) {
-						this.ctx.modeGate.exit("goal");
-						this.#updateStatus();
-						return true;
-					}
+					this.ctx.modeGate.exit("goal");
 					this.#updateStatus();
-					return false;
+					return true;
 				}
 			}
 			this.#updateStatus();
