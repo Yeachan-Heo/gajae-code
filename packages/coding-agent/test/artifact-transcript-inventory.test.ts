@@ -61,6 +61,17 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 			expect(fs.readdirSync(store.dir)).toEqual(before);
 		});
 
+		it("counts padded decimal mentions without confusing other namespaces or non-decimal fields", async () => {
+			const details = { artifactIds: ["000", "001", "1e3", " 4", "0xFF", "-2", ""] };
+			const text = "artifact://001:raw artifact://00042 agent://099";
+			const store = fixture(lines(header, { ...message, message: { role: "toolResult", details, text } }));
+			expect(await inventoryArtifactTranscript(store, name, "s")).toEqual({
+				recordCount: 2,
+				mentionCount: 4,
+				highestMentionedId: 42,
+			});
+		});
+
 		it("handles UTF-8 split across bounded reads and counts repeated URI mentions", async () => {
 			const confined = { ...header, version: CONFINED_SESSION_VERSION, filesystemScope: "cwd" };
 			const prefix = lines(confined, { ...message, message: { role: "user", text: "MARKER" } }).split("MARKER")[0];
@@ -89,6 +100,7 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				good + lines({ ...message, type: "future" }),
 				good + lines({ type: "entry_patch", entryId: "999", patch: { other: true } }),
 				good + lines({ ...message, message: { role: "user", artifactId: "9007199254740992" } }),
+				good + lines({ ...message, message: { role: "user", text: "artifact://009007199254740992" } }),
 				Buffer.concat([Buffer.from(good), Buffer.from([0xff, 10])]),
 			]) {
 				await expect(inventoryArtifactTranscript(fixture(payload), name, "s")).rejects.toThrow(
