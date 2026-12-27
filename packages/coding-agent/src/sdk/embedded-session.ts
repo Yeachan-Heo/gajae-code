@@ -19,7 +19,10 @@ import { createSdkPreferenceControls } from "./preference-controls";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "./session";
 
 export interface EmbeddedAgentSessionOptions
-	extends Omit<CreateAgentSessionOptions, "sessionManager" | "settings" | "modelRegistry" | "agentRegistry"> {
+	extends Omit<
+		CreateAgentSessionOptions,
+		"sessionManager" | "settings" | "modelRegistry" | "agentRegistry" | "embeddedModelSelectors"
+	> {
 	cwd: string;
 	agentDir: string;
 	/** `{ manager }` hands over an already open/claimed manager: the factory adopts its cwd, path, destination and claim, and owns closing it. */
@@ -280,6 +283,7 @@ export async function createEmbeddedAgentSession(
 	};
 	try {
 		const authStorage = sessionOptions.authStorage;
+		let embeddedModelSelectors: string[] | undefined;
 		// Leave auth construction to the SDK factory when this is the root control owner.
 		if (authStorage) {
 			registry = new ModelRegistry(authStorage, path.join(sessionOptions.agentDir, "models.yml"), settings, {
@@ -292,18 +296,23 @@ export async function createEmbeddedAgentSession(
 				...Object.values(settings.get("modelRoles") ?? {}),
 				...Object.values(settings.get("task.agentModelOverrides") ?? {}),
 			].flatMap(normalizeModelSelectorValue);
-			const credentialSessionId =
-				sessionOptions.credentialSessionId ?? sessionOptions.providerSessionId ?? manager.getSessionId();
-			try {
-				await refreshMissingQualifiedModelProviders(selectors, registry, credentialSessionId);
-			} catch {
-				/* Construction reports unresolved selectors. */
+			if (sessionOptions.credentialSelector) {
+				// Only the factory can bind the pin under its credential scope lease.
+				embeddedModelSelectors = selectors;
+			} else {
+				const credentialSessionId =
+					sessionOptions.credentialSessionId ?? sessionOptions.providerSessionId ?? manager.getSessionId();
+				try {
+					await refreshMissingQualifiedModelProviders(selectors, registry, credentialSessionId);
+				} catch {
+					/* Construction reports unresolved selectors. */
+				}
 			}
 		}
 		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
 			settings,
-			...(registry ? { modelRegistry: registry } : {}),
+			...(registry ? { modelRegistry: registry, embeddedModelSelectors } : {}),
 			agentRegistry: new AgentRegistry(),
 			sessionManager: manager,
 		};

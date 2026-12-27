@@ -1102,6 +1102,79 @@ test("settings-load failure closes an already-open supplied manager and keeps cl
 	expect(closeCalls()).toBe(2);
 });
 
+test("embedded discovery uses only the explicit account and releases its scope even when selection fails", async () => {
+	const { root, agentDir, cwd } = await workspace();
+	await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+	await Bun.write(
+		path.join(cwd, ".gjc", "settings.json"),
+		JSON.stringify({ modelRoles: { default: "google/cold-model" } }),
+	);
+	const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+	cleanups.push(async () => authStorage.close());
+	await authStorage.set(
+		"google",
+		["a", "b"].map(account => ({
+			type: "oauth" as const,
+			access: `token-${account}`,
+			refresh: `refresh-${account}`,
+			expires: Date.now() + 3_600_000,
+			email: `${account}@example.test`,
+		})),
+	);
+	const [runtime, pinned] = (await authStorage.exportSnapshot()).credentials;
+	if (!runtime || !pinned) throw new Error("Expected two stored accounts");
+	authStorage.setRuntimeCredentialSelector("google", { kind: "id", value: String(runtime.id) });
+	const scope = "embedded-credential-scope";
+	const rows: Array<number | undefined> = [];
+	const discovery = vi
+		.spyOn(ModelRegistry.prototype, "refreshProvider")
+		.mockImplementation(async (provider, _, id) => {
+			rows.push(authStorage.getSelectedOAuthCredentialRowId(provider, id));
+		});
+	cleanups.push(async () => discovery.mockRestore());
+	const open = (id: number) =>
+		createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			storage: { persist: false },
+			authStorage,
+			providerSessionId: "transport",
+			credentialSessionId: scope,
+			credentialSelector: {
+				provider: "google",
+				selector: { kind: "id", value: String(id) },
+				raw: `google/id:${id}`,
+			},
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+	const assertReleased = () => {
+		expect(authStorage.hasCredentialScopeLease(scope)).toBe(false);
+		expect(authStorage.resolveEffectiveCredentialSelector("google", scope)).toEqual({
+			kind: "id",
+			value: String(runtime.id),
+		});
+		expect(authStorage.getSelectedOAuthCredentialRowId("google", scope)).toBe(runtime.id);
+	};
+	await expect(open(999999)).rejects.toThrow(/credential/i);
+	expect(rows).toEqual([]);
+	assertReleased();
+	const embedded = await open(pinned.id);
+	try {
+		expect(discovery).toHaveBeenCalledWith("google", "online-if-uncached", scope);
+		expect(rows).toEqual([pinned.id]);
+		expect(authStorage.getSelectedOAuthCredentialRowId("google", "transport")).toBe(runtime.id);
+	} finally {
+		await embedded.session.dispose();
+		await embedded.releaseResources();
+	}
+	assertReleased();
+});
+
 test("workspace model selectors refresh only their provider in the session credential scope", async () => {
 	const { root, agentDir, cwd } = await workspace();
 	const target = "google/gemini-3.8-flash-tiered";

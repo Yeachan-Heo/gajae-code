@@ -577,6 +577,8 @@ export interface CreateAgentSessionOptions {
 	 * or enable general background refresh. Omit for shared registries that must not be mutated.
 	 */
 	refreshSavedModelProviders?: boolean;
+	/** @internal Embedded workspace selectors requiring a bound session pin before discovery. */
+	embeddedModelSelectors?: string[];
 	/** @internal Allows the first-party CLI root to mutate its own registry and observe an admission attempt. */
 	modelRegistryStartupMutation?: { owner: "cli-root"; onAttempt(): void };
 
@@ -2760,6 +2762,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// An unqualified OAuth pin takes the explicit model's provider. Install it
 			// before any startup discovery below so no other account answers first.
 			applyCredentialSelector(credentialSessionId, startupPinTarget.provider, startupPinTarget.selector);
+		}
+		if (options.embeddedModelSelectors && options.credentialSelector) {
+			// Never discover through a runtime account while an unqualified pin is still unresolved.
+			const provider =
+				options.credentialSelector.provider ??
+				options.model?.provider ??
+				(startupPinSelectsOAuth ? startupPinTarget?.provider : undefined);
+			if (provider) {
+				const selectors = options.embeddedModelSelectors.filter(
+					selector => parseModelString(selector)?.provider.toLowerCase() === provider.toLowerCase(),
+				);
+				try {
+					await refreshMissingQualifiedModelProviders(selectors, modelRegistry, credentialSessionId);
+				} catch {
+					// Resolution below remains authoritative; never retry through a different account.
+					logger.debug("Pinned workspace model discovery failed", { provider: sanitizeProviderForLog(provider) });
+				}
+			}
 		}
 		if (!options.modelRegistry && !attemptedStartupCacheAdmission) {
 			// Match the CLI's awaited startup discovery: the background refresh below
