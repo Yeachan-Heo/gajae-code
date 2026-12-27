@@ -128,12 +128,12 @@ const passingChecks: FinalizeChecks = {
 	},
 };
 
-function finishingOwner(transport: FrameTransport): RuntimeOwner {
+function finishingOwner(transport: FrameTransport, checks = passingChecks): RuntimeOwner {
 	return new RuntimeOwner({
 		root,
 		sessionId: SID,
 		transport,
-		finalizeChecks: passingChecks,
+		finalizeChecks: checks,
 		validationCommands: [{ name: "test", command: "bun test" }],
 	});
 }
@@ -1062,6 +1062,9 @@ describe("owner frame -> observability", () => {
 		"verified",
 		"multiple turns",
 		"newer host",
+		"turn before agent start",
+		"disconnect during validation",
+		"new command during validation",
 		"turn before acceptance",
 		"no owner acceptance",
 		"submit with start cursor",
@@ -1123,10 +1126,11 @@ describe("owner frame -> observability", () => {
 				});
 			const submitted = history.startsWith("submit ");
 			if (!submitted) await append("operate_started", { goal: "finish" });
+			if (history === "turn before agent start") await rpc("turn_start");
 			await rpc("agent_start", { commandId: "original" });
 			if (history === "turn before acceptance") await rpc("turn_start");
 			if (history !== "no owner acceptance") await accepted();
-			if (history !== "turn before acceptance") await rpc("turn_start");
+			if (!history.startsWith("turn before")) await rpc("turn_start");
 			if (history === "multiple turns") await rpc("turn_start");
 			// The old owner persisted finalizing before appending the commandless agent_end.
 			state.lifecycle = "finalizing";
@@ -1155,14 +1159,38 @@ describe("owner frame -> observability", () => {
 				restarted.legacyCompletedCommandId = "original";
 			}
 			const send = spyOn(restarted, "sendPrompt");
-			owner = finishingOwner(restarted);
+			owner = finishingOwner(restarted, {
+				...passingChecks,
+				async prOrIssue() {
+					if (history === "disconnect during validation") {
+						restarted.live = false;
+						restarted.legacyCompletedCommandId = undefined;
+					} else if (history === "new command during validation") {
+						restarted.emit({ type: "agent_start", commandId: "later" });
+						restarted.legacyCompletedCommandId = undefined;
+					}
+					return passingChecks.prOrIssue();
+				},
+			});
 			const info = await owner.start();
 			const result = await callEndpoint(info.socketPath, {
 				verb: "operate",
 				input: { goal: history === "different goal" ? "other" : "finish", maxIterations: 1 },
 			});
 			expect(send).not.toHaveBeenCalled();
-			if (["verified", "multiple turns", "turn before acceptance", "submit with start cursor"].includes(history)) {
+			if (history.endsWith("during validation")) {
+				expect(restarted.legacyCompletedCommandId).toBeUndefined();
+				expect((await readSessionState(root, SID))?.lifecycle).toBe("finalizing");
+			}
+			if (
+				[
+					"verified",
+					"multiple turns",
+					"turn before agent start",
+					"turn before acceptance",
+					"submit with start cursor",
+				].includes(history)
+			) {
 				expect(result).toMatchObject({ ok: true, state: { lifecycle: "completed" } });
 				const kinds = (await readEvents(root, SID, 0)).map(event => event.kind);
 				expect(kinds.filter(kind => kind === "operate_started")).toHaveLength(submitted ? 0 : 1);

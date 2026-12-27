@@ -306,7 +306,8 @@ function finalizingCompletion(
 				break;
 			case "rpc_turn_started":
 				// A single SDK run can have many internal turns, not many owner ACKs.
-				if (!started || evidence.signal !== "prompt-accepted") return "invalid";
+				// A turn may be broadcast while agent_start persistence is still pending.
+				if (evidence.signal !== "prompt-accepted") return "invalid";
 				break;
 			case "rpc_agent_completed":
 				if (!started || !accepted || event.state.lifecycle !== "finalizing") return "invalid";
@@ -957,6 +958,7 @@ export class RuntimeOwner {
 		signal: AbortSignal,
 		family: "validation" | "completion" | "review-failure" | "review-verdict",
 		receipt: ReceiptEnvelope<unknown>,
+		legacyCommandId?: string,
 	): Promise<ReceiptIndexEntry | null> {
 		// A queued terminal may itself need the lifecycle lock. Drain first.
 		await this.#drainOperateFrames();
@@ -975,17 +977,26 @@ export class RuntimeOwner {
 			) {
 				return null;
 			}
+			// A disconnect or a new live event can invalidate the replay during validation.
+			if (
+				family === "completion" &&
+				legacyCommandId &&
+				(state.lifecycle !== "finalizing" ||
+					state.promptCommandId !== undefined ||
+					this.#opts.transport.legacyCompletedCommandId !== legacyCommandId)
+			)
+				throw new Error("frame-persistence-failed");
 			return writeReceiptImmutable(this.#opts.root, this.#opts.sessionId, family, receipt.receiptId, receipt);
 		});
 	}
 
-	#finalizeChecksForOwner(checks: FinalizeChecks, signal: AbortSignal): FinalizeChecks {
+	#finalizeChecksForOwner(checks: FinalizeChecks, signal: AbortSignal, legacyCommandId?: string): FinalizeChecks {
 		return {
 			runValidation: (spec, validationSignal) => checks.runValidation(spec, validationSignal ?? signal),
 			resolveCommit: () => checks.resolveCommit(),
 			commitOnBranch: (commit, branch) => checks.commitOnBranch(commit, branch),
 			prOrIssue: () => checks.prOrIssue(),
-			writeReceipt: (family, receipt) => this.#persistOwnedReceipt(signal, family, receipt),
+			writeReceipt: (family, receipt) => this.#persistOwnedReceipt(signal, family, receipt, legacyCommandId),
 		};
 	}
 
@@ -1315,7 +1326,11 @@ export class RuntimeOwner {
 		if (isTerminal(state.lifecycle))
 			return this.#response(state, { reason: `lifecycle-terminal:${state.lifecycle}` }, false);
 		const baseChecks = this.#finalizeChecks ?? defaultFinalizeChecks(state.handle.workspace);
-		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal);
+		const legacyCommandId =
+			state.lifecycle === "finalizing" && state.promptCommandId === undefined
+				? this.#opts.transport.legacyCompletedCommandId
+				: undefined;
+		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal, legacyCommandId);
 		const emitOperateEvent = async (
 			severity: Severity,
 			kind: string,

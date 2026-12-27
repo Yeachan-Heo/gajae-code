@@ -198,7 +198,9 @@ function soleCompletedCommand(replay: ReplayHistory, sessionId: string): string 
 				break;
 			case "turn_start":
 			case "turn_end":
-				if (!commandId || completed || !event || event.type !== frame.kind || event.sessionId !== sessionId)
+				// These uncorrelated frames can precede the asynchronously published agent_start.
+				// The run still needs exactly one correlated start and matching successful end.
+				if (!ready || completed || !event || event.type !== frame.kind || event.sessionId !== sessionId)
 					return undefined;
 				break;
 			case "agent_failed":

@@ -283,6 +283,11 @@ describe("SDK evidence for legacy finalizing recovery", () => {
 		expect(sdk.legacyCompletedCommandId).toBe(correlation.commandId);
 	});
 
+	it("accepts an early internal turn before the SDK publishes the correlated start", async () => {
+		const { sdk } = await restore([turn[0], start, turn[1], success], Date.now(), true);
+		expect(sdk.legacyCompletedCommandId).toBe(correlation.commandId);
+	});
+
 	it("rejects a generation reset without the original ready frame", async () => {
 		const { sdk } = await restore(run, 1);
 		expect(sdk.initialReplay).toBe("gap");
