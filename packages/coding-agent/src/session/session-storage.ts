@@ -945,6 +945,14 @@ function snapshotDirectoryTree(pathname: string): NativeDirectoryTreeSnapshot {
 }
 const EMPTY_DERIVED_SHA256 = createHash("sha256").update("").digest("hex");
 
+function spillNamespaceStartsWith(candidate: string, prefix: string, caseInsensitive: boolean): boolean {
+	return caseInsensitive ? candidate.toLowerCase().startsWith(prefix.toLowerCase()) : candidate.startsWith(prefix);
+}
+
+function spillNamespacePathsEqual(left: string, right: string, caseInsensitive: boolean): boolean {
+	return left === right || (caseInsensitive && left.toLowerCase() === right.toLowerCase());
+}
+
 function derivedPathPresent(pathname: string): boolean {
 	try {
 		fs.lstatSync(pathname);
@@ -3364,13 +3372,14 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		const transcriptBase = path.basename(resolved);
 		const spillBasePrefix = `${transcriptBase}.spill.`;
+		const caseInsensitiveSpillPaths = process.platform === "win32";
 		let listed: string[];
 		try {
 			// Unlike transcript inventory, capture must see non-files and hidden names.
 			// Match literally, even when the transcript name contains glob syntax.
 			listed = fs
 				.readdirSync(directory)
-				.filter(name => name.startsWith(spillBasePrefix))
+				.filter(name => spillNamespaceStartsWith(name, spillBasePrefix, caseInsensitiveSpillPaths))
 				.map(name => path.join(directory, name));
 		} catch (error) {
 			throw new SessionDeleteVerificationError("stat", "Derived artifact listing failed", {
@@ -3396,8 +3405,10 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"Derived artifact listing escaped the transcript parent",
 				);
 			if (
-				!resolvedCandidate.startsWith(spillPrefix) ||
-				!isDerivedSessionMemoryFile(resolvedCandidate, transcriptBase)
+				!spillNamespaceStartsWith(resolvedCandidate, spillPrefix, caseInsensitiveSpillPaths) ||
+				!isDerivedSessionMemoryFile(resolvedCandidate, transcriptBase, {
+					caseInsensitive: caseInsensitiveSpillPaths,
+				})
 			)
 				continue;
 			// A neighboring transcript's artifact directory (`<other>.jsonl` stripped)
@@ -3441,6 +3452,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	): Promise<SessionDerivedArtifactsCleanupResult> {
 		const resolved = path.resolve(transcriptPath);
 		const directory = path.dirname(resolved);
+		const caseInsensitiveSpillPaths = process.platform === "win32";
 		let activeSpill: SessionDerivedFileAuthorization | undefined;
 		let priorEvidenceResolved = priorEvidence === undefined;
 		let priorEvidenceSpill: SessionDerivedFileAuthorization | undefined;
@@ -3516,7 +3528,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				);
 			if (!resolved.endsWith(".jsonl"))
 				throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
-			if (authorization.transcriptPath !== resolved)
+			if (!spillNamespacePathsEqual(authorization.transcriptPath, resolved, caseInsensitiveSpillPaths))
 				throw new SessionDeleteVerificationError(
 					"containment",
 					"Derived artifact authorization is bound to another transcript path",
@@ -3552,9 +3564,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				activeSpill = spill;
 				if (
 					spill.path !== path.resolve(spill.path) ||
-					path.dirname(spill.path) !== directory ||
-					!spill.path.startsWith(spillPrefix) ||
-					!isDerivedSessionMemoryFile(spill.path, resolved)
+					!spillNamespacePathsEqual(path.dirname(spill.path), directory, caseInsensitiveSpillPaths) ||
+					!spillNamespaceStartsWith(spill.path, spillPrefix, caseInsensitiveSpillPaths) ||
+					!isDerivedSessionMemoryFile(spill.path, resolved, {
+						caseInsensitive: caseInsensitiveSpillPaths,
+					})
 				)
 					throw new SessionDeleteVerificationError(
 						"containment",
@@ -3564,7 +3578,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				const planned = spill.plannedQuarantinePath;
 				if (
 					planned !== path.resolve(planned) ||
-					path.dirname(planned) !== directory ||
+					!spillNamespacePathsEqual(path.dirname(planned), directory, caseInsensitiveSpillPaths) ||
 					!path.basename(planned).startsWith(".gjc-delete-spill-") ||
 					planned === spill.path
 				)

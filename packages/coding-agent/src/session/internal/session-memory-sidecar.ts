@@ -392,26 +392,34 @@ function pathBasename(pathname: string): string {
 	return pathname.slice(Math.max(pathname.lastIndexOf("/"), pathname.lastIndexOf("\\")) + 1);
 }
 
-export function isDerivedSessionMemoryFile(pathname: string, transcriptPath?: string): boolean {
+export function isDerivedSessionMemoryFile(
+	pathname: string,
+	transcriptPath?: string,
+	options?: { readonly caseInsensitive?: boolean },
+): boolean {
+	const caseInsensitive = options?.caseInsensitive ?? process.platform === "win32";
+	const fold = (value: string): string => (caseInsensitive ? value.toLowerCase() : value);
 	const base = pathBasename(pathname);
+	const foldedBase = fold(base);
 	let rest: string;
 	if (transcriptPath !== undefined) {
 		const prefix = `${pathBasename(transcriptPath)}${SPILL_SEGMENT}`;
-		if (!base.startsWith(prefix)) return false;
+		if (!foldedBase.startsWith(fold(prefix))) return false;
 		rest = base.slice(prefix.length);
 	} else {
-		const idx = base.indexOf(SPILL_SEGMENT);
+		const idx = foldedBase.indexOf(SPILL_SEGMENT);
 		if (idx === -1) return false;
 		rest = base.slice(idx + SPILL_SEGMENT.length);
 	}
 	// A shared prefix never authorizes another transcript or its sidecars,
 	// even when the sibling name starts with a recognized spill prefix.
 	if (!rest || /\.jsonl(?:\.spill\.|$)/i.test(rest)) return false;
-	if (DERIVED_SUFFIXES.has(rest)) return true;
+	const foldedRest = fold(rest);
+	if (DERIVED_SUFFIXES.has(foldedRest)) return true;
 	for (const prefix of DERIVED_PREFIXES) {
-		if (rest.startsWith(prefix) && rest.length > prefix.length) return true;
+		if (foldedRest.startsWith(prefix) && foldedRest.length > prefix.length) return true;
 	}
-	if (rest.endsWith(".tmp") && rest.length > ".tmp".length) return true;
+	if (foldedRest.endsWith(".tmp") && foldedRest.length > ".tmp".length) return true;
 	return false;
 }
 

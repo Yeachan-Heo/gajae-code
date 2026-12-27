@@ -1203,6 +1203,37 @@ describe("session derived artifact cleanup", () => {
 		expect(fs.readFileSync(neighborTranscript, "utf8")).toBe('{"type":"session"}\n');
 	});
 
+	it("authorizes and cleans spills for a case-variant transcript spelling on win32", async () => {
+		const fixture = makeFixture("Session.jsonl");
+		const actualSpill = writeSpill(fixture, "idx", "index\n");
+		const aliasTranscript = path.join(fixture.sessionsDir, "session.jsonl");
+		const mapAlias = (value: fs.PathLike): fs.PathLike =>
+			typeof value === "string" && value === aliasTranscript ? fixture.transcriptPath : value;
+		const lstatSync = fs.lstatSync.bind(fs);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
+			lstatSync(mapAlias(pathname), options as never)) as typeof fs.lstatSync);
+		const openSync = fs.openSync.bind(fs);
+		vi.spyOn(fs, "openSync").mockImplementation(((pathname: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) =>
+			openSync(mapAlias(pathname), flags, mode)) as typeof fs.openSync);
+		// Prime the native loader while the host platform still matches the installed addon.
+		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			const authorization = await fixture.storage.captureSessionDerivedArtifacts(aliasTranscript);
+			expect(authorization.transcriptPath).toBe(aliasTranscript);
+			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([actualSpill]);
+			removeTranscript(fixture);
+
+			expect(await fixture.storage.deleteSessionDerivedArtifacts(aliasTranscript, authorization)).toEqual({
+				kind: "cleaned",
+			});
+			expect(pathExists(actualSpill)).toBe(false);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+
 	it("rejects a modified authorization snapshot and preserves a replacement spill", async () => {
 		const fixture = makeFixture();
 		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
