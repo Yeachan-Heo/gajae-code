@@ -166,6 +166,15 @@ describe("operate() autonomous lifecycle (AC-9 e2e + data-loss + red-team)", () 
 		expect(res.completed).toBe(true);
 	});
 
+	it("does not spend a polling iteration on an active zero-budget submission", async () => {
+		const opts = baseOpts(async () => {
+			throw new Error("unexpected observation");
+		});
+		const result = await operate("start", { ...opts, maxIterations: 0, isFinalizing: async () => false });
+		expect(opts.transport.cursor).toBe(1);
+		expect(result).toMatchObject({ lifecycle: "observing", iterations: 0, completed: false });
+	});
+
 	it("checks a deleted worktree even when a completed turn needs no resubmission", async () => {
 		const opts = baseOpts(scriptedObserver([obs({ lifecycle: "finalizing", risk: "deleted-worktree" })]));
 		const result = await operate("finish", { ...opts, finalizing: true, maxIterations: 0 });

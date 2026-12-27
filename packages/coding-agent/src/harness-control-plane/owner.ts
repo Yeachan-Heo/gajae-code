@@ -59,7 +59,7 @@ import {
 	type SessionStateSnapshot,
 	singleFlightAccept,
 } from "./session-transport";
-import { buildStateView, nextAllowedActions, submitUnavailableReason } from "./state-machine";
+import { buildStateView, isTerminal, nextAllowedActions, submitUnavailableReason } from "./state-machine";
 import {
 	appendEvent,
 	controlSocketPath,
@@ -178,6 +178,7 @@ export class RuntimeOwner {
 	#unsubscribeFrames: (() => void) | null = null;
 	#framePump: Promise<void> = Promise.resolve();
 	#framePumpFailure: unknown = null;
+	#inheritedFinalizing = false;
 	#coalesced = new Map<string, true>();
 	#stopPromise: Promise<void> | null = null;
 	#preserveUnreadableLease = false;
@@ -290,6 +291,7 @@ export class RuntimeOwner {
 			});
 		}, this.#opts.heartbeatMs);
 		this.#heartbeatTimer.unref?.();
+		this.#inheritedFinalizing = (await readSessionState(root, sessionId))?.lifecycle === "finalizing";
 		await this.#server.listen();
 		await this.#emit("info", "owner_started", { ownerId: this.ownerId, leaseEpoch: this.#leaseEpoch });
 		if (this.#opts.transport.onEventFrame) {
@@ -346,6 +348,7 @@ export class RuntimeOwner {
 	}
 
 	async #emitMapped(mapped: AgentWireOwnerObservation): Promise<void> {
+		const eventId = randomUUID();
 		if (mapped.kind === "rpc_agent_completed") {
 			await this.#withLifecycleMutation(async () => {
 				const state = await readSessionState(this.#opts.root, this.#opts.sessionId);
@@ -356,6 +359,7 @@ export class RuntimeOwner {
 					state.lifecycle !== "finalizing"
 				) {
 					state.lifecycle = "finalizing";
+					state.completionEventId = eventId;
 					state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 					await this.#framePersistence.writeSessionState(this.#opts.root, state);
 				}
@@ -366,6 +370,7 @@ export class RuntimeOwner {
 			mapped.kind,
 			mapped.signal ? { ...mapped.evidence, signal: mapped.signal } : mapped.evidence,
 			true,
+			eventId,
 		);
 	}
 
@@ -401,6 +406,7 @@ export class RuntimeOwner {
 		kind: string,
 		evidence: Record<string, unknown>,
 		framePersistence = false,
+		eventId = randomUUID(),
 	): Promise<void> {
 		const lease = await readLease(this.#opts.root, this.#opts.sessionId);
 		// Single-writer guard: only emit while we still hold a live lease.
@@ -417,7 +423,7 @@ export class RuntimeOwner {
 				};
 		const submitGateReason = this.#eventSubmitGateReason(kind, evidence);
 		const envelope: EventEnvelope = {
-			eventId: randomUUID(),
+			eventId,
 			cursor: ++this.#cursor,
 			createdAt: new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString(),
 			severity,
@@ -542,7 +548,11 @@ export class RuntimeOwner {
 				return { state, persisted: false };
 			}
 			if (state.lifecycle === "completed") return { state, persisted: lifecycle === "completed" };
+			if (state.lifecycle === "finalizing" && (lifecycle === "observing" || lifecycle === "submitted")) {
+				return { state, persisted: false };
+			}
 			state.lifecycle = lifecycle;
+			if (lifecycle !== "finalizing") delete state.completionEventId;
 			if (blockers) state.blockers = blockers;
 			state.updatedAt = new Date(this.#opts.clock ? this.#opts.clock() : Date.now()).toISOString();
 			await writeSessionState(this.#opts.root, state);
@@ -636,7 +646,7 @@ export class RuntimeOwner {
 		}
 	}
 
-	async #observeGit(): Promise<Observation> {
+	async #observeGit(forOperate = false): Promise<Observation> {
 		const state = await this.#loadState();
 		const workspace = state.handle.workspace;
 		let streaming = false;
@@ -678,8 +688,22 @@ export class RuntimeOwner {
 		const rpcLive = this.#opts.transport.isLive ? this.#opts.transport.isLive() : rpcState !== null;
 		const rpcLastFrameAt = this.#opts.transport.lastFrameAt ? this.#opts.transport.lastFrameAt() : null;
 		// Sticky semantic signals come from the persisted owner event log -> survive polling gaps.
-		const recent = (await readEvents(this.#opts.root, this.#opts.sessionId, 0)).slice(-200);
-		const observedSignals = this.#aggregateSignals(recent).slice(0, 7);
+		if (forOperate) await this.#drainOperateFrames();
+		const events = await readEvents(this.#opts.root, this.#opts.sessionId, 0);
+		if (forOperate && state.lifecycle === "finalizing") {
+			// A manual transition by the current operator has no frame. Inherited
+			// state without an event identity cannot prove which turn finished.
+			const id = state.completionEventId;
+			const durable = id
+				? events.some(event => event.eventId === id && event.kind === "rpc_agent_completed")
+				: !this.#inheritedFinalizing;
+			if (!durable) throw new Error("frame-persistence-failed");
+		}
+		const recent = events.slice(-200);
+		// Sticky completion is useful to observers, but cannot authorize a new turn.
+		const observedSignals = this.#aggregateSignals(recent)
+			.filter(signal => !forOperate || signal !== "completed")
+			.slice(0, 7);
 		observedSignals.push(streaming ? "streaming" : "idle");
 		const stamps = [state.updatedAt, rpcLastFrameAt, recent.at(-1)?.createdAt].filter(
 			(t): t is string => typeof t === "string",
@@ -831,6 +855,12 @@ export class RuntimeOwner {
 		return this.#withOwnedValidationWork(requestSignal, signal => this.#operateOwned(input, signal));
 	}
 
+	async #drainOperateFrames(): Promise<void> {
+		await this.#framePump;
+		if (this.#framePumpFailure !== null)
+			throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
+	}
+
 	async #operateOwned(input: Record<string, unknown>, signal: AbortSignal): Promise<PrimitiveResponse> {
 		const goal = typeof input.goal === "string" ? input.goal : "";
 		await this.#framePump;
@@ -838,6 +868,8 @@ export class RuntimeOwner {
 		if (this.#framePumpFailure !== null)
 			return this.#response(state, { reason: "frame-persistence-failed" }, false, "frame-persistence-failed");
 		if (!goal) return this.#response(state, { error: "empty-goal" }, false);
+		if (isTerminal(state.lifecycle))
+			return this.#response(state, { reason: `lifecycle-terminal:${state.lifecycle}` }, false);
 		const baseChecks = this.#finalizeChecks ?? defaultFinalizeChecks(state.handle.workspace);
 		const finalizeChecks = this.#finalizeChecksForOwner(baseChecks, signal);
 		const emitOperateEvent = async (
@@ -869,11 +901,13 @@ export class RuntimeOwner {
 			branch: state.handle.branch ?? "",
 			transport: this.#opts.transport,
 			finalizing: state.lifecycle === "finalizing",
+			isFinalizing: async () => {
+				await this.#drainOperateFrames();
+				return (await this.#loadState()).lifecycle === "finalizing";
+			},
 			observe: async () => {
-				await this.#framePump;
-				if (this.#framePumpFailure !== null)
-					throw new Error("frame-persistence-failed", { cause: this.#framePumpFailure });
-				return this.#observeGit();
+				await this.#drainOperateFrames();
+				return this.#observeGit(true);
 			},
 			finalizeChecks,
 			validationCommands: this.#validationCommands,

@@ -170,6 +170,8 @@ export interface SessionState {
 	lifecycle: HarnessLifecycle;
 	harness: Harness;
 	handle: SessionHandle;
+	/** Exact event required to resume a frame-driven finalizing transition. */
+	completionEventId?: string;
 	/** Per-classification retry counters consumed by the recovery policy. */
 	retries: Record<string, number>;
 	blockers: string[];

@@ -38,6 +38,8 @@ export interface OperateOptions {
 	transport: HarnessSessionTransport;
 	/** Finish an already completed turn without submitting the goal a second time. */
 	finalizing?: boolean;
+	/** Drain frames after submission when there is no polling budget. */
+	isFinalizing?: () => Promise<boolean>;
 	/** Factory used to recreate an SDK transport on restart recovery. Defaults to reusing `transport`. */
 	transportFactory?: () => HarnessSessionTransport;
 	/** Bounded observation provider (scripted in tests; real = git + SDK session state). */
@@ -67,9 +69,7 @@ export interface OperateResult {
 export async function operate(goal: string, opts: OperateOptions): Promise<OperateResult> {
 	const budget: RetryBudget = { ...DEFAULT_RETRY_BUDGET, ...opts.retryBudget };
 	const acceptanceTimeoutMs = opts.acceptanceTimeoutMs ?? 30_000;
-	// A completed turn still needs one safety classification before finalization,
-	// even when the caller requested no further polling.
-	const maxIterations = opts.finalizing ? Math.max(1, opts.maxIterations ?? 10) : (opts.maxIterations ?? 10);
+	let maxIterations = opts.maxIterations ?? 10;
 	const subject: ReceiptSubject = { workspace: opts.workspace, branch: opts.branch, head: null, commit: null };
 	const classifications: RecoveryClassification[] = [];
 	const vanishReceiptIds: string[] = [];
@@ -131,6 +131,8 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 
 	await emit("info", "operate_started", { goal });
 	let accepted = opts.finalizing || (await submit());
+	// A turn can finish before the ACK. Classify it once even without a polling budget.
+	if (maxIterations <= 0 && (opts.finalizing || (await opts.isFinalizing?.()))) maxIterations = 1;
 	lifecycle = accepted ? "observing" : "submitted";
 	let iterations = 0;
 
