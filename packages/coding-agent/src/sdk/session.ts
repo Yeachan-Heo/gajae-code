@@ -5734,7 +5734,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					};
 				}
 				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
-				restoredSavedAllowedModels = lateAllowedModels;
 				modelFromSavedChain = true;
 				modelSelectedCommitGeneration = lateRestoreCommitGeneration;
 				modelSelectedApi = model.api;
@@ -5909,7 +5908,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			model = reconciled.model;
 			restoredSavedSelector = recoveryEntries[reconciled.activeIndex];
-			restoredSavedAllowedModels = reconciledAllowedModels;
 			recoveredMaterializationDefaultChain = {
 				entries: [...recoveryEntries],
 				activeIndex: reconciled.activeIndex,
