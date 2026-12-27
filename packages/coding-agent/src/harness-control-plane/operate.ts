@@ -146,7 +146,7 @@ export async function operate(goal: string, opts: OperateOptions): Promise<Opera
 				lifecycle = "finalizing";
 				break;
 			}
-			lifecycle = accepted ? "observing" : "submitted";
+			lifecycle = accepted || obs.lifecycle === "observing" ? "observing" : "submitted";
 			continue;
 		}
 
