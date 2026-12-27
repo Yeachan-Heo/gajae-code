@@ -87,6 +87,12 @@ function reserveAgentId(registry: AgentRegistry, id: string): () => void {
 	};
 }
 
+function assertSessionProject(cwd: string | undefined, expectedCwd: string): void {
+	// A linked project folder or macOS /var alias can give the same directory different spellings.
+	if (!cwd || pathIdentityKey(cwd) !== pathIdentityKey(expectedCwd))
+		throw new Error("Session project does not match catalog");
+}
+
 /** Admit either an explicit local writer or the canonical verified managed/shared-session writer. */
 export async function createEmbeddedAgentSession(
 	options: EmbeddedAgentSessionOptions,
@@ -143,6 +149,9 @@ export async function createEmbeddedAgentSession(
 			});
 			if (refusal) throw new Error(refusal);
 		}
+		// Loading scoped settings can migrate project files. Only a missing transcript has no project yet.
+		if (suppliedManager) assertSessionProject(suppliedManager.getCwd(), sessionOptions.cwd);
+		else if (preflightTranscript?.fileExists) assertSessionProject(preflightTranscript.cwd, sessionOptions.cwd);
 		// Load the scoped settings before opening a persistent manager: its ownership mode decides
 		// whether a held transcript is refused, exactly as createAgentSession derives it.
 		preflightSettings = await Settings.loadForScope({
@@ -190,10 +199,7 @@ export async function createEmbeddedAgentSession(
 				projectSettings: false,
 			});
 		}
-		// The same directory, not the same spelling: a transcript a terminal wrote through a symlinked
-		// path (macOS `/var` for `/private/var`, a linked project folder) belongs to the project too.
-		if (pathIdentityKey(candidate.getCwd()) !== pathIdentityKey(sessionOptions.cwd))
-			throw new Error("Session project does not match catalog");
+		assertSessionProject(candidate.getCwd(), sessionOptions.cwd);
 		// Factory injection does not bypass the managed local:// migration barrier.
 		await initializeLocalRoot({
 			getArtifactsDir: () => candidate.getArtifactsDir(),

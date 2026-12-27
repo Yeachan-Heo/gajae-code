@@ -321,6 +321,8 @@ test("a transcript recorded for another project is refused before construction a
 	const other = path.join(root, "other-project");
 	await fs.mkdir(other, { recursive: true });
 	const { manager, closeCalls } = stubManager({ cwd: other });
+	const load = vi.spyOn(Settings, "loadForScope");
+	cleanups.push(async () => load.mockRestore());
 	let constructed = false;
 	await expect(
 		createEmbeddedAgentSession({
@@ -333,6 +335,7 @@ test("a transcript recorded for another project is refused before construction a
 			},
 		}),
 	).rejects.toThrow("Session project does not match catalog");
+	expect(load).not.toHaveBeenCalled();
 	expect(constructed).toBe(false);
 	expect(closeCalls()).toBe(1);
 });
@@ -1058,6 +1061,8 @@ test("a project mismatch is rejected before opening writes the terminal breadcru
 	const other = path.join(root, "other-project");
 	await fs.mkdir(other, { recursive: true });
 	const { directory, file } = await seedTranscript(other);
+	const load = vi.spyOn(Settings, "loadForScope");
+	cleanups.push(async () => load.mockRestore());
 	const terminalAgentDir = path.join(root, "terminal-agent");
 	const previousEnv = {
 		gjc: process.env.GJC_CODING_AGENT_DIR,
@@ -1083,6 +1088,7 @@ test("a project mismatch is rejected before opening writes the terminal breadcru
 				},
 			}),
 		).rejects.toThrow("Session project does not match catalog");
+		expect(load).not.toHaveBeenCalled();
 		await Bun.sleep(10);
 		expect(constructed).toBe(false);
 		expect(await Bun.file(breadcrumb).exists()).toBe(false);
