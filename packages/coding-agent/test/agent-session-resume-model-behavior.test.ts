@@ -476,6 +476,7 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 			"compaction.enabled": false,
 			"modelProfile.default": profile.name,
 			"session.resumeModelBehavior": resumeModelBehavior,
+			modelRoles: {},
 		});
 		const sessionFile = await createPersistedTarget(opus, settings);
 		await targetSession!.setModelTemporary(sonnet, undefined, {
@@ -496,6 +497,17 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		if (resumeModelBehavior === "keepSessionModel") {
 			expect(session.model?.id).toBe(sonnet.id);
 			expect(session.getConfiguredModelChainState("default")).toEqual(savedChain);
+
+			// With no global default, /new must not adopt the only available model
+			// merely because it was live when startup installed the runtime bindings.
+			settings.unset("modelProfile.default");
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([sonnet]);
+			vi.spyOn(modelRegistry, "getAll").mockReturnValue([sonnet]);
+			const predecessor = session.sessionId;
+			await expect(session.newSession()).rejects.toThrow("No usable model was resolved");
+			expect(session.sessionId).not.toBe(predecessor);
+			expect(session.sessionManager.getBranch().some(entry => entry.type === "model_change")).toBe(false);
+			await expect(session.prompt("blocked")).rejects.toMatchObject({ code: "busy" });
 		} else {
 			expect(session.model?.id).toBe(opus.id);
 			expect(session.getConfiguredModelChainState("default")?.origin).toBe("profile-activation");

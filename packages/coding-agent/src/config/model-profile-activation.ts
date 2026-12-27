@@ -4248,7 +4248,8 @@ export async function applyModelProfileRuntimeBindings(
 		prepared.session.noteProfileInstalledOverrides?.(
 			Object.keys(prepared.modelRoles),
 			Object.keys(prepared.agentModelOverrides),
-			prepared.previousModel,
+			// A resumed session-only selection is not a global fallback for /new.
+			prepared.previousDefaultChainState?.preserveGlobalProfile ? undefined : prepared.previousModel,
 			{ modelRoles: prepared.baseModelRoles, agentModelOverrides: prepared.baseAgentModelOverrides },
 			{ modelRoles: prepared.modelRoles, agentModelOverrides: prepared.agentModelOverrides },
 			{
