@@ -11,6 +11,8 @@ const inventoryPath = process.env.GJC_SDK_OPERATION_INVENTORY
 
 /** Reviewed seams deliberately excluded from the public SDK operation surface. */
 const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
+	"agent_session:canReadAudio":
+		"in-process media input capability predicate for tool and UI admission; not an independent user-facing SDK control seam",
 	"agent_session:isGoalRunCancelled":
 		"internal canonical cancellation admission check for goal creation and restoration; not an independent SDK operation",
 	"agent_session:refreshHostTools":

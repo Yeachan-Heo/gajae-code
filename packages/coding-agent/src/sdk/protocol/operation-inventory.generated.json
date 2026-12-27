@@ -4681,6 +4681,17 @@
 		}
 	},
 	{
+		"sourceId": "agent_session:canReadAudio",
+		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
+		"sourceKind": "agent_session",
+		"decision": "exclude",
+		"rationale": "in-process media input capability predicate for tool and UI admission; not an independent user-facing SDK control seam",
+		"exclusionMetadata": {
+			"adapterMappings": "not_applicable",
+			"testIds": "not_applicable"
+		}
+	},
+	{
 		"sourceId": "agent_session:hasCommittedMCPToolSelectionAuthority",
 		"sourceFile": "packages/coding-agent/src/session/agent-session.ts",
 		"sourceKind": "agent_session",
