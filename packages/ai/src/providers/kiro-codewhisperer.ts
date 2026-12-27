@@ -35,6 +35,11 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE, transportFailureFacts } from "../utils/fallback-transport";
 import { withHttpStatus } from "../utils/http-inspector";
 import { captureUnicodeEscapeEvidence } from "../utils/json-parse";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatchAdmission,
+	markLocalDispatchRefusal,
+} from "../utils/provider-dispatch";
 import { decodeEventStream } from "./aws-eventstream";
 import {
 	buildKiroAdditionalModelRequestFields,
@@ -377,6 +382,15 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 			}
 			authCredentialDisplaced = headersList.get("authorization") !== `Bearer ${bearerToken}`;
 
+			const finalizeDispatch = await invokeProviderDispatchAdmission(options.onProviderDispatch, {
+				api: modelSnapshot.api,
+				url,
+				method: "POST",
+				headers: new Headers(headersList),
+				body: bodyText,
+			});
+			finalizeProviderDispatch(finalizeDispatch);
+
 			const response = await (options.fetch ?? globalThis.fetch)(url, {
 				method: "POST",
 				headers: headersList,
@@ -595,6 +609,7 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 			if (error instanceof KiroNonEventStreamError) output.errorCode = PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE;
 			const baseMessage = error instanceof Error ? error.message : JSON.stringify(error);
 			output.errorMessage = baseMessage;
+			markLocalDispatchRefusal(output, error);
 			output.duration = Date.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({ type: "error", reason: output.stopReason, error: output });

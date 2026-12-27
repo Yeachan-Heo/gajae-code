@@ -31,6 +31,13 @@ import { kProviderResolvedToolCall } from "../utils/block-symbols";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { FirstEventTimeoutError, getStreamFirstEventTimeoutMs, getStreamIdleTimeoutMs } from "../utils/idle-iterator";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	isLocalDispatchRefusalError,
+	markLocalDispatchRefusal,
+	type ProviderDispatchFinalizer,
+} from "../utils/provider-dispatch";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
 import { formatErrorMessageWithRetryAfter } from "../utils/retry-after";
 import { flattenToolRootCombinators, toolWireSchema } from "../utils/schema";
@@ -1469,6 +1476,35 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 			const targetUrl = new URL(baseUrl);
 			const proxyUrl = getProxyForUrl(model.provider, targetUrl);
 			remainingFirstEventTimeoutMs = assertFirstEventBudget();
+			const requestHeaders = {
+				":method": "POST",
+				":path": "/agent.v1.AgentService/Run",
+				"content-type": "application/connect+proto",
+				"connect-protocol-version": "1",
+				te: "trailers",
+				authorization: `Bearer ${apiKey}`,
+				"x-ghost-mode": "true",
+				"x-cursor-client-version": CURSOR_CLIENT_VERSION,
+				"x-cursor-client-type": "cli",
+				"x-request-id": crypto.randomUUID(),
+			};
+			const dispatchProviderSend = async (): Promise<ProviderDispatchFinalizer | undefined> => {
+				if (!options?.onProviderDispatch) return undefined;
+				const dispatchHeaders = new Headers();
+				for (const [name, value] of Object.entries(requestHeaders)) {
+					if (name.startsWith(":")) continue;
+					dispatchHeaders.set(name, value);
+				}
+				const finalize = await invokeProviderDispatch(options.onProviderDispatch, {
+					api: model.api,
+					url: `${targetUrl.origin}/agent.v1.AgentService/Run`,
+					method: "POST",
+					headers: dispatchHeaders,
+					body: new Uint8Array(requestBytes),
+				});
+				if (options?.signal?.aborted) throw cursorAbortError(options.signal);
+				return finalize;
+			};
 
 			// Cursor owns the first-event watchdog, so its budget starts before
 			// history/blob/protobuf serialization. Synchronous setup cannot be
@@ -1572,18 +1608,16 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 
 			options?.onStreamCreated?.();
 			if (options?.signal?.aborted) throw cursorAbortError(options.signal);
-			h2Request = h2Client.request({
-				":method": "POST",
-				":path": "/agent.v1.AgentService/Run",
-				"content-type": "application/connect+proto",
-				"connect-protocol-version": "1",
-				te: "trailers",
-				authorization: `Bearer ${apiKey}`,
-				"x-ghost-mode": "true",
-				"x-cursor-client-version": CURSOR_CLIENT_VERSION,
-				"x-cursor-client-type": "cli",
-				"x-request-id": crypto.randomUUID(),
-			});
+			// Invoke the public dispatch hook once at the actual HTTP handoff (after
+			// connection setup), then run its synchronous finalizer before the request.
+			const finalizeProviderSend = await dispatchProviderSend();
+			if (h2Settled) {
+				await h2Completion.promise;
+				return;
+			}
+			assertFirstEventBudget();
+			finalizeProviderDispatch(finalizeProviderSend);
+			h2Request = h2Client.request(requestHeaders);
 			const writer = h2Request as CursorRequestWriter;
 			writer.isActive = () => !h2Settled && !transportTerminalized && !isClosedCursorRequest(writer);
 			writer.registerShellGate = close => {
@@ -2338,6 +2372,8 @@ export const streamCursor: StreamFunction<"cursor-agent"> = (
 			// rejected h2Completion first; the abort listener can run while the
 			// settlement fence is awaiting a detached mutation.
 			const mappedError = callerAbortError ?? h2Failure ?? error;
+			markLocalDispatchRefusal(output, mappedError);
+			if (!output.errorKind && isLocalDispatchRefusalError(error)) markLocalDispatchRefusal(output, error);
 			output.stopReason = callerAbortError || options?.signal?.aborted ? "aborted" : "error";
 			output.errorStatus = extractHttpStatusFromError(mappedError);
 			output.transportFailure = transportFailureFacts(mappedError);
