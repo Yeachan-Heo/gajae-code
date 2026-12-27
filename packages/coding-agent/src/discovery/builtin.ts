@@ -24,7 +24,7 @@ import { type SystemPrompt, systemPromptCapability } from "../capability/system-
 import { type CustomTool, toolCapability } from "../capability/tool";
 import type { LoadContext, LoadResult } from "../capability/types";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
-import { expandTilde } from "../tools/path-utils";
+import { expandTilde } from "../utils/expand-tilde";
 import {
 	buildRuleFromMarkdown,
 	canonicalizePathWithinHome,

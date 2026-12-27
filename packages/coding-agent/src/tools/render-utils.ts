@@ -5,7 +5,6 @@
  * tool renderers to ensure a unified TUI experience.
  */
 
-import * as os from "node:os";
 import * as path from "node:path";
 import type { ToolCallContext } from "@gajae-code/agent-core";
 import type { Component, Ellipsis } from "@gajae-code/tui";
@@ -15,8 +14,11 @@ import { settings } from "../config/settings";
 import type { Theme } from "../modes/theme/theme";
 import { Hasher } from "../tui/utils";
 
+import { shortenPath } from "../utils/shorten-path";
+
 export { Ellipsis, replaceTabs, truncateToWidth, wrapTextWithAnsi } from "@gajae-code/tui";
 export { formatScreenshot } from "./browser/screenshot-format";
+export { shortenPath };
 
 // =============================================================================
 // Standardized Display Constants
@@ -563,21 +565,6 @@ export function truncateDiffByHunk(
 // =============================================================================
 // Path Utilities
 // =============================================================================
-
-export function shortenPath(filePath: string, homeDir?: string): string {
-	if (typeof filePath !== "string") return "";
-	const home = homeDir ?? os.homedir();
-	if (!home) return filePath;
-	// Only abbreviate paths that are exactly home or genuinely inside it. A bare
-	// startsWith(home) also matches siblings that merely share the prefix
-	// (e.g. "/home/woodyx/notes.txt" for home "/home/woody"), which would corrupt
-	// them into "~x/notes.txt"; require a path-separator boundary after home.
-	const boundary = home.endsWith(path.sep) ? home : home + path.sep;
-	if (filePath === home || filePath.startsWith(boundary)) {
-		return `~${filePath.slice(home.length)}`;
-	}
-	return filePath;
-}
 
 export function formatToolWorkingDirectory(workdir: string | undefined, projectDir: string): string | undefined {
 	if (!workdir) return undefined;

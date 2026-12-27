@@ -8,6 +8,11 @@
 		"lastChangelogVersion": {
 			"type": "string"
 		},
+		"legacyFallbackTails": {
+			"type": "object",
+			"additionalProperties": true,
+			"default": {}
+		},
 		"auth": {
 			"type": "object",
 			"properties": {
