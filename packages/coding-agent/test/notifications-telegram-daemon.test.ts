@@ -449,6 +449,410 @@ describe("Telegram provider supervisor ownership", () => {
 		}
 	});
 
+	test("notification-frame topic creation and identity rename pause provider waits but not local persistence", async () => {
+		const agentDir = tempAgentDir();
+		const events: Array<{ kind: string; method?: string; pauseDepth: number }> = [];
+		let pauseDepth = 0;
+		const control = {
+			pauseTimeout: () => {
+				pauseDepth += 1;
+				let active = true;
+				return () => {
+					if (!active) return;
+					active = false;
+					pauseDepth -= 1;
+				};
+			},
+		};
+		const fsImpl = {
+			...fs.promises,
+			fsyncFile: async (file: string): Promise<void> => {
+				const handle = await fs.promises.open(file, "r+");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+			fsyncDirectory: async (directory: string): Promise<void> => {
+				const handle = await fs.promises.open(directory, "r");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+			writeFile: async (file: string, data: string, options?: fs.WriteFileOptions): Promise<void> => {
+				if (file.includes("telegram-topics.json.") || file.includes("telegram-presentation-state.json."))
+					events.push({ kind: "persist", pauseDepth });
+				await fs.promises.writeFile(file, data, options);
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async method => {
+				events.push({ kind: "botApi", method, pauseDepth });
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "createForumTopic") return { ok: true, result: { message_thread_id: 555 } };
+				if (method === "sendMessage") return { ok: true, result: { message_id: 1 } };
+				return { ok: true, result: true };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			await daemon.loadTopics();
+			const subscription = notificationSubscription("topic-pause-session");
+			daemon.attachmentRoutingHarnessForTest().attach(subscription);
+			const session = daemon.sessions.get(subscription.sessionId);
+			if (!session) throw new Error("Expected routed attachment session.");
+			session.replayPending = false;
+			const frames = daemon.notificationFrameHarnessForTest();
+			events.length = 0;
+			await frames.runWithControl(control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Initial topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			await frames.runWithControl(control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Renamed topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			const methodDepths = (method: string): number[] =>
+				events.filter(event => event.kind === "botApi" && event.method === method).map(event => event.pauseDepth);
+			expect(methodDepths("createForumTopic")).toEqual([1]);
+			expect(methodDepths("editForumTopic")).toEqual([1]);
+			expect(events.filter(event => event.kind === "persist").length).toBeGreaterThan(0);
+			expect(events.filter(event => event.kind === "persist").every(event => event.pauseDepth === 0)).toBe(true);
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("callers awaiting a shared topic creation pause while the provider call is held", async () => {
+		const agentDir = tempAgentDir();
+		const createStarted = Promise.withResolvers<void>();
+		const releaseCreate = Promise.withResolvers<void>();
+		let createCalls = 0;
+		const makeControl = () => {
+			let depth = 0;
+			return {
+				get depth() {
+					return depth;
+				},
+				control: {
+					pauseTimeout: () => {
+						depth += 1;
+						let active = true;
+						return () => {
+							if (!active) return;
+							active = false;
+							depth -= 1;
+						};
+					},
+				},
+			};
+		};
+		const fsImpl = {
+			...fs.promises,
+			fsyncFile: async (file: string): Promise<void> => {
+				const handle = await fs.promises.open(file, "r+");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+			fsyncDirectory: async (directory: string): Promise<void> => {
+				const handle = await fs.promises.open(directory, "r");
+				try {
+					await handle.sync();
+				} finally {
+					await handle.close();
+				}
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async method => {
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "createForumTopic") {
+					createCalls += 1;
+					createStarted.resolve();
+					await releaseCreate.promise;
+					return { ok: true, result: { message_thread_id: 555 } };
+				}
+				if (method === "sendMessage") return { ok: true, result: { message_id: 1 } };
+				return { ok: true, result: true };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			await daemon.loadTopics();
+			const subscription = notificationSubscription("shared-topic-pause-session");
+			daemon.attachmentRoutingHarnessForTest().attach(subscription);
+			const session = daemon.sessions.get(subscription.sessionId);
+			if (!session) throw new Error("Expected routed attachment session.");
+			session.replayPending = false;
+			const frames = daemon.notificationFrameHarnessForTest();
+			const firstControl = makeControl();
+			const secondControl = makeControl();
+			const first = frames.runWithControl(firstControl.control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Shared topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			await createStarted.promise;
+			const second = frames.runWithControl(secondControl.control, () =>
+				daemon.handleSessionMessage(session, {
+					type: "identity_header",
+					sessionId: subscription.sessionId,
+					title: "Shared topic",
+					telegramTopicsEnabled: true,
+				}),
+			);
+			const deadline = Date.now() + 1_000;
+			while (secondControl.depth !== 1) {
+				if (Date.now() > deadline) throw new Error("Shared topic waiter did not pause during provider creation.");
+				await Bun.sleep(5);
+			}
+			expect(firstControl.depth).toBe(1);
+			expect(secondControl.depth).toBe(1);
+			releaseCreate.resolve();
+			await Promise.all([first, second]);
+			expect(createCalls).toBe(1);
+			expect(firstControl.depth).toBe(0);
+			expect(secondControl.depth).toBe(0);
+		} finally {
+			releaseCreate.resolve();
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("frames queued behind an active provider-paid flush pause their timeout until their own work starts", async () => {
+		const agentDir = tempAgentDir();
+		const held = Promise.withResolvers<void>();
+		const heldStarted = Promise.withResolvers<void>();
+		let holdFirstTurn = true;
+		const botApi: BotApi = {
+			call: async (method, body) => {
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "sendMessage") {
+					const text = String((body as { text?: unknown }).text ?? "");
+					if (holdFirstTurn && text.startsWith("queued-")) {
+						holdFirstTurn = false;
+						heldStarted.resolve();
+						await held.promise;
+					}
+					return { ok: true, result: { message_id: 1 } };
+				}
+				return { ok: true, result: true };
+			},
+		};
+		const makeControl = () => {
+			let depth = 0;
+			return {
+				get depth() {
+					return depth;
+				},
+				control: {
+					pauseTimeout: () => {
+						depth += 1;
+						let active = true;
+						return () => {
+							if (!active) return;
+							active = false;
+							depth -= 1;
+						};
+					},
+				},
+			};
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				botApi,
+			});
+			const frames = daemon.notificationFrameHarnessForTest();
+			const subscriptions: NotificationSubscription[] = [];
+			for (let index = 0; index < 6; index++) {
+				const subscription = notificationSubscription(`flush-contention-${index}`);
+				subscriptions.push(subscription);
+				daemon.attachmentRoutingHarnessForTest().attach(subscription);
+				const session = daemon.sessions.get(subscription.sessionId);
+				if (!session) throw new Error("Expected routed attachment session.");
+				session.replayPending = false;
+			}
+			const makeFrame = (index: number) => ({
+				body: {
+					type: "turn_stream",
+					sessionId: subscriptions[index]!.sessionId,
+					text: `queued-${index}`,
+					phase: "finalized",
+				},
+				name: "turn_stream",
+				sessionId: subscriptions[index]!.sessionId,
+				generation: 1,
+				publicationId: `frame:contention:${index}`,
+				seq: 1,
+			});
+			const firstControl = makeControl();
+			const firstDelivery = frames.deliverFrame(subscriptions[0]!, makeFrame(0), firstControl.control);
+			await heldStarted.promise;
+			const queuedControls = Array.from({ length: 5 }, () => makeControl());
+			const queuedDeliveries = queuedControls.map(({ control }, index) =>
+				frames.deliverFrame(subscriptions[index + 1]!, makeFrame(index + 1), control),
+			);
+			const deadline = Date.now() + 1_000;
+			while (!queuedControls.every(({ depth }) => depth === 1)) {
+				if (Date.now() > deadline) throw new Error("Queued frame callbacks did not pause behind the active flush.");
+				await Bun.sleep(5);
+			}
+			held.resolve();
+			await Promise.all([firstDelivery, ...queuedDeliveries]);
+			expect(firstControl.depth).toBe(0);
+			expect(queuedControls.every(({ depth }) => depth === 0)).toBe(true);
+		} finally {
+			held.resolve();
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("deferred continuation delivery resumes the timeout before durable receipt persistence", async () => {
+		const agentDir = tempAgentDir();
+		const publicationId = "frame:deferred:1";
+		const events: Array<{ kind: string; method?: string; pauseDepth: number }> = [];
+		const deliveredPersistStarted = Promise.withResolvers<void>();
+		const releaseDeliveredPersist = Promise.withResolvers<void>();
+		const secondProviderHeld = Promise.withResolvers<void>();
+		const secondProviderStarted = Promise.withResolvers<void>();
+		let sendCount = 0;
+		let pauseDepth = 0;
+		const control = {
+			pauseTimeout: () => {
+				pauseDepth += 1;
+				let active = true;
+				return () => {
+					if (!active) return;
+					active = false;
+					pauseDepth -= 1;
+				};
+			},
+		};
+		const fsImpl = {
+			...fs.promises,
+			writeFile: async (file: string, data: string, options?: fs.WriteFileOptions): Promise<void> => {
+				if (file.includes("telegram-presentation-state.json.")) {
+					let delivered = false;
+					try {
+						const parsed = JSON.parse(String(data)) as { delivered?: Record<string, unknown> };
+						delivered = parsed.delivered?.[publicationId] !== undefined;
+					} catch {
+						delivered = false;
+					}
+					if (delivered) {
+						events.push({ kind: "delivered-persist", pauseDepth });
+						deliveredPersistStarted.resolve();
+						await releaseDeliveredPersist.promise;
+					}
+				}
+				await fs.promises.writeFile(file, data, options);
+			},
+		} as unknown as TelegramDaemonFs;
+		const botApi: BotApi = {
+			call: async method => {
+				events.push({ kind: "botApi", method, pauseDepth });
+				if (method === "getChat") return { ok: true, result: { id: 42, type: "private" } };
+				if (method === "sendMessage") {
+					sendCount += 1;
+					if (sendCount === 2) {
+						secondProviderStarted.resolve();
+						await secondProviderHeld.promise;
+					}
+					return { ok: true, result: { message_id: sendCount } };
+				}
+				return { ok: true, result: true };
+			},
+		};
+		try {
+			const daemon = new TelegramNotificationDaemon({
+				settings: settings(agentDir),
+				ownerId: "provider-owner",
+				botToken: BOT_TOKEN,
+				chatId: "42",
+				fs: fsImpl,
+				botApi,
+			});
+			const frames = daemon.notificationFrameHarnessForTest();
+			const subscription = notificationSubscription("deferred-continuation-session");
+			daemon.attachmentRoutingHarnessForTest().attach(subscription);
+			const session = daemon.sessions.get(subscription.sessionId);
+			if (!session) throw new Error("Expected routed attachment session.");
+			session.replayPending = false;
+			const delivery = frames.deliverFrame(
+				subscription,
+				{
+					body: {
+						type: "turn_stream",
+						sessionId: subscription.sessionId,
+						text: "chunked-text-".repeat(600),
+						phase: "finalized",
+					},
+					name: "turn_stream",
+					sessionId: subscription.sessionId,
+					generation: 1,
+					publicationId,
+					seq: 1,
+				},
+				control,
+			);
+			const firstSendDeadline = Date.now() + 1_000;
+			while (sendCount < 1) {
+				if (Date.now() > firstSendDeadline) throw new Error("Initial publication chunk was not dispatched.");
+				await Bun.sleep(5);
+			}
+			await Bun.sleep(20);
+			const continuationFlush = frames.flushPool();
+			await secondProviderStarted.promise;
+			expect(events.filter(event => event.kind === "botApi" && event.method === "sendMessage")[1]?.pauseDepth).toBe(
+				1,
+			);
+			secondProviderHeld.resolve();
+			await deliveredPersistStarted.promise;
+			expect(events.filter(event => event.kind === "delivered-persist").map(event => event.pauseDepth)).toEqual([0]);
+			releaseDeliveredPersist.resolve();
+			await Promise.all([delivery, continuationFlush]);
+		} finally {
+			secondProviderHeld.resolve();
+			releaseDeliveredPersist.resolve();
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("drops logical-session ownership when a router replacement retires its predecessor", async () => {
 		const agentDir = tempAgentDir();
 		try {

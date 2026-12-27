@@ -4647,6 +4647,16 @@ class TelegramEffectSupervisor {
 	}
 }
 
+interface ProviderWaitWaiter {
+	readonly control: NotificationFrameWorkControl;
+	resume?: () => void;
+}
+
+interface ProviderWaitScope {
+	active: number;
+	readonly waiters: Set<ProviderWaitWaiter>;
+}
+
 export class TelegramNotificationDaemon {
 	readonly aliasTable: AliasTable;
 	/** Callback aliases are routable only by the immutable socket lease that rendered them. */
@@ -4721,6 +4731,9 @@ export class TelegramNotificationDaemon {
 	private readonly botApi: BotApi;
 	private readonly effects = new TelegramEffectSupervisor(this.#deliveryAbort.signal);
 	#notificationFrameWork = new AsyncLocalStorage<NotificationFrameWorkControl>();
+	#insideProviderWait = new AsyncLocalStorage<boolean>();
+	#insideFlush = new AsyncLocalStorage<boolean>();
+	readonly #providerWaitScopes = new Map<string, ProviderWaitScope>();
 	private readonly topics = new TopicRegistry();
 	#topicRegistryLoaded = false;
 	/** Stable host-local identity; never persisted in shared topic authority. */
@@ -5319,7 +5332,7 @@ export class TelegramNotificationDaemon {
 			return { response: undefined, outcome };
 		}
 		const outboundBody = this.validationTopicDestination(method, body);
-		const response = await this.effects.call(rawBotApi, method, outboundBody, callOpts);
+		const response = await this.#withProviderWait(() => this.effects.call(rawBotApi, method, outboundBody, callOpts));
 		const outcome = classifyBotApiCallOutcome(response);
 		if (outcome.kind === "retryable")
 			this.botCooldownUntil = Math.max(
@@ -5467,6 +5480,7 @@ export class TelegramNotificationDaemon {
 				this.#runWithNotificationFrameWork(control, work),
 			callPublicationBotApiClassified: (publicationId: string | undefined, method: string, body: unknown) =>
 				this.#callPublicationBotApiClassified(publicationId, method, body),
+			flushPool: () => this.flushPool(),
 			deliverFrame: (
 				subscription: NotificationSubscription,
 				frame: SessionRouterFrame,
@@ -5888,12 +5902,80 @@ export class TelegramNotificationDaemon {
 		});
 	}
 
-	async #withProviderWait<T>(work: () => Promise<T>): Promise<T> {
-		const resume = this.#notificationFrameWork.getStore()?.pauseTimeout();
+	#providerWaitScope(key: string): ProviderWaitScope {
+		let scope = this.#providerWaitScopes.get(key);
+		if (!scope) {
+			scope = { active: 0, waiters: new Set() };
+			this.#providerWaitScopes.set(key, scope);
+		}
+		return scope;
+	}
+
+	#addProviderWaitWaiter(key: string, control: NotificationFrameWorkControl | undefined): () => void {
+		if (!control) return () => undefined;
+		const scope = this.#providerWaitScope(key);
+		const waiter: ProviderWaitWaiter = { control };
+		scope.waiters.add(waiter);
+		if (scope.active > 0) waiter.resume = control.pauseTimeout();
+		return () => {
+			if (!scope.waiters.delete(waiter)) return;
+			waiter.resume?.();
+			waiter.resume = undefined;
+			if (scope.active === 0 && scope.waiters.size === 0) this.#providerWaitScopes.delete(key);
+		};
+	}
+
+	#pauseProviderWaiters(key: string, excludedControl?: NotificationFrameWorkControl): () => void {
+		const scope = this.#providerWaitScope(key);
+		scope.active += 1;
+		if (scope.active === 1) {
+			for (const waiter of scope.waiters) {
+				if (waiter.control === excludedControl || waiter.resume) continue;
+				waiter.resume = waiter.control.pauseTimeout();
+			}
+		}
+		let resumed = false;
+		return () => {
+			if (resumed) return;
+			resumed = true;
+			scope.active = Math.max(0, scope.active - 1);
+			if (scope.active > 0) return;
+			for (const waiter of scope.waiters) {
+				waiter.resume?.();
+				waiter.resume = undefined;
+			}
+			if (scope.waiters.size === 0) this.#providerWaitScopes.delete(key);
+		};
+	}
+
+	#publicationProviderWaitKey(publicationId: string): string {
+		return `publication:${publicationId}`;
+	}
+
+	#topicCreationProviderWaitKey(sessionId: string): string {
+		return `topic-create:${sessionId}`;
+	}
+
+	async #withProviderWait<T>(work: () => Promise<T>, waitKey?: string): Promise<T> {
+		const current = this.#notificationFrameWork.getStore();
+		const resumeWaiters = waitKey ? this.#pauseProviderWaiters(waitKey, current) : undefined;
+		const resumeFlushWaiters =
+			this.#insideFlush.getStore() === true ? this.#pauseProviderWaiters("flush-queue", current) : undefined;
+		if (this.#insideProviderWait.getStore() === true) {
+			try {
+				return await work();
+			} finally {
+				resumeFlushWaiters?.();
+				resumeWaiters?.();
+			}
+		}
+		const resume = current?.pauseTimeout();
 		try {
-			return await work();
+			return await this.#insideProviderWait.run(true, work);
 		} finally {
 			resume?.();
+			resumeFlushWaiters?.();
+			resumeWaiters?.();
 		}
 	}
 
@@ -5920,11 +6002,11 @@ export class TelegramNotificationDaemon {
 			this.effects.admit(() => this.handleSessionMessage(session, frame.body, frame.publicationId)),
 		);
 		const awaitProviderSettlement = async (publicationId: string): Promise<void> => {
-			const resume = control?.pauseTimeout();
+			const release = this.#addProviderWaitWaiter(this.#publicationProviderWaitKey(publicationId), control);
 			try {
 				await this.#publicationSettlement(publicationId).promise;
 			} finally {
-				resume?.();
+				release();
 			}
 		};
 		if (frame.publicationId && this.#publicationHasPendingWork(frame.publicationId))
@@ -6627,7 +6709,10 @@ export class TelegramNotificationDaemon {
 						publicationId,
 						"provider effects are stopping during cooldown",
 					);
-				await this.#withProviderWait(() => this.runtime.sleep(Math.min(remaining, 1_000)));
+				await this.#withProviderWait(
+					() => this.runtime.sleep(Math.min(remaining, 1_000)),
+					publicationId ? this.#publicationProviderWaitKey(publicationId) : undefined,
+				);
 				remaining = cooldownRemaining();
 			}
 			if (this.#publicationTerminal(publicationId))
@@ -6650,8 +6735,9 @@ export class TelegramNotificationDaemon {
 					"provider delivery aborted during dispatch admission",
 				);
 			}
-			const result = await this.#withProviderWait(() =>
-				this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true }),
+			const result = await this.#withProviderWait(
+				() => this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true }),
+				publicationId ? this.#publicationProviderWaitKey(publicationId) : undefined,
 			);
 			if (publicationId) this.#publicationLastOutcomes.set(publicationId, result.outcome.kind);
 			return result;
@@ -8637,6 +8723,10 @@ export class TelegramNotificationDaemon {
 		let acceptedTopicArchiveAttempted = false;
 		let adoptedTopicId: number | undefined;
 		const adoptionIntentCandidate = this.#adoptionIntents.bySession(sessionId);
+		const releaseCreationWait = this.#addProviderWaitWaiter(
+			this.#topicCreationProviderWaitKey(sessionId),
+			this.#notificationFrameWork.getStore(),
+		);
 		try {
 			const rec = await this.topics.getOrCreateTopic(
 				sessionId,
@@ -8670,9 +8760,10 @@ export class TelegramNotificationDaemon {
 						adoptedTopicId = adoptionIntent.topicId;
 						return topicIdStr;
 					}
-					const res = (await this.botApi.call("createForumTopic", { chat_id: this.opts.chatId, name })) as
-						| { result?: { message_thread_id?: unknown } }
-						| undefined;
+					const res = (await this.#withProviderWait(
+						() => this.botApi.call("createForumTopic", { chat_id: this.opts.chatId, name }),
+						this.#topicCreationProviderWaitKey(sessionId),
+					)) as { result?: { message_thread_id?: unknown } } | undefined;
 					// Classification must travel with the rejection, not through
 					// closure flags: `getOrCreateTopic` shares one in-flight create
 					// promise, so every other awaiter observes only the error.
@@ -8892,6 +8983,8 @@ export class TelegramNotificationDaemon {
 				`notifications: Telegram topic creation failed: ${sanitizeDiagnostic(String(err), this.opts.botToken)}`,
 			);
 			throw err;
+		} finally {
+			releaseCreationWait();
 		}
 	}
 
@@ -9673,7 +9766,18 @@ export class TelegramNotificationDaemon {
 	 */
 	private flushChain: Promise<void> = Promise.resolve();
 	private flushPool(): Promise<void> {
-		const next = this.flushChain.then(() => this.flushPoolInner());
+		const previous = this.flushChain;
+		const next = (async () => {
+			// Waiting behind an earlier provider-paid flush is provider queueing, not
+			// local work; only provider waits pause queued callbacks, never local work.
+			const release = this.#addProviderWaitWaiter("flush-queue", this.#notificationFrameWork.getStore());
+			try {
+				await previous;
+			} finally {
+				release();
+			}
+			await this.#insideFlush.run(true, () => this.flushPoolInner());
+		})();
 		this.flushChain = next.catch(() => {});
 		return next;
 	}
