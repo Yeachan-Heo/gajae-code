@@ -89,6 +89,9 @@ export class HostedFocus {
 	get idle(): boolean {
 		return this.loaded && !this.running && this.turnState !== "Unavailable" && this.turnState !== "Waiting";
 	}
+	get active(): boolean {
+		return !this.#disposed;
+	}
 	#off?: () => void;
 	#disposed = false;
 	#reading = false;
@@ -133,6 +136,7 @@ export class HostedFocus {
 				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
 				throw new Error("Delivery unconfirmed; retry the same draft.");
 			}
+			if (error instanceof Error) pending.delete(run);
 			throw error;
 		} finally {
 			clearTimeout(timer);
@@ -160,7 +164,6 @@ export class HostedFocus {
 				timeout.promise,
 			]);
 			pending.delete(run);
-			service.assertFocus(target);
 			return status;
 		} catch (error) {
 			if (isDefiniteRejection(error)) {
@@ -171,6 +174,7 @@ export class HostedFocus {
 				if (error instanceof Error && error.message.startsWith("Delivery unconfirmed")) throw error;
 				throw new Error("Delivery unconfirmed; retry the same draft.");
 			}
+			if (error instanceof Error) pending.delete(run);
 			throw error;
 		} finally {
 			clearTimeout(timer);

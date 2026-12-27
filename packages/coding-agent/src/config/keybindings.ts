@@ -57,7 +57,7 @@ interface AppKeybindings {
 	"app.session.fork": true;
 	"app.session.resume": true;
 	"app.session.observe": true;
-	"app.jobs.open": true;
+
 	"app.session.togglePath": true;
 	"app.session.toggleSort": true;
 	"app.session.rename": true;
@@ -213,10 +213,7 @@ export const KEYBINDINGS = {
 		defaultKeys: "ctrl+s",
 		description: "Open Agent Hub: Sessions",
 	},
-	"app.jobs.open": {
-		defaultKeys: "alt+j",
-		description: "Open monitor/cron jobs overlay",
-	},
+
 	"app.session.togglePath": {
 		defaultKeys: "ctrl+p",
 		description: "Toggle session path display",
