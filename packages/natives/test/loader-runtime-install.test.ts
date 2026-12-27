@@ -30,6 +30,7 @@ describe("native runtime installation", () => {
 		const bindings = {
 			__piNativesVCurrent: () => undefined,
 			__piNativesPublishOutcomeV1: () => undefined,
+			__piNativesConfinedFsV1: () => undefined,
 			renameNoReplacePath: () => undefined,
 			probeWindowsJobMemory: () => undefined,
 			currentExecutablePath: () => undefined,
