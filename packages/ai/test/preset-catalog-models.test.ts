@@ -82,7 +82,8 @@ describe("preset catalog model entries", () => {
 			const model = getBundledModel(provider, id);
 			expect(model).toMatchObject({
 				reasoning: true,
-				input: ["text", "image"],
+				input:
+					provider === "openai" || provider === "openai-codex" ? ["text", "image", "audio"] : ["text", "image"],
 				contextWindow: 1_050_000,
 				maxTokens: 128_000,
 			});

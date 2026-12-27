@@ -788,6 +788,9 @@ function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi
 }
 
 function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedModel): void {
+	if ((isAstraVideoEndpoint(model) || modelSupportsCodexVideoFrames(model)) && !model.input.includes("audio")) {
+		model.input = [...model.input, "audio"];
+	}
 	if (isAstraVideoEndpoint(model) && !(model.compat && "supportsVideoRead" in model.compat)) {
 		model.compat = { ...model.compat, supportsVideoRead: true };
 	}
@@ -1412,6 +1415,16 @@ export function modelSupportsCodexVideoFrames(model: ApiModel<Api> | null | unde
 		!url.search &&
 		!url.hash &&
 		/^\/backend-api(?:\/codex(?:\/responses)?)?\/*$/.test(url.pathname)
+	);
+}
+
+/** Only verified Astra routes accept inline sound. Never infer support from an alias or an image capability. */
+export function modelSupportsAudioInput(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
+	if (!model?.input.includes("audio")) return false;
+	return (
+		isAstraVideoEndpoint(model, resolvedBaseUrl) ||
+		(modelSupportsCodexVideoFrames(model) &&
+			(!resolvedBaseUrl || modelSupportsCodexVideoFrames({ ...model, baseUrl: resolvedBaseUrl })))
 	);
 }
 

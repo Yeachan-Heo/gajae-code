@@ -70269,7 +70269,8 @@
       "id": "gpt-6.3-astra",
       "input": [
         "text",
-        "image"
+        "image",
+        "audio"
       ],
       "longContextPricing": {
         "cost": {
@@ -71272,7 +71273,8 @@
       "id": "gpt-6.3-astra",
       "input": [
         "text",
-        "image"
+        "image",
+        "audio"
       ],
       "longContextPricing": {
         "cost": {
