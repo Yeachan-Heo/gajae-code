@@ -7,6 +7,7 @@ import {
 	clearGajaePetGifCache,
 	clearRenderCache,
 	getRenderCacheRetainedBytes,
+	isUnderTerminalMultiplexer,
 	Loader,
 	onImageProtocolChanged,
 	ProcessTerminal,
@@ -70,6 +71,7 @@ import { registerMemoryPressureCacheClearer } from "../tools/resource-gc";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
+import { createHerdrHistoryScroller } from "../utils/herdr-pane";
 import { restoreSubmittedImageReferences } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
@@ -725,6 +727,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.ui = new TUI(new ProcessTerminal(), settings.get("showHardwareCursor"), {
 			enableMouse: settings.get("mouse.enabled"),
+			scrollHistory: isUnderTerminalMultiplexer() ? undefined : createHerdrHistoryScroller(),
 			copySelection: async text => {
 				try {
 					await copyToClipboard(text);

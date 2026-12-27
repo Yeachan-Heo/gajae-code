@@ -73,7 +73,7 @@ function createAnchoredTui(
 			.getScrollBuffer()
 			.map(line => line.trimEnd())
 			.join("");
-	return { term, tui, textRows, replyRows, expected, joined };
+	return { term, tui, body, textRows, replyRows, expected, joined };
 }
 
 async function startAnchored(term: VirtualTerminal, tui: TUI): Promise<void> {
@@ -585,4 +585,48 @@ describe("suspend and pane resize history handoff", () => {
 			}
 		});
 	}
+	it("keeps an unsettled live tail viewport-only across anchored resume and contraction", async () => {
+		const { term, tui, body, expected, joined } = createAnchoredTui(80, 24);
+		let liveRows: string[] = [];
+		let settled = true;
+		body.addChild({
+			render: (width: number) => wrapRows(liveRows, width),
+			isTranscriptSettled: () => settled,
+			invalidate() {},
+		});
+		const liveMarker = /^L\d{2}:/;
+		const nativeHistory = () =>
+			term
+				.getScrollBuffer()
+				.slice(0, -term.rows)
+				.map(line => line.trimEnd());
+		try {
+			await startAnchored(term, tui);
+			tui.suspend();
+			await term.flush();
+			settled = false;
+			liveRows = Array.from({ length: 30 }, (_, index) => `L${String(index).padStart(2, "0")}:`.padEnd(80, "z"));
+			tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+			tui.start();
+			await settleRender(term);
+			expect(nativeHistory().some(line => liveMarker.test(line))).toBe(false);
+			expect(visible(term).some(line => liveMarker.test(line))).toBe(true);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+
+			liveRows = liveRows.slice(0, 3);
+			tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+			await settleRender(term);
+			expect(nativeHistory().some(line => liveMarker.test(line))).toBe(false);
+
+			liveRows = [];
+			settled = true;
+			tui.setViewportOutputSource({ identity: "chat", revision: 4n });
+			await settleRender(term);
+			expect(joined()).toBe(expected());
+			expect(nativeHistory().some(line => liveMarker.test(line))).toBe(false);
+			expect(visible(term).slice(-2)).toEqual(FOOTER);
+		} finally {
+			tui.stop();
+		}
+	});
 });

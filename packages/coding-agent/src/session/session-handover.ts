@@ -36,8 +36,9 @@ export interface SessionHandoverTarget {
 }
 
 /**
- * `closed`: the host exited and this process holds the claim (`undefined` only when claims fail
- * open); the caller keeps it until its own open or switch has claimed, then releases it.
+ * `closed` permits proceeding; the host may already have been absent. A claim is optional
+ * when locking fails open, is disabled or exempt, or a conflict is not enforced. Hold any
+ * claim through the following open or switch and release it in `finally`.
  */
 export type SessionHandoverOutcome =
 	| { readonly kind: "closed"; readonly claim: SessionOwnerClaim | undefined }

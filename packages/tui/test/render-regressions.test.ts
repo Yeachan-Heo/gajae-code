@@ -402,6 +402,7 @@ describe("TUI terminal-state regressions", () => {
 		"TERM_PROGRAM",
 		"TMUX",
 		"TMUX_PANE",
+		"PSMUX_SESSION",
 		"STY",
 		"ZELLIJ",
 		"GJC_TMUX_LAUNCHED",

@@ -9,6 +9,8 @@ const XtermTerminal = xterm.Terminal;
  * Virtual terminal for testing using xterm.js for accurate terminal emulation
  */
 export class VirtualTerminal implements Terminal {
+	// @xterm/headless defaults to reflowCursorLine: false.
+	readonly resizeReflow: Terminal["resizeReflow"] = "except-cursor";
 	private xterm: XtermTerminalType;
 	private inputHandler?: (data: string) => void;
 	private resizeHandler?: () => void;
@@ -23,12 +25,14 @@ export class VirtualTerminal implements Terminal {
 		rows = 24,
 		options: { isProcessTerminal?: boolean; reflowCursorLine?: boolean; windowsMode?: boolean } = {},
 	) {
-		this.#isProcessTerminal = options.isProcessTerminal === true;
+		const { isProcessTerminal, ...xtermOptions } = options;
+		this.#isProcessTerminal = isProcessTerminal === true;
 		this._columns = columns;
 		this._rows = rows;
 
 		// Create xterm instance with specified dimensions
 		this.xterm = new XtermTerminal({
+			...xtermOptions,
 			cols: columns,
 			rows: rows,
 			// Disable all interactive features for testing
