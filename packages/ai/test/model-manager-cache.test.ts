@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1477,6 +1478,119 @@ describe("online-if-uncached model refresh", () => {
 		);
 		expect(reused.withheldModelIds).toBeUndefined();
 		expect(reused.models.map(entry => entry.id)).toEqual(kind === "expired" ? ["static", "dynamic-a"] : ["static"]);
+	});
+
+	test("refreshes a pre-withdrawal cache row before serving a withdrawal-aware manager", async () => {
+		const providerId = "cache-pre-withdrawal-row";
+		const staticModels = [model(providerId, "static")];
+		const kept = model(providerId, "kept");
+		const withdrawn = model(providerId, "withdrawn");
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		const legacyDb = new Database(cacheDbPath, { create: true });
+		legacyDb.run(`
+			CREATE TABLE model_cache (
+				provider_id TEXT PRIMARY KEY,
+				version INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				authoritative INTEGER NOT NULL DEFAULT 0,
+				static_fingerprint TEXT NOT NULL DEFAULT '',
+				dynamic_model_ids TEXT,
+				dynamic_model_provenance TEXT,
+				discovery_user_agent TEXT,
+				models TEXT NOT NULL
+			)
+		`);
+		legacyDb.run(
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+			 VALUES (?, 6, ?, 1, ?, ?, ?, ?, ?)`,
+			[
+				providerId,
+				now,
+				fingerprint(staticModels),
+				JSON.stringify([withdrawn.id, kept.id]),
+				provenance,
+				null,
+				JSON.stringify([staticModels[0], withdrawn, kept]),
+			],
+		);
+		legacyDb.close();
+
+		let fetches = 0;
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					fetches++;
+					return { models: [kept], withheldModelIds: [withdrawn.id] };
+				},
+			},
+			"online-if-uncached",
+		);
+
+		expect(fetches).toBe(1);
+		expect(result.models.map(entry => entry.id)).toEqual(["static", "kept"]);
+		expect(result.withheldModelIds).toEqual([withdrawn.id]);
+		const cached = readModelCache<Api>(providerId, CACHE_TTL_MS, () => now + 1000, cacheDbPath);
+		expect(cached?.withheldModelIds).toEqual([withdrawn.id]);
+		expect(cached?.withdrawalEvidenceVersion).toBe(1);
+	});
+
+	test("does not serve a pre-withdrawal cache row offline to a withdrawal-aware manager", async () => {
+		const providerId = "cache-pre-withdrawal-offline";
+		const staticModels = [model(providerId, "static")];
+		const withdrawn = model(providerId, "withdrawn");
+		const now = 1_700_000_000_000;
+		const provenance = "credential-a\u0000https://provider-a.example.test";
+		const legacyDb = new Database(cacheDbPath, { create: true });
+		legacyDb.run(`
+			CREATE TABLE model_cache (
+				provider_id TEXT PRIMARY KEY,
+				version INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				authoritative INTEGER NOT NULL DEFAULT 0,
+				static_fingerprint TEXT NOT NULL DEFAULT '',
+				dynamic_model_ids TEXT,
+				dynamic_model_provenance TEXT,
+				discovery_user_agent TEXT,
+				models TEXT NOT NULL
+			)
+		`);
+		legacyDb.run(
+			`INSERT INTO model_cache (provider_id, version, updated_at, authoritative, static_fingerprint, dynamic_model_ids, dynamic_model_provenance, discovery_user_agent, models)
+			 VALUES (?, 6, ?, 1, ?, ?, ?, ?, ?)`,
+			[
+				providerId,
+				now,
+				fingerprint(staticModels),
+				JSON.stringify([withdrawn.id]),
+				provenance,
+				null,
+				JSON.stringify([staticModels[0], withdrawn]),
+			],
+		);
+		legacyDb.close();
+
+		const result = await resolveProviderModels<Api>(
+			{
+				providerId,
+				staticModels,
+				cacheDbPath,
+				now: () => now + 1000,
+				cacheDynamicModelProvenance: provenance,
+				fetchDynamicModelsWithWithdrawals: async () => {
+					throw new Error("offline should not fetch");
+				},
+			},
+			"offline",
+		);
+
+		expect(result.models.map(entry => entry.id)).toEqual(["static"]);
+		expect(result.withheldModelIds).toBeUndefined();
 	});
 
 	test("does not promote a non-authoritative cache row during static transport repair", async () => {

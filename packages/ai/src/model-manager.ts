@@ -1,6 +1,12 @@
 import { sanitizeText } from "@gajae-code/utils";
 import { applyFinalCodexGpt56ContextCap } from "./context-cap-policy";
-import { insertModelCacheIfAbsent, readModelCache, updateModelCacheIfUnchanged, writeModelCache } from "./model-cache";
+import {
+	insertModelCacheIfAbsent,
+	MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
+	readModelCache,
+	updateModelCacheIfUnchanged,
+	writeModelCache,
+} from "./model-cache";
 import { isRetiredModel, isRetiredModelKey } from "./model-retirements";
 import { applyGeneratedModelPolicies, enrichModelThinking } from "./model-thinking";
 import { type GeneratedProvider, getBundledModels } from "./models";
@@ -227,6 +233,12 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	const dynamicFetcher = options.fetchDynamicModels;
 	const dynamicWithdrawalsFetcher = options.fetchDynamicModelsWithWithdrawals;
 	const hasDynamicFetcher = typeof dynamicFetcher === "function" || typeof dynamicWithdrawalsFetcher === "function";
+	const requiresWithdrawalEvidence = typeof dynamicWithdrawalsFetcher === "function";
+	const cacheRowHasWithdrawalEvidence = (row: { withdrawalEvidenceVersion?: number } | null | undefined): boolean =>
+		!requiresWithdrawalEvidence ||
+		row == null ||
+		row.withdrawalEvidenceVersion === MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION;
+	const cacheWithdrawalEvidenceCompatible = cacheRowHasWithdrawalEvidence(cache);
 	const cacheDynamicModelIdsCurrent =
 		cache?.dynamicModelIds !== undefined &&
 		cache.dynamicModelProvenance !== undefined &&
@@ -246,7 +258,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		cache?.dynamicModelIds === undefined;
 	const hasAuthoritativeCache =
 		!hasDynamicFetcher ||
-		((cache?.authoritative ?? false) &&
+		(cacheWithdrawalEvidenceCompatible &&
+			(cache?.authoritative ?? false) &&
 			(!cacheNeedsInitialDynamicRefresh && requiresBoundDynamicCache
 				? cacheDynamicModelIdsCurrent
 				: cache?.dynamicModelIds === undefined || cacheDynamicModelIdsCurrent));
@@ -256,7 +269,10 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	// withdrawals. Trust that evidence for any fresh, provenance-bound row so a
 	// warm peer can still retire withdrawn IDs during the non-authoritative
 	// retry interval; legacy/unbound rows and foreign contexts remain excluded.
-	const cacheWithheldModelIds = cache?.fresh && cacheDynamicModelIdsCurrent ? cache.withheldModelIds : undefined;
+	const cacheWithheldModelIds =
+		cache?.fresh && cacheDynamicModelIdsCurrent && cacheWithdrawalEvidenceCompatible
+			? cache.withheldModelIds
+			: undefined;
 	// Copilot's picker loads offline before visiting the provider tab. Return the
 	// subscription IDs from the very same verified snapshot as the models, never
 	// from a second read that another account could have replaced.
@@ -265,6 +281,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		copilotOffline &&
 		(!cache?.fresh ||
 			!cache.authoritative ||
+			!cacheWithdrawalEvidenceCompatible ||
 			!cacheRowMatchesBoundDynamicProvenance(cache, options.cacheDynamicModelProvenance))
 	) {
 		return {
@@ -277,7 +294,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		};
 	}
 	const cachedDynamicModelIds =
-		(strategy === "online-if-uncached" || copilotOffline) && cacheDynamicModelIdsCurrent
+		(strategy === "online-if-uncached" || copilotOffline) &&
+		cacheDynamicModelIdsCurrent &&
+		cacheWithdrawalEvidenceCompatible
 			? cache.dynamicModelIds
 			: undefined;
 	const cacheAgeMs = cache ? now() - cache.updatedAt : Number.POSITIVE_INFINITY;
@@ -290,7 +309,9 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 		// models in a bound context, and is non-authoritative — so its refetch
 		// cadence follows the standard non-authoritative retry backoff instead
 		// of hammering a failing endpoint on every provider-tab visit.
-		(cacheNeedsInitialDynamicRefresh || (cacheProvenanceMismatch && cache?.dynamicModelIds !== undefined)) &&
+		(cacheNeedsInitialDynamicRefresh ||
+			!cacheWithdrawalEvidenceCompatible ||
+			(cacheProvenanceMismatch && cache?.dynamicModelIds !== undefined)) &&
 		strategy !== "offline"
 			? true
 			: shouldFetchRemoteSources(strategy, cache?.fresh ?? false, hasAuthoritativeCache, cacheAgeMs);
@@ -372,7 +393,8 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 	// explicit "offline" strategy normally keeps serving last-known rows:
 	// local-only mode has no network attempt whose failure would warrant
 	// withholding them.
-	const cacheModelsServeCurrentContext = !cacheProvenanceMismatch || strategy === "offline";
+	const cacheModelsServeCurrentContext =
+		cacheWithdrawalEvidenceCompatible && (!cacheProvenanceMismatch || strategy === "offline");
 	let cacheModels =
 		dynamicFetchSucceeded || !cacheModelsServeCurrentContext ? [] : normalizeModelList<TApi>(cache?.models ?? []);
 	let fallbackWithheldModelIds: readonly string[] | undefined;
@@ -419,6 +441,7 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 					!hasDynamicFetcher ||
 					!row?.fresh ||
 					!row.authoritative ||
+					!cacheRowHasWithdrawalEvidence(row) ||
 					!cacheRowMatchesBoundDynamicProvenance(row, options.cacheDynamicModelProvenance)
 				)
 					return undefined;
@@ -439,16 +462,20 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			const subscription = copilotFallback(latestCache);
 			if (subscription) return subscription;
 			const latestCacheMatchesCurrentContext =
-				options.cacheDynamicModelProvenance === undefined
+				cacheRowHasWithdrawalEvidence(latestCache) &&
+				(options.cacheDynamicModelProvenance === undefined
 					? latestCache !== null && latestCache.dynamicModelIds === undefined
-					: cacheRowMatchesBoundDynamicProvenance(latestCache, options.cacheDynamicModelProvenance);
+					: cacheRowMatchesBoundDynamicProvenance(latestCache, options.cacheDynamicModelProvenance));
 			const latestCacheIsLegacy =
 				cache?.dynamicModelIds === undefined && latestCache !== null && latestCache.dynamicModelIds === undefined;
 			// An unbound context (the provider supplies no dynamic provenance) has no
 			// foreign-context risk, so a legacy row keeps serving its models through a
 			// failed refetch instead of blanking the catalog and overwriting the row
 			// with an empty snapshot.
-			const latestCacheServesLegacyRow = latestCacheIsLegacy && options.cacheDynamicModelProvenance === undefined;
+			const latestCacheServesLegacyRow =
+				latestCacheIsLegacy &&
+				options.cacheDynamicModelProvenance === undefined &&
+				cacheRowHasWithdrawalEvidence(latestCache);
 			// #7748: Track whether the row has been modified or inserted by a concurrent writer.
 			// This prevents us from overwriting concurrent updates when models.dev succeeds.
 			// Compare all fields that could affect cache semantics:
@@ -488,12 +515,16 @@ async function resolveProviderModelsUncoalesced<TApi extends Api = Api, TModelsD
 			let lostCacheWrite = false;
 			const applyVerifiedWinnerOrFailClosed = (winner: typeof latestCache): void => {
 				const winnerMatchesCurrentContext =
-					options.cacheDynamicModelProvenance === undefined
+					cacheRowHasWithdrawalEvidence(winner) &&
+					(options.cacheDynamicModelProvenance === undefined
 						? winner !== null && winner.dynamicModelIds === undefined
-						: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance);
+						: cacheRowMatchesBoundDynamicProvenance(winner, options.cacheDynamicModelProvenance));
 				const winnerIsLegacy =
 					cache?.dynamicModelIds === undefined && winner !== null && winner.dynamicModelIds === undefined;
-				const winnerServesLegacyRow = winnerIsLegacy && options.cacheDynamicModelProvenance === undefined;
+				const winnerServesLegacyRow =
+					winnerIsLegacy &&
+					options.cacheDynamicModelProvenance === undefined &&
+					cacheRowHasWithdrawalEvidence(winner);
 				if (winner !== null && (winnerMatchesCurrentContext || winnerServesLegacyRow)) {
 					cacheModels = normalizeModelList<TApi>(winner.models);
 					fallbackWithheldModelIds =
