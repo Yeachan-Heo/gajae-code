@@ -127,17 +127,17 @@ fn after_staging() {
 
 #[cfg(windows)]
 struct ReplacementPolicy {
-	readonly:  bool,
-	encrypted: bool,
-	target:    crate::path_identity::WindowsReplaceTarget,
+	encrypted:        bool,
+	basic_attributes: u32,
+	target:           crate::path_identity::WindowsReplaceTarget,
 }
 
 #[cfg(windows)]
 impl ReplacementPolicy {
 	fn capture(target: crate::path_identity::WindowsReplaceTarget) -> std::io::Result<Self> {
-		let readonly = target.readonly()?;
 		let encrypted = target.encrypted()?;
-		Ok(Self { readonly, encrypted, target })
+		let basic_attributes = target.preserved_basic_attributes()?;
+		Ok(Self { encrypted, basic_attributes, target })
 	}
 }
 
@@ -145,7 +145,6 @@ impl ReplacementPolicy {
 fn create_replacement_file(
 	path: &Path,
 	copy_full_sacl: bool,
-	encrypted: bool,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
 	static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 	let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -158,11 +157,7 @@ fn create_replacement_file(
 		// descriptor and deny concurrent opens, so an inheritable parent read ACE
 		// cannot grant another principal a handle before the restrictive DACL is
 		// installed.
-		match crate::path_identity::create_owner_only_file_exclusive(
-			&candidate,
-			copy_full_sacl,
-			encrypted,
-		) {
+		match crate::path_identity::create_owner_only_file_exclusive(&candidate, copy_full_sacl) {
 			Ok(file) => return Ok((candidate, file)),
 			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(err) => return Err(err),
@@ -194,16 +189,6 @@ fn apply_replacement_policy(
 	Ok(())
 }
 
-#[cfg(windows)]
-fn finalize_replacement_policy(
-	temp_file: &std::fs::File,
-	policy: &ReplacementPolicy,
-) -> std::io::Result<()> {
-	let mut native = temp_file.metadata()?.permissions();
-	native.set_readonly(policy.readonly);
-	temp_file.set_permissions(native)
-}
-
 fn write_source_file(path: &Path, content: &str, reject_hard_links: bool) -> std::io::Result<()> {
 	if !reject_hard_links {
 		return std::fs::write(path, content);
@@ -231,6 +216,8 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 /// crash before rename leaves no world-readable partial content.
 #[cfg(windows)]
 fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
+	use std::os::windows::io::AsRawHandle;
+
 	let _privilege = crate::path_identity::WindowsSecurityPrivilege::enable();
 	let copy_full_sacl = _privilege.is_some();
 	// Opening with write access preserves the base path's write-access probe; the
@@ -240,16 +227,21 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 		return Err(multiply_linked_error());
 	}
 	let policy = ReplacementPolicy::capture(target_handle)?;
+	if policy.encrypted {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::PermissionDenied,
+			"cannot preserve EFS recipient metadata for staged replacement of an encrypted file",
+		));
+	}
 	#[cfg(test)]
 	after_write_link_check();
-	let (temp_path, mut temp_file) =
-		create_replacement_file(target, copy_full_sacl, policy.encrypted)?;
+	let (temp_path, mut temp_file) = create_replacement_file(target, copy_full_sacl)?;
 	let temp_name = temp_path
 		.file_name()
 		.ok_or_else(|| std::io::Error::other("staging file has no name"))?
 		.to_os_string();
 	let write_result = (|| -> std::io::Result<()> {
-		if crate::path_identity::file_is_encrypted(&temp_file)? != policy.encrypted {
+		if crate::path_identity::file_is_encrypted(&temp_file)? {
 			return Err(std::io::Error::new(
 				std::io::ErrorKind::PermissionDenied,
 				"cannot preserve file encryption state",
@@ -261,7 +253,10 @@ fn replace_source_file(target: &Path, content: &str) -> std::io::Result<()> {
 		policy
 			.target
 			.copy_named_streams_to(&temp_file, &temp_name)?;
-		finalize_replacement_policy(&temp_file, &policy)?;
+		crate::path_identity::apply_basic_attributes(
+			temp_file.as_raw_handle(),
+			policy.basic_attributes,
+		)?;
 		Ok(())
 	})();
 	if let Err(err) = write_result {
@@ -1941,7 +1936,7 @@ mod tests {
 
 	#[cfg(windows)]
 	#[test]
-	fn windows_replacement_preserves_efs_encryption() {
+	fn windows_replacement_fails_closed_on_efs_encrypted_source() {
 		let tree = make_temp_tree();
 		let source = tree.root.join("a.ts");
 		fs::write(&source, "const a = 1;\n").expect("write source");
@@ -1955,13 +1950,96 @@ mod tests {
 		if !before {
 			return;
 		}
-		write_source_file(&source, "const b = 2;\n", true).expect("replace encrypted source");
+		let error = write_source_file(&source, "const b = 2;\n", true)
+			.expect_err("staged replacement of an encrypted file must fail closed");
+		assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+		assert!(
+			error.to_string().contains("EFS recipient metadata"),
+			"error must explain the EFS recipient boundary: {error}"
+		);
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const a = 1;\n");
 		let after = crate::path_identity::file_is_encrypted(
-			&fs::File::open(&source).expect("open replaced source"),
+			&fs::File::open(&source).expect("reopen encrypted source"),
 		)
-		.expect("read replaced encryption state");
-		assert!(after, "replacement must preserve EFS encryption");
+		.expect("read source encryption state after refusal");
+		assert!(after, "source EFS encryption must remain untouched");
+		let leftovers: Vec<String> = fs::read_dir(&tree.root)
+			.expect("read temp root")
+			.filter_map(|entry| entry.ok())
+			.map(|entry| entry.file_name().to_string_lossy().into_owned())
+			.filter(|name| name.starts_with(".gjc-ast-edit-"))
+			.collect();
+		assert!(leftovers.is_empty(), "refusal must not leave staging entries: {leftovers:?}");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_replacement_preserves_hidden_and_system_attributes() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+		const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+		let hidden_and_system = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+		assert!(
+			crate::path_identity::set_basic_attributes_for_test(&source, hidden_and_system),
+			"set hidden and system attributes"
+		);
+		write_source_file(&source, "const b = 2;\n", true).expect("replace hidden system source");
+		let after = crate::path_identity::file_basic_attributes_for_test(&source)
+			.expect("read replaced source attributes");
+		assert_eq!(after & hidden_and_system, hidden_and_system);
 		assert_eq!(fs::read_to_string(&source).unwrap(), "const b = 2;\n");
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn windows_replacement_rejects_named_stream_source_substituted_while_copying() {
+		let tree = make_temp_tree();
+		let source = tree.root.join("a.ts");
+		let original = tree.root.join("original.ts");
+		let substitute = tree.root.join("substitute.ts");
+		fs::write(&source, "const a = 1;\n").expect("write source");
+		fs::write(&substitute, "const foreign = 1;\n").expect("write substitute");
+		let payload = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+		for path in [&source, &substitute] {
+			let mut stream_os = path.as_os_str().to_os_string();
+			stream_os.push(":Zone.Identifier");
+			fs::write(PathBuf::from(stream_os), payload).expect("write named stream");
+		}
+		let source_for_hook = source.clone();
+		let original_for_hook = original.clone();
+		let substitute_for_hook = substitute.clone();
+		crate::path_identity::set_before_named_stream_copy_hook_for_test(Box::new(move || {
+			fs::rename(&source_for_hook, &original_for_hook).expect("move original aside");
+			fs::rename(&substitute_for_hook, &source_for_hook).expect("place substitute");
+		}));
+		let source_for_restore = source.clone();
+		let original_for_restore = original.clone();
+		let substitute_for_restore = substitute.clone();
+		AFTER_STAGING.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move || {
+				fs::rename(&source_for_restore, &substitute_for_restore).expect("move substitute away");
+				fs::rename(&original_for_restore, &source_for_restore).expect("restore original");
+			}));
+		});
+		let error = write_source_file(&source, "const b = 2;\n", true)
+			.expect_err("a transient stream source substitute must fail closed");
+		AFTER_STAGING.with(|slot| {
+			*slot.borrow_mut() = None;
+		});
+		assert!(
+			error.to_string().contains("named stream source"),
+			"error must report the named stream identity mismatch: {error}"
+		);
+		assert_eq!(fs::read_to_string(&source).unwrap(), "const foreign = 1;\n");
+		let leftovers: Vec<String> = fs::read_dir(&tree.root)
+			.expect("read temp root")
+			.filter_map(|entry| entry.ok())
+			.map(|entry| entry.file_name().to_string_lossy().into_owned())
+			.filter(|name| name.starts_with(".gjc-ast-edit-"))
+			.collect();
+		assert!(leftovers.is_empty(), "refusal must remove staging files: {leftovers:?}");
 	}
 
 	#[cfg(windows)]
@@ -2046,7 +2124,7 @@ mod tests {
 		]);
 
 		let (temp_path, staging) =
-			create_replacement_file(&source, false, false).expect("create staging file");
+			create_replacement_file(&source, false).expect("create staging file");
 		assert!(
 			crate::path_identity::verify_owner_only_file_handle(staging.as_raw_handle(), "file"),
 			"staging file must be owner-only before any rewritten bytes are written"

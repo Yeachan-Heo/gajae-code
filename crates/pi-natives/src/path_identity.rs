@@ -12647,15 +12647,32 @@ pub(crate) fn copy_file_security(
 pub(crate) fn create_owner_only_file_exclusive(
 	path: &std::path::Path,
 	copy_full_sacl: bool,
-	encrypted: bool,
 ) -> std::io::Result<std::fs::File> {
-	platform::create_owner_only_file_exclusive(path, copy_full_sacl, encrypted)
+	platform::create_owner_only_file_exclusive(path, copy_full_sacl)
 }
 
 #[cfg(windows)]
 pub(crate) fn file_is_encrypted(file: &std::fs::File) -> std::io::Result<bool> {
 	use std::os::windows::io::AsRawHandle;
 	platform::handle_is_encrypted(file.as_raw_handle().cast())
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_basic_attributes(
+	handle: std::os::windows::io::RawHandle,
+	attributes: u32,
+) -> std::io::Result<()> {
+	platform::apply_basic_attributes(handle.cast(), attributes)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn file_basic_attributes_for_test(path: &std::path::Path) -> Option<u32> {
+	platform::file_basic_attributes_for_test(path)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn set_basic_attributes_for_test(path: &std::path::Path, attributes: u32) -> bool {
+	platform::set_basic_attributes_for_test(path, attributes)
 }
 
 #[cfg(all(windows, test))]
@@ -12689,6 +12706,11 @@ pub(crate) fn dacl_state_for_test(path: &std::path::Path) -> Option<(bool, u32, 
 #[cfg(all(windows, test))]
 pub(crate) fn set_after_windows_replace_rename_hook_for_test(hook: Box<dyn FnOnce()>) {
 	platform::set_after_windows_replace_rename_hook_for_test(hook)
+}
+
+#[cfg(all(windows, test))]
+pub(crate) fn set_before_named_stream_copy_hook_for_test(hook: Box<dyn FnOnce()>) {
+	platform::set_before_named_stream_copy_hook_for_test(hook)
 }
 
 #[cfg(windows)]
@@ -12729,15 +12751,16 @@ mod platform {
 		},
 		Storage::FileSystem::{
 			BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS,
-			FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_NORMAL,
-			FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_BEGIN,
-			FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-			FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-			FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-			FileDispositionInfo, FileStreamInfo, FlushFileBuffers, GetFileInformationByHandle,
-			GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, READ_CONTROL,
-			ReadFile, SetFileInformationByHandle, SetFilePointerEx, VOLUME_NAME_GUID, WRITE_DAC,
-			WRITE_OWNER,
+			FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+			FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+			FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM,
+			FILE_BASIC_INFO, FILE_BEGIN, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+			FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+			FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+			FileBasicInfo, FileDispositionInfo, FileStreamInfo, FlushFileBuffers,
+			GetFileInformationByHandle, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+			OPEN_EXISTING, READ_CONTROL, ReadFile, SetFileInformationByHandle, SetFilePointerEx,
+			VOLUME_NAME_GUID, WRITE_DAC, WRITE_OWNER,
 		},
 		System::Threading::{GetCurrentProcess, OpenProcessToken},
 	};
@@ -13282,6 +13305,54 @@ mod platform {
 		});
 	}
 
+	#[cfg(test)]
+	thread_local! {
+		static BEFORE_NAMED_STREAM_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+			const { std::cell::RefCell::new(None) };
+	}
+
+	#[cfg(test)]
+	fn before_named_stream_copy() {
+		BEFORE_NAMED_STREAM_COPY.with(|slot| {
+			if let Some(hook) = slot.borrow_mut().take() {
+				hook();
+			}
+		});
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_before_named_stream_copy_hook_for_test(hook: Box<dyn FnOnce()>) {
+		BEFORE_NAMED_STREAM_COPY.with(|slot| {
+			*slot.borrow_mut() = Some(hook);
+		});
+	}
+
+	/// Basic attributes copied from the retained target onto the staged file.
+	/// READONLY, HIDDEN, SYSTEM, ARCHIVE, and NOT_CONTENT_INDEXED are persistent
+	/// file metadata. Transient/cache flags (TEMPORARY, OFFLINE, PINNED,
+	/// UNPINNED, RECALL_*), storage-layout flags (SPARSE_FILE, COMPRESSED,
+	/// ENCRYPTED), and integrity-stream, reparse, and directory flags are
+	/// deliberately not copied; encrypted targets fail closed before staging
+	/// instead.
+	const PRESERVED_FILE_ATTRIBUTES: u32 = FILE_ATTRIBUTE_READONLY
+		| FILE_ATTRIBUTE_HIDDEN
+		| FILE_ATTRIBUTE_SYSTEM
+		| FILE_ATTRIBUTE_ARCHIVE
+		| FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+
+	fn preserved_basic_attributes(attributes: u32) -> u32 {
+		let preserved = attributes & PRESERVED_FILE_ATTRIBUTES;
+		if preserved == 0 {
+			FILE_ATTRIBUTE_NORMAL
+		} else {
+			preserved
+		}
+	}
+
+	pub(super) fn apply_basic_attributes(handle: HANDLE, attributes: u32) -> std::io::Result<()> {
+		set_handle_attributes(handle, attributes).map_err(std::io::Error::other)
+	}
+
 	static SECURITY_PRIVILEGE_LOCK: Mutex<()> = Mutex::new(());
 
 	fn lock_security_privilege() -> MutexGuard<'static, ()> {
@@ -13450,13 +13521,13 @@ mod platform {
 			Ok(information.nNumberOfLinks > 1)
 		}
 
-		pub(crate) fn readonly(&self) -> std::io::Result<bool> {
-			let attributes = handle_attributes(self.held.target).map_err(std::io::Error::other)?;
-			Ok(attributes & FILE_ATTRIBUTE_READONLY != 0)
-		}
-
 		pub(crate) fn encrypted(&self) -> std::io::Result<bool> {
 			handle_is_encrypted(self.held.target)
+		}
+
+		pub(crate) fn preserved_basic_attributes(&self) -> std::io::Result<u32> {
+			let attributes = handle_attributes(self.held.target).map_err(std::io::Error::other)?;
+			Ok(preserved_basic_attributes(attributes))
 		}
 
 		pub(crate) fn copy_named_streams_to(
@@ -13469,6 +13540,8 @@ mod platform {
 				.held
 				.parent()
 				.ok_or_else(|| std::io::Error::other("missing retained parent directory handle"))?;
+			#[cfg(test)]
+			before_named_stream_copy();
 			let target_streams: Vec<(Vec<u16>, i64)> = list_handle_streams(self.held.target)?
 				.into_iter()
 				.filter(|(name, _)| !is_default_stream_name(name))
@@ -13489,6 +13562,15 @@ mod platform {
 				.map_err(ntstatus_to_io)?;
 				// SAFETY: source is a freshly opened owned handle.
 				let mut source = unsafe { std::fs::File::from_raw_handle(source) };
+				match handles_same_object_checked(self.held.target, source.as_raw_handle().cast()) {
+					Ok(true) => {},
+					Ok(false) => {
+						return Err(std::io::Error::other(
+							"named stream source does not match the retained target",
+						));
+					},
+					Err(code) => return Err(std::io::Error::other(code)),
+				}
 				let dest = open_relative_with_disposition(
 					parent,
 					&OsString::from_wide(&dest_name),
@@ -15785,7 +15867,6 @@ mod platform {
 	pub(super) fn create_owner_only_file_exclusive(
 		path: &Path,
 		copy_full_sacl: bool,
-		encrypted: bool,
 	) -> std::io::Result<std::fs::File> {
 		use std::os::windows::io::FromRawHandle;
 		let sid = current_user_sid().map_err(|()| {
@@ -15843,11 +15924,7 @@ mod platform {
 				FILE_SHARE_READ | FILE_SHARE_WRITE,
 				&sa,
 				CREATE_NEW,
-				if encrypted {
-					FILE_ATTRIBUTE_ENCRYPTED
-				} else {
-					FILE_ATTRIBUTE_NORMAL
-				},
+				FILE_ATTRIBUTE_NORMAL,
 				null_mut(),
 			)
 		};
@@ -15856,6 +15933,31 @@ mod platform {
 		}
 		// SAFETY: handle is a freshly owned successful CreateFileW handle.
 		Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+	}
+
+	#[cfg(test)]
+	pub(super) fn file_basic_attributes_for_test(path: &Path) -> Option<u32> {
+		let held = open_exact_with_share(
+			path,
+			"file",
+			FILE_READ_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		)
+		.ok()?;
+		handle_attributes(held.target).ok()
+	}
+
+	#[cfg(test)]
+	pub(super) fn set_basic_attributes_for_test(path: &Path, attributes: u32) -> bool {
+		let Ok(held) = open_exact_with_share(
+			path,
+			"file",
+			FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		) else {
+			return false;
+		};
+		set_handle_attributes(held.target, attributes).is_ok()
 	}
 
 	#[cfg(test)]
