@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import { RuntimeOwner } from "../../src/harness-control-plane/owner";
@@ -232,7 +232,7 @@ describe("SDK harness prompt acceptance", () => {
 		"exhausted reconnect",
 	]) {
 		it(`settles only the acknowledged command on successful SDK reconnect: ${scenario}`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const commandId = "command-id";
 			const retry = scenario === "restored ACK with rejected replay retried on observe";
@@ -380,7 +380,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -388,7 +388,7 @@ describe("SDK harness prompt acceptance", () => {
 
 	for (const scenario of ["legacy submitted", "generation_reset", "sequence_gap", "empty replay"]) {
 		it(`fences an unresolved prior command on idle restore: ${scenario}`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const legacy = scenario === "legacy submitted";
 			const now = new Date().toISOString();
@@ -468,7 +468,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -476,7 +476,7 @@ describe("SDK harness prompt acceptance", () => {
 
 	for (const scenario of ["matching", "displaced by validation", "empty", "foreign", "failed"]) {
 		it(`restores finalizing without its durable completion event: ${scenario} replay`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const commandId = "previous";
 			const completionEventId = "missing-end";
@@ -599,7 +599,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -613,7 +613,7 @@ describe("SDK harness prompt acceptance", () => {
 		"validation blocked",
 	]) {
 		it(`recovers a submitted ACK across owner attachment: ${scenario}`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			const sessionId = "session";
 			const commandId = "command-id";
 			const failed = scenario === "replayed failure";
@@ -710,7 +710,7 @@ describe("SDK harness prompt acceptance", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
@@ -913,7 +913,11 @@ describe("SDK harness prompt acceptance", () => {
 describe("SDK harness terminal replay recovery", () => {
 	const sessionId = "session";
 	const commandId = "command-id";
-	const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+	const tick = () => {
+		const pending = Promise.withResolvers<void>();
+		setImmediate(() => pending.resolve());
+		return pending.promise;
+	};
 	const terminalEnd = (id = commandId) => ({
 		type: "event",
 		payload: { type: "agent_end", sessionId, commandId: id },
@@ -955,7 +959,7 @@ describe("SDK harness terminal replay recovery", () => {
 
 	for (const replayState of ["empty", "gap"] as const) {
 		it(`retries a successful reconnect replay without the terminal on a later observe: ${replayState}`, async () => {
-			const root = await mkdtemp(path.join(tmpdir(), "h"));
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 			let owner: RuntimeOwner | undefined;
 			try {
 				await seedSubmitted(root);
@@ -996,14 +1000,14 @@ describe("SDK harness terminal replay recovery", () => {
 				try {
 					await owner?.stop();
 				} finally {
-					await rm(root, { recursive: true, force: true });
+					await fs.rm(root, { recursive: true, force: true });
 				}
 			}
 		});
 	}
 
 	it("re-arms terminal replay retry after repeated failures", async () => {
-		const root = await mkdtemp(path.join(tmpdir(), "h"));
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 		let owner: RuntimeOwner | undefined;
 		try {
 			await seedSubmitted(root);
@@ -1051,13 +1055,13 @@ describe("SDK harness terminal replay recovery", () => {
 			try {
 				await owner?.stop();
 			} finally {
-				await rm(root, { recursive: true, force: true });
+				await fs.rm(root, { recursive: true, force: true });
 			}
 		}
 	});
 
 	it("starts only one replay when two observations race", async () => {
-		const root = await mkdtemp(path.join(tmpdir(), "h"));
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 		let owner: RuntimeOwner | undefined;
 		try {
 			await seedSubmitted(root);
@@ -1108,13 +1112,13 @@ describe("SDK harness terminal replay recovery", () => {
 			try {
 				await owner?.stop();
 			} finally {
-				await rm(root, { recursive: true, force: true });
+				await fs.rm(root, { recursive: true, force: true });
 			}
 		}
 	});
 
 	it("drops a replayed terminal from an older reconnect epoch", async () => {
-		const root = await mkdtemp(path.join(tmpdir(), "h"));
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "h"));
 		let owner: RuntimeOwner | undefined;
 		try {
 			await seedSubmitted(root);
@@ -1163,7 +1167,7 @@ describe("SDK harness terminal replay recovery", () => {
 			try {
 				await owner?.stop();
 			} finally {
-				await rm(root, { recursive: true, force: true });
+				await fs.rm(root, { recursive: true, force: true });
 			}
 		}
 	});
